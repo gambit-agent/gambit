@@ -183,7 +183,7 @@ Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.ga
 | `Ctrl+B` | Chat | Background current task / toggle task panel |
 | `Ctrl+S` | Chat | Stash prompt (save current input; press again to restore) |
 | `Tab` | Chat | Toggle thinking / extended reasoning |
-| `Shift+Tab` | Chat / Permission | Cycle permission mode (Normal → plan → Auto-accept) |
+| `Shift+Tab` | Chat / Permission | Cycle Auto → Normal → Plan → Auto. Auto is the interactive default and allows edits and shell commands without prompting. |
 | `Page Up / Down` | Global | Scroll conversation by one page |
 | `Ctrl+Home / End` | Global | Jump to top / bottom of conversation |
 | `Up / Down` | Chat | Navigate command history |
@@ -191,6 +191,11 @@ Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.ga
 | `Y` / `Enter` | Permission | Allow |
 | `N` / `Escape` | Permission | Deny |
 | `Ctrl+E` | Permission | Toggle explanation details |
+| Click, `↑` / `↓`, numbers | Questions | Click a label to pick or toggle it. Use ↑ / ↓ to highlight and numbers to pick. Ctrl+Space toggles a multi-select choice. |
+| `Tab` / `Shift+Tab` | Questions | Advance or go back while keeping your answers. |
+| Type, `Ctrl+A` | Questions | Type to extend the highlighted description, or select it with Ctrl+A and rewrite it. Enter keeps the answer and sends any edited description as context after review. |
+| `Enter` | Questions | Accept the current choice. The last question opens review. |
+| Click, `1`–`4` / `Enter` | Review | Click an answer or press its number to edit it. Click the send button or press Enter to send all answers. |
 | `j` / `k` | Pickers | Navigate down / up (vim-style) |
 | `Ctrl+N` / `Ctrl+P` | Pickers | Navigate down / up |
 | `q` / `Escape` | Transcript | Exit transcript mode |

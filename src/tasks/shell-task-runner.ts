@@ -161,7 +161,7 @@ export class ShellTaskRunner {
       const job = isWindows && child.pid ? trackWindowsJob(child.pid) : null
       const killProcessTree = (force: boolean) => {
         const pid = child.pid
-        if (typeof pid !== 'number') {
+        if (typeof pid !== 'number' || pid <= 0) {
           return
         }
         if (isWindows) {
@@ -254,7 +254,11 @@ export class ShellTaskRunner {
           collectBoundedText(stdoutStream, MAX_SHELL_OUTPUT),
           collectBoundedText(stderrStream, MAX_SHELL_OUTPUT),
           exited,
-        ])
+        ]).catch((error) => {
+          // A pipe can fail while the command is still running.
+          if (child.exitCode === null && child.signalCode === null) killProcessTree(true)
+          throw error
+        })
         const boundedStdout = appendTruncationNotice(stdout, 'stdout')
         const boundedStderr = appendTruncationNotice(stderr, 'stderr')
 
@@ -298,25 +302,35 @@ export class ShellTaskRunner {
         if (escalation) {
           clearTimeout(escalation)
         }
-        if (timeout) {
-          clearTimeout(timeout)
-        }
-        externalSignal?.removeEventListener('abort', onExternalAbort)
-        unregister()
       }
     }
 
-    if (options.background) {
-      void runProcess().catch(async (error) => {
-        const message = (error as Error).message
-        await appendTaskOutput(createdTask.id, `\n${message}`)
+    // Spawn itself can throw before any child listeners are installed. Settle
+    // the task before the caller sees the error, even if output storage failed.
+    const execution = runProcess()
+      .finally(() => {
+        if (timeout) clearTimeout(timeout)
+        externalSignal?.removeEventListener('abort', onExternalAbort)
+        unregister()
+      })
+      .catch(async (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        const cancelled = controller.signal.aborted
+        await appendTaskOutput(createdTask.id, `\n${message}`).catch(() => {
+          // The task record also holds the error if the output file is unavailable.
+        })
         await this.taskRuntime.updateTask(createdTask.id, {
-          status: 'failed',
+          status: cancelled ? 'cancelled' : 'failed',
           finishedAt: new Date().toISOString(),
-          progressSummary: 'Shell command failed',
+          progressSummary: cancelled ? 'Shell command cancelled' : 'Shell command failed',
           error: message,
         })
+        throw error
       })
+
+    if (options.background) {
+      // Background callers receive errors through the task record.
+      void execution.catch(() => {})
 
       return {
         task: createdTask,
@@ -328,6 +342,6 @@ export class ShellTaskRunner {
       }
     }
 
-    return runProcess()
+    return execution
   }
 }

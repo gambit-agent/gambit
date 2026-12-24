@@ -16,6 +16,8 @@ export class AssistantMessageBuilder {
   private reasoning = ''
   private reasoningStartedAt: Date | null = null
   private reasoningFinishedAt: Date | null = null
+  private currentReasoningTokens: number | undefined
+  private closedSummaryId: string | null = null
   private currentAssistantId: string | null = null
   private currentText = ''
   private currentReasoning = ''
@@ -59,6 +61,7 @@ export class AssistantMessageBuilder {
    * right and cannot be folded into a tool line.
    */
   async startNextSegment(): Promise<ClosedAssistantSegment | null> {
+    this.markReasoningFinished()
     await this.flushCurrentAssistantMessage({ force: true })
     const closed: ClosedAssistantSegment | null = this.segmentAdded && this.currentAssistantId
       ? {
@@ -67,13 +70,31 @@ export class AssistantMessageBuilder {
           hasVisibleReasoning: this.showReasoning && this.currentReasoning.trim().length > 0,
         }
       : null
+    if (closed?.hasVisibleReasoning) this.closedSummaryId = closed.id
     this.currentAssistantId = null
     this.currentText = ''
     this.currentReasoning = ''
+    this.reasoningStartedAt = null
+    this.reasoningFinishedAt = null
+    this.currentReasoningTokens = undefined
     this.segmentAdded = false
     this.lastFlushedContent = ''
     this.lastFlushAt = 0
     return closed
+  }
+
+  // The SDK reports usage after tool calls have already closed their
+  // assistant segment. Associate the count once, even for parallel calls.
+  finishStep(reasoningTokens: number | undefined): void {
+    const closedId = this.closedSummaryId
+    this.closedSummaryId = null
+    if (!this.showReasoning || reasoningTokens === undefined) return
+    if (this.currentReasoning.trim()) {
+      this.currentReasoningTokens = reasoningTokens
+    } else if (closedId) {
+      const message = this.store.getSnapshot().messages.find((item) => item.id === closedId)
+      if (message) this.store.updateMessage(closedId, { metadata: { ...message.metadata, reasoningTokens } })
+    }
   }
 
   async finish(finalText: string): Promise<string> {
@@ -134,6 +155,7 @@ export class AssistantMessageBuilder {
     reasoningStartedAt?: string
     reasoningFinishedAt?: string
     reasoningDurationMs?: number
+    reasoningTokens?: number
     reasoningText?: string
   } | undefined {
     if (!this.showReasoning || !this.reasoningStartedAt) {
@@ -145,6 +167,7 @@ export class AssistantMessageBuilder {
       reasoningStartedAt: this.reasoningStartedAt.toISOString(),
       reasoningFinishedAt: this.reasoningFinishedAt?.toISOString(),
       reasoningDurationMs: Math.max(0, finishedAt.getTime() - this.reasoningStartedAt.getTime()),
+      reasoningTokens: this.currentReasoningTokens,
       // Reasoning is display-only: keeping it in metadata lets replay strip it
       // from the assistant content sent back to the model.
       ...(reasoningText.trim() ? { reasoningText: reasoningText.trim() } : {}),

@@ -1,4 +1,4 @@
-import { TextAttributes, type ScrollBoxRenderable } from '@opentui/core'
+import { MouseButton, TextAttributes, type ScrollBoxRenderable } from '@opentui/core'
 import { memo, useEffect, useMemo, useState, type RefObject } from 'react'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
@@ -67,20 +67,6 @@ const timestampLabels: Record<ConversationMessage['role'], string> = {
   tool: 'Tool event',
 }
 
-const reasoningBorderChars = {
-  topLeft: '▌',
-  topRight: '▌',
-  bottomLeft: '▌',
-  bottomRight: '▌',
-  horizontal: '▌',
-  vertical: '▌',
-  topT: '▌',
-  bottomT: '▌',
-  leftT: '▌',
-  rightT: '▌',
-  cross: '▌',
-} as const
-
 function formatTimestamp(value: string): string {
   return timestampFormatter.format(new Date(value))
 }
@@ -126,12 +112,18 @@ export interface ParsedAssistantReasoning {
   response: string
 }
 
-export function parseAssistantReasoning(content: string): ParsedAssistantReasoning | null {
+export function parseAssistantReasoning(content: string, reasoningText?: string): ParsedAssistantReasoning | null {
   if (!content.startsWith('Reasoning:\n')) {
     return null
   }
 
   const body = content.slice('Reasoning:\n'.length)
+  // A summary can contain multiple paragraphs. Only legacy transcripts
+  // without a matching metadata prefix need the first-blank-line heuristic.
+  const saved = reasoningText?.trim()
+  if (saved && (body === saved || body.startsWith(`${saved}\n\n`))) {
+    return { reasoning: saved, response: body.slice(saved.length).replace(/^\n+/, '') }
+  }
   const separator = body.search(/\n{2,}/)
   const reasoning = (separator >= 0 ? body.slice(0, separator) : body).trim()
   const response = separator >= 0 ? body.slice(separator).replace(/^\n+/, '') : ''
@@ -143,8 +135,12 @@ export function parseAssistantReasoning(content: string): ParsedAssistantReasoni
   return { reasoning, response }
 }
 
-export function shouldRenderMessageTimestamp(message: ConversationMessage): boolean {
-  return message.role !== 'assistant' || parseAssistantReasoning(message.content) === null
+function getAssistantReasoning(message: ConversationMessage): ParsedAssistantReasoning | null {
+  return message.role === 'assistant' ? parseAssistantReasoning(message.content, message.metadata?.reasoningText) : null
+}
+
+export function shouldRenderMessageTimestamp(message: ConversationMessage, reasoning = getAssistantReasoning(message)): boolean {
+  return reasoning === null
 }
 
 function getToolDiff(message: ConversationMessage): { diff: string; filetype?: string } | null {
@@ -188,81 +184,46 @@ function ToolDiffView({ diff, filetype }: { diff: string; filetype?: string }) {
   )
 }
 
-function ReasoningBlock({ content, marginBottom = 1 }: { content: string; marginBottom?: number }) {
-  return (
-    <box
-      flexDirection="column"
-      gap={0}
-      marginBottom={marginBottom}
-      border={['left']}
-      borderColor={theme.reasoningBorder}
-      customBorderChars={reasoningBorderChars}
-      paddingLeft={1}
-      paddingRight={1}
-      backgroundColor={theme.reasoningBg}
-    >
-      <Markdown content={content} textColor={theme.reasoningFg} strongColor={theme.reasoningBorder} />
-    </box>
-  )
-}
+function ReasoningSummary({ content, tokens, hasResponse }: { content: string; tokens?: number; hasResponse: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  // Codex often sends just a bold heading. Show short summaries in full
+  // without requiring a click or reserving a second row for a heading.
+  const firstLine = content.split('\n', 1)[0]!.trim()
+  const title = firstLine.replace(/^#{1,6}\s+/, '').replace(/^\*\*(.+)\*\*$/, '$1')
+  const expandable = content.includes('\n') || title.length > 80
+  const label = tokens === undefined ? 'Reasoning summary' : 'Summary'
+  const usage = tokens === undefined ? '' : ` · ${tokens.toLocaleString()} reasoning token${tokens === 1 ? '' : 's'}`
 
-function formatDuration(ms: number | undefined): string | null {
-  if (ms === undefined || !Number.isFinite(ms)) {
-    return null
-  }
-
-  return `${(Math.max(0, ms) / 1000).toFixed(1)}s`
-}
-
-function getReasoningDurationMs(message: ConversationMessage): number | undefined {
-  const duration = message.metadata?.reasoningDurationMs
-  if (typeof duration === 'number') {
-    return duration
-  }
-
-  const startedAt = message.metadata?.reasoningStartedAt
-  const finishedAt = message.metadata?.reasoningFinishedAt
-  if (!startedAt || !finishedAt) {
-    return undefined
-  }
-
-  const startedMs = Date.parse(startedAt)
-  const finishedMs = Date.parse(finishedAt)
-  if (!Number.isFinite(startedMs) || !Number.isFinite(finishedMs)) {
-    return undefined
-  }
-
-  return Math.max(0, finishedMs - startedMs)
-}
-
-function ThoughtToggle({
-  expanded,
-  durationLabel,
-  marginBottom = 0,
-  onToggle,
-}: {
-  expanded: boolean
-  durationLabel: string | null
-  marginBottom?: number
-  onToggle: () => void
-}) {
-  const marker = expanded ? '-' : '+'
-
-  return (
-    <box
-      flexDirection="row"
-      gap={1}
-      marginBottom={marginBottom}
-      onMouseDown={(event) => {
-        event.preventDefault()
-        onToggle()
-      }}
-    >
-      <text selectable={false} fg={theme.reasoningBorder} attributes={TextAttributes.BOLD} content={marker} />
-      <text selectable={false}>
-        <span fg={theme.reasoningBorder} attributes={TextAttributes.BOLD}>Thought</span>
-        {durationLabel ? <span fg={theme.statusFg} attributes={TextAttributes.DIM}>{`: ${durationLabel}`}</span> : null}
+  if (!expandable) {
+    return (
+      <text selectable fg={theme.mutedFg}>
+        <span fg={theme.reasoningFg}>{label}</span>
+        <span fg={theme.assistantFg}>{` · ${title}`}</span>
+        {usage}
       </text>
+    )
+  }
+
+  return (
+    <box flexDirection="column">
+      <box
+        onMouseDown={(event) => {
+          if (event.button !== MouseButton.LEFT) return
+          event.preventDefault()
+          setExpanded((current) => !current)
+        }}
+      >
+        <text selectable={false} fg={theme.mutedFg} wrapMode="none" truncate>
+          <span fg={theme.reasoningFg}>{`${expanded ? '▾' : '▸'} ${label}`}</span>
+          {expanded ? null : <span fg={theme.assistantFg}>{` · ${title}`}</span>}
+          {usage}
+        </text>
+      </box>
+      {expanded ? (
+        <box paddingLeft={2} marginBottom={hasResponse ? 1 : 0}>
+          <Markdown content={content} textColor={theme.assistantFg} strongColor={theme.headingFg} />
+        </box>
+      ) : null}
     </box>
   )
 }
@@ -573,12 +534,9 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
   const isToolMessage = message.role === 'tool'
   const presentation = getRolePresentation(message.role, theme)
   const isUser = message.role === 'user'
-  const [reasoningExpanded, setReasoningExpanded] = useState(false)
-  const assistantReasoning =
-    message.role === 'assistant' ? parseAssistantReasoning(message.content) : null
+  const assistantReasoning = getAssistantReasoning(message)
   const hasAssistantResponse = Boolean(assistantReasoning?.response.trim())
-  const renderTimestamp = shouldRenderMessageTimestamp(message)
-  const reasoningDurationLabel = assistantReasoning ? formatDuration(getReasoningDurationMs(message)) : null
+  const renderTimestamp = shouldRenderMessageTimestamp(message, assistantReasoning)
   const attachments = message.metadata?.attachments ?? []
   const clipboardContent = attachments.length > 0
     ? [message.content, ...attachments.map((attachment) => `[Image: ${attachment.name}]`)].filter(Boolean).join('\n')
@@ -675,15 +633,11 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
         ))}
         {assistantReasoning ? (
           <>
-            <ThoughtToggle
-              expanded={reasoningExpanded}
-              durationLabel={reasoningDurationLabel}
-              marginBottom={!reasoningExpanded && hasAssistantResponse ? 1 : 0}
-              onToggle={() => setReasoningExpanded((current) => !current)}
+            <ReasoningSummary
+              content={assistantReasoning.reasoning}
+              tokens={message.metadata?.reasoningTokens}
+              hasResponse={hasAssistantResponse}
             />
-            {reasoningExpanded ? (
-              <ReasoningBlock content={assistantReasoning.reasoning} marginBottom={hasAssistantResponse ? 1 : 0} />
-            ) : null}
             {hasAssistantResponse ? (
               <Markdown
                 content={assistantReasoning.response}

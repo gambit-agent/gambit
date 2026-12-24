@@ -141,14 +141,12 @@ export function useReplStatus({
   const footerSegments: FooterSegment[] = [
     {
       key: 'mode',
-      content: compactFooter ? permissionMode : `mode ${permissionMode}`,
+      content: permissionMode === 'Auto-accept' ? 'Auto' : permissionMode,
       fg: permissionModeColor,
     },
     {
       key: 'branch',
-      content: compactFooter
-        ? truncateMiddle(gitBranch || '?', 18)
-        : `git ${truncateMiddle(gitBranch || '?', 28)}`,
+      content: truncateMiddle(gitBranch || '?', compactFooter ? 18 : 28),
       fg: theme.statusFg,
       attributes: TextAttributes.DIM,
     },
@@ -157,7 +155,7 @@ export function useReplStatus({
       : [
           {
             key: 'session',
-            content: compactFooter ? conversation.conversationId.slice(0, 6) : `session ${conversation.conversationId.slice(0, 6)}`,
+            content: conversation.conversationId.slice(0, 6),
             fg: theme.statusFg,
             attributes: TextAttributes.DIM,
           },

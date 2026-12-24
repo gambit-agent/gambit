@@ -66,6 +66,7 @@ function serializeMessageForTranscript(message: ConversationMessage): Conversati
         reasoningStartedAt: metadata.reasoningStartedAt,
         reasoningFinishedAt: metadata.reasoningFinishedAt,
         reasoningDurationMs: metadata.reasoningDurationMs,
+        reasoningTokens: metadata.reasoningTokens,
         reasoningText: metadata.reasoningText,
         memoryContext: metadata.memoryContext,
         compactionSummary: metadata.compactionSummary,

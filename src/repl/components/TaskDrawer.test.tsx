@@ -1,17 +1,11 @@
-import { afterEach, expect, test } from 'bun:test'
+import { expect, test } from 'bun:test'
 import { act } from 'react'
 import { testRender } from '@opentui/react/test-utils'
 
 import type { TaskRecord, TaskStatus } from '../../tasks/task-types'
 import type { WorkflowSnapshot } from '../../workflows/workflow-display'
+import { splitTaskLists } from '../task-activity-model'
 import { TaskDrawer } from './TaskDrawer'
-
-let testSetup: Awaited<ReturnType<typeof testRender>> | null = null
-
-afterEach(() => {
-  testSetup?.renderer.destroy()
-  testSetup = null
-})
 
 function createTask(overrides: Partial<TaskRecord> & { id: string; status: TaskStatus }): TaskRecord {
   return {
@@ -53,7 +47,7 @@ function createWorkflowTask(): TaskRecord {
 async function renderDrawer(
   props: Partial<Parameters<typeof TaskDrawer>[0]> = {},
 ): Promise<string> {
-  testSetup = await testRender(
+  const setup = await testRender(
     <TaskDrawer
       activeTasks={[]}
       recentTasks={[]}
@@ -73,12 +67,14 @@ async function renderDrawer(
     { width: 130, height: 40 },
   )
 
-  const setup = testSetup
-  // act() keeps the drawer's mount-time state updates inside the render pass.
-  await act(async () => {
-    await setup.renderOnce()
-  })
-  return setup.captureCharFrame()
+  try {
+    await act(async () => {
+      await setup.renderOnce()
+    })
+    return setup.captureCharFrame()
+  } finally {
+    setup.renderer.destroy()
+  }
 }
 
 test('renders the panel frame, live counters, filter tabs, and footer verbs', async () => {
@@ -227,22 +223,24 @@ test('shell rows show the command instead of repeating the kind and status', asy
   expect(frame).not.toContain('Running shell command')
 })
 
-test('shell rows keep a summary that carries real detail', async () => {
-  const frame = await renderDrawer({
-    recentTasks: [
-      createTask({
-        id: 's9',
-        status: 'failed',
-        kind: 'shell',
-        title: 'Shell · bun test src/repl',
-        startedAt: '2026-08-04T12:00:00.000Z',
-        finishedAt: '2026-08-04T12:00:03.000Z',
-        progressSummary: 'Shell command failed with 2',
-        error: 'Shell exited with code 2',
-      }),
-    ],
+test('shows a failed shell in recent tasks with its error and no kill action', async () => {
+  const task = createTask({
+    id: 's9',
+    status: 'failed',
+    kind: 'shell',
+    title: 'Shell · bun test src/repl',
+    startedAt: '2026-08-04T12:00:00.000Z',
+    finishedAt: '2026-08-04T12:00:03.000Z',
+    progressSummary: 'Shell command failed with 2',
+    error: 'Shell exited with code 2',
   })
 
+  const frame = await renderDrawer(splitTaskLists([task]))
+  expect(frame).toContain('0 running')
+  expect(frame).toContain('1 failed')
+  expect(frame).toContain('RECENT')
+  expect(frame).toContain('FAILED')
+  expect(frame).not.toContain('kill task')
   expect(frame).toContain('bun test src/repl')
   expect(frame).toContain('Shell exited with code 2')
 })

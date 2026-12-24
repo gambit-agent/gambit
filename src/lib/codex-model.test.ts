@@ -3,6 +3,7 @@ import { streamText, type Warning } from 'ai'
 import type { LanguageModelV4CallOptions, LanguageModelV4StreamPart } from '@ai-sdk/provider'
 
 import { buildRequestBody, createCodexLanguageModel, filterResponseHeaders } from './codex-model'
+import { consumeModelStream } from './streaming/stream-model-turn'
 
 const baseOptions: LanguageModelV4CallOptions = {
   prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
@@ -84,6 +85,53 @@ test('the AI SDK streams Codex without specification compatibility warnings', as
     expect(await result.finishReason).toBe('stop')
     expect((await result.usage).totalTokens).toBe(14)
     expect(warnings).toEqual([])
+  })
+})
+
+test('preserves summary paragraphs and fills missing text without repeating streamed content', async () => {
+  const item = {
+    type: 'reasoning', id: 'rs_1',
+    summary: [
+      { type: 'summary_text', text: '**Branch check**' },
+      { type: 'summary_text', text: 'The default branch is main.' },
+      { type: 'summary_text', text: 'One commit is pending.' },
+    ],
+  }
+  const events = [
+    { type: 'response.reasoning_summary_text.delta', item_id: item.id, summary_index: 0, delta: '**Branch' },
+    { type: 'response.reasoning_summary_text.done', item_id: item.id, summary_index: 0, text: '**Branch check**' },
+    { type: 'response.reasoning_summary_part.done', item_id: item.id, summary_index: 1, part: item.summary[1] },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.output_text.delta', delta: 'Ready.' },
+    { type: 'response.completed', response: {
+      output: [item], usage: { input_tokens: 9, output_tokens: 130, output_tokens_details: { reasoning_tokens: 123 } },
+    } },
+  ]
+  await withMockedFetch(sseBody(events), async () => {
+    const result = streamText({ model: makeModel(), prompt: 'status' })
+    let summary = ''
+    const counts: Array<number | undefined> = []
+    await consumeModelStream({
+      stream: result.fullStream,
+      handlers: {
+        onReasoningDelta: async text => { summary += text },
+        onStepFinish: count => { counts.push(count) },
+      },
+    })
+    expect(counts).toEqual([123])
+    expect(summary).toBe(item.summary.map(part => part.text).join('\n\n'))
+    expect(await result.text).toBe('Ready.')
+  })
+})
+
+test('a completion-only response contributes only its public summary fields', async () => {
+  const output = [
+    { type: 'reasoning', id: 'a', encrypted_content: 'ignored', summary: [{ type: 'summary_text', text: 'First.' }] },
+    { type: 'reasoning', id: 'b', summary: [{ type: 'summary_text', text: 'Second.' }] },
+  ]
+  await withMockedFetch(sseBody([{ type: 'response.completed', response: { output } }]), async () => {
+    const result = await makeModel().doGenerate(baseOptions)
+    expect(result.content).toEqual([{ type: 'reasoning', text: 'First.\n\nSecond.' }])
   })
 })
 

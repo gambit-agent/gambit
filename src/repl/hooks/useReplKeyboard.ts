@@ -184,6 +184,11 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
           return
         }
 
+        if (options.questionSnapshot.activeRequest && !options.permissionSnapshot.activeRequest) {
+          if (options.questionController.handleKey(key)) consumeKey(key)
+          return
+        }
+
         // The plan review overlay owns the scroll keys while it is up, so a long
         // plan can be read end to end before answering Y/N. Everything else
         // falls through to the permission branch below.
@@ -282,11 +287,6 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
             options.setPermissionExplainOpen((prev) => !prev)
             return
           }
-          return
-        }
-
-        if (options.questionSnapshot.activeRequest) {
-          options.questionController.handleKey(key)
           return
         }
 

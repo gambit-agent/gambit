@@ -35,6 +35,41 @@ test('records reasoning timing metadata on streamed assistant messages', async (
   expect(message?.metadata?.reasoningDurationMs).toBeGreaterThanOrEqual(0)
 })
 
+test('tool boundaries finish the current summary and start a fresh timing window', async () => {
+  const store = createConversationStore({ rootPath: tempRoot })
+  const builder = new AssistantMessageBuilder(store, true)
+  await builder.appendReasoning('First summary')
+  await builder.startNextSegment()
+  expect(store.getSnapshot().messages[0]?.metadata?.reasoningFinishedAt).toBeString()
+  await builder.appendText('A separate message.')
+  await builder.startNextSegment()
+  expect(store.getSnapshot().messages[1]?.metadata?.reasoningStartedAt).toBeUndefined()
+  await builder.appendReasoning('Second summary')
+  const active = store.getSnapshot().messages[2]?.metadata
+  expect(active?.reasoningText).toBe('Second summary')
+  expect(active?.reasoningFinishedAt).toBeUndefined()
+})
+
+test('persists reasoning counts once per step for parallel tools and the final answer', async () => {
+  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'summary-counts' })
+  await store.initialize()
+  const builder = new AssistantMessageBuilder(store, true)
+  await builder.appendReasoning('First summary')
+  await builder.startNextSegment()
+  await builder.startNextSegment()
+  builder.finishStep(124)
+  await builder.appendText('No summary here.')
+  await builder.startNextSegment()
+  builder.finishStep(65)
+  await builder.appendReasoning('Last summary')
+  await builder.appendText('Done.')
+  builder.finishStep(208)
+  await builder.finish('Done.')
+  await store.persistMessages(store.getSnapshot().messages)
+  await store.openConversation('summary-counts')
+  expect(store.getSnapshot().messages.map(message => message.metadata?.reasoningTokens)).toEqual([124, undefined, 208])
+})
+
 test('flushes at the character and time thresholds and preserves the final text', async () => {
   const clock = spyOn(Date, 'now').mockReturnValue(1_000)
   try {
