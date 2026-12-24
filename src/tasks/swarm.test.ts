@@ -1,9 +1,25 @@
-import { expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { fakeAgentRunner } from '../tools/test-fixtures'
 import { createAgentToolMap } from '../tools'
 import { AgentTaskRunner } from './agent-task-runner'
 import { TaskRuntime } from './task-runtime'
+
+let root = ''
+
+beforeEach(async () => {
+  root = await mkdtemp(path.join(os.tmpdir(), 'gambit-tasks-swarm-'))
+  setUserGambitDirectoryForTesting(root)
+})
+
+afterEach(async () => {
+  setUserGambitDirectoryForTesting(null)
+  await rm(root, { recursive: true, force: true })
+})
 
 test('background batches return ordered IDs, enforce concurrency and cancel queued work', async () => {
   const taskRuntime = new TaskRuntime()

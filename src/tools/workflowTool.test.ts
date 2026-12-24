@@ -5,6 +5,7 @@ import path from 'node:path'
 import type { ToolSet } from 'ai'
 
 import { maxDelegationDepth, setWorkspaceRootForTesting, workspaceRoot } from '../config'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import type { RunAgentTaskInput } from '../tasks/agent-task-runner'
 import { readTaskOutput } from '../tasks/task-output'
 import { TaskRuntime } from '../tasks/task-runtime'
@@ -151,6 +152,7 @@ test('workflow tool publishes workflow task state for the TUI', async () => {
   const previousRoot = workspaceRoot
   const root = await mkdtemp(path.join(os.tmpdir(), 'gambit-workflow-task-'))
   setWorkspaceRootForTesting(root)
+  setUserGambitDirectoryForTesting(root)
 
   try {
     const taskRuntime = new TaskRuntime()
@@ -199,6 +201,7 @@ return { value }
     })
     expect(await readTaskOutput(workflowTask!.id)).toContain('Workflow task_dashboard completed')
   } finally {
+    setUserGambitDirectoryForTesting(null)
     setWorkspaceRootForTesting(previousRoot)
     await rm(root, { recursive: true, force: true })
   }

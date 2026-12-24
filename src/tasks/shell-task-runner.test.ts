@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { setWorkspaceRootForTesting, workspaceRoot as originalWorkspaceRoot } from '../config'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS, ShellTaskRunner } from './shell-task-runner'
 import { TaskRuntime } from './task-runtime'
 
@@ -62,10 +63,12 @@ describe('shell task runner', () => {
   beforeEach(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), 'gambit-shell-runner-'))
     setWorkspaceRootForTesting(root)
+    setUserGambitDirectoryForTesting(root)
     runtime = new TaskRuntime()
   })
 
   afterEach(async () => {
+    setUserGambitDirectoryForTesting(null)
     setWorkspaceRootForTesting(originalWorkspaceRoot)
     await rm(root, { recursive: true, force: true })
   })
