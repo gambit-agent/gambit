@@ -147,15 +147,15 @@ jobs:
           - name: linux-arm64
             os: ubuntu-24.04-arm
             targets: linux-arm64 linux-arm64-musl
-          # Each darwin target needs its own arch runner: @opentui/core only
-          # ships a native package for the host arch, so bun install cannot
-          # provide the other darwin native binary for cross-compilation.
-          - name: darwin-x64
+          # Both darwin targets build on the intel runner. bun cross-compiles
+          # bun-darwin-arm64, but @opentui/core only installs a native package
+          # for the host arch, so the arm64 one is fetched explicitly below.
+          # This keeps the capacity-constrained macOS arm64 runner pool out of
+          # the matrix (jobs there can be cancelled before they start).
+          - name: darwin
             os: macos-15-intel
-            targets: darwin-x64
-          - name: darwin-arm64
-            os: macos-15
-            targets: darwin-arm64
+            targets: darwin-x64 darwin-arm64
+            cross: core-darwin-arm64
           - name: windows-x64
             os: windows-latest
             targets: windows-x64
@@ -185,6 +185,22 @@ jobs:
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
           " "${{ needs.test.outputs.version }}"
 
+      - name: Fetch cross-compile native packages
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./node_modules/@opentui/core/package.json').version")"
+          for pkg in ${{ matrix.cross }}; do
+            dir="node_modules/@opentui/$pkg"
+            [ -d "$dir" ] && continue
+            echo "Fetching @opentui/$pkg@$version for cross-compilation..."
+            npm pack "@opentui/$pkg@$version" >/dev/null
+            mkdir -p "$dir"
+            tar -xzf "opentui-$pkg-$version.tgz" -C "$dir" --strip-components=1
+            rm -f "opentui-$pkg-$version.tgz"
+          done
+
       - name: Build binaries
         shell: bash
         run: |
@@ -212,73 +228,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # The hosted macOS arm64 pool is capacity-constrained and a job there can be
-  # cancelled before it ever starts. This second attempt only runs when the
-  # build job failed, and the release job below verifies every binary exists
-  # before it mutates the branch or tag.
-  build-darwin-arm64-retry:
-    name: Build darwin-arm64 (retry)
-    needs:
-      - test
-      - build
-    if: needs.build.result == 'failure'
-    runs-on: macos-15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Apply release version
-        if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
-        shell: bash
-        run: |
-          node -e "
-            const fs = require('node:fs');
-            const version = process.argv[1];
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            pkg.version = version;
-            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
-          " "${{ needs.test.outputs.version }}"
-
-      - name: Build binaries
-        shell: bash
-        run: |
-          mkdir -p dist
-          NODE_ENV=production bun build \
-            --compile \
-            --minify \
-            --target="bun-darwin-arm64" \
-            src/gambit.tsx \
-            --outfile "dist/gambit-darwin-arm64"
-          ls -la dist
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gambit-darwin-arm64-retry
-          path: dist/gambit-darwin-arm64
-          if-no-files-found: error
-          retention-days: 14
-
   release:
     name: Release
     needs:
       - test
       - build
-      - build-darwin-arm64-retry
-    if: >-
-      always() &&
-      needs.test.result == 'success' &&
-      (needs.build.result == 'success' || needs.build-darwin-arm64-retry.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
