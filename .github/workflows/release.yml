@@ -147,12 +147,15 @@ jobs:
           - name: linux-arm64
             os: ubuntu-24.04-arm
             targets: linux-arm64 linux-arm64-musl
-          # Both darwin targets build on the intel runner: bun cross-compiles
-          # --target=bun-darwin-arm64, and the hosted macOS arm64 pool is
-          # capacity-constrained (jobs there can time out before starting).
-          - name: darwin
+          # Each darwin target needs its own arch runner: @opentui/core only
+          # ships a native package for the host arch, so bun install cannot
+          # provide the other darwin native binary for cross-compilation.
+          - name: darwin-x64
             os: macos-15-intel
-            targets: darwin-x64 darwin-arm64
+            targets: darwin-x64
+          - name: darwin-arm64
+            os: macos-15
+            targets: darwin-arm64
           - name: windows-x64
             os: windows-latest
             targets: windows-x64
@@ -209,11 +212,73 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The hosted macOS arm64 pool is capacity-constrained and a job there can be
+  # cancelled before it ever starts. This second attempt only runs when the
+  # build job failed, and the release job below verifies every binary exists
+  # before it mutates the branch or tag.
+  build-darwin-arm64-retry:
+    name: Build darwin-arm64 (retry)
+    needs:
+      - test
+      - build
+    if: needs.build.result == 'failure'
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Apply release version
+        if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const version = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = version;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
+          " "${{ needs.test.outputs.version }}"
+
+      - name: Build binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          NODE_ENV=production bun build \
+            --compile \
+            --minify \
+            --target="bun-darwin-arm64" \
+            src/gambit.tsx \
+            --outfile "dist/gambit-darwin-arm64"
+          ls -la dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gambit-darwin-arm64-retry
+          path: dist/gambit-darwin-arm64
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Release
     needs:
       - test
       - build
+      - build-darwin-arm64-retry
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      (needs.build.result == 'success' || needs.build-darwin-arm64-retry.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -221,6 +286,29 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
           fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect binaries
+        run: |
+          mkdir -p dist
+          find artifacts -type f -name 'gambit-*' -exec cp -v {} dist/ \;
+          ls -la dist
+
+      - name: Verify all binaries were built
+        run: |
+          expected="gambit-linux-x64 gambit-linux-x64-musl gambit-linux-arm64 gambit-linux-arm64-musl gambit-darwin-x64 gambit-darwin-arm64 gambit-windows-x64.exe"
+          missing=""
+          for bin in $expected; do
+            [ -f "dist/$bin" ] || missing="$missing $bin"
+          done
+          if [ -n "$missing" ]; then
+            echo "Missing release binaries:$missing" >&2
+            exit 1
+          fi
 
       - name: Commit version bump and push tag
         if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
@@ -268,17 +356,6 @@ jobs:
 
           echo "Failed to push the release commit to $branch." >&2
           exit 1
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Collect binaries
-        run: |
-          mkdir -p dist
-          find artifacts -type f -name 'gambit-*' -exec cp -v {} dist/ \;
-          ls -la dist
 
       - name: Generate manifest.json
         run: |
