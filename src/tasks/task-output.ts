@@ -38,6 +38,10 @@ export async function readTaskOutputTailResult(
   fileName?: string,
 ): Promise<TaskOutputTailResult> {
   const outputPath = await resolveTaskOutputPath(taskId, fileName)
+  return readOutputFileTail(outputPath, maxBytes)
+}
+
+export async function readOutputFileTail(outputPath: string, maxBytes: number): Promise<TaskOutputTailResult> {
   const file = Bun.file(outputPath)
   if (!(await file.exists())) {
     return { text: '', truncated: false }

@@ -11,6 +11,8 @@ import {
   formatTaskElapsed,
   getStatusGlyph,
   getTaskElapsedMs,
+  getTaskRowSummary,
+  getTaskRowTitle,
   getWorkflowSnapshot,
   isCancellableTask,
   matchesActivityFilter,
@@ -18,6 +20,7 @@ import {
   renderProgressBar,
   spinnerFrames,
   splitTaskLists,
+  stripShellPrelude,
   summarizeWorkflowPhases,
 } from './task-activity-model'
 
@@ -341,4 +344,91 @@ test('parseTranscriptEntry drops system entries and falls back for unknown types
 
 test('parseTranscriptEntry names the tool unknown when the entry omits it', () => {
   expect(parseTranscriptEntry({ type: 'tool-call', input: 'x' })?.label).toBe('unknown')
+})
+
+test('stripShellPrelude drops the env wrapper so the real command survives truncation', () => {
+  expect(
+    stripShellPrelude('{ export PATH="$HOME/.bun/bin:$PATH"; ./gambit-tmp/biome check src; }'),
+  ).toBe('./gambit-tmp/biome check src')
+  expect(stripShellPrelude('export A=1; export B=2; bun test src/repl')).toBe('bun test src/repl')
+  expect(stripShellPrelude('cd packages/api; bun run build')).toBe('bun run build')
+  expect(stripShellPrelude('set -e; bun run tsc --noEmit')).toBe('bun run tsc --noEmit')
+})
+
+test('stripShellPrelude leaves ordinary commands and quoted semicolons alone', () => {
+  expect(stripShellPrelude('git status --short')).toBe('git status --short')
+  // The semicolon lives inside the quotes, so cutting there would mangle the command.
+  expect(stripShellPrelude('export GREETING="a; b" echo hi')).toBe('export GREETING="a; b" echo hi')
+})
+
+test('stripShellPrelude keeps a trailing brace that never opened a group', () => {
+  // The `; }` strip belongs to the `{ ...; }` wrapper only; applying it to
+  // every command truncates any that legitimately ends in a brace.
+  expect(stripShellPrelude('echo ${HOME}')).toBe('echo ${HOME}')
+  expect(stripShellPrelude('cd src; jq "{name}" package.json')).toBe('jq "{name}" package.json')
+})
+
+test('stripShellPrelude falls back to the original when nothing but prelude is left', () => {
+  expect(stripShellPrelude('export PATH=/usr/bin;')).toBe('export PATH=/usr/bin;')
+})
+
+test('getTaskRowTitle drops the kind prefix the row already renders as a column', () => {
+  const task = createTask({
+    id: 's1',
+    status: 'completed',
+    kind: 'shell',
+    title: 'Shell · { export PATH="$HOME/.bun/bin:$PATH"; bun test src/repl; }',
+  })
+
+  expect(getTaskRowTitle(task)).toBe('bun test src/repl')
+})
+
+test('getTaskRowTitle leaves non-shell titles untouched', () => {
+  const task = createTask({ id: 'a1', status: 'running', title: 'refactor the auth module' })
+
+  expect(getTaskRowTitle(task)).toBe('refactor the auth module')
+})
+
+test('getTaskRowSummary drops summaries that only restate the kind and status', () => {
+  const running = createTask({
+    id: 's2',
+    status: 'running',
+    kind: 'shell',
+    progressSummary: 'Running shell command',
+  })
+  const done = createTask({
+    id: 's3',
+    status: 'completed',
+    kind: 'shell',
+    progressSummary: 'Shell command completed',
+  })
+
+  expect(getTaskRowSummary(running)).toBeNull()
+  expect(getTaskRowSummary(done)).toBeNull()
+})
+
+test('getTaskRowSummary keeps summaries that carry detail, and prefers the error', () => {
+  const failed = createTask({
+    id: 's4',
+    status: 'failed',
+    kind: 'shell',
+    progressSummary: 'Shell command failed with 2',
+  })
+  const timedOut = createTask({
+    id: 's5',
+    status: 'failed',
+    kind: 'shell',
+    progressSummary: 'Shell command timed out after 30s',
+  })
+  const errored = createTask({
+    id: 's6',
+    status: 'failed',
+    kind: 'shell',
+    progressSummary: 'Shell command completed',
+    error: 'Shell exited with code 2',
+  })
+
+  expect(getTaskRowSummary(failed)).toBe('Shell command failed with 2')
+  expect(getTaskRowSummary(timedOut)).toBe('Shell command timed out after 30s')
+  expect(getTaskRowSummary(errored)).toBe('Shell exited with code 2')
 })

@@ -5,6 +5,7 @@
 
 import { DEFAULT_MODEL_CONTEXT_LENGTH, MODEL_METADATA_TIMEOUT_MS } from '../config'
 import { isCodexModel, normalizeCodexModelId } from './codex-auth'
+import { getEnv } from './env'
 
 interface ModelInfo {
   id: string
@@ -59,10 +60,7 @@ function isLmStudioModel(modelId: string): boolean {
  * configurable via the GAMBIT_LMSTUDIO_CONTEXT_LENGTH environment variable.
  */
 function getLmStudioContextLength(): number {
-  const configured = Number.parseInt(
-    (typeof Bun !== 'undefined' ? Bun.env : process.env).GAMBIT_LMSTUDIO_CONTEXT_LENGTH ?? '',
-    10,
-  )
+  const configured = Number.parseInt(getEnv('GAMBIT_LMSTUDIO_CONTEXT_LENGTH') ?? '', 10)
   if (Number.isFinite(configured) && configured > 0) {
     return configured
   }
@@ -139,8 +137,11 @@ async function fetchAllModels(apiKey: string): Promise<void> {
       }
 
       allModelsFetched = true
-    } catch {
-      // Silently fail — we'll use fallback
+    } catch (error) {
+      // Offline or unreachable catalog: fall through to the static family
+      // table so locally-known models still get a sane context length.
+      // Debug-level only — this fires on every offline turn.
+      console.debug('OpenRouter model catalog unreachable; using static context lengths.', error instanceof Error ? error.message : String(error))
     } finally {
       allModelsFetchPromise = null
     }

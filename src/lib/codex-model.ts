@@ -350,12 +350,19 @@ async function* parseSSE(response: Response): AsyncGenerator<ResponsesEvent> {
       }
     }
   } finally {
+    // Stream teardown is best-effort: cancel/releaseLock can throw when the
+    // stream already closed or errored. Log at debug so teardown bugs stay
+    // visible without masking the original stream error.
     try {
       await reader.cancel()
-    } catch {}
+    } catch (error) {
+      console.debug('Codex SSE reader.cancel() failed (non-fatal):', error instanceof Error ? error.message : String(error))
+    }
     try {
       reader.releaseLock()
-    } catch {}
+    } catch (error) {
+      console.debug('Codex SSE reader.releaseLock() failed (non-fatal):', error instanceof Error ? error.message : String(error))
+    }
   }
 }
 

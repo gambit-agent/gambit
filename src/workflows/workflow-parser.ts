@@ -3,6 +3,7 @@ import { parse } from 'acorn'
 
 import type { WorkflowMeta, WorkflowMetaPhase } from './workflow-types'
 
+// biome-ignore lint/suspicious/noExplicitAny: acorn AST nodes carry arbitrary fields accessed during validation.
 type AnyNode = Node & { [key: string]: any; start: number; end: number }
 
 const NONDETERMINISM_ERROR =

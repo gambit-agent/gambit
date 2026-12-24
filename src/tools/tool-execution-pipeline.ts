@@ -5,7 +5,7 @@ import { MAX_INLINE_TOOL_RESULT_CHARS, workspaceRoot as defaultWorkspaceRoot } f
 import { generateId } from '../lib/id'
 import { getUserGambitDirectory } from '../session/user-data-paths'
 import { PermissionPolicy } from '../permissions/permission-policy'
-import type { AnyToolDefinition, ToolCapability, ToolDefinition, ToolEventRecord, ToolExecutionContext } from './tool-types'
+import type { AnyToolDefinition, ToolCapability, ToolEventRecord, ToolExecutionContext } from './tool-types'
 import type { ToolRegistry } from './tool-registry'
 
 export interface ToolExecutionResult<Output = unknown> {
@@ -83,11 +83,16 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     }
 
     try {
+      context.signal?.throwIfAborted()
       await this.evaluatePermission(state, context)
+      context.signal?.throwIfAborted()
       const executionContext = this.createExecutionContext(context, state.toolCallId)
       this.assertCapabilities(state.definition, executionContext)
 
-      const output = await state.definition.execute(state.parsedInput, executionContext)
+      // Heterogeneous-registry boundary: the parsed input was validated by
+      // the definition's own zod schema above, so the schema-typed execute
+      // parameter is satisfied; `never` avoids an `any` cast at the call site.
+      const output = await state.definition.execute(state.parsedInput as never, executionContext)
       const normalized = await this.normalizeOutput(
         state.definition,
         output,
@@ -202,6 +207,17 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
   ): ToolExecutionContext {
     return {
       workspaceRoot: context.workspaceRoot ?? this.workspaceRoot,
+      callTool: async (name, input, signal) => {
+        const visible = context.agentExecutionOptions?.toolIds
+        const target = this.registry.get(name)
+        if (!target || target.hiddenFromModel || (visible && !visible.includes(name))) {
+          throw new Error(`Tool unavailable in this context: ${name}`)
+        }
+        const result = await this.run(name, input, {
+          ...context, signal: signal ?? context.signal, toolCallId: generateId(),
+        })
+        return result.output
+      },
       toolCallId,
       signal: context.signal,
       cwd: context.cwd ?? this.workspaceRoot,
@@ -228,12 +244,17 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
   }
 
   private async normalizeOutput<Output>(
-    definition: ToolDefinition<any, Output>,
+    definition: AnyToolDefinition,
     output: Output,
     input: unknown,
     toolCallId: string,
     context: Partial<ToolExecutionContext>,
   ): Promise<{ output: Output | string; summary: string; artifactPath?: string }> {
+    // AnyToolDefinition (heterogeneous registry boundary, see tool-types.ts).
+    // Narrow the definition-specific callbacks through unknown to avoid `any`:
+    const summarize = definition.summarize as
+      | ((result: Output, context: { input: unknown; artifactPath?: string }) => string)
+      | undefined
     const shouldPersistLargeResult = definition.shouldPersistLargeResult ?? true
     const maxInlineResultChars = definition.maxInlineResultChars ?? this.maxInlineResultChars
 
@@ -253,19 +274,19 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     if (!shouldPersistLargeResult || serialized.length <= maxInlineResultChars) {
       return {
         output,
-        summary: definition.summarize ? definition.summarize(output, { input }) : serialized,
+        summary: summarize ? summarize(output, { input }) : serialized,
       }
     }
 
     const artifactPath = await this.writeArtifact(toolCallId, serialized, context.outputDirectory ?? this.outputDirectory)
-    const summary = definition.summarize
-      ? definition.summarize(output, { input, artifactPath })
+    const summary = summarize
+      ? summarize(output, { input, artifactPath })
       : `Stored large tool result in ${artifactPath}.`
     return { output, summary, artifactPath }
   }
 
   private async normalizeStringOutput(options: {
-    definition: ToolDefinition<any, any>
+    definition: AnyToolDefinition
     output: string
     input: unknown
     toolCallId: string
@@ -275,16 +296,20 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
   }): Promise<{ output: string; summary: string; artifactPath?: string }> {
     const { definition, output, input, toolCallId, shouldPersistLargeResult, maxInlineResultChars, outputDirectory } =
       options
+    // Same boundary narrowing as normalizeOutput above.
+    const summarize = definition.summarize as
+      | ((result: unknown, context: { input: unknown; artifactPath?: string }) => string)
+      | undefined
     if (!shouldPersistLargeResult || output.length <= maxInlineResultChars) {
       return {
         output,
-        summary: definition.summarize ? definition.summarize(output, { input }) : output,
+        summary: summarize ? summarize(output, { input }) : output,
       }
     }
 
     const artifactPath = await this.writeArtifact(toolCallId, output, outputDirectory)
-    const summary = definition.summarize
-      ? definition.summarize(output, { input, artifactPath })
+    const summary = summarize
+      ? summarize(output, { input, artifactPath })
       : `Stored large tool result in ${artifactPath}.`
     return { output, summary, artifactPath }
   }

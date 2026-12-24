@@ -1,34 +1,23 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { setWorkspaceRootForTesting, workspaceRoot as currentWorkspaceRoot } from "../config";
+import { setupTempWorkspace, type TempWorkspace } from "../lib/test-workspace";
 
+let workspace: TempWorkspace;
 let workspaceDir: string;
 let patchTool: (params: { path?: string; patch: string }) => Promise<string>;
-let originalWorkspaceRootEnv: string | undefined;
-let originalWorkspaceRootValue: string;
 
 beforeAll(async () => {
-  workspaceDir = await mkdtemp(path.join(tmpdir(), "gambit-patch-tool-"));
-  originalWorkspaceRootEnv = process.env.WORKSPACE_ROOT;
-  originalWorkspaceRootValue = currentWorkspaceRoot;
-  process.env.WORKSPACE_ROOT = workspaceDir;
-  setWorkspaceRootForTesting(workspaceDir);
+  workspace = await setupTempWorkspace("gambit-patch-tool-");
+  workspaceDir = workspace.dir;
   const toolsModule = await import("./index");
   const agentTools = await toolsModule.createAgentToolMap({ workspaceRoot: workspaceDir, includeMCPTools: false });
-  patchTool = async (params) => String(await agentTools.patchFile.execute(params as any));
+  patchTool = async (params) => String(await agentTools.patchFile.execute(params));
 });
 
 afterAll(async () => {
-  await rm(workspaceDir, { recursive: true, force: true });
-  if (originalWorkspaceRootEnv === undefined) {
-    delete process.env.WORKSPACE_ROOT;
-  } else {
-    process.env.WORKSPACE_ROOT = originalWorkspaceRootEnv;
-  }
-  setWorkspaceRootForTesting(originalWorkspaceRootValue);
+  await workspace.cleanup();
 });
 
 test("patch tool deletes files when diff targets /dev/null", async () => {

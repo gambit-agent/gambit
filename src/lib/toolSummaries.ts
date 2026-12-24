@@ -498,6 +498,10 @@ export function summarizeToolCompletion(
   }
 
   if (toolName === 'runAgents') {
+    const args = asRecord(input)
+    if (args?.background && Array.isArray(args.agents)) {
+      return { headline: `Submitted ${args.agents.length} background agents`, detail: 'Ctrl+B for progress' }
+    }
     return withArtifactNote(summarizeSpawnAgent(input, output), options.artifactPath)
   }
 

@@ -16,7 +16,6 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<'default' | 'explorer' | 'worker'
       'read',
       'glob',
       'grep',
-      'slashCommand',
       'readTaskOutput',
       'listTasks',
       'getTaskStatus',

@@ -343,7 +343,7 @@ export function useModelPicker({
   const [providerOptions, setProviderOptions] = useState<ModelProviderOption[]>([])
   const [providerFetchState, setProviderFetchState] = useState<ModelFetchState>("idle")
   const [providerFetchError, setProviderFetchError] = useState<string | null>(null)
-  const [providerFetchNonce, setProviderFetchNonce] = useState(0)
+  const [providerFetchNonce] = useState(0)
   const [pendingModel, setPendingModel] = useState<ModelListItem | null>(null)
   const [selectedProviderIndex, setSelectedProviderIndex] = useState(0)
   const [selectedIndex, setSelectedIndex] = useState(0)

@@ -8,6 +8,11 @@ import { DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS, ShellTaskRunner } from './shell-ta
 import { TaskRuntime } from './task-runtime'
 
 function isProcessAlive(pid: number): boolean {
+  if (process.platform === 'win32') {
+    const result = Bun.spawnSync(['tasklist', '/fi', 'PID eq ' + pid, '/fo', 'csv', '/nh'])
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+    return result.stdout.toString().includes('","' + pid + '","')
+  }
   try {
     process.kill(pid, 0)
     return true
@@ -16,7 +21,7 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function waitForProcessDeath(pid: number, timeoutMs: number): Promise<boolean> {
+async function waitForProcessDeath(pid: number, timeoutMs = 5_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
@@ -43,17 +48,11 @@ async function waitForPidFile(filePath: string, timeoutMs: number): Promise<numb
   throw new Error(`pid file was not written: ${filePath}`)
 }
 
-function killProcessGroupSafely(pid: number): void {
-  try {
-    process.kill(-pid, 'SIGKILL')
-  } catch {
-    try {
-      process.kill(pid, 'SIGKILL')
-    } catch {
-      // Already gone.
-    }
-  }
-}
+// MSYS assigns a virtual PID. Use its native PID when checking liveness from Bun.
+const shellPid = process.platform === 'win32' ? '$(cat /proc/$$/winpid)' : '$$'
+const withGrandchild = process.platform === 'win32'
+  ? 'sleep 60 & echo "grandchild-pid:$(cat /proc/$!/winpid)"; wait'
+  : 'sleep 60 & echo "grandchild-pid:$!"; wait'
 
 describe('shell task runner', () => {
   let root = ''
@@ -91,7 +90,7 @@ describe('shell task runner', () => {
 
     // The grandchild `sleep` holds the stdout pipe open; without a group kill
     // the runner would hang until the grandchild exits on its own.
-    const result = await runner.run('sleep 60 & echo "grandchild-pid:$!"; wait', {
+    const result = await runner.run(withGrandchild, {
       background: false,
       timeoutMs: 500,
     })
@@ -114,7 +113,7 @@ describe('shell task runner', () => {
     setTimeout(() => controller.abort(), 300)
 
     const startedAt = Date.now()
-    const result = await runner.run('sleep 60 & echo "grandchild-pid:$!"; wait', {
+    const result = await runner.run(withGrandchild, {
       background: false,
       signal: controller.signal,
     })
@@ -162,7 +161,7 @@ describe('shell task runner', () => {
     const abortedController = new AbortController()
     abortedController.abort()
     const pidFileA = path.join(root, 'bg-pid-a')
-    const startedResult = await runner.run(`echo $$ > "${pidFileA}"; sleep 60`, {
+    const startedResult = await runner.run(`echo ${shellPid} > bg-pid-a; sleep 60`, {
       background: true,
       signal: abortedController.signal,
     })
@@ -173,7 +172,7 @@ describe('shell task runner', () => {
     // Aborting the signal after start must not kill a background task.
     const controller = new AbortController()
     const pidFileB = path.join(root, 'bg-pid-b')
-    await runner.run(`echo $$ > "${pidFileB}"; sleep 60`, {
+    const second = await runner.run(`echo ${shellPid} > bg-pid-b; sleep 60`, {
       background: true,
       signal: controller.signal,
     })
@@ -183,7 +182,8 @@ describe('shell task runner', () => {
     await new Promise((resolve) => setTimeout(resolve, 500))
     expect(isProcessAlive(pidB)).toBe(true)
 
-    killProcessGroupSafely(pidA)
-    killProcessGroupSafely(pidB)
+    await Promise.all([runtime.cancelTask(startedResult.task.id), runtime.cancelTask(second.task.id)])
+    expect(await waitForProcessDeath(pidA)).toBe(true)
+    expect(await waitForProcessDeath(pidB)).toBe(true)
   }, 30_000)
 })

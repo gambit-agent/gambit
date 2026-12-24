@@ -125,7 +125,7 @@ test('writes and reads an oauth provider credential', async () => {
   })
 })
 
-test('writes the user config with owner-only permissions', async () => {
+test.skipIf(process.platform === 'win32')('writes the user config with owner-only POSIX permissions', async () => {
   await writeProviderCredential('openai', { apiKey: 'sk-openai', baseURL: null }, configPath)
 
   const mode = (await stat(configPath)).mode & 0o777

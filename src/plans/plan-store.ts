@@ -61,8 +61,7 @@ function clearPlanSlug(sessionId: string): void {
 }
 
 export function getPlanFilePath(sessionId: string): string {
-  const slug = getPlanSlug(sessionId)
-  return path.join(getPlansDirectory(), `${slug}.md`)
+  return path.join(getPlansDirectory(), `${getPlanSlug(sessionId)}.md`)
 }
 
 async function ensurePlansDirectory(): Promise<void> {

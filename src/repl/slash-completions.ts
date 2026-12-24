@@ -39,6 +39,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'help', description: 'Show this help message.' },
   { name: 'clear', description: 'Start a fresh conversation.' },
   { name: 'goal', argumentHint: '[set|run|clear] <goal>', description: 'Manage or run the conversation goal.' },
+  { name: 'swarm', argumentHint: '<issue>', description: 'Investigate with three parallel explorers, then integrate and verify.' },
   { name: 'workflow', argumentHint: '[help|clear|stop|edit] <task>', description: 'Create, revise, clear, or stop guidance for dynamic workflows.' },
   { name: 'model', argumentHint: '[query]', description: 'Open the model picker.' },
   { name: 'connect', argumentHint: '[provider]', description: 'Connect OpenRouter, OpenAI, ChatGPT Plus/Pro, Anthropic, LM Studio, or Z.AI.' },

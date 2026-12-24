@@ -1,4 +1,4 @@
-import type { AnyToolDefinition, ToolDefinition } from '../tool-types'
+import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
 import { maxDelegationDepth as defaultMaxDelegationDepth } from '../../config'
 import { runAgentsSchema, spawnAgentSchema } from './schemas'
 import {
@@ -6,51 +6,54 @@ import {
   summarizeBuiltInToolCompletion,
 } from './utils'
 
+export function delegationContext(context: ToolExecutionContext) {
+  const options = context.agentExecutionOptions
+  if (!context.agentTaskRunner || !options) throw new Error('Agent task runner is not configured.')
+  const depth = options.delegationDepth ?? 0
+  const maxDepth = options.maxDelegationDepth ?? defaultMaxDelegationDepth
+  if (depth >= maxDepth) throw new Error(`Maximum delegation depth reached (${maxDepth}).`)
+  return {
+    runner: context.agentTaskRunner,
+    shared: {
+      apiKey: options.apiKey,
+      modelId: options.modelId,
+      reasoningEffort: options.reasoningEffort,
+      providerSlug: options.providerSlug,
+      baseSystemPrompt: options.baseSystemPrompt,
+      agentExecutionOptions: { ...options, delegationDepth: depth + 1, maxDelegationDepth: maxDepth },
+      sessionId: context.sessionId,
+    },
+  }
+}
+
 export function createAgentTools(): AnyToolDefinition[] {
   const runAgentsTool: ToolDefinition<typeof runAgentsSchema, string> = {
     id: 'runAgents',
     displayName: 'Run Agents',
     description:
-      'Run multiple delegated agents concurrently and wait for all results. Use for parallel research, review, or implementation when every result is needed before continuing.',
+      'Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, collect task IDs using waitForTasks and readTaskOutput.',
     inputSchema: runAgentsSchema,
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('runAgents', context.input, result, context.artifactPath),
-    execute: async ({ agents }, context) => {
-      if (!context.agentTaskRunner || !context.agentExecutionOptions) {
-        throw new Error('Agent task runner is not configured.')
-      }
-      const currentDepth = context.agentExecutionOptions.delegationDepth ?? 0
-      const maxDepth = context.agentExecutionOptions.maxDelegationDepth ?? defaultMaxDelegationDepth
-      if (currentDepth >= maxDepth) {
-        throw new Error(`Maximum delegation depth reached (${maxDepth}).`)
-      }
-
-      const result = await context.agentTaskRunner.runBatch({
+    execute: async ({ agents, background, concurrency }, context) => {
+      const { runner, shared } = delegationContext(context)
+      const result = await runner.runBatch({
+        ...shared, background, concurrency, signal: context.signal,
         agents: agents.map((agent) => ({
           role: agent.role,
           prompt: agent.prompt,
           title: agent.description ?? `Delegated ${agent.role} agent`,
         })),
-        apiKey: context.agentExecutionOptions.apiKey,
-        modelId: context.agentExecutionOptions.modelId,
-        reasoningEffort: context.agentExecutionOptions.reasoningEffort,
-        providerSlug: context.agentExecutionOptions.providerSlug,
-        baseSystemPrompt: context.agentExecutionOptions.baseSystemPrompt,
-        agentExecutionOptions: {
-          ...context.agentExecutionOptions,
-          delegationDepth: currentDepth + 1,
-          maxDelegationDepth: maxDepth,
-        },
-        signal: context.signal,
-        sessionId: context.sessionId,
       })
-
+      if (background) {
+        return JSON.stringify({ taskIds: result.tasks.map(({ task }) => task.id) })
+      }
       return formatAgentBatchResult(result)
     },
-    getPermissionRequest: ({ agents }) => ({
+    getPermissionRequest: ({ agents, background, concurrency }) => ({
       subject: `Run ${agents.length} delegated agent${agents.length === 1 ? '' : 's'} concurrently`,
-      metadata: { agents: agents.map(({ role, description }) => ({ role, description })) },
+      metadata: { background, concurrency, agents: agents.map(({ role, description }) => ({ role, description })) },
     }),
   }
 
@@ -64,32 +67,14 @@ export function createAgentTools(): AnyToolDefinition[] {
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('spawnAgent', context.input, result, context.artifactPath),
     execute: async ({ role, prompt, description, background }, context) => {
-      if (!context.agentTaskRunner || !context.agentExecutionOptions) {
-        throw new Error('Agent task runner is not configured.')
-      }
-      const currentDepth = context.agentExecutionOptions.delegationDepth ?? 0
-      const maxDepth = context.agentExecutionOptions.maxDelegationDepth ?? defaultMaxDelegationDepth
-      if (currentDepth >= maxDepth) {
-        throw new Error(`Maximum delegation depth reached (${maxDepth}).`)
-      }
-
-      const result = await context.agentTaskRunner.run({
+      const { runner, shared } = delegationContext(context)
+      const result = await runner.run({
+        ...shared,
         role,
         prompt,
         title: description ?? `Delegated ${role} agent`,
         background: background ?? false,
-        apiKey: context.agentExecutionOptions.apiKey,
-        modelId: context.agentExecutionOptions.modelId,
-        reasoningEffort: context.agentExecutionOptions.reasoningEffort,
-        providerSlug: context.agentExecutionOptions.providerSlug,
-        baseSystemPrompt: context.agentExecutionOptions.baseSystemPrompt,
-        agentExecutionOptions: {
-          ...context.agentExecutionOptions,
-          delegationDepth: currentDepth + 1,
-          maxDelegationDepth: maxDepth,
-        },
         signal: context.signal,
-        sessionId: context.sessionId,
       })
 
       if (!result.output) {

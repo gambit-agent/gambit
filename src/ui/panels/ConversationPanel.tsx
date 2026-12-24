@@ -8,10 +8,12 @@ import { getRolePresentation, layout, theme } from '../theme'
 import { HoverClipboardBox } from '../components/HoverClipboardBox'
 import {
   formatToolMessagePresentation,
+  previewTokenFg,
   toolMessageRunningFrames,
   toolMessageRunningIntervalMs,
   type ToolMessagePresentation,
   type ToolMessagePresentationLine,
+  type DiffPreviewSegment,
 } from './tool-message-line'
 
 /**
@@ -342,6 +344,21 @@ function ToolNormalDetailLine({ text }: { text: string }) {
   )
 }
 
+/**
+ * Resolve a segment's foreground: syntax tokens map through the theme at
+ * render time, everything else inherits the line's diff color. Kept outside
+ * the component so snapshot tests can assert the split without rendering.
+ */
+export function resolvePreviewSegmentFg(
+  segment: DiffPreviewSegment,
+  lineFg: string,
+): string | undefined {
+  if (!segment.tokenKind) {
+    return undefined
+  }
+  return previewTokenFg(segment.tokenKind, theme) ?? lineFg
+}
+
 function ToolDetailLine({ line }: { line: ToolMessagePresentationLine }) {
   if (line.kind === 'normal') {
     return (
@@ -356,6 +373,23 @@ function ToolDetailLine({ line }: { line: ToolMessagePresentationLine }) {
   const backgroundColor = isAdded ? theme.successBg : isRemoved ? theme.errorBg : undefined
   const color = isAdded ? theme.diffAddedFg : isRemoved ? theme.diffRemovedFg : theme.statusFg
 
+  // Segmented rows render the line-number/marker prefix in diff fg and tint
+  // only code tokens; marker-only tint (no segments) keeps today's look.
+  const segments = line.segments
+  if (!segments || segments.length === 0) {
+    return (
+      <box width="100%" backgroundColor={backgroundColor}>
+        <text
+          selectable
+          fg={color}
+          attributes={line.kind === 'context' ? TextAttributes.DIM : undefined}
+        >
+          {line.text}
+        </text>
+      </box>
+    )
+  }
+
   return (
     <box width="100%" backgroundColor={backgroundColor}>
       <text
@@ -363,7 +397,14 @@ function ToolDetailLine({ line }: { line: ToolMessagePresentationLine }) {
         fg={color}
         attributes={line.kind === 'context' ? TextAttributes.DIM : undefined}
       >
-        {line.text}
+        {segments.map((segment, index) => {
+          const fg = resolvePreviewSegmentFg(segment, color)
+          return fg ? (
+            <span key={index} fg={fg}>{segment.text}</span>
+          ) : (
+            <span key={index}>{segment.text}</span>
+          )
+        })}
       </text>
     </box>
   )

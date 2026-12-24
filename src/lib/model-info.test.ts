@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'bun:test'
 
 import {
   getCompactionThreshold,
@@ -6,6 +6,7 @@ import {
   normalizeModelIdForLookup,
   resolveStaticContextLength,
 } from './model-info'
+import { withEnv } from './test-workspace'
 
 // All tests pass an empty API key so no OpenRouter fetch is attempted.
 const NO_KEY = ''
@@ -67,24 +68,16 @@ describe('getModelContextLength', () => {
   })
 
   describe('LM Studio models', () => {
-    const previous = Bun.env.GAMBIT_LMSTUDIO_CONTEXT_LENGTH
-
-    afterEach(() => {
-      if (previous === undefined) {
-        delete Bun.env.GAMBIT_LMSTUDIO_CONTEXT_LENGTH
-      } else {
-        Bun.env.GAMBIT_LMSTUDIO_CONTEXT_LENGTH = previous
-      }
-    })
-
     it('uses a conservative default', async () => {
-      delete Bun.env.GAMBIT_LMSTUDIO_CONTEXT_LENGTH
-      expect(await getModelContextLength('lmstudio:qwen3-8b', NO_KEY)).toBe(128_000)
+      await withEnv({ GAMBIT_LMSTUDIO_CONTEXT_LENGTH: undefined }, async () => {
+        expect(await getModelContextLength('lmstudio:qwen3-8b', NO_KEY)).toBe(128_000)
+      })
     })
 
     it('honors the GAMBIT_LMSTUDIO_CONTEXT_LENGTH override', async () => {
-      Bun.env.GAMBIT_LMSTUDIO_CONTEXT_LENGTH = '32768'
-      expect(await getModelContextLength('lmstudio:qwen3-8b', NO_KEY)).toBe(32_768)
+      await withEnv({ GAMBIT_LMSTUDIO_CONTEXT_LENGTH: '32768' }, async () => {
+        expect(await getModelContextLength('lmstudio:qwen3-8b', NO_KEY)).toBe(32_768)
+      })
     })
   })
 })

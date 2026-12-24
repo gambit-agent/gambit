@@ -1,5 +1,6 @@
 import vm from 'node:vm'
 
+import { createLimiter } from '../lib/concurrency'
 import type { AgentRole } from '../agents/agent-types'
 import { parseWorkflowScript } from './workflow-parser'
 import type {
@@ -17,6 +18,11 @@ interface RuntimeState {
   spent: number
 }
 
+const WORKFLOW_TOOLS = new Set([
+  'read', 'glob', 'grep', 'edit', 'write', 'patchFile', 'bash',
+  'listTasks', 'getTaskStatus', 'readTaskOutput', 'waitForTasks',
+])
+const MAX_TOOL_CALLS = 64
 const MAX_WORKFLOW_CONCURRENCY = 16
 const DEFAULT_WORKFLOW_EXECUTION_TIMEOUT_MS = 1000
 const AGENT_ROLES: readonly AgentRole[] = ['default', 'explorer', 'worker']
@@ -30,7 +36,21 @@ export async function runWorkflow<T = unknown>(
   const state: RuntimeState = { logs: [], phases: [], agentCount: 0, spent: 0 }
   const concurrency = normalizeConcurrency(options.concurrency)
   const limiter = createLimiter(concurrency)
-  const pendingAgentRuns = new Set<Promise<unknown>>()
+  let toolCount = 0
+  const controller = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal
+  const pending = new Set<Promise<unknown>>()
+  function schedule(work: () => Promise<unknown>) {
+    const run = limiter(async () => {
+      throwIfAborted()
+      if (budget.remaining() <= 0) throw new Error('workflow token budget exhausted')
+      return work()
+    }, signal)
+    pending.add(run)
+    const remove = () => pending.delete(run)
+    run.then(remove, remove)
+    return run
+  }
 
   const log = (message: unknown) => {
     const text = String(message)
@@ -54,23 +74,38 @@ export async function runWorkflow<T = unknown>(
   })
 
   const throwIfAborted = () => {
-    if (options.signal?.aborted) {
+    if (signal.aborted) {
       throw new Error('workflow aborted')
     }
   }
 
-  const agent = async (prompt: unknown, agentOptions: unknown = {}) => {
+  const callTool = (name: unknown, input: unknown) => {
+    const id = requireString(name, 'tool name')
+    if (!WORKFLOW_TOOLS.has(id) || !options.callTool) throw new Error(`Unavailable workflow tool: ${id}`)
+    if (toolCount >= MAX_TOOL_CALLS) throw new Error('Workflow tool call limit reached (64)')
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected tool input object')
+    // Take a value snapshot before queuing so later script mutations cannot change the request.
+    const args: unknown = JSON.parse(JSON.stringify(input))
+    const invoke = options.callTool
+    toolCount++
+    return schedule(async () => {
+      log(`Calling ${id}`)
+      const result = await invoke(id, args, signal)
+      throwIfAborted()
+      state.spent += estimateTokens(result)
+      return structuredClone(result)
+    })
+  }
+
+  const agent = (prompt: unknown, agentOptions: unknown = {}) => {
     throwIfAborted()
-    if (budget.total !== null && budget.remaining() <= 0) {
-      throw new Error('workflow token budget exhausted')
-    }
     const taskPrompt = requireString(prompt, 'agent prompt')
     const normalizedOptions = normalizeAgentOptions(agentOptions)
     const assignedPhase = normalizedOptions.phase ?? state.currentPhase
     const requestedLabel = normalizedOptions.label?.trim()
     const role = normalizeAgentRole(normalizedOptions)
 
-    const run = limiter(async () => {
+    return schedule(async () => {
       state.agentCount++
       const label = requestedLabel || defaultAgentLabel(assignedPhase, state.agentCount)
       options.onAgentStart?.({ label, phase: assignedPhase, prompt: taskPrompt })
@@ -83,14 +118,14 @@ export async function runWorkflow<T = unknown>(
           schema: normalizedOptions.schema,
           modelId: normalizedOptions.model,
           instructions: buildAgentInstructions(assignedPhase, normalizedOptions),
-          signal: options.signal,
+          signal,
         })
         throwIfAborted()
         state.spent += estimateTokens(result)
         options.onAgentEnd?.({ label, phase: assignedPhase, result })
         return result
       } catch (error) {
-        if (options.signal?.aborted) {
+        if (signal.aborted) {
           throw error
         }
         log(`agent ${label} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -98,13 +133,6 @@ export async function runWorkflow<T = unknown>(
         return null
       }
     })
-
-    pendingAgentRuns.add(run)
-    run.then(
-      () => pendingAgentRuns.delete(run),
-      () => pendingAgentRuns.delete(run),
-    )
-    return run
   }
 
   const parallel = async (thunks: Array<() => Promise<unknown>>) => {
@@ -120,7 +148,7 @@ export async function runWorkflow<T = unknown>(
         try {
           return await thunk()
         } catch (error) {
-          if (options.signal?.aborted) {
+          if (signal.aborted) {
             throw error
           }
           log(`parallel[${index}] failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -150,7 +178,7 @@ export async function runWorkflow<T = unknown>(
             value = await stage(value, item, index)
             throwIfAborted()
           } catch (error) {
-            if (options.signal?.aborted) {
+            if (signal.aborted) {
               throw error
             }
             log(`pipeline[${index}] failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -163,6 +191,7 @@ export async function runWorkflow<T = unknown>(
   }
 
   const context = createWorkflowContext({
+    callTool,
     agent,
     parallel,
     pipeline,
@@ -174,10 +203,18 @@ export async function runWorkflow<T = unknown>(
   })
 
   const wrapped = `(async () => {\n${body}\n})()`
-  const result = await new vm.Script(wrapped, { filename: `${meta.name || 'workflow'}.js` }).runInContext(context, {
-    timeout: options.executionTimeoutMs ?? DEFAULT_WORKFLOW_EXECUTION_TIMEOUT_MS,
-  })
-  await Promise.allSettled([...pendingAgentRuns])
+  let result: unknown
+  try {
+    result = await new vm.Script(wrapped, { filename: `${meta.name || 'workflow'}.js` }).runInContext(context, {
+      timeout: options.executionTimeoutMs ?? DEFAULT_WORKFLOW_EXECUTION_TIMEOUT_MS,
+    })
+  } catch (error) {
+    controller.abort()
+    throw error
+  } finally {
+    await Promise.allSettled([...pending])
+  }
+  throwIfAborted()
   assertStructuredCloneable(result, 'workflow result')
 
   return {
@@ -186,11 +223,13 @@ export async function runWorkflow<T = unknown>(
     logs: state.logs,
     phases: state.phases,
     agentCount: state.agentCount,
+    toolCount,
     durationMs: Date.now() - started,
   }
 }
 
 function createWorkflowContext(options: {
+  callTool: (name: unknown, input: unknown) => Promise<unknown>
   agent: (prompt: unknown, agentOptions?: unknown) => Promise<unknown>
   parallel: (thunks: Array<() => Promise<unknown>>) => Promise<unknown[]>
   pipeline: (items: unknown[], ...stages: Array<(prev: unknown, original: unknown, index: number) => unknown>) => Promise<unknown[]>
@@ -207,6 +246,7 @@ function createWorkflowContext(options: {
   const sandbox = Object.create(null) as Record<string, unknown>
   Object.assign(sandbox, {
     agent: safeCallable(options.agent),
+    callTool: safeCallable(options.callTool),
     parallel: safeCallable(options.parallel),
     pipeline: safeCallable(options.pipeline),
     log: safeCallable(options.log),
@@ -248,6 +288,7 @@ function createWorkflowContext(options: {
   return context
 }
 
+// biome-ignore lint/suspicious/noExplicitAny: sandbox proxy wraps arbitrary workflow globals; rest params stay untyped by design.
 function safeCallable<T extends (...args: any[]) => any>(fn: T): T {
   return new Proxy(fn, {
     get(target, property, receiver) {
@@ -277,26 +318,6 @@ function nullPrototypeObject(properties: Record<string, unknown>): Readonly<Reco
 function normalizeConcurrency(concurrency: number | undefined): number {
   const defaultConcurrency = Math.max(1, (globalThis.navigator?.hardwareConcurrency ?? 8) - 2)
   return Math.max(1, Math.min(concurrency ?? defaultConcurrency, MAX_WORKFLOW_CONCURRENCY))
-}
-
-function createLimiter(limit: number) {
-  let active = 0
-  const queue: Array<() => void> = []
-  const next = () => {
-    active--
-    queue.shift()?.()
-  }
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
-    if (active >= limit) {
-      await new Promise<void>((resolve) => queue.push(resolve))
-    }
-    active++
-    try {
-      return await fn()
-    } finally {
-      next()
-    }
-  }
 }
 
 function requireString(value: unknown, name: string): string {

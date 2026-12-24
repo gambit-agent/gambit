@@ -1,3 +1,4 @@
+import { buildSwarmBatch } from '../agents/swarm'
 import { generateId } from '../lib/id'
 import { toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
@@ -11,6 +12,13 @@ import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '
 import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
 import { compactMessages } from './compaction'
+import {
+  appendTurnNote as appendTurnNoteToStore,
+  buildTruncationNote as buildTurnTruncationNote,
+  cancelInFlightToolMessages as cancelStoreInFlightToolMessages,
+  finalizeInFlightToolMessages as finalizeStoreInFlightToolMessages,
+  persistExecutedToolMessages as persistStoreExecutedToolMessages,
+} from './turn-finalization'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
 import { buildGoalSystemPrompt, isGoalMessage } from './goal'
@@ -49,6 +57,7 @@ export interface ConversationRunnerDependencies {
 
 export interface RunConversationTurnOptions {
   userInput: string
+  swarm?: boolean
   apiKey: string
   modelId: string
   reasoningEffort?: ReasoningEffort | null
@@ -208,6 +217,25 @@ export class ConversationRunner {
     const streamRunner = this.dependencies.createModelStreamRunner?.() ?? new ModelStreamRunner()
 
     try {
+      if (options.swarm) {
+        if (!tools.runAgents) throw new Error('/swarm requires the runAgents tool.')
+        const toolCallId = generateId()
+        const args = buildSwarmBatch(options.userInput)
+        const call = { toolName: 'runAgents', args, toolCallId }
+        await this.upsertToolMessage(toolCallId, {
+          ...call, status: 'started', content: 'Investigating with three explorers',
+        })
+        const { output: result } = await executor.execute(call.toolName, args, {
+          ...toolContext, toolCallId,
+          agentExecutionOptions: toolContext.agentExecutionOptions && {
+            ...toolContext.agentExecutionOptions, toolIds: Object.keys(tools),
+          },
+        })
+        options.signal?.throwIfAborted()
+        await this.upsertToolMessage(toolCallId, {
+          ...call, result, status: 'completed', content: formatToolEvent({ ...call, status: 'completed', result }),
+        })
+      }
       const result = await streamRunner.run({
         streamId: turn.id,
         model: selectModel(options.modelId, modelSettings),
@@ -220,7 +248,7 @@ export class ConversationRunner {
               timestamp: new Date(),
               hidden: true,
             },
-            ...snapshot.messages
+            ...this.dependencies.store.getSnapshot().messages
               .filter((message) => !isGoalMessage(message))
               .map((message) => ({
                 ...message,
@@ -349,6 +377,13 @@ export class ConversationRunner {
       // even though the assistant segments of the failed turn are dropped.
       // Tools still mid-execution when the error hit must not be persisted
       // frozen at 'started' (forever-spinner on resume): mark them failed.
+      if (options.signal?.aborted) {
+        this.cancelInFlightToolMessages(initialMessageCount)
+        await this.persistExecutedToolMessages(initialMessageCount)
+        assistantBuilder.removeTurnMessages()
+        this.dependencies.store.setStatus('idle')
+        return { ...turn, interrupted: true, finishedAt: new Date().toISOString() }
+      }
       this.finalizeInFlightToolMessages(initialMessageCount, 'failed', '[interrupted by error]')
       await this.persistExecutedToolMessages(initialMessageCount)
       assistantBuilder.removeTurnMessages()
@@ -381,7 +416,7 @@ export class ConversationRunner {
 
   /** Mark this turn's in-flight ('started') tool messages as cancelled. */
   private cancelInFlightToolMessages(initialMessageCount: number): void {
-    this.finalizeInFlightToolMessages(initialMessageCount, 'cancelled', '[cancelled by user]')
+    cancelStoreInFlightToolMessages(this.dependencies.store, initialMessageCount)
   }
 
   /**
@@ -394,45 +429,17 @@ export class ConversationRunner {
     status: 'cancelled' | 'failed',
     note: string,
   ): void {
-    const turnMessages = this.dependencies.store.getSnapshot().messages.slice(initialMessageCount)
-    for (const message of turnMessages) {
-      if (message.role !== 'tool' || message.metadata?.toolStatus !== 'started') {
-        continue
-      }
-      this.dependencies.store.updateMessage(message.id, {
-        content: `${message.content}\n${note}`,
-        metadata: {
-          ...message.metadata,
-          toolResult: note,
-          toolStatus: status,
-        },
-      })
-    }
+    finalizeStoreInFlightToolMessages(this.dependencies.store, initialMessageCount, status, note)
   }
 
   /** Note appended when the model stopped from output-token or step exhaustion. */
   private buildTruncationNote(finishReason: string | undefined, stepCount: number): string | null {
-    if (finishReason === 'length') {
-      return '[Note: response truncated — the model hit its maximum output length.]'
-    }
-    // Only note the step limit when the run was actually cut short: a model
-    // that finished cleanly ('stop') on exactly the last step was not truncated.
-    if (stepCount >= maxAgentSteps && finishReason !== 'stop') {
-      return `[Note: response stopped after reaching the ${maxAgentSteps}-step limit.]`
-    }
-    return null
+    return buildTurnTruncationNote(finishReason, stepCount)
   }
 
   /** Append a visible note to the turn's final assistant message (or add one). */
   private appendTurnNote(initialMessageCount: number, finalContent: string, note: string): string {
-    const turnMessages = this.dependencies.store.getSnapshot().messages.slice(initialMessageCount)
-    const lastAssistant = [...turnMessages].reverse().find((message) => message.role === 'assistant')
-    if (lastAssistant) {
-      this.dependencies.store.updateMessage(lastAssistant.id, {
-        content: `${lastAssistant.content}\n\n${note}`,
-      })
-    }
-    return finalContent ? `${finalContent}\n\n${note}` : note
+    return appendTurnNoteToStore(this.dependencies.store, initialMessageCount, finalContent, note)
   }
 
   /**
@@ -441,15 +448,7 @@ export class ConversationRunner {
    * mid-turn (dropping that would silently discard their input).
    */
   private async persistExecutedToolMessages(initialMessageCount: number): Promise<void> {
-    try {
-      const turnMessages = this.dependencies.store.getSnapshot().messages.slice(initialMessageCount)
-      const durableMessages = turnMessages.filter(
-        (message) => message.role === 'tool' || message.metadata?.steering === true,
-      )
-      await this.dependencies.store.persistMessages(durableMessages)
-    } catch {
-      // Persisting the error-path transcript must never mask the original error.
-    }
+    await persistStoreExecutedToolMessages(this.dependencies.store, initialMessageCount)
   }
 
   /**

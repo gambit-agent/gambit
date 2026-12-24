@@ -225,26 +225,37 @@ export async function createTask(input: CreateTaskInput): Promise<TaskRecord> {
 }
 
 export async function updateTask(id: string, patch: UpdateTaskInput): Promise<TaskRecord | null> {
-  const storePath = getTaskStorePath(workspaceRoot)
-  return storeMutationQueue.run(() => updateTaskUnlocked(id, patch, storePath))
+  const { results: [task] } = await updateTasks([{ id, patch }])
+  return task ?? null
 }
 
-async function updateTaskUnlocked(
-  id: string,
-  patch: UpdateTaskInput,
-  storePath: string,
-): Promise<TaskRecord | null> {
-  const tasks = await readTaskRecords(storePath)
-  const index = tasks.findIndex((task) => task.id === id)
-  if (index === -1) {
-    return null
-  }
+/** Apply a burst of progress reports in order, with one read and one durable write. */
+export function updateTasks(
+  changes: readonly { id: string; patch: UpdateTaskInput }[],
+  storePath = getTaskStorePath(workspaceRoot),
+): Promise<{ tasks: TaskRecord[]; results: (TaskRecord | null)[] }> {
+  return storeMutationQueue.run(async () => {
+    const tasks = await readTaskRecords(storePath)
+    const indices = new Map(tasks.map((task, index) => [task.id, index]))
+    let changed = false
+    const results = changes.map(({ id, patch }) => {
+      const index = indices.get(id)
+      if (index === undefined) return null
+      const current = tasks[index]!
+      // A late progress event or model response cannot resurrect a cancelled task.
+      if (current.status === 'cancelled' || current.status === 'completed' || current.status === 'failed') return current
+      changed = true
+      const next = applyTaskPatch(current, patch)
+      tasks[index] = next
+      return next
+    })
+    if (changed) await writeTaskRecords(tasks, storePath)
+    return { results, tasks }
+  })
+}
 
-  const current = tasks[index]
-  if (!current) {
-    return null
-  }
-  const nextTask: TaskRecord = {
+function applyTaskPatch(current: TaskRecord, patch: UpdateTaskInput): TaskRecord {
+  return {
     ...current,
     ...patch,
     id: current.id,
@@ -271,10 +282,6 @@ async function updateTaskUnlocked(
     error: patch.error === null ? undefined : patch.error ?? current.error,
     metadata: patch.metadata === null ? undefined : patch.metadata ?? current.metadata,
   }
-
-  tasks[index] = nextTask
-  await writeTaskRecords(tasks, storePath)
-  return nextTask
 }
 
 export async function removeTask(id: string): Promise<TaskRecord | null> {

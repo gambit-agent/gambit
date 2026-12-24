@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { getCodexAuthToken } from './codex-auth'
+import { withEnv } from './test-workspace'
 
 const JWT_CLAIM_PATH = 'https://api.openai.com/auth'
 
@@ -28,25 +29,21 @@ function accountPayload(accountId: string, expiresAtSeconds: number): Record<str
 let tempDir: string
 let authPath: string
 const originalFetch = globalThis.fetch
-const savedEnv: Record<string, string | undefined> = {}
-const ENV_KEYS = ['CODEX_AUTH_FILE', 'OPENAI_CODEX_ACCESS_TOKEN', 'CODEX_ACCESS_TOKEN'] as const
 
 beforeEach(async () => {
   tempDir = await mkdtemp(path.join(tmpdir(), 'gambit-codex-auth-'))
   authPath = path.join(tempDir, 'auth.json')
-  for (const key of ENV_KEYS) {
-    savedEnv[key] = process.env[key]
-    delete process.env[key]
-  }
-  process.env.CODEX_AUTH_FILE = authPath
 })
+
+async function withCodexTestEnv(fn: () => Promise<void>): Promise<void> {
+  await withEnv(
+    { CODEX_AUTH_FILE: authPath, OPENAI_CODEX_ACCESS_TOKEN: undefined, CODEX_ACCESS_TOKEN: undefined },
+    fn,
+  )
+}
 
 afterEach(async () => {
   globalThis.fetch = originalFetch
-  for (const key of ENV_KEYS) {
-    if (savedEnv[key] === undefined) delete process.env[key]
-    else process.env[key] = savedEnv[key]
-  }
   await rm(tempDir, { recursive: true, force: true })
 })
 
@@ -55,6 +52,7 @@ async function writeAuthFile(tokens: Record<string, unknown>): Promise<void> {
 }
 
 test('decodes base64url JWTs when reading a valid token', async () => {
+  await withCodexTestEnv(async () => {
   const futureExp = Math.floor(Date.now() / 1000) + 3600
   const accessToken = makeJwt(accountPayload('acct_valid', futureExp))
   // Ensure the payload actually exercises the base64url alphabet.
@@ -68,9 +66,11 @@ test('decodes base64url JWTs when reading a valid token', async () => {
   const result = await getCodexAuthToken()
   expect(result.accessToken).toBe(accessToken)
   expect(result.accountId).toBe('acct_valid')
+  })
 })
 
 test('refreshes an expired token and persists the rotated refresh token', async () => {
+  await withCodexTestEnv(async () => {
   const pastExp = Math.floor(Date.now() / 1000) - 3600
   const futureExp = Math.floor(Date.now() / 1000) + 3600
   const expiredToken = makeJwt(accountPayload('acct_old', pastExp))
@@ -96,9 +96,11 @@ test('refreshes an expired token and persists the rotated refresh token', async 
   expect(persisted.tokens.access_token).toBe(newToken)
   expect(persisted.tokens.refresh_token).toBe('rotated-refresh')
   expect(persisted.tokens.account_id).toBe('acct_new')
+  })
 })
 
 test('keeps the existing refresh token when the response does not rotate it', async () => {
+  await withCodexTestEnv(async () => {
   const pastExp = Math.floor(Date.now() / 1000) - 3600
   const futureExp = Math.floor(Date.now() / 1000) + 3600
   const expiredToken = makeJwt(accountPayload('acct_old', pastExp))
@@ -117,9 +119,11 @@ test('keeps the existing refresh token when the response does not rotate it', as
   const persisted = (await Bun.file(authPath).json()) as { tokens: Record<string, unknown> }
   expect(persisted.tokens.access_token).toBe(newToken)
   expect(persisted.tokens.refresh_token).toBe('original-refresh')
+  })
 })
 
 test('concurrent calls with an expired token share a single refresh grant', async () => {
+  await withCodexTestEnv(async () => {
   const pastExp = Math.floor(Date.now() / 1000) - 3600
   const futureExp = Math.floor(Date.now() / 1000) + 3600
   const expiredToken = makeJwt(accountPayload('acct_old', pastExp))
@@ -148,9 +152,11 @@ test('concurrent calls with an expired token share a single refresh grant', asyn
 
   const persisted = (await Bun.file(authPath).json()) as { tokens: Record<string, unknown> }
   expect(persisted.tokens.refresh_token).toBe('rotated-refresh')
+  })
 })
 
 test('refresh failures never leak the token response body', async () => {
+  await withCodexTestEnv(async () => {
   const pastExp = Math.floor(Date.now() / 1000) - 3600
   const expiredToken = makeJwt(accountPayload('acct_old', pastExp))
   await writeAuthFile({ access_token: expiredToken, refresh_token: 'original-refresh' })
@@ -169,9 +175,11 @@ test('refresh failures never leak the token response body', async () => {
   expect(error?.message).toContain('HTTP 400')
   expect(error?.message).toContain('invalid_grant')
   expect(error?.message).not.toContain('super-secret-token')
+  })
 })
 
 test('missing access_token in the refresh response fails without echoing the payload', async () => {
+  await withCodexTestEnv(async () => {
   const pastExp = Math.floor(Date.now() / 1000) - 3600
   const expiredToken = makeJwt(accountPayload('acct_old', pastExp))
   await writeAuthFile({ access_token: expiredToken, refresh_token: 'original-refresh' })
@@ -188,4 +196,5 @@ test('missing access_token in the refresh response fails without echoing the pay
   )
   expect(error).toBeInstanceOf(Error)
   expect(error?.message).not.toContain('super-secret-token')
+  })
 })

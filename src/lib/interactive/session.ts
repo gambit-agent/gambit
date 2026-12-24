@@ -11,7 +11,7 @@ const cloneMessages = (messages: UIMessage[]): UIMessage[] => {
     if (typeof structuredClone === "function") {
       return structuredClone(messages)
     }
-  } catch (error) {
+  } catch {
     // fall back to JSON clone below
   }
   return JSON.parse(JSON.stringify(messages)) as UIMessage[]

@@ -19,8 +19,11 @@ test('tool executor runs plugin hooks around execution', async () => {
     {
       filePath: 'inline',
       hooks: {
-        'tool.execute.before': async (_input: unknown, output: { args: any }) => {
-          output.args = { ...output.args, injected: true }
+        'tool.execute.before': async (_input: unknown, output: { args: unknown }) => {
+          // Narrow the hook payload: the executor passes the raw tool input
+          // (an object here) and the test injects an extra validated field.
+          const args = output.args && typeof output.args === 'object' ? output.args : {}
+          output.args = { ...args, injected: true }
         },
         'tool.execute.after': async (_input: unknown, output: { output: unknown; summary?: string }) => {
           output.output = `hooked:${output.output}`
