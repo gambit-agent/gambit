@@ -32,6 +32,7 @@ declare global {
     remaining(): number
   }
 
+  function callTool<T = unknown>(name: string, input: Record<string, unknown>): Promise<T>
   function agent<T = string>(prompt: string, options?: WorkflowAgentOptions): Promise<T>
   function parallel<T>(thunks: Array<() => Promise<T>>): Promise<T[]>
   function pipeline<TItem, TResult = unknown>(

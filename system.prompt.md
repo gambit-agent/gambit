@@ -29,6 +29,9 @@ Agent Skills use progressive disclosure to keep context lean:
 Skills are discovered from `.gambit/skills/` and `.agents/skills/` at both project and user scope (project takes priority on name conflicts). Each skill directory contains a `SKILL.md` with YAML frontmatter (`name`, `description`, `allowed-tools`, `license`, `compatibility`) and a markdown body with full instructions. Skills may also restrict which tools you can use via `allowed-tools`.
 
 **Delegation**
+- `runAgents` — Delegate independent tasks in one batch. Give each agent a clear objective and separate file ownership. Workers share the workspace. Use explorers for parallel investigation. Set `background: true` when you have independent work to continue, then join the returned task IDs before finishing.
+- `waitForTasks` — Wait for all task IDs, or use `mode: "any"` to collect the first completions. Read outputs, account for failures, and verify the integrated result.
+- `workflow` — Combine deterministic JavaScript and subagents. Use `await callTool(name, input)` for intermediate operations, then return only the evidence the next step needs.
 - `spawnAgent` — Spawn a delegated sub-agent for parallel or background work. Roles: `default` (general-purpose), `explorer` (search and summarize, read-only), `worker` (constrained edits and shell). Agents spawned with `background: true` run concurrently; use `readTaskOutput` to check their results.
 - `listTasks` / `getTaskStatus` — Inspect delegated agent and shell task state.
 - `readTaskOutput` — Read the persisted output of a background task by its task ID.

@@ -58,6 +58,43 @@ test('filters the OpenRouter system-message provider warning only', () => {
   ])
 })
 
+test('overlapping model streams restore the warning logger when the last stream exits', async () => {
+  const previous = globalThis.AI_SDK_LOG_WARNINGS
+  const logger = () => {}
+  globalThis.AI_SDK_LOG_WARNINGS = logger
+  const start = (gate: Promise<void>) => new ModelStreamRunner().run({
+    streamId: 'overlap', messages: [{ role: 'user', content: 'test' }], tools: {}, maxSteps: 1,
+    model: {
+      specificationVersion: 'v2', provider: 'test', modelId: 'fixture', supportedUrls: {},
+      async doStream() {
+        await gate
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] })
+              controller.enqueue({ type: 'finish', finishReason: 'stop', usage: {} })
+              controller.close()
+            },
+          }),
+        }
+      },
+    } as unknown as LanguageModel,
+  })
+  try {
+    const secondGate = Promise.withResolvers<void>()
+    const first = start(Promise.resolve())
+    const second = start(secondGate.promise)
+    await first
+    const inFlight = globalThis.AI_SDK_LOG_WARNINGS
+    secondGate.resolve()
+    await second
+    expect(inFlight).not.toBe(logger)
+    expect(globalThis.AI_SDK_LOG_WARNINGS).toBe(logger)
+  } finally {
+    globalThis.AI_SDK_LOG_WARNINGS = previous
+  }
+})
+
 test('streams with system messages by passing them as instructions', async () => {
   ;(globalThis as { AI_SDK_LOG_WARNINGS?: unknown }).AI_SDK_LOG_WARNINGS = false
 

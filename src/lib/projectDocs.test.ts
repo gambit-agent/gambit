@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -100,5 +100,5 @@ test("returns null when max bytes set to zero", async () => {
 async function createTempDir() {
   const dir = await mkdtemp(path.join(tmpdir(), "gambit-docs-"));
   cleanupDirs.push(dir);
-  return dir;
+  return realpath(dir);
 }

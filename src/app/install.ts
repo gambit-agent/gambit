@@ -2,6 +2,9 @@ import { appendFile, chmod, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 
+import { getEnv } from '../lib/env'
+import { output, type OutputWriter } from './output'
+
 interface InstallOptions {
   target?: string
   installDir?: string
@@ -38,16 +41,17 @@ function resolveBinDir(options: InstallOptions): string {
   if (options.installDir) {
     return options.installDir
   }
-  if (process.env.GAMBIT_BIN_DIR) {
-    return process.env.GAMBIT_BIN_DIR
+  const gambitBinDir = getEnv('GAMBIT_BIN_DIR')
+  if (gambitBinDir) {
+    return gambitBinDir
   }
-  const xdgBin = process.env.XDG_BIN_HOME
+  const xdgBin = getEnv('XDG_BIN_HOME')
   if (xdgBin) return xdgBin
   return path.join(homedir(), '.local', 'bin')
 }
 
 function isOnPath(dir: string): boolean {
-  const rawPath = process.env.PATH ?? ''
+  const rawPath = getEnv('PATH') ?? ''
   const separator = process.platform === 'win32' ? ';' : ':'
   return rawPath.split(separator).some((entry) => path.resolve(entry) === path.resolve(dir))
 }
@@ -56,25 +60,25 @@ async function fileExists(filePath: string): Promise<boolean> {
   return Bun.file(filePath).exists()
 }
 
-async function addPathCommand(configFile: string, command: string, binDir: string): Promise<boolean> {
+async function addPathCommand(configFile: string, command: string, binDir: string, out: OutputWriter): Promise<boolean> {
   const existing = await Bun.file(configFile).text().catch(() => '')
   if (existing.split(/\r?\n/).includes(command)) {
-    console.log(`PATH entry already exists in ${configFile}`)
+    out.info(`PATH entry already exists in ${configFile}`)
     return true
   }
 
   await appendFile(configFile, `\n# Gambit CLI\n${command}\n`, 'utf8')
-  console.log(`Added ${binDir} to PATH in ${configFile}`)
+  out.info(`Added ${binDir} to PATH in ${configFile}`)
   return true
 }
 
-async function configurePath(binDir: string, options: InstallOptions): Promise<void> {
+async function configurePath(binDir: string, options: InstallOptions, out: OutputWriter): Promise<void> {
   if (options.noModifyPath || isOnPath(binDir) || process.platform === 'win32') {
     return
   }
 
-  const shellName = path.basename(process.env.SHELL ?? '')
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME ?? path.join(homedir(), '.config')
+  const shellName = path.basename(getEnv('SHELL') ?? '')
+  const xdgConfigHome = getEnv('XDG_CONFIG_HOME') ?? path.join(homedir(), '.config')
   let configFiles: string[]
   let command: string
 
@@ -83,15 +87,17 @@ async function configurePath(binDir: string, options: InstallOptions): Promise<v
       configFiles = [path.join(homedir(), '.config', 'fish', 'config.fish')]
       command = `fish_add_path "${binDir}"`
       break
-    case 'zsh':
+    case 'zsh': {
+      const zdotdir = getEnv('ZDOTDIR') ?? homedir()
       configFiles = [
-        path.join(process.env.ZDOTDIR ?? homedir(), '.zshrc'),
-        path.join(process.env.ZDOTDIR ?? homedir(), '.zshenv'),
+        path.join(zdotdir, '.zshrc'),
+        path.join(zdotdir, '.zshenv'),
         path.join(xdgConfigHome, 'zsh', '.zshrc'),
         path.join(xdgConfigHome, 'zsh', '.zshenv'),
       ]
       command = `export PATH="${binDir}:$PATH"`
       break
+    }
     default:
       configFiles = [
         path.join(homedir(), '.bashrc'),
@@ -106,22 +112,22 @@ async function configurePath(binDir: string, options: InstallOptions): Promise<v
 
   for (const configFile of configFiles) {
     if (await fileExists(configFile)) {
-      await addPathCommand(configFile, command, binDir)
+      await addPathCommand(configFile, command, binDir, out)
       return
     }
   }
 
-  console.log('')
-  console.log(`${binDir} is not on your PATH. Add it with:`)
-  console.log(`  ${command}`)
+  out.info('')
+  out.info(`${binDir} is not on your PATH. Add it with:`)
+  out.info(`  ${command}`)
 }
 
-export async function runInstall(args: string[]): Promise<number> {
+export async function runInstall(args: string[], out: OutputWriter = output): Promise<number> {
   const options = parseInstallArgs(args)
   const sourcePath = process.execPath
 
   if (!sourcePath) {
-    console.error('Unable to determine the current executable path.')
+    out.error('Unable to determine the current executable path.')
     return 1
   }
 
@@ -133,26 +139,26 @@ export async function runInstall(args: string[]): Promise<number> {
   await Bun.write(destination, Bun.file(sourcePath))
   await chmod(destination, 0o755)
 
-  console.log(`Installed gambit to ${destination}`)
+  out.info(`Installed gambit to ${destination}`)
   if (options.target) {
-    console.log(`Requested target: ${options.target}`)
+    out.info(`Requested target: ${options.target}`)
   }
 
-  await configurePath(binDir, options)
+  await configurePath(binDir, options, out)
 
   if (!isOnPath(binDir)) {
-    console.log('')
+    out.info('')
     if (options.noModifyPath || process.platform === 'win32') {
-      console.log(`Note: ${binDir} is not on your PATH. Add it before running gambit globally.`)
+      out.info(`Note: ${binDir} is not on your PATH. Add it before running gambit globally.`)
       if (process.platform !== 'win32') {
-        console.log(`  export PATH="${binDir}:$PATH"`)
+        out.info(`  export PATH="${binDir}:$PATH"`)
       }
-      console.log('')
+      out.info('')
     }
     if (process.platform === 'win32') {
-      console.log('Then reload your terminal.')
+      out.info('Then reload your terminal.')
     } else {
-      console.log(`Then reload your shell or run:  export PATH="${binDir}:$PATH"`)
+      out.info(`Then reload your shell or run:  export PATH="${binDir}:$PATH"`)
     }
   }
 

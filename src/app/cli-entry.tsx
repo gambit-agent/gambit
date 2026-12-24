@@ -1,4 +1,5 @@
 import { parseLaunchOptions } from './launch-options'
+import { output, type OutputWriter } from './output'
 import { appVersion } from './version'
 import { cleanupAllMCPClients } from '../tools/mcp'
 
@@ -6,20 +7,22 @@ export interface RunCliOptions {
   destroyRendererOnShutdown?: boolean
   announceShutdown?: boolean
   getSignalExitCode?: (signal: NodeJS.Signals) => number
+  out?: OutputWriter
 }
 
 export async function runCli(options: RunCliOptions = {}): Promise<void> {
+  const out = options.out ?? output
   const rawArgs = Bun.argv.slice(2)
 
   if (rawArgs[0] === 'install') {
     const { runInstall } = await import('./install')
-    const exitCode = await runInstall(rawArgs.slice(1))
+    const exitCode = await runInstall(rawArgs.slice(1), out)
     process.exit(exitCode)
   }
 
   if (rawArgs[0] === 'update') {
     const { runUpdate } = await import('./update')
-    const exitCode = await runUpdate(rawArgs.slice(1))
+    const exitCode = await runUpdate(rawArgs.slice(1), out)
     process.exit(exitCode)
   }
 
@@ -30,7 +33,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
       return
     }
     if (rawArgs.length > 1) {
-      console.error(`Unknown ACP option: ${rawArgs[1]}`)
+      out.error(`Unknown ACP option: ${rawArgs[1]}`)
       process.exitCode = 1
       return
     }
@@ -40,7 +43,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
   }
 
   if (rawArgs.includes('--version') || rawArgs.includes('-V')) {
-    console.log(`gambit ${appVersion}`)
+    out.info(`gambit ${appVersion}`)
     process.exit(0)
   }
 
@@ -74,7 +77,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     shutdownRequested = true
 
     if (options.announceShutdown) {
-      console.log(`\nShutting down gracefully (${signal})...`)
+      out.info(`\nShutting down gracefully (${signal})...`)
     }
 
     if (options.destroyRendererOnShutdown) {
@@ -91,7 +94,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
         new Promise((resolve) => setTimeout(resolve, 2000)),
       ])
     } catch (error) {
-      console.error('Error during shutdown:', error)
+      out.error('Error during shutdown:', error)
     }
 
     process.exit(options.getSignalExitCode?.(signal) ?? 0)
@@ -107,7 +110,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     renderer = await createCliRenderer()
     createRoot(renderer).render(<App />)
   } catch (error) {
-    console.error('Failed to start Gambit:', error)
+    out.error('Failed to start Gambit:', error)
     process.exitCode = 1
   }
 }

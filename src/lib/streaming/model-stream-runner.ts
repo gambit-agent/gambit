@@ -251,13 +251,17 @@ function logAiSdkWarnings(warnings: Warning[], options: WarningLoggerOptions): v
   }
 }
 
+// Overlapping streams finish out of order. Share one wrapper until the last exits.
+let activeStreams = 0
+let restoreWarningLogger: (() => void) | undefined
+
 async function withFilteredAiSdkWarnings<T>(run: () => Promise<T>): Promise<T> {
   const previousLogger = globalThis.AI_SDK_LOG_WARNINGS
   if (previousLogger === false) {
     return run()
   }
 
-  globalThis.AI_SDK_LOG_WARNINGS = (options) => {
+  const filter: LogWarningsFunction = (options) => {
     const warnings = filterKnownAiSdkWarnings(options.warnings)
     if (warnings.length === 0) {
       return
@@ -269,10 +273,19 @@ async function withFilteredAiSdkWarnings<T>(run: () => Promise<T>): Promise<T> {
     logAiSdkWarnings(warnings, options)
   }
 
+  if (activeStreams++ === 0) {
+    globalThis.AI_SDK_LOG_WARNINGS = filter
+    restoreWarningLogger = () => {
+      if (globalThis.AI_SDK_LOG_WARNINGS === filter) globalThis.AI_SDK_LOG_WARNINGS = previousLogger
+    }
+  }
   try {
     return await run()
   } finally {
-    globalThis.AI_SDK_LOG_WARNINGS = previousLogger
+    if (--activeStreams === 0) {
+      restoreWarningLogger?.()
+      restoreWarningLogger = undefined
+    }
   }
 }
 

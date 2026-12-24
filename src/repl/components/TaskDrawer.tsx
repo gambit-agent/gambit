@@ -4,7 +4,7 @@ import { TextAttributes } from '@opentui/core'
 import type { TaskRecord, TaskStatus } from '../../tasks/task-types'
 import { readTaskOutputTail } from '../../tasks/task-output'
 import type { WorkflowAgentStatus, WorkflowSnapshot } from '../../workflows/workflow-display'
-import { PopupOverlay } from '../../ui/components/PopupOverlay'
+import { getPopupWidth, PopupOverlay } from '../../ui/components/PopupOverlay'
 import { theme } from '../../ui/theme'
 import { readRawJsonlTailEntries } from '../../session/jsonl'
 import { formatTaskTitle, truncateMiddle, truncateTaskLine } from '../repl-format'
@@ -14,6 +14,8 @@ import {
   countActivity,
   formatTaskElapsed,
   getStatusGlyph,
+  getTaskRowSummary,
+  getTaskRowTitle,
   getWorkflowSnapshot,
   isCancellableTask,
   parseTranscriptEntry,
@@ -29,6 +31,7 @@ const SPINNER_INTERVAL_MS = 120
 const PREVIEW_REFRESH_MS = 1000
 const OUTPUT_TAIL_BYTES = 32 * 1024
 const KIND_COLUMN = 9
+const DRAWER_SIZE = 'xxlarge' as const
 const MAX_TRANSCRIPT_LINES = 8
 const MAX_OUTPUT_LINES = 8
 const MAX_EXPANDED_OUTPUT_LINES = 60
@@ -54,7 +57,7 @@ function getTaskBodyHeight(terminalHeight: number, rowCount: number, hasGoal: bo
   const chrome = 10
   // The floor is set by the detail pane, not the list: a single workflow row
   // still has progress, phases, and subagents to show beside it.
-  const desiredHeight = Math.min(26, Math.max(hasGoal ? 18 : 16, rowCount * 2 + 8))
+  const desiredHeight = Math.min(34, Math.max(hasGoal ? 18 : 16, rowCount * 2 + 8))
   const maxHeight = Math.max(8, terminalHeight - chrome)
   return Math.min(desiredHeight, maxHeight)
 }
@@ -256,10 +259,10 @@ function TaskRow({
   const recent = row.group === 'recent'
 
   const titleWidth = Math.max(6, width - KIND_COLUMN - elapsed.length - 6)
-  const title = truncateTaskLine(formatTaskTitle(task.title), titleWidth)
+  const title = truncateTaskLine(formatTaskTitle(getTaskRowTitle(task)), titleWidth)
 
   const snapshot = getWorkflowSnapshot(task)
-  const summary = task.error ?? task.progressSummary
+  const summary = getTaskRowSummary(task)
   const barWidth = Math.max(6, Math.min(18, width - 26))
   const bar = snapshot ? renderProgressBar(snapshot.doneCount, snapshot.agentCount, barWidth) : null
 
@@ -463,6 +466,9 @@ function TaskDetail({
   const snapshot = getWorkflowSnapshot(task)
   const statusColor = getStatusColor(task.status)
   const elapsed = formatTaskElapsed(task, now)
+  // The status pill sits on the same header row, so a summary that only repeats
+  // the status is as redundant here as it is in the list.
+  const detailSummary = getTaskRowSummary(task)
   const subtitle = [
     task.kind,
     truncateMiddle(task.id, 18),
@@ -477,7 +483,7 @@ function TaskDetail({
         <text
           fg={theme.headingFg}
           attributes={TextAttributes.BOLD}
-          content={truncateTaskLine(formatTaskTitle(task.title), Math.max(10, width - 14))}
+          content={truncateTaskLine(formatTaskTitle(getTaskRowTitle(task)), Math.max(10, width - 14))}
         />
         <text>
           <span fg={statusColor} attributes={TextAttributes.BOLD}>
@@ -491,9 +497,9 @@ function TaskDetail({
         <box marginTop={1}>
           <text fg={theme.errorFg} content={truncateTaskLine(task.error, width)} />
         </box>
-      ) : task.progressSummary && !snapshot ? (
+      ) : detailSummary && !snapshot ? (
         <box marginTop={1}>
-          <text fg={theme.mutedFg} content={truncateTaskLine(task.progressSummary, width)} />
+          <text fg={theme.mutedFg} content={truncateTaskLine(detailSummary, width)} />
         </box>
       ) : null}
 
@@ -605,14 +611,23 @@ export function TaskDrawer({
     [activeTasks, recentTasks, filter, searchQuery],
   )
 
-  const panelWidth = Math.min(116, Math.max(1, terminalWidth - 2))
+  // Must match the overlay the drawer renders into: every column below is
+  // measured against this, so guessing wider than the container silently wraps
+  // the detail pane.
+  const panelWidth = getPopupWidth(DRAWER_SIZE, terminalWidth)
   const innerWidth = Math.max(1, panelWidth - 2)
   const wide = innerWidth >= 90
   const bodyHeight = getTaskBodyHeight(terminalHeight, rows.length, Boolean(goal))
-  const leftWidth = wide ? Math.min(46, Math.max(32, Math.floor(innerWidth * 0.4))) : innerWidth
+  const leftWidth = wide ? Math.min(64, Math.max(34, Math.floor(innerWidth * 0.42))) : innerWidth
   const leftPaneHeight = wide ? bodyHeight : Math.max(4, Math.floor(bodyHeight * 0.45))
   const detailPaneHeight = wide ? bodyHeight : Math.max(1, bodyHeight - leftPaneHeight - 1)
   const listWidth = Math.max(20, leftWidth - 3)
+  // The goal block is a sibling of the list scrollbox, not a row inside it: it
+  // gives back the column the scrollbar reserves but pays for its own left and
+  // right padding. Truncating it to listWidth overflows by a character, which
+  // wraps the goal onto a second line and clips the GOAL label out of the two
+  // rows the pane budgets for it.
+  const goalWidth = Math.max(10, (wide ? leftWidth - 2 : leftWidth) - 2)
   // The detail scrollbox reserves a column for its scrollbar; keep rules and the
   // right-aligned status pill clear of it.
   const detailWidth = wide ? Math.max(28, innerWidth - leftWidth - 6) : Math.max(24, innerWidth - 6)
@@ -709,7 +724,7 @@ export function TaskDrawer({
   const canKill = isCancellableTask(selectedTask)
 
   return (
-    <PopupOverlay size="xlarge" zIndex={90} bordered onClose={onClose}>
+    <PopupOverlay size={DRAWER_SIZE} zIndex={90} bordered onClose={onClose}>
       <box
         flexDirection="row"
         justifyContent="space-between"
@@ -768,9 +783,9 @@ export function TaskDrawer({
           style={{ borderColor: theme.bodyBorder }}
         >
           {goal ? (
-            <box flexDirection="column" paddingLeft={1} paddingRight={1}>
+            <box flexDirection="column" flexShrink={0} paddingLeft={1} paddingRight={1}>
               <text fg={theme.statusFg} attributes={TextAttributes.BOLD} content="GOAL" />
-              <text fg={theme.mutedFg} content={truncateTaskLine(goal, listWidth)} />
+              <text fg={theme.mutedFg} content={truncateTaskLine(goal, goalWidth)} />
             </box>
           ) : null}
 

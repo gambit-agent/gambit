@@ -60,6 +60,7 @@ export interface WorkflowRunOptions {
   cwd?: string
   args?: unknown
   agent: WorkflowAgentRunner
+  callTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<unknown>
   concurrency?: number
   tokenBudget?: number | null
   executionTimeoutMs?: number
@@ -76,5 +77,6 @@ export interface WorkflowRunResult<T = unknown> {
   logs: string[]
   phases: string[]
   agentCount: number
+  toolCount: number
   durationMs: number
 }

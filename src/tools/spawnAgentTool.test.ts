@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test'
 
 import { DEFAULT_MAX_DELEGATION_DEPTH, maxDelegationDepth } from '../config'
+import type { RunAgentBatchInput, RunAgentTaskInput } from '../tasks/agent-task-runner'
 import { createRuntimeToolRegistry } from './index'
 import { createToolExecutor } from './tool-executor'
-import type { RunAgentTaskInput } from '../tasks/agent-task-runner'
+import { fakeAgentTaskRunner } from './test-fixtures'
 
 test('default nested delegation depth is five', () => {
   expect(DEFAULT_MAX_DELEGATION_DEPTH).toBe(5)
@@ -13,29 +14,13 @@ test('spawnAgent passes incremented delegation depth to child agents', async () 
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
   const captured: RunAgentTaskInput[] = []
-  const agentTaskRunner = {
-    run: async (input: RunAgentTaskInput) => {
-      captured.push(input)
-      return {
-        task: {
-          id: 'task-1',
-          kind: 'agent',
-          title: 'child',
-          status: 'completed',
-          background: false,
-          createdAt: new Date().toISOString(),
-        },
-        output: 'child output',
-        summary: 'child summary',
-      }
-    },
-  }
+  const agentTaskRunner = fakeAgentTaskRunner({ capturedRuns: captured })
 
   const result = await executor.execute(
     'spawnAgent',
     { role: 'worker', prompt: 'inspect', background: false },
     {
-      agentTaskRunner: agentTaskRunner as any,
+      agentTaskRunner,
       agentExecutionOptions: {
         apiKey: 'test-key',
         modelId: 'test-model',
@@ -57,29 +42,13 @@ test('spawnAgent uses configured default max depth when omitted by context', asy
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
   const captured: RunAgentTaskInput[] = []
-  const agentTaskRunner = {
-    run: async (input: RunAgentTaskInput) => {
-      captured.push(input)
-      return {
-        task: {
-          id: 'task-1',
-          kind: 'agent',
-          title: 'child',
-          status: 'completed',
-          background: false,
-          createdAt: new Date().toISOString(),
-        },
-        output: 'child output',
-        summary: 'child summary',
-      }
-    },
-  }
+  const agentTaskRunner = fakeAgentTaskRunner({ capturedRuns: captured })
 
   await executor.execute(
     'spawnAgent',
     { role: 'worker', prompt: 'inspect', background: false },
     {
-      agentTaskRunner: agentTaskRunner as any,
+      agentTaskRunner,
       agentExecutionOptions: {
         apiKey: 'test-key',
         modelId: 'test-model',
@@ -96,38 +65,8 @@ test('spawnAgent uses configured default max depth when omitted by context', asy
 test('runAgents starts a concurrent batch with incremented delegation depth', async () => {
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
-  const captured: any[] = []
-  const agentTaskRunner = {
-    runBatch: async (input: any) => {
-      captured.push(input)
-      return {
-        tasks: [
-          {
-            task: {
-              id: 'task-1',
-              kind: 'agent',
-              title: 'first',
-              status: 'completed',
-              background: true,
-              createdAt: new Date().toISOString(),
-            },
-            output: 'first output',
-          },
-          {
-            task: {
-              id: 'task-2',
-              kind: 'agent',
-              title: 'second',
-              status: 'completed',
-              background: true,
-              createdAt: new Date().toISOString(),
-            },
-            output: 'second output',
-          },
-        ],
-      }
-    },
-  }
+  const captured: RunAgentBatchInput[] = []
+  const agentTaskRunner = fakeAgentTaskRunner({ capturedBatches: captured })
 
   const result = await executor.execute(
     'runAgents',
@@ -138,7 +77,7 @@ test('runAgents starts a concurrent batch with incremented delegation depth', as
       ],
     },
     {
-      agentTaskRunner: agentTaskRunner as any,
+      agentTaskRunner,
       agentExecutionOptions: {
         apiKey: 'test-key',
         modelId: 'test-model',
@@ -162,29 +101,13 @@ test('spawnAgent runs in foreground by default', async () => {
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
   const captured: RunAgentTaskInput[] = []
-  const agentTaskRunner = {
-    run: async (input: RunAgentTaskInput) => {
-      captured.push(input)
-      return {
-        task: {
-          id: 'task-1',
-          kind: 'agent',
-          title: 'child',
-          status: 'completed',
-          background: false,
-          createdAt: new Date().toISOString(),
-        },
-        output: 'child output',
-        summary: 'child summary',
-      }
-    },
-  }
+  const agentTaskRunner = fakeAgentTaskRunner({ capturedRuns: captured })
 
   await executor.execute(
     'spawnAgent',
     { role: 'worker', prompt: 'inspect' },
     {
-      agentTaskRunner: agentTaskRunner as any,
+      agentTaskRunner,
       agentExecutionOptions: {
         apiKey: 'test-key',
         modelId: 'test-model',
@@ -201,13 +124,16 @@ test('spawnAgent runs in foreground by default', async () => {
 test('runAgents rejects runs beyond the delegation depth limit', async () => {
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
+  const agentTaskRunner = fakeAgentTaskRunner({
+    onRunBatch: async () => ({ tasks: [] }),
+  })
 
   await expect(
     executor.execute(
       'runAgents',
       { agents: [{ role: 'worker', prompt: 'inspect' }] },
       {
-        agentTaskRunner: { runBatch: async () => ({ tasks: [] }) } as any,
+        agentTaskRunner,
         agentExecutionOptions: {
           apiKey: 'test-key',
           modelId: 'test-model',
@@ -223,13 +149,18 @@ test('runAgents rejects runs beyond the delegation depth limit', async () => {
 test('spawnAgent rejects runs beyond the delegation depth limit', async () => {
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
+  const agentTaskRunner = fakeAgentTaskRunner({
+    onRun: async () => {
+      throw new Error('should not run beyond the delegation depth limit')
+    },
+  })
 
   await expect(
     executor.execute(
       'spawnAgent',
       { role: 'worker', prompt: 'inspect', background: false },
       {
-        agentTaskRunner: { run: async () => ({}) } as any,
+        agentTaskRunner,
         agentExecutionOptions: {
           apiKey: 'test-key',
           modelId: 'test-model',

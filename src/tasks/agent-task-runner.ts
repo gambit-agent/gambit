@@ -1,11 +1,12 @@
 import type { ToolSet } from 'ai'
 
+import { createLimiter } from '../lib/concurrency'
 import { createAgentRun } from '../agents/agent-runtime'
-import { AgentRunner } from '../agents/agent-runner'
+import { AgentRunner, type AgentRunnerOptions } from '../agents/agent-runner'
 import { DEFAULT_AGENT_DEFINITIONS } from '../agents/agent-definitions'
 import type { ReasoningEffort } from '../lib/model'
 import type { AgentRole } from '../agents/agent-types'
-import { readTaskOutputTail } from './task-output'
+import { readOutputFileTail } from './task-output'
 import { isTerminalTaskStatus, TaskRuntime } from './task-runtime'
 import type { TaskRecord } from './task-types'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -41,17 +42,10 @@ export interface RunAgentBatchItemInput {
   title?: string
 }
 
-export interface RunAgentBatchInput {
+export interface RunAgentBatchInput
+  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools'> {
   agents: RunAgentBatchItemInput[]
-  apiKey: string
-  modelId: string
-  reasoningEffort?: ReasoningEffort | null
-  providerSlug?: string | null
-  baseSystemPrompt: string
-  agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions']
-  signal?: AbortSignal
-  /** Conversation/session these tasks were requested from (used to scope listings). */
-  sessionId?: string
+  concurrency?: number
 }
 
 export interface AgentBatchTaskResult {
@@ -72,44 +66,44 @@ export class AgentTaskRunner {
   constructor(
     private readonly taskRuntime: TaskRuntime,
     private readonly agentRunner: AgentRunner,
-    private readonly createChildTools: (
-      allowedToolIds?: readonly string[],
-      agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
-      sessionId?: string,
-    ) => Promise<ToolSet>,
+    private readonly createChildTools: AgentRunnerOptions['createTools'],
   ) {}
 
-  async *streamBatch(input: RunAgentBatchInput): AsyncGenerator<AgentBatchEvent, AgentBatchResult> {
+  async *streamBatch(
+    input: RunAgentBatchInput,
+  ): AsyncGenerator<AgentBatchEvent, AgentBatchResult> {
     if (input.agents.length === 0) {
       const empty = { tasks: [] }
       yield { type: 'completed', tasks: [] }
       return empty
     }
 
-    const launched: AgentTaskResult[] = []
-
+    const { agents, concurrency = 4, background, ...shared } = input
+    input.signal?.throwIfAborted()
+    const limit = createLimiter(Math.min(concurrency, 16))
     const launchResults = await Promise.allSettled(
-      input.agents.map((agent) =>
-        this.run({
-          role: agent.role,
-          prompt: agent.prompt,
-          title: agent.title,
-          background: true,
-          apiKey: input.apiKey,
-          modelId: input.modelId,
-          reasoningEffort: input.reasoningEffort,
-          providerSlug: input.providerSlug,
-          baseSystemPrompt: input.baseSystemPrompt,
-          agentExecutionOptions: input.agentExecutionOptions,
-          signal: input.signal,
-          sessionId: input.sessionId,
-        }),
+      agents.map((agent) =>
+        this.start(
+          {
+            ...shared,
+            ...agent,
+            background: true,
+            signal: background ? undefined : shared.signal,
+          },
+          limit,
+        ),
       ),
     )
-    const failedLaunch = launchResults.find((result) => result.status === 'rejected')
-    launched.push(...launchResults.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : [])))
+    const failedLaunch = launchResults.find(
+      (result) => result.status === 'rejected',
+    )
+    const launched = launchResults.flatMap((result) =>
+      result.status === 'fulfilled' ? [result.value] : [],
+    )
     if (failedLaunch?.status === 'rejected') {
-      await Promise.allSettled(launched.map((result) => this.taskRuntime.cancelTask(result.task.id)))
+      await Promise.allSettled(
+        launched.map((result) => this.taskRuntime.cancelTask(result.task.id)),
+      )
       throw failedLaunch.reason
     }
 
@@ -117,26 +111,45 @@ export class AgentTaskRunner {
     const taskIds = startedTasks.map((task) => task.id)
     yield { type: 'started', tasks: startedTasks }
 
+    if (background) return { tasks: launched }
+
     let latestTasks = startedTasks
-    for await (const tasks of this.taskRuntime.watchTasks(taskIds, { signal: input.signal })) {
+    for await (const tasks of this.taskRuntime.watchTasks(taskIds, {
+      signal: input.signal,
+    })) {
       latestTasks = tasks
       yield { type: 'progress', tasks }
     }
 
-    const missing = taskIds.filter((id) => !latestTasks.some((task) => task.id === id))
+    const missing = taskIds.filter(
+      (id) => !latestTasks.some((task) => task.id === id),
+    )
     if (missing.length > 0) {
-      throw new Error(`Agent tasks disappeared before completion: ${missing.join(', ')}`)
+      throw new Error(
+        `Agent tasks disappeared before completion: ${missing.join(', ')}`,
+      )
     }
 
-    const nonTerminal = latestTasks.filter((task) => !isTerminalTaskStatus(task.status))
+    const nonTerminal = latestTasks.filter(
+      (task) => !isTerminalTaskStatus(task.status),
+    )
     if (nonTerminal.length > 0) {
-      throw new Error(`Agent tasks did not finish: ${nonTerminal.map((task) => task.id).join(', ')}`)
+      throw new Error(
+        `Agent tasks did not finish: ${nonTerminal.map((task) => task.id).join(', ')}`,
+      )
     }
 
     const tasks = await Promise.all(
       latestTasks.map(async (task) => ({
         task,
-        output: await readTaskOutputTail(task.id, MAX_BATCH_RESULT_OUTPUT_BYTES),
+        output: task.outputPath
+          ? (
+              await readOutputFileTail(
+                task.outputPath,
+                MAX_BATCH_RESULT_OUTPUT_BYTES,
+              )
+            ).text
+          : '',
       })),
     )
     const result = { tasks }
@@ -154,6 +167,16 @@ export class AgentTaskRunner {
   }
 
   async run(input: RunAgentTaskInput): Promise<AgentTaskResult> {
+    input.signal?.throwIfAborted()
+    return this.start(
+      (input.background ?? true) ? { ...input, signal: undefined } : input,
+    )
+  }
+
+  private async start(
+    input: RunAgentTaskInput,
+    limit?: ReturnType<typeof createLimiter>,
+  ): Promise<AgentTaskResult> {
     const definition = DEFAULT_AGENT_DEFINITIONS[input.role]
     if (!definition) {
       throw new Error(`Unknown agent role: ${input.role}`)
@@ -168,9 +191,11 @@ export class AgentTaskRunner {
       kind: 'agent',
       title: input.title ?? `Agent · ${definition.role}`,
       background: input.background ?? true,
-      status: 'running',
-      startedAt: new Date().toISOString(),
-      progressSummary: 'Starting delegated agent',
+      status: limit ? 'pending' : 'running',
+      startedAt: limit ? undefined : new Date().toISOString(),
+      progressSummary: limit
+        ? 'Queued for a batch slot'
+        : 'Starting delegated agent',
       outputPath: runHandle.record.outputPath,
       transcriptPath: runHandle.record.transcriptPath,
       sessionId: input.sessionId,
@@ -181,7 +206,10 @@ export class AgentTaskRunner {
     })
 
     const controller = new AbortController()
-    const unregister = this.taskRuntime.registerController(createdTask.id, controller)
+    const unregister = this.taskRuntime.registerController(
+      createdTask.id,
+      controller,
+    )
     const onAbort = () => controller.abort()
     if (input.signal) {
       if (input.signal.aborted) {
@@ -191,36 +219,53 @@ export class AgentTaskRunner {
       }
     }
 
+    const runAgent = async () => {
+      if (limit) {
+        await this.taskRuntime.updateTask(createdTask.id, {
+          status: 'running',
+          startedAt: new Date().toISOString(),
+          progressSummary: 'Starting delegated agent',
+        })
+      }
+      controller.signal.throwIfAborted()
+      return this.agentRunner.run({
+        definition,
+        prompt: input.prompt,
+        apiKey: input.apiKey,
+        modelId: input.modelId,
+        reasoningEffort: input.reasoningEffort,
+        providerSlug: input.providerSlug,
+        baseSystemPrompt: input.baseSystemPrompt,
+        agentExecutionOptions: input.agentExecutionOptions,
+        createTools: this.createChildTools,
+        sessionId: input.sessionId,
+        extraTools: input.extraTools,
+        appendTranscript: runHandle.appendTranscript,
+        updateProgress: async (summary) => {
+          await runHandle.updateProgress(summary)
+          await this.taskRuntime.updateTask(createdTask.id, {
+            progressSummary: summary,
+          })
+        },
+        signal: controller.signal,
+      })
+    }
+
     const execute = async (): Promise<AgentTaskResult> => {
       try {
-        const result = await this.agentRunner.run({
-          definition,
-          prompt: input.prompt,
-          apiKey: input.apiKey,
-          modelId: input.modelId,
-          reasoningEffort: input.reasoningEffort,
-          providerSlug: input.providerSlug,
-          baseSystemPrompt: input.baseSystemPrompt,
-          agentExecutionOptions: input.agentExecutionOptions,
-          createTools: this.createChildTools,
-          sessionId: input.sessionId,
-          extraTools: input.extraTools,
-          appendTranscript: runHandle.appendTranscript,
-          updateProgress: async (summary) => {
-            await runHandle.updateProgress(summary)
-            await this.taskRuntime.updateTask(createdTask.id, {
-              progressSummary: summary,
-            })
-          },
-          signal: controller.signal,
-        })
-
+        const result = await (limit
+          ? limit(runAgent, controller.signal)
+          : runAgent())
+        controller.signal.throwIfAborted()
         await runHandle.complete(result.output, result.summary)
-        const completedTask = await this.taskRuntime.updateTask(createdTask.id, {
-          status: 'completed',
-          finishedAt: new Date().toISOString(),
-          progressSummary: result.summary,
-        })
+        const completedTask = await this.taskRuntime.updateTask(
+          createdTask.id,
+          {
+            status: 'completed',
+            finishedAt: new Date().toISOString(),
+            progressSummary: result.summary,
+          },
+        )
 
         return {
           task: completedTask ?? createdTask,
@@ -234,7 +279,9 @@ export class AgentTaskRunner {
         const failedTask = await this.taskRuntime.updateTask(createdTask.id, {
           status: cancelled ? 'cancelled' : 'failed',
           finishedAt: new Date().toISOString(),
-          progressSummary: cancelled ? 'Delegated agent cancelled' : 'Delegated agent failed',
+          progressSummary: cancelled
+            ? 'Delegated agent cancelled'
+            : 'Delegated agent failed',
           error: cancelled ? null : message,
         })
         if (cancelled) {
@@ -244,7 +291,9 @@ export class AgentTaskRunner {
             summary: 'Delegated agent cancelled',
           }
         }
-        throw Object.assign(new Error(message), { task: failedTask ?? createdTask })
+        throw Object.assign(new Error(message), {
+          task: failedTask ?? createdTask,
+        })
       } finally {
         if (input.signal) {
           input.signal.removeEventListener('abort', onAbort)

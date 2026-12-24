@@ -27,6 +27,22 @@ test('default delegated agent uses the scoped child-agent tool policy', async ()
   expect(capturedAllowedToolIds).toEqual([...agentToolIds])
 })
 
+test('child tool creation inherits cancellation and intersects the parent and role policies', async () => {
+  const controller = new AbortController()
+  const base = { modelId: 'test', apiKey: '', baseSystemPrompt: 'base' }
+  await expect(new AgentRunner().run({
+    ...base, definition: DEFAULT_AGENT_DEFINITIONS.explorer, prompt: 'inspect', signal: controller.signal,
+    agentExecutionOptions: { ...base, toolIds: ['grep', 'write', 'bash', 'slashCommand'] },
+    createTools: async (ids, _options, _session, signal) => {
+      expect(ids).toEqual(['grep'])
+      expect(signal).toBe(controller.signal)
+      throw new Error('stop before streaming')
+    },
+    appendTranscript: async () => {},
+    updateProgress: async () => {},
+  })).rejects.toThrow('stop before streaming')
+})
+
 test('explorer delegated agent cannot spawn higher-privilege child agents', () => {
   expect(DEFAULT_AGENT_DEFINITIONS.explorer.allowedToolIds).not.toContain('spawnAgent')
   expect(DEFAULT_AGENT_DEFINITIONS.explorer.allowedToolIds).not.toContain('runAgents')
@@ -84,7 +100,7 @@ test('transcript captures the full accumulated reasoning, not just the first del
   expect(reasoningEntries).toHaveLength(2)
   expect(reasoningEntries[0]?.content).toBe('first thought, second thought')
   expect(reasoningEntries[1]?.content).toBe('third thought after the tool')
-  expect(result.output).toContain('final answer')
+  expect(result.output).toBe('final answer')
 })
 
 test('marks in-flight tool calls as cancelled in the transcript when the run aborts', async () => {

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -33,7 +33,30 @@ describe('getWorkspaceFiles', () => {
 
     const files = await getWorkspaceFiles(true)
 
-    expect(files).toEqual(['README.md', path.join('src', 'a.ts'), path.join('src', 'nested', 'b.ts')])
+    expect(files).toEqual(['README.md', 'src/a.ts', 'src/nested/b.ts'])
+  })
+
+  test('includes symlinked files and skips broken and directory links', async () => {
+    await mkdir(path.join(tempRoot, 'real'), { recursive: true })
+    await writeFile(path.join(tempRoot, 'real', 'target.ts'), 'target', 'utf8')
+
+    // Dirents are lstat-based, so these report isFile() === false; without the
+    // follow-up stat the linked file disappears from `@` completion.
+    try {
+      await symlink(path.join(tempRoot, 'real', 'target.ts'), path.join(tempRoot, 'link.ts'))
+      await symlink(path.join(tempRoot, 'real'), path.join(tempRoot, 'dir-link'), 'dir')
+      await symlink(path.join(tempRoot, 'missing.ts'), path.join(tempRoot, 'broken.ts'))
+    } catch {
+      // Windows refuses symlink() without Developer Mode or elevation.
+      return
+    }
+
+    const files = await getWorkspaceFiles(true)
+
+    expect(files).toContain('link.ts')
+    expect(files).toContain('real/target.ts')
+    expect(files).not.toContain('dir-link')
+    expect(files).not.toContain('broken.ts')
   })
 
   test('returns the cached listing until a refresh is forced', async () => {
@@ -60,7 +83,7 @@ describe('getWorkspaceFiles', () => {
     await mkdir(path.join(tempRoot, 'packages', 'app', 'node_modules'), { recursive: true })
     await writeFile(path.join(tempRoot, 'packages', 'app', 'node_modules', 'dep.js'), 'x')
     await writeFile(path.join(tempRoot, 'packages', 'app', 'index.ts'), 'x')
-    expect(await getWorkspaceFiles(true)).toEqual([path.join('packages', 'app', 'index.ts')])
+    expect(await getWorkspaceFiles(true)).toEqual(['packages/app/index.ts'])
   })
 
   test('keeps the active workspace cached when scans overlap', async () => {

@@ -1,0 +1,44 @@
+# Agent orchestration review
+
+## What happens during a swarm
+
+The interactive and headless paths share the same [command preparation](../src/agents/swarm.ts). The coordinator checks that `runAgents` is enabled and submits three explorer assignments through the tool executor. The conversation stores the batch as a tool call with its results, so a resumed session can replay the evidence. The coordinator then takes its normal model turn. The three assignments cover behavior, possible changes and verification. They use the selected model and receive the issue text and expanded file mentions.
+
+Explorers can read and search. The previous explorer policy included slash commands, which can expand embedded shell directives. That route is now closed. Each level of delegation intersects the role's tools with the caller's visible tools. With `--allowed-tools runAgents,read,grep,write`, the explorers receive only `read` and `grep`.
+
+## Running work concurrently
+
+| Mechanism | When to use it | How results arrive |
+| --- | --- | --- |
+| `/swarm <issue>` | A user requests parallel investigation | The coordinator receives the three reports before its first model step |
+| `spawnAgent` | One independent assignment | Foreground output or a background task ID |
+| `runAgents` | Several independent assignments | Ordered reports or an ordered list of background IDs |
+| `workflow` | Data-dependent calls, branching or aggregation | A script returns the selected evidence and a run summary |
+
+A batch admits four agents by default. A queued task can be cancelled before it obtains a slot. A foreground batch follows the caller's signal. Background work has its own controller so a later turn can collect the results. A failed launch cancels siblings already submitted. A failed agent appears in the completed batch alongside successful results.
+
+Use `Ctrl+B` to inspect activity. Task tools in a conversation filter on its session ID. A wait in `any` mode returns the terminal subset, including failures and cancellations. Remove those IDs before waiting on the remainder.
+
+## Performance measurements
+
+Run `bun run bench:tasks`. The fixture uses an isolated data root, 500 historical records, eight active tasks and ten concurrent bursts per sample. Each sample checks that all 508 tasks and all eight final progress values survived. Times below are five local samples in milliseconds on Windows with Bun 1.4.2.
+
+| Implementation | Samples | Median | Decision |
+| --- | --- | ---: | --- |
+| Re-read, rewrite, reload and sort for each update | 582.2, 488.1, 450.5, 465.9, 454.9 | 465.9 | Baseline |
+| Batch updates and merge changed rows in memory | 57.7, 59.5, 59.7, 59.3, 54.4 | 59.3 | Replaced to simplify snapshot consistency |
+| Batch updates and publish the committed records | 74.2, 59.5, 66.8, 66.9, 61.9 | 66.8 | Kept |
+
+The final median is about 7 times faster for this workload. The test suite checks the number of notifications per burst to avoid machine-dependent timing failures. These figures measure task persistence and notification overhead. Model latency and network time are outside the benchmark.
+
+## Verification and limits
+
+- `bun run release:check` runs the type check, lint, tests, compilation and smoke checks. The compiled CLI talks to a loopback provider fixture. The fixture checks tool visibility, three explorer responses, a programmatic read and final synthesis. It does not assess live model quality.
+- Workers share the checkout. Assign disjoint paths and have the coordinator review and test the integrated changes. The workflow worktree option remains advisory.
+- Concurrency is bounded per batch or workflow. Nested batches do not share a global cost budget. Workflow token accounting estimates returned text, excluding provider input and reasoning costs.
+- The JavaScript VM runs in the CLI process. Treat scripts as trusted code. Per-call permissions and the direct call limit do not provide OS isolation.
+- Task persistence uses JSONL with an in-process mutation queue. Separate CLI processes using the same data directory can still race during writes or startup reconciliation. Use one coordinator for a swarm. Background jobs do not resume execution after process exit.
+
+## Design references
+
+[OpenCode](https://github.com/anomalyco/opencode#agents) informed the split between investigation and implementation. [FreeHand](https://github.com/microsoft/FreeHand) illustrates keeping intermediate computation under model control. [Pi](https://github.com/earendil-works/pi) informed the focus on extensibility and consistent interactive and headless behavior. Gambit keeps a single permission and hook pipeline for workflow calls and ordinary tools.

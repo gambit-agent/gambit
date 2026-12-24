@@ -69,31 +69,22 @@ export const slashCommandSchema = z.object({
     .optional(),
 })
 
-export const spawnAgentSchema = z.object({
+const delegationSchema = z.object({
   role: z
     .enum(['default', 'explorer', 'worker'])
     .default('default')
     .describe('Delegated agent role: explorer is read-only, worker can edit/run shell, default has the broad default tool set.'),
-  prompt: z.string().describe('Clear prompt for the delegated agent, including objective, relevant files, and constraints.'),
-  description: z.string().optional().describe('Short task title shown in task lists and permission prompts.'),
-  background: z.boolean().optional().describe('Run in the background and return a task_id. Defaults to false.'),
+  prompt: z.string().trim().min(1).describe('Clear prompt for the delegated agent, including objective, relevant files, and constraints.'),
+  description: z.string().trim().min(1).max(160).optional().describe('Task title shown in the drawer.'),
 })
 
+const background = z.boolean().optional().describe('Return task IDs immediately. Defaults to waiting for results.')
+export const spawnAgentSchema = delegationSchema.extend({ background })
+
 export const runAgentsSchema = z.object({
-  agents: z
-    .array(
-      z.object({
-        role: z
-          .enum(['default', 'explorer', 'worker'])
-          .default('default')
-          .describe('Delegated agent role: explorer is read-only, worker can edit/run shell, default has the broad default tool set.'),
-        prompt: z.string().describe('Clear prompt for the delegated agent, including objective, relevant files, and constraints.'),
-        description: z.string().optional().describe('Short task title shown in task lists and permission prompts.'),
-      }),
-    )
-    .min(1)
-    .max(20)
-    .describe('Delegated agents to run concurrently and wait for. Use when every result is needed before continuing.'),
+  agents: z.array(delegationSchema).min(1).max(20),
+  background,
+  concurrency: z.number().int().min(1).max(16).optional().describe('Concurrent agents in this batch. Defaults to 4.'),
 })
 
 export const workflowSchema = z.object({
@@ -105,7 +96,7 @@ export const workflowSchema = z.object({
         "First statement: export const meta = { name: 'short_snake_case', description: 'non-empty description' }.",
         'The orchestrator must be deterministic: Date.now(), new Date(), and Math.random() are unavailable.',
         'Use phase(title), agent(prompt, opts), parallel(thunks), pipeline(items, ...stages), log(message), args, cwd, process.cwd(), and budget.',
-        'The workflow must call agent() at least once.',
+        'Call agent() or callTool(name, input) at least once.',
       ].join(' '),
     ),
   args: z.unknown().optional().describe('Optional JSON value exposed to the workflow script as global args.'),
@@ -115,7 +106,7 @@ export const workflowSchema = z.object({
     .min(1)
     .max(16)
     .optional()
-    .describe('Maximum number of workflow subagents to run concurrently. Defaults to available CPU minus two, capped at 16.'),
+    .describe('Maximum concurrent workflow agents and tool calls. Defaults to available CPU minus two, capped at 16.'),
   tokenBudget: z
     .number()
     .int()
@@ -143,6 +134,7 @@ export const getTaskStatusSchema = z.object({
 
 export const waitForTasksSchema = z.object({
   taskIds: z.array(z.string()).min(1).max(50).describe('Task ids to wait for.'),
+  mode: z.enum(['any', 'all']).optional().describe('Return on the first finished task or wait for all (default).'),
   timeoutMs: z.number().int().positive().optional().describe('Optional timeout in milliseconds. Omit for no timeout.'),
 })
 

@@ -146,6 +146,25 @@ Slash commands (`/name [args]`) are loaded from markdown files in `~/.gambit/com
 
 Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), or **Z.AI Coding Plan**. API-key providers ask for a key, LM Studio accepts a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-4`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-4o` or `chatgpt:gpt-5.5`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, or `LMSTUDIO_BASE_URL`.
 
+### Swarms and programmatic tool calls
+
+Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks.
+
+For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
+
+Workflow scripts can filter results and feed one tool into another without an intermediate model round trip. For example, the model can pass this script to `workflow`.
+
+```js
+export const meta = { name: 'inspect_config', description: 'Check the build settings' }
+const files = ['package.json', 'tsconfig.json']
+return await parallel(files.map(path => async () => {
+  const text = await callTool('read', { path })
+  return { path, settings: text.split('\n').filter(line => /strict|typecheck/.test(line)) }
+}))
+```
+
+A workflow can make up to 64 direct calls to `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `listTasks`, `getTaskStatus`, `waitForTasks`, and `readTaskOutput`. Calls share the workflow concurrency limit with agents and use the active tool list, permission checks and hooks. Review scripts before approval. The JavaScript VM runs inside Gambit and provides no OS-level isolation.
+
 Dynamic workflows are useful for decomposable work such as fan-out research, adversarial review, tournament-style comparisons, large migrations, and loop-until-done investigations. The model can also trigger a workflow from a plain prompt such as “use a workflow to verify every claim in this draft.”
 
 Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.gambit/skills/` (and the cross-client `.agents/skills/` convention at both scopes). See [Agent Skills](#agent-skills) below.
@@ -236,7 +255,8 @@ Default registered tools (see `src/tools/builtins.ts`):
 - `listTasks`, `getTaskStatus`, `readTaskOutput`, `cancelTask` — inspect and control background shell/agent tasks.
 - `writeMemory` — persist typed memory records (`user`, `feedback`, `project`, `reference`).
 - `spawnAgent` — delegate to a local subagent (`default`, `explorer`, or `worker`).
-- `workflow` — execute a deterministic JavaScript workflow that orchestrates Gambit subagents with `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
+- `runAgents` — launch and collect a batch, or return task IDs for background work.
+- `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
 - `EnterPlanMode` / `ExitPlanMode` — structured plan-then-execute workflow. The agent explores the codebase, writes a plan, gets user approval, then implements.
 - MCP management: `list-mcp-resources`, `read-mcp-resource`, `list-mcp-tools`, `call-mcp-tool`, `list-mcp-servers`, `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server`.
 

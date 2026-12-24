@@ -4,7 +4,7 @@ import type { ReactNode } from 'react'
 
 import { theme } from '../theme'
 
-export type PopupOverlaySize = 'medium' | 'large' | 'xlarge'
+export type PopupOverlaySize = 'medium' | 'large' | 'xlarge' | 'xxlarge'
 
 export interface PopupOverlayProps {
   children: ReactNode
@@ -19,6 +19,16 @@ const popupWidths: Record<PopupOverlaySize, number> = {
   medium: 60,
   large: 88,
   xlarge: 116,
+  xxlarge: 152,
+}
+
+/**
+ * The width a popup of this size actually gets. Panels that lay out their own
+ * columns need the same number the overlay uses, or their internal widths
+ * over-run the container and the content wraps.
+ */
+export function getPopupWidth(size: PopupOverlaySize, terminalWidth: number): number {
+  return Math.min(popupWidths[size], Math.max(1, terminalWidth - 2))
 }
 
 export function PopupOverlay({

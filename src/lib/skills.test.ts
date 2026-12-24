@@ -1,24 +1,26 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { setWorkspaceRootForTesting, workspaceRoot as originalWorkspaceRoot } from "../config";
 import {
   activateSkill,
   buildActivateSkillToolDescription,
   loadSkills,
   setSkillDirectoriesForTesting,
 } from "./skills";
+import { setupTempWorkspace, type TempWorkspace } from "./test-workspace";
 
+let workspace: TempWorkspace;
 let workspaceDir: string;
 let userRoot: string;
 let projectSkillsDir: string;
 let userSkillsDir: string;
-let originalWorkspaceRootEnv: string | undefined;
 
 beforeEach(async () => {
-  workspaceDir = await mkdtemp(path.join(tmpdir(), "gambit-skills-project-"));
+  workspace = await setupTempWorkspace("gambit-skills-project-");
+  workspaceDir = workspace.dir;
+  // Plain temp dir (not a workspace): the user root must not move the global root.
   userRoot = await mkdtemp(path.join(tmpdir(), "gambit-skills-user-"));
   projectSkillsDir = path.join(workspaceDir, ".gambit", "skills");
   userSkillsDir = path.join(userRoot, ".gambit", "skills");
@@ -26,22 +28,13 @@ beforeEach(async () => {
   await mkdir(projectSkillsDir, { recursive: true });
   await mkdir(userSkillsDir, { recursive: true });
 
-  originalWorkspaceRootEnv = process.env.WORKSPACE_ROOT;
-  process.env.WORKSPACE_ROOT = workspaceDir;
-  setWorkspaceRootForTesting(workspaceDir);
   setSkillDirectoriesForTesting({ project: projectSkillsDir, user: userSkillsDir });
 });
 
 afterEach(async () => {
-  await removeDirectoryWithRetry(workspaceDir);
-  await removeDirectoryWithRetry(userRoot);
+  await workspace.cleanup();
+  await rm(userRoot, { recursive: true, force: true });
 
-  if (originalWorkspaceRootEnv === undefined) {
-    delete process.env.WORKSPACE_ROOT;
-  } else {
-    process.env.WORKSPACE_ROOT = originalWorkspaceRootEnv;
-  }
-  setWorkspaceRootForTesting(originalWorkspaceRoot);
   setSkillDirectoriesForTesting({ project: null, user: null });
 });
 
@@ -173,17 +166,3 @@ test("buildActivateSkillToolDescription reports empty catalog without crashing",
   const description = buildActivateSkillToolDescription([]);
   expect(description).toContain("No skills are currently installed.");
 });
-
-async function removeDirectoryWithRetry(directory: string): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      await rm(directory, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      if ((error as { code?: string }).code !== "EBUSY" || attempt === 4) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
-}

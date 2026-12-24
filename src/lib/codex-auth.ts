@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 
 import { decodeJwt, isJwtExpired } from './jwt'
+import { getTrimmedEnv } from './env'
 
 const TOKEN_URL = 'https://auth.openai.com/oauth/token'
 const CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
@@ -35,7 +36,7 @@ export function modelRequiresApiKey(modelId: string): boolean {
 }
 
 export async function getCodexAuthToken(): Promise<CodexAuthToken> {
-  const envToken = Bun.env.OPENAI_CODEX_ACCESS_TOKEN?.trim() || Bun.env.CODEX_ACCESS_TOKEN?.trim()
+  const envToken = getTrimmedEnv('OPENAI_CODEX_ACCESS_TOKEN') || getTrimmedEnv('CODEX_ACCESS_TOKEN')
   if (envToken) {
     return {
       accessToken: envToken,
@@ -43,7 +44,7 @@ export async function getCodexAuthToken(): Promise<CodexAuthToken> {
     }
   }
 
-  const authPath = Bun.env.CODEX_AUTH_FILE?.trim() || path.join(homedir(), '.codex', 'auth.json')
+  const authPath = getTrimmedEnv('CODEX_AUTH_FILE') || path.join(homedir(), '.codex', 'auth.json')
   const auth = await readCodexAuthFile(authPath)
   const accessToken = auth.tokens?.access_token
   const refreshToken = auth.tokens?.refresh_token
@@ -157,7 +158,13 @@ async function extractOAuthErrorCode(response: Response): Promise<string | null>
       const code = (json.error as { code?: unknown }).code
       if (typeof code === 'string' && code) return code
     }
-  } catch {}
+  } catch {
+    // Best-effort parse only: OAuth error bodies can be non-JSON. Swallowing
+    // is intentional — callers already report the HTTP status + error code
+    // path, and the body may echo token material (never log it).
+    console.debug('Codex OAuth error body was not JSON; reporting status only.')
+    return null
+  }
   return null
 }
 

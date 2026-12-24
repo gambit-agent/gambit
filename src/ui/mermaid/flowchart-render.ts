@@ -1,4 +1,4 @@
-import { CharCanvas, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP, type StrokeStyle } from './canvas'
+import { CharCanvas, type StrokeStyle } from './canvas'
 import type { Flowchart, FlowEdge, FlowNode, FlowNodeShape } from './flowchart-parse'
 
 /**

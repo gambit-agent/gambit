@@ -11,7 +11,8 @@ import {
   updateMCPServer,
   type MCPServerConfig,
 } from '../lib/mcp-config'
-import type { ToolDefinition } from './tool-types'
+import { getChildEnvObject } from '../lib/env'
+import type { AnyToolDefinition, ToolDefinition } from './tool-types'
 
 type AnyTransport = StdioClientTransport | StreamableHTTPClientTransport
 
@@ -24,7 +25,7 @@ const clientCache = new Map<string, CachedClient>()
 const clientPromises = new Map<string, Promise<Client>>()
 
 interface DiscoveryCacheEntry {
-  tools?: ToolDefinition<any, any>[]
+  tools?: AnyToolDefinition[]
   failureExpiresAt?: number
 }
 const discoveryCache = new Map<string, DiscoveryCacheEntry>()
@@ -65,7 +66,9 @@ function buildTransport(config: MCPServerConfig): AnyTransport {
       return new StdioClientTransport({
         command: config.command,
         args: config.args ?? [],
-        env: { ...process.env, ...(config.env ?? {}) } as Record<string, string>,
+        // Intentional passthrough: children inherit the live process env plus
+        // config overrides, minus the variables we synthesized for ourselves.
+        env: { ...getChildEnvObject(), ...(config.env ?? {}) } as Record<string, string>,
       })
     }
     case 'streamable-http': {
@@ -86,8 +89,13 @@ function buildTransport(config: MCPServerConfig): AnyTransport {
         Object.keys(headers).length > 0 ? { requestInit: { headers } } : undefined
       return new StreamableHTTPClientTransport(new URL(config.url), init)
     }
-    default:
-      throw new Error(`MCP server '${config.name}': unsupported transport type '${(config as any).type}'.`)
+    default: {
+      // Config is a discriminated union on `type`; an unknown transport can
+      // only arrive via unchecked config data, so narrow defensively through
+      // unknown (never token material, just the type label for the error).
+      const rawType = (config as unknown as { name: string; type?: unknown }).type
+      throw new Error(`MCP server '${config.name}': unsupported transport type '${typeof rawType === 'string' ? rawType : String(rawType)}'.`)
+    }
   }
 }
 
@@ -377,7 +385,7 @@ const toggleMCPServerTool: ToolDefinition<typeof toggleMCPServerSchema, string> 
   },
 }
 
-export const mcpManagementTools: ToolDefinition<any, any>[] = [
+export const mcpManagementTools: AnyToolDefinition[] = [
   listMCPResourcesTool,
   readMCPResourceTool,
   listMCPToolsTool,
@@ -512,7 +520,7 @@ export function buildZodSchemaForTool(tool: MCPListToolsEntry): ZodTypeAny {
   return jsonSchemaToZod({ ...jsonSchema, type: 'object' })
 }
 
-function buildDiscoveredToolDefinition({ serverName, tool }: DiscoveredTool): ToolDefinition<any, any> {
+function buildDiscoveredToolDefinition({ serverName, tool }: DiscoveredTool): AnyToolDefinition {
   const id = formatMCPToolId(serverName, tool.name)
   const inputSchema = buildZodSchemaForTool(tool)
   const baseDescription = tool.description
@@ -525,9 +533,11 @@ function buildDiscoveredToolDefinition({ serverName, tool }: DiscoveredTool): To
     displayName: `${serverName}: ${tool.name}`,
     description,
     inputSchema,
-    execute: async (input: unknown) => {
+    execute: async (parsed: unknown) => {
       const client = await getOrCreateMCPClient(serverName)
-      const args = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
+      // Discovered schemas are runtime-dynamic by nature (MCP servers supply
+      // arbitrary JSON Schema); narrow the validated input to a record here.
+      const args: Record<string, unknown> = isPlainObject(parsed) ? parsed : {}
       const result = await client.callTool({ name: tool.name, arguments: args })
       return flattenCallToolResult(result)
     },
@@ -538,14 +548,14 @@ function buildDiscoveredToolDefinition({ serverName, tool }: DiscoveredTool): To
   }
 }
 
-export async function discoverMCPTools(options: { timeoutMs?: number } = {}): Promise<ToolDefinition<any, any>[]> {
+export async function discoverMCPTools(options: { timeoutMs?: number } = {}): Promise<AnyToolDefinition[]> {
   const timeoutMs = options.timeoutMs ?? 5000
   const servers = Object.values(listEnabledMCPServers())
   if (servers.length === 0) return []
 
   const now = Date.now()
   const results = await Promise.allSettled(
-    servers.map(async (server): Promise<ToolDefinition<any, any>[]> => {
+    servers.map(async (server): Promise<AnyToolDefinition[]> => {
       const cached = discoveryCache.get(server.name)
       if (cached?.tools) return cached.tools
       if (cached?.failureExpiresAt && cached.failureExpiresAt > now) {
@@ -565,7 +575,7 @@ export async function discoverMCPTools(options: { timeoutMs?: number } = {}): Pr
     }),
   )
 
-  const discovered: ToolDefinition<any, any>[] = []
+  const discovered: AnyToolDefinition[] = []
   for (const [index, result] of results.entries()) {
     if (result.status === 'fulfilled') {
       discovered.push(...result.value)

@@ -2,10 +2,13 @@ import { spawn } from 'node:child_process'
 import { Readable } from 'node:stream'
 
 import { MAX_SHELL_OUTPUT, workspaceRoot } from '../config'
+import { bashExecutable } from '../lib/bash'
+import { getChildEnvObject } from '../lib/env'
 import { appendTruncationNotice, collectBoundedText } from '../lib/process-output'
 import { appendTaskOutput, writeTaskOutput } from './task-output'
 import type { TaskRecord } from './task-types'
 import { TaskRuntime } from './task-runtime'
+import { trackWindowsJob } from './windows-job'
 
 export interface ShellTaskResult {
   task: TaskRecord
@@ -37,6 +40,14 @@ export const DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS = 10 * 60_000
 /** Grace period between SIGTERM and SIGKILL when tearing down a process group. */
 const KILL_ESCALATION_GRACE_MS = 2_000
 
+/**
+ * How long a cancelled run waits for stdio to flush after the shell exits
+ * before dropping pipes an orphaned descendant may still be holding.
+ */
+const ORPHANED_PIPE_GRACE_MS = 500
+
+const isWindows = process.platform === 'win32'
+
 function formatTimeoutDuration(ms: number): string {
   if (ms >= 60_000 && ms % 60_000 === 0) {
     return `${ms / 60_000}m`
@@ -45,6 +56,26 @@ function formatTimeoutDuration(ms: number): string {
     return `${ms / 1_000}s`
   }
   return `${ms}ms`
+}
+
+/**
+ * Ends a still-open child pipe by signalling EOF rather than destroying it, so
+ * readers finish with the output captured so far instead of an abort error.
+ */
+function endStream(stream: Readable | null): void {
+  if (!stream || stream.readableEnded || stream.destroyed) {
+    return
+  }
+  stream.once('end', () => stream.destroy())
+  try {
+    stream.push(null)
+  } catch {
+    // `readableEnded` only flips once 'end' has been *emitted*, so EOF may
+    // already be set internally while the guard above still reads false. The
+    // push then throws ERR_STREAM_PUSH_AFTER_EOF, which would surface out of
+    // collectBoundedText and turn a cancelled run — which should return the
+    // output captured so far — into a rejected promise. Nothing left to end.
+  }
 }
 
 function formatShellResult(exitCode: number | null, stdout: string, stderr: string): string {
@@ -109,20 +140,54 @@ export class ShellTaskRunner {
     }
 
     const runProcess = async (): Promise<ShellTaskResult> => {
-      // Spawn detached so the shell becomes the leader of a new process group;
-      // aborting kills the whole group (including grandchildren), not just the
-      // direct bash process.
-      const child = spawn('bash', ['-lc', trimmedCommand], {
+      // On POSIX, spawn detached so the shell becomes the leader of a new
+      // process group; aborting kills the whole group (including
+      // grandchildren), not just the direct bash process.
+      //
+      // Windows has no process groups to lead, and `detached: true` there gives
+      // the child its own console window — every command run would pop up a
+      // terminal. Keep it hidden and attach the process to a Windows job.
+      const child = spawn(bashExecutable(), ['-lc', trimmedCommand], {
         cwd: options.cwd ?? workspaceRoot,
-        detached: true,
+        // Not the raw process env: variables we synthesized for ourselves
+        // (NODE_ENV=production, for React's build) would otherwise change how
+        // the user's own build and install commands behave.
+        env: getChildEnvObject(),
+        detached: !isWindows,
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 
-      const killProcessGroup = (signal: NodeJS.Signals) => {
+      const job = isWindows && child.pid ? trackWindowsJob(child.pid) : null
+      const killProcessTree = (force: boolean) => {
         const pid = child.pid
         if (typeof pid !== 'number') {
           return
         }
+        if (isWindows) {
+          if (job?.terminate()) return
+          try {
+            // /t includes descendants, /f forces termination.
+            spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            }).on('error', () => {
+              try {
+                child.kill()
+              } catch {
+                // Process already exited.
+              }
+            })
+          } catch {
+            try {
+              child.kill()
+            } catch {
+              // Process already exited.
+            }
+          }
+          return
+        }
+        const signal: NodeJS.Signals = force ? 'SIGKILL' : 'SIGTERM'
         try {
           process.kill(-pid, signal)
         } catch {
@@ -136,11 +201,16 @@ export class ShellTaskRunner {
 
       let escalation: ReturnType<typeof setTimeout> | null = null
       const onAbort = () => {
-        killProcessGroup('SIGTERM')
+        if (isWindows) {
+          // Windows has no graceful signal to escalate from.
+          killProcessTree(true)
+          return
+        }
+        killProcessTree(false)
         escalation = setTimeout(() => {
           // Kill the whole group even if the direct shell already exited, so
           // grandchildren that ignore SIGTERM cannot linger and hold the pipes.
-          killProcessGroup('SIGKILL')
+          killProcessTree(true)
         }, KILL_ESCALATION_GRACE_MS)
         escalation.unref?.()
       }
@@ -150,9 +220,27 @@ export class ShellTaskRunner {
         controller.signal.addEventListener('abort', onAbort, { once: true })
       }
 
+      // 'close' (rather than 'exit') guarantees every byte of stdio was read
+      // before the run resolves.
       const exited = new Promise<number | null>((resolve, reject) => {
         child.once('error', reject)
         child.once('close', (code) => resolve(code))
+      })
+
+      // A cancelled run must not wait on a process that outlived the kill — on
+      // Windows there is no process group, so a grandchild can survive taskkill
+      // and hold the inherited pipes open long after the shell is gone. Once the
+      // shell itself has exited, give the pipes a moment to flush and then drop
+      // them so 'close' can fire.
+      child.once('exit', () => {
+        if (!controller.signal.aborted) {
+          return
+        }
+        const dropPipes = setTimeout(() => {
+          endStream(child.stdout)
+          endStream(child.stderr)
+        }, ORPHANED_PIPE_GRACE_MS)
+        dropPipes.unref?.()
       })
 
       try {
@@ -205,6 +293,7 @@ export class ShellTaskRunner {
           timedOut,
         }
       } finally {
+        job?.close()
         controller.signal.removeEventListener('abort', onAbort)
         if (escalation) {
           clearTimeout(escalation)

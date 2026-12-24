@@ -102,7 +102,7 @@ export class PermissionEngine {
       },
     })
 
-    const dequeued = await dequeuePermissionRequest()
+    await dequeuePermissionRequest()
     await this.refresh()
 
     // Key by this caller's own request id so decisions map 1:1 to waiters,

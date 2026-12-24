@@ -16,6 +16,7 @@ import type { TaskRuntime } from '../tasks/task-runtime'
 export interface ToolExecutionContext {
   workspaceRoot: string
   toolCallId: string
+  callTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<unknown>
   signal?: AbortSignal
   cwd?: string
   outputDirectory?: string
@@ -36,6 +37,7 @@ export interface ToolExecutionContext {
     delegationDepth?: number
     maxDelegationDepth?: number
     maxSteps?: number
+    toolIds?: readonly string[]
   }
 }
 
@@ -109,4 +111,8 @@ export interface ToolDefinition<InputSchema extends ZodTypeAny, Output> {
   permissionMetadata?: ToolPermissionMetadata<z.infer<InputSchema>>
 }
 
+// Heterogeneity boundary: the registry/pipeline hold tools with different
+// input/output shapes in one collection. Runtime narrowing happens via zod
+// `parse` in the execution pipeline, so this alias stays generic.
+// biome-ignore lint/suspicious/noExplicitAny: intentional boundary (see above).
 export type AnyToolDefinition = ToolDefinition<any, any>

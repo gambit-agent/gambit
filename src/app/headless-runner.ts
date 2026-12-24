@@ -1,6 +1,7 @@
 import { generateId } from '../lib/id'
 import { loadImageAttachment, type ImageAttachment } from '../lib/image-attachments'
 
+import { prepareSwarmInput } from '../agents/swarm'
 import { defaultModel } from '../config'
 import {
   buildGoalRunPrompt,
@@ -56,6 +57,9 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   executeshell: 'executeShell',
   task: 'spawnAgent',
   spawnagent: 'spawnAgent',
+  runagents: 'runAgents',
+  waitfortasks: 'waitForTasks',
+  workflow: 'workflow',
   slashcommand: 'slashCommand',
   readtaskoutput: 'readTaskOutput',
   listtasks: 'listTasks',
@@ -89,7 +93,7 @@ export interface RunHeadlessOptions {
 type StreamJsonEvent = StreamEvent
 
 type HeadlessPreparedInput =
-  | { kind: 'run'; prompt: string; hiddenContext?: string }
+  | { kind: 'run'; prompt: string; hiddenContext?: string; swarm?: boolean }
   | { kind: 'local'; output: string; isError?: boolean }
 
 export interface HeadlessTurnOutcome {
@@ -204,6 +208,8 @@ export async function prepareHeadlessInput(
   if (routed.name === 'goal') {
     return prepareHeadlessGoalInput(runtime, routed.argument)
   }
+
+  if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
 
   if (routed.name === 'workflow') {
     return prepareHeadlessWorkflowInput(runtime, routed.argument)
@@ -594,6 +600,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
 
       const turn = await runtime.conversationRunner.runTurn({
         userInput: prepared.prompt,
+        swarm: prepared.swarm,
         apiKey,
         modelId: modelId!,
         reasoningEffort,

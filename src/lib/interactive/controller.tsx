@@ -460,7 +460,7 @@ export function useInteractiveController({
         case "clear-screen": {
           try {
             renderer?.console?.clear()
-          } catch (error) {
+          } catch {
           }
           return match.preventDefault ?? false
         }

@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { testRender } from '@opentui/react/test-utils'
-import { act, useEffect, useRef, type MutableRefObject } from 'react'
+import { act, useEffect, type MutableRefObject } from 'react'
 import { useKeyboard } from '@opentui/react'
 import type { ParsedKey } from '@opentui/core'
 

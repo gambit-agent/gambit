@@ -1,5 +1,7 @@
 import { useCallback } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
 
+import { prepareSwarmInput } from '../../agents/swarm'
 import type { AppRuntime } from '../../app/bootstrap'
 import {
   buildGoalRunPrompt,
@@ -76,7 +78,7 @@ export function useReplSubmit({
   persistModelSelection: (nextModelId: string, nextReasoningEffort: ReasoningEffort | null) => void
   handleModelFilterSubmit: (value: string) => void
   modelPickerFetchState: string
-  setMcpOverlayOpen: (open: boolean) => void
+  setMcpOverlayOpen: Dispatch<SetStateAction<boolean>>
   openThemesPicker: () => void
   openConnectPicker: (providerId?: string) => void
 }) {
@@ -113,7 +115,7 @@ export function useReplSubmit({
     async (
       prompt: string,
       signal: AbortSignal,
-      options: { hiddenContext?: string; attachments?: ImageAttachment[] } = {},
+      options: { swarm?: boolean; hiddenContext?: string; attachments?: ImageAttachment[] } = {},
     ) => {
       const runConfig = getRunConfig('chatting')
       if (!runConfig) {
@@ -145,6 +147,7 @@ export function useReplSubmit({
       try {
         await runtime.conversationRunner.runTurn({
           userInput: prompt,
+          swarm: options.swarm,
           apiKey: runConfig.apiKey,
           modelId: runConfig.modelId,
           reasoningEffort,
@@ -425,6 +428,13 @@ export function useReplSubmit({
           if (await handleGoalCommand(routed.argument, '/goal', signal)) {
             return
           }
+        }
+
+        if (routed.name === 'swarm') {
+          const command = await prepareSwarmInput(routed.argument)
+          if (command.kind === 'local') await pushSystemMessage(runtime, command.output)
+          else await runUserPrompt(command.prompt, signal, { swarm: true, attachments })
+          return
         }
 
         if (routed.name === 'workflow') {

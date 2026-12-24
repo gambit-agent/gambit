@@ -8,7 +8,7 @@ import {
   renderWorkflowText,
   type WorkflowSnapshot,
 } from '../../workflows/workflow-display'
-import { maxDelegationDepth as defaultMaxDelegationDepth } from '../../config'
+import { delegationContext } from './agent-tools'
 import { createSerialQueue } from '../../lib/serial-queue'
 import { writeTaskOutput } from '../../tasks/task-output'
 import type { TaskRecord, UpdateTaskInput } from '../../tasks/task-types'
@@ -27,11 +27,12 @@ interface StructuredOutputCapture {
 }
 
 const workflowDescription = [
-  'Execute a deterministic JavaScript orchestrator that runs multiple Gambit subagents.',
+  'Execute a deterministic JavaScript orchestrator with optional subagents.',
+  'Use await callTool(name, input) for read, glob, grep, edit, write, patchFile, bash, listTasks, getTaskStatus, waitForTasks, readTaskOutput. Up to 64 calls, subject to current permissions.',
   "The script must start with export const meta = { name: 'short_snake_case', description: 'non-empty description' }.",
   'Available globals: agent(prompt, opts), parallel(thunks), pipeline(items, ...stages), phase(title), log(message), args, cwd, process.cwd(), and budget.',
   'Date.now(), new Date(), and Math.random() are unavailable in workflow scripts.',
-  'Use this only for decomposable multi-agent work such as fan-out/fan-in research, adversarial verification, tournaments, repeated checks, or complex migrations.',
+  'Use for multi-step tool pipelines, parallel research, verification, or migrations.',
   'Do not use workflow for a single quick file read or edit.',
   'parallel() takes functions, not promises: await parallel(items.map(item => () => agent(...))).',
   'Every agent() call should include a unique short label option.',
@@ -73,16 +74,7 @@ export function createWorkflowTool(): AnyToolDefinition[] {
 }
 
 async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionContext): Promise<string> {
-  if (!context.agentTaskRunner || !context.agentExecutionOptions) {
-    throw new Error('Agent task runner is not configured.')
-  }
-
-  const currentDepth = context.agentExecutionOptions.delegationDepth ?? 0
-  const maxDepth = context.agentExecutionOptions.maxDelegationDepth ?? defaultMaxDelegationDepth
-  if (currentDepth >= maxDepth) {
-    throw new Error(`Maximum delegation depth reached (${maxDepth}).`)
-  }
-
+  const { runner, shared } = delegationContext(context)
   const script = normalizeWorkflowScript(input.script)
   const parsed = parseWorkflowScript(script)
   let snapshot: WorkflowSnapshot = createWorkflowSnapshot(parsed.meta)
@@ -153,28 +145,23 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
     })
   }
 
+  const controller = new AbortController()
+  const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal
+  const unregister = workflowTask && context.taskRuntime?.registerController(workflowTask.id, controller)
+
   const agent = {
     run: async (prompt: string, options: WorkflowAgentRunOptions) => {
       const capture: StructuredOutputCapture = { called: false, value: undefined }
       const extraTools = options.schema ? createStructuredOutputTools(options.schema, capture) : undefined
-      const result = await context.agentTaskRunner!.run({
+      const result = await runner.run({
+        ...shared,
         role: options.role,
         prompt: buildWorkflowAgentPrompt(prompt, options, Boolean(options.schema)),
         title: options.label,
         background: false,
-        apiKey: context.agentExecutionOptions!.apiKey,
-        modelId: options.modelId ?? context.agentExecutionOptions!.modelId,
-        reasoningEffort: context.agentExecutionOptions!.reasoningEffort,
-        providerSlug: context.agentExecutionOptions!.providerSlug,
-        baseSystemPrompt: context.agentExecutionOptions!.baseSystemPrompt,
-        agentExecutionOptions: {
-          ...context.agentExecutionOptions!,
-          delegationDepth: currentDepth + 1,
-          maxDelegationDepth: maxDepth,
-        },
+        modelId: options.modelId ?? shared.modelId,
         extraTools,
-        signal: options.signal ?? context.signal,
-        sessionId: context.sessionId,
+        signal: options.signal,
       })
 
       if (options.schema) {
@@ -193,7 +180,8 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
       cwd: context.cwd ?? context.workspaceRoot,
       args: input.args,
       agent,
-      signal: context.signal,
+      signal,
+      callTool: context.callTool,
       concurrency: input.concurrency,
       tokenBudget: input.tokenBudget,
       onLog(message) {
@@ -228,8 +216,8 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
       },
     })
 
-    if (result.agentCount === 0) {
-      throw new Error('workflow scripts must call agent() at least once')
+    if (result.agentCount === 0 && result.toolCount === 0) {
+      throw new Error('workflow scripts must call agent() or callTool() at least once')
     }
 
     snapshot.result = result.result
@@ -238,6 +226,7 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
 
     const output = [
       `Workflow ${result.meta.name} completed with ${result.agentCount} agent(s).`,
+      ...(result.toolCount ? [`Tool calls: ${result.toolCount}`] : []),
       '',
       renderWorkflowText(snapshot, true, { maxAgents: 12, maxLogs: 4, showResultPreviews: true }),
       '',
@@ -256,19 +245,22 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
       })
     }
 
+    signal.throwIfAborted()
     return output
   } catch (error) {
     await flushWorkflowTaskUpdates()
     if (context.taskRuntime && workflowTask) {
       await context.taskRuntime.updateTask(workflowTask.id, {
-        status: context.signal?.aborted ? 'cancelled' : 'failed',
+        status: signal.aborted ? 'cancelled' : 'failed',
         finishedAt: new Date().toISOString(),
-        progressSummary: context.signal?.aborted ? 'Workflow cancelled' : 'Workflow failed',
-        error: context.signal?.aborted ? null : error instanceof Error ? error.message : String(error),
+        progressSummary: signal.aborted ? 'Workflow cancelled' : 'Workflow failed',
+        error: signal.aborted ? null : error instanceof Error ? error.message : String(error),
         metadata: workflowMetadata(),
       })
     }
     throw error
+  } finally {
+    unregister?.()
   }
 }
 
@@ -280,7 +272,10 @@ function createStructuredOutputTools(schema: JsonSchema, capture: StructuredOutp
         'Call this exactly once when the task is complete.',
         'Do not use prose as the final answer instead of this tool.',
       ].join(' '),
-      inputSchema: jsonSchema(schema as any),
+      // JSON-Schema bridge: the AI SDK's jsonSchema() takes a JSON Schema
+      // object while our parser produces its own JsonSchema interface; the
+      // shapes are structurally identical, so narrow through a record type.
+      inputSchema: jsonSchema(schema as unknown as Record<string, unknown>),
       execute: async (params: unknown) => {
         if (capture.called) {
           throw new Error('structured_output was already called')

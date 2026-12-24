@@ -36,16 +36,21 @@ export interface RuntimeToolSuiteOptions {
  * Wrap a single ToolDefinition into the shape expected by the Vercel AI SDK.
  * The wrapper invokes our ToolExecutor so that hooks, permissions, and artifacts
  * are handled uniformly.
+ *
+ * AI-SDK bridge boundary: the SDK's `tool()` generics require a concrete
+ * input/output pair, but the registry holds heterogeneous definitions whose
+ * inputs are only known at runtime (validated by zod `parse` in the
+ * pipeline). Hence the boundary cast below — it stays at this one call site.
  */
 function toAiTool(
   definition: AnyToolDefinition,
   executor: ToolExecutor,
   context: Partial<ToolExecutionContext>,
 ) {
-  return tool<any, any>({
+  return tool({
     description: definition.description,
-    inputSchema: definition.inputSchema as any,
-    execute: async (input: any, executionOptions: { toolCallId?: string } = {}) => {
+    inputSchema: definition.inputSchema,
+    execute: async (input: unknown, executionOptions: { toolCallId?: string } = {}) => {
       const result = await executor.execute(definition.id, input, {
         ...context,
         workspaceRoot: context.workspaceRoot ?? workspaceRoot,
@@ -53,7 +58,9 @@ function toAiTool(
       })
       return result.output
     },
-  }) as ToolSet[string]
+    // AI-SDK bridge boundary cast (see comment above): ToolSet[string] is the
+    // SDK's own heterogeneous member type.
+  } as unknown as ToolSet[string])
 }
 
 /** Build a ToolRegistry containing all built-in tools (plus optionally MCP tools). */
@@ -113,6 +120,7 @@ export function createAiToolMap(
       return true
     })
 
+  const toolIds = definitions.map(definition => definition.id)
   return Object.fromEntries(
     definitions.map((definition) => [
       definition.id,
@@ -129,7 +137,7 @@ export function createAiToolMap(
         memoryStore: options.memoryStore,
         agentTaskRunner: options.agentTaskRunner,
         hookManager: options.hookManager,
-        agentExecutionOptions: options.agentExecutionOptions,
+        agentExecutionOptions: options.agentExecutionOptions && { ...options.agentExecutionOptions, toolIds },
       }),
     ]),
   )
@@ -153,6 +161,9 @@ export async function createAgentToolMap(options: RuntimeToolOptions = {}): Prom
     outputDirectory: options.outputDirectory,
     onEvent: options.onEvent,
   })
+  const toolIds = agentToolIds.filter(id =>
+    (!options.allowedToolIds || options.allowedToolIds.includes(id)) && !options.disabledToolIds?.includes(id),
+  )
   const entries = agentToolIds.map((id) => {
     if (!registry.get(id)) {
       throw new Error(`Agent tool not registered: ${id}`)
@@ -161,8 +172,10 @@ export async function createAgentToolMap(options: RuntimeToolOptions = {}): Prom
       id,
       {
         execute: async (input: unknown) => {
+          if (!toolIds.includes(id)) throw new Error(`Tool unavailable in this context: ${id}`)
           const result = await executor.execute(id, input, {
             ...options,
+            agentExecutionOptions: options.agentExecutionOptions && { ...options.agentExecutionOptions, toolIds },
             workspaceRoot: options.workspaceRoot ?? workspaceRoot,
             toolCallId: generateId(),
           })

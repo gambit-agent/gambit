@@ -172,3 +172,77 @@ test('shows the goal in the list pane when one is set', async () => {
   expect(frame).toContain('GOAL')
   expect(frame).toContain('ship the auth refactor')
 })
+
+test('keeps the GOAL label visible when a long goal has to be truncated', async () => {
+  const frame = await renderDrawer({
+    goal: 'implement all the code changes needed to finish the activity drawer refactor end to end',
+    activeTasks: [createTask({ id: 'a1', status: 'running', startedAt: '2026-08-04T12:00:00.000Z' })],
+  })
+
+  // A goal wider than the list pane used to wrap onto a second line, which
+  // pushed the label out of the two rows the pane budgets for the goal block.
+  expect(frame).toContain('GOAL')
+  expect(frame).toContain('implement all the code changes')
+  expect(frame).not.toContain('activity drawer refactor end to end')
+})
+
+test('shell rows show the command instead of repeating the kind and status', async () => {
+  const shellTask = (id: string, status: TaskStatus, summary: string, command: string) =>
+    createTask({
+      id,
+      status,
+      kind: 'shell',
+      title: `Shell · ${command}`,
+      startedAt: '2026-08-04T12:00:00.000Z',
+      finishedAt: status === 'running' ? undefined : '2026-08-04T12:00:03.000Z',
+      progressSummary: summary,
+    })
+
+  const frame = await renderDrawer({
+    activeTasks: [
+      shellTask(
+        's1',
+        'running',
+        'Running shell command',
+        '{ export PATH="$HOME/.bun/bin:$PATH"; ./.gambit-tmp/biome check src; }',
+      ),
+    ],
+    recentTasks: [
+      shellTask(
+        's2',
+        'completed',
+        'Shell command completed',
+        '{ export PATH="$HOME/.bun/bin:$PATH"; bun run tsc --noEmit; }',
+      ),
+    ],
+  })
+
+  // The kind column already reads SHELL and the glyph already reads the status,
+  // so neither the `Shell · ` prefix nor the env prelude earns its columns.
+  expect(frame).toContain('biome check src')
+  expect(frame).toContain('bun run tsc --noEmit')
+  expect(frame).not.toContain('Shell · ')
+  expect(frame).not.toContain('export PATH')
+  expect(frame).not.toContain('Shell command completed')
+  expect(frame).not.toContain('Running shell command')
+})
+
+test('shell rows keep a summary that carries real detail', async () => {
+  const frame = await renderDrawer({
+    recentTasks: [
+      createTask({
+        id: 's9',
+        status: 'failed',
+        kind: 'shell',
+        title: 'Shell · bun test src/repl',
+        startedAt: '2026-08-04T12:00:00.000Z',
+        finishedAt: '2026-08-04T12:00:03.000Z',
+        progressSummary: 'Shell command failed with 2',
+        error: 'Shell exited with code 2',
+      }),
+    ],
+  })
+
+  expect(frame).toContain('bun test src/repl')
+  expect(frame).toContain('Shell exited with code 2')
+})
