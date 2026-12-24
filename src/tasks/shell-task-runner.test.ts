@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdirSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -82,6 +83,59 @@ describe('shell task runner', () => {
 
   test('applies a default foreground timeout when none is provided', () => {
     expect(DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS).toBe(10 * 60_000)
+  })
+
+  test('a nonzero exit publishes the failure before the command returns', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const result = await runner.run('echo failed >&2; exit 7', { background: false })
+
+    expect(result.exitCode).toBe(7)
+    expect(result.stderr).toContain('failed')
+    expect(runtime.getSnapshot().tasks[0]).toMatchObject({
+      status: 'failed',
+      error: 'Shell exited with code 7',
+    })
+    expect((await runtime.getTask(result.task.id))?.status).toBe('failed')
+  })
+
+  test('a foreground spawn error clears the running task before rejecting', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    await expect(runner.run('pwd', {
+      background: false,
+      cwd: path.join(root, 'missing'),
+    })).rejects.toThrow()
+
+    const task = runtime.getSnapshot().tasks[0]!
+    expect(task.status).toBe('failed')
+    expect(task.finishedAt).toBeTruthy()
+    expect(task.error).toBeTruthy()
+    expect((await runtime.getTask(task.id))?.status).toBe('failed')
+  })
+
+  test('a background spawn error wakes task waiters with a failure', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const { task } = await runner.run('pwd', { background: true, cwd: path.join(root, 'missing') })
+    const [finished] = await runtime.waitForTasks([task.id], { timeoutMs: 3000 })
+    expect(finished?.status).toBe('failed')
+    expect(finished?.error).toBeTruthy()
+  })
+
+  test('unwritable shell output does not prevent recording a failure', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const unsubscribe = runtime.subscribe(() => {
+      const task = runtime.getSnapshot().tasks[0]
+      // A directory at the output file path rejects both writes and appends.
+      if (task?.status === 'running' && task.outputPath) mkdirSync(task.outputPath)
+    })
+    try {
+      await expect(runner.run('exit 1', { background: false })).rejects.toThrow()
+      const task = runtime.getSnapshot().tasks[0]!
+      expect(task.status).toBe('failed')
+      expect(task.error).toBeTruthy()
+      expect((await runtime.getTask(task.id))?.status).toBe('failed')
+    } finally {
+      unsubscribe()
+    }
   })
 
   test('timeout kills the entire process group, including grandchildren', async () => {

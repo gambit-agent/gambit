@@ -150,7 +150,7 @@ export function useInteractiveController({
   // The session is the single source of truth for the thinking toggle; the
   // React state mirrors it for rendering.
   const [thinkingEnabled, setThinkingEnabled] = useState(() => sessionRef.current.isThinkingEnabled)
-  const [localPermissionMode, setLocalPermissionMode] = useState<PermissionMode>("Normal")
+  const [localPermissionMode, setLocalPermissionMode] = useState(() => sessionRef.current.currentPermissionMode)
   const {
     followUpQueue,
     enqueueFollowUp,

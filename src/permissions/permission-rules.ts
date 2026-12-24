@@ -2,16 +2,22 @@ import type { PermissionDecision } from './permission-types'
 
 export type PermissionMode = 'Normal' | 'Plan' | 'Auto-accept'
 
+export const DEFAULT_INTERACTIVE_PERMISSION_MODE: PermissionMode = 'Auto-accept'
+
 export interface PermissionEvaluationInput {
   toolId: string
   subject: string
   metadata?: Record<string, unknown>
 }
 
+const nextPermissionMode: Record<PermissionMode, PermissionMode> = {
+  'Auto-accept': 'Normal',
+  Normal: 'Plan',
+  Plan: 'Auto-accept',
+}
+
 export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
-  const order: PermissionMode[] = ['Normal', 'Auto-accept', 'Plan']
-  const index = order.indexOf(mode)
-  return order[(index + 1) % order.length] ?? 'Normal'
+  return nextPermissionMode[mode]
 }
 
 /** Tool IDs that are always safe to run (read-only). */
