@@ -66,7 +66,7 @@ export function describeSessionOption(summary: ConversationSessionSummary, isCur
   return parts.join(' · ')
 }
 
-function sanitizeTaskText(value: string): string {
+export function formatSingleLine(value: string): string {
   return value
     .replace(oscPattern, '')
     .replace(ansiPattern, '')
@@ -76,11 +76,11 @@ function sanitizeTaskText(value: string): string {
 }
 
 export function formatTaskTitle(value: string): string {
-  return sanitizeTaskText(value)
+  return formatSingleLine(value)
 }
 
 export function truncateTaskLine(value: string, maxLength: number): string {
-  const normalized = sanitizeTaskText(value)
+  const normalized = formatSingleLine(value)
   if (normalized.length <= maxLength) {
     return normalized
   }

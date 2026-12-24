@@ -20,6 +20,7 @@ import { ConversationPanel } from '../ui/panels/ConversationPanel'
 import { generateId } from '../lib/id'
 import { syncImageAttachments } from '../lib/image-markers'
 import { useInteractiveController } from '../lib/interactive/controller'
+import { PendingPrompts } from './components/PendingPrompts'
 import { ReplComposer, type TextareaKeyBinding } from './components/ReplComposer'
 import { ReplFooter } from './components/ReplFooter'
 import { ReplHeader } from './components/ReplHeader'
@@ -422,6 +423,14 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         exitPending={interactive.exitPending}
         transcriptMode={overlays.transcriptMode}
         sessionInitializing={sessionInitializing}
+      />
+
+      <PendingPrompts
+        prompts={interactive.followUpQueue}
+        steeringCount={steeringCount}
+        terminalHeight={terminalHeight}
+        terminalWidth={terminalWidth}
+        canEdit={composerInputActive && !taskDrawer.isOpen && !interactive.historySearch.active && !inputValue}
       />
 
       <ReplOverlayManager
