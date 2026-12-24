@@ -1,13 +1,15 @@
 import type {
-  LanguageModelV2,
-  LanguageModelV2CallOptions,
-  LanguageModelV2Content,
-  LanguageModelV2FinishReason,
-  LanguageModelV2FunctionTool,
-  LanguageModelV2Message,
-  LanguageModelV2StreamPart,
-  LanguageModelV2Usage,
+  LanguageModelV4,
+  LanguageModelV4CallOptions,
+  LanguageModelV4Content,
+  LanguageModelV4FinishReason,
+  LanguageModelV4FunctionTool,
+  LanguageModelV4Message,
+  LanguageModelV4StreamPart,
+  LanguageModelV4ToolResultOutput,
+  LanguageModelV4Usage,
 } from '@ai-sdk/provider'
+import { createNullLanguageModelUsage } from '@ai-sdk/provider-utils'
 
 import { getCodexAuthToken, normalizeCodexModelId } from './codex-auth'
 import type { ReasoningEffort } from './model'
@@ -24,42 +26,31 @@ interface CodexLanguageModelOptions {
   authToken?: typeof getCodexAuthToken
 }
 
-export function createCodexLanguageModel(options: CodexLanguageModelOptions): LanguageModelV2 {
+export function createCodexLanguageModel(options: CodexLanguageModelOptions): LanguageModelV4 {
   const modelId = normalizeCodexModelId(options.modelId)
   const getAuthToken = options.authToken ?? getCodexAuthToken
   return {
-    specificationVersion: 'v2',
+    specificationVersion: 'v4',
     provider: 'openai-codex',
     modelId,
     supportedUrls: {},
     async doGenerate(callOptions) {
       const { stream } = await this.doStream(callOptions)
-      const reader = stream.getReader()
-      const content: LanguageModelV2Content[] = []
-      let text = ''
-      let finishReason: LanguageModelV2FinishReason = 'stop'
-      let usage: LanguageModelV2Usage = { inputTokens: undefined, outputTokens: undefined, totalTokens: undefined }
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (value.type === 'text-delta') text += value.delta
-        if (value.type === 'tool-call') {
-          content.push({
-            type: 'tool-call',
-            toolCallId: value.toolCallId,
-            toolName: value.toolName,
-            input: value.input,
-          })
+      const content: LanguageModelV4Content[] = []
+      for await (const part of stream) {
+        if (part.type === 'error') throw part.error
+        if (part.type === 'text-delta' || part.type === 'reasoning-delta') {
+          const type = part.type === 'text-delta' ? 'text' : 'reasoning'
+          const last = content.at(-1)
+          if (last?.type === type) last.text += part.delta
+          else content.push({ type, text: part.delta })
         }
-        if (value.type === 'finish') {
-          finishReason = value.finishReason
-          usage = value.usage
+        if (part.type === 'tool-call') content.push(part)
+        if (part.type === 'finish') {
+          return { content, finishReason: part.finishReason, usage: part.usage, warnings: [] }
         }
       }
-
-      if (text) content.push({ type: 'text', text })
-      return { content, finishReason, usage, warnings: [] }
+      throw new Error('Codex stream closed without a finish event.')
     },
     async doStream(callOptions) {
       const requestBody = buildRequestBody(modelId, callOptions, options.reasoningEffort)
@@ -95,7 +86,7 @@ export function createCodexLanguageModel(options: CodexLanguageModelOptions): La
 
 export function buildRequestBody(
   modelId: string,
-  options: LanguageModelV2CallOptions,
+  options: LanguageModelV4CallOptions,
   reasoningEffort?: ReasoningEffort | null,
 ): Record<string, unknown> {
   const { instructions, input } = convertPrompt(options.prompt)
@@ -124,7 +115,7 @@ export function buildRequestBody(
   return body
 }
 
-function convertPrompt(prompt: readonly LanguageModelV2Message[]): { instructions: string; input: ResponsesInputItem[] } {
+function convertPrompt(prompt: readonly LanguageModelV4Message[]): { instructions: string; input: ResponsesInputItem[] } {
   const instructions: string[] = []
   const input: ResponsesInputItem[] = []
 
@@ -156,6 +147,7 @@ function convertPrompt(prompt: readonly LanguageModelV2Message[]): { instruction
     }
 
     for (const part of message.content) {
+      if (part.type !== 'tool-result') continue
       input.push({
         type: 'function_call_output',
         call_id: part.toolCallId,
@@ -173,16 +165,17 @@ function partToText(part: { type: string; text?: string; data?: unknown; mediaTy
   return ''
 }
 
-function toolOutputToString(output: { type: string; value?: unknown }): string {
+function toolOutputToString(output: LanguageModelV4ToolResultOutput): string {
+  if (output.type === 'execution-denied') return output.reason ?? 'Tool execution denied.'
   if (output.type === 'text' || output.type === 'error-text') return String(output.value ?? '')
   return JSON.stringify(output.value ?? null)
 }
 
-function isFunctionTool(tool: NonNullable<LanguageModelV2CallOptions['tools']>[number]): tool is LanguageModelV2FunctionTool {
+function isFunctionTool(tool: NonNullable<LanguageModelV4CallOptions['tools']>[number]): tool is LanguageModelV4FunctionTool {
   return tool.type === 'function'
 }
 
-function convertTool(tool: LanguageModelV2FunctionTool): Record<string, unknown> {
+function convertTool(tool: LanguageModelV4FunctionTool): Record<string, unknown> {
   return {
     type: 'function',
     name: tool.name,
@@ -192,8 +185,8 @@ function convertTool(tool: LanguageModelV2FunctionTool): Record<string, unknown>
   }
 }
 
-function createResponseStream(response: Response): ReadableStream<LanguageModelV2StreamPart> {
-  return new ReadableStream<LanguageModelV2StreamPart>({
+function createResponseStream(response: Response): ReadableStream<LanguageModelV4StreamPart> {
+  return new ReadableStream<LanguageModelV4StreamPart>({
     async start(controller) {
       // Each in-flight function call is indexed under BOTH the output item id
       // (`fc_...`, carried by `response.function_call_arguments.*` events as
@@ -203,8 +196,8 @@ function createResponseStream(response: Response): ReadableStream<LanguageModelV
       let toolCallCount = 0
       let textStarted = false
       let reasoningStarted = false
-      let usage: LanguageModelV2Usage = { inputTokens: undefined, outputTokens: undefined, totalTokens: undefined }
-      let finishReason: LanguageModelV2FinishReason = 'stop'
+      let usage = createNullLanguageModelUsage()
+      let finishReason: LanguageModelV4FinishReason = { unified: 'interrupted', raw: undefined }
 
       const ensureText = () => {
         if (textStarted) return
@@ -302,13 +295,19 @@ function createResponseStream(response: Response): ReadableStream<LanguageModelV
           if (event.type === 'response.completed' || event.type === 'response.done' || event.type === 'response.incomplete') {
             const responsePayload = getRecord(event, 'response')
             usage = extractUsage(responsePayload?.usage)
-            finishReason = event.type === 'response.incomplete' ? 'length' : 'stop'
-            continue
+            const raw = getNestedString(event, 'response', 'incomplete_details', 'reason')
+            if (event.type === 'response.incomplete' || responsePayload?.status === 'incomplete') {
+              finishReason = { unified: raw === 'content_filter' ? 'content-filter' : 'length', raw }
+            } else {
+              finishReason = { unified: toolCallCount ? 'tool-calls' : 'stop', raw }
+            }
+            break
           }
 
           if (event.type === 'error' || event.type === 'response.failed') {
             controller.enqueue({ type: 'error', error: formatEventError(event) })
-            finishReason = 'error'
+            finishReason = { unified: 'error', raw: event.type }
+            break
           }
         }
 
@@ -375,19 +374,27 @@ function findEventBoundary(buffer: string): { index: number; length: number } | 
   return null
 }
 
-export function extractUsage(value: unknown): LanguageModelV2Usage {
-  const usage = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+export function extractUsage(value: unknown): LanguageModelV4Usage {
+  if (!value || typeof value !== 'object') return createNullLanguageModelUsage()
+  const usage = value as Record<string, unknown>
   const input = numberValue(usage.input_tokens)
   const output = numberValue(usage.output_tokens)
-  const inputDetails =
-    usage.input_tokens_details && typeof usage.input_tokens_details === 'object'
-      ? (usage.input_tokens_details as Record<string, unknown>)
-      : {}
+  const inputDetails = getRecord(usage, 'input_tokens_details')
+  const cacheRead = numberValue(inputDetails?.cached_tokens)
+  const cacheWrite = numberValue(inputDetails?.cache_write_tokens)
+  const reasoning = numberValue(getRecord(usage, 'output_tokens_details')?.reasoning_tokens)
   return {
-    inputTokens: input,
-    outputTokens: output,
-    totalTokens: numberValue(usage.total_tokens) ?? (input !== undefined && output !== undefined ? input + output : undefined),
-    cachedInputTokens: numberValue(inputDetails.cached_tokens),
+    inputTokens: {
+      total: input,
+      noCache: input === undefined ? undefined : input - (cacheRead ?? 0) - (cacheWrite ?? 0),
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: output,
+      text: output === undefined ? undefined : output - (reasoning ?? 0),
+      reasoning,
+    },
   }
 }
 

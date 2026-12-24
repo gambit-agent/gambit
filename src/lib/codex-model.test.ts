@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test'
-import type { LanguageModelV2CallOptions, LanguageModelV2StreamPart } from '@ai-sdk/provider'
+import { streamText, type Warning } from 'ai'
+import type { LanguageModelV4CallOptions, LanguageModelV4StreamPart } from '@ai-sdk/provider'
 
 import { buildRequestBody, createCodexLanguageModel, filterResponseHeaders } from './codex-model'
 
-const baseOptions: LanguageModelV2CallOptions = {
+const baseOptions: LanguageModelV4CallOptions = {
   prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
 }
 
@@ -11,9 +12,9 @@ function sseBody(events: Array<Record<string, unknown>>, separator = '\n\n'): st
   return events.map((event) => `data: ${JSON.stringify(event)}${separator}`).join('')
 }
 
-function makeModel() {
+function makeModel(modelId = 'codex/gpt-5.1-codex') {
   return createCodexLanguageModel({
-    modelId: 'codex/gpt-5.1-codex',
+    modelId,
     authToken: async () => ({ accessToken: 'token', accountId: 'account' }),
   })
 }
@@ -29,8 +30,8 @@ async function withMockedFetch<T>(body: string, run: () => Promise<T>): Promise<
   }
 }
 
-async function collectStreamParts(stream: ReadableStream<LanguageModelV2StreamPart>): Promise<LanguageModelV2StreamPart[]> {
-  const parts: LanguageModelV2StreamPart[] = []
+async function collectStreamParts(stream: ReadableStream<LanguageModelV4StreamPart>): Promise<LanguageModelV4StreamPart[]> {
+  const parts: LanguageModelV4StreamPart[] = []
   const reader = stream.getReader()
   while (true) {
     const { done, value } = await reader.read()
@@ -66,6 +67,25 @@ const parallelToolCallEvents: Array<Record<string, unknown>> = [
   },
   { type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 } } },
 ]
+
+test('the AI SDK streams Codex without specification compatibility warnings', async () => {
+  const warnings: Warning[] = []
+  const events = [
+    { type: 'response.output_text.delta', delta: 'ready' },
+    { type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 4 } } },
+  ]
+  await withMockedFetch(sseBody(events), async () => {
+    const result = streamText({
+      model: makeModel('codex/gpt-6.1-terra'),
+      prompt: 'hello',
+      onWarning: event => { warnings.push(...event.warnings) },
+    })
+    expect(await result.text).toBe('ready')
+    expect(await result.finishReason).toBe('stop')
+    expect((await result.usage).totalTokens).toBe(14)
+    expect(warnings).toEqual([])
+  })
+})
 
 test('emits both tool calls when a response contains parallel function calls', async () => {
   await withMockedFetch(sseBody(parallelToolCallEvents), async () => {
@@ -115,8 +135,36 @@ test('doGenerate surfaces tool calls in the generate result', async () => {
       { type: 'tool-call', toolCallId: 'call_1', toolName: 'read_file', input: '{"path":"a.txt"}' },
       { type: 'tool-call', toolCallId: 'call_2', toolName: 'write_file', input: '{"file":"b.txt"}' },
     ])
-    expect(result.usage.totalTokens).toBe(14)
+    expect(result.finishReason.unified).toBe('tool-calls')
+    expect(result.usage.inputTokens.total).toBe(10)
+    expect(result.usage.outputTokens.total).toBe(4)
   })
+})
+
+test('doGenerate retains the order of text and function calls', async () => {
+  const events = [
+    { type: 'response.output_text.delta', delta: 'Checking' },
+    { type: 'response.output_text.delta', delta: ' files' },
+    ...parallelToolCallEvents,
+  ]
+  await withMockedFetch(sseBody(events), async () => {
+    const result = await makeModel().doGenerate(baseOptions)
+    expect(result.content.map(part => part.type)).toEqual(['text', 'tool-call', 'tool-call'])
+    expect(result.content[0]).toEqual({ type: 'text', text: 'Checking files' })
+  })
+})
+
+test('only tool results are replayed as function outputs, including denied executions', () => {
+  const body = buildRequestBody('gpt-6.1-terra', {
+    prompt: [{ role: 'tool', content: [
+      { type: 'tool-approval-response', approvalId: 'approval_1', approved: false },
+      {
+        type: 'tool-result', toolCallId: 'call_1', toolName: 'write',
+        output: { type: 'execution-denied', reason: 'Permission denied' },
+      },
+    ] }],
+  })
+  expect(body.input).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: 'Permission denied' }])
 })
 
 test('parses SSE streams framed with CRLF blank lines', async () => {
@@ -171,17 +219,34 @@ test('omits prompt_cache_key when no cache key is provided', () => {
   expect(body).not.toHaveProperty('prompt_cache_key')
 })
 
-test('maps cached input tokens from the responses usage payload', async () => {
+test('reports incomplete responses and disconnected streams separately', async () => {
+  for (const [events, reason] of [
+    [[{ type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } }], 'length'],
+    [[{ type: 'response.incomplete', response: { incomplete_details: { reason: 'content_filter' } } }], 'content-filter'],
+    [[{ type: 'response.output_text.delta', delta: 'partial' }], 'interrupted'],
+  ] as const) {
+    await withMockedFetch(sseBody([...events]), async () => {
+      const result = await makeModel().doGenerate(baseOptions)
+      expect(result.finishReason.unified).toBe(reason)
+    })
+  }
+})
+
+test('maps cached input and reasoning tokens from the responses usage payload', async () => {
   const { extractUsage } = await import('./codex-model')
 
   expect(
     extractUsage({
       input_tokens: 2620,
-      input_tokens_details: { cached_tokens: 2304, cache_write_tokens: 0 },
+      input_tokens_details: { cached_tokens: 2304, cache_write_tokens: 16 },
       output_tokens: 5,
+      output_tokens_details: { reasoning_tokens: 2 },
       total_tokens: 2625,
     }),
-  ).toEqual({ inputTokens: 2620, outputTokens: 5, totalTokens: 2625, cachedInputTokens: 2304 })
+  ).toEqual({
+    inputTokens: { total: 2620, noCache: 300, cacheRead: 2304, cacheWrite: 16 },
+    outputTokens: { total: 5, text: 3, reasoning: 2 },
+  })
 
-  expect(extractUsage({ input_tokens: 10, output_tokens: 2 }).cachedInputTokens).toBeUndefined()
+  expect(extractUsage({ input_tokens: 10, output_tokens: 2 }).inputTokens.cacheRead).toBeUndefined()
 })
