@@ -22,6 +22,8 @@ export interface ConversationMessage {
     reasoningStartedAt?: string
     reasoningFinishedAt?: string
     reasoningDurationMs?: number
+    /** Provider-reported reasoning usage for this model step, not the visible summary length. */
+    reasoningTokens?: number
     /** Display-only reasoning text; excluded from content replayed to the model. */
     reasoningText?: string
     memoryContext?: boolean

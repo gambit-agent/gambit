@@ -185,6 +185,44 @@ function convertTool(tool: LanguageModelV4FunctionTool): Record<string, unknown>
   }
 }
 
+// Responses may deliver a summary as deltas, completed parts, or only on
+// the final item. Reconcile each part separately so we never echo it twice.
+function createSummaryReader(emit: (delta: string) => void) {
+  const parts = new Map<string, string>()
+  const itemKeys = new Map<string, string>()
+
+  function append(event: ResponsesEvent, index: number, text: string | undefined, snapshot: boolean) {
+    if (!text) return
+    const id = stringValue(event.item_id)
+    const position = `output-${numberValue(event.output_index) ?? 0}`
+    const byPosition = event.output_index !== undefined || !id ? itemKeys.get(position) : undefined
+    const item = (id && itemKeys.get(id)) || byPosition || id || position
+    if (id) itemKeys.set(id, item)
+    if (event.output_index !== undefined || !id) itemKeys.set(position, item)
+    const key = `${item}:${index}`
+    const previous = parts.get(key) ?? ''
+    if (snapshot && !text.startsWith(previous)) return
+    const delta = snapshot ? text.slice(previous.length) : text
+    if (!delta) return
+    const separator = !previous && parts.size > 0 ? '\n\n' : ''
+    parts.set(key, previous + delta)
+    emit(separator + delta)
+  }
+
+  function readItem(item: unknown, outputIndex: unknown) {
+    if (!item || typeof item !== 'object') return
+    const { type, id, summary } = item as ResponsesEvent
+    if (type !== 'reasoning' || !Array.isArray(summary)) return
+    for (const [index, part] of summary.entries()) {
+      if (part?.type === 'summary_text') {
+        append({ item_id: id, output_index: outputIndex }, index, stringValue(part.text), true)
+      }
+    }
+  }
+
+  return { append, readItem }
+}
+
 function createResponseStream(response: Response): ReadableStream<LanguageModelV4StreamPart> {
   return new ReadableStream<LanguageModelV4StreamPart>({
     async start(controller) {
@@ -204,11 +242,13 @@ function createResponseStream(response: Response): ReadableStream<LanguageModelV
         textStarted = true
         controller.enqueue({ type: 'text-start', id: 'text-0' })
       }
-      const ensureReasoning = () => {
-        if (reasoningStarted) return
-        reasoningStarted = true
-        controller.enqueue({ type: 'reasoning-start', id: 'reasoning-0' })
-      }
+      const summaries = createSummaryReader((delta) => {
+        if (!reasoningStarted) {
+          reasoningStarted = true
+          controller.enqueue({ type: 'reasoning-start', id: 'reasoning-0' })
+        }
+        controller.enqueue({ type: 'reasoning-delta', id: 'reasoning-0', delta })
+      })
 
       controller.enqueue({ type: 'stream-start', warnings: [] })
 
@@ -229,12 +269,14 @@ function createResponseStream(response: Response): ReadableStream<LanguageModelV
             continue
           }
 
-          if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') {
-            const delta = typeof event.delta === 'string' ? event.delta : ''
-            if (delta) {
-              ensureReasoning()
-              controller.enqueue({ type: 'reasoning-delta', id: 'reasoning-0', delta })
-            }
+          if (event.type === 'response.reasoning_summary_text.delta') {
+            summaries.append(event, numberValue(event.summary_index) ?? 0, stringValue(event.delta), false)
+            continue
+          }
+
+          if (event.type === 'response.reasoning_summary_text.done' || event.type === 'response.reasoning_summary_part.done') {
+            const text = stringValue(event.text) ?? getNestedString(event, 'part', 'text')
+            summaries.append(event, numberValue(event.summary_index) ?? 0, text, true)
             continue
           }
 
@@ -277,6 +319,7 @@ function createResponseStream(response: Response): ReadableStream<LanguageModelV
 
           if (event.type === 'response.output_item.done') {
             const item = getRecord(event, 'item')
+            summaries.readItem(item, event.output_index)
             if (item?.type === 'function_call') {
               const id = stringValue(item.call_id) || stringValue(item.id)
               const call = id ? toolCalls.get(id) : undefined
@@ -294,6 +337,9 @@ function createResponseStream(response: Response): ReadableStream<LanguageModelV
 
           if (event.type === 'response.completed' || event.type === 'response.done' || event.type === 'response.incomplete') {
             const responsePayload = getRecord(event, 'response')
+            if (Array.isArray(responsePayload?.output)) {
+              responsePayload.output.forEach(summaries.readItem)
+            }
             usage = extractUsage(responsePayload?.usage)
             const raw = getNestedString(event, 'response', 'incomplete_details', 'reason')
             if (event.type === 'response.incomplete' || responsePayload?.status === 'incomplete') {

@@ -276,6 +276,7 @@ export class ConversationRunner {
           toolCount: Object.keys(tools).length,
         },
         handlers: {
+          onStepFinish: (tokens) => assistantBuilder.finishStep(tokens),
           onReasoningDelta: async (text) => {
             await assistantBuilder.appendReasoning(text)
           },

@@ -330,6 +330,7 @@ export class ModelStreamRunner {
       const consumeResult = await consumeModelStream({
         stream: result.fullStream as AsyncIterable<unknown>,
         handlers: {
+          onStepFinish: options.handlers?.onStepFinish,
           onReasoningDelta: async (text, part) => {
             reasoning += text
             await options.handlers?.onReasoningDelta?.(text, part)
