@@ -4,7 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { AgentRole } from '../agents/agent-types'
-import { setWorkspaceRootForTesting } from '../config'
+import { setWorkspaceRootForTesting, workspaceRoot as originalWorkspaceRoot } from '../config'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { AgentTaskRunner } from './agent-task-runner'
 import { TaskRuntime } from './task-runtime'
 import { fakeAgentRunner } from '../tools/test-fixtures'
@@ -14,9 +15,12 @@ let root = ''
 beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'gambit-agent-task-runner-'))
   setWorkspaceRootForTesting(root)
+  setUserGambitDirectoryForTesting(root)
 })
 
 afterEach(async () => {
+  setUserGambitDirectoryForTesting(null)
+  setWorkspaceRootForTesting(originalWorkspaceRoot)
   await rm(root, { recursive: true, force: true })
 })
 
