@@ -5,19 +5,27 @@ Contributor notes for Gambit CLI—a Bun + TypeScript React CLI. Keep changes co
 ## Project Structure & Module Organization
 
 Source lives in `src/` organized by feature:
+- `acp/` - Agent Client Protocol (ACP) server and protocol mapping
 - `agents/` - Agent definitions and runtime
-- `app/` - Bootstrap and shell
+- `app/` - Bootstrap, launch options, help, headless runner, install
+- `App.tsx` - Root component: parses launch options, bootstraps the runtime, renders `AppShell`
+- `config.ts` - Environment-driven configuration (paths, budgets, limits)
 - `conversation/` - Conversation state and runner
-- `lib/` - Utilities
-- `memory/` - Memory persistence
+- `hooks/` - Plugin hook loading and dispatch
+- `lib/` - Shared utilities
+- `memory/` - Typed memory persistence
 - `permissions/` - Permission system
+- `plans/` - Plan mode storage
+- `questions/` - AskUserQuestion engine
 - `repl/` - Interactive REPL
-- `session/` - Session management
+- `session/` - Session transcripts and model selection
 - `tasks/` - Background tasks
-- `tools/` - Tool implementations
+- `tools/` - Tool implementations, registry, MCP bridge
+- `trajectory/` - ATIF trajectory export and validation
 - `types/` - TypeScript definitions
 - `ui/` - `@opentui/react` components
 - `workboard/` - Workboard UI
+- `workflows/` - Dynamic workflow parsing and runtime
 
 Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtime data (conversations, tasks, memory, plans) lives in the user-level `~/.gambit/`; project-level `.gambit/` holds customization only (skills, prompts, commands, plugins). Configuration in `tsconfig.json` and `package.json`. Use `.env` for secrets (not committed).
 
@@ -27,7 +35,7 @@ Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtim
 - `bun run src/index.tsx` — start dev UI/CLI
 - `bun run src/gambit.tsx` — run standalone CLI
 - `bun test` — run all tests; add a path to run a specific file
-- `bun run tsc --noEmit` — type-check without building
+- `bun run typecheck` — type-check without building (runs `tsc --noEmit`)
 
 ## Coding Style & Naming Conventions
 

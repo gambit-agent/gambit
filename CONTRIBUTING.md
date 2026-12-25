@@ -45,7 +45,7 @@ For day-to-day local use without releasing:
 
 ```bash
 # Option A: compile a native binary and install it
-make install
+make install      # or: bun run install-local
 
 # Option B: symlink the source project globally
 make link-local   # or: bun link
@@ -64,7 +64,7 @@ All changes must pass the test suite and TypeScript type-check:
 
 ```bash
 bun test
-bun run tsc --noEmit
+bun run typecheck
 ```
 
 Run a specific test file:
@@ -102,18 +102,29 @@ Before opening a PR, please ensure:
 
 ## Project structure
 
-See `AGENTS.md` for a detailed architecture guide. Key directories:
+See `AGENTS.md` for a detailed architecture guide. Key paths:
 
+- `src/acp/` — Agent Client Protocol (ACP) server and protocol mapping
 - `src/agents/` — Agent definitions and runtime
-- `src/app/` — Bootstrap, launch options, shell providers
+- `src/app/` — Bootstrap, launch options, help, headless runner, install
+- `src/App.tsx` — Root component: parses launch options, bootstraps the runtime, renders `AppShell`
+- `src/config.ts` — Environment-driven configuration (paths, budgets, limits)
 - `src/conversation/` — Conversation state machine and runner
+- `src/hooks/` — Plugin hook loading and dispatch
 - `src/lib/` — Shared utilities (diff, model picker, MCP config, …)
+- `src/memory/` — Typed memory persistence
 - `src/permissions/` — Permission engine and prompts
+- `src/plans/` — Plan mode storage
+- `src/questions/` — AskUserQuestion engine
 - `src/repl/` — Interactive REPL screen
+- `src/session/` — Session transcripts and model selection
 - `src/tasks/` — Background task runtime
 - `src/tools/` — Built-in tools, registry, MCP client bridge
+- `src/trajectory/` — ATIF trajectory export and validation
+- `src/types/` — Shared TypeScript types
 - `src/ui/` — OpenTUI React components
 - `src/workboard/` — Workboard UI
+- `src/workflows/` — Dynamic workflow parsing and runtime
 
 ## Security
 

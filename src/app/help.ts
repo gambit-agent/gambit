@@ -43,6 +43,13 @@ ENVIRONMENT
   ZAI_API_KEY                               Z.AI Coding Plan key override for /connect
   LMSTUDIO_BASE_URL                         LM Studio server URL override (default http://localhost:1234/v1)
   GAMBIT_MAX_DELEGATION_DEPTH               Nested delegated-agent launch depth (default: 5)
+  GAMBIT_MAX_DEPTH                          Legacy alias for GAMBIT_MAX_DELEGATION_DEPTH
+  GAMBIT_MAX_AGENT_STEPS                    Maximum model/tool loop steps per agent turn (default: 200)
+  GAMBIT_DATA_HOME                          Override the ~/.gambit user data directory
+  SLASH_COMMAND_TOOL_CHAR_BUDGET            Character budget for slash commands in the system prompt (default: 15000)
+  SKILL_CATALOG_CHAR_BUDGET                 Character budget for the skill catalog in the activateSkill tool (default: 8000)
+  PROJECT_DOC_MAX_BYTES                     Byte limit for the project-doc prompt fragment (default: 64000)
+  PROJECT_DOC_FALLBACK_FILENAMES            Comma-separated fallback project doc filenames
   WORKSPACE_ROOT                            Override the workspace root directory
 `
 

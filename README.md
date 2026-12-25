@@ -358,16 +358,20 @@ make link-local                    # symlink for global dev use
 bun run src/gambit.tsx             # run CLI from source
 bun run src/index.tsx              # dev UI entry with hot-reload
 bun test                           # run the test suite
-bun run tsc --noEmit               # type-check
+bun run typecheck                  # type-check
+bun run lint                       # Biome lint
 ```
 
 ### Project layout
 
 ```
 src/
+├── acp/            # Agent Client Protocol (ACP) server and protocol mapping
 ├── agents/         # Agent definitions and runtime logic
-├── app/            # Launch options, bootstrap, headless runner, install
+├── app/            # Launch options, bootstrap, help, headless runner, install
+├── config.ts       # Environment-driven configuration (paths, budgets, limits)
 ├── conversation/   # Conversation state machine and runner
+├── hooks/          # Plugin hook loading and dispatch
 ├── lib/            # Shared utilities (diff, slash commands, shortcuts, MCP config, ...)
 ├── memory/         # Typed memory persistence
 ├── permissions/    # Permission engine and prompts
@@ -377,9 +381,12 @@ src/
 ├── session/        # Session transcripts and model selection
 ├── tasks/          # Background task runtime (shell + agent)
 ├── tools/          # Built-in tools, registry, MCP client bridge
+├── trajectory/     # ATIF trajectory export and validation
 ├── types/          # Shared TypeScript types
 ├── ui/             # @opentui/react components (panels, overlays, pickers)
 ├── workboard/      # Workboard UI
+├── workflows/      # Dynamic workflow parsing and runtime
+├── App.tsx         # Root component: launch options + bootstrap → AppShell
 ├── index.tsx       # Dev UI entry (hot-reload)
 └── gambit.tsx      # CLI entry (binary target)
 ```
@@ -403,4 +410,4 @@ The workflow cross-compiles for all supported platforms using `bun build --compi
 
 ## Contributing
 
-Gambit follows Conventional Commits. All PRs must pass `bun test` and `bun run tsc --noEmit`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for detailed contributor guidelines.
+Gambit follows Conventional Commits. All PRs must pass `bun test` and `bun run typecheck`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for detailed contributor guidelines.
