@@ -5,8 +5,8 @@ import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } 
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
 import { maxAgentSteps, maxDelegationDepth } from '../config'
-import { getMemoryPrompt } from '../memory/memory-prompt'
-import { formatRelevantMemories } from '../memory/memory-retrieval'
+import { reportWarning } from '../lib/diagnostics'
+import { formatSavedMemories, memoryPolicyPrompt } from '../memory/memory-prompt'
 import { MemoryStore } from '../memory/memory-store'
 import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '../tools/index'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -71,8 +71,13 @@ export interface RunConversationTurnOptions {
   appendSystemPrompt?: string
 }
 
-export function buildDelegatedAgentBaseSystemPrompt(basePrompt: string, goalSystemPrompt: string | null): string {
-  return [basePrompt, goalSystemPrompt].filter(Boolean).join('\n\n')
+/** Subagents follow the same goal and saved memories as the agent that starts them. */
+export function buildDelegatedAgentBaseSystemPrompt(
+  basePrompt: string,
+  goalSystemPrompt: string | null,
+  savedMemories = '',
+): string {
+  return [basePrompt, goalSystemPrompt, savedMemories].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -129,8 +134,10 @@ export class ConversationRunner {
   async compact(options?: { apiKey?: string; modelId?: string }): Promise<{ compacted: boolean; summarizedCount: number }> {
     const snapshot = this.dependencies.store.getSnapshot()
     let maxTokens: number | undefined
-    if (options?.apiKey && options?.modelId) {
-      const contextLength = await getModelContextLength(options.modelId, options.apiKey)
+    if (options?.modelId) {
+      // Direct providers have no OpenRouter key; the lookup then uses the static
+      // family table rather than the generic default threshold.
+      const contextLength = await getModelContextLength(options.modelId, options.apiKey ?? '')
       maxTokens = getCompactionThreshold(contextLength)
     }
     const result = compactMessages(snapshot.messages, { maxTokens })
@@ -145,8 +152,6 @@ export class ConversationRunner {
    * execute any requested tools, and commit everything to the store.
    */
   async runTurn(options: RunConversationTurnOptions): Promise<ConversationTurnRecord> {
-    const relevantMemoriesPromise = this.dependencies.memoryStore.getRelevantMemories(options.userInput)
-    void relevantMemoriesPromise.catch(() => undefined)
     const preflightToolContext = this.dependencies.createToolContext({ signal: options.signal })
     const toolSuitePromise = this.createToolSuite({
       includeSpawnAgent: true,
@@ -157,10 +162,10 @@ export class ConversationRunner {
 
     await this.compact({ apiKey: options.apiKey, modelId: options.modelId })
 
-    // Recalled memories go into the message history (not the system prompt):
-    // they vary with each user input, and a changing system prompt invalidates
-    // the provider's prompt cache for the entire conversation prefix.
-    await this.appendMemoryContext(formatRelevantMemories(await relevantMemoriesPromise))
+    // Read every turn so a memory saved, edited or forgotten anywhere applies at
+    // once. The text only changes when the memories do, which keeps the system
+    // prompt cacheable across turns.
+    const savedMemories = await this.loadSavedMemories()
 
     const snapshot = this.dependencies.store.getSnapshot()
     const initialMessageCount = snapshot.messages.length
@@ -170,7 +175,8 @@ export class ConversationRunner {
       basePrompt,
       goalSystemPrompt,
       options.appendSystemPrompt,
-      getMemoryPrompt(),
+      memoryPolicyPrompt,
+      savedMemories,
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -182,7 +188,7 @@ export class ConversationRunner {
         modelId: options.modelId,
         reasoningEffort: options.reasoningEffort,
         providerSlug: options.providerSlug,
-        baseSystemPrompt: buildDelegatedAgentBaseSystemPrompt(basePrompt, goalSystemPrompt),
+        baseSystemPrompt: buildDelegatedAgentBaseSystemPrompt(basePrompt, goalSystemPrompt, savedMemories),
         delegationDepth: 0,
         maxDelegationDepth: this.dependencies.maxDelegationDepth ?? maxDelegationDepth,
         maxSteps: maxAgentSteps,
@@ -250,7 +256,7 @@ export class ConversationRunner {
               hidden: true,
             },
             ...this.dependencies.store.getSnapshot().messages
-              .filter((message) => !isGoalMessage(message))
+              .filter((message) => !isGoalMessage(message) && !message.metadata?.memoryContext)
               .map((message) => ({
                 ...message,
                 timestamp: new Date(message.timestamp),
@@ -463,50 +469,14 @@ export class ConversationRunner {
     await persistStoreExecutedToolMessages(this.dependencies.store, initialMessageCount)
   }
 
-  /**
-   * Persist recalled memory context as a hidden user-role message so it
-   * replays identically on later turns (keeping the prompt prefix cacheable).
-   * Exactly one memory-context message is kept: a new recall supersedes all
-   * prior ones instead of accumulating a hidden blob per turn. Removing the
-   * old early-position message changes the prompt prefix anyway, so one
-   * stable-position memory message is strictly better for the cache than an
-   * ever-growing pile of them. Skipped when empty or unchanged.
-   */
-  private async appendMemoryContext(memoryContext: string): Promise<void> {
-    if (!memoryContext) {
-      return
+  private async loadSavedMemories(): Promise<string> {
+    try {
+      return formatSavedMemories(await this.dependencies.memoryStore.list())
+    } catch (error) {
+      // The turn is still useful without memories, but never silently.
+      reportWarning('Saved memories could not be loaded:', error)
+      return ''
     }
-
-    const messages = this.dependencies.store.getSnapshot().messages
-    const priorMemoryMessages = messages.filter((message) => message.metadata?.memoryContext)
-    const latest = priorMemoryMessages[priorMemoryMessages.length - 1]
-
-    if (priorMemoryMessages.length === 1 && latest?.content === memoryContext) {
-      return
-    }
-
-    const newMessage: ConversationMessage =
-      latest?.content === memoryContext
-        ? latest
-        : {
-            id: generateId(),
-            role: 'user',
-            content: memoryContext,
-            timestamp: new Date().toISOString(),
-            hidden: true,
-            metadata: { memoryContext: true },
-          }
-
-    if (priorMemoryMessages.length === 0) {
-      await this.dependencies.store.pushMessage(newMessage)
-      return
-    }
-
-    // Supersede: drop every prior memory-context message and append the
-    // current one, persisting the removal so resumed sessions replay a single
-    // memory message too.
-    const withoutMemory = messages.filter((message) => !message.metadata?.memoryContext)
-    await this.dependencies.store.replaceMessages([...withoutMemory, newMessage])
   }
 
   /** Insert a new tool message or update an existing one by toolCallId. */

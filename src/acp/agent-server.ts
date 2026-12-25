@@ -11,7 +11,13 @@ import type {
 } from '@agentclientprotocol/sdk'
 
 import { bootstrapAppRuntime, type AppRuntime, type BootstrapAppRuntimeOptions } from '../app/bootstrap'
-import { prepareHeadlessInput } from '../app/headless-runner'
+import {
+  INTERACTIVE_ONLY_TOOL_IDS,
+  prepareTurnInput,
+  runPreparedTurn,
+  type PreparedRunInput,
+  type PreparedTurnInput,
+} from '../app/turn-input'
 import { appVersion } from '../app/version'
 import { defaultModel, setWorkspaceRoot } from '../config'
 import { generateId } from '../lib/id'
@@ -172,7 +178,7 @@ export class GambitAcpAgent {
         }
 
         session.client = client
-        let hiddenContext: string | undefined
+        let runInput: PreparedRunInput = { kind: 'run', prompt: userInput }
         const slashCommand = parseSlashCommand(userInput)
         if (slashCommand?.name.toLowerCase() === 'model') {
           return this.handleModelCommand(session, slashCommand.argument)
@@ -183,8 +189,7 @@ export class GambitAcpAgent {
             await this.notifyAgentMessage(session, prepared.output)
             return { stopReason: 'end_turn' }
           }
-          userInput = prepared.prompt
-          hiddenContext = prepared.hiddenContext
+          runInput = prepared
         }
         if (!session.modelId) {
           throw acp.RequestError.invalidParams(
@@ -207,31 +212,15 @@ export class GambitAcpAgent {
         bridge.start()
 
         try {
-          if (hiddenContext?.trim()) {
-            await session.runtime.conversationStore.pushMessage({
-              id: generateId(),
-              role: 'user',
-              content: hiddenContext,
-              hidden: true,
-              timestamp: new Date().toISOString(),
-            })
-          }
-          await session.runtime.conversationStore.pushMessage({
-            id: generateId(),
-            role: 'user',
-            content: userInput,
-            metadata: attachments.length > 0 ? { attachments } : undefined,
-            timestamp: new Date().toISOString(),
-          })
-          const turn = await session.runtime.conversationRunner.runTurn({
-            userInput,
+          const turn = await runPreparedTurn(session.runtime, runInput, {
+            attachments,
             apiKey: getProviderCredential('openrouter')?.apiKey ?? '',
             modelId: session.modelId,
             reasoningEffort: session.reasoningEffort,
             providerSlug: session.providerSlug,
             showReasoning: false,
             signal: controller.signal,
-            disabledToolIds: ['askUserQuestion'],
+            disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
           })
           await bridge.flush()
           return { stopReason: mapStopReason(turn) }
@@ -261,7 +250,7 @@ export class GambitAcpAgent {
     const runtime = await this.runtimeFactory({
       rootPath: cwd,
       permissionRequestHandler: (input) => this.requestPermission(session, input),
-      disabledToolIds: ['askUserQuestion'],
+      disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
     })
     const selection = await readModelSelection(cwd).catch(() => null)
     session = {
@@ -286,7 +275,7 @@ export class GambitAcpAgent {
       rootPath: cwd,
       deferConversationInitialization: true,
       permissionRequestHandler: (input) => this.requestPermission(session, input),
-      disabledToolIds: ['askUserQuestion'],
+      disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
     })
     try {
       await runtime.resumeConversation(sessionId)
@@ -423,7 +412,7 @@ export class GambitAcpAgent {
   private async prepareSlashCommand(
     session: AcpSession,
     command: ParsedSlashCommand,
-  ): ReturnType<typeof prepareHeadlessInput> {
+  ): Promise<PreparedTurnInput> {
     const builtInName = command.name.toLowerCase()
     if (builtInName === 'help') {
       const commands = await this.getAvailableCommands()
@@ -457,7 +446,10 @@ export class GambitAcpAgent {
       return { kind: 'local', output: clientOwnedMessage }
     }
 
-    return prepareHeadlessInput(session.runtime, command.raw)
+    return prepareTurnInput(session.runtime, command.raw, {
+      modelId: session.modelId ?? undefined,
+      apiKey: getProviderCredential('openrouter')?.apiKey ?? '',
+    })
   }
 
   private async getAvailableCommands(): Promise<AvailableCommand[]> {

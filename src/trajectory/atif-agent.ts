@@ -1,5 +1,6 @@
 import { appVersion } from '../app/version'
 import type { AgentDefinition } from '../agents/agent-types'
+import { isRecord } from '../session/jsonl'
 import { ATIF_SCHEMA_VERSION, type AtifStep, type AtifTrajectory } from './atif-types'
 
 interface AgentTranscriptEntry {
@@ -13,10 +14,6 @@ interface AgentTranscriptEntry {
   input?: unknown
   output?: unknown
   error?: unknown
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function timestamp(entry: AgentTranscriptEntry): string | undefined {

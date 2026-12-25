@@ -10,16 +10,19 @@ import {
   writeProviderCredential,
   writeThemePreference,
 } from './user-config'
+import { setUserGambitDirectoryForTesting } from './user-data-paths'
 
 let tempHome: string
 let configPath: string
 
 beforeEach(async () => {
   tempHome = await mkdtemp(path.join(tmpdir(), 'gambit-user-config-'))
-  configPath = getUserConfigPath(tempHome)
+  setUserGambitDirectoryForTesting(path.join(tempHome, '.gambit'))
+  configPath = getUserConfigPath()
 })
 
 afterEach(async () => {
+  setUserGambitDirectoryForTesting(null)
   await rm(tempHome, { recursive: true, force: true })
 })
 

@@ -143,10 +143,21 @@ export const cancelTaskSchema = z.object({
 })
 
 export const writeMemorySchema = z.object({
-  type: z.enum(['user', 'feedback', 'project', 'reference']).default('feedback'),
-  name: z.string().describe('Stable memory name.'),
-  description: z.string().describe('One-line description explaining why this memory matters.'),
-  content: z.string().describe('Full memory content to store for future turns.'),
+  type: z
+    .enum(['user', 'feedback', 'project', 'reference'])
+    .default('feedback')
+    .describe('user or feedback applies in every project; project or reference applies in this project only.'),
+  name: z.string().trim().min(1).describe('Short stable name. Reuse an existing name to replace that memory.'),
+  description: z
+    .string()
+    .trim()
+    .min(1)
+    .describe('One line stating the memory itself, specific enough to act on alone, e.g. "Write commit messages in Spanish".'),
+  content: z.string().trim().min(1).describe('The full memory: the fact or rule, why it matters, and when it applies.'),
+})
+
+export const deleteMemorySchema = z.object({
+  name: z.string().trim().min(1).describe('Name of the saved memory to forget, as listed under "Saved memories".'),
 })
 
 export const activateSkillSchema = z.object({

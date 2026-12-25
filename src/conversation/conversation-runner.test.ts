@@ -68,80 +68,40 @@ test('delegated agent base prompt includes the active conversation goal', () => 
   expect(delegatedPrompt).toContain('Current conversation goal:\nfinish the workflow port')
 })
 
-test('persists recalled memory context as a single superseding hidden user message', async () => {
-  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'memory-context-test' })
-  const runner = new ConversationRunner({
-    store,
-    baseSystemPrompt: 'Base prompt',
-    memoryStore: new MemoryStore(),
-    createToolContext: () => ({ workspaceRoot: tempRoot }),
+test('saved memories reach the model whatever the user types, and changes apply next turn', async () => {
+  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'memory-test' })
+  await store.initialize()
+  // Left behind by versions that recalled memories into the history.
+  await store.pushMessage({
+    id: 'legacy-recall',
+    role: 'user',
+    content: 'Relevant memory context: STALE',
+    timestamp: new Date().toISOString(),
+    hidden: true,
+    metadata: { memoryContext: true },
   })
-  const appendMemoryContext = (context: string) =>
-    (runner as unknown as { appendMemoryContext(context: string): Promise<void> }).appendMemoryContext(context)
+  const prompts: string[] = []
+  const runner = makeRunnerWithStream(store, async (options) => {
+    prompts.push(JSON.stringify(options.messages))
+    return { text: 'ok', streamedText: 'ok', reasoning: '', aborted: false, stepCount: 1 }
+  })
+  const run = () => runner.runTurn({ userInput: 'ship it', apiKey: '', modelId: 'test-model' })
 
-  await appendMemoryContext('')
-  expect(store.getSnapshot().messages).toHaveLength(0)
+  const memories = new MemoryStore()
+  await memories.save({ name: 'Commits', type: 'feedback', description: 'Write commits in Spanish', content: 'Write commits in Spanish' })
+  await run()
+  await run()
+  await memories.remove('Commits')
+  await run()
 
-  await appendMemoryContext('Relevant memory context:\n\n## fact-one')
-  let messages = store.getSnapshot().messages
-  expect(messages).toHaveLength(1)
-  expect(messages[0]?.role).toBe('user')
-  expect(messages[0]?.hidden).toBe(true)
-  expect(messages[0]?.metadata?.memoryContext).toBe(true)
-
-  // Same context again: skipped.
-  await appendMemoryContext('Relevant memory context:\n\n## fact-one')
-  expect(store.getSnapshot().messages).toHaveLength(1)
-
-  // Changed context: supersedes the previous memory message instead of
-  // accumulating a hidden blob per turn.
-  await appendMemoryContext('Relevant memory context:\n\n## fact-two')
-  messages = store.getSnapshot().messages
-  const memoryMessages = messages.filter((message) => message.metadata?.memoryContext)
-  expect(memoryMessages).toHaveLength(1)
-  expect(memoryMessages[0]?.content).toContain('fact-two')
-
-  // The removal is persisted too: resumed sessions replay one memory message.
-  const persisted = await store.loadMessages()
-  const persistedMemory = persisted.filter((message) => message.metadata?.memoryContext)
-  expect(persistedMemory).toHaveLength(1)
-  expect(persistedMemory[0]?.content).toContain('fact-two')
+  expect(prompts[0]).toContain('Write commits in Spanish')
+  expect(prompts[1]).toContain('Write commits in Spanish')
+  expect(prompts[2]).not.toContain('Write commits in Spanish')
+  expect(prompts.join()).not.toContain('STALE')
 })
 
-test('collapses legacy transcripts with multiple memory-context messages to one', async () => {
-  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'memory-context-legacy-test' })
-  await store.initialize()
-  await store.pushMessage({
-    id: 'mem-old',
-    role: 'user',
-    content: 'Relevant memory context:\n\n## stale-fact',
-    timestamp: new Date().toISOString(),
-    hidden: true,
-    metadata: { memoryContext: true },
-  })
-  await store.pushMessage({
-    id: 'mem-latest',
-    role: 'user',
-    content: 'Relevant memory context:\n\n## current-fact',
-    timestamp: new Date().toISOString(),
-    hidden: true,
-    metadata: { memoryContext: true },
-  })
-
-  const runner = new ConversationRunner({
-    store,
-    baseSystemPrompt: 'Base prompt',
-    memoryStore: new MemoryStore(),
-    createToolContext: () => ({ workspaceRoot: tempRoot }),
-  })
-  const appendMemoryContext = (context: string) =>
-    (runner as unknown as { appendMemoryContext(context: string): Promise<void> }).appendMemoryContext(context)
-
-  // Unchanged context still collapses the accumulated legacy messages.
-  await appendMemoryContext('Relevant memory context:\n\n## current-fact')
-  const memoryMessages = store.getSnapshot().messages.filter((message) => message.metadata?.memoryContext)
-  expect(memoryMessages).toHaveLength(1)
-  expect(memoryMessages[0]?.content).toContain('current-fact')
+test('subagents receive the saved memories', () => {
+  expect(buildDelegatedAgentBaseSystemPrompt('Base prompt', null, '## Saved memories')).toBe('Base prompt\n\n## Saved memories')
 })
 
 function makeRunnerWithStream(

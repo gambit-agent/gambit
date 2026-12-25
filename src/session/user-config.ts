@@ -1,11 +1,11 @@
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import path from 'node:path'
 
 import { parseOptionalPositiveInteger } from '../config'
 import { isProviderId } from '../lib/providers'
 import { createSerialQueue } from '../lib/serial-queue'
 import { isRecord } from './jsonl'
+import { getUserGambitDirectory } from './user-data-paths'
 
 export interface UserConfigProviderCredential {
   apiKey: string | null
@@ -23,8 +23,8 @@ export interface UserConfig {
   providers: Record<string, UserConfigProviderCredential>
 }
 
-export function getUserConfigPath(home: string = homedir()): string {
-  return path.join(home, '.gambit', 'config.json')
+export function getUserConfigPath(): string {
+  return path.join(getUserGambitDirectory(), 'config.json')
 }
 
 function emptyUserConfig(): UserConfig {

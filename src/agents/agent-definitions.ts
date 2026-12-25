@@ -42,6 +42,7 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<'default' | 'explorer' | 'worker'
       'cancelTask',
       'spawnAgent',
       'runAgents',
+      'activateSkill',
     ],
   },
 }

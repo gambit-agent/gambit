@@ -273,6 +273,38 @@ test('round-trips tool calls through persistence into model messages', async () 
   })
 })
 
+test('subagent trajectory references survive a transcript round-trip', async () => {
+  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'subagent-refs-roundtrip' })
+  await store.initialize()
+
+  const subagentTrajectoryRefs = [
+    {
+      trajectory_id: 'traj-child-1',
+      trajectory_path: '.gambit/trajectories/child-1.json',
+      session_id: 'child-session-1',
+    },
+  ]
+  await store.pushMessage({
+    id: 'tool-1',
+    role: 'tool',
+    content: 'Spawned explorer agent',
+    timestamp: new Date().toISOString(),
+    metadata: {
+      toolCallId: 'tool-1',
+      toolName: 'spawnAgent',
+      toolStatus: 'completed',
+      subagentTrajectoryRefs,
+    },
+  })
+
+  // Fresh store instance simulates resuming the session from disk.
+  const resumed = createConversationStore({ rootPath: tempRoot, conversationId: 'subagent-refs-roundtrip' })
+  await resumed.initialize()
+  const loaded = await resumed.loadMessages()
+
+  expect(loaded[0]?.metadata?.subagentTrajectoryRefs).toEqual(subagentTrajectoryRefs)
+})
+
 test('legacy transcripts without persisted tool results replay an honest placeholder', async () => {
   const conversationId = 'legacy-transcript'
   const directory = path.join(tempRoot, 'conversations', conversationId)

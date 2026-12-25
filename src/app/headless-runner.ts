@@ -1,40 +1,17 @@
-import { generateId } from '../lib/id'
-import { loadImageAttachment, type ImageAttachment } from '../lib/image-attachments'
-
-import { prepareSwarmInput } from '../agents/swarm'
 import { defaultModel } from '../config'
-import {
-  buildGoalRunPrompt,
-  clearConversationGoal,
-  getConversationGoal,
-  parseGoalCommand,
-  setConversationGoal,
-} from '../conversation/goal'
-import type { ConversationTurnRecord, SessionRunTag } from '../conversation/conversation-types'
+import type { ConversationTurnRecord } from '../conversation/conversation-types'
+import { loadImageAttachment, type ImageAttachment } from '../lib/image-attachments'
 import { setMCPConfigPathOverride } from '../lib/mcp-config'
 import { modelNeedsOpenRouterApiKey } from '../lib/model'
 import { getProviderCredential, isProviderConnected } from '../lib/provider-credentials'
 import { getDirectProviderDefinition, parseDirectProviderModelId } from '../lib/providers'
-import { executePromptTemplate } from '../lib/promptTemplates'
-import { formatSlashCommandMessage } from '../lib/slash-command-format'
-import { executeSlashCommand } from '../lib/slashCommands'
-import { activateSkill } from '../lib/skills'
 import type { PermissionMode } from '../permissions/permission-rules'
-import { expandFileMentions } from '../repl/file-mentions'
-import { routeInput } from '../repl/input-router'
 import { readModelSelection } from '../session/model-selection'
 import { cleanupAllMCPClients } from '../tools/mcp'
-import {
-  clearWorkflowMessages,
-  findLatestWorkflowScript,
-  formatWorkflowCommandHelp,
-  parseWorkflowCommand,
-} from '../workflows/workflow-command'
-import { buildWorkflowEditPrompt, buildWorkflowRunPrompt } from '../workflows/workflow-prompt'
 import { bootstrapAppRuntime } from './bootstrap'
-import type { AppRuntime } from './bootstrap'
 import type { HeadlessLaunchOptions, HeadlessPermissionMode, LaunchMode, OutputFormat } from './launch-options'
 import type { StreamEvent } from './stream-events'
+import { INTERACTIVE_ONLY_TOOL_IDS, prepareTurnInput, runPreparedTurn, type PreparedTurnInput } from './turn-input'
 
 const TOOL_NAME_ALIASES: Record<string, string> = {
   read: 'read',
@@ -67,6 +44,7 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   gettaskstatus: 'getTaskStatus',
   canceltask: 'cancelTask',
   writememory: 'writeMemory',
+  deletememory: 'deleteMemory',
 }
 
 function normalizeToolName(name: string): string {
@@ -92,10 +70,6 @@ export interface RunHeadlessOptions {
 
 type StreamJsonEvent = StreamEvent
 
-type HeadlessPreparedInput =
-  | { kind: 'run'; prompt: string; hiddenContext?: string; swarm?: boolean; sessionRun?: SessionRunTag }
-  | { kind: 'local'; output: string; isError?: boolean }
-
 export interface HeadlessTurnOutcome {
   finalAssistant: string
   errorMessage?: string
@@ -116,236 +90,6 @@ export function resolveHeadlessTurnOutcome(
     return { finalAssistant, errorMessage: 'interrupted', exitCode: 130 }
   }
   return { finalAssistant, exitCode: 0 }
-}
-
-export async function prepareHeadlessInput(
-  runtime: AppRuntime,
-  input: string,
-): Promise<HeadlessPreparedInput> {
-  const routed = routeInput(input)
-
-  if (routed.kind === 'prompt' || ('channel' in routed && routed.channel === 'template')) {
-    const expansion = await expandFileMentions(input)
-    if (expansion.files.length > 0) {
-      return { kind: 'run', prompt: expansion.content }
-    }
-  }
-
-  if (routed.kind === 'prompt') {
-    return routed.value
-      ? { kind: 'run', prompt: routed.value }
-      : { kind: 'local', output: '' }
-  }
-
-  if (routed.channel === 'shell') {
-    if (!routed.argument) {
-      return { kind: 'local', output: 'Usage: !<command>', isError: true }
-    }
-    await pushConversationMessage(runtime, 'user', routed.raw)
-    const result = await runtime.runShellCommand(routed.argument, { background: false })
-    await pushConversationMessage(runtime, 'assistant', result.output)
-    return { kind: 'local', output: result.output }
-  }
-
-  if (routed.channel === 'memory') {
-    if (!routed.argument) {
-      return { kind: 'local', output: 'Usage: # <memory entry>', isError: true }
-    }
-    await pushConversationMessage(runtime, 'user', routed.raw)
-    const confirmation = await runtime.saveMemoryEntry(routed.argument)
-    await pushConversationMessage(runtime, 'system', confirmation)
-    return { kind: 'local', output: confirmation }
-  }
-
-  if (routed.kind === 'local-ui') {
-    return {
-      kind: 'local',
-      output: `/${routed.name} is only available in the interactive TUI.`,
-      isError: true,
-    }
-  }
-
-  if (routed.channel === 'template') {
-    const execution = await executePromptTemplate(routed.name, routed.argument)
-    if (!execution) {
-      return { kind: 'local', output: `Unknown prompt template: @${routed.name}`, isError: true }
-    }
-    return { kind: 'run', prompt: execution.content }
-  }
-
-  if (routed.channel !== 'slash') {
-    return { kind: 'run', prompt: input.trim() }
-  }
-
-  if (routed.name === 'clear' || routed.name === 'reset') {
-    await runtime.resetConversation()
-    return { kind: 'local', output: 'Started a new conversation.' }
-  }
-
-  if (routed.name === 'compact') {
-    const result = await runtime.conversationRunner.compact()
-    return {
-      kind: 'local',
-      output: result.compacted
-        ? `Compacted conversation: ${result.summarizedCount} older messages summarized.`
-        : 'No compaction needed; context is within limits.',
-    }
-  }
-
-  if (routed.name === 'fork') {
-    const result = await runtime.forkConversation(routed.argument || undefined)
-    return {
-      kind: 'local',
-      output: `Forked conversation -> ${result.conversationId.slice(0, 8)} (${result.messageCount} messages copied).`,
-    }
-  }
-
-  if (routed.name === 'tree') {
-    const tree = await runtime.getConversationTree()
-    return { kind: 'local', output: `Conversation tree:\n\n${tree}` }
-  }
-
-  if (routed.name === 'goal') {
-    return prepareHeadlessGoalInput(runtime, routed.argument)
-  }
-
-  if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
-
-  if (routed.name === 'workflow') {
-    return prepareHeadlessWorkflowInput(runtime, routed.argument)
-  }
-
-  if (routed.name === 'skill') {
-    const [skillName = '', ...taskParts] = routed.argument.split(/\s+/)
-    const task = taskParts.join(' ').trim()
-    if (!skillName) {
-      return { kind: 'local', output: 'Usage: /skill <name> [prompt]', isError: true }
-    }
-    const activation = await activateSkill(skillName)
-    const prompt = [
-      `Use the installed skill "${activation.name}" for this task.`,
-      '',
-      task ? `User task: ${task}` : 'Acknowledge that the skill is ready to use.',
-    ].join('\n')
-    return { kind: 'run', prompt, hiddenContext: activation.content }
-  }
-
-  let execution
-  try {
-    execution = await executeSlashCommand(routed.name, routed.argument, {
-      allowDisabledModelInvocation: true,
-    })
-  } catch (error) {
-    return {
-      kind: 'local',
-      output: `Could not run /${routed.name}: ${error instanceof Error ? error.message : String(error)}`,
-      isError: true,
-    }
-  }
-
-  const rendered = await runtime.hookManager.runCommandBefore({
-    command: execution.command,
-    sessionID: runtime.conversationStore.getSnapshot().conversationId,
-    arguments: execution.arguments,
-    content: formatSlashCommandMessage(execution),
-  })
-  await runtime.hookManager.emit({
-    type: 'command.executed',
-    sessionID: runtime.conversationStore.getSnapshot().conversationId,
-    data: { command: execution.command, arguments: execution.arguments },
-  })
-  return { kind: 'run', prompt: rendered }
-}
-
-async function prepareHeadlessGoalInput(
-  runtime: AppRuntime,
-  argument: string,
-): Promise<HeadlessPreparedInput> {
-  const command = parseGoalCommand(argument)
-  const currentMessages = runtime.conversationStore.getSnapshot().messages
-
-  if (command.action === 'show') {
-    const goal = getConversationGoal(currentMessages)
-    return { kind: 'local', output: goal ? `Current goal: ${goal}` : 'No goal is set. Use /goal <goal> to set one.' }
-  }
-
-  if (command.action === 'clear') {
-    await runtime.conversationStore.replaceMessages(clearConversationGoal(currentMessages))
-    return { kind: 'local', output: 'Cleared the conversation goal.' }
-  }
-
-  if (command.action === 'set') {
-    if (!command.goal) {
-      return { kind: 'local', output: 'Usage: /goal set <goal>', isError: true }
-    }
-    await runtime.conversationStore.replaceMessages(setConversationGoal(currentMessages, command.goal))
-    const goal = getConversationGoal(runtime.conversationStore.getSnapshot().messages) ?? command.goal
-    return { kind: 'local', output: `Goal saved: ${goal}` }
-  }
-
-  const goal = command.goal ?? getConversationGoal(currentMessages)
-  if (!goal) {
-    return { kind: 'local', output: 'No goal is set. Use /goal run <goal> or /goal <goal> first.', isError: true }
-  }
-
-  await runtime.conversationStore.replaceMessages(setConversationGoal(currentMessages, goal))
-  return { kind: 'run', prompt: buildGoalRunPrompt(goal), sessionRun: { kind: 'goal', title: goal } }
-}
-
-async function prepareHeadlessWorkflowInput(
-  runtime: AppRuntime,
-  argument: string,
-): Promise<HeadlessPreparedInput> {
-  const command = parseWorkflowCommand(argument)
-
-  if (command.action === 'help') {
-    return { kind: 'local', output: formatWorkflowCommandHelp() }
-  }
-
-  if (command.action === 'clear') {
-    const result = clearWorkflowMessages(runtime.conversationStore.getSnapshot().messages)
-    if (result.removedCount === 0) {
-      return { kind: 'local', output: 'No workflow result messages found in this conversation.' }
-    }
-    await runtime.conversationStore.replaceMessages(result.messages)
-    return {
-      kind: 'local',
-      output: `Cleared ${result.removedCount} workflow result message${result.removedCount === 1 ? '' : 's'}.`,
-    }
-  }
-
-  if (command.action === 'stop') {
-    return { kind: 'local', output: 'Active workflows run inside the current generation. Press Ctrl+C to abort the active workflow or model run.' }
-  }
-
-  if (command.action === 'edit') {
-    if (!command.change) {
-      return { kind: 'local', output: 'Usage: /workflow edit <change>', isError: true }
-    }
-    const previousScript = findLatestWorkflowScript(runtime.conversationStore.getSnapshot().messages)
-    if (!previousScript) {
-      return { kind: 'local', output: 'No previous workflow script found to edit.', isError: true }
-    }
-    return { kind: 'run', prompt: buildWorkflowEditPrompt(previousScript, command.change) }
-  }
-
-  if (!command.task) {
-    return { kind: 'local', output: 'Usage: /workflow <task>', isError: true }
-  }
-  return { kind: 'run', prompt: buildWorkflowRunPrompt(command.task) }
-}
-
-async function pushConversationMessage(
-  runtime: AppRuntime,
-  role: 'assistant' | 'system' | 'user',
-  content: string,
-): Promise<void> {
-  await runtime.conversationStore.pushMessage({
-    id: generateId(),
-    role,
-    content,
-    timestamp: new Date().toISOString(),
-  })
 }
 
 export async function runHeadless(options: RunHeadlessOptions): Promise<number> {
@@ -386,7 +130,11 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   }
 
   const deferInit = options.sessionMode === 'continue' || options.sessionMode === 'resume-id'
-  const runtime = await bootstrapAppRuntime({ deferConversationInitialization: deferInit })
+  const runtime = await bootstrapAppRuntime({
+    deferConversationInitialization: deferInit,
+    // Nobody can answer a question here; the turn would wait forever.
+    disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
+  })
   const apiKey = getProviderCredential('openrouter')?.apiKey ?? ''
 
   const permissionMode: PermissionMode = headless.permissionMode
@@ -428,14 +176,19 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   process.on('SIGINT', onSignal)
   process.on('SIGTERM', onSignal)
 
+  const selection = await readModelSelection().catch(() => null)
+  const modelId = selection?.modelId ?? defaultModel
+  const reasoningEffort = selection?.reasoningEffort ?? null
+  const providerSlug = selection?.providerSlug ?? null
+
   let exitCode = 0
   let finalAssistant = ''
   let errorMessage: string | undefined
-  let prepared: HeadlessPreparedInput | null = null
+  let prepared: PreparedTurnInput
 
   try {
     prepared = trimmedPrompt
-      ? await prepareHeadlessInput(runtime, trimmedPrompt)
+      ? await prepareTurnInput(runtime, trimmedPrompt, { modelId: modelId ?? undefined, apiKey })
       : { kind: 'run', prompt: '' }
   } catch (error) {
     prepared = {
@@ -450,11 +203,6 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
     errorMessage = prepared.isError ? prepared.output : undefined
     exitCode = prepared.isError ? 1 : 0
   }
-
-  const selection = await readModelSelection().catch(() => null)
-  const modelId = selection?.modelId ?? defaultModel
-  const reasoningEffort = selection?.reasoningEffort ?? null
-  const providerSlug = selection?.providerSlug ?? null
 
   if (prepared.kind === 'run' && !modelId) {
     stderr.write('Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL or choose one in the TUI with :model <model-id>.\n')
@@ -578,37 +326,15 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
 
   try {
     if (prepared.kind === 'run') {
-      if (prepared.hiddenContext?.trim()) {
-        // Hidden user-role message (not system): system messages are hoisted
-        // into the instructions, which busts the provider prompt cache.
-        await runtime.conversationStore.pushMessage({
-          id: generateId(),
-          role: 'user',
-          content: prepared.hiddenContext,
-          hidden: true,
-          timestamp: new Date().toISOString(),
-        })
-      }
-
-      await runtime.conversationStore.pushMessage({
-        id: generateId(),
-        role: 'user',
-        content: prepared.prompt,
-        metadata: imageAttachments.length > 0 || prepared.sessionRun
-          ? { attachments: imageAttachments.length ? imageAttachments : undefined, sessionRun: prepared.sessionRun }
-          : undefined,
-        timestamp: new Date().toISOString(),
-      })
-
-      const turn = await runtime.conversationRunner.runTurn({
-        userInput: prepared.prompt,
-        swarm: prepared.swarm,
+      const turn = await runPreparedTurn(runtime, prepared, {
+        attachments: imageAttachments,
         apiKey,
         modelId: modelId!,
         reasoningEffort,
         providerSlug,
         signal: controller.signal,
         allowedToolIds,
+        disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
         systemPromptOverride: headless.systemPromptOverride,
         appendSystemPrompt: appendSystemPrompt || undefined,
       })

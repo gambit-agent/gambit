@@ -7,6 +7,7 @@ import {
   type SetStateAction,
 } from 'react'
 
+import { reportWarning } from '../diagnostics'
 import { InteractiveHistory } from './history'
 
 interface HistorySearchState {
@@ -78,7 +79,7 @@ export function useInteractiveHistorySearch({
     try {
       await historyRef.current?.persist()
     } catch (error) {
-      console.warn('Failed to persist history', error)
+      reportWarning('Failed to persist history:', error)
     }
   }, [])
 

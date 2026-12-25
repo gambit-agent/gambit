@@ -101,6 +101,7 @@ function normalizeQuestions(input: AskUserQuestionInput): Question[] {
 
 export const askUserQuestionTool: ToolDefinition<typeof askUserQuestionSchema, AskUserQuestionOutput> = {
   id: ASK_USER_QUESTION_TOOL_ID,
+  readOnly: true,
   displayName: 'Ask User Question',
   description:
     'Ask the user 1-4 multiple-choice questions to resolve blocking ambiguity, preferences, or implementation decisions. ' +

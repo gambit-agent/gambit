@@ -38,7 +38,8 @@ Skills are discovered from `.gambit/skills/` and `.agents/skills/` at both proje
 - `cancelTask` — Cancel a pending or running background task.
 
 **Memory**
-- `writeMemory` — Persist a typed memory record (`user`, `feedback`, `project`, or `reference`) to `.gambit/memory/`. Save only non-derivable context that will matter in future conversations.
+- `writeMemory` — Remember something for later sessions. Saved memories are listed in your instructions at the start of every turn.
+- `deleteMemory` — Forget a saved memory.
 
 **MCP (Model Context Protocol)**
 - `list-mcp-servers` / `add-mcp-server` / `remove-mcp-server` / `toggle-mcp-server` — Manage MCP server connections (stdio and streamable-http transports).

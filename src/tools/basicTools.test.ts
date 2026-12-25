@@ -3,6 +3,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { MemoryStore } from "../memory/memory-store";
+import { setUserGambitDirectoryForTesting } from "../session/user-data-paths";
 import { setSkillDirectoriesForTesting } from "../lib/skills";
 import { setupTempWorkspace, type TempWorkspace } from "../lib/test-workspace";
 import { setRipgrepFallbackForTesting } from "./builtins/utils";
@@ -145,6 +147,14 @@ test("edit replaces a unique oldString and rejects ambiguous matches", async () 
   expect(await readFile(target, "utf8")).toBe("alpha\nBETA\nalpha\n");
 });
 
+test("edit with replaceAll inserts replacement patterns literally", async () => {
+  await writeFile(path.join(workspaceDir, "money.txt"), "cost cost\n");
+
+  await agentTools.edit.execute({ path: "money.txt", oldString: "cost", newString: "$& $1 $$", replaceAll: true });
+
+  expect(await readFile(path.join(workspaceDir, "money.txt"), "utf8")).toBe("$& $1 $$ $& $1 $$\n");
+});
+
 test("write rejects non-string content", async () => {
   // intentionally invalid: `content` must be a string; undefined asserts the rejection.
   await expect(
@@ -172,4 +182,27 @@ test("legacy tool ids remain executable for compatibility", async () => {
 
   const shellResult = await executor.execute("executeShell", { command: "printf legacy" }, { workspaceRoot: workspaceDir });
   expect(String(shellResult.output)).toContain("legacy");
+});
+
+test("memory tools save, expose and forget a memory", async () => {
+  setUserGambitDirectoryForTesting(path.join(workspaceDir, "data"));
+  try {
+    const memoryStore = new MemoryStore(workspaceDir);
+    const { executor } = await createRuntimeToolSuite({ includeMCPTools: false, workspaceRoot: workspaceDir });
+    const run = async (id: string, input: unknown) => (await executor.execute(id, input, { memoryStore })).output;
+    const input = { name: "Tabs", description: "Indent with tabs", content: "Indent with tabs" };
+
+    expect(await run("writeMemory", input)).toBe('Saved feedback memory "Tabs" (all projects).');
+    expect(await run("writeMemory", input)).toBe('Updated feedback memory "Tabs" (all projects).');
+
+    // The prompt points the agent at these files, so read must accept them.
+    const filePath = (await memoryStore.list())[0]!.filePath;
+    expect(await run("read", { path: filePath })).toContain("Indent with tabs");
+    await expect(run("read", { path: path.join(path.dirname(filePath), "..", "..", "..", "x.txt") })).rejects.toThrow("Access denied");
+
+    expect(await run("deleteMemory", { name: "tabs" })).toBe('Forgot feedback memory "Tabs".');
+    await expect(run("deleteMemory", { name: "tabs" })).rejects.toThrow('No saved memory is named "tabs"');
+  } finally {
+    setUserGambitDirectoryForTesting(null);
+  }
 });

@@ -13,6 +13,7 @@ import type { ParsedKey } from "@opentui/core"
 
 import { DOUBLE_ESC_INTERVAL_MS } from "../../config"
 import { readClipboardImage, readClipboardText } from "../clipboard-image"
+import { reportWarning } from "../diagnostics"
 import type { ImageAttachment } from "../image-attachments"
 import type { UIMessage } from "../../types/chat"
 import {
@@ -318,7 +319,7 @@ export function useInteractiveController({
           }
           await persistHistory()
         } catch (error) {
-          console.warn("Failed to record submitted prompt history", error)
+          reportWarning("Failed to record submitted prompt history:", error)
         }
       })()
 
@@ -395,7 +396,7 @@ export function useInteractiveController({
               history.add(draft)
               await persistHistory()
             } catch (error) {
-              console.warn("Failed to record cleared draft in history", error)
+              reportWarning("Failed to record cleared draft in history:", error)
             }
           })()
         }

@@ -17,6 +17,7 @@ export const agentToolIds = [
   'runAgents',
   'workflow',
   'writeMemory',
+  'activateSkill',
   'askUserQuestion',
 ] as const
 

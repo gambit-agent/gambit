@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,7 +6,9 @@ import path from "node:path";
 import {
   activateSkill,
   buildActivateSkillToolDescription,
+  invalidateSkillsCache,
   loadSkills,
+  SKILLS_CACHE_TTL_MS,
   setSkillDirectoriesForTesting,
 } from "./skills";
 import { setupTempWorkspace, type TempWorkspace } from "./test-workspace";
@@ -165,4 +167,79 @@ test("activateSkill throws a helpful error when skill is missing", async () => {
 test("buildActivateSkillToolDescription reports empty catalog without crashing", () => {
   const description = buildActivateSkillToolDescription([]);
   expect(description).toContain("No skills are currently installed.");
+});
+
+test("caches the skill catalog until it is invalidated", async () => {
+  await mkdir(path.join(projectSkillsDir, "cached"), { recursive: true });
+  await writeFile(
+    path.join(projectSkillsDir, "cached", "SKILL.md"),
+    ["---", "name: cached", "description: Cached skill.", "---", "body"].join("\n"),
+  );
+
+  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["cached"]);
+
+  await mkdir(path.join(projectSkillsDir, "added-later"), { recursive: true });
+  await writeFile(
+    path.join(projectSkillsDir, "added-later", "SKILL.md"),
+    ["---", "name: added-later", "description: Added after the first scan.", "---", "body"].join("\n"),
+  );
+
+  // Served from the cache: the rescan that would find added-later is skipped.
+  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["cached"]);
+
+  invalidateSkillsCache();
+  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["added-later", "cached"]);
+});
+
+test("the cached skill catalog expires after the TTL", async () => {
+  await mkdir(path.join(projectSkillsDir, "initial"), { recursive: true });
+  await writeFile(
+    path.join(projectSkillsDir, "initial", "SKILL.md"),
+    ["---", "name: initial", "description: Initial skill.", "---", "body"].join("\n"),
+  );
+  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["initial"]);
+
+  await mkdir(path.join(projectSkillsDir, "late"), { recursive: true });
+  await writeFile(
+    path.join(projectSkillsDir, "late", "SKILL.md"),
+    ["---", "name: late", "description: Added after the first scan.", "---", "body"].join("\n"),
+  );
+
+  try {
+    setSystemTime(new Date(Date.now() + SKILLS_CACHE_TTL_MS + 1));
+    expect((await loadSkills()).map((skill) => skill.name)).toEqual(["initial", "late"]);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("changing the skill directories invalidates the cache", async () => {
+  await mkdir(path.join(projectSkillsDir, "original"), { recursive: true });
+  await writeFile(
+    path.join(projectSkillsDir, "original", "SKILL.md"),
+    ["---", "name: original", "description: Original skill.", "---", "body"].join("\n"),
+  );
+  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["original"]);
+
+  const alternateSkillsDir = path.join(workspaceDir, ".gambit", "alternate-skills");
+  await mkdir(path.join(alternateSkillsDir, "replacement"), { recursive: true });
+  await writeFile(
+    path.join(alternateSkillsDir, "replacement", "SKILL.md"),
+    ["---", "name: replacement", "description: Replacement skill.", "---", "body"].join("\n"),
+  );
+
+  setSkillDirectoriesForTesting({ project: alternateSkillsDir });
+  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["replacement"]);
+});
+
+test("activating a skill reads the current file, not the cached catalog", async () => {
+  expect(await loadSkills()).toEqual([]);
+  const skillFile = path.join(projectSkillsDir, "fresh", "SKILL.md");
+  await mkdir(path.dirname(skillFile), { recursive: true });
+
+  await writeFile(skillFile, ["---", "name: fresh", "description: Fresh.", "---", "first"].join("\n"));
+  expect((await activateSkill("fresh")).body).toBe("first");
+
+  await writeFile(skillFile, ["---", "name: fresh", "description: Fresh.", "---", "second"].join("\n"));
+  expect((await activateSkill("fresh")).body).toBe("second");
 });

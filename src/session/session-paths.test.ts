@@ -5,10 +5,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import {
-  getCurrentSessionDirectory,
   getModelSelectionPath,
   getPermissionStorePath,
-  getSessionTranscriptPath,
   getTaskDirectory,
   getTaskOutputDirectory,
   getTaskOutputPath,
@@ -34,10 +32,8 @@ describe('session paths', () => {
     await rm(tempDir, { recursive: true, force: true })
   })
 
-  test('builds session and runtime paths from the user data directory', () => {
-    expect(getCurrentSessionDirectory(root)).toBe(path.join(tempDir, 'session'))
+  test('builds model selection and runtime paths from the user data directory', () => {
     expect(getModelSelectionPath(root)).toBe(path.join(tempDir, 'model-selection.json'))
-    expect(getSessionTranscriptPath(root)).toBe(path.join(tempDir, 'session', 'transcript.jsonl'))
     expect(getTasksDirectory(root)).toBe(path.join(tempDir, 'tasks'))
     expect(getTaskStorePath(root)).toBe(path.join(tempDir, 'tasks', 'tasks.jsonl'))
     expect(getTaskDirectory('task-1', root)).toBe(path.join(tempDir, 'tasks', 'task-1'))

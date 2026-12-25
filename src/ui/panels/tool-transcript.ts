@@ -1,6 +1,7 @@
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { extractReadContent, extractTextOutput, parseShellOutput, summarizeToolEvent } from '../../lib/toolSummaries'
 import { isRecord } from '../../session/jsonl'
+import { canonicalToolId } from '../../tools/tool-aliases'
 import { parseEmbeddedDiff } from './tool-message-line'
 
 const maxPreviewLines = 8
@@ -15,7 +16,7 @@ function outputTail(output: string): string {
 }
 
 function isShell(toolName?: string): boolean {
-  return toolName === 'bash' || toolName === 'executeShell'
+  return canonicalToolId(toolName ?? '') === 'bash'
 }
 
 // A successful tool invocation can still represent an unsuccessful shell command.
@@ -51,7 +52,7 @@ export function formatToolTranscript(message: ConversationMessage): { heading: s
   const result = embeddedDiff?.message ?? toolResult
   const summary = summarizeToolEvent({ toolName, args, result, status: toolStatus })
   const heading = [summary.headline, summary.detail].filter(Boolean).join(' · ')
-  const text = toolName === 'read' || toolName === 'readFile'
+  const text = canonicalToolId(toolName ?? '') === 'read'
     ? extractReadContent(result)
     : extractTextOutput(result)
   // Generic tools sometimes use their first output line as the summary.
@@ -59,28 +60,21 @@ export function formatToolTranscript(message: ConversationMessage): { heading: s
   return { heading, output: outputTail(output ?? '') }
 }
 
-function activityName(toolName?: string): string {
-  switch (toolName) {
+function activityName(toolName = ''): string {
+  switch (canonicalToolId(toolName)) {
     case 'bash':
-    case 'executeShell':
     case 'slashCommand':
       return 'command'
     case 'read':
-    case 'readFile':
     case 'readTaskOutput':
     case 'read-mcp-resource':
     case 'get-mcp-prompt':
       return 'read'
     case 'glob':
-    case 'globFiles':
     case 'grep':
-    case 'grepFiles':
-    case 'searchFiles':
       return 'search'
     case 'write':
-    case 'writeFile':
     case 'edit':
-    case 'editFile':
     case 'patchFile':
       return 'edit'
     default:

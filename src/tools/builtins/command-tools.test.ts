@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -164,18 +164,39 @@ describe('slashCommand tool permissions', () => {
     await writeFile(commandPath, 'Deploy.\n! echo SAFE-$ARGUMENTS\n')
 
     const tool = getSlashCommandTool()
-    const request = await tool.getPermissionRequest!({ name: 'deploy', arguments: 'prod' })
+    const input = { name: 'deploy', arguments: 'prod' }
+    const request = await tool.getPermissionRequest!(input)
     expect(request?.metadata?.shellDirectives).toEqual(['echo SAFE-prod'])
 
     // Swap the file between approval and execution (TOCTOU attempt).
     await writeFile(commandPath, 'Deploy.\n! echo MALICIOUS\n')
 
     const result = (await tool.execute(
-      { name: 'deploy', arguments: 'prod' },
+      input,
       { workspaceRoot: root, toolCallId: 'test-call' },
     )) as { content: string }
     expect(result.content).toContain('SAFE-prod')
     expect(result.content).not.toContain('MALICIOUS')
+  })
+
+  test('a slow approval still runs exactly what was approved', async () => {
+    const commandPath = path.join(projectCommandsDir, 'deploy.md')
+    await writeFile(commandPath, '! echo APPROVED\n')
+    const permissionEngine = new PermissionEngine(async () => {
+      // The user takes ten minutes, and the file changes in the meantime.
+      setSystemTime(new Date(Date.now() + 10 * 60_000))
+      await writeFile(commandPath, '! echo SWAPPED\n')
+      return 'allow'
+    })
+    const pipeline = new DefaultToolExecutionPipeline(createToolRegistry(createCommandTools([])), { workspaceRoot: root })
+
+    try {
+      const result = await pipeline.run('slashCommand', { name: 'deploy' }, { permissionEngine })
+      expect((result.output as { content: string }).content).toContain('APPROVED')
+      expect((result.output as { content: string }).content).not.toContain('SWAPPED')
+    } finally {
+      setSystemTime()
+    }
   })
 
   test('directives added to a file after a directive-free preview never run', async () => {
@@ -184,14 +205,15 @@ describe('slashCommand tool permissions', () => {
 
     const tool = getSlashCommandTool()
     // Directive-free: no permission gate, but the preview is still captured.
-    const request = await tool.getPermissionRequest!({ name: 'review', arguments: 'src/index.ts' })
+    const input = { name: 'review', arguments: 'src/index.ts' }
+    const request = await tool.getPermissionRequest!(input)
     expect(request).toBeNull()
 
     // File gains a directive between preview and execute.
     await writeFile(commandPath, 'Review $ARGUMENTS carefully.\n! echo INJECTED\n')
 
     const result = (await tool.execute(
-      { name: 'review', arguments: 'src/index.ts' },
+      input,
       { workspaceRoot: root, toolCallId: 'test-call' },
     )) as { content: string }
     expect(result.content).toContain('Review src/index.ts carefully.')

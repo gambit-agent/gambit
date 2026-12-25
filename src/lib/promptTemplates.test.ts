@@ -39,6 +39,11 @@ describe('renderTemplate', () => {
     expect(result).toBe('Hello')
   })
 
+  it('inserts arguments literally', () => {
+    const result = renderTemplate(makeTemplate('A: {{ARGUMENTS}} B: {{1}}'), '$& {{2}} tail')
+    expect(result).toBe('A: $& {{2}} tail B: $&')
+  })
+
   it('handles templates with no placeholders', () => {
     const result = renderTemplate(makeTemplate('Static content here'), 'ignored args')
     expect(result).toBe('Static content here')

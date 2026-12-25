@@ -2,6 +2,8 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 
 import { workspaceRoot } from '../../config'
+import { getUserGambitDirectory } from '../../session/user-data-paths'
+import { createCatalogCache } from '../catalog-cache'
 import { collectFiles } from '../file-scanner'
 import { deriveDescription, extractFrontmatter } from './frontmatter'
 import { filterUserConflicts } from './resolver'
@@ -12,13 +14,30 @@ const MARKDOWN_EXTENSIONS = new Set(['.md'])
 let projectCommandsDirOverride: string | null = null
 let userCommandsDirOverride: string | null = null
 
+/** How long a scanned slash-command catalog is reused before the directories are rescanned. */
+export const SLASH_COMMANDS_CACHE_TTL_MS = 5_000
+
 function getProjectCommandsDir(): string {
   return projectCommandsDirOverride ?? path.join(workspaceRoot, '.gambit', 'commands')
 }
 
 function getUserCommandsDir(): string {
-  return userCommandsDirOverride ?? path.join(homedir(), '.gambit', 'commands')
+  return userCommandsDirOverride ?? path.join(getUserGambitDirectory(), 'commands')
 }
+
+const slashCommandsCache = createCatalogCache<SlashCommandDefinition>({
+  // `workspaceRoot` is part of the key: each definition carries a
+  // workspace-relative path computed at scan time.
+  key: () => JSON.stringify([getProjectCommandsDir(), getUserCommandsDir(), workspaceRoot]),
+  scan: scanSlashCommands,
+  ttlMs: SLASH_COMMANDS_CACHE_TTL_MS,
+})
+
+/** Discover project and user slash commands; see {@link CatalogCache.load} for `fresh`. */
+export const loadSlashCommands = slashCommandsCache.load
+
+/** Drop the cached slash-command catalog so the next `loadSlashCommands()` rescans. */
+export const invalidateSlashCommandsCache = slashCommandsCache.invalidate
 
 export function setSlashCommandDirectoriesForTesting(options: {
   project?: string | null
@@ -30,9 +49,12 @@ export function setSlashCommandDirectoriesForTesting(options: {
   if (Object.prototype.hasOwnProperty.call(options, 'user')) {
     userCommandsDirOverride = options.user ?? null
   }
+  // The catalog was scanned from the previous directories; drop it so the next
+  // load rescans the new ones.
+  invalidateSlashCommandsCache()
 }
 
-export async function loadSlashCommands(): Promise<SlashCommandDefinition[]> {
+async function scanSlashCommands(): Promise<SlashCommandDefinition[]> {
   const projectDir = getProjectCommandsDir()
   const userDir = getUserCommandsDir()
 

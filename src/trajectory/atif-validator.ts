@@ -1,3 +1,4 @@
+import { isRecord } from '../session/jsonl'
 import type { AtifStep, AtifTrajectory } from './atif-types'
 
 export interface AtifValidationIssue {
@@ -10,10 +11,6 @@ export class AtifValidationError extends Error {
     super(`Invalid ATIF trajectory:\n${issues.map((issue) => `${issue.path}: ${issue.message}`).join('\n')}`)
     this.name = 'AtifValidationError'
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function hasText(value: unknown): value is string {

@@ -2,13 +2,19 @@ import { MAX_SHELL_OUTPUT, workspaceRoot } from '../../config'
 import { getChildEnvObject } from '../env'
 import { bashExecutable } from '../bash'
 import { appendTruncationNotice, collectBoundedText } from '../process-output'
-import { truncate } from '../text'
 import { loadSlashCommands } from './loader'
 import { resolveCommand } from './resolver'
 import type { SlashCommandDefinition, SlashCommandExecution } from './types'
 
 const INLINE_COMMAND_PATTERN = /!`([^`]+?)`/g
 const LINE_COMMAND_PATTERN = /^!\s*(.+)$/
+
+export class SlashCommandNotFoundError extends Error {
+  constructor(identifier: string) {
+    super(`Slash command not found: /${identifier}`)
+    this.name = 'SlashCommandNotFoundError'
+  }
+}
 
 /**
  * Preview of a slash command invocation before execution. Exposes the shell
@@ -43,7 +49,7 @@ export async function previewSlashCommand(
     return null
   }
 
-  const commands = await loadSlashCommands()
+  const commands = await loadSlashCommands({ fresh: true })
   const command = resolveCommand(commands, trimmed)
   if (!command) {
     return null
@@ -69,10 +75,10 @@ export async function executeSlashCommand(
     throw new Error('Slash command name cannot be empty.')
   }
 
-  const commands = await loadSlashCommands()
+  const commands = await loadSlashCommands({ fresh: true })
   const command = resolveCommand(commands, trimmed)
   if (!command) {
-    throw new Error(`Slash command not found: /${trimmed}`)
+    throw new SlashCommandNotFoundError(trimmed)
   }
 
   return executeSlashCommandFromPreview(buildPreview(command, args), options)
@@ -113,17 +119,15 @@ function applyArguments(template: string, argumentText: string): string {
   }
 
   const positional = parseArguments(argumentText)
-  let result = template.replace(/\$ARGUMENTS/g, argumentText)
-
-  result = result.replace(/\$(\d+)/g, (match, index) => {
-    const position = Number.parseInt(index, 10) - 1
-    if (Number.isNaN(position) || position < 0) {
-      return match
+  // One pass with a replacer function: argument text is inserted literally, so
+  // `$&` or `$1` inside an argument is never expanded a second time.
+  return template.replace(/\$(ARGUMENTS|\d+)/g, (match, token: string) => {
+    if (token === 'ARGUMENTS') {
+      return argumentText
     }
-    return positional[position] ?? ''
+    const position = Number.parseInt(token, 10) - 1
+    return position < 0 ? match : positional[position] ?? ''
   })
-
-  return result
 }
 
 function parseArguments(argumentText: string): string[] {
@@ -241,8 +245,8 @@ async function formatCommandOutput(command: string): Promise<string> {
     '```text',
     `command: ${command}`,
     `exit_code: ${exitCode}`,
-    boundedStdout ? `stdout:\n${truncate(boundedStdout, MAX_SHELL_OUTPUT)}` : 'stdout: <empty>',
-    boundedStderr ? `stderr:\n${truncate(boundedStderr, MAX_SHELL_OUTPUT)}` : 'stderr: <empty>',
+    boundedStdout ? `stdout:\n${boundedStdout}` : 'stdout: <empty>',
+    boundedStderr ? `stderr:\n${boundedStderr}` : 'stderr: <empty>',
     '```',
   ]
   return `\n${formatted.join('\n')}\n`

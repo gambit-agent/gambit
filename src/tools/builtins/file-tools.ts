@@ -1,9 +1,8 @@
-import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 import { MAX_FILE_CHARS, workspaceRoot } from '../../config'
 import { createUnifiedDiff } from '../../lib/change-diff'
-import { applyUnifiedDiff, sanitizePatchTargets, splitUnifiedDiffByFile } from '../../lib/diff'
 import { truncate } from '../../lib/text'
 import { relativeWorkspacePath, resolveReadablePath, resolveWorkspacePath } from '../../lib/workspace'
 import { isSessionPlanFile } from '../../plans/plan-store'
@@ -16,12 +15,14 @@ import {
   searchFilesSchema,
   writeFileSchema,
 } from './schemas'
+import { applyPatch, getSolePatchTarget, listPatchTargets } from './patch-file'
 import {
   ensureNonEmptyString,
   formatFileChangeResult,
   runRipgrepGlob,
   runRipgrepSearch,
   summarizeBuiltInToolCompletion,
+  withLegacyAliases,
 } from './utils'
 
 const DEFAULT_READ_LIMIT = 2000
@@ -134,7 +135,8 @@ function replaceExact(content: string, oldString: string, newString: string, rep
   }
 
   if (replaceAll) {
-    return content.replaceAll(oldString, newString)
+    // Replacer function: a plain string would expand `$&`, `$1`, `$$`, ...
+    return content.replaceAll(oldString, () => newString)
   }
 
   const last = content.lastIndexOf(oldString)
@@ -154,95 +156,42 @@ function resolveWritePath(targetPath: string): string {
 }
 
 export function createFileTools(): AnyToolDefinition[] {
-  const readFileTool: ToolDefinition<typeof readFileSchema, string> = {
-    id: 'readFile',
-    displayName: 'Read File',
+  const readTool: ToolDefinition<typeof readFileSchema, string> = {
+    id: 'read',
+    displayName: 'Read',
+    readOnly: true,
     description:
-      'Compatibility alias for read. Read a UTF-8 file or directory with line-numbered, paged output.',
+      'Read a file or directory with line-numbered, paged output using path, offset, and limit.',
     inputSchema: readFileSchema,
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('readFile', context.input, result, context.artifactPath),
     execute: readPagedPath,
   }
 
-  const readTool: ToolDefinition<typeof readFileSchema, string> = {
-    ...readFileTool,
-    id: 'read',
-    displayName: 'Read',
-    hiddenFromModel: false,
+  const grepTool: ToolDefinition<typeof searchFilesSchema, string> = {
+    id: 'grep',
+    displayName: 'Grep',
+    readOnly: true,
     description:
-      'Read a file or directory with line-numbered, paged output using path, offset, and limit.',
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('read', context.input, result, context.artifactPath),
-  }
-
-  const searchFilesTool: ToolDefinition<typeof searchFilesSchema, string> = {
-    id: 'searchFiles',
-    displayName: 'Search Files',
-    description:
-      'Compatibility alias for grep. Search workspace files with ripgrep using a text or regex pattern plus optional path/glob.',
+      'Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names.',
     inputSchema: searchFilesSchema,
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('searchFiles', context.input, result, context.artifactPath),
     execute: async (input) => runRipgrepSearch(input),
   }
 
-  const grepFilesTool: ToolDefinition<typeof searchFilesSchema, string> = {
-    ...searchFilesTool,
-    id: 'grepFiles',
-    displayName: 'Grep Files',
+  const globTool: ToolDefinition<typeof globFilesSchema, string> = {
+    id: 'glob',
+    displayName: 'Glob',
+    readOnly: true,
     description:
-      'Compatibility alias for grep. Search workspace file contents with ripgrep.',
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('grepFiles', context.input, result, context.artifactPath),
-  }
-
-  const grepTool: ToolDefinition<typeof searchFilesSchema, string> = {
-    ...grepFilesTool,
-    id: 'grep',
-    displayName: 'Grep',
-    hiddenFromModel: false,
-    description:
-      'Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names.',
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('grep', context.input, result, context.artifactPath),
-  }
-
-  const globFilesTool: ToolDefinition<typeof globFilesSchema, string> = {
-    id: 'globFiles',
-    displayName: 'Glob Files',
-    description:
-      'Compatibility alias for glob. Find workspace files by glob pattern.',
+      'Find files by glob pattern, optionally scoped to a workspace-relative path.',
     inputSchema: globFilesSchema,
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('globFiles', context.input, result, context.artifactPath),
     execute: async (input) => runRipgrepGlob(input),
   }
 
-  const globTool: ToolDefinition<typeof globFilesSchema, string> = {
-    ...globFilesTool,
-    id: 'glob',
-    displayName: 'Glob',
-    hiddenFromModel: false,
+  const writeTool: ToolDefinition<typeof writeFileSchema, string> = {
+    id: 'write',
+    displayName: 'Write',
     description:
-      'Find files by glob pattern, optionally scoped to a workspace-relative path.',
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('glob', context.input, result, context.artifactPath),
-  }
-
-  const writeFileTool: ToolDefinition<typeof writeFileSchema, string> = {
-    id: 'writeFile',
-    displayName: 'Write File',
-    description:
-      'Compatibility alias for write. Create or overwrite a workspace-relative file with complete content.',
+      'Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes and patchFile for multi-file diffs.',
     inputSchema: writeFileSchema,
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('writeFile', context.input, result, context.artifactPath),
     execute: async ({ path: targetPath, content }) => {
       const normalizedPath = ensureNonEmptyString(targetPath, 'path')
       if (typeof content !== 'string') {
@@ -274,26 +223,12 @@ export function createFileTools(): AnyToolDefinition[] {
     },
   }
 
-  const writeTool: ToolDefinition<typeof writeFileSchema, string> = {
-    ...writeFileTool,
-    id: 'write',
-    displayName: 'Write',
-    hiddenFromModel: false,
+  const editTool: ToolDefinition<typeof editFileSchema, string> = {
+    id: 'edit',
+    displayName: 'Edit',
     description:
-      'Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes and patchFile for multi-file diffs.',
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('write', context.input, result, context.artifactPath),
-  }
-
-  const editFileTool: ToolDefinition<typeof editFileSchema, string> = {
-    id: 'editFile',
-    displayName: 'Edit File',
-    description:
-      'Compatibility alias for edit. Replace exact text in an existing workspace file.',
+      'Replace exact text in an existing workspace file using oldString and newString.',
     inputSchema: editFileSchema,
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('editFile', context.input, result, context.artifactPath),
     execute: async ({ path: targetPath, oldString, newString, replaceAll }) => {
       const normalizedPath = ensureNonEmptyString(targetPath, 'path')
       if (typeof oldString !== 'string' || typeof newString !== 'string') {
@@ -331,17 +266,6 @@ export function createFileTools(): AnyToolDefinition[] {
     },
   }
 
-  const editTool: ToolDefinition<typeof editFileSchema, string> = {
-    ...editFileTool,
-    id: 'edit',
-    displayName: 'Edit',
-    hiddenFromModel: false,
-    description:
-      'Replace exact text in an existing workspace file using oldString and newString.',
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('edit', context.input, result, context.artifactPath),
-  }
-
   const patchFileTool: ToolDefinition<typeof patchFileSchema, string> = {
     id: 'patchFile',
     displayName: 'Patch File',
@@ -352,139 +276,29 @@ export function createFileTools(): AnyToolDefinition[] {
       summarizeBuiltInToolCompletion('patchFile', context.input, result, context.artifactPath),
     execute: async ({ path: targetPath, patch }) => {
       const normalizedPatch = ensureNonEmptyString(patch, 'patch')
-
       if (normalizedPatch.includes('*** Begin Patch')) {
         throw new Error('apply_patch formatted patches are not supported.')
       }
-
-      const trimmedTarget = targetPath?.trim()
-      const explicitTarget = trimmedTarget ? relativeWorkspacePath(resolveWritePath(trimmedTarget)) : null
-      const perFilePatches = splitUnifiedDiffByFile(normalizedPatch)
-
-      if (perFilePatches.length === 0) {
-        if (!explicitTarget) {
-          throw new Error('Unable to determine patch target. Provide a path parameter.')
-        }
-
-        const resolvedPath = resolveWritePath(explicitTarget)
-        const relativePath = relativeWorkspacePath(resolvedPath)
-        sanitizePatchTargets(normalizedPatch, relativePath)
-
-        const file = Bun.file(resolvedPath)
-        const exists = await file.exists()
-        const baseText = exists ? await file.text() : ''
-        const updated = applyUnifiedDiff(baseText, normalizedPatch)
-        const isDeletion = /\+\+\+\s+\/dev\/null/.test(normalizedPatch)
-
-        if (isDeletion) {
-          if (!exists) {
-            throw new Error(`Cannot delete non-existent file: ${relativePath}`)
-          }
-          await unlink(resolvedPath)
-          return `Deleted ${relativePath} via patch.`
-        }
-
-        await mkdir(path.dirname(resolvedPath), { recursive: true })
-        await Bun.write(resolvedPath, updated)
-
-        return `${exists ? 'Updated' : 'Created'} ${relativePath} via patch.`
-      }
-
-      if (explicitTarget && perFilePatches.length > 1) {
-        throw new Error('Patch modifies multiple files. Omit the path parameter to allow this.')
-      }
-
-      const results: string[] = []
-
-      for (const filePatch of perFilePatches) {
-        const { patchText, oldPath, newPath } = filePatch
-        const resolvedOld = oldPath ? resolveWritePath(oldPath) : null
-        const resolvedNew = newPath ? resolveWritePath(newPath) : null
-        const relativeOld = resolvedOld ? relativeWorkspacePath(resolvedOld) : null
-        const relativeNew = resolvedNew ? relativeWorkspacePath(resolvedNew) : null
-        const allowedTargets = [relativeOld, relativeNew].filter((value): value is string => Boolean(value))
-
-        if (explicitTarget && !allowedTargets.includes(explicitTarget)) {
-          throw new Error(`Patch modifies ${allowedTargets.join(', ')} but expected ${explicitTarget}.`)
-        }
-
-        sanitizePatchTargets(patchText, allowedTargets)
-
-        if (!resolvedNew) {
-          if (!resolvedOld) {
-            throw new Error('Patch missing target path for deletion.')
-          }
-
-          const file = Bun.file(resolvedOld)
-          if (!(await file.exists())) {
-            throw new Error(`Cannot delete non-existent file: ${relativeOld}`)
-          }
-          await unlink(resolvedOld)
-          results.push(`Deleted ${relativeOld} via patch.`)
-          continue
-        }
-
-        const basePath = resolvedOld ?? resolvedNew
-        const baseFile = Bun.file(basePath)
-        const baseExists = await baseFile.exists()
-
-        if (!resolvedOld && baseExists) {
-          throw new Error(`Cannot create ${relativeNew}: file already exists.`)
-        }
-
-        if (resolvedOld && !(await Bun.file(resolvedOld).exists())) {
-          throw new Error(`Base file not found: ${relativeOld}`)
-        }
-
-        const baseText = baseExists ? await baseFile.text() : ''
-        const updated = applyUnifiedDiff(baseText, patchText)
-
-        await mkdir(path.dirname(resolvedNew), { recursive: true })
-        await Bun.write(resolvedNew, updated)
-
-        const isRename = Boolean(resolvedOld && resolvedOld !== resolvedNew)
-        const relativeResolvedNew = relativeWorkspacePath(resolvedNew)
-        const toPosix = (value: string) => value.split(path.sep).join('/')
-
-        if (isRename && resolvedOld) {
-          const existingOld = Bun.file(resolvedOld)
-          if (await existingOld.exists()) {
-            await unlink(resolvedOld)
-          }
-        }
-
-        if (isRename && relativeOld) {
-          results.push(`Moved ${toPosix(relativeOld)} -> ${toPosix(relativeResolvedNew)} via patch.`)
-        } else if (baseExists) {
-          results.push(`Updated ${relativeResolvedNew} via patch.`)
-        } else {
-          results.push(`Created ${relativeResolvedNew} via patch.`)
-        }
-      }
-
-      return results.length === 1 ? (results[0] ?? '') : results.join('\n')
+      return applyPatch(normalizedPatch, targetPath, resolveWritePath)
     },
-    getPermissionRequest: ({ path: targetPath }) => ({
-      subject: `Apply patch${targetPath ? `: ${targetPath}` : ''}`,
-      metadata: { path: targetPath ?? null },
-    }),
+    getPermissionRequest: ({ path: targetPath, patch }) => {
+      const targets = listPatchTargets(patch, targetPath)
+      return {
+        subject: `Apply patch${targets.length > 0 ? `: ${targets.join(', ')}` : ''}`,
+        metadata: { path: targetPath ?? (targets.length === 1 ? targets[0] : null), paths: targets },
+      }
+    },
     permissionMetadata: {
-      planFilePath: ({ path: targetPath }) => targetPath,
+      planFilePath: ({ path: targetPath, patch }) => getSolePatchTarget(patch, targetPath),
     },
   }
 
   return [
-    readTool,
-    readFileTool,
-    globTool,
-    globFilesTool,
-    grepTool,
-    grepFilesTool,
-    searchFilesTool,
-    editTool,
-    editFileTool,
-    writeTool,
-    writeFileTool,
+    ...withLegacyAliases(readTool, { readFile: 'Read File' }),
+    ...withLegacyAliases(globTool, { globFiles: 'Glob Files' }),
+    ...withLegacyAliases(grepTool, { grepFiles: 'Grep Files', searchFiles: 'Search Files' }),
+    ...withLegacyAliases(editTool, { editFile: 'Edit File' }),
+    ...withLegacyAliases(writeTool, { writeFile: 'Write File' }),
     patchFileTool,
   ]
 }

@@ -1,5 +1,6 @@
 import path from 'node:path'
 
+import { canonicalToolId } from '../tools/tool-aliases'
 import { relativeWorkspacePath } from './workspace'
 import type { ToolEventPayload, ToolEventStatus } from '../types/tools'
 import type { SlashCommandExecution } from './slashCommands'
@@ -374,27 +375,20 @@ function summarizeFailure(toolName: string, input: unknown, output: unknown): To
 function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
   const args = asRecord(input)
 
-  switch (toolName) {
+  switch (canonicalToolId(toolName)) {
     case 'read':
-    case 'readFile':
       return { headline: 'Reading file', detail: formatPath(args?.path) ?? 'file' }
     case 'glob':
-    case 'globFiles':
       return summarizeSearch(input, 'Finding files')
     case 'grep':
-    case 'grepFiles':
-    case 'searchFiles':
       return summarizeSearch(input, 'Searching files')
     case 'edit':
-    case 'editFile':
       return { headline: 'Editing file', detail: formatPath(args?.path) ?? 'file' }
     case 'write':
-    case 'writeFile':
       return { headline: 'Writing file', detail: formatPath(args?.path) ?? 'file' }
     case 'patchFile':
       return { headline: 'Applying patch', detail: formatPath(args?.path) ?? 'multiple files' }
     case 'bash':
-    case 'executeShell':
       return { headline: 'Running command', detail: formatInlineText(args?.command) ?? 'command' }
     case 'slashCommand':
       return {
@@ -433,6 +427,8 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
         headline: `Saving ${asString(args?.type) ?? 'memory'} memory`,
         detail: formatInlineText(args?.name) ?? undefined,
       }
+    case 'deleteMemory':
+      return { headline: 'Forgetting memory', detail: formatInlineText(args?.name) ?? undefined }
     case 'activateSkill':
       return {
         headline: `Activating skill · ${formatInlineText(args?.name, 64) ?? 'skill'}`,
@@ -466,35 +462,36 @@ export function summarizeToolCompletion(
     return withArtifactNote(summarizeFailure(toolName, input, output), options.artifactPath)
   }
 
-  if (toolName === 'read' || toolName === 'readFile') {
+  const toolId = canonicalToolId(toolName)
+  if (toolId === 'read') {
     return withArtifactNote(summarizeReadFile(input, output), options.artifactPath)
   }
 
-  if (toolName === 'glob' || toolName === 'globFiles') {
+  if (toolId === 'glob') {
     return withArtifactNote(summarizeSearch(input, 'Found files'), options.artifactPath)
   }
 
-  if (toolName === 'grep' || toolName === 'grepFiles' || toolName === 'searchFiles') {
+  if (toolId === 'grep') {
     return withArtifactNote(summarizeSearch(input, 'Searched files'), options.artifactPath)
   }
 
-  if (toolName === 'edit' || toolName === 'editFile') {
+  if (toolId === 'edit') {
     return withArtifactNote(summarizeEditFile(input), options.artifactPath)
   }
 
-  if (toolName === 'write' || toolName === 'writeFile') {
+  if (toolId === 'write') {
     return withArtifactNote(summarizeWriteFile(input), options.artifactPath)
   }
 
-  if (toolName === 'patchFile') {
+  if (toolId === 'patchFile') {
     return withArtifactNote(summarizePatchResult(output), options.artifactPath)
   }
 
-  if (toolName === 'bash' || toolName === 'executeShell') {
+  if (toolId === 'bash') {
     return withArtifactNote(summarizeShell(input, output), options.artifactPath)
   }
 
-  if (toolName === 'slashCommand') {
+  if (toolId === 'slashCommand') {
     const execution = asRecord(output) as SlashCommandExecution | null
     if (execution && typeof execution.command === 'string') {
       return withArtifactNote(summarizeSlashCommandExecution(execution, input), options.artifactPath)
@@ -502,11 +499,11 @@ export function summarizeToolCompletion(
     return withArtifactNote(summarizeSlashCommand(input), options.artifactPath)
   }
 
-  if (toolName === 'spawnAgent') {
+  if (toolId === 'spawnAgent') {
     return withArtifactNote(summarizeSpawnAgent(input, output), options.artifactPath)
   }
 
-  if (toolName === 'runAgents') {
+  if (toolId === 'runAgents') {
     const args = asRecord(input)
     if (args?.background && Array.isArray(args.agents)) {
       return { headline: `Submitted ${args.agents.length} background agents`, detail: 'Ctrl+B for progress' }
@@ -514,19 +511,26 @@ export function summarizeToolCompletion(
     return withArtifactNote(summarizeSpawnAgent(input, output), options.artifactPath)
   }
 
-  if (toolName === 'workflow') {
+  if (toolId === 'workflow') {
     return withArtifactNote(summarizeWorkflow(input, output), options.artifactPath)
   }
 
-  if (toolName === 'readTaskOutput') {
+  if (toolId === 'readTaskOutput') {
     return withArtifactNote(summarizeReadTaskOutput(input, output), options.artifactPath)
   }
 
-  if (toolName === 'writeMemory') {
+  if (toolId === 'writeMemory') {
     return withArtifactNote(summarizeWriteMemory(input), options.artifactPath)
   }
 
-  if (toolName === 'activateSkill') {
+  if (toolId === 'deleteMemory') {
+    return withArtifactNote(
+      { headline: 'Forgot memory', detail: formatInlineText(asRecord(input)?.name) ?? undefined },
+      options.artifactPath,
+    )
+  }
+
+  if (toolId === 'activateSkill') {
     return withArtifactNote(summarizeActivateSkill(input, output), options.artifactPath)
   }
 

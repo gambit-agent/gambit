@@ -9,6 +9,7 @@ const exitPlanModeSchema = z.object({})
 
 export const enterPlanModeTool: ToolDefinition<typeof enterPlanModeSchema, string> = {
   id: 'enterPlanMode',
+  readOnly: true,
   displayName: 'Enter Plan Mode',
   description: [
     'Enter Plan mode for complex tasks requiring exploration and design.',

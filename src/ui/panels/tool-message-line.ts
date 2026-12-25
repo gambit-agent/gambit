@@ -1,6 +1,7 @@
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { inferFiletype } from '../../lib/change-diff'
 import { summarizeToolEvent } from '../../lib/toolSummaries'
+import { canonicalToolId, isFileMutationTool } from '../../tools/tool-aliases'
 
 /** Spinner characters shown while a tool call is in the "started" state. */
 export const toolMessageRunningFrames = ['-', '\\', '|', '/'] as const
@@ -330,7 +331,7 @@ function extractChangePreview(message: ConversationMessage): {
   lines: ToolMessagePresentationLine[]
 } | null {
   const toolName = message.metadata?.toolName
-  if (toolName !== 'write' && toolName !== 'writeFile' && toolName !== 'edit' && toolName !== 'editFile' && toolName !== 'patchFile') {
+  if (!toolName || !isFileMutationTool(toolName)) {
     return null
   }
 
@@ -367,25 +368,20 @@ function extractChangePreview(message: ConversationMessage): {
 }
 
 function getToolActionVerb(toolName: string): string {
-  switch (toolName) {
+  switch (canonicalToolId(toolName)) {
     case 'read':
-    case 'readFile':
     case 'readTaskOutput':
     case 'read-mcp-resource':
     case 'get-mcp-prompt':
       return 'Explored'
     case 'glob':
-    case 'globFiles':
     case 'grep':
-    case 'grepFiles':
-    case 'searchFiles':
       return 'Explored'
     case 'write':
-    case 'writeFile':
     case 'edit':
-    case 'editFile':
     case 'patchFile':
     case 'writeMemory':
+    case 'deleteMemory':
     case 'add-mcp-server':
     case 'remove-mcp-server':
     case 'toggle-mcp-server':
@@ -400,7 +396,6 @@ function getToolActionVerb(toolName: string): string {
     case 'list-mcp-prompts':
       return 'Explored'
     case 'bash':
-    case 'executeShell':
     case 'slashCommand':
     case 'workflow':
     case 'call-mcp-tool':
@@ -418,20 +413,16 @@ function getToolActionVerb(toolName: string): string {
 }
 
 function getExploredDetail(toolName: string, args: Record<string, unknown> | null): string | null {
-  switch (toolName) {
+  switch (canonicalToolId(toolName)) {
     case 'read':
-    case 'readFile':
       return `Read ${formatPath(args?.path) ?? 'file'}`
     case 'readTaskOutput':
       return `Read ${asString(args?.taskId) ?? 'task output'}`
     case 'read-mcp-resource':
       return `Read ${asString(args?.uri) ?? 'resource'}`
     case 'glob':
-    case 'globFiles':
       return `Matched ${asString(args?.pattern) ?? 'files'}`
     case 'grep':
-    case 'grepFiles':
-    case 'searchFiles':
       return `Searched ${asString(args?.pattern) ?? 'files'}`
     case 'listTasks':
       return 'Listed tasks'

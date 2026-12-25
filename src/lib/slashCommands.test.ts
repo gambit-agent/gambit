@@ -251,3 +251,20 @@ test("allows direct user execution of model-disabled slash commands", async () =
   expect(result.command).toBe("/local-only");
   expect(result.content).toContain("Local content: now");
 });
+
+test("inserts arguments literally, without expanding replacement patterns", async () => {
+  await writeFile(path.join(projectCommandsDir, "literal.md"), "All: $ARGUMENTS / First: $1\n");
+
+  const execution = await executeSlashCommand("literal", "$&x $2 tail");
+  expect(execution.content).toBe("All: $&x $2 tail / First: $&x");
+});
+
+test("runs the command as it is on disk, not the cached catalog copy", async () => {
+  const commandFile = path.join(projectCommandsDir, "deploy.md");
+  await writeFile(commandFile, "old body\n");
+  await loadSlashCommands();
+
+  await writeFile(commandFile, "new body\n");
+  expect((await previewSlashCommand("deploy", ""))?.resolvedBody).toContain("new body");
+  expect((await executeSlashCommand("deploy", "")).content).toBe("new body");
+});

@@ -13,6 +13,7 @@ import { type DetailedTask, TasksClientExtension } from '@modelcontextprotocol/c
 import { z, type ZodTypeAny } from 'zod'
 
 import { appVersion } from '../app/version'
+import { reportWarning } from '../lib/diagnostics'
 import { getChildEnvObject } from '../lib/env'
 import {
   addMCPServer,
@@ -133,7 +134,7 @@ function buildListChangedHandlers(serverName: string): ListChangedHandlers {
         if (error || !tools) {
           invalidateMCPDiscoveryCache(serverName)
           if (error) {
-            console.warn(`Failed to refresh MCP tools for '${serverName}':`, error)
+            reportWarning(`Failed to refresh MCP tools for '${serverName}':`, error)
           }
           return
         }
@@ -146,12 +147,12 @@ function buildListChangedHandlers(serverName: string): ListChangedHandlers {
     },
     prompts: {
       onChanged: (error) => {
-        if (error) console.warn(`Failed to refresh MCP prompts for '${serverName}':`, error)
+        if (error) reportWarning(`Failed to refresh MCP prompts for '${serverName}':`, error)
       },
     },
     resources: {
       onChanged: (error) => {
-        if (error) console.warn(`Failed to refresh MCP resources for '${serverName}':`, error)
+        if (error) reportWarning(`Failed to refresh MCP resources for '${serverName}':`, error)
       },
     },
   }
@@ -189,7 +190,7 @@ async function getOrCreateMCPClient(serverName: string): Promise<CachedClient> {
       inputRequired: { autoFulfill: true },
     })
     client.onerror = (error) => {
-      console.warn(`MCP server '${serverName}' reported an error:`, error)
+      reportWarning(`MCP server '${serverName}' reported an error:`, error)
     }
     try {
       await client.connect(transport)
@@ -225,7 +226,7 @@ async function cleanupMCPClient(serverName: string): Promise<void> {
   try {
     await cached.client.close()
   } catch (error) {
-    console.error(`Error closing MCP client for ${serverName}:`, error)
+    reportWarning(`Error closing MCP client for ${serverName}:`, error)
   }
 }
 
@@ -344,6 +345,7 @@ const listMCPResourcesSchema = z.object({
 
 const listMCPResourcesTool: ToolDefinition<typeof listMCPResourcesSchema, string> = {
   id: 'list-mcp-resources',
+  readOnly: true,
   displayName: 'List MCP Resources',
   description:
     'List resource handles exposed by a configured MCP server. Returns mcp:// URIs to pass to read-mcp-resource. For parameterized resources, use list-mcp-resource-templates.',
@@ -369,6 +371,7 @@ const listMCPResourceTemplatesSchema = z.object({
 
 const listMCPResourceTemplatesTool: ToolDefinition<typeof listMCPResourceTemplatesSchema, string> = {
   id: 'list-mcp-resource-templates',
+  readOnly: true,
   displayName: 'List MCP Resource Templates',
   description:
     'List URI templates for parameterized resources exposed by a configured MCP server. Fill in the template and read the concrete URI with read-mcp-resource.',
@@ -423,6 +426,7 @@ const listMCPToolsSchema = z.object({
 
 const listMCPToolsTool: ToolDefinition<typeof listMCPToolsSchema, string> = {
   id: 'list-mcp-tools',
+  readOnly: true,
   displayName: 'List MCP Tools',
   description:
     'List raw tool names, namespaced IDs, descriptions, input schemas, output schemas, and annotations exposed by a configured MCP server.',
@@ -472,6 +476,7 @@ const listMCPPromptsSchema = z.object({
 
 const listMCPPromptsTool: ToolDefinition<typeof listMCPPromptsSchema, string> = {
   id: 'list-mcp-prompts',
+  readOnly: true,
   displayName: 'List MCP Prompts',
   description:
     'List prompts exposed by a configured MCP server. Returns prompt names, titles, descriptions, and argument definitions to pass to get-mcp-prompt.',
@@ -518,6 +523,7 @@ const listMCPServersSchema = z.object({
 
 const listMCPServersTool: ToolDefinition<typeof listMCPServersSchema, string> = {
   id: 'list-mcp-servers',
+  readOnly: true,
   displayName: 'List MCP Servers',
   description: 'List configured MCP servers, optionally including disabled entries. Use when the server name is unknown.',
   inputSchema: listMCPServersSchema,
@@ -854,7 +860,7 @@ export async function discoverMCPTools(options: { timeoutMs?: number } = {}): Pr
     if (result.status === 'fulfilled') {
       discovered.push(...result.value)
     } else {
-      console.warn(`Failed to discover MCP tools for '${servers[index]?.name}':`, result.reason)
+      reportWarning(`Failed to discover MCP tools for '${servers[index]?.name}':`, result.reason)
     }
   }
   return discovered

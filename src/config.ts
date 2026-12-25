@@ -48,7 +48,11 @@ export const MAX_INLINE_TOOL_RESULT_CHARS = 8_000;
 export const MODEL_METADATA_TIMEOUT_MS = 10_000;
 
 /** Parsed byte limit for the project-doc prompt fragment. */
-export const projectDocMaxBytes = parseProjectDocMaxBytes(Bun.env.PROJECT_DOC_MAX_BYTES);
+export const projectDocMaxBytes = parseEnvInteger(
+  Bun.env.PROJECT_DOC_MAX_BYTES,
+  DEFAULT_PROJECT_DOC_MAX_BYTES,
+  0,
+);
 
 /** Fallback filenames scanned for project docs when no explicit doc is provided. */
 export const projectDocFallbackFilenames = parseProjectDocFallbacks(
@@ -56,17 +60,25 @@ export const projectDocFallbackFilenames = parseProjectDocFallbacks(
 );
 
 /** Character budget for embedding slash-command definitions into the system prompt. */
-export const slashCommandCharBudget = parseSlashCommandCharBudget(
+export const slashCommandCharBudget = parseEnvInteger(
   Bun.env.SLASH_COMMAND_TOOL_CHAR_BUDGET,
+  DEFAULT_SLASH_COMMAND_CHAR_BUDGET,
+  0,
 );
 
 /** Character budget for the skill catalog embedded in the `activateSkill` tool description. */
-export const skillCatalogCharBudget = parseSkillCatalogCharBudget(
+export const skillCatalogCharBudget = parseEnvInteger(
   Bun.env.SKILL_CATALOG_CHAR_BUDGET,
+  DEFAULT_SKILL_CATALOG_CHAR_BUDGET,
+  0,
 );
 
 /** Maximum model/tool loop steps per agent turn. */
-export const maxAgentSteps = parseMaxAgentSteps(Bun.env.GAMBIT_MAX_AGENT_STEPS);
+export const maxAgentSteps = parseEnvInteger(
+  Bun.env.GAMBIT_MAX_AGENT_STEPS,
+  DEFAULT_MAX_AGENT_STEPS,
+  1,
+);
 
 /** Maximum nested delegated-agent launch depth. */
 export const maxDelegationDepth = envMaxDelegationDepth ?? DEFAULT_MAX_DELEGATION_DEPTH;
@@ -88,10 +100,8 @@ export function setWorkspaceRoot(newRoot: string) {
   workspaceRoot = computeWorkspaceRoot(newRoot);
 }
 
-/** Override the workspace root at test time so tests run in a temp directory. */
-export function setWorkspaceRootForTesting(newRoot: string) {
-  setWorkspaceRoot(newRoot);
-}
+/** Alias of {@link setWorkspaceRoot} for tests that override the workspace root. */
+export const setWorkspaceRootForTesting = setWorkspaceRoot;
 
 export function resolveMaxDelegationDepth(configMaxDepth: number | null | undefined): number {
   if (envMaxDelegationDepth !== null) {
@@ -118,15 +128,20 @@ function computeWorkspaceRoot(root: string | undefined): string {
   return path.resolve(root ?? process.cwd());
 }
 
-function parseProjectDocMaxBytes(value: string | undefined): number {
-  if (value === undefined) {
-    return DEFAULT_PROJECT_DOC_MAX_BYTES;
+/** Parse an integer env var, falling back when it is unset or not numeric. */
+function parseEnvInteger(
+  value: string | undefined,
+  fallback: number,
+  minimum: number,
+): number {
+  if (!value) {
+    return fallback;
   }
   const parsed = Number.parseInt(value, 10);
   if (Number.isNaN(parsed)) {
-    return DEFAULT_PROJECT_DOC_MAX_BYTES;
+    return fallback;
   }
-  return Math.max(0, parsed);
+  return Math.max(minimum, parsed);
 }
 
 function parseProjectDocFallbacks(value: string | undefined): string[] {
@@ -140,37 +155,4 @@ function parseProjectDocFallbacks(value: string | undefined): string[] {
       .filter(Boolean),
   );
   return Array.from(unique);
-}
-
-function parseSlashCommandCharBudget(value: string | undefined): number {
-  if (!value) {
-    return DEFAULT_SLASH_COMMAND_CHAR_BUDGET;
-  }
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed)) {
-    return DEFAULT_SLASH_COMMAND_CHAR_BUDGET;
-  }
-  return Math.max(0, parsed);
-}
-
-function parseSkillCatalogCharBudget(value: string | undefined): number {
-  if (!value) {
-    return DEFAULT_SKILL_CATALOG_CHAR_BUDGET;
-  }
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed)) {
-    return DEFAULT_SKILL_CATALOG_CHAR_BUDGET;
-  }
-  return Math.max(0, parsed);
-}
-
-function parseMaxAgentSteps(value: string | undefined): number {
-  if (!value) {
-    return DEFAULT_MAX_AGENT_STEPS;
-  }
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed)) {
-    return DEFAULT_MAX_AGENT_STEPS;
-  }
-  return Math.max(1, parsed);
 }

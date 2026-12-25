@@ -8,7 +8,7 @@ import { enterPlanModeTool, exitPlanModeTool } from './plan-mode'
 import { createAgentTools } from './builtins/agent-tools'
 import { createCommandTools } from './builtins/command-tools'
 import { createFileTools } from './builtins/file-tools'
-import { createMemoryTool } from './builtins/memory-tool'
+import { createMemoryTools } from './builtins/memory-tool'
 import { createTaskTools } from './builtins/task-tools'
 import { createWorkflowTool } from './builtins/workflow-tool'
 import type { AnyToolDefinition } from './tool-types'
@@ -20,7 +20,7 @@ function catalog(): Map<string, AnyToolDefinition> {
       ...createCommandTools([]),
       ...createTaskTools(),
       ...createWorkflowTool(),
-      createMemoryTool(),
+      ...createMemoryTools(),
       enterPlanModeTool,
       exitPlanModeTool,
       askUserQuestionTool,
@@ -107,4 +107,11 @@ test('agent role descriptions reflect intended tool scope', () => {
   expect(DEFAULT_AGENT_DEFINITIONS.explorer.description).toContain('Read-only')
   expect(DEFAULT_AGENT_DEFINITIONS.worker.description).toContain('edits')
   expect(DEFAULT_AGENT_DEFINITIONS.worker.description).toContain('shell')
+})
+
+test('every built-in tool states how it is gated', () => {
+  const undeclared = [...catalog().values()]
+    .filter((tool) => !tool.readOnly && !tool.getPermissionRequest)
+    .map((tool) => tool.id)
+  expect(undeclared).toEqual([])
 })

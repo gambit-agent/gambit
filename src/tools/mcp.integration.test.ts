@@ -157,7 +157,12 @@ describe('MCP 2026-07-28 client', () => {
     addStdioServer('modern', MODERN_FIXTURE)
     const tools = await discoverMCPTools()
     const needsElicitation = tools.find((tool) => tool.id === 'mcp__modern__needs-elicitation')!
-    await expect(executeText(needsElicitation, {})).rejects.toThrow(/elicitation|capabilit/i)
+    // Settle the call before asserting: `expect(promise).rejects` waits for the
+    // promise without draining the child's stdout, so the server's reply would
+    // only be read once the 60s request timeout had already fired.
+    const error = await executeText(needsElicitation, {}).then(() => null, (reason: unknown) => reason)
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toMatch(/elicitation|capabilit/i)
   })
 
   test('refreshes discovered tools after a list_changed notification', async () => {

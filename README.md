@@ -171,6 +171,16 @@ Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.
 
 Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.gambit/plugins/`. A plugin exports a function returning hooks such as `tool.execute.before`, `tool.execute.after`, `command.execute.before`, `command.execute.after`, and `event`.
 
+| Hook | Runs | Can change |
+|---|---|---|
+| `tool.execute.before` | Before validation and permission checks; throw to block the call | `output.args` |
+| `tool.execute.after` | Once per call. A failed call has `output.output` undefined and `output.metadata` set to `{ status: 'failed', error }` | `output.output`, `output.summary` (successful calls only) |
+| `command.execute.before` | After a custom slash command is expanded | `output.content` |
+| `command.execute.after` | Once the command's model turn has ended, including on failure or interruption | Nothing |
+| `event` | For `tool.execute.before`, `tool.execute.after` and `command.executed` | Nothing |
+
+A plugin that fails to load is skipped with a visible warning, and its hooks are not active for that session.
+
 ### Keyboard shortcuts
 
 | Shortcut | Context | Action |
@@ -260,7 +270,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 - `slashCommand` — invoke a registered slash command.
 - `activateSkill` — load an Agent Skill's full instructions on demand. Only registered when at least one skill is installed.
 - `listTasks`, `getTaskStatus`, `readTaskOutput`, `cancelTask` — inspect and control background shell/agent tasks.
-- `writeMemory` — persist typed memory records (`user`, `feedback`, `project`, `reference`).
+- `writeMemory` / `deleteMemory` — remember or forget something across sessions. See [Memory](#memory).
 - `spawnAgent` — delegate to a local subagent (`default`, `explorer`, or `worker`).
 - `runAgents` — launch and collect a batch, or return task IDs for background work.
 - `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
@@ -332,6 +342,23 @@ Supported frontmatter fields: `name` (required, must match the directory), `desc
 
 When no skills are installed, the `activateSkill` tool is **not** registered, so there's zero overhead for users who don't use skills.
 
+## Memory
+
+Tell Gambit to remember something ("remember to always write commits in Spanish"), or start a message with `#` to save it directly. Saved memories are part of the agent's instructions in every later session, including for subagents, however you phrase the request.
+
+| Type | Holds | Applies in |
+|---|---|---|
+| `user` | Who you are and what you know | Every project |
+| `feedback` | How you want Gambit to work (`#` notes use this) | Every project |
+| `project` | Goals, constraints, decisions | The git repository it was saved in |
+| `reference` | Where to find things | The git repository it was saved in |
+
+- `/memory` lists what applies here; `/memory forget <name>`, or asking Gambit to forget it, removes one.
+- Each memory is a markdown file in `~/.gambit/memory/` that you can edit or write by hand; changes apply on the next turn. `MEMORY.md` there is a generated index.
+- `user` and `feedback` memories are included in full while they fit a 16,000-character budget. Others are one line each, and Gambit opens the file when it is relevant.
+
+For a rule everyone on a repository should follow, use `AGENTS.md` instead.
+
 ## Runtime data
 
 Gambit writes runtime state under `.gambit/` in your home directory and/or the current workspace:
@@ -358,16 +385,22 @@ make link-local                    # symlink for global dev use
 bun run src/gambit.tsx             # run CLI from source
 bun run src/index.tsx              # dev UI entry with hot-reload
 bun test                           # run the test suite
-bun run tsc --noEmit               # type-check
+bun run typecheck                  # type-check
+bun run lint                       # Biome lint
 ```
 
 ### Project layout
 
+Runtime diagrams (entry points, one turn, tool pipeline, delegation, persistence) live in [docs/architecture.md](docs/architecture.md).
+
 ```
 src/
+├── acp/            # Agent Client Protocol (ACP) server and protocol mapping
 ├── agents/         # Agent definitions and runtime logic
-├── app/            # Launch options, bootstrap, headless runner, install
+├── app/            # Launch options, bootstrap, help, headless runner, install
+├── config.ts       # Environment-driven configuration (paths, budgets, limits)
 ├── conversation/   # Conversation state machine and runner
+├── hooks/          # Plugin hook loading and dispatch
 ├── lib/            # Shared utilities (diff, slash commands, shortcuts, MCP config, ...)
 ├── memory/         # Typed memory persistence
 ├── permissions/    # Permission engine and prompts
@@ -377,9 +410,12 @@ src/
 ├── session/        # Session transcripts and model selection
 ├── tasks/          # Background task runtime (shell + agent)
 ├── tools/          # Built-in tools, registry, MCP client bridge
+├── trajectory/     # ATIF trajectory export and validation
 ├── types/          # Shared TypeScript types
 ├── ui/             # @opentui/react components (panels, overlays, pickers)
-├── workboard/      # Workboard UI
+├── workboard/      # Work-item store (placeholder)
+├── workflows/      # Dynamic workflow parsing and runtime
+├── App.tsx         # Root component: launch options + bootstrap → AppShell
 ├── index.tsx       # Dev UI entry (hot-reload)
 └── gambit.tsx      # CLI entry (binary target)
 ```
@@ -403,4 +439,4 @@ The workflow cross-compiles for all supported platforms using `bun build --compi
 
 ## Contributing
 
-Gambit follows Conventional Commits. All PRs must pass `bun test` and `bun run tsc --noEmit`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for detailed contributor guidelines.
+Gambit follows Conventional Commits. All PRs must pass `bun test` and `bun run typecheck`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for detailed contributor guidelines.

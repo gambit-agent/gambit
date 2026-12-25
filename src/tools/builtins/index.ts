@@ -1,5 +1,6 @@
 import { loadSlashCommands } from '../../lib/slashCommands'
 import { loadSkills } from '../../lib/skills'
+import { reportWarning } from '../../lib/diagnostics'
 import type { AnyToolDefinition } from '../tool-types'
 import { discoverMCPTools, mcpManagementTools } from '../mcp'
 import { enterPlanModeTool, exitPlanModeTool } from '../plan-mode'
@@ -7,7 +8,7 @@ import { askUserQuestionTool } from '../ask-user-question'
 import { createAgentTools } from './agent-tools'
 import { createCommandTools } from './command-tools'
 import { createFileTools } from './file-tools'
-import { createMemoryTool } from './memory-tool'
+import { createMemoryTools } from './memory-tool'
 import { createActivateSkillTool } from './skill-tool'
 import { createTaskTools } from './task-tools'
 import { createWorkflowTool } from './workflow-tool'
@@ -28,7 +29,7 @@ export async function createBuiltInToolDefinitions(
     ...createCommandTools(cachedSlashCommands),
     ...createTaskTools(),
     ...createWorkflowTool(),
-    createMemoryTool(),
+    ...createMemoryTools(),
     enterPlanModeTool,
     exitPlanModeTool,
     askUserQuestionTool,
@@ -47,7 +48,7 @@ export async function createBuiltInToolDefinitions(
         const discovered = await discoverMCPTools()
         tools.push(...discovered)
       } catch (error) {
-        console.warn('Failed to discover MCP tools:', error)
+        reportWarning('Failed to discover MCP tools:', error)
       }
     }
   }

@@ -63,6 +63,7 @@ function serializeMessageForTranscript(message: ConversationMessage): Conversati
         toolResult: capToolResultForPersistence(metadata.toolResult),
         toolStatus: metadata.toolStatus,
         toolArtifactPath: metadata.toolArtifactPath,
+        subagentTrajectoryRefs: metadata.subagentTrajectoryRefs,
         reasoningStartedAt: metadata.reasoningStartedAt,
         reasoningFinishedAt: metadata.reasoningFinishedAt,
         reasoningDurationMs: metadata.reasoningDurationMs,

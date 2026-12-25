@@ -1,9 +1,10 @@
-import { homedir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { workspaceRoot } from '../config'
+import { describeError } from '../lib/diagnostics'
 import { collectFiles } from '../lib/file-scanner'
+import { getUserGambitDirectory } from '../session/user-data-paths'
 
 export type GambitHookEvent = {
   type: string
@@ -27,14 +28,23 @@ export interface GambitHookMap {
     input: { command: string; sessionID?: string; arguments: string },
     output: { content: string },
   ) => Promise<void> | void
+  /**
+   * Runs once the command's model turn has ended, including when it failed or
+   * was interrupted (`content` is then undefined). Observation only.
+   */
   'command.execute.after'?: (
     input: { command: string; sessionID?: string; arguments: string },
     output: { content?: string },
   ) => Promise<void> | void
+  /** Runs before validation and permission checks; throw to block the call. */
   'tool.execute.before'?: (
     input: { tool: string; sessionID?: string; callID: string },
     output: { args: unknown },
   ) => Promise<void> | void
+  /**
+   * Runs once per call. For a failed call `output.output` is undefined,
+   * `output.metadata` is `{ status: 'failed', error }`, and changes are ignored.
+   */
   'tool.execute.after'?: (
     input: { tool: string; sessionID?: string; callID: string; args: unknown },
     output: { output: unknown; summary?: string; metadata?: Record<string, unknown> },
@@ -48,20 +58,29 @@ export interface LoadedGambitPlugin {
   hooks: GambitHookMap
 }
 
+export interface PluginLoadFailure {
+  filePath: string
+  error: string
+}
+
 export interface HookManagerOptions {
   root?: string
-  userHome?: string
+  /** User-level Gambit directory holding `plugins/`. */
+  userDirectory?: string
   pluginDirectories?: string[]
   importSuffix?: string
+  onPluginError?: (failure: PluginLoadFailure) => void
 }
 
 const PLUGIN_EXTENSIONS = new Set(['.js', '.mjs', '.ts'])
 
 export class HookManager {
   private readonly plugins: LoadedGambitPlugin[]
+  private readonly failures: PluginLoadFailure[]
 
-  private constructor(plugins: LoadedGambitPlugin[]) {
+  private constructor(plugins: LoadedGambitPlugin[], failures: PluginLoadFailure[] = []) {
     this.plugins = plugins
+    this.failures = failures
   }
 
   static fromHooks(plugins: LoadedGambitPlugin[]): HookManager {
@@ -70,29 +89,53 @@ export class HookManager {
 
   static async load(options: HookManagerOptions = {}): Promise<HookManager> {
     const root = options.root ?? workspaceRoot
-    const userHome = options.userHome ?? homedir()
+    const userDirectory = options.userDirectory ?? getUserGambitDirectory()
     const directories = options.pluginDirectories ?? [
       path.join(root, '.gambit', 'plugins'),
       path.join(root, '.opencode', 'plugins'),
-      path.join(userHome, '.gambit', 'plugins'),
+      path.join(userDirectory, 'plugins'),
     ]
 
     const plugins: LoadedGambitPlugin[] = []
+    const failures: PluginLoadFailure[] = []
+    const recordFailure = (filePath: string, error: unknown): void => {
+      const failure: PluginLoadFailure = {
+        filePath,
+        error: describeError(error),
+      }
+      failures.push(failure)
+      try {
+        options.onPluginError?.(failure)
+      } catch {
+        // Reporting a failure must never break plugin loading.
+      }
+    }
+
     for (const directory of directories) {
       const files = await collectFiles(directory, { extensions: PLUGIN_EXTENSIONS })
       for (const filePath of files) {
-        const hooks = await loadPlugin(filePath, root, options.importSuffix)
-        if (hooks) {
-          plugins.push({ filePath, hooks })
+        // One broken plugin file (bad import, throwing factory) must not take
+        // down startup for every other plugin.
+        try {
+          const hooks = await loadPlugin(filePath, root, options.importSuffix)
+          if (hooks) {
+            plugins.push({ filePath, hooks })
+          }
+        } catch (error) {
+          recordFailure(filePath, error)
         }
       }
     }
 
-    return new HookManager(plugins)
+    return new HookManager(plugins, failures)
   }
 
   list(): LoadedGambitPlugin[] {
     return [...this.plugins]
+  }
+
+  listFailures(): PluginLoadFailure[] {
+    return [...this.failures]
   }
 
   async emit(event: Omit<GambitHookEvent, 'timestamp'> & { timestamp?: string }): Promise<void> {
@@ -117,15 +160,13 @@ export class HookManager {
     return output.content
   }
 
-  async runCommandAfter(input: { command: string; sessionID?: string; arguments: string; content?: string }): Promise<string | undefined> {
-    const output = { content: input.content }
+  async runCommandAfter(input: { command: string; sessionID?: string; arguments: string; content?: string }): Promise<void> {
     for (const plugin of this.plugins) {
       await plugin.hooks['command.execute.after']?.(
         { command: input.command, sessionID: input.sessionID, arguments: input.arguments },
-        output,
+        { content: input.content },
       )
     }
-    return output.content
   }
 
   async runToolBefore(input: { tool: string; sessionID?: string; callID: string; args: unknown }): Promise<unknown> {

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { prepareHeadlessInput } from '../app/headless-runner'
+import { prepareTurnInput } from '../app/turn-input'
 import type { AppRuntime } from '../app/bootstrap'
 import { withTempWorkspace } from '../lib/test-workspace'
 import { MemoryStore } from '../memory/memory-store'
@@ -20,7 +20,7 @@ test('/swarm runs three explorers before synthesis and persists the delegated to
         conversationId: 'swarm-test',
       })
       await store.initialize()
-      const input = await prepareHeadlessInput(
+      const input = await prepareTurnInput(
         {} as AppRuntime,
         '/swarm fix the parser',
       )

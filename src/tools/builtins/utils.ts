@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import { Glob } from 'bun'
+import type { ZodTypeAny } from 'zod'
 
 import { MAX_AGENT_BATCH_INLINE_OUTPUT_CHARS, MAX_SHELL_OUTPUT, workspaceRoot } from '../../config'
 import { getChildEnvObject } from '../../lib/env'
@@ -10,6 +11,7 @@ import type { TaskRecord } from '../../tasks/task-types'
 import { formatToolSummary, summarizeToolCompletion } from '../../lib/toolSummaries'
 import { relativeWorkspacePath, resolveWorkspacePath } from '../../lib/workspace'
 import { truncate } from '../../lib/text'
+import type { AnyToolDefinition, ToolDefinition } from '../tool-types'
 
 interface ProcessResult {
   stdout: string
@@ -40,6 +42,33 @@ export function summarizeBuiltInToolCompletion(
   artifactPath?: string,
 ): string {
   return formatToolSummary(summarizeToolCompletion(toolId, input, result, { artifactPath }))
+}
+
+/**
+ * Return a tool plus hidden copies registered under its legacy ids, so old
+ * transcripts, prompts and plugins that use those names keep working.
+ */
+export function withLegacyAliases<InputSchema extends ZodTypeAny, Output>(
+  tool: ToolDefinition<InputSchema, Output>,
+  aliases: Record<string, string>,
+): AnyToolDefinition[] {
+  const withSummary = (definition: ToolDefinition<InputSchema, Output>): AnyToolDefinition => ({
+    ...definition,
+    summarize: (result: Output, context: { input: unknown; artifactPath?: string }) =>
+      summarizeBuiltInToolCompletion(definition.id, context.input, result, context.artifactPath),
+  })
+  return [
+    withSummary(tool),
+    ...Object.entries(aliases).map(([id, displayName]) =>
+      withSummary({
+        ...tool,
+        id,
+        displayName,
+        description: `Compatibility alias for ${tool.id}. ${tool.description}`,
+        hiddenFromModel: true,
+      }),
+    ),
+  ]
 }
 
 export function formatFileChangeResult(message: string, diff: string): string {
@@ -247,7 +276,7 @@ export async function runRipgrepSearch(input: { pattern: string; path?: string; 
     return runFallbackSearch({ pattern, searchPath, glob: input.glob })
   }
   if (result.exitCode === 0) {
-    return truncate(result.stdout, MAX_SHELL_OUTPUT)
+    return result.stdout
   }
   if (result.exitCode === 1) {
     return 'No matches found.'
@@ -269,7 +298,7 @@ export async function runRipgrepGlob(input: { pattern: string; path?: string }):
     return runFallbackGlob({ pattern, searchPath })
   }
   if (result.exitCode === 0) {
-    return truncate(result.stdout.trimEnd(), MAX_SHELL_OUTPUT) || 'No files found.'
+    return result.stdout.trimEnd() || 'No files found.'
   }
   if (result.exitCode === 1) {
     return 'No files found.'
@@ -322,11 +351,6 @@ export function formatAgentBatchResult(result: {
   return `${summary}\n\n${sections.join('\n\n---\n\n')}`
 }
 
-export function formatShellResult(exitCode: number, stdout: string, stderr: string): string {
-  const outputParts = [
-    `exit_code: ${exitCode}`,
-    stdout ? `stdout:\n${truncate(stdout, MAX_SHELL_OUTPUT)}` : 'stdout: <empty>',
-    stderr ? `stderr:\n${truncate(stderr, MAX_SHELL_OUTPUT)}` : 'stderr: <empty>',
-  ]
-  return outputParts.join('\n\n')
-}
+// Shell output formatting lives in `lib/` so the task layer can use it without
+// depending on the tool layer. Re-exported here for existing tool callers.
+export { formatShellResult, type ShellResultFormatOptions } from '../../lib/shell-output'

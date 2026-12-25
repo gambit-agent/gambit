@@ -3,6 +3,7 @@ import path from 'node:path'
 import { z } from 'zod'
 
 import { getUserGambitDirectory } from '../session/user-data-paths'
+import { reportWarning } from './diagnostics'
 
 const CONFIG_FILE_NAME = 'mcp-servers.json'
 
@@ -86,7 +87,7 @@ function loadMCPConfig(): MCPConfig {
     const parsed = JSON.parse(content)
     return MCPConfigSchema.parse(parsed)
   } catch (error) {
-    console.warn(`Failed to load MCP config from ${configPath}:`, error)
+    reportWarning(`Failed to load MCP config from ${configPath}:`, error)
     return { servers: {} }
   }
 }

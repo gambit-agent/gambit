@@ -14,6 +14,7 @@ export function createActivateSkillTool(skills: readonly SkillDefinition[]): Any
 
   const activateSkillTool: ToolDefinition<typeof activateSkillSchema, string> = {
     id: 'activateSkill',
+    readOnly: true,
     displayName: 'Activate Skill',
     description: buildActivateSkillToolDescription([...skills]),
     inputSchema: activateSkillSchema,

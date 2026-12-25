@@ -4,6 +4,9 @@ import path from "node:path";
 import { Glob } from "bun";
 
 import { skillCatalogCharBudget, workspaceRoot } from "../config";
+import { getUserGambitDirectory } from "../session/user-data-paths";
+import { createCatalogCache } from "./catalog-cache";
+import { reportWarning } from "./diagnostics";
 import { parseFrontmatter, parseFrontmatterList } from "./frontmatter";
 import { truncate } from "./text";
 
@@ -62,7 +65,7 @@ function getUserSkillDirs(): string[] {
     return userSkillDirsOverride;
   }
   return [
-    path.join(homedir(), ".gambit", "skills"),
+    path.join(getUserGambitDirectory(), "skills"),
     path.join(homedir(), ".agents", "skills"),
   ];
 }
@@ -81,7 +84,25 @@ export function setSkillDirectoriesForTesting(options: {
   if (Object.prototype.hasOwnProperty.call(options, "user")) {
     userSkillDirsOverride = normalizeDirOverride(options.user);
   }
+  // The catalog was scanned from the previous directories; drop it so the next
+  // load rescans the new ones.
+  invalidateSkillsCache();
 }
+
+/** How long a scanned skill catalog is reused before the directories are rescanned. */
+export const SKILLS_CACHE_TTL_MS = 5_000;
+
+const skillsCache = createCatalogCache<SkillDefinition>({
+  key: () => JSON.stringify(getSkillDirectories()),
+  scan: scanSkills,
+  ttlMs: SKILLS_CACHE_TTL_MS,
+});
+
+/** Discover installed skills; see {@link CatalogCache.load} for `fresh`. */
+export const loadSkills = skillsCache.load;
+
+/** Drop the cached skill catalog so the next `loadSkills()` rescans the directories. */
+export const invalidateSkillsCache = skillsCache.invalidate;
 
 function normalizeDirOverride(value: string | string[] | null | undefined): string[] | null {
   if (value === null || value === undefined) {
@@ -93,7 +114,7 @@ function normalizeDirOverride(value: string | string[] | null | undefined): stri
   return [value];
 }
 
-export async function loadSkills(): Promise<SkillDefinition[]> {
+async function scanSkills(): Promise<SkillDefinition[]> {
   const [projectSkillGroups, userSkillGroups] = await Promise.all([
     Promise.all(getProjectSkillDirs().map((dir) => collectSkills(dir, "project"))),
     Promise.all(getUserSkillDirs().map((dir) => collectSkills(dir, "user"))),
@@ -117,7 +138,7 @@ export async function activateSkill(name: string): Promise<SkillActivation> {
     throw new Error("Skill name cannot be empty.");
   }
 
-  const skills = await loadSkills();
+  const skills = await loadSkills({ fresh: true });
   const skill = skills.find((candidate) => candidate.name === trimmed);
   if (!skill) {
     const available = skills.map((candidate) => candidate.name).join(", ") || "(none)";
@@ -243,18 +264,18 @@ async function parseSkillFile(
 
   const description = frontmatter.description?.trim();
   if (!description) {
-    console.warn(`Skipping skill at ${filePath}: missing 'description' in frontmatter.`);
+    reportWarning(`Skipping skill at ${filePath}: missing 'description' in frontmatter.`);
     return null;
   }
 
   const name = (frontmatter.name ?? directoryName).trim();
   if (!name) {
-    console.warn(`Skipping skill at ${filePath}: skill name cannot be empty.`);
+    reportWarning(`Skipping skill at ${filePath}: skill name cannot be empty.`);
     return null;
   }
 
   if (frontmatter.name && frontmatter.name !== directoryName) {
-    console.warn(
+    reportWarning(
       `Skill at ${filePath} has frontmatter name "${frontmatter.name}" that does not match directory "${directoryName}"; using frontmatter name.`,
     );
   }
@@ -306,7 +327,7 @@ function dedupeByName(skills: SkillDefinition[]): SkillDefinition[] {
   const out: SkillDefinition[] = [];
   for (const skill of skills) {
     if (seen.has(skill.name)) {
-      console.warn(
+      reportWarning(
         `Duplicate skill name "${skill.name}" found at ${skill.filePath}; ignoring the later entry.`,
       );
       continue;
