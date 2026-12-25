@@ -13,6 +13,7 @@ import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
 import { compactMessages } from './compaction'
 import {
+  appendRuntimeNotice,
   appendTurnNote as appendTurnNoteToStore,
   buildTruncationNote as buildTurnTruncationNote,
   cancelInFlightToolMessages as cancelStoreInFlightToolMessages,
@@ -368,7 +369,9 @@ export class ConversationRunner {
 
       turn.assistantOutput = finalContent
 
-      const turnMessages = this.dependencies.store.getSnapshot().messages.slice(initialMessageCount)
+      const turnMessages = this.dependencies.store.getSnapshot().messages
+        .slice(initialMessageCount)
+        .filter((message) => !message.metadata?.runtimeNotice)
       await this.dependencies.store.persistMessages(turnMessages)
       this.dependencies.store.setStatus('idle')
       return turn
@@ -388,8 +391,16 @@ export class ConversationRunner {
       this.finalizeInFlightToolMessages(initialMessageCount, 'failed', '[interrupted by error]')
       await this.persistExecutedToolMessages(initialMessageCount)
       assistantBuilder.removeTurnMessages()
+      const errorMessage = error instanceof Error ? error.message : String(error)
+      // The error banner is dismissable and in-memory only. Leave a lasting
+      // record so the user can see why work stopped, and so whichever model
+      // continues knows the previous turn was cut short.
+      await appendRuntimeNotice(
+        this.dependencies.store,
+        `Stopped before finishing: ${errorMessage}\nCompleted tool calls were kept. Send a message to continue, or switch models with /model.`,
+      )
       this.dependencies.store.setStatus('idle')
-      this.dependencies.store.setError(error instanceof Error ? error.message : String(error))
+      this.dependencies.store.setError(errorMessage)
       throw error
     }
   }

@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from 'react'
 
 import { prepareSwarmInput } from '../../agents/swarm'
 import type { AppRuntime } from '../../app/bootstrap'
+import type { SessionRunTag } from '../../conversation/conversation-types'
 import {
   buildGoalRunPrompt,
   clearConversationGoal,
@@ -113,7 +114,7 @@ export function useReplSubmit({
     async (
       prompt: string,
       signal: AbortSignal,
-      options: { swarm?: boolean; hiddenContext?: string; attachments?: ImageAttachment[] } = {},
+      options: { swarm?: boolean; sessionRun?: SessionRunTag; hiddenContext?: string; attachments?: ImageAttachment[] } = {},
     ) => {
       const runConfig = getRunConfig('chatting')
       if (!runConfig) {
@@ -134,11 +135,12 @@ export function useReplSubmit({
         })
       }
 
+      const attachments = options.attachments?.length ? options.attachments : undefined
       await runtime.conversationStore.pushMessage({
         id: generateId(),
         role: 'user',
         content: prompt,
-        metadata: options.attachments?.length ? { attachments: options.attachments } : undefined,
+        metadata: attachments || options.sessionRun ? { attachments, sessionRun: options.sessionRun } : undefined,
         timestamp: new Date().toISOString(),
       })
 
@@ -213,6 +215,7 @@ export function useReplSubmit({
         id: generateId(),
         role: 'user',
         content: prompt,
+        metadata: { sessionRun: { kind: 'goal', title: goal } },
         timestamp: new Date().toISOString(),
       })
 
@@ -432,7 +435,7 @@ export function useReplSubmit({
         if (routed.name === 'swarm') {
           const command = await prepareSwarmInput(routed.argument)
           if (command.kind === 'local') await pushSystemMessage(runtime, command.output)
-          else await runUserPrompt(command.prompt, signal, { swarm: true, attachments })
+          else await runUserPrompt(command.prompt, signal, { swarm: command.swarm, sessionRun: command.sessionRun, attachments })
           return
         }
 

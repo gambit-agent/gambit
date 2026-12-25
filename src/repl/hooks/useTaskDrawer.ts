@@ -1,199 +1,147 @@
-import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import type { AppRuntime } from '../../app/bootstrap'
+import type { ConversationMessage } from '../../conversation/conversation-types'
 import { copyTextWithRendererClipboard, type ClipboardRenderer } from '../../lib/clipboard'
 import type { TaskRecord } from '../../tasks/task-types'
-import {
-  buildActivityRows,
-  cycleActivityFilter,
-  isCancellableTask,
-  splitTaskLists,
-  type ActivityFilter,
-  type ActivityRow,
-} from '../task-activity-model'
+import { canOpenSession, getDrawerRows } from '../session-navigation'
+import { getSessionRuns } from '../session-runs'
+import { cycleActivityFilter, isCancellableTask, type ActivityFilter } from '../task-activity-model'
 
-export interface TaskDrawerControls {
-  /** Whether the drawer is open. */
-  isOpen: boolean
-  /** Filter tab currently applied to the drawer rows. */
-  filter: ActivityFilter
-  /** Search query currently applied to the drawer rows. */
-  searchQuery: string
-  /** Whether the drawer's search field owns the keyboard. */
-  searchActive: boolean
-  /** Whether the detail pane (rather than the list) has focus. */
-  detailFocused: boolean
-  /** Whether the task output panel is expanded. */
-  outputExpanded: boolean
-  /** Rows in the exact order the drawer renders, after filter + search. */
-  drawerRows: ActivityRow[]
-  /** Row count, for clamping the keyboard selection. */
-  drawerTaskCount: number
-  /** Currently highlighted task, or null when the drawer is empty. */
-  selectedTask: TaskRecord | null
-  /** Highlighted row index (already clamped to the visible rows). */
-  selectedIndex: number
-  setOpen: Dispatch<SetStateAction<boolean>>
-  toggleOpen: () => void
-  close: () => void
-  moveSelection: (delta: number) => void
-  selectFirst: () => void
-  selectLast: () => void
-  cycleFilter: (delta: number) => void
-  openSearch: () => void
-  closeSearch: (options?: { clear?: boolean }) => void
-  setSearchQuery: (value: string) => void
-  setDetailFocused: Dispatch<SetStateAction<boolean>>
-  toggleOutputExpanded: () => void
-  copySelectedPath: () => void
-  killSelected: () => void
-}
+export type TaskDrawerControls = ReturnType<typeof useTaskDrawer>
 
-/**
- * Owns the task-drawer cluster: open flag, filter/search/selection state, the
- * derived drawer rows, and the copy/kill callbacks. Extracted from ReplScreen
- * so the screen stays a thin composition root; the rows memo stays next to
- * the selection state so the highlighted index can never point at a row the
- * filter or search has hidden.
- */
 export function useTaskDrawer({
   sessionTasks,
+  conversation,
   runtime,
   renderer,
 }: {
   sessionTasks: TaskRecord[]
+  conversation: { conversationId: string; messages: readonly ConversationMessage[]; status: string }
   runtime: AppRuntime
   renderer: ClipboardRenderer
-}): TaskDrawerControls {
-  const [tasksOpen, setTasksOpen] = useState(false)
-  const [taskDrawerSelectedIndex, setTaskDrawerSelectedIndex] = useState(0)
-  const [taskFilter, setTaskFilter] = useState<ActivityFilter>('all')
-  const [taskSearchQuery, setTaskSearchQuery] = useState('')
-  const [taskSearchActive, setTaskSearchActive] = useState(false)
-  const [taskDetailFocused, setTaskDetailFocused] = useState(false)
-  const [taskOutputExpanded, setTaskOutputExpanded] = useState(false)
-
-  // Built from the same helper the drawer renders from, so the highlighted
-  // index can never point at a row the filter or search has hidden.
-  const drawerRows = useMemo(() => {
-    const { activeTasks: active, recentTasks: recent } = splitTaskLists(sessionTasks)
-    return buildActivityRows(active, recent, taskFilter, taskSearchQuery)
-  }, [sessionTasks, taskFilter, taskSearchQuery])
-  const drawerTaskCount = drawerRows.length
-  const selectedDrawerTask = drawerTaskCount > 0
-    ? drawerRows[Math.min(Math.max(taskDrawerSelectedIndex, 0), drawerTaskCount - 1)]?.task ?? null
-    : null
-
-  useEffect(() => {
-    setTaskDrawerSelectedIndex((current) => {
-      if (drawerTaskCount === 0) {
-        return 0
-      }
-      return Math.min(current, drawerTaskCount - 1)
-    })
-  }, [drawerTaskCount])
-
-  const moveSelection = useCallback((delta: number) => {
-    setTaskDrawerSelectedIndex((current) => {
-      if (drawerTaskCount === 0) {
-        return 0
-      }
-      return (current + delta + drawerTaskCount) % drawerTaskCount
-    })
-  }, [drawerTaskCount])
+}) {
+  const [isOpen, setOpen] = useState(false)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [zoomId, setZoomId] = useState<string | null>(null)
+  const [filter, setFilter] = useState<ActivityFilter>('all')
+  const [searchQuery, setQuery] = useState('')
+  const [searchActive, setSearchActive] = useState(false)
+  const [detailFocused, setDetailFocused] = useState(false)
+  const [outputExpanded, setOutputExpanded] = useState(false)
 
   const close = useCallback(() => {
-    setTasksOpen(false)
-    setTaskSearchActive(false)
-    setTaskDetailFocused(false)
-    setTaskOutputExpanded(false)
+    setOpen(false)
+    setSearchActive(false)
+    setDetailFocused(false)
+    setOutputExpanded(false)
   }, [])
 
-  const cycleFilter = useCallback((delta: number) => {
-    setTaskFilter((current) => cycleActivityFilter(current, delta))
-    setTaskDrawerSelectedIndex(0)
-  }, [])
+  useEffect(() => {
+    close()
+    setZoomId(null)
+    setSelectedId(null)
+    setFilter('all')
+    setQuery('')
+  }, [conversation.conversationId, close])
 
-  const closeSearch = useCallback((options?: { clear?: boolean }) => {
-    setTaskSearchActive(false)
-    if (options?.clear) {
-      setTaskSearchQuery('')
-      setTaskDrawerSelectedIndex(0)
-    }
-  }, [])
+  const visible = isOpen || zoomId !== null
+  const runs = useMemo(
+    () => visible ? getSessionRuns(conversation.messages, conversation.status === 'running') : [],
+    [visible, conversation.messages, conversation.status],
+  )
+  // Search and filters change what we can select, never the transcript behind the drawer.
+  const allRows = useMemo(
+    () => visible ? getDrawerRows(sessionTasks, runs, !!zoomId, 'all', '') : [],
+    [visible, sessionTasks, runs, zoomId],
+  )
+  const target = allRows.find((row) => row.id === zoomId)
+  const zoom = target && target.kind !== 'main' ? target : null
+  const rows = useMemo(
+    () => isOpen && (filter !== 'all' || searchQuery)
+      ? getDrawerRows(sessionTasks, runs, !!zoomId, filter, searchQuery)
+      : allRows,
+    [isOpen, filter, searchQuery, sessionTasks, runs, zoomId, allRows],
+  )
+  const selectedIndex = Math.max(0, rows.findIndex((row) => row.id === selectedId))
+  const selected = rows[selectedIndex]
+  const selectedTask = selected?.kind === 'task' ? selected.activity.task : null
 
-  const openSearch = useCallback(() => {
-    setTaskSearchActive(true)
-  }, [])
+  // Pin even the initial highlight: running tasks can finish or reorder before Enter or x.
+  useEffect(() => {
+    if (isOpen) setSelectedId(selected?.id ?? null)
+  }, [isOpen, selected?.id])
+  useEffect(() => {
+    if (!zoom) setZoomId(null)
+  }, [zoom])
 
-  const setSearchQuery = useCallback((value: string) => {
-    setTaskSearchQuery(value)
-    setTaskDrawerSelectedIndex(0)
-  }, [])
+  function moveSelection(delta: number) {
+    if (!rows.length) return
+    setSelectedId((id) => {
+      // An unpinned selection is drawn on row 0, so the move has to start there.
+      const found = rows.findIndex((row) => row.id === id)
+      const current = found < 0 ? 0 : found
+      return rows[(current + delta + rows.length) % rows.length]!.id
+    })
+  }
 
-  const selectFirst = useCallback(() => {
-    setTaskDrawerSelectedIndex(0)
-  }, [])
+  function setSearchQuery(value: string) {
+    setQuery(value)
+    setSelectedId(null)
+  }
 
-  const selectLast = useCallback(() => {
-    setTaskDrawerSelectedIndex(Math.max(0, drawerTaskCount - 1))
-  }, [drawerTaskCount])
-
-  const toggleOutputExpanded = useCallback(() => {
-    setTaskOutputExpanded((current) => !current)
-  }, [])
-
-  const toggleOpen = useCallback(() => {
-    setTasksOpen((current) => !current)
-  }, [])
+  function openSelected() {
+    if (!selected || !canOpenSession(selected)) return
+    setZoomId(selected.kind === 'main' ? null : selected.id)
+    setFilter('all')
+    setQuery('')
+    close()
+  }
 
   const copySelectedPath = useCallback(() => {
-    const path = selectedDrawerTask?.outputPath ?? selectedDrawerTask?.transcriptPath
-    if (!path) {
-      return
-    }
+    const path = selectedTask?.outputPath ?? selectedTask?.transcriptPath
+    if (!path) return
     void copyTextWithRendererClipboard(renderer, path).catch((error: unknown) => {
       runtime.conversationStore.setError(
         error instanceof Error ? error.message : 'Failed to copy task path to clipboard.',
       )
     })
-  }, [renderer, runtime.conversationStore, selectedDrawerTask])
+  }, [renderer, runtime.conversationStore, selectedTask])
 
   const killSelected = useCallback(() => {
-    if (!selectedDrawerTask || !isCancellableTask(selectedDrawerTask)) {
-      return
-    }
-    void runtime.taskRuntime.cancelTask(selectedDrawerTask.id).catch((error: unknown) => {
+    if (!selectedTask || !isCancellableTask(selectedTask)) return
+    void runtime.taskRuntime.cancelTask(selectedTask.id).catch((error: unknown) => {
       runtime.conversationStore.setError(
         error instanceof Error ? error.message : 'Failed to cancel task.',
       )
     })
-  }, [runtime.conversationStore, runtime.taskRuntime, selectedDrawerTask])
+  }, [runtime.conversationStore, runtime.taskRuntime, selectedTask])
 
   return {
-    isOpen: tasksOpen,
-    filter: taskFilter,
-    searchQuery: taskSearchQuery,
-    searchActive: taskSearchActive,
-    detailFocused: taskDetailFocused,
-    outputExpanded: taskOutputExpanded,
-    drawerRows,
-    drawerTaskCount,
-    selectedTask: selectedDrawerTask,
-    selectedIndex: taskDrawerSelectedIndex,
-    setOpen: setTasksOpen,
-    toggleOpen,
+    isOpen, filter, searchQuery, searchActive, detailFocused, outputExpanded,
+    rows, selectedIndex, zoom, openSelected,
+    returnToMain: () => setZoomId(null),
+    setOpen,
+    toggleOpen: () => setOpen((current) => !current),
     close,
     moveSelection,
-    selectFirst,
-    selectLast,
-    cycleFilter,
-    openSearch,
-    closeSearch,
+    selectFirst: () => setSelectedId(rows.at(0)?.id ?? null),
+    selectLast: () => setSelectedId(rows.at(-1)?.id ?? null),
+    cycleFilter: (delta: number) => {
+      setFilter((current) => cycleActivityFilter(current, delta))
+      setSelectedId(null)
+    },
+    openSearch: () => setSearchActive(true),
+    closeSearch: (options?: { clear?: boolean }) => {
+      setSearchActive(false)
+      if (options?.clear) setSearchQuery('')
+    },
     setSearchQuery,
-    setDetailFocused: setTaskDetailFocused,
-    toggleOutputExpanded,
-    copySelectedPath: copySelectedPath,
-    killSelected: killSelected,
+    setDetailFocused,
+    toggleOutputExpanded: () => {
+      if (selectedTask) setOutputExpanded((current) => !current)
+    },
+    copySelectedPath,
+    killSelected,
   }
 }

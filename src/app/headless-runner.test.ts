@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 
 import type { ConversationMessage } from '../conversation/conversation-types'
-import { getConversationGoal } from '../conversation/goal'
+import { buildGoalRunPrompt, getConversationGoal } from '../conversation/goal'
 import { prepareHeadlessInput, resolveHeadlessTurnOutcome } from './headless-runner'
 import type { AppRuntime } from './bootstrap'
 
@@ -66,8 +66,23 @@ test('prepareHeadlessInput manages conversation goals before model runs', async 
   expect(getConversationGoal(runtime.conversationStore.getSnapshot().messages)).toBe('ship headless parity')
 
   const run = await prepareHeadlessInput(appRuntime, '/goal run')
-  expect(run.kind).toBe('run')
-  expect(run.kind === 'run' ? run.prompt : '').toContain('Goal: ship headless parity')
+  expect(run).toEqual({
+    kind: 'run',
+    prompt: buildGoalRunPrompt('ship headless parity'),
+    sessionRun: { kind: 'goal', title: 'ship headless parity' },
+  })
+})
+
+test('only explicit swarm runs get a swarm tag', async () => {
+  const { runtime } = createRuntimeStub()
+  expect(await prepareHeadlessInput(runtime, '/swarm help')).not.toHaveProperty('sessionRun')
+  expect(await prepareHeadlessInput(runtime, 'check parser')).toEqual({ kind: 'run', prompt: 'check parser' })
+  expect(await prepareHeadlessInput(runtime, '/swarm check parser')).toEqual({
+    kind: 'run',
+    prompt: 'check parser',
+    swarm: true,
+    sessionRun: { kind: 'swarm', title: 'check parser' },
+  })
 })
 
 test('prepareHeadlessInput keeps shell and memory shortcuts local', async () => {

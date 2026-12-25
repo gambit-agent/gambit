@@ -3,6 +3,11 @@ import type { ImageAttachment } from '../lib/image-attachments'
 
 export type ConversationRole = 'system' | 'user' | 'assistant' | 'tool'
 
+export interface SessionRunTag {
+  kind: 'goal' | 'swarm'
+  title: string
+}
+
 export interface ConversationMessage {
   id: string
   parentId?: string
@@ -33,6 +38,10 @@ export interface ConversationMessage {
     attachments?: ImageAttachment[]
     /** Marks a user message injected into a turn that was already running. */
     steering?: boolean
+    /** Marks a visible system message reporting a failure the model must also know about. */
+    runtimeNotice?: boolean
+    /** Display-only label on the user prompt that started a goal or swarm. */
+    sessionRun?: SessionRunTag
     /** One-line reason the model gave for this tool call, shown with it. */
     toolPreamble?: string
     /**

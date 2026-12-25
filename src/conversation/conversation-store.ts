@@ -72,6 +72,8 @@ function serializeMessageForTranscript(message: ConversationMessage): Conversati
         compactionSummary: metadata.compactionSummary,
         attachments: metadata.attachments,
         steering: metadata.steering,
+        runtimeNotice: metadata.runtimeNotice,
+        sessionRun: metadata.sessionRun,
         toolPreamble: metadata.toolPreamble,
         toolPreambleSourceId: metadata.toolPreambleSourceId,
       }

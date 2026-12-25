@@ -4,7 +4,9 @@ import { testRender } from '@opentui/react/test-utils'
 
 import type { TaskRecord, TaskStatus } from '../../tasks/task-types'
 import type { WorkflowSnapshot } from '../../workflows/workflow-display'
+import type { SessionRun } from '../session-runs'
 import { splitTaskLists } from '../task-activity-model'
+import { getDrawerRows } from '../session-navigation'
 import { TaskDrawer } from './TaskDrawer'
 
 function createTask(overrides: Partial<TaskRecord> & { id: string; status: TaskStatus }): TaskRecord {
@@ -45,13 +47,16 @@ function createWorkflowTask(): TaskRecord {
 }
 
 async function renderDrawer(
-  props: Partial<Parameters<typeof TaskDrawer>[0]> = {},
+  props: Partial<Parameters<typeof TaskDrawer>[0]> & { activeTasks?: TaskRecord[]; recentTasks?: TaskRecord[]; selectedTaskIndex?: number } = {},
 ): Promise<string> {
+  const { activeTasks = [], recentTasks = [], selectedTaskIndex = 0, ...rest } = props
+  const tasks = [...activeTasks, ...recentTasks]
+  const rows = getDrawerRows(tasks, [], false, rest.filter ?? 'all', rest.searchQuery ?? '')
   const setup = await testRender(
     <TaskDrawer
-      activeTasks={[]}
-      recentTasks={[]}
-      selectedTaskIndex={0}
+      tasks={tasks}
+      rows={rows}
+      selectedIndex={selectedTaskIndex}
       goal={null}
       filter="all"
       searchQuery=""
@@ -62,7 +67,7 @@ async function renderDrawer(
       terminalHeight={40}
       onSearchChange={() => {}}
       onClose={() => {}}
-      {...props}
+      {...rest}
     />,
     { width: 130, height: 40 },
   )
@@ -243,4 +248,24 @@ test('shows a failed shell in recent tasks with its error and no kill action', a
   expect(frame).not.toContain('kill task')
   expect(frame).toContain('bun test src/repl')
   expect(frame).toContain('Shell exited with code 2')
+})
+
+test('lists Main and session runs ahead of tasks and hints Enter to zoom', async () => {
+  const tasks = [createTask({ id: 'a', status: 'running', title: 'Agent · trace parser' })]
+  const runs: SessionRun[] = [
+    { id: 'swarm-1', kind: 'swarm', title: 'fix parser', messages: [], running: true, failed: false },
+  ]
+  const rows = getDrawerRows(tasks, runs, true, 'all', '')
+  const frame = await renderDrawer({
+    activeTasks: tasks,
+    rows,
+    selectedIndex: 2,
+  })
+
+  expect(frame).toContain('SESSIONS')
+  expect(frame).toContain('MAIN')
+  expect(frame).toContain('SWARM')
+  expect(frame).toContain('fix parser')
+  expect(frame).toContain('trace parser')
+  expect(frame).toContain('zoom')
 })

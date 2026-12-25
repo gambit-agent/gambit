@@ -459,22 +459,45 @@ export function filterResponseHeaders(headers: Headers): Record<string, string> 
 }
 
 function formatCodexError(status: number, body: string): string {
+  let error: Record<string, unknown> | undefined
   try {
-    const parsed = JSON.parse(body) as { error?: { code?: string; message?: string; plan_type?: string; resets_at?: number } }
-    const error = parsed.error
-    if (error?.code?.match(/usage_limit|rate_limit/i) || status === 429) {
-      return `You have hit your ChatGPT usage limit${error?.plan_type ? ` (${error.plan_type})` : ''}.`
-    }
-    return error?.message || body
+    error = getRecord(JSON.parse(body) as Record<string, unknown>, 'error')
   } catch {
-    return `Codex request failed (${status}): ${body}`
+    // Not JSON (e.g. a proxy error page); reported verbatim below.
   }
+  const limit = error && formatUsageLimit(error)
+  if (limit) return limit
+  const message = stringValue(error?.message)
+  if (status === 429) return `ChatGPT is rate limiting requests (429). ${message ?? 'Wait a moment and try again.'}`
+  return message || `Codex request failed (${status}): ${body}`
 }
 
 function formatEventError(event: ResponsesEvent): Error {
-  const message = getNestedString(event, 'error', 'message') || stringValue(event.message) || JSON.stringify(event)
-  return new Error(message)
+  // `error` events carry the details at the top level or under `error`;
+  // `response.failed` nests them under `response.error`.
+  const response = getRecord(event, 'response')
+  const error = getRecord(event, 'error') ?? (response && getRecord(response, 'error')) ?? event
+  return new Error(formatUsageLimit(error) ?? stringValue(error.message) ?? JSON.stringify(event))
 }
+
+/** Explain an exhausted ChatGPT plan, including when it resets, or return null for any other error. */
+function formatUsageLimit(error: Record<string, unknown>): string | null {
+  // The backend identifies this in `type`; `code` is checked for older payloads.
+  if (![error.type, error.code].some((value) => stringValue(value)?.includes('usage_limit'))) return null
+  const plan = stringValue(error.plan_type)
+  const resetsAt = numberValue(error.resets_at)
+  const resetsIn = numberValue(error.resets_in_seconds)
+  const resetMs = resetsAt !== undefined ? resetsAt * 1000 : resetsIn !== undefined ? Date.now() + resetsIn * 1000 : undefined
+  const reset = resetMs === undefined ? '' : ` It resets ${resetTimeFormatter.format(resetMs)}.`
+  return `ChatGPT usage limit reached${plan ? ` (${plan} plan)` : ''}.${reset}`
+}
+
+const resetTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+})
 
 function getRecord(record: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
   const value = record[key]

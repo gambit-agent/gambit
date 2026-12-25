@@ -1,4 +1,5 @@
 import type { TaskRecord, TaskStatus } from '../tasks/task-types'
+import { theme } from '../ui/theme'
 import type { WorkflowSnapshot } from '../workflows/workflow-display'
 import { isActiveTaskStatus } from './repl-format'
 
@@ -299,6 +300,22 @@ export function getStatusGlyph(status: TaskStatus, tick = 0): string {
       return '✗'
     case 'cancelled':
       return '⊘'
+  }
+}
+
+/** Colour paired with `getStatusGlyph` so status reads the same everywhere. */
+export function getStatusColor(status: TaskStatus): string {
+  switch (status) {
+    case 'running':
+      return theme.headerAccent
+    case 'pending':
+      return theme.infoFg
+    case 'completed':
+      return theme.successFg
+    case 'failed':
+      return theme.errorFg
+    case 'cancelled':
+      return theme.warningFg
   }
 }
 

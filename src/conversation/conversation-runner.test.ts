@@ -11,6 +11,7 @@ import { buildDelegatedAgentBaseSystemPrompt, ConversationRunner } from './conve
 import { buildGoalSystemPrompt, createGoalMessage } from './goal'
 import { createConversationStore, type ConversationStore } from './conversation-store'
 import { SteeringBridge } from './steering'
+import { appendRuntimeNotice } from './turn-finalization'
 import { MemoryStore } from '../memory/memory-store'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 
@@ -453,4 +454,46 @@ test('prose before a tool call is left as a normal message', async () => {
     .messages.find((message) => message.metadata?.toolCallId === 'tc-prose')
   expect(toolMessage?.metadata?.toolPreamble).toBeUndefined()
   expect(toolMessage?.metadata?.toolPreambleSourceId).toBeUndefined()
+})
+
+test('a failed turn leaves a lasting notice that the next model also sees', async () => {
+  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'failure-notice-test' })
+  await store.initialize()
+  await store.pushMessage({ id: 'u1', role: 'user', content: 'build it', timestamp: new Date().toISOString() })
+  const limit = 'ChatGPT usage limit reached (plus plan).'
+  const failing = makeRunnerWithStream(store, async () => {
+    throw new Error(limit)
+  })
+  await expect(failing.runTurn({ userInput: 'build it', apiKey: '', modelId: 'test-model' })).rejects.toThrow(limit)
+
+  // Dismissing the banner must not erase the explanation.
+  store.setError(null)
+  const notice = store.getSnapshot().messages.at(-1)
+  expect(notice).toMatchObject({ role: 'system', metadata: { runtimeNotice: true } })
+  expect(notice?.hidden).toBeUndefined()
+  expect(notice?.content).toContain(limit)
+
+  // Reopen from disk, as after a restart, and continue with another model.
+  await store.openConversation('failure-notice-test')
+  await store.pushMessage({ id: 'u2', role: 'user', content: 'continue', timestamp: new Date().toISOString() })
+  let replayed = ''
+  const continuing = makeRunnerWithStream(store, async (options) => {
+    replayed = JSON.stringify(options.messages.filter((message) => message.role === 'user'))
+    return { text: 'ok', streamedText: 'ok', reasoning: '', aborted: false, finishReason: 'stop', stepCount: 1 }
+  })
+  await continuing.runTurn({ userInput: 'continue', apiKey: '', modelId: 'other-model' })
+  expect(replayed).toContain('not written by the user')
+  expect(replayed).toContain(limit)
+})
+
+test('a notice arriving mid-turn is written to disk exactly once', async () => {
+  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'midturn-notice-test' })
+  await store.initialize()
+  const runner = makeRunnerWithStream(store, async () => {
+    await appendRuntimeNotice(store, 'Background agent "tests" failed')
+    return { text: 'ok', streamedText: 'ok', reasoning: '', aborted: false, finishReason: 'stop', stepCount: 1 }
+  })
+  await runner.runTurn({ userInput: 'go', apiKey: '', modelId: 'test-model' })
+  const persisted = await store.loadMessages()
+  expect(persisted.filter((message) => message.metadata?.runtimeNotice)).toHaveLength(1)
 })

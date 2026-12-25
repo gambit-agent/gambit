@@ -10,7 +10,7 @@ import {
   parseGoalCommand,
   setConversationGoal,
 } from '../conversation/goal'
-import type { ConversationTurnRecord } from '../conversation/conversation-types'
+import type { ConversationTurnRecord, SessionRunTag } from '../conversation/conversation-types'
 import { setMCPConfigPathOverride } from '../lib/mcp-config'
 import { modelNeedsOpenRouterApiKey } from '../lib/model'
 import { getProviderCredential, isProviderConnected } from '../lib/provider-credentials'
@@ -93,7 +93,7 @@ export interface RunHeadlessOptions {
 type StreamJsonEvent = StreamEvent
 
 type HeadlessPreparedInput =
-  | { kind: 'run'; prompt: string; hiddenContext?: string; swarm?: boolean }
+  | { kind: 'run'; prompt: string; hiddenContext?: string; swarm?: boolean; sessionRun?: SessionRunTag }
   | { kind: 'local'; output: string; isError?: boolean }
 
 export interface HeadlessTurnOutcome {
@@ -289,7 +289,7 @@ async function prepareHeadlessGoalInput(
   }
 
   await runtime.conversationStore.replaceMessages(setConversationGoal(currentMessages, goal))
-  return { kind: 'run', prompt: buildGoalRunPrompt(goal) }
+  return { kind: 'run', prompt: buildGoalRunPrompt(goal), sessionRun: { kind: 'goal', title: goal } }
 }
 
 async function prepareHeadlessWorkflowInput(
@@ -594,7 +594,9 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
         id: generateId(),
         role: 'user',
         content: prepared.prompt,
-        metadata: imageAttachments.length > 0 ? { attachments: imageAttachments } : undefined,
+        metadata: imageAttachments.length > 0 || prepared.sessionRun
+          ? { attachments: imageAttachments.length ? imageAttachments : undefined, sessionRun: prepared.sessionRun }
+          : undefined,
         timestamp: new Date().toISOString(),
       })
 

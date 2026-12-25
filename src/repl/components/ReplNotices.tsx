@@ -2,6 +2,9 @@ import { TextAttributes } from '@opentui/core'
 
 import { layout, theme } from '../../ui/theme'
 
+/** Keeps a verbose provider error from pushing the composer off screen. */
+const MAX_ERROR_ROWS = 8
+
 export interface ReplNoticesProps {
   error: string | null
   historySearch: {
@@ -21,8 +24,10 @@ export function ReplNotices({
   transcriptMode,
   sessionInitializing,
 }: ReplNoticesProps) {
+  // The conversation above fills the screen, so notices must refuse to shrink:
+  // otherwise flexbox collapses them to their padding and hides the text.
   return (
-    <>
+    <box flexDirection="column" flexShrink={0}>
       {error ? (
         <box
           style={{
@@ -34,7 +39,9 @@ export function ReplNotices({
             backgroundColor: theme.systemBg,
           }}
         >
-          <text fg={theme.errorFg} content={`Error: ${error}`} />
+          <box maxHeight={MAX_ERROR_ROWS} overflow="hidden">
+            <text fg={theme.errorFg} content={`Error: ${error}`} />
+          </box>
           <box marginTop={1}>
             <text fg={theme.statusFg} attributes={TextAttributes.DIM} content="Press Esc to dismiss" />
           </box>
@@ -77,6 +84,6 @@ export function ReplNotices({
           />
         </box>
       ) : null}
-    </>
+    </box>
   )
 }

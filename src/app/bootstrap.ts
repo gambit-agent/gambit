@@ -5,6 +5,7 @@ import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { SteeringBridge } from '../conversation/steering'
+import { appendRuntimeNotice } from '../conversation/turn-finalization'
 import { resolveMaxDelegationDepth, workspaceRoot } from '../config'
 import { AgentRunner } from '../agents/agent-runner'
 import { agentToolIds } from '../agents/agent-tool-policy'
@@ -182,8 +183,14 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     })
   }
 
-  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools)
   const conversationStore = createConversationStore({ rootPath: runtimeRoot })
+  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, (task) => {
+    if (task.sessionId !== conversationStore.conversationId) return
+    void appendRuntimeNotice(
+      conversationStore,
+      `Background agent "${task.title}" failed: ${task.error ?? 'unknown error'}\nIts work may be incomplete (task ${task.id}).`,
+    )
+  })
   if (!options.deferConversationInitialization) {
     await conversationStore.initialize()
   }

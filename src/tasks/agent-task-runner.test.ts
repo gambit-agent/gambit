@@ -52,3 +52,30 @@ test('streamBatch cancels already launched agents when another launch fails', as
     status: 'cancelled',
   })
 })
+
+test('only failures of agents nobody is awaiting are reported', async () => {
+  const runtime = new TaskRuntime()
+  await runtime.initialize()
+  const failures: string[] = []
+  const agentRunner = fakeAgentRunner(async () => {
+    throw new Error('usage limit reached')
+  })
+  const runner = new AgentTaskRunner(runtime, agentRunner, async () => ({}), (task) => {
+    failures.push(`${task.title}: ${task.status}: ${task.error}`)
+  })
+  const shared = { apiKey: 'test-key', modelId: 'test-model', baseSystemPrompt: 'base' }
+
+  // Awaited batches return each error to the caller, so a notice would be noise.
+  const awaited = await runner.runBatch({ ...shared, agents: [{ role: 'worker', prompt: 'a', title: 'awaited' }] })
+  expect(awaited.tasks[0]?.task.error).toBe('usage limit reached')
+
+  const detached = await runner.runBatch({
+    ...shared,
+    background: true,
+    agents: [{ role: 'worker', prompt: 'b', title: 'batch' }],
+  })
+  const single = await runner.run({ ...shared, background: true, role: 'worker', prompt: 'c', title: 'single' })
+  await runtime.waitForTasks([...detached.tasks.map(({ task }) => task.id), single.task.id])
+  await Bun.sleep(0)
+  expect(failures.sort()).toEqual(['batch: failed: usage limit reached', 'single: failed: usage limit reached'])
+})

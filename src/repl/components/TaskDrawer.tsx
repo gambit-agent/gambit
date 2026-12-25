@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { TextAttributes } from '@opentui/core'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { TextAttributes, type ScrollBoxRenderable } from '@opentui/core'
 
 import type { TaskRecord, TaskStatus } from '../../tasks/task-types'
 import { readTaskOutputTail } from '../../tasks/task-output'
@@ -7,12 +7,14 @@ import type { WorkflowAgentStatus, WorkflowSnapshot } from '../../workflows/work
 import { getPopupWidth, PopupOverlay } from '../../ui/components/PopupOverlay'
 import { theme } from '../../ui/theme'
 import { readRawJsonlTailEntries } from '../../session/jsonl'
+import { canOpenSession, type DrawerRow } from '../session-navigation'
+import { getSessionRunStatus } from '../session-runs'
 import { formatTaskTitle, truncateMiddle, truncateTaskLine } from '../repl-format'
 import {
   activityFilters,
-  buildActivityRows,
   countActivity,
   formatTaskElapsed,
+  getStatusColor,
   getStatusGlyph,
   getTaskRowSummary,
   getTaskRowTitle,
@@ -60,21 +62,6 @@ function getTaskBodyHeight(terminalHeight: number, rowCount: number, hasGoal: bo
   const desiredHeight = Math.min(34, Math.max(hasGoal ? 18 : 16, rowCount * 2 + 8))
   const maxHeight = Math.max(8, terminalHeight - chrome)
   return Math.min(desiredHeight, maxHeight)
-}
-
-function getStatusColor(status: TaskStatus): string {
-  switch (status) {
-    case 'completed':
-      return theme.successFg
-    case 'failed':
-      return theme.errorFg
-    case 'cancelled':
-      return theme.warningFg
-    case 'running':
-      return theme.headerAccent
-    case 'pending':
-      return theme.infoFg
-  }
 }
 
 function getWorkflowAgentStatusColor(status: WorkflowAgentStatus): string {
@@ -239,6 +226,28 @@ function FilterTabs({ filter }: { filter: ActivityFilter }) {
 // ---------------------------------------------------------------------------
 // List rows
 // ---------------------------------------------------------------------------
+
+function SessionRow({ row, selected, width, tick }: {
+  row: Exclude<DrawerRow, { kind: 'task' }>
+  selected: boolean
+  width: number
+  tick: number
+}) {
+  const run = row.kind === 'run' ? row.run : null
+  const status: TaskStatus = run ? getSessionRunStatus(run) : 'completed'
+  return (
+    <box backgroundColor={selected ? theme.selectedBg : theme.background}>
+      <text>
+        <span fg={theme.headerAccent}>{selected ? '▌' : ' '}</span>
+        <span fg={run ? getStatusColor(status) : theme.headerAccent}>{run ? ' ' + getStatusGlyph(status, tick) + ' ' : ' ← '}</span>
+        <span fg={theme.statusFg}>{(run?.kind ?? 'main').toUpperCase().padEnd(KIND_COLUMN)}</span>
+        <span fg={selected ? theme.selectedFg : theme.assistantFg} attributes={selected ? TextAttributes.BOLD : undefined}>
+          {truncateTaskLine(run?.title ?? 'Main session', Math.max(6, width - KIND_COLUMN - 5))}
+        </span>
+      </text>
+    </box>
+  )
+}
 
 function TaskRow({
   row,
@@ -579,9 +588,9 @@ function EmptyDetail({ goal, width, filtered }: { goal: string | null; width: nu
 
 export function TaskDrawer({
   showThinking = false,
-  activeTasks,
-  recentTasks,
-  selectedTaskIndex,
+  tasks,
+  rows,
+  selectedIndex,
   goal,
   filter,
   searchQuery,
@@ -594,9 +603,9 @@ export function TaskDrawer({
   onClose,
 }: {
   showThinking?: boolean
-  activeTasks: TaskRecord[]
-  recentTasks: TaskRecord[]
-  selectedTaskIndex: number
+  tasks: TaskRecord[]
+  rows: DrawerRow[]
+  selectedIndex: number
   goal: string | null
   filter: ActivityFilter
   searchQuery: string
@@ -608,11 +617,15 @@ export function TaskDrawer({
   onSearchChange: (value: string) => void
   onClose: () => void
 }) {
-  const allTasks = useMemo(() => [...activeTasks, ...recentTasks], [activeTasks, recentTasks])
-  const rows = useMemo(
-    () => buildActivityRows(activeTasks, recentTasks, filter, searchQuery),
-    [activeTasks, recentTasks, filter, searchQuery],
-  )
+  const listRef = useRef<ScrollBoxRenderable | null>(null)
+  const selected = rows[selectedIndex]
+  const selectedTask = selected?.kind === 'task' ? selected.activity.task : null
+  useEffect(() => {
+    const list = listRef.current
+    if (!list || !selected) return
+    if (!selectedIndex) list.scrollTo(0)
+    else list.scrollChildIntoView('activity-' + selected.id)
+  }, [selected?.id, selectedIndex, terminalWidth, terminalHeight])
 
   // Must match the overlay the drawer renders into: every column below is
   // measured against this, so guessing wider than the container silently wraps
@@ -635,15 +648,10 @@ export function TaskDrawer({
   // right-aligned status pill clear of it.
   const detailWidth = wide ? Math.max(28, innerWidth - leftWidth - 6) : Math.max(24, innerWidth - 6)
 
-  const normalizedSelectedIndex = rows.length > 0
-    ? Math.min(Math.max(selectedTaskIndex, 0), rows.length - 1)
-    : -1
-  const selectedTask = normalizedSelectedIndex >= 0 ? rows[normalizedSelectedIndex]?.task ?? null : null
-
   const [preview, setPreview] = useState<TaskPreview>(emptyPreview)
   const [tick, setTick] = useState(0)
 
-  const hasRunning = allTasks.some((task) => task.status === 'running')
+  const hasRunning = tasks.some((task) => task.status === 'running') || rows.some((row) => row.kind === 'run' && row.run.running)
   useEffect(() => {
     if (!hasRunning) {
       return
@@ -722,8 +730,11 @@ export function TaskDrawer({
   }, [detailWidth, outputLineLimit, selectedTask?.id, selectedTask?.progressSummary, selectedTask?.status, showThinking])
 
   const now = Date.now()
-  const activeRows = rows.filter((row) => row.group === 'active')
-  const recentRows = rows.filter((row) => row.group === 'recent')
+  const groups = useMemo(() => {
+    const grouped: Record<string, DrawerRow[]> = { sessions: [], active: [], recent: [] }
+    for (const row of rows) grouped[row.kind === 'task' ? row.activity.group : 'sessions']!.push(row)
+    return Object.entries(grouped).filter(([, items]) => items.length > 0)
+  }, [rows])
   const canKill = isCancellableTask(selectedTask)
 
   return (
@@ -739,7 +750,7 @@ export function TaskDrawer({
       >
         <box flexDirection="row" gap={2} flexShrink={1}>
           <text fg={theme.headerAccent} attributes={TextAttributes.BOLD} content="ACTIVITY" />
-          {innerWidth >= 70 ? <HeaderChips tasks={allTasks} tick={tick} /> : null}
+          {innerWidth >= 70 ? <HeaderChips tasks={tasks} tick={tick} /> : null}
         </box>
         <box flexDirection="row" gap={2}>
           {innerWidth >= 60 ? <FilterTabs filter={filter} /> : null}
@@ -793,6 +804,7 @@ export function TaskDrawer({
           ) : null}
 
           <scrollbox
+            ref={listRef}
             height={goal ? Math.max(1, leftPaneHeight - 2) : leftPaneHeight}
             scrollY
             focused={!detailFocused && !searchActive}
@@ -810,44 +822,27 @@ export function TaskDrawer({
                 <text
                   fg={theme.mutedFg}
                   content={truncateTaskLine(
-                    allTasks.length === 0 ? 'No background tasks yet.' : 'No task matches this filter.',
+                    tasks.length || filter !== 'all' || searchQuery ? 'No task matches this filter.' : 'No background tasks yet.',
                     listWidth,
                   )}
                 />
               </box>
             ) : null}
 
-            {activeRows.length > 0 ? (
-              <>
-                <GroupHeader label="ACTIVE" count={activeRows.length} width={listWidth} />
-                {activeRows.map((row, index) => (
-                  <TaskRow
-                    key={row.task.id}
-                    row={row}
-                    selected={index === normalizedSelectedIndex}
-                    width={listWidth}
-                    now={now}
-                    tick={tick}
-                  />
+            {groups.map(([name, items]) => (
+              <Fragment key={name}>
+                <GroupHeader label={name.toUpperCase()} count={items.length} width={listWidth} />
+                {items.map((row) => (
+                  <box key={row.id} id={'activity-' + row.id} flexShrink={0}>
+                    {row.kind === 'task' ? (
+                      <TaskRow row={row.activity} selected={row === selected} width={listWidth} now={now} tick={tick} />
+                    ) : (
+                      <SessionRow row={row} selected={row === selected} width={listWidth} tick={tick} />
+                    )}
+                  </box>
                 ))}
-              </>
-            ) : null}
-
-            {recentRows.length > 0 ? (
-              <>
-                <GroupHeader label="RECENT" count={recentRows.length} width={listWidth} />
-                {recentRows.map((row, index) => (
-                  <TaskRow
-                    key={row.task.id}
-                    row={row}
-                    selected={activeRows.length + index === normalizedSelectedIndex}
-                    width={listWidth}
-                    now={now}
-                    tick={tick}
-                  />
-                ))}
-              </>
-            ) : null}
+              </Fragment>
+            ))}
           </scrollbox>
         </box>
 
@@ -882,7 +877,13 @@ export function TaskDrawer({
                 outputExpanded={outputExpanded}
               />
             ) : (
-              <EmptyDetail goal={goal} width={detailWidth} filtered={allTasks.length > 0} />
+              selected ? (
+                <box gap={1}>
+                  <SectionHeader label={selected.kind === 'run' ? selected.run.kind.toUpperCase() : 'MAIN'} width={detailWidth} />
+                  <text fg={theme.assistantFg} content={selected.kind === 'run' ? formatTaskTitle(selected.run.title) : 'Main session'} />
+                  <text fg={theme.statusFg} content={selected.kind === 'run' ? 'Enter to view the transcript' : 'Enter to return to Main'} />
+                </box>
+              ) : <EmptyDetail goal={goal} width={detailWidth} filtered={!!tasks.length || !!searchQuery || filter !== 'all'} />
             )}
           </scrollbox>
         </box>
@@ -898,14 +899,15 @@ export function TaskDrawer({
         style={{ borderColor: theme.bodyBorder }}
       >
         <box flexDirection="row" gap={2}>
+          {canOpenSession(selected) && !searchActive ? <Hint keyLabel="Enter" label={selected?.kind === 'main' ? 'return' : 'zoom'} /> : null}
           <Hint keyLabel="↑↓" label="move" />
-          <Hint keyLabel="→" label={detailFocused ? 'list' : 'detail'} />
+          {innerWidth >= 96 ? <Hint keyLabel={detailFocused ? '←' : '→'} label={detailFocused ? 'list' : 'detail'} /> : null}
           <Hint keyLabel="/" label="search" />
           <Hint keyLabel="f" label="filter" />
         </box>
         <box flexDirection="row" gap={2}>
-          <Hint keyLabel="o" label={outputExpanded ? 'collapse' : 'output'} />
-          <Hint keyLabel="c" label="copy path" />
+          {selectedTask && innerWidth >= 96 ? <Hint keyLabel="o" label={outputExpanded ? 'collapse' : 'output'} /> : null}
+          {selectedTask && innerWidth >= 110 ? <Hint keyLabel="c" label="copy path" /> : null}
           {canKill ? <Hint keyLabel="x" label="kill task" danger /> : null}
           <Hint keyLabel="esc" label="close" />
         </box>
