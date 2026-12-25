@@ -165,14 +165,12 @@ export async function createAgentToolMap(options: RuntimeToolOptions = {}): Prom
     (!options.allowedToolIds || options.allowedToolIds.includes(id)) && !options.disabledToolIds?.includes(id),
   )
   const entries = agentToolIds.map((id) => {
-    if (!registry.get(id)) {
-      throw new Error(`Agent tool not registered: ${id}`)
-    }
     return [
       id,
       {
         execute: async (input: unknown) => {
-          if (!toolIds.includes(id)) throw new Error(`Tool unavailable in this context: ${id}`)
+          // activateSkill is only registered when skills are installed.
+          if (!toolIds.includes(id) || !registry.get(id)) throw new Error(`Tool unavailable in this context: ${id}`)
           const result = await executor.execute(id, input, {
             ...options,
             agentExecutionOptions: options.agentExecutionOptions && { ...options.agentExecutionOptions, toolIds },

@@ -17,6 +17,30 @@ export class MemoryStore {
     return upsertMemoryRecord(input, this.rootPath)
   }
 
+  /**
+   * Save a free-form note under a name derived from its first words. Unlike
+   * `upsert`, a different memory that happens to share the name is kept: the
+   * new one gets a numbered name instead of overwriting it.
+   */
+  async addNote(note: string): Promise<MemoryRecord> {
+    const content = note.trim()
+    if (!content) {
+      throw new Error('Memory content must not be empty.')
+    }
+
+    const words = content.split(/\s+/).slice(0, 6).join(' ').slice(0, 60)
+    // Text without latin letters or digits has no usable slug of its own.
+    const baseName = slugifyMemoryName(words) ? words : 'note'
+    const contentBySlug = new Map(
+      (await this.list()).map((record) => [slugifyMemoryName(record.name), record.content.trim()]),
+    )
+    let name = baseName
+    for (let suffix = 2; (contentBySlug.get(slugifyMemoryName(name)) ?? content) !== content; suffix += 1) {
+      name = `${baseName} (${suffix})`
+    }
+    return this.upsert({ type: 'feedback', name, description: content.slice(0, 120), content })
+  }
+
   async list(): Promise<MemoryRecord[]> {
     return scanMemoryRecords(this.rootPath)
   }

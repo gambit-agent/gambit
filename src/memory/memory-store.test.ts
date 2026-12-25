@@ -6,7 +6,7 @@ import path from 'node:path'
 import { findRelevantMemoryRecords, loadRelevantMemoryRecords } from './memory-retrieval'
 import { getMemoryIndexPath } from './memory-paths'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
-import { readMemoryRecord, refreshMemoryIndex, writeMemoryRecord } from './memory-store'
+import { MemoryStore, readMemoryRecord, refreshMemoryIndex, writeMemoryRecord } from './memory-store'
 
 let tempRoot: string
 
@@ -111,4 +111,22 @@ test('refreshes the index after manual file updates', async () => {
 
   const index = await refreshMemoryIndex(tempRoot)
   expect(index).toContain('Manual')
+})
+
+test('notes that share their first words do not overwrite each other', async () => {
+  const store = new MemoryStore(tempRoot)
+  const first = await store.addNote('Always run the tests before you push to main')
+  const second = await store.addNote('Always run the tests before you tag a release')
+  const repeated = await store.addNote('Always run the tests before you push to main')
+
+  expect(second.filePath).not.toBe(first.filePath)
+  expect(repeated.filePath).toBe(first.filePath)
+  expect((await store.list()).map((record) => record.content.trim()).sort()).toEqual([first.content, second.content].sort())
+})
+
+test('notes without latin characters can be saved', async () => {
+  const store = new MemoryStore(tempRoot)
+  await store.addNote('テストを先に実行する')
+  await store.addNote('日本語で返信する')
+  expect(await store.list()).toHaveLength(2)
 })

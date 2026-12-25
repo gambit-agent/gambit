@@ -4,7 +4,7 @@ import path from "node:path"
 import { Glob, JSONL } from "bun"
 
 import { getUserGambitDirectory } from "../../session/user-data-paths"
-import { appendJsonlEntry } from "../jsonl"
+import { appendJsonlEntry } from "../../session/jsonl"
 
 const HISTORY_FILE_PREFIX = "history-"
 const HISTORY_FILE_SUFFIX = ".jsonl"

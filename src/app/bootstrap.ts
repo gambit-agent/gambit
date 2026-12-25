@@ -286,20 +286,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       }
     },
     saveMemoryEntry: async (content: string) => {
-      const trimmed = content.trim()
-      if (!trimmed) {
-        throw new Error('Memory content must not be empty.')
-      }
-
-      const words = trimmed.split(/\s+/).slice(0, 6)
-      const name = words.join(' ').slice(0, 60)
-      const description = trimmed.slice(0, 120)
-      const record = await memoryStore.upsert({
-        type: 'feedback',
-        name,
-        description,
-        content: trimmed,
-      })
+      const record = await memoryStore.addNote(content)
       return `Saved memory: ${record.name}`
     },
   }
