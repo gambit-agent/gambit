@@ -37,6 +37,7 @@ interface ExecutionState {
   startEvent: ToolEventRecord
   rawInput: unknown
   parsedInput?: unknown
+  afterHookRan?: boolean
 }
 
 const capabilityAccessors: Record<ToolCapability, (context: ToolExecutionContext) => boolean> = {
@@ -73,7 +74,6 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
   ): Promise<ToolExecutionResult> {
     const state = this.createState(toolId, input, context)
     this.emitStart(state)
-    await this.emitBeforeHook(state, context)
 
     try {
       state.parsedInput = await this.parseInput(state, context)
@@ -101,9 +101,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
         context,
       )
       const hookedOutput = await this.runAfterHook(state, context, normalized)
-      const completed = this.complete(state, hookedOutput, normalized)
-      await this.emitCompletedHook(state, context, completed.output)
-      return completed
+      return this.complete(state, hookedOutput, normalized)
     } catch (error) {
       await this.fail(state, context, error)
       throw error
@@ -141,17 +139,6 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
 
   private emitStart(state: ExecutionState): void {
     this.onEvent?.(state.startEvent)
-  }
-
-  private async emitBeforeHook(
-    state: ExecutionState,
-    context: Partial<ToolExecutionContext>,
-  ): Promise<void> {
-    await context.hookManager?.emit({
-      type: 'tool.execute.before',
-      sessionID: context.sessionId,
-      data: { tool: state.toolId, callID: state.toolCallId, args: state.rawInput },
-    })
   }
 
   private async parseInput(
@@ -323,6 +310,8 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       return normalized
     }
 
+    // Marked before awaiting so a throwing hook cannot be replayed by `fail`.
+    state.afterHookRan = true
     return context.hookManager.runToolAfter({
       tool: state.toolId,
       sessionID: context.sessionId,
@@ -364,18 +353,6 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     }
   }
 
-  private async emitCompletedHook(
-    state: ExecutionState,
-    context: Partial<ToolExecutionContext>,
-    output: unknown,
-  ): Promise<void> {
-    await context.hookManager?.emit({
-      type: 'tool.execute.after',
-      sessionID: context.sessionId,
-      data: { tool: state.toolId, callID: state.toolCallId, status: 'completed', output },
-    })
-  }
-
   private async fail(
     state: ExecutionState,
     context: Partial<ToolExecutionContext>,
@@ -392,10 +369,31 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       finishedAt: new Date().toISOString(),
     }
     this.onEvent?.(failedEvent)
-    await context.hookManager?.emit({
-      type: 'tool.execute.after',
+    await this.notifyAfterHookFailure(state, context, failedEvent.error)
+  }
+
+  /**
+   * `tool.execute.after` fires exactly once per call, whether the tool
+   * succeeded or failed. On failure the hook is observation-only: its mutations
+   * are discarded because the error is rethrown to the caller.
+   */
+  private async notifyAfterHookFailure(
+    state: ExecutionState,
+    context: Partial<ToolExecutionContext>,
+    error: string | undefined,
+  ): Promise<void> {
+    if (!context.hookManager || state.afterHookRan) {
+      return
+    }
+
+    state.afterHookRan = true
+    await context.hookManager.runToolAfter({
+      tool: state.toolId,
       sessionID: context.sessionId,
-      data: { tool: state.toolId, callID: state.toolCallId, status: 'failed', error: failedEvent.error },
+      callID: state.toolCallId,
+      args: state.parsedInput ?? state.rawInput,
+      output: undefined,
+      metadata: { status: 'failed', error },
     })
   }
 

@@ -48,20 +48,28 @@ export interface LoadedGambitPlugin {
   hooks: GambitHookMap
 }
 
+export interface PluginLoadFailure {
+  filePath: string
+  error: string
+}
+
 export interface HookManagerOptions {
   root?: string
   userHome?: string
   pluginDirectories?: string[]
   importSuffix?: string
+  onPluginError?: (failure: PluginLoadFailure) => void
 }
 
 const PLUGIN_EXTENSIONS = new Set(['.js', '.mjs', '.ts'])
 
 export class HookManager {
   private readonly plugins: LoadedGambitPlugin[]
+  private readonly failures: PluginLoadFailure[]
 
-  private constructor(plugins: LoadedGambitPlugin[]) {
+  private constructor(plugins: LoadedGambitPlugin[], failures: PluginLoadFailure[] = []) {
     this.plugins = plugins
+    this.failures = failures
   }
 
   static fromHooks(plugins: LoadedGambitPlugin[]): HookManager {
@@ -78,21 +86,45 @@ export class HookManager {
     ]
 
     const plugins: LoadedGambitPlugin[] = []
+    const failures: PluginLoadFailure[] = []
+    const recordFailure = (filePath: string, error: unknown): void => {
+      const failure: PluginLoadFailure = {
+        filePath,
+        error: error instanceof Error ? error.message : String(error),
+      }
+      failures.push(failure)
+      try {
+        options.onPluginError?.(failure)
+      } catch {
+        // Reporting a failure must never break plugin loading.
+      }
+    }
+
     for (const directory of directories) {
       const files = await collectFiles(directory, { extensions: PLUGIN_EXTENSIONS })
       for (const filePath of files) {
-        const hooks = await loadPlugin(filePath, root, options.importSuffix)
-        if (hooks) {
-          plugins.push({ filePath, hooks })
+        // One broken plugin file (bad import, throwing factory) must not take
+        // down startup for every other plugin.
+        try {
+          const hooks = await loadPlugin(filePath, root, options.importSuffix)
+          if (hooks) {
+            plugins.push({ filePath, hooks })
+          }
+        } catch (error) {
+          recordFailure(filePath, error)
         }
       }
     }
 
-    return new HookManager(plugins)
+    return new HookManager(plugins, failures)
   }
 
   list(): LoadedGambitPlugin[] {
     return [...this.plugins]
+  }
+
+  listFailures(): PluginLoadFailure[] {
+    return [...this.failures]
   }
 
   async emit(event: Omit<GambitHookEvent, 'timestamp'> & { timestamp?: string }): Promise<void> {

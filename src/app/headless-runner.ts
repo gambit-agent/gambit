@@ -243,18 +243,25 @@ export async function prepareHeadlessInput(
     }
   }
 
+  const sessionID = runtime.conversationStore.getSnapshot().conversationId
   const rendered = await runtime.hookManager.runCommandBefore({
     command: execution.command,
-    sessionID: runtime.conversationStore.getSnapshot().conversationId,
+    sessionID,
     arguments: execution.arguments,
     content: formatSlashCommandMessage(execution),
   })
+  const expanded = await runtime.hookManager.runCommandAfter({
+    command: execution.command,
+    sessionID,
+    arguments: execution.arguments,
+    content: rendered,
+  })
   await runtime.hookManager.emit({
     type: 'command.executed',
-    sessionID: runtime.conversationStore.getSnapshot().conversationId,
+    sessionID,
     data: { command: execution.command, arguments: execution.arguments },
   })
-  return { kind: 'run', prompt: rendered }
+  return { kind: 'run', prompt: expanded ?? rendered }
 }
 
 async function prepareHeadlessGoalInput(

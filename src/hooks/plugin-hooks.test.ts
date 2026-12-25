@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { HookManager } from './plugin-hooks'
+import { HookManager, type PluginLoadFailure } from './plugin-hooks'
 
 let root: string
 let home: string
@@ -52,6 +52,9 @@ test('runs hooks sequentially and allows mutation', async () => {
       'command.execute.before': async (_input, output) => {
         output.content += '\\nfrom hook'
       },
+      'command.execute.after': async (_input, output) => {
+        output.content += '\\nreviewed'
+      },
     })\n`,
   )
 
@@ -67,4 +70,57 @@ test('runs hooks sequentially and allows mutation', async () => {
   await expect(
     manager.runCommandBefore({ command: '/review', arguments: '', content: 'review changes' }),
   ).resolves.toBe('review changes\nfrom hook')
+  await expect(
+    manager.runCommandAfter({ command: '/review', arguments: '', content: 'review changes\nfrom hook' }),
+  ).resolves.toBe('review changes\nfrom hook\nreviewed')
+})
+
+test('isolates a broken plugin file and keeps loading the rest', async () => {
+  const pluginDirectory = path.join(root, '.gambit', 'plugins')
+  await mkdir(pluginDirectory, { recursive: true })
+
+  await writeFile(path.join(pluginDirectory, 'a-import-throws.ts'), "throw new Error('import boom')\n")
+  await writeFile(
+    path.join(pluginDirectory, 'b-factory-throws.ts'),
+    "export default () => {\n  throw new Error('factory boom')\n}\n",
+  )
+  await writeFile(
+    path.join(pluginDirectory, 'c-healthy.ts'),
+    `export default () => ({
+      'command.execute.before': async (_input, output) => {
+        output.content += '\\nfrom healthy plugin'
+      },
+    })\n`,
+  )
+
+  const reported: PluginLoadFailure[] = []
+  const manager = await HookManager.load({
+    root,
+    userHome: home,
+    importSuffix: randomUUID(),
+    onPluginError: (failure) => reported.push(failure),
+  })
+
+  expect(manager.list().map((plugin) => path.basename(plugin.filePath))).toEqual(['c-healthy.ts'])
+  expect(manager.listFailures().map((failure) => path.basename(failure.filePath))).toEqual([
+    'a-import-throws.ts',
+    'b-factory-throws.ts',
+  ])
+  expect(manager.listFailures().map((failure) => failure.error)).toEqual(['import boom', 'factory boom'])
+  expect(reported).toEqual(manager.listFailures())
+
+  // The surviving plugin is still live, not just present in the list.
+  await expect(
+    manager.runCommandBefore({ command: '/review', arguments: '', content: 'review changes' }),
+  ).resolves.toBe('review changes\nfrom healthy plugin')
+})
+
+test('skips plugins without a hook map without reporting a failure', async () => {
+  await mkdir(path.join(root, '.gambit', 'plugins'), { recursive: true })
+  await writeFile(path.join(root, '.gambit', 'plugins', 'noop.ts'), 'export default 42\n')
+
+  const manager = await HookManager.load({ root, userHome: home, importSuffix: randomUUID() })
+
+  expect(manager.list()).toEqual([])
+  expect(manager.listFailures()).toEqual([])
 })

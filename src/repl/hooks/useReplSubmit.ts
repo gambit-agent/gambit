@@ -532,15 +532,22 @@ export function useReplSubmit({
           arguments: execution.arguments,
           content: formatSlashCommandMessage(execution),
         })
+        const expanded = await runtime.hookManager.runCommandAfter({
+          command: execution.command,
+          sessionID: conversation.conversationId,
+          arguments: execution.arguments,
+          content: rendered,
+        })
         await runtime.hookManager.emit({
           type: 'command.executed',
           sessionID: conversation.conversationId,
           data: { command: execution.command, arguments: execution.arguments },
         })
+        const promptContent = expanded ?? rendered
         await runtime.conversationStore.pushMessage({
           id: generateId(),
           role: 'user',
-          content: rendered,
+          content: promptContent,
           timestamp: new Date().toISOString(),
         })
 
@@ -551,7 +558,7 @@ export function useReplSubmit({
 
         try {
           await runtime.conversationRunner.runTurn({
-            userInput: rendered,
+            userInput: promptContent,
             apiKey: runConfig.apiKey,
             modelId: runConfig.modelId,
             reasoningEffort,
