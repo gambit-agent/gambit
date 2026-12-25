@@ -23,6 +23,7 @@ import { ModelPickerOverlay } from '../../ui/model-picker/ModelPickerOverlay'
 import { listMCPServerConfigs } from '../../lib/mcp-config'
 import type { SessionPickerState } from '../hooks/useSessionPicker'
 import { TaskDrawer } from './TaskDrawer'
+import type { DrawerRow } from '../session-navigation'
 import type { ActivityFilter } from '../task-activity-model'
 
 type FocusedOverlay = 'permission' | 'question' | 'mcp' | 'themes' | 'connect' | 'model' | 'session' | null
@@ -47,8 +48,8 @@ export interface ReplOverlayManagerProps {
   questionOpen: boolean
   questionController: AskUserQuestionController
   tasksOpen: boolean
-  activeTasks: TaskRecord[]
-  recentTasks: TaskRecord[]
+  tasks: TaskRecord[]
+  taskRows: DrawerRow[]
   selectedTaskIndex: number
   goal: string | null
   taskFilter: ActivityFilter
@@ -145,8 +146,8 @@ export function ReplOverlayManager({
   questionOpen,
   questionController,
   tasksOpen,
-  activeTasks,
-  recentTasks,
+  tasks,
+  taskRows,
   selectedTaskIndex,
   taskFilter,
   taskSearchQuery,
@@ -270,9 +271,9 @@ export function ReplOverlayManager({
       {tasksOpen ? (
         <TaskDrawer
           showThinking={showThinking}
-          activeTasks={activeTasks}
-          recentTasks={recentTasks}
-          selectedTaskIndex={selectedTaskIndex}
+          tasks={tasks}
+          rows={taskRows}
+          selectedIndex={selectedTaskIndex}
           goal={goal}
           filter={taskFilter}
           searchQuery={taskSearchQuery}

@@ -87,6 +87,7 @@ test('step-limit note only fires when the run was actually cut short', () => {
   expect(buildTruncationNote('stop', maxAgentSteps)).toBeNull()
   expect(buildTruncationNote('tool-calls', maxAgentSteps)).toContain(`${maxAgentSteps}-step limit`)
   expect(buildTruncationNote('tool-calls', maxAgentSteps - 1)).toBeNull()
+  expect(buildTruncationNote('interrupted', 1)).toContain('incomplete')
   expect(buildTruncationNote(undefined, 0)).toBeNull()
 })
 

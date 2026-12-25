@@ -148,7 +148,7 @@ Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **
 
 ### Swarms and programmatic tool calls
 
-Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks.
+Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks, select a session row, and press **Enter** to open its full transcript. The Activity list includes goal runs, swarm runs, and every agent in the current session; reopening it from a zoomed view adds Main at the top, so **Ctrl+B** switches to another target and **Esc** returns to Main without interrupting anything.
 
 For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
 
@@ -180,11 +180,13 @@ Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.ga
 | `Ctrl+L` | Global | Clear / redraw screen |
 | `Ctrl+O` | Global | Expand or collapse tool calls, including commands and output previews |
 | `Ctrl+R` | Global | Reverse history search |
-| `Ctrl+B` | Chat | Background current task / toggle task panel |
+| `Ctrl+B` | Chat / Session view | Background current task / toggle the Activity panel. While viewing an agent or run, opens the switcher to jump to Main or another target |
+| `Enter` | Activity | Zoom into the highlighted agent transcript, goal run, or swarm run (`Main` returns to the main conversation) |
+| `Esc` | Activity / Session view | Close the Activity panel, then return to Main |
 | `Ctrl+S` | Chat | Stash prompt (save current input; press again to restore) |
 | `Tab` | Chat | Show or hide thinking traces for this session (hidden by default) |
 | `Shift+Tab` | Chat / Permission | Cycle Auto → Normal → Plan → Auto. Auto is the interactive default and allows edits and shell commands without prompting. |
-| `Page Up / Down` | Global | Scroll conversation by one page |
+| `Page Up / Down` | Global | Scroll conversation by one page (scrolls the zoomed transcript in a session view) |
 | `Ctrl+Home / End` | Global | Jump to top / bottom of conversation |
 | `Up / Down` | Chat | Navigate command history |
 | `Ctrl+Enter` | Chat | Insert newline (also `Alt+Enter`, `Shift+Enter`, `Ctrl+J`) |

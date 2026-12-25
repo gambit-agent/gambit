@@ -25,7 +25,12 @@ export async function prepareSwarmInput(argument: string) {
     }
   }
   const { content } = await expandFileMentions(issue)
-  return { kind: 'run' as const, prompt: content, swarm: true }
+  return {
+    kind: 'run' as const,
+    prompt: content,
+    swarm: true,
+    sessionRun: { kind: 'swarm' as const, title: issue },
+  }
 }
 
 export function buildSwarmBatch(issue: string) {

@@ -67,6 +67,8 @@ export class AgentTaskRunner {
     private readonly taskRuntime: TaskRuntime,
     private readonly agentRunner: AgentRunner,
     private readonly createChildTools: AgentRunnerOptions['createTools'],
+    /** Called when an agent nobody is awaiting fails, since its error has no caller to reach. */
+    private readonly onDetachedFailure?: (task: TaskRecord) => void,
   ) {}
 
   async *streamBatch(
@@ -91,6 +93,7 @@ export class AgentTaskRunner {
             signal: background ? undefined : shared.signal,
           },
           limit,
+          Boolean(background),
         ),
       ),
     )
@@ -176,6 +179,8 @@ export class AgentTaskRunner {
   private async start(
     input: RunAgentTaskInput,
     limit?: ReturnType<typeof createLimiter>,
+    /** False when a batch runs in the background internally but its caller awaits the results. */
+    detached = input.background ?? true,
   ): Promise<AgentTaskResult> {
     const definition = DEFAULT_AGENT_DEFINITIONS[input.role]
     if (!definition) {
@@ -303,8 +308,9 @@ export class AgentTaskRunner {
     }
 
     if (input.background ?? true) {
-      void execute().catch(() => {
-        // background errors are persisted through task state
+      void execute().catch((error: { task?: TaskRecord }) => {
+        // Background errors are persisted through task state.
+        if (detached && error.task) this.onDetachedFailure?.(error.task)
       })
 
       return {

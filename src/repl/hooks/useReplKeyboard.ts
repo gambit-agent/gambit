@@ -4,6 +4,7 @@ import { useCallback, type Dispatch, type RefObject, type SetStateAction } from 
 
 import type { AppRuntime } from '../../app/bootstrap'
 import { matchShortcut } from '../../lib/interactive/shortcuts'
+import type { ZoomTarget } from '../session-navigation'
 import type { SessionPickerState } from './useSessionPicker'
 
 function consumeKey(key: ParsedKey): void {
@@ -18,6 +19,7 @@ function consumeKey(key: ParsedKey): void {
 interface ReplKeyboardOptions {
   runtime: AppRuntime
   scrollboxRef: RefObject<ScrollBoxRenderable | null>
+  zoomScrollboxRef: RefObject<ScrollBoxRenderable | null>
   planScrollboxRef: RefObject<ScrollBoxRenderable | null>
   conversation: {
     error: string | null
@@ -69,9 +71,13 @@ interface ReplKeyboardOptions {
   setPermissionExplainOpen: Dispatch<SetStateAction<boolean>>
   taskDrawer: {
     isOpen: boolean
+    zoom: ZoomTarget | null
     searchActive: boolean
     detailFocused: boolean
     close: () => void
+    setOpen: (open: boolean) => void
+    openSelected: () => void
+    returnToMain: () => void
     moveSelection: (delta: number) => void
     selectFirst: () => void
     selectLast: () => void
@@ -135,6 +141,10 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
 
           if (key.name === 'escape' || (key.name === 'b' && key.ctrl && !key.meta && !key.shift)) {
             drawer.close()
+            return
+          }
+          if (key.name === 'return' || key.name === 'enter') {
+            drawer.openSelected()
             return
           }
           if (key.name === 'up' || key.name === 'k' || (key.name === 'p' && key.ctrl)) {
@@ -225,7 +235,9 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
 
         const scrollShortcut = matchShortcut(key)
         if (scrollShortcut) {
-          const sb = options.scrollboxRef.current
+          const sb = options.taskDrawer.zoom
+            ? options.zoomScrollboxRef.current
+            : options.scrollboxRef.current
           if (sb) {
             const pageHeight = sb.viewport.height ?? 20
             switch (scrollShortcut.action) {
@@ -254,12 +266,12 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
           return
         }
 
-        if (scrollShortcut?.action === 'toggle-transcript') {
+        if (scrollShortcut?.action === 'toggle-transcript' && !options.taskDrawer.zoom) {
           options.setTranscriptMode((prev) => !prev)
           return
         }
 
-        if (options.transcriptMode) {
+        if (options.transcriptMode && !options.taskDrawer.zoom) {
           if (key.name === 'q' || key.name === 'escape' || (key.name === 'c' && key.ctrl)) {
             options.setTranscriptMode(false)
             return
@@ -432,6 +444,20 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
             return
           }
 
+          return
+        }
+
+        // A zoomed agent/run view is read-only: only navigation works here.
+        // Permission and question overlays above are handled before this.
+        if (options.taskDrawer.zoom) {
+          if (key.name === 'escape') {
+            options.taskDrawer.returnToMain()
+            return
+          }
+          if (key.name === 'b' && key.ctrl && !key.meta && !key.shift) {
+            options.taskDrawer.setOpen(true)
+            return
+          }
           return
         }
 

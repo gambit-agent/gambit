@@ -116,6 +116,23 @@ test('persists image attachments for resumed model replay', async () => {
   })
 })
 
+test('session run tags survive resume without changing model replay', async () => {
+  const store = createConversationStore({ rootPath: tempRoot, conversationId: 'run-roundtrip' })
+  const sessionRun = { kind: 'swarm' as const, title: 'Inspect @parser.ts' }
+  await store.pushMessage({
+    id: 'user-swarm',
+    role: 'user',
+    content: 'expanded prompt',
+    timestamp: new Date().toISOString(),
+    metadata: { sessionRun },
+  })
+
+  const loaded = await store.loadMessages()
+  expect(loaded[0]?.metadata?.sessionRun).toEqual(sessionRun)
+  const replay = toCoreMessages(loaded.map((message) => ({ ...message, timestamp: new Date(message.timestamp) })))
+  expect(replay).toEqual([{ role: 'user', content: 'expanded prompt' }])
+})
+
 test('message replacement only writes message records', async () => {
   const store = createConversationStore({ rootPath: tempRoot, conversationId: 'replace-writes-messages' })
   await store.initialize()

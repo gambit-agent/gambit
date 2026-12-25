@@ -140,6 +140,9 @@ function toUserContent(message: UIMessage): UserContent {
   ];
 }
 
+/** Tells the model that a replayed runtime notice did not come from the user. */
+const RUNTIME_NOTICE_PREFIX = "[Gambit status notice, not written by the user]";
+
 export function toCoreMessages(messages: UIMessage[]): ModelMessage[] {
   const result: ModelMessage[] = [];
   // Providers require every tool result to be paired with a tool-call part on a
@@ -204,6 +207,10 @@ export function toCoreMessages(messages: UIMessage[]): ModelMessage[] {
     openAssistant = null;
     if (message.role === "user") {
       result.push({ role: "user", content: toUserContent(message) });
+    } else if (message.metadata?.runtimeNotice) {
+      // System messages are hoisted into the instructions, which would lose
+      // the point in time the failure happened and bust the prompt cache.
+      result.push({ role: "user", content: `${RUNTIME_NOTICE_PREFIX}\n${message.content}` });
     } else {
       result.push({ role: "system", content: message.content });
     }

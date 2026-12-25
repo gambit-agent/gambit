@@ -17,6 +17,8 @@ export interface UIMessage {
     /** Display-only reasoning text; excluded from content replayed to the model. */
     reasoningText?: string;
     memoryContext?: boolean;
+    /** Marks a visible system message reporting a failure the model must also know about. */
+    runtimeNotice?: boolean;
     attachments?: ImageAttachment[];
   };
 }

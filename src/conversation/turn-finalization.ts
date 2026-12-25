@@ -1,4 +1,5 @@
 import { maxAgentSteps } from '../config'
+import { generateId } from '../lib/id'
 import type { ConversationMessage } from './conversation-types'
 
 /**
@@ -13,6 +14,29 @@ export interface TurnFinalizationStore {
 }
 
 export type InFlightToolStatus = 'cancelled' | 'failed'
+
+/**
+ * Record a runtime failure in the transcript, visible to the user and replayed
+ * to the model on later turns. Notices are written to disk immediately because
+ * they can arrive at any time, including outside a turn; end-of-turn
+ * persistence must therefore skip them.
+ */
+export async function appendRuntimeNotice(
+  store: { pushMessage(message: ConversationMessage): Promise<void> },
+  content: string,
+): Promise<void> {
+  try {
+    await store.pushMessage({
+      id: generateId(),
+      role: 'system',
+      content,
+      timestamp: new Date().toISOString(),
+      metadata: { runtimeNotice: true },
+    })
+  } catch {
+    // Failing to persist a notice must never mask the failure it reports.
+  }
+}
 
 /** Mark this turn's in-flight ('started') tool messages as cancelled. */
 export function cancelInFlightToolMessages(
@@ -49,13 +73,16 @@ export function finalizeInFlightToolMessages(
   }
 }
 
-/** Note appended when the model stopped from output-token or step exhaustion. */
+/** Note appended when the model stopped early: output limit, lost connection, or step exhaustion. */
 export function buildTruncationNote(
   finishReason: string | undefined,
   stepCount: number,
 ): string | null {
   if (finishReason === 'length') {
     return '[Note: response truncated — the model hit its maximum output length.]'
+  }
+  if (finishReason === 'interrupted') {
+    return '[Note: response may be incomplete — the provider closed the connection before finishing.]'
   }
   // Only note the step limit when the run was actually cut short: a model
   // that finished cleanly ('stop') on exactly the last step was not truncated.

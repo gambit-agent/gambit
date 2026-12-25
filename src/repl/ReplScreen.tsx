@@ -26,6 +26,7 @@ import { ReplComposer, type TextareaKeyBinding } from './components/ReplComposer
 import { ReplFooter } from './components/ReplFooter'
 import { ReplHeader } from './components/ReplHeader'
 import { ReplNotices } from './components/ReplNotices'
+import { SessionZoom } from './components/SessionZoom'
 import {
   ReplOverlayManager,
   getReplOverlayFocus,
@@ -83,6 +84,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   const overlays = useReplOverlays({ runtime })
   const { isLight, activeThemeId } = useTheme()
   const scrollboxRef = useRef<ScrollBoxRenderable | null>(null)
+  const zoomScrollboxRef = useRef<ScrollBoxRenderable | null>(null)
   const planScrollboxRef = useRef<ScrollBoxRenderable | null>(null)
 
   const {
@@ -137,7 +139,8 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     [taskSnapshot.tasks, conversation.conversationId],
   )
 
-  const taskDrawer = useTaskDrawer({ sessionTasks, runtime, renderer })
+  const taskDrawer = useTaskDrawer({ sessionTasks, conversation, runtime, renderer })
+  const zoomed = taskDrawer.zoom !== null
   const mention = useMentionCompletion({ inputValue, setInputValue, textareaRef: composer.textareaRef })
   const nextPromptSuggestion = useNextPromptSuggestion({
     messages: conversation.messages,
@@ -154,6 +157,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   useReplKeyboard({
     runtime,
     scrollboxRef,
+    zoomScrollboxRef,
     planScrollboxRef,
     conversation,
     permissionSnapshot,
@@ -237,6 +241,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
 
   const composerInputActive =
     !sessionInitializing &&
+    !zoomed &&
     !modelPickerState.isOpen &&
     !sessionPickerState.isOpen &&
     !overlays.mcpOpen &&
@@ -369,7 +374,9 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     inputValue,
     textareaRef: composer.textareaRef,
     activeThemeId,
-    enabled: overlayFocus.mainInput,
+    // The drawer and the zoomed transcript are read-only views over the same
+    // session: a stray Enter must never submit the draft they are covering.
+    enabled: overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed,
     onInput: (value) => {
       const displayValue = interactive.handleInput(value)
       // Deleting an `[Image #N]` marker detaches the image it stood for.
@@ -479,8 +486,8 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         questionOpen={Boolean(questionSnapshot.activeRequest)}
         questionController={questionController}
         tasksOpen={taskDrawer.isOpen}
-        activeTasks={activeTasks}
-        recentTasks={recentTasks}
+        tasks={sessionTasks}
+        taskRows={taskDrawer.rows}
         selectedTaskIndex={taskDrawer.selectedIndex}
         goal={currentGoal}
         taskFilter={taskDrawer.filter}
@@ -531,7 +538,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         attachments={composer.attachments}
         onRemoveAttachment={(id) => composer.setAttachments((current) => current.filter((item) => item.id !== id))}
         textareaRef={composer.textareaRef}
-        focused={overlayFocus.mainInput && !taskDrawer.isOpen}
+        focused={overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed}
         keyBindings={textareaKeyBindings}
         onContentChange={handleTextareaContentChange}
         onSubmit={handleTextareaSubmit}
@@ -545,6 +552,15 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         shortModelDisplay={shortModelDisplay}
         activeTasks={activeTasks}
         goalActive={Boolean(currentGoal)}
+      />
+
+      <SessionZoom
+        target={taskDrawer.zoom}
+        showThinking={interactive.thinkingEnabled}
+        isLightTheme={isLight}
+        activeThemeId={activeThemeId}
+        scrollboxRef={zoomScrollboxRef}
+        onClipboardError={handleConversationClipboardError}
       />
     </box>
   )

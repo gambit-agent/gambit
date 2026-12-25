@@ -61,6 +61,7 @@ export function formatInteractiveHelp(
     'Available commands',
     '',
     'Tab or right-arrow accepts a suggested next prompt, or toggles thinking traces when none is shown. Ctrl+O expands tool calls.',
+    'Ctrl+B opens Activity; press Enter on an agent, goal, or swarm to zoom in, Ctrl+B to switch sessions, and Esc to return to Main.',
     '',
     'Built-ins:',
     ...builtInCommands.map(([command, description]) => `- ${command} - ${description}`),
