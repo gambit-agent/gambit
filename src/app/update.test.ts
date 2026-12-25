@@ -6,10 +6,18 @@ import {
   buildInstallerArgs,
   buildPowerShellInstallerArgs,
   buildWindowsUpdateScript,
+  isUpdateNeeded,
   parseUpdateArgs,
   patchInstallerScript,
   resolveWindowsPowerShell,
 } from './update'
+
+function stubFetch(json: unknown): void {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify(json), { status: 200 })) as unknown as typeof fetch
+}
+
+const realFetch = globalThis.fetch
 
 test('parses update defaults', () => {
   expect(parseUpdateArgs([])).toEqual({
@@ -183,5 +191,62 @@ test('buildWindowsUpdateScript does not leak JS template syntax', () => {
   for (const version of ['latest', 'stable', 'v1.2.3', '0.8.0']) {
     const script = buildWindowsUpdateScript(100, '/tmp/x', 'r/o', version, '', false)
     expect(script).not.toMatch(/\$\{[a-zA-Z]/)
+  }
+})
+
+test('isUpdateNeeded reports no update when the installed version matches latest', async () => {
+  stubFetch({ version: '0.16.5', platforms: {} })
+  try {
+    const result = await isUpdateNeeded('gambit-agent/gambit', 'latest', '0.16.5')
+    expect(result.needed).toBe(false)
+    expect(result.latestVersion).toBe('0.16.5')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('isUpdateNeeded ignores a leading v when comparing latest', async () => {
+  stubFetch({ version: '0.16.5', platforms: {} })
+  try {
+    const result = await isUpdateNeeded('gambit-agent/gambit', 'stable', 'v0.16.5')
+    expect(result.needed).toBe(false)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('isUpdateNeeded reports an update when the installed version is behind latest', async () => {
+  stubFetch({ version: '0.17.2', platforms: {} })
+  try {
+    const result = await isUpdateNeeded('gambit-agent/gambit', 'latest', '0.16.5')
+    expect(result.needed).toBe(true)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('isUpdateNeeded compares a specific version directly without fetching', async () => {
+  const fetches: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    fetches.push(String(input))
+    return new Response('{}', { status: 200 })
+  }) as unknown as typeof fetch
+  try {
+    expect((await isUpdateNeeded('r/o', 'v0.16.5', '0.16.5')).needed).toBe(false)
+    expect((await isUpdateNeeded('r/o', '0.17.0', '0.16.5')).needed).toBe(true)
+    expect(fetches).toEqual([])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('isUpdateNeeded throws when the latest manifest cannot be fetched', async () => {
+  globalThis.fetch = (async () => new Response('not found', { status: 404 })) as unknown as typeof fetch
+  try {
+    await expect(isUpdateNeeded('gambit-agent/gambit', 'latest', '0.16.5')).rejects.toThrow(
+      'failed to resolve latest version',
+    )
+  } finally {
+    globalThis.fetch = realFetch
   }
 })
