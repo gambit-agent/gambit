@@ -81,6 +81,31 @@ export function setSkillDirectoriesForTesting(options: {
   if (Object.prototype.hasOwnProperty.call(options, "user")) {
     userSkillDirsOverride = normalizeDirOverride(options.user);
   }
+  // The catalog was scanned from the previous directories; drop it so the next
+  // load rescans the new ones.
+  invalidateSkillsCache();
+}
+
+/** How long a scanned skill catalog is reused before the directories are rescanned. */
+export const SKILLS_CACHE_TTL_MS = 5_000;
+
+interface SkillsCacheEntry {
+  key: string;
+  skills: SkillDefinition[];
+  expiresAt: number;
+}
+
+let skillsCache: SkillsCacheEntry | null = null;
+let pendingSkillsScan: { key: string; promise: Promise<SkillDefinition[]> } | null = null;
+
+/** Drop the cached skill catalog so the next `loadSkills()` rescans the directories. */
+export function invalidateSkillsCache(): void {
+  skillsCache = null;
+  pendingSkillsScan = null;
+}
+
+function skillsCacheKey(): string {
+  return JSON.stringify([getProjectSkillDirs(), getUserSkillDirs()]);
 }
 
 function normalizeDirOverride(value: string | string[] | null | undefined): string[] | null {
@@ -94,6 +119,35 @@ function normalizeDirOverride(value: string | string[] | null | undefined): stri
 }
 
 export async function loadSkills(): Promise<SkillDefinition[]> {
+  const key = skillsCacheKey();
+  const cached = skillsCache;
+  if (cached && cached.key === key && cached.expiresAt > Date.now()) {
+    return [...cached.skills];
+  }
+
+  const pending = pendingSkillsScan;
+  if (pending && pending.key === key) {
+    return [...(await pending.promise)];
+  }
+
+  const promise = scanSkills();
+  pendingSkillsScan = { key, promise };
+  try {
+    const skills = await promise;
+    // An invalidation during the scan cleared `pendingSkillsScan`, so this
+    // started-before-invalidation result must not be published.
+    if (pendingSkillsScan?.promise === promise) {
+      skillsCache = { key, skills, expiresAt: Date.now() + SKILLS_CACHE_TTL_MS };
+    }
+    return [...skills];
+  } finally {
+    if (pendingSkillsScan?.promise === promise) {
+      pendingSkillsScan = null;
+    }
+  }
+}
+
+async function scanSkills(): Promise<SkillDefinition[]> {
   const [projectSkillGroups, userSkillGroups] = await Promise.all([
     Promise.all(getProjectSkillDirs().map((dir) => collectSkills(dir, "project"))),
     Promise.all(getUserSkillDirs().map((dir) => collectSkills(dir, "user"))),
