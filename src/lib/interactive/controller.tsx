@@ -82,6 +82,12 @@ export interface UseInteractiveControllerOptions {
   onBackgroundRequest?: (command: string) => boolean
   onToggleBackgroundTasks?: () => void
   /**
+   * Accepts an inline composer suggestion when one is showing. Returns true
+   * when the key was consumed (Tab or right-arrow), so Tab does not also
+   * toggle thinking and right-arrow does not move the cursor.
+   */
+  acceptSuggestion?: () => boolean
+  /**
    * Invoked synchronously whenever a submission is accepted (a run starts or
    * the value is queued as a follow-up). Used by the REPL to scroll the
    * conversation to the bottom on the user's own submission.
@@ -136,6 +142,7 @@ export function useInteractiveController({
   onRewind,
   onBackgroundRequest,
   onToggleBackgroundTasks,
+  acceptSuggestion,
   onSubmitted,
   keyboardEnabled = true,
   historyNavigationEnabled = true,
@@ -559,7 +566,15 @@ export function useInteractiveController({
           }
           return false
         }
+        case "accept-suggestion": {
+          // Decline when no suggestion is showing so the textarea still gets
+          // the arrow key for cursor movement.
+          return acceptSuggestion?.() === true
+        }
         case "toggle-thinking": {
+          if (acceptSuggestion?.()) {
+            return true
+          }
           const enabled = sessionRef.current.toggleThinking()
           setThinkingEnabled(enabled)
           return match.preventDefault ?? false
@@ -654,6 +669,7 @@ export function useInteractiveController({
       }
     },
     [
+      acceptSuggestion,
       collapsePastedText,
       enqueueFollowUp,
       getComposerCursor,

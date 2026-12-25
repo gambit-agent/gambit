@@ -16,6 +16,8 @@ export interface TextareaKeyBinding {
   meta?: boolean
 }
 
+const DEFAULT_PLACEHOLDER = 'Ask anything or @ tag files/folders'
+
 export function ReplComposer({
   inputValue,
   attachments,
@@ -25,6 +27,7 @@ export function ReplComposer({
   keyBindings,
   onContentChange,
   onSubmit,
+  suggestion,
   fileMention,
   slashCompletion,
 }: {
@@ -36,6 +39,8 @@ export function ReplComposer({
   keyBindings: TextareaKeyBinding[]
   onContentChange: () => void
   onSubmit: () => void
+  /** Predicted next prompt shown as ghost text while the composer is empty. */
+  suggestion?: string | null
   fileMention?: {
     isOpen: boolean
     query: string
@@ -117,13 +122,22 @@ export function ReplComposer({
               focusedBackgroundColor={theme.background}
               textColor={theme.userFg}
               placeholderColor={theme.statusFg}
-              placeholder="Ask anything or @ tag files/folders"
+              placeholder={suggestion ?? DEFAULT_PLACEHOLDER}
               cursorColor={theme.headerAccent}
               wrapMode="word"
               keyBindings={keyBindings}
             />
           </box>
         </box>
+        {suggestion && inputValue.length === 0 ? (
+          <box flexDirection="row" paddingLeft={2}>
+            <text
+              fg={theme.statusFg}
+              attributes={TextAttributes.DIM}
+              content="Tab or → to accept suggestion"
+            />
+          </box>
+        ) : null}
       </box>
     </box>
   )

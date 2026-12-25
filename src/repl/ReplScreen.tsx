@@ -35,6 +35,7 @@ import { useConversationAutoScroll } from './hooks/useConversationAutoScroll'
 import { useFollowUpDrain } from './hooks/useFollowUpDrain'
 import { useConnectProvider } from './hooks/useConnectProvider'
 import { useMentionCompletion } from './hooks/useMentionCompletion'
+import { useNextPromptSuggestion } from './hooks/useNextPromptSuggestion'
 import { usePlanApprovalPreview } from './hooks/usePlanApprovalPreview'
 import { useReplComposer } from './hooks/useReplComposer'
 import { useReplKeyboard } from './hooks/useReplKeyboard'
@@ -137,6 +138,17 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
 
   const taskDrawer = useTaskDrawer({ sessionTasks, runtime, renderer })
   const mention = useMentionCompletion({ inputValue, setInputValue, textareaRef: composer.textareaRef })
+  const nextPromptSuggestion = useNextPromptSuggestion({
+    messages: conversation.messages,
+    status: conversation.status,
+    error: conversation.error,
+    conversationId: conversation.conversationId,
+    modelId,
+    apiKey,
+    providerSlug,
+    inputValue,
+    setInputValue,
+  })
 
   useReplKeyboard({
     runtime,
@@ -287,6 +299,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       return true
     },
     onToggleBackgroundTasks: () => taskDrawer.toggleOpen(),
+    acceptSuggestion: nextPromptSuggestion.acceptSuggestion,
     onSubmitted: scrollToBottom,
     keyboardEnabled: composerInputActive && !taskDrawer.isOpen,
     historyNavigationEnabled: composerInputActive && !taskDrawer.isOpen && !mention.fileMention.isOpen && !mention.slashCompletion.isOpen,
@@ -506,6 +519,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         keyBindings={textareaKeyBindings}
         onContentChange={handleTextareaContentChange}
         onSubmit={handleTextareaSubmit}
+        suggestion={nextPromptSuggestion.suggestion}
         fileMention={mention.fileMention}
         slashCompletion={mention.slashCompletion}
       />
