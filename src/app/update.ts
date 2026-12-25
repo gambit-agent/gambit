@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import { getChildEnvObject, getEnvOr } from '../lib/env'
 import { output, type OutputWriter } from './output'
+import { appVersion } from './version'
 
 export interface UpdateOptions {
   version?: string
@@ -162,6 +163,52 @@ export function patchInstallerScript(
   }
 
   return installer.replace(oldLine, newBlock)
+}
+
+function normalizeVersion(version: string): string {
+  return version.trim().replace(/^v/i, '')
+}
+
+export interface VersionCheckResult {
+  needed: boolean
+  latestVersion?: string
+}
+
+function latestManifestUrl(repo: string): string {
+  return `https://github.com/${repo}/releases/latest/download/manifest.json`
+}
+
+/**
+ * Resolves the version the installer would target and compares it to the
+ * currently installed version. For `latest`/`stable` this fetches the (tiny)
+ * release manifest so we can skip the large binary download when already
+ * current. For a specific version we compare directly with no round-trip.
+ * Throws if the latest manifest cannot be resolved.
+ */
+export async function isUpdateNeeded(
+  repo: string,
+  versionLabel: string,
+  currentVersion: string,
+): Promise<VersionCheckResult> {
+  if (versionLabel !== 'latest' && versionLabel !== 'stable') {
+    return {
+      needed: normalizeVersion(versionLabel) !== normalizeVersion(currentVersion),
+      latestVersion: versionLabel,
+    }
+  }
+
+  const response = await fetch(latestManifestUrl(repo))
+  if (!response.ok) {
+    throw new Error(`failed to resolve latest version (${response.status} ${response.statusText})`)
+  }
+  const manifest = (await response.json()) as { version?: unknown }
+  if (typeof manifest.version !== 'string' || !manifest.version.trim()) {
+    throw new Error('latest release manifest is missing a version')
+  }
+  return {
+    needed: normalizeVersion(manifest.version) !== normalizeVersion(currentVersion),
+    latestVersion: manifest.version,
+  }
 }
 
 export function buildWindowsUpdateScript(
@@ -491,8 +538,23 @@ export async function runUpdate(args: string[], out: OutputWriter = output): Pro
 
   const installerUrl = resolveInstallerUrl()
   const installerArgs = buildInstallerArgs(options)
+  const repo = getEnvOr('GAMBIT_REPO', DEFAULT_REPO)
+  const versionLabel = options.version && options.version !== 'stable' ? options.version : 'latest'
 
   out.info(`Updating Gambit using ${installerUrl}`)
+
+  // Fast path: skip the (large) binary download entirely when the installed
+  // version already matches the requested target. Best-effort — if we cannot
+  // resolve the target version, fall through to the installer unchanged.
+  try {
+    const { needed } = await isUpdateNeeded(repo, versionLabel, appVersion)
+    if (!needed) {
+      out.info(`Gambit ${appVersion} is already up to date.`)
+      return 0
+    }
+  } catch {
+    // Ignore: fall through to the installer, which reports download errors.
+  }
 
   let tempDir: string | undefined
   try {
