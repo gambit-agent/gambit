@@ -55,9 +55,9 @@ test('omits timestamp footer for assistant thought blocks', () => {
   expect(shouldRenderMessageTimestamp(createMessage('assistant', 'Reasoning:\nInspect intent.\n\nDone.'))).toBe(false)
 })
 
-test('keeps timestamp footer for normal messages', () => {
+test('keeps timestamps on ordinary answers and omits them on user prompts', () => {
   expect(shouldRenderMessageTimestamp(createMessage('assistant', 'Done.'))).toBe(true)
-  expect(shouldRenderMessageTimestamp(createMessage('user', 'Please inspect this.'))).toBe(true)
+  expect(shouldRenderMessageTimestamp(createMessage('user', 'Please inspect this.'))).toBe(false)
 })
 
 test('groups adjacent explored tool messages in normal mode', () => {

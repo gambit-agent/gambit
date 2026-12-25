@@ -60,6 +60,8 @@ export function formatInteractiveHelp(
   return [
     'Available commands',
     '',
+    'Tab toggles thinking traces. Ctrl+O expands tool calls.',
+    '',
     'Built-ins:',
     ...builtInCommands.map(([command, description]) => `- ${command} - ${description}`),
     '',

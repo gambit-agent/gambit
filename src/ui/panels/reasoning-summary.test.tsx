@@ -15,7 +15,7 @@ async function renderSummary(summary: string, width = 92, reasoningTokens?: numb
     metadata: { reasoningText: summary, reasoningDurationMs: 2, reasoningTokens },
   }
   const view = await testRender(
-    <ConversationPanel messages={[message]} scrollboxRef={createRef<ScrollBoxRenderable>()} />,
+    <ConversationPanel showThinking messages={[message]} scrollboxRef={createRef<ScrollBoxRenderable>()} />,
     { width, height: 18 },
   )
   await act(async () => {

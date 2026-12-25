@@ -65,6 +65,7 @@ export interface HandleSubmitOptions {
 }
 
 export interface UseInteractiveControllerOptions {
+  initialThinkingEnabled?: boolean
   inputValue: string
   setInputValue: Dispatch<SetStateAction<string>>
   attachments?: ImageAttachment[]
@@ -119,6 +120,7 @@ export interface UseInteractiveControllerResult {
 }
 
 export function useInteractiveController({
+  initialThinkingEnabled = false,
   inputValue,
   setInputValue,
   attachments = [],
@@ -143,7 +145,7 @@ export function useInteractiveController({
   // Lazy init so the session is only constructed once, not on every render.
   const lazySessionRef = useRef<InteractiveSession | null>(null)
   if (lazySessionRef.current === null) {
-    lazySessionRef.current = new InteractiveSession()
+    lazySessionRef.current = new InteractiveSession(initialThinkingEnabled)
   }
   const sessionRef = lazySessionRef as MutableRefObject<InteractiveSession>
   const historyRef = useRef<InteractiveHistory | null>(null)

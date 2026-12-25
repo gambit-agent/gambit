@@ -75,7 +75,9 @@ export interface BackgroundTaskRuntimeServices {
 export interface AppRuntime
   extends ConversationRuntimeServices,
     ToolRuntimeServices,
-    BackgroundTaskRuntimeServices {}
+    BackgroundTaskRuntimeServices {
+  showThinking: boolean
+}
 
 export interface BootstrapAppRuntimeOptions {
   deferConversationInitialization?: boolean
@@ -202,6 +204,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   })
 
   return {
+    showThinking: userConfig?.showThinking ?? false,
     baseSystemPrompt,
     systemMessage,
     conversationStore,

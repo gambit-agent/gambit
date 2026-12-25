@@ -81,7 +81,7 @@ function formatTextStats(value: unknown): string | null {
   return `${charsLabel} · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`
 }
 
-function extractReadContent(value: unknown): string | null {
+export function extractReadContent(value: unknown): string | null {
   const text = extractTextOutput(value)
   if (!text) {
     return null
@@ -121,7 +121,7 @@ function firstUsefulLine(value: unknown): string | null {
   return null
 }
 
-function extractTextOutput(value: unknown): string | null {
+export function extractTextOutput(value: unknown): string | null {
   if (typeof value === 'string') {
     return value
   }
@@ -143,8 +143,17 @@ function extractTextOutput(value: unknown): string | null {
   return null
 }
 
-function parseShellOutput(value: unknown): { exitCode?: number; stdout?: string; stderr?: string } {
-  const text = extractTextOutput(value)
+export function parseShellOutput(value: unknown): { exitCode?: number; stdout?: string; stderr?: string } {
+  const record = asRecord(value)
+  if (record && ('stdout' in record || 'stderr' in record || 'exitCode' in record || 'exit_code' in record)) {
+    const code = record.exitCode ?? record.exit_code
+    return {
+      exitCode: typeof code === 'number' ? code : undefined,
+      stdout: typeof record.stdout === 'string' ? record.stdout.trimEnd() : undefined,
+      stderr: typeof record.stderr === 'string' ? record.stderr.trimEnd() : undefined,
+    }
+  }
+  const text = extractTextOutput(value)?.replaceAll('\r\n', '\n')
   if (!text) {
     return {}
   }
@@ -155,8 +164,8 @@ function parseShellOutput(value: unknown): { exitCode?: number; stdout?: string;
 
   return {
     exitCode: exitMatch ? Number.parseInt(exitMatch[1] ?? '', 10) : undefined,
-    stdout: stdoutMatch?.[1]?.trim(),
-    stderr: stderrMatch?.[1]?.trim(),
+    stdout: stdoutMatch?.[1]?.trimEnd(),
+    stderr: stderrMatch?.[1]?.trimEnd(),
   }
 }
 

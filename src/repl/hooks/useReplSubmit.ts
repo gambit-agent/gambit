@@ -52,7 +52,6 @@ export function useReplSubmit({
   apiKey,
   reasoningEffort,
   providerSlug,
-  thinkingEnabled,
   clearComposer,
   openModelPicker,
   openSessionPicker,
@@ -70,7 +69,6 @@ export function useReplSubmit({
   apiKey: string
   reasoningEffort: ReasoningEffort | null
   providerSlug: string | null
-  thinkingEnabled: boolean
   clearComposer: () => void
   openModelPicker: (query?: string) => void
   openSessionPicker: (query?: string) => void
@@ -152,14 +150,15 @@ export function useReplSubmit({
           modelId: runConfig.modelId,
           reasoningEffort,
           providerSlug,
-          showReasoning: thinkingEnabled,
+          // Keep provider summaries available for live Tab toggles and activity counts.
+          showReasoning: true,
           signal,
         })
       } catch {
         // Error already surfaced via conversationStore.setError by the runner.
       }
     },
-    [conversation.initialized, getRunConfig, providerSlug, reasoningEffort, runtime, thinkingEnabled],
+    [conversation.initialized, getRunConfig, providerSlug, reasoningEffort, runtime],
   )
 
   const handleGoalCommand = useCallback(
@@ -224,7 +223,7 @@ export function useReplSubmit({
           modelId: runConfig.modelId,
           reasoningEffort,
           providerSlug,
-          showReasoning: thinkingEnabled,
+          showReasoning: true,
           signal: goalSignal,
         })
       } catch {
@@ -232,7 +231,7 @@ export function useReplSubmit({
       }
       return true
     },
-    [getRunConfig, providerSlug, reasoningEffort, runtime, thinkingEnabled],
+    [getRunConfig, providerSlug, reasoningEffort, runtime],
   )
 
   return useCallback(
@@ -554,7 +553,7 @@ export function useReplSubmit({
             modelId: runConfig.modelId,
             reasoningEffort,
             providerSlug,
-            showReasoning: thinkingEnabled,
+            showReasoning: true,
             signal,
           })
         } catch {
@@ -582,7 +581,6 @@ export function useReplSubmit({
       openThemesPicker,
       openConnectPicker,
       startFreshConversation,
-      thinkingEnabled,
     ],
   )
 }

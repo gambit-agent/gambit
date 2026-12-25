@@ -19,6 +19,7 @@ export interface UserConfigProviderCredential {
 export interface UserConfig {
   maxDepth: number | null
   theme: string | null
+  showThinking: boolean
   providers: Record<string, UserConfigProviderCredential>
 }
 
@@ -27,7 +28,7 @@ export function getUserConfigPath(home: string = homedir()): string {
 }
 
 function emptyUserConfig(): UserConfig {
-  return { maxDepth: null, theme: null, providers: {} }
+  return { maxDepth: null, theme: null, showThinking: false, providers: {} }
 }
 
 function parseProviderCredential(value: unknown): UserConfigProviderCredential | null {
@@ -84,6 +85,7 @@ function parseUserConfig(value: unknown): UserConfig {
     theme: typeof value.theme === 'string' && value.theme.trim()
       ? value.theme.trim()
       : null,
+    showThinking: (value.showThinking ?? value.show_thinking) === true,
     providers: parseProviders(value.providers),
   }
 }
