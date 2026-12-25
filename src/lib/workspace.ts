@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { workspaceRoot } from "../config";
+import { isSessionPlanFile } from "../plans/plan-store";
 import { getSkillDirectories } from "./skills";
 
 export interface ResolvedReadablePath {
@@ -90,6 +91,13 @@ export function resolveReadablePath(targetPath: string): ResolvedReadablePath {
     return {
       absolutePath: resolved,
       displayPath: relativeWorkspacePath(resolved),
+    }
+  }
+
+  if (isSessionPlanFile(resolved)) {
+    return {
+      absolutePath: resolved,
+      displayPath: resolved,
     }
   }
 

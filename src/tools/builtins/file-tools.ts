@@ -1,11 +1,12 @@
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
-import { MAX_FILE_CHARS } from '../../config'
+import { MAX_FILE_CHARS, workspaceRoot } from '../../config'
 import { createUnifiedDiff } from '../../lib/change-diff'
 import { applyUnifiedDiff, sanitizePatchTargets, splitUnifiedDiffByFile } from '../../lib/diff'
 import { truncate } from '../../lib/text'
 import { relativeWorkspacePath, resolveReadablePath, resolveWorkspacePath } from '../../lib/workspace'
+import { isSessionPlanFile } from '../../plans/plan-store'
 import type { AnyToolDefinition, ToolDefinition } from '../tool-types'
 import {
   editFileSchema,
@@ -144,6 +145,14 @@ function replaceExact(content: string, oldString: string, newString: string, rep
   return `${content.slice(0, first)}${newString}${content.slice(first + oldString.length)}`
 }
 
+function resolveWritePath(targetPath: string): string {
+  const candidate = path.resolve(workspaceRoot, targetPath)
+  if (isSessionPlanFile(candidate)) {
+    return candidate
+  }
+  return resolveWorkspacePath(targetPath)
+}
+
 export function createFileTools(): AnyToolDefinition[] {
   const readFileTool: ToolDefinition<typeof readFileSchema, string> = {
     id: 'readFile',
@@ -240,7 +249,7 @@ export function createFileTools(): AnyToolDefinition[] {
         throw new Error('Parameter "content" must be a string.')
       }
 
-      const resolvedPath = resolveWorkspacePath(normalizedPath)
+      const resolvedPath = resolveWritePath(normalizedPath)
       const relativePath = relativeWorkspacePath(resolvedPath)
       const file = Bun.file(resolvedPath)
       const exists = await file.exists()
@@ -291,7 +300,7 @@ export function createFileTools(): AnyToolDefinition[] {
         throw new Error('Parameters "oldString" and "newString" must be strings.')
       }
 
-      const resolvedPath = resolveWorkspacePath(normalizedPath)
+      const resolvedPath = resolveWritePath(normalizedPath)
       const relativePath = relativeWorkspacePath(resolvedPath)
       const file = Bun.file(resolvedPath)
       if (!(await file.exists())) {
@@ -349,7 +358,7 @@ export function createFileTools(): AnyToolDefinition[] {
       }
 
       const trimmedTarget = targetPath?.trim()
-      const explicitTarget = trimmedTarget ? relativeWorkspacePath(resolveWorkspacePath(trimmedTarget)) : null
+      const explicitTarget = trimmedTarget ? relativeWorkspacePath(resolveWritePath(trimmedTarget)) : null
       const perFilePatches = splitUnifiedDiffByFile(normalizedPatch)
 
       if (perFilePatches.length === 0) {
@@ -357,7 +366,7 @@ export function createFileTools(): AnyToolDefinition[] {
           throw new Error('Unable to determine patch target. Provide a path parameter.')
         }
 
-        const resolvedPath = resolveWorkspacePath(explicitTarget)
+        const resolvedPath = resolveWritePath(explicitTarget)
         const relativePath = relativeWorkspacePath(resolvedPath)
         sanitizePatchTargets(normalizedPatch, relativePath)
 
@@ -389,8 +398,8 @@ export function createFileTools(): AnyToolDefinition[] {
 
       for (const filePatch of perFilePatches) {
         const { patchText, oldPath, newPath } = filePatch
-        const resolvedOld = oldPath ? resolveWorkspacePath(oldPath) : null
-        const resolvedNew = newPath ? resolveWorkspacePath(newPath) : null
+        const resolvedOld = oldPath ? resolveWritePath(oldPath) : null
+        const resolvedNew = newPath ? resolveWritePath(newPath) : null
         const relativeOld = resolvedOld ? relativeWorkspacePath(resolvedOld) : null
         const relativeNew = resolvedNew ? relativeWorkspacePath(resolvedNew) : null
         const allowedTargets = [relativeOld, relativeNew].filter((value): value is string => Boolean(value))
