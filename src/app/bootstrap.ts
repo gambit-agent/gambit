@@ -1,12 +1,13 @@
 import type { ToolSet } from 'ai'
 
+import { reportWarning } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
 import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { SteeringBridge } from '../conversation/steering'
 import { appendRuntimeNotice } from '../conversation/turn-finalization'
-import { resolveMaxDelegationDepth, workspaceRoot } from '../config'
+import { resolveMaxDelegationDepth, setWorkspaceRoot, workspaceRoot } from '../config'
 import { AgentRunner } from '../agents/agent-runner'
 import { agentToolIds } from '../agents/agent-tool-policy'
 import { MemoryStore } from '../memory/memory-store'
@@ -107,7 +108,13 @@ function extractShellTaskId(output: string): string | null {
  * and return an `AppRuntime` ready for the TUI to consume.
  */
 export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = {}): Promise<AppRuntime> {
-  const runtimeRoot = options.rootPath ?? workspaceRoot
+  // `config.workspaceRoot` is the single source of truth for the workspace;
+  // path helpers and tools read it directly. Bind it here so an explicit root
+  // cannot leave the runtime and its tools looking at different directories.
+  if (options.rootPath) {
+    setWorkspaceRoot(options.rootPath)
+  }
+  const runtimeRoot = workspaceRoot
   try {
     await migrateProjectGambitData(runtimeRoot)
   } catch {
@@ -126,7 +133,13 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   const permissionEngine = new PermissionEngine(options.permissionRequestHandler)
   const questionEngine = new QuestionEngine()
   const taskRuntime = new TaskRuntime()
-  const hookManager = await HookManager.load()
+  const hookManager = await HookManager.load({
+    root: runtimeRoot,
+    // A plugin may be the user's guard rail (e.g. blocking reads of .env), so
+    // running without it must never be silent.
+    onPluginError: ({ filePath, error }) =>
+      reportWarning(`Plugin ${filePath} failed to load and its hooks are NOT active: ${error}`),
+  })
   const shellTaskRunner = new ShellTaskRunner(taskRuntime)
   const agentRunner = new AgentRunner()
 

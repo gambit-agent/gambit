@@ -1,9 +1,10 @@
-import { homedir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { workspaceRoot } from '../config'
+import { describeError } from '../lib/diagnostics'
 import { collectFiles } from '../lib/file-scanner'
+import { getUserGambitDirectory } from '../session/user-data-paths'
 
 export type GambitHookEvent = {
   type: string
@@ -27,14 +28,23 @@ export interface GambitHookMap {
     input: { command: string; sessionID?: string; arguments: string },
     output: { content: string },
   ) => Promise<void> | void
+  /**
+   * Runs once the command's model turn has ended, including when it failed or
+   * was interrupted (`content` is then undefined). Observation only.
+   */
   'command.execute.after'?: (
     input: { command: string; sessionID?: string; arguments: string },
     output: { content?: string },
   ) => Promise<void> | void
+  /** Runs before validation and permission checks; throw to block the call. */
   'tool.execute.before'?: (
     input: { tool: string; sessionID?: string; callID: string },
     output: { args: unknown },
   ) => Promise<void> | void
+  /**
+   * Runs once per call. For a failed call `output.output` is undefined,
+   * `output.metadata` is `{ status: 'failed', error }`, and changes are ignored.
+   */
   'tool.execute.after'?: (
     input: { tool: string; sessionID?: string; callID: string; args: unknown },
     output: { output: unknown; summary?: string; metadata?: Record<string, unknown> },
@@ -55,7 +65,8 @@ export interface PluginLoadFailure {
 
 export interface HookManagerOptions {
   root?: string
-  userHome?: string
+  /** User-level Gambit directory holding `plugins/`. */
+  userDirectory?: string
   pluginDirectories?: string[]
   importSuffix?: string
   onPluginError?: (failure: PluginLoadFailure) => void
@@ -78,11 +89,11 @@ export class HookManager {
 
   static async load(options: HookManagerOptions = {}): Promise<HookManager> {
     const root = options.root ?? workspaceRoot
-    const userHome = options.userHome ?? homedir()
+    const userDirectory = options.userDirectory ?? getUserGambitDirectory()
     const directories = options.pluginDirectories ?? [
       path.join(root, '.gambit', 'plugins'),
       path.join(root, '.opencode', 'plugins'),
-      path.join(userHome, '.gambit', 'plugins'),
+      path.join(userDirectory, 'plugins'),
     ]
 
     const plugins: LoadedGambitPlugin[] = []
@@ -90,7 +101,7 @@ export class HookManager {
     const recordFailure = (filePath: string, error: unknown): void => {
       const failure: PluginLoadFailure = {
         filePath,
-        error: error instanceof Error ? error.message : String(error),
+        error: describeError(error),
       }
       failures.push(failure)
       try {
@@ -149,15 +160,13 @@ export class HookManager {
     return output.content
   }
 
-  async runCommandAfter(input: { command: string; sessionID?: string; arguments: string; content?: string }): Promise<string | undefined> {
-    const output = { content: input.content }
+  async runCommandAfter(input: { command: string; sessionID?: string; arguments: string; content?: string }): Promise<void> {
     for (const plugin of this.plugins) {
       await plugin.hooks['command.execute.after']?.(
         { command: input.command, sessionID: input.sessionID, arguments: input.arguments },
-        output,
+        { content: input.content },
       )
     }
-    return output.content
   }
 
   async runToolBefore(input: { tool: string; sessionID?: string; callID: string; args: unknown }): Promise<unknown> {

@@ -1,0 +1,344 @@
+import { prepareSwarmInput } from '../agents/swarm'
+import type { RunConversationTurnOptions } from '../conversation/conversation-runner'
+import type { ConversationMessage, ConversationTurnRecord, SessionRunTag } from '../conversation/conversation-types'
+import {
+  buildGoalRunPrompt,
+  clearConversationGoal,
+  getConversationGoal,
+  parseGoalCommand,
+  setConversationGoal,
+} from '../conversation/goal'
+import { describeError, reportWarning } from '../lib/diagnostics'
+import { generateId } from '../lib/id'
+import type { ImageAttachment } from '../lib/image-attachments'
+import { executePromptTemplate } from '../lib/promptTemplates'
+import { formatSlashCommandMessage } from '../lib/slash-command-format'
+import {
+  executeSlashCommand,
+  loadSlashCommands,
+  SlashCommandNotFoundError,
+  type SlashCommandExecution,
+} from '../lib/slashCommands'
+import { activateSkill } from '../lib/skills'
+import { expandFileMentions } from '../repl/file-mentions'
+import { formatUnknownSlashCommandMessage } from '../repl/help'
+import { routeInput } from '../repl/input-router'
+import {
+  clearWorkflowMessages,
+  findLatestWorkflowScript,
+  formatWorkflowCommandHelp,
+  parseWorkflowCommand,
+} from '../workflows/workflow-command'
+import { buildWorkflowEditPrompt, buildWorkflowRunPrompt } from '../workflows/workflow-prompt'
+import type { AppRuntime } from './bootstrap'
+
+/** Tools that wait for an answer only the interactive TUI can collect. */
+export const INTERACTIVE_ONLY_TOOL_IDS = ['askUserQuestion'] as const
+
+export interface PreparedRunInput {
+  kind: 'run'
+  prompt: string
+  hiddenContext?: string
+  swarm?: boolean
+  sessionRun?: SessionRunTag
+  /** Set when the prompt came from a custom slash command. */
+  command?: { command: string; arguments: string }
+}
+
+export interface PreparedLocalInput {
+  kind: 'local'
+  output: string
+  isError?: boolean
+  /**
+   * How an interactive front end should show `output`. By default errors are a
+   * dismissible notice and everything else joins the transcript.
+   * - `recorded`: already in the transcript, show nothing more.
+   * - `transcript`: belongs in the transcript even though it is an error.
+   */
+  delivery?: 'recorded' | 'transcript'
+}
+
+export type PreparedTurnInput = PreparedRunInput | PreparedLocalInput
+
+/**
+ * Turn submitted text into either a finished local result or a turn to run.
+ * Shared by the TUI, headless mode and ACP so a command behaves identically in
+ * all of them; each front end only handles commands it owns (pickers, panels).
+ */
+export async function prepareTurnInput(
+  runtime: AppRuntime,
+  input: string,
+  model: { modelId?: string; apiKey?: string } = {},
+): Promise<PreparedTurnInput> {
+  const routed = routeInput(input)
+
+  if (routed.kind === 'prompt' || ('channel' in routed && routed.channel === 'template')) {
+    const expansion = await expandFileMentions(input)
+    if (expansion.files.length > 0) {
+      return { kind: 'run', prompt: expansion.content }
+    }
+  }
+
+  if (routed.kind === 'prompt') {
+    return routed.value
+      ? { kind: 'run', prompt: routed.value }
+      : { kind: 'local', output: '' }
+  }
+
+  if (routed.channel === 'shell') {
+    if (!routed.argument) {
+      return { kind: 'local', output: 'Usage: !<command>', isError: true }
+    }
+    await pushConversationMessage(runtime, 'user', routed.raw)
+    const result = await runtime.runShellCommand(routed.argument, { background: false })
+    await pushConversationMessage(runtime, 'assistant', result.output)
+    return { kind: 'local', output: result.output, delivery: 'recorded' }
+  }
+
+  if (routed.channel === 'memory') {
+    if (!routed.argument) {
+      return { kind: 'local', output: 'Usage: # <memory entry>', isError: true }
+    }
+    await pushConversationMessage(runtime, 'user', routed.raw)
+    const confirmation = await runtime.saveMemoryEntry(routed.argument)
+    await pushConversationMessage(runtime, 'system', confirmation)
+    return { kind: 'local', output: confirmation, delivery: 'recorded' }
+  }
+
+  if (routed.kind === 'local-ui') {
+    return {
+      kind: 'local',
+      output: `/${routed.name} is only available in the interactive TUI.`,
+      isError: true,
+    }
+  }
+
+  if (routed.channel === 'template') {
+    const execution = await executePromptTemplate(routed.name, routed.argument)
+    if (!execution) {
+      return { kind: 'local', output: `Unknown prompt template: @${routed.name}`, isError: true }
+    }
+    return { kind: 'run', prompt: execution.content }
+  }
+
+  if (routed.channel !== 'slash') {
+    return { kind: 'run', prompt: input.trim() }
+  }
+
+  if (routed.name === 'clear' || routed.name === 'reset') {
+    await runtime.resetConversation()
+    return { kind: 'local', output: 'Started a new conversation.' }
+  }
+
+  if (routed.name === 'compact') {
+    const result = await runtime.conversationRunner.compact(model)
+    return {
+      kind: 'local',
+      output: result.compacted
+        ? `Compacted conversation: ${result.summarizedCount} older messages summarized.`
+        : 'No compaction needed; context is within limits.',
+    }
+  }
+
+  if (routed.name === 'fork') {
+    const result = await runtime.forkConversation(routed.argument || undefined)
+    return {
+      kind: 'local',
+      output: `Forked conversation -> ${result.conversationId.slice(0, 8)} (${result.messageCount} messages copied).`,
+    }
+  }
+
+  if (routed.name === 'tree') {
+    const tree = await runtime.getConversationTree()
+    return { kind: 'local', output: `Conversation tree:\n\n${tree}` }
+  }
+
+  if (routed.name === 'goal') {
+    return prepareGoalInput(runtime, routed.argument)
+  }
+
+  if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
+
+  if (routed.name === 'workflow') {
+    return prepareWorkflowInput(runtime, routed.argument)
+  }
+
+  if (routed.name === 'skill') {
+    const [skillName = '', ...taskParts] = routed.argument.split(/\s+/)
+    const task = taskParts.join(' ').trim()
+    if (!skillName) {
+      return { kind: 'local', output: 'Usage: /skill <name> [prompt]', isError: true }
+    }
+    const activation = await activateSkill(skillName)
+    const prompt = [
+      `Use the installed skill "${activation.name}" for this task.`,
+      '',
+      task ? `User task: ${task}` : 'Acknowledge that the skill is ready to use.',
+    ].join('\n')
+    return { kind: 'run', prompt, hiddenContext: activation.content }
+  }
+
+  let execution: SlashCommandExecution
+  try {
+    execution = await executeSlashCommand(routed.name, routed.argument, {
+      allowDisabledModelInvocation: true,
+    })
+  } catch (error) {
+    return {
+      kind: 'local',
+      output: error instanceof SlashCommandNotFoundError
+        ? formatUnknownSlashCommandMessage(routed.name, await loadSlashCommands())
+        : `Could not run /${routed.name}: ${describeError(error)}`,
+      isError: true,
+      delivery: 'transcript',
+    }
+  }
+
+  const sessionID = runtime.conversationStore.getSnapshot().conversationId
+  const command = { command: execution.command, arguments: execution.arguments }
+  const prompt = await runtime.hookManager.runCommandBefore({
+    ...command,
+    sessionID,
+    content: formatSlashCommandMessage(execution),
+  })
+  await runtime.hookManager.emit({ type: 'command.executed', sessionID, data: command })
+  return { kind: 'run', prompt, command }
+}
+
+async function prepareGoalInput(
+  runtime: AppRuntime,
+  argument: string,
+): Promise<PreparedTurnInput> {
+  const command = parseGoalCommand(argument)
+  const currentMessages = runtime.conversationStore.getSnapshot().messages
+
+  if (command.action === 'show') {
+    const goal = getConversationGoal(currentMessages)
+    return { kind: 'local', output: goal ? `Current goal: ${goal}` : 'No goal is set. Use /goal <goal> to set one.' }
+  }
+
+  if (command.action === 'clear') {
+    await runtime.conversationStore.replaceMessages(clearConversationGoal(currentMessages))
+    return { kind: 'local', output: 'Cleared the conversation goal.' }
+  }
+
+  if (command.action === 'set') {
+    if (!command.goal) {
+      return { kind: 'local', output: 'Usage: /goal set <goal>', isError: true }
+    }
+    await runtime.conversationStore.replaceMessages(setConversationGoal(currentMessages, command.goal))
+    const goal = getConversationGoal(runtime.conversationStore.getSnapshot().messages) ?? command.goal
+    return { kind: 'local', output: `Goal saved: ${goal}` }
+  }
+
+  const goal = command.goal ?? getConversationGoal(currentMessages)
+  if (!goal) {
+    return { kind: 'local', output: 'No goal is set. Use /goal run <goal> or /goal <goal> first.', isError: true }
+  }
+
+  await runtime.conversationStore.replaceMessages(setConversationGoal(currentMessages, goal))
+  return { kind: 'run', prompt: buildGoalRunPrompt(goal), sessionRun: { kind: 'goal', title: goal } }
+}
+
+async function prepareWorkflowInput(
+  runtime: AppRuntime,
+  argument: string,
+): Promise<PreparedTurnInput> {
+  const command = parseWorkflowCommand(argument)
+
+  if (command.action === 'help') {
+    return { kind: 'local', output: formatWorkflowCommandHelp() }
+  }
+
+  if (command.action === 'clear') {
+    const result = clearWorkflowMessages(runtime.conversationStore.getSnapshot().messages)
+    if (result.removedCount === 0) {
+      return { kind: 'local', output: 'No workflow result messages found in this conversation.' }
+    }
+    await runtime.conversationStore.replaceMessages(result.messages)
+    return {
+      kind: 'local',
+      output: `Cleared ${result.removedCount} workflow result message${result.removedCount === 1 ? '' : 's'}.`,
+    }
+  }
+
+  if (command.action === 'stop') {
+    return { kind: 'local', output: 'Active workflows run inside the current generation. Press Ctrl+C to abort the active workflow or model run.' }
+  }
+
+  if (command.action === 'edit') {
+    if (!command.change) {
+      return { kind: 'local', output: 'Usage: /workflow edit <change>', isError: true }
+    }
+    const previousScript = findLatestWorkflowScript(runtime.conversationStore.getSnapshot().messages)
+    if (!previousScript) {
+      return { kind: 'local', output: 'No previous workflow script found to edit.', isError: true }
+    }
+    return { kind: 'run', prompt: buildWorkflowEditPrompt(previousScript, command.change) }
+  }
+
+  if (!command.task) {
+    return { kind: 'local', output: 'Usage: /workflow <task>', isError: true }
+  }
+  return { kind: 'run', prompt: buildWorkflowRunPrompt(command.task) }
+}
+
+async function pushConversationMessage(
+  runtime: AppRuntime,
+  role: 'assistant' | 'system' | 'user',
+  content: string,
+  extra: Pick<ConversationMessage, 'hidden' | 'metadata'> = {},
+): Promise<void> {
+  await runtime.conversationStore.pushMessage({
+    id: generateId(),
+    role,
+    content,
+    ...extra,
+    timestamp: new Date().toISOString(),
+  })
+}
+
+/** Record a prepared input in the conversation and run the model turn for it. */
+export async function runPreparedTurn(
+  runtime: AppRuntime,
+  input: PreparedRunInput,
+  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm'> & { attachments?: ImageAttachment[] },
+): Promise<ConversationTurnRecord> {
+  const { attachments, ...turnOptions } = options
+
+  if (input.hiddenContext?.trim()) {
+    // Hidden user-role message (not system): system messages are hoisted into
+    // the instructions, which busts the provider prompt cache.
+    await pushConversationMessage(runtime, 'user', input.hiddenContext, { hidden: true })
+  }
+
+  await pushConversationMessage(runtime, 'user', input.prompt, {
+    metadata: attachments?.length || input.sessionRun
+      ? { attachments: attachments?.length ? attachments : undefined, sessionRun: input.sessionRun }
+      : undefined,
+  })
+
+  let turn: ConversationTurnRecord | undefined
+  try {
+    turn = await runtime.conversationRunner.runTurn({
+      ...turnOptions,
+      userInput: input.prompt,
+      swarm: input.swarm,
+    })
+    return turn
+  } finally {
+    if (input.command) {
+      // Fires however the turn ended so plugins can release what
+      // `command.execute.before` set up. Observation only: the turn is over.
+      try {
+        await runtime.hookManager.runCommandAfter({
+          ...input.command,
+          sessionID: runtime.conversationStore.getSnapshot().conversationId,
+          content: turn?.assistantOutput,
+        })
+      } catch (error) {
+        reportWarning('A command.execute.after hook failed:', error)
+      }
+    }
+  }
+}

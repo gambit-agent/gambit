@@ -6,6 +6,7 @@ import {
   projectDocMaxBytes,
   workspaceRoot,
 } from "../config";
+import { reportWarning } from "./diagnostics";
 
 export const DEFAULT_PROJECT_DOC_FILENAME = "AGENTS.md";
 export const PROJECT_DOC_SEPARATOR = "\n\n--- project-doc ---\n\n";
@@ -120,7 +121,7 @@ export async function readProjectDocs(
       remaining = Math.max(0, remaining - bytesRead);
 
       if (size > bytesRead) {
-        console.warn(
+        reportWarning(
           `Project doc ${docPath} exceeds remaining budget (${previousRemaining} bytes) - truncating.`,
         );
       }

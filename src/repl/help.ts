@@ -1,22 +1,8 @@
 import type { SlashCommandDefinition } from '../lib/slashCommands'
 import type { SkillDefinition } from '../lib/skills'
+import { builtInSlashCommands } from './slash-completions'
 
-const builtInCommands = [
-  ['/help', 'Show this help message.'],
-  ['/clear', 'Start a fresh conversation.'],
-  ['/goal [set|run|clear] <goal>', 'Manage or run the conversation goal.'],
-  ['/swarm <issue>', 'Investigate with three parallel explorers, then integrate and verify.'],
-  ['/workflow [help|clear|stop|edit] <task>', 'Create, revise, clear, or stop guidance for dynamic workflows.'],
-  ['/model [query]', 'Open the model picker.'],
-  ['/connect [provider]', 'Connect OpenRouter, OpenAI, ChatGPT Plus/Pro, Anthropic, LM Studio, or Z.AI.'],
-  ['/resume [query]', 'Open saved conversations.'],
-  ['/skill <name> [prompt]', 'Trigger an installed skill for a task.'],
-  ['/reset', 'Start a fresh conversation.'],
-  ['/mcp', 'Open MCP server management.'],
-  ['/compact', 'Compact the current conversation.'],
-  ['/themes', 'Open the color theme picker.'],
-  ['/fork [title]', 'Fork the current conversation.'],
-  ['/tree', 'Show the conversation tree.'],
+const composerShortcuts = [
   ['!<command>', 'Run a shell command.'],
   ['# <memory entry>', 'Save a memory entry.'],
   ['@template [args]', 'Run a prompt template.'],
@@ -64,7 +50,9 @@ export function formatInteractiveHelp(
     'Ctrl+B opens Activity; press Enter on an agent, goal, or swarm to zoom in, Ctrl+B to switch sessions, and Esc to return to Main.',
     '',
     'Built-ins:',
-    ...builtInCommands.map(([command, description]) => `- ${command} - ${description}`),
+    ...builtInSlashCommands.map(({ name, argumentHint, description }) =>
+      `- /${name}${argumentHint ? ` ${argumentHint}` : ''} - ${description}`),
+    ...composerShortcuts.map(([command, description]) => `- ${command} - ${description}`),
     '',
     'Custom slash commands:',
     customSection,
@@ -81,24 +69,7 @@ export function formatUnknownSlashCommandMessage(
 ): string {
   const normalizedName = name.replace(/^\//, '').trim()
   const customNames = commands.map((command) => `/${command.id}`)
-  const suggestions = [
-    '/help',
-    '/clear',
-    '/themes',
-    '/goal',
-    '/swarm',
-    '/workflow',
-    '/model',
-    '/connect',
-    '/resume',
-    '/skill',
-    '/reset',
-    '/mcp',
-    '/compact',
-    '/fork',
-    '/tree',
-    ...customNames,
-  ]
+  const suggestions = [...builtInSlashCommands.map((command) => `/${command.name}`), ...customNames]
   const uniqueSuggestions = [...new Set(suggestions)].slice(0, 12)
 
   return [

@@ -157,7 +157,7 @@ test('unknown fields survive a load and save round-trip', () => {
 })
 
 test('invalid JSON falls back to an empty server list', () => {
-  const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+  const warnSpy = spyOn(process, 'emitWarning').mockImplementation(() => {})
   try {
     writeFileSync(defaultConfigPath, '{ this is not json', 'utf-8')
 

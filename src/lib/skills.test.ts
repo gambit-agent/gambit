@@ -231,3 +231,15 @@ test("changing the skill directories invalidates the cache", async () => {
   setSkillDirectoriesForTesting({ project: alternateSkillsDir });
   expect((await loadSkills()).map((skill) => skill.name)).toEqual(["replacement"]);
 });
+
+test("activating a skill reads the current file, not the cached catalog", async () => {
+  expect(await loadSkills()).toEqual([]);
+  const skillFile = path.join(projectSkillsDir, "fresh", "SKILL.md");
+  await mkdir(path.dirname(skillFile), { recursive: true });
+
+  await writeFile(skillFile, ["---", "name: fresh", "description: Fresh.", "---", "first"].join("\n"));
+  expect((await activateSkill("fresh")).body).toBe("first");
+
+  await writeFile(skillFile, ["---", "name: fresh", "description: Fresh.", "---", "second"].join("\n"));
+  expect((await activateSkill("fresh")).body).toBe("second");
+});

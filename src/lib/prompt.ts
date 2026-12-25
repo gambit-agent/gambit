@@ -5,6 +5,7 @@ import canonicalSystemPrompt from "../../system.prompt.md" with { type: "text" }
 
 import { parseFrontmatter } from "./frontmatter";
 import { PROJECT_DOC_SEPARATOR, readProjectDocs } from "./projectDocs";
+import { reportWarning } from "./diagnostics";
 import { resolveWorkspacePath } from "./workspace";
 
 export const builtinSystemPrompt = canonicalSystemPrompt.trim();
@@ -81,7 +82,7 @@ export async function loadSystemPromptDetailed(
       prompt = prompt ? `${prompt}${PROJECT_DOC_SEPARATOR}${projectDocs}` : projectDocs;
     }
   } catch (error) {
-    console.error("Failed to load project docs:", error);
+    reportWarning("Failed to load project docs:", error);
   }
 
   return { prompt, workspaceOverride };

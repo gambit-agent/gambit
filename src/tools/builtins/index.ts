@@ -1,5 +1,6 @@
 import { loadSlashCommands } from '../../lib/slashCommands'
 import { loadSkills } from '../../lib/skills'
+import { reportWarning } from '../../lib/diagnostics'
 import type { AnyToolDefinition } from '../tool-types'
 import { discoverMCPTools, mcpManagementTools } from '../mcp'
 import { enterPlanModeTool, exitPlanModeTool } from '../plan-mode'
@@ -47,7 +48,7 @@ export async function createBuiltInToolDefinitions(
         const discovered = await discoverMCPTools()
         tools.push(...discovered)
       } catch (error) {
-        console.warn('Failed to discover MCP tools:', error)
+        reportWarning('Failed to discover MCP tools:', error)
       }
     }
   }

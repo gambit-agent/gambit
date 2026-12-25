@@ -2,6 +2,8 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 
 import { workspaceRoot } from '../../config'
+import { getUserGambitDirectory } from '../../session/user-data-paths'
+import { createCatalogCache } from '../catalog-cache'
 import { collectFiles } from '../file-scanner'
 import { deriveDescription, extractFrontmatter } from './frontmatter'
 import { filterUserConflicts } from './resolver'
@@ -15,34 +17,27 @@ let userCommandsDirOverride: string | null = null
 /** How long a scanned slash-command catalog is reused before the directories are rescanned. */
 export const SLASH_COMMANDS_CACHE_TTL_MS = 5_000
 
-interface SlashCommandsCacheEntry {
-  key: string
-  commands: SlashCommandDefinition[]
-  expiresAt: number
-}
-
-let slashCommandsCache: SlashCommandsCacheEntry | null = null
-let pendingSlashCommandsScan: { key: string; promise: Promise<SlashCommandDefinition[]> } | null = null
-
-/** Drop the cached slash-command catalog so the next `loadSlashCommands()` rescans. */
-export function invalidateSlashCommandsCache(): void {
-  slashCommandsCache = null
-  pendingSlashCommandsScan = null
-}
-
 function getProjectCommandsDir(): string {
   return projectCommandsDirOverride ?? path.join(workspaceRoot, '.gambit', 'commands')
 }
 
 function getUserCommandsDir(): string {
-  return userCommandsDirOverride ?? path.join(homedir(), '.gambit', 'commands')
+  return userCommandsDirOverride ?? path.join(getUserGambitDirectory(), 'commands')
 }
 
-function slashCommandsCacheKey(): string {
+const slashCommandsCache = createCatalogCache<SlashCommandDefinition>({
   // `workspaceRoot` is part of the key: each definition carries a
   // workspace-relative path computed at scan time.
-  return JSON.stringify([getProjectCommandsDir(), getUserCommandsDir(), workspaceRoot])
-}
+  key: () => JSON.stringify([getProjectCommandsDir(), getUserCommandsDir(), workspaceRoot]),
+  scan: scanSlashCommands,
+  ttlMs: SLASH_COMMANDS_CACHE_TTL_MS,
+})
+
+/** Discover project and user slash commands; see {@link CatalogCache.load} for `fresh`. */
+export const loadSlashCommands = slashCommandsCache.load
+
+/** Drop the cached slash-command catalog so the next `loadSlashCommands()` rescans. */
+export const invalidateSlashCommandsCache = slashCommandsCache.invalidate
 
 export function setSlashCommandDirectoriesForTesting(options: {
   project?: string | null
@@ -57,35 +52,6 @@ export function setSlashCommandDirectoriesForTesting(options: {
   // The catalog was scanned from the previous directories; drop it so the next
   // load rescans the new ones.
   invalidateSlashCommandsCache()
-}
-
-export async function loadSlashCommands(): Promise<SlashCommandDefinition[]> {
-  const key = slashCommandsCacheKey()
-  const cached = slashCommandsCache
-  if (cached && cached.key === key && cached.expiresAt > Date.now()) {
-    return [...cached.commands]
-  }
-
-  const pending = pendingSlashCommandsScan
-  if (pending && pending.key === key) {
-    return [...(await pending.promise)]
-  }
-
-  const promise = scanSlashCommands()
-  pendingSlashCommandsScan = { key, promise }
-  try {
-    const commands = await promise
-    // An invalidation during the scan cleared `pendingSlashCommandsScan`, so
-    // this started-before-invalidation result must not be published.
-    if (pendingSlashCommandsScan?.promise === promise) {
-      slashCommandsCache = { key, commands, expiresAt: Date.now() + SLASH_COMMANDS_CACHE_TTL_MS }
-    }
-    return [...commands]
-  } finally {
-    if (pendingSlashCommandsScan?.promise === promise) {
-      pendingSlashCommandsScan = null
-    }
-  }
 }
 
 async function scanSlashCommands(): Promise<SlashCommandDefinition[]> {

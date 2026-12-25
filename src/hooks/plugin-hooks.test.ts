@@ -32,7 +32,7 @@ test('loads project and opencode-compatible plugins', async () => {
     "export const Plugin = () => ({ event: async () => {} })\n",
   )
 
-  const manager = await HookManager.load({ root, userHome: home, importSuffix: randomUUID() })
+  const manager = await HookManager.load({ root, userDirectory: home, importSuffix: randomUUID() })
 
   expect(manager.list().map((plugin) => path.basename(plugin.filePath))).toEqual(['one.ts', 'two.js'])
 })
@@ -52,13 +52,10 @@ test('runs hooks sequentially and allows mutation', async () => {
       'command.execute.before': async (_input, output) => {
         output.content += '\\nfrom hook'
       },
-      'command.execute.after': async (_input, output) => {
-        output.content += '\\nreviewed'
-      },
     })\n`,
   )
 
-  const manager = await HookManager.load({ root, userHome: home, importSuffix: randomUUID() })
+  const manager = await HookManager.load({ root, userDirectory: home, importSuffix: randomUUID() })
 
   await expect(manager.runToolBefore({ tool: 'readFile', callID: 'call-1', args: { path: 'a' } })).resolves.toEqual({
     path: 'a',
@@ -70,9 +67,6 @@ test('runs hooks sequentially and allows mutation', async () => {
   await expect(
     manager.runCommandBefore({ command: '/review', arguments: '', content: 'review changes' }),
   ).resolves.toBe('review changes\nfrom hook')
-  await expect(
-    manager.runCommandAfter({ command: '/review', arguments: '', content: 'review changes\nfrom hook' }),
-  ).resolves.toBe('review changes\nfrom hook\nreviewed')
 })
 
 test('isolates a broken plugin file and keeps loading the rest', async () => {
@@ -96,7 +90,7 @@ test('isolates a broken plugin file and keeps loading the rest', async () => {
   const reported: PluginLoadFailure[] = []
   const manager = await HookManager.load({
     root,
-    userHome: home,
+    userDirectory: home,
     importSuffix: randomUUID(),
     onPluginError: (failure) => reported.push(failure),
   })
@@ -119,7 +113,7 @@ test('skips plugins without a hook map without reporting a failure', async () =>
   await mkdir(path.join(root, '.gambit', 'plugins'), { recursive: true })
   await writeFile(path.join(root, '.gambit', 'plugins', 'noop.ts'), 'export default 42\n')
 
-  const manager = await HookManager.load({ root, userHome: home, importSuffix: randomUUID() })
+  const manager = await HookManager.load({ root, userDirectory: home, importSuffix: randomUUID() })
 
   expect(manager.list()).toEqual([])
   expect(manager.listFailures()).toEqual([])

@@ -137,11 +137,10 @@ async function fetchAllModels(apiKey: string): Promise<void> {
       }
 
       allModelsFetched = true
-    } catch (error) {
+    } catch {
       // Offline or unreachable catalog: fall through to the static family
       // table so locally-known models still get a sane context length.
-      // Debug-level only — this fires on every offline turn.
-      console.debug('OpenRouter model catalog unreachable; using static context lengths.', error instanceof Error ? error.message : String(error))
+      // Not reported: this happens on every offline turn.
     } finally {
       allModelsFetchPromise = null
     }

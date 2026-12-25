@@ -1,8 +1,8 @@
 import path from 'node:path'
-import { homedir } from 'node:os'
 import { Glob } from 'bun'
 
 import { workspaceRoot } from '../config'
+import { getUserGambitDirectory } from '../session/user-data-paths'
 
 export interface PromptTemplate {
   id: string
@@ -85,7 +85,7 @@ async function discoverTemplatesInDir(
 
 export async function loadPromptTemplates(): Promise<PromptTemplate[]> {
   const projectDir = path.join(workspaceRoot, '.gambit', 'prompts')
-  const userDir = path.join(homedir(), '.gambit', 'prompts')
+  const userDir = path.join(getUserGambitDirectory(), 'prompts')
 
   const [projectTemplates, userTemplates] = await Promise.all([
     discoverTemplatesInDir(projectDir, 'project'),
@@ -121,21 +121,11 @@ export function renderTemplate(template: PromptTemplate, args: string): string {
   const positional = parseArgs(args)
   const named = parseNamedArgs(args)
 
-  let content = template.body
-
-  // Replace {{ARGUMENTS}} / {{arguments}}
-  content = content.replace(/\{\{(?:ARGUMENTS|arguments)\}\}/g, args)
-
-  // Replace positional {{1}}, {{2}}, etc.
-  content = content.replace(/\{\{(\d+)\}\}/g, (_match, index) => {
-    const idx = parseInt(index, 10) - 1
-    return positional[idx] ?? ''
-  })
-
-  // Replace named {{key}}
-  content = content.replace(/\{\{(\w+)\}\}/g, (_match, key) => {
-    if (/^\d+$/.test(key)) return _match // skip positional (already handled)
-    if (key === 'ARGUMENTS' || key === 'arguments') return _match
+  // One pass with a replacer function: argument text is inserted literally, so
+  // `$&` or `{{1}}` inside an argument is never expanded a second time.
+  const content = template.body.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => {
+    if (key === 'ARGUMENTS' || key === 'arguments') return args
+    if (/^\d+$/.test(key)) return positional[Number.parseInt(key, 10) - 1] ?? ''
     return named[key.toLowerCase()] ?? ''
   })
 

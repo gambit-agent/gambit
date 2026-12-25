@@ -162,7 +162,6 @@ async function extractOAuthErrorCode(response: Response): Promise<string | null>
     // Best-effort parse only: OAuth error bodies can be non-JSON. Swallowing
     // is intentional — callers already report the HTTP status + error code
     // path, and the body may echo token material (never log it).
-    console.debug('Codex OAuth error body was not JSON; reporting status only.')
     return null
   }
   return null

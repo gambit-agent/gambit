@@ -129,8 +129,10 @@ export class ConversationRunner {
   async compact(options?: { apiKey?: string; modelId?: string }): Promise<{ compacted: boolean; summarizedCount: number }> {
     const snapshot = this.dependencies.store.getSnapshot()
     let maxTokens: number | undefined
-    if (options?.apiKey && options?.modelId) {
-      const contextLength = await getModelContextLength(options.modelId, options.apiKey)
+    if (options?.modelId) {
+      // Direct providers have no OpenRouter key; the lookup then uses the static
+      // family table rather than the generic default threshold.
+      const contextLength = await getModelContextLength(options.modelId, options.apiKey ?? '')
       maxTokens = getCompactionThreshold(contextLength)
     }
     const result = compactMessages(snapshot.messages, { maxTokens })

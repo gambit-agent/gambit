@@ -241,13 +241,9 @@ function formatAiSdkWarning(warning: Warning, options: WarningLoggerOptions): st
 function logAiSdkWarnings(warnings: Warning[], options: WarningLoggerOptions): void {
   for (const warning of warnings) {
     const message = formatAiSdkWarning(warning, options)
-    if (typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
-      process.emitWarning(message, {
-        type: warning.type === 'deprecated' ? 'DeprecationWarning' : 'Warning',
-      })
-    } else {
-      console.warn(message)
-    }
+    process.emitWarning(message, {
+      type: warning.type === 'deprecated' ? 'DeprecationWarning' : 'Warning',
+    })
   }
 }
 
