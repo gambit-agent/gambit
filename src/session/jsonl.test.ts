@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -8,6 +8,7 @@ import {
   readJsonlEntries,
   readJsonlTailEntries,
   readRawJsonlEntries,
+  renameWithRetry,
   writeJsonlEntries,
 } from './jsonl'
 
@@ -129,5 +130,40 @@ describe('jsonl helpers', () => {
     expect(await Bun.file(filePath).text()).toBe('')
     expect(await readRawJsonlEntries<{ id: number }>(filePath)).toEqual([])
     expect(await readdir(path.dirname(filePath))).toEqual(['records.jsonl'])
+  })
+
+  test('retries a rename that hits a transient sharing violation', async () => {
+    let attempts = 0
+    await renameWithRetry('from', 'to', async () => {
+      attempts += 1
+      if (attempts < 3) throw Object.assign(new Error('busy'), { code: 'EPERM' })
+    })
+    expect(attempts).toBe(3)
+  })
+
+  test('does not retry a rename that fails for a permanent reason', async () => {
+    let attempts = 0
+    await expect(
+      renameWithRetry('from', 'to', async () => {
+        attempts += 1
+        throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+      }),
+    ).rejects.toThrow('gone')
+    expect(attempts).toBe(1)
+  })
+
+  test.skipIf(process.platform === 'win32')('keeps the permissions and symlink of an existing store', async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), 'gambit-jsonl-'))
+    const target = path.join(root, 'target.jsonl')
+    const link = path.join(root, 'link.jsonl')
+    await writeJsonlEntries(target, [{ id: 1 }])
+    await chmod(target, 0o600)
+    await symlink(target, link)
+
+    await writeJsonlEntries(link, [{ id: 2 }])
+
+    expect((await lstat(link)).isSymbolicLink()).toBe(true)
+    expect((await stat(target)).mode & 0o777).toBe(0o600)
+    expect(await readRawJsonlEntries<{ id: number }>(target)).toEqual([{ id: 2 }])
   })
 })

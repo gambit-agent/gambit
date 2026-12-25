@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, rename, rm } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, realpath, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 export type JsonlTransform<T> = (value: unknown) => T | null
@@ -101,6 +101,46 @@ export async function readRawJsonlTailEntries<T>(filePath: string, maxEntries: n
   })
 }
 
+/**
+ * Windows refuses to replace a file another process has open without delete
+ * sharing (antivirus, indexers, backup tools). Those holds last milliseconds,
+ * so back off briefly before treating the failure as real.
+ */
+const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200, 400]
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+/** `rename` with a bounded retry on transient sharing violations. */
+export async function renameWithRetry(
+  from: string,
+  to: string,
+  renameFile: (from: string, to: string) => Promise<void> = rename,
+): Promise<void> {
+  for (const delayMs of RENAME_RETRY_DELAYS_MS) {
+    try {
+      return await renameFile(from, to)
+    } catch (error) {
+      if (!TRANSIENT_RENAME_CODES.has((error as NodeJS.ErrnoException).code ?? '')) {
+        throw error
+      }
+      await Bun.sleep(delayMs)
+    }
+  }
+  await renameFile(from, to)
+}
+
+/** Follow a symlinked store so a rewrite updates its target, not the link. */
+async function resolveRewriteTarget(filePath: string): Promise<{ targetPath: string; mode?: number }> {
+  try {
+    const targetPath = await realpath(filePath)
+    return { targetPath, mode: (await stat(targetPath)).mode & 0o777 }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { targetPath: filePath }
+    }
+    throw error
+  }
+}
+
 export async function writeJsonlEntries(filePath: string, entries: readonly unknown[]): Promise<void> {
   // Serialize before touching the filesystem so an unserializable entry cannot
   // truncate the existing transcript or leave a stray temp file behind.
@@ -111,12 +151,18 @@ export async function writeJsonlEntries(filePath: string, entries: readonly unkn
   // Write to a sibling temp file and rename over the target. rename(2) is
   // atomic within a directory, so concurrent readers see either the old file
   // or the new one, never a truncated one.
-  const directory = path.dirname(filePath)
-  const tempPath = path.join(directory, `${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`)
+  const { targetPath, mode } = await resolveRewriteTarget(filePath)
+  const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`
 
   try {
-    await Bun.write(tempPath, content)
-    await rename(tempPath, filePath)
+    // Create the temp file empty so restricted permissions are in place before
+    // any content lands in it.
+    await Bun.write(tempPath, '')
+    if (mode !== undefined) {
+      await chmod(tempPath, mode)
+    }
+    await appendFile(tempPath, content, 'utf8')
+    await renameWithRetry(tempPath, targetPath)
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => {})
     throw error
