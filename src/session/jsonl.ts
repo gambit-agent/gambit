@@ -1,4 +1,5 @@
-import { appendFile, mkdir } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { appendFile, mkdir, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 
 export type JsonlTransform<T> = (value: unknown) => T | null
@@ -101,15 +102,25 @@ export async function readRawJsonlTailEntries<T>(filePath: string, maxEntries: n
 }
 
 export async function writeJsonlEntries(filePath: string, entries: readonly unknown[]): Promise<void> {
+  // Serialize before touching the filesystem so an unserializable entry cannot
+  // truncate the existing transcript or leave a stray temp file behind.
+  const content = entries.length === 0 ? '' : `${entries.map(serializeJsonlEntry).join('\n')}\n`
+
   await ensureParentDirectory(filePath)
 
-  if (entries.length === 0) {
-    await Bun.write(filePath, '')
-    return
-  }
+  // Write to a sibling temp file and rename over the target. rename(2) is
+  // atomic within a directory, so concurrent readers see either the old file
+  // or the new one, never a truncated one.
+  const directory = path.dirname(filePath)
+  const tempPath = path.join(directory, `${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`)
 
-  const content = `${entries.map(serializeJsonlEntry).join('\n')}\n`
-  await Bun.write(filePath, content)
+  try {
+    await Bun.write(tempPath, content)
+    await rename(tempPath, filePath)
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {})
+    throw error
+  }
 }
 
 function parseJsonlLines<T>(raw: string, transform: JsonlTransform<T>): T[] {
