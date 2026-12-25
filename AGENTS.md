@@ -27,6 +27,8 @@ Source lives in `src/` organized by feature:
 - `workboard/` - Workboard UI
 - `workflows/` - Dynamic workflow parsing and runtime
 
+See [`docs/architecture.md`](docs/architecture.md) for the runtime diagrams: entry points, one conversation turn, the tool pipeline, delegation/tasks, persistence, and known layering drift.
+
 Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtime data (conversations, tasks, memory, plans) lives in the user-level `~/.gambit/`; project-level `.gambit/` holds customization only (skills, prompts, commands, plugins). Configuration in `tsconfig.json` and `package.json`. Use `.env` for secrets (not committed).
 
 ## Build, Test, and Development Commands

@@ -364,6 +364,8 @@ bun run lint                       # Biome lint
 
 ### Project layout
 
+Runtime diagrams (entry points, one turn, tool pipeline, delegation, persistence) live in [docs/architecture.md](docs/architecture.md).
+
 ```
 src/
 ├── acp/            # Agent Client Protocol (ACP) server and protocol mapping
