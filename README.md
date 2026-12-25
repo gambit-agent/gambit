@@ -131,16 +131,16 @@ gambit -r                    # pick a conversation to resume
 gambit -r <conversation-id>  # resume a specific conversation
 ```
 
-Inside the REPL, colon commands drive the shell itself:
+Inside the REPL, built-in commands drive the shell itself:
 
 - `:model` — switch the active model
 - `:connect` — connect OpenAI, ChatGPT Plus/Pro, Anthropic, LM Studio, or Z.AI
-- `:mcp` — manage MCP servers
+- `/mcp` — manage MCP servers
 - `:resume` — open the resume picker
 - `:goal <goal>` — set and run a Codex-style autonomous conversation goal
 - `:reset` — clear the current session state
 
-Slash commands (`/name [args]`) are loaded from markdown files in `~/.gambit/commands/` (user scope) and `./.gambit/commands/` (project scope). They support frontmatter for `description`, `allowed-tools`, `model`, and `disable-model-invocation`. Built-ins include `/model`, `/resume`, `/clear`, `/goal <goal>`, and `/workflow <task>`; `/goal <goal>` starts a Codex-style autonomous run immediately, `/goal set <goal>` stores without running, `/goal run` resumes the stored goal, and `/goal clear` removes it. `/workflow <task>` asks Gambit to create and run a dynamic multi-agent workflow for the task. `/workflow edit <change>` revises and reruns the most recent workflow script, `/workflow clear` removes completed workflow result messages from the conversation, and `/workflow stop` shows the abort shortcut. Active workflows run inside the current generation; press `Ctrl+C` to stop the active workflow/model run.
+Slash commands (`/name [args]`) are loaded from markdown files in `~/.gambit/commands/` (user scope) and `./.gambit/commands/` (project scope). They support frontmatter for `description`, `allowed-tools`, `model`, and `disable-model-invocation`. Built-ins include `/model`, `/resume`, `/clear`, `/mcp`, `/goal <goal>`, and `/workflow <task>`; `/goal <goal>` starts a Codex-style autonomous run immediately, `/goal set <goal>` stores without running, `/goal run` resumes the stored goal, and `/goal clear` removes it. `/workflow <task>` asks Gambit to create and run a dynamic multi-agent workflow for the task. `/workflow edit <change>` revises and reruns the most recent workflow script, `/workflow clear` removes completed workflow result messages from the conversation, and `/workflow stop` shows the abort shortcut. Active workflows run inside the current generation; press `Ctrl+C` to stop the active workflow/model run.
 
 ### Providers
 
@@ -249,7 +249,7 @@ See [Using Gambit over ACP](docs/acp.md) for Zed setup, command behavior, protoc
 
 ## Built-in tools
 
-Default registered tools (see `src/tools/builtins.ts`):
+Default registered tools (see `src/tools/builtins/index.ts`):
 
 - `read` — read files or directories with line-numbered, paged output (`offset`, `limit`).
 - `glob`, `grep` — find files by glob and search file contents with ripgrep.
@@ -263,16 +263,25 @@ Default registered tools (see `src/tools/builtins.ts`):
 - `runAgents` — launch and collect a batch, or return task IDs for background work.
 - `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
 - `EnterPlanMode` / `ExitPlanMode` — structured plan-then-execute workflow. The agent explores the codebase, writes a plan, gets user approval, then implements.
-- MCP management: `list-mcp-resources`, `read-mcp-resource`, `list-mcp-tools`, `call-mcp-tool`, `list-mcp-servers`, `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server`.
+- MCP management: `list-mcp-servers`, `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server`, `list-mcp-tools`, `call-mcp-tool`, `list-mcp-resources`, `read-mcp-resource`, `list-mcp-resource-templates`, `list-mcp-prompts`, `get-mcp-prompt`. Tools exposed by connected servers are also registered as top-level `mcp__<server>__<tool>` tools.
 
 ## MCP support
 
-Gambit is an MCP client with two transports:
+Gambit is an MCP **client** (no server mode) implementing specification revision **2026-07-28** with two transports:
 
-- `stdio` — spawn a local process.
-- `streamable-http` — connect to a remote HTTP server, with optional `bearerToken`, `apiKey`, or custom headers.
+- `stdio` — spawn a local process (`command`, `args`, optional `cwd`, `env`).
+- `streamable-http` — connect to a remote HTTP server (`url`, optional static `auth` headers).
 
-Server config lives at `~/.gambit/mcp-servers.json`, or pass `--mcp-config <path>` in headless mode. Manage servers with the `:mcp` colon command or the `add-mcp-server` / `remove-mcp-server` tools.
+Protocol negotiation is automatic. On connect Gambit probes the server with `server/discover`; servers that support 2026-07-28 are driven over the stateless protocol (per-request `_meta` envelope, `resultType`, `subscriptions/listen`), and older servers fall back to the legacy 2025-era `initialize` handshake.
+
+- **Tasks extension** (`io.modelcontextprotocol/tasks`, Beta) — a long-running `tools/call` may return a task handle; Gambit polls `tasks/get` at the server's `pollIntervalMs`, returns the finished result, surfaces failed or cancelled tasks as errors, and sends a cooperative `tasks/cancel` when the run is aborted.
+- **List-change subscriptions** — `list_changed` notifications for tools, prompts, and resources refresh Gambit's discovery cache so new tools show up without a reconnect.
+- **Results and annotations** — `structuredContent` is preferred over the mirrored text block and validated against `outputSchema`; tool `annotations` supply display titles and are passed to the permission layer as untrusted metadata only (they never skip a prompt).
+- **Client capabilities** — elicitation, sampling, and roots are not declared, so servers that require them fail with a clear capability error.
+
+Server config lives at `~/.gambit/mcp-servers.json` (respects `GAMBIT_DATA_HOME`), or pass `--mcp-config <path>` in headless mode. Manage servers with the `/mcp` slash command or the MCP management tools.
+
+See [Using MCP with Gambit](docs/mcp.md) for config schema, protocol coverage, task behavior, and unsupported features.
 
 ## Agent Skills
 
