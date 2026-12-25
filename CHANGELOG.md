@@ -21,8 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native ACP session selectors for model, permission mode, and reasoning effort, including live provider model discovery and persisted model selection.
 - ACP slash-command discovery for all built-in commands and project/user commands from `.gambit/commands`, plus local handling for `/model`, `/help`, context reset, and headless-compatible commands.
 - Zed custom-agent setup and ACP capability/limitation documentation in `docs/acp.md`.
+- MCP specification revision 2026-07-28 support, implemented on `@modelcontextprotocol/client` 2.6.0: automatic protocol-era negotiation via `server/discover`, the stateless per-request `_meta` envelope and `resultType`, `subscriptions/listen`, and automatic fallback to the legacy 2025-era `initialize` handshake for older servers.
+- MCP Tasks extension (`io.modelcontextprotocol/tasks`, Beta): servers can answer a long-running `tools/call` with a task handle, and Gambit polls `tasks/get` at the server's `pollIntervalMs`, returns the completed result, surfaces failed or cancelled tasks as errors, and cancels the task on abort.
+- MCP list-change subscriptions for tools, prompts, and resources so `list_changed` notifications refresh the discovery cache without reconnecting.
+- MCP prompt and resource-template tools: `list-mcp-prompts`, `get-mcp-prompt`, and `list-mcp-resource-templates`.
+- `add-mcp-server` accepts `cwd` for stdio servers and `headers` for streamable-http servers (stored as `auth.customHeaders`); `list-mcp-servers` displays `cwd`.
+- Permission gates for `call-mcp-tool`, `read-mcp-resource`, `get-mcp-prompt`, and `toggle-mcp-server`.
+- `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- MCP tool results prefer `structuredContent` over the mirrored text block when present, and the SDK validates it against the tool's `outputSchema`.
+- MCP tool annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) are surfaced by `list-mcp-tools`, used for display-name precedence (`annotations.title` > `title` > `name`), and passed to the permission layer as untrusted metadata only.
+- `list-mcp-tools` output now includes `title`, `outputSchema`, and `annotations`; `list-mcp-resources` includes `title` and `annotations`; `read-mcp-resource` binary output includes `mimeType`.
+- MCP requests forward the tool-execution `AbortSignal`, so aborting cancels in-flight list, call, and read requests; aborting a task poll sends a cooperative `tasks/cancel`.
+- The MCP client now resolves its config path from `GAMBIT_DATA_HOME`, so tests and custom data homes no longer read the real `~/.gambit/mcp-servers.json`.
 - Context usage in the footer is derived from a per-message token cache and the model's context length is looked up only when the model changes, instead of re-stringifying every tool result and resolving a lookup on each streaming flush.
 - The `@` file-mention scan reads file types from the directory listing instead of issuing a separate stat per entry, roughly 40% faster on large trees.
 - Added `bench/render-streaming.tsx` to measure per-flush render cost of the conversation panel, and extended `bench/performance-hotpaths.ts` with the token-estimate and workspace-scan workloads.

@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import path from 'node:path'
 import { z } from 'zod'
 
-const CONFIG_DIR_NAME = '.gambit'
+import { getUserGambitDirectory } from '../session/user-data-paths'
+
 const CONFIG_FILE_NAME = 'mcp-servers.json'
 
 export type MCPTransportType = 'stdio' | 'streamable-http'
@@ -20,6 +20,7 @@ export interface MCPServerConfig {
   type: MCPTransportType
   command?: string
   args?: string[]
+  cwd?: string
   url?: string
   env?: Record<string, string>
   auth?: MCPServerAuth
@@ -35,20 +36,27 @@ const MCPServerAuthSchema = z
   })
   .optional()
 
-const MCPServerConfigSchema = z.object({
-  name: z.string(),
-  type: z.enum(['stdio', 'streamable-http']),
-  command: z.string().optional(),
-  args: z.array(z.string()).optional(),
-  url: z.string().optional(),
-  env: z.record(z.string(), z.string()).optional(),
-  auth: MCPServerAuthSchema,
-  enabled: z.boolean().default(true),
-})
+const MCPServerConfigSchema = z
+  .object({
+    name: z.string(),
+    type: z.enum(['stdio', 'streamable-http']),
+    command: z.string().optional(),
+    args: z.array(z.string()).optional(),
+    cwd: z.string().optional(),
+    url: z.string().optional(),
+    env: z.record(z.string(), z.string()).optional(),
+    auth: MCPServerAuthSchema,
+    enabled: z.boolean().default(true),
+  })
+  // Keep fields written by newer Gambit versions instead of stripping them on
+  // load and losing them on the next save.
+  .passthrough()
 
-const MCPConfigSchema = z.object({
-  servers: z.record(z.string(), MCPServerConfigSchema),
-})
+const MCPConfigSchema = z
+  .object({
+    servers: z.record(z.string(), MCPServerConfigSchema),
+  })
+  .passthrough()
 
 type MCPConfig = z.infer<typeof MCPConfigSchema>
 
@@ -59,7 +67,7 @@ export function setMCPConfigPathOverride(overridePath: string | undefined): void
 }
 
 function getConfigDir(): string {
-  return path.join(homedir(), CONFIG_DIR_NAME)
+  return getUserGambitDirectory()
 }
 
 function getConfigPath(): string {
@@ -91,7 +99,7 @@ function saveMCPConfig(config: MCPConfig): void {
 
 export function addMCPServer(server: MCPServerConfig): void {
   const config = loadMCPConfig()
-  config.servers[server.name] = server
+  config.servers[server.name] = MCPServerConfigSchema.parse(server)
   saveMCPConfig(config)
 }
 
@@ -104,7 +112,7 @@ export function removeMCPServer(name: string): void {
 export function updateMCPServer(name: string, updates: Partial<MCPServerConfig>): void {
   const config = loadMCPConfig()
   if (config.servers[name]) {
-    config.servers[name] = { ...config.servers[name], ...updates }
+    config.servers[name] = MCPServerConfigSchema.parse({ ...config.servers[name], ...updates })
     saveMCPConfig(config)
   }
 }

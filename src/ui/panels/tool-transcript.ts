@@ -69,6 +69,7 @@ function activityName(toolName?: string): string {
     case 'readFile':
     case 'readTaskOutput':
     case 'read-mcp-resource':
+    case 'get-mcp-prompt':
       return 'read'
     case 'glob':
     case 'globFiles':

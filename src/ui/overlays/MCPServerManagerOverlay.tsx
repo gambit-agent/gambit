@@ -51,7 +51,7 @@ export function MCPServerManagerOverlay({ servers }: MCPServerManagerOverlayProp
           <text
             fg={theme.statusFg}
             attributes={TextAttributes.DIM}
-            content="No MCP servers configured. Use `/mcp add` to register one."
+            content="No MCP servers configured. Add one with the `add-mcp-server` tool or edit `~/.gambit/mcp-servers.json`."
           />
         ) : (
           <box flexDirection="column" gap={0}>
@@ -71,7 +71,7 @@ export function MCPServerManagerOverlay({ servers }: MCPServerManagerOverlayProp
         <text
           fg={theme.statusFg}
           attributes={TextAttributes.DIM}
-          content="Press Esc to close. Use `/mcp list|add|remove|enable|disable` to manage servers."
+          content="Press Esc to close. Manage servers with the add-mcp-server, remove-mcp-server, and toggle-mcp-server tools."
         />
       </box>
     </box>

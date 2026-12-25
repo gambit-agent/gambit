@@ -372,6 +372,7 @@ function getToolActionVerb(toolName: string): string {
     case 'readFile':
     case 'readTaskOutput':
     case 'read-mcp-resource':
+    case 'get-mcp-prompt':
       return 'Explored'
     case 'glob':
     case 'globFiles':
@@ -393,8 +394,10 @@ function getToolActionVerb(toolName: string): string {
     case 'getTaskStatus':
     case 'waitForTasks':
     case 'list-mcp-resources':
+    case 'list-mcp-resource-templates':
     case 'list-mcp-tools':
     case 'list-mcp-servers':
+    case 'list-mcp-prompts':
       return 'Explored'
     case 'bash':
     case 'executeShell':
@@ -436,12 +439,18 @@ function getExploredDetail(toolName: string, args: Record<string, unknown> | nul
       return `Checked ${asString(args?.taskId) ?? 'task'}`
     case 'waitForTasks':
       return Array.isArray(args?.taskIds) ? `Waited for ${args.taskIds.length} tasks` : 'Waited for tasks'
+    case 'get-mcp-prompt':
+      return `Read MCP prompt ${asString(args?.name) ?? 'prompt'}`
     case 'list-mcp-resources':
       return 'Listed MCP resources'
+    case 'list-mcp-resource-templates':
+      return 'Listed MCP resource templates'
     case 'list-mcp-tools':
       return 'Listed MCP tools'
     case 'list-mcp-servers':
       return 'Listed MCP servers'
+    case 'list-mcp-prompts':
+      return 'Listed MCP prompts'
     default:
       return null
   }

@@ -1,7 +1,19 @@
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import {
+  Client,
+  StreamableHTTPClientTransport,
+  type CallToolRequestParams,
+  type CallToolResult,
+  type ListChangedHandlers,
+  type PromptMessage,
+  type RequestOptions,
+  type Tool,
+} from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { type DetailedTask, TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks'
 import { z, type ZodTypeAny } from 'zod'
 
+import { appVersion } from '../app/version'
+import { getChildEnvObject } from '../lib/env'
 import {
   addMCPServer,
   getMCPServer,
@@ -11,18 +23,20 @@ import {
   updateMCPServer,
   type MCPServerConfig,
 } from '../lib/mcp-config'
-import { getChildEnvObject } from '../lib/env'
-import type { AnyToolDefinition, ToolDefinition } from './tool-types'
+import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from './tool-types'
 
 type AnyTransport = StdioClientTransport | StreamableHTTPClientTransport
 
 interface CachedClient {
   client: Client
   transport: AnyTransport
+  tasks: TasksClientExtension
 }
 
 const clientCache = new Map<string, CachedClient>()
-const clientPromises = new Map<string, Promise<Client>>()
+const clientPromises = new Map<string, Promise<CachedClient>>()
+/** Bumped whenever a cached/pending connection is torn down, to discard stale connects. */
+const connectionGenerations = new Map<string, number>()
 
 interface DiscoveryCacheEntry {
   tools?: AnyToolDefinition[]
@@ -30,6 +44,9 @@ interface DiscoveryCacheEntry {
 }
 const discoveryCache = new Map<string, DiscoveryCacheEntry>()
 const DISCOVERY_FAILURE_TTL_MS = 60_000
+
+/** Client identity reported in `server/discover` probes and per-request `_meta`. */
+const MCP_CLIENT_INFO = { name: 'gambit-agent', version: appVersion }
 
 const MCP_TOOL_ID_SEPARATOR = '__'
 const MCP_TOOL_ID_PREFIX = `mcp${MCP_TOOL_ID_SEPARATOR}`
@@ -66,6 +83,7 @@ function buildTransport(config: MCPServerConfig): AnyTransport {
       return new StdioClientTransport({
         command: config.command,
         args: config.args ?? [],
+        cwd: config.cwd,
         // Intentional passthrough: children inherit the live process env plus
         // config overrides, minus the variables we synthesized for ourselves.
         env: { ...getChildEnvObject(), ...(config.env ?? {}) } as Record<string, string>,
@@ -99,9 +117,49 @@ function buildTransport(config: MCPServerConfig): AnyTransport {
   }
 }
 
-async function getOrCreateMCPClient(serverName: string): Promise<Client> {
+/** Clear cached tool discovery so the next turn re-lists tools from the server. */
+export function invalidateMCPDiscoveryCache(serverName?: string): void {
+  if (serverName) {
+    discoveryCache.delete(serverName)
+  } else {
+    discoveryCache.clear()
+  }
+}
+
+function buildListChangedHandlers(serverName: string): ListChangedHandlers {
+  return {
+    tools: {
+      onChanged: (error, tools) => {
+        if (error || !tools) {
+          invalidateMCPDiscoveryCache(serverName)
+          if (error) {
+            console.warn(`Failed to refresh MCP tools for '${serverName}':`, error)
+          }
+          return
+        }
+        // The SDK already re-fetched the list, so publish the fresh tools
+        // straight into the discovery cache for the next turn to pick up.
+        discoveryCache.set(serverName, {
+          tools: tools.map((tool) => buildDiscoveredToolDefinition({ serverName, tool })),
+        })
+      },
+    },
+    prompts: {
+      onChanged: (error) => {
+        if (error) console.warn(`Failed to refresh MCP prompts for '${serverName}':`, error)
+      },
+    },
+    resources: {
+      onChanged: (error) => {
+        if (error) console.warn(`Failed to refresh MCP resources for '${serverName}':`, error)
+      },
+    },
+  }
+}
+
+async function getOrCreateMCPClient(serverName: string): Promise<CachedClient> {
   const cached = clientCache.get(serverName)
-  if (cached) return cached.client
+  if (cached) return cached
 
   const existingPromise = clientPromises.get(serverName)
   if (existingPromise) return existingPromise
@@ -110,26 +168,57 @@ async function getOrCreateMCPClient(serverName: string): Promise<Client> {
   if (!config) throw new Error(`MCP server '${serverName}' not found.`)
   if (!config.enabled) throw new Error(`MCP server '${serverName}' is disabled.`)
 
+  const generation = connectionGenerations.get(serverName) ?? 0
+  const connectState: { promise?: Promise<CachedClient> } = {}
   const connectPromise = (async () => {
     const transport = buildTransport(config)
-    const client = new Client({ name: 'gambit-agent', version: '1.0.0' })
+    const tasks = new TasksClientExtension()
+    const client = new Client(MCP_CLIENT_INFO, {
+      // Negotiate protocol 2026-07-28 (stateless, per-request _meta) via
+      // `server/discover`, falling back to the legacy initialize handshake for
+      // servers that never answer the probe.
+      versionNegotiation: { mode: 'auto' },
+      // Tasks extension (io.modelcontextprotocol/tasks): lets servers answer
+      // long-running tools/call requests with a task handle we poll.
+      extensions: [tasks],
+      // Auto-open a subscriptions/listen stream on modern servers (or handle
+      // legacy list_changed notifications) and keep the discovery cache fresh.
+      listChanged: buildListChangedHandlers(serverName),
+      // Multi round-trip requests: fulfil embedded input requests when a
+      // handler exists and retry the original call with inputResponses.
+      inputRequired: { autoFulfill: true },
+    })
+    client.onerror = (error) => {
+      console.warn(`MCP server '${serverName}' reported an error:`, error)
+    }
     try {
       await client.connect(transport)
     } catch (error) {
       clientPromises.delete(serverName)
+      await client.close().catch(() => undefined)
       throw error
     }
-    clientCache.set(serverName, { client, transport })
+    // A remove/toggle happened while we were connecting: drop this connection.
+    if ((connectionGenerations.get(serverName) ?? 0) !== generation) {
+      if (clientPromises.get(serverName) === connectState.promise) clientPromises.delete(serverName)
+      await client.close().catch(() => undefined)
+      throw new Error(`Connection to MCP server '${serverName}' was cancelled.`)
+    }
+    const connected: CachedClient = { client, transport, tasks }
     clientPromises.delete(serverName)
-    return client
+    clientCache.set(serverName, connected)
+    return connected
   })()
 
+  connectState.promise = connectPromise
   clientPromises.set(serverName, connectPromise)
   return connectPromise
 }
 
 async function cleanupMCPClient(serverName: string): Promise<void> {
   discoveryCache.delete(serverName)
+  connectionGenerations.set(serverName, (connectionGenerations.get(serverName) ?? 0) + 1)
+  clientPromises.delete(serverName)
   const cached = clientCache.get(serverName)
   if (!cached) return
   clientCache.delete(serverName)
@@ -141,38 +230,110 @@ async function cleanupMCPClient(serverName: string): Promise<void> {
 }
 
 export async function cleanupAllMCPClients(): Promise<void> {
-  const names = Array.from(clientCache.keys())
-  await Promise.allSettled(names.map((name) => cleanupMCPClient(name)))
+  const names = new Set([...clientCache.keys(), ...clientPromises.keys()])
+  await Promise.allSettled(Array.from(names).map((name) => cleanupMCPClient(name)))
 }
 
-function flattenCallToolResult(result: Awaited<ReturnType<Client['callTool']>>): string {
-  const content = result.content ?? []
-  if (content.length === 0) {
-    return result.structuredContent ? JSON.stringify(result.structuredContent, null, 2) : ''
+class MCPTaskInputRequiredError extends Error {}
+
+/**
+ * Call a tool through the Tasks extension so a server may answer either with
+ * the ordinary result or with a task handle (protocol 2026-07-28). Task
+ * handles are polled until terminal; aborting cancels the task cooperatively.
+ */
+async function callMCPTool(
+  connection: CachedClient,
+  serverName: string,
+  params: CallToolRequestParams,
+  options?: RequestOptions,
+): Promise<CallToolResult> {
+  const outcome = await connection.tasks.callTool(params, options)
+  if (outcome.kind === 'result') {
+    return outcome.result
   }
 
-  const parts = content.map((item) => {
-    switch (item.type) {
-      case 'text':
-        return item.text
-      case 'image':
-        return `[image ${item.mimeType}] (${item.data.length} bytes base64)`
-      case 'audio':
-        return `[audio ${item.mimeType}] (${item.data.length} bytes base64)`
-      case 'resource_link':
-        return `[resource ${item.uri}] ${item.name}`
-      case 'resource':
-        return 'text' in item.resource ? item.resource.text : `[binary resource ${item.resource.uri}]`
-      default:
-        return JSON.stringify(item)
+  const taskId = outcome.task.taskId
+  try {
+    const terminal = await connection.tasks.waitFor(taskId, {
+      signal: options?.signal,
+      onUpdate: (snapshot: DetailedTask) => {
+        if (snapshot.status === 'input_required') {
+          const methods = Object.values(snapshot.inputRequests).map((request) => request.method)
+          throw new MCPTaskInputRequiredError(
+            `MCP task '${taskId}' on server '${serverName}' requires client input (${methods.join(', ') || 'unknown'}), which Gambit does not support. The task was cancelled.`,
+          )
+        }
+      },
+    })
+    switch (terminal.status) {
+      case 'completed':
+        return terminal.result as unknown as CallToolResult
+      case 'failed':
+        throw new Error(
+          `MCP task '${taskId}' on server '${serverName}' failed (code ${terminal.error.code}): ${terminal.error.message}`,
+        )
+      case 'cancelled':
+        throw new Error(
+          `MCP task '${taskId}' on server '${serverName}' was cancelled${terminal.statusMessage ? `: ${terminal.statusMessage}` : '.'}`,
+        )
     }
-  })
+  } catch (error) {
+    if (error instanceof MCPTaskInputRequiredError || options?.signal?.aborted) {
+      await connection.tasks.cancel(taskId).catch(() => undefined)
+    }
+    throw error
+  }
+}
 
-  const body = parts.join('\n')
+type MCPContentBlock = CallToolResult['content'][number] | PromptMessage['content']
+
+function formatContentBlock(item: MCPContentBlock): string {
+  switch (item.type) {
+    case 'text':
+      return item.text
+    case 'image':
+      return `[image ${item.mimeType}] (${item.data.length} bytes base64)`
+    case 'audio':
+      return `[audio ${item.mimeType}] (${item.data.length} bytes base64)`
+    case 'resource_link': {
+      const details = [item.description, item.mimeType].filter(Boolean).join(', ')
+      return `[resource ${item.uri}] ${item.name}${details ? ` (${details})` : ''}`
+    }
+    case 'resource': {
+      const resource = item.resource
+      const mime = resource.mimeType ? ` ${resource.mimeType}` : ''
+      if ('text' in resource && typeof resource.text === 'string') {
+        return resource.text
+      }
+      const blob = 'blob' in resource && typeof resource.blob === 'string' ? resource.blob : ''
+      return `[binary resource${mime} ${resource.uri}] (${blob.length} bytes base64)`
+    }
+    default:
+      return JSON.stringify(item)
+  }
+}
+
+export function flattenCallToolResult(result: CallToolResult): string {
+  const isStructured = result.structuredContent !== undefined
+  const content = Array.isArray(result.content) ? result.content : []
+
+  let body: string
+  if (isStructured) {
+    // Servers should also mirror structured results into a text block for
+    // backwards compatibility; prefer the structured value to avoid repeating it.
+    body = JSON.stringify(result.structuredContent, null, 2)
+  } else {
+    body = content.map((item) => formatContentBlock(item)).join('\n')
+  }
+
   if (result.isError) {
-    return `MCP tool reported an error:\n${body}`
+    return body ? `MCP tool reported an error:\n${body}` : 'MCP tool reported an error.'
   }
   return body
+}
+
+function formatPromptMessages(messages: PromptMessage[]): string {
+  return messages.map((message) => `${message.role}: ${formatContentBlock(message.content)}`).join('\n')
 }
 
 // --- Built-in meta tools for managing MCP servers ---
@@ -185,16 +346,43 @@ const listMCPResourcesTool: ToolDefinition<typeof listMCPResourcesSchema, string
   id: 'list-mcp-resources',
   displayName: 'List MCP Resources',
   description:
-    'List resource handles exposed by a configured MCP server. Returns mcp:// URIs to pass to read-mcp-resource.',
+    'List resource handles exposed by a configured MCP server. Returns mcp:// URIs to pass to read-mcp-resource. For parameterized resources, use list-mcp-resource-templates.',
   inputSchema: listMCPResourcesSchema,
-  execute: async ({ serverName }) => {
-    const client = await getOrCreateMCPClient(serverName)
-    const result = await client.listResources()
+  execute: async ({ serverName }, context) => {
+    const { client } = await getOrCreateMCPClient(serverName)
+    const result = await client.listResources(undefined, { signal: context.signal })
     const formatted = result.resources.map((resource) => ({
       uri: formatResourceUri(serverName, resource.uri),
       name: resource.name ?? resource.uri,
+      ...(resource.title !== undefined ? { title: resource.title } : {}),
       description: resource.description ?? undefined,
       mimeType: resource.mimeType ?? undefined,
+      ...(resource.annotations !== undefined ? { annotations: resource.annotations } : {}),
+    }))
+    return JSON.stringify(formatted, null, 2)
+  },
+}
+
+const listMCPResourceTemplatesSchema = z.object({
+  serverName: z.string().describe('Configured enabled MCP server name from list-mcp-servers.'),
+})
+
+const listMCPResourceTemplatesTool: ToolDefinition<typeof listMCPResourceTemplatesSchema, string> = {
+  id: 'list-mcp-resource-templates',
+  displayName: 'List MCP Resource Templates',
+  description:
+    'List URI templates for parameterized resources exposed by a configured MCP server. Fill in the template and read the concrete URI with read-mcp-resource.',
+  inputSchema: listMCPResourceTemplatesSchema,
+  execute: async ({ serverName }, context) => {
+    const { client } = await getOrCreateMCPClient(serverName)
+    const result = await client.listResourceTemplates(undefined, { signal: context.signal })
+    const formatted = result.resourceTemplates.map((template) => ({
+      uriTemplate: template.uriTemplate,
+      name: template.name,
+      ...(template.title !== undefined ? { title: template.title } : {}),
+      ...(template.description !== undefined ? { description: template.description } : {}),
+      ...(template.mimeType !== undefined ? { mimeType: template.mimeType } : {}),
+      ...(template.annotations !== undefined ? { annotations: template.annotations } : {}),
     }))
     return JSON.stringify(formatted, null, 2)
   },
@@ -209,19 +397,24 @@ const readMCPResourceTool: ToolDefinition<typeof readMCPResourceSchema, string> 
   displayName: 'Read MCP Resource',
   description: 'Read the contents of a specific MCP resource URI returned by list-mcp-resources.',
   inputSchema: readMCPResourceSchema,
-  execute: async ({ uri }) => {
+  execute: async ({ uri }, context) => {
     const parsed = parseResourceUri(uri)
     if (!parsed) {
       throw new Error('Invalid MCP resource URI. Expected format: mcp://server-name/resource-path')
     }
-    const client = await getOrCreateMCPClient(parsed.serverName)
-    const result = await client.readResource({ uri: parsed.uri })
+    const { client } = await getOrCreateMCPClient(parsed.serverName)
+    const result = await client.readResource({ uri: parsed.uri }, { signal: context.signal })
     const parts = result.contents.map((content) => {
       if ('text' in content) return content.text
-      return `Binary resource (base64): ${content.blob}`
+      const mime = content.mimeType ? `${content.mimeType}, ` : ''
+      return `Binary resource (${mime}base64): ${content.blob}`
     })
     return parts.join('\n')
   },
+  getPermissionRequest: ({ uri }) => ({
+    subject: `Read MCP resource ${uri}`,
+    metadata: { uri, resourceUri: uri },
+  }),
 }
 
 const listMCPToolsSchema = z.object({
@@ -232,16 +425,19 @@ const listMCPToolsTool: ToolDefinition<typeof listMCPToolsSchema, string> = {
   id: 'list-mcp-tools',
   displayName: 'List MCP Tools',
   description:
-    'List raw tool names, namespaced IDs, descriptions, and input schemas exposed by a configured MCP server.',
+    'List raw tool names, namespaced IDs, descriptions, input schemas, output schemas, and annotations exposed by a configured MCP server.',
   inputSchema: listMCPToolsSchema,
-  execute: async ({ serverName }) => {
-    const client = await getOrCreateMCPClient(serverName)
-    const result = await client.listTools()
+  execute: async ({ serverName }, context) => {
+    const { client } = await getOrCreateMCPClient(serverName)
+    const result = await client.listTools(undefined, { signal: context.signal })
     const formatted = result.tools.map((tool) => ({
       name: tool.name,
       namespacedId: formatMCPToolId(serverName, tool.name),
+      ...(tool.title !== undefined ? { title: tool.title } : {}),
       description: tool.description ?? undefined,
       inputSchema: tool.inputSchema,
+      ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
+      ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
     }))
     return JSON.stringify(formatted, null, 2)
   },
@@ -259,11 +455,61 @@ const callMCPToolTool: ToolDefinition<typeof callMCPToolSchema, string> = {
   description:
     'Fallback generic caller for a tool on a configured MCP server. Use after list-mcp-tools; when an auto-discovered mcp__server__tool is available, call that direct tool instead for better schema guidance.',
   inputSchema: callMCPToolSchema,
-  execute: async ({ serverName, toolName, arguments: args }) => {
-    const client = await getOrCreateMCPClient(serverName)
-    const result = await client.callTool({ name: toolName, arguments: args })
+  execute: async ({ serverName, toolName, arguments: args }, context) => {
+    const connection = await getOrCreateMCPClient(serverName)
+    const result = await callMCPTool(connection, serverName, { name: toolName, arguments: args }, { signal: context.signal })
     return flattenCallToolResult(result)
   },
+  getPermissionRequest: ({ serverName, toolName }) => ({
+    subject: `Call MCP tool ${serverName}:${toolName}`,
+    metadata: { serverName, toolName },
+  }),
+}
+
+const listMCPPromptsSchema = z.object({
+  serverName: z.string().describe('Configured enabled MCP server name from list-mcp-servers.'),
+})
+
+const listMCPPromptsTool: ToolDefinition<typeof listMCPPromptsSchema, string> = {
+  id: 'list-mcp-prompts',
+  displayName: 'List MCP Prompts',
+  description:
+    'List prompts exposed by a configured MCP server. Returns prompt names, titles, descriptions, and argument definitions to pass to get-mcp-prompt.',
+  inputSchema: listMCPPromptsSchema,
+  execute: async ({ serverName }, context) => {
+    const { client } = await getOrCreateMCPClient(serverName)
+    const result = await client.listPrompts(undefined, { signal: context.signal })
+    const formatted = result.prompts.map((prompt) => ({
+      name: prompt.name,
+      ...(prompt.title !== undefined ? { title: prompt.title } : {}),
+      ...(prompt.description !== undefined ? { description: prompt.description } : {}),
+      ...(prompt.arguments !== undefined ? { arguments: prompt.arguments } : {}),
+    }))
+    return JSON.stringify(formatted, null, 2)
+  },
+}
+
+const getMCPPromptSchema = z.object({
+  serverName: z.string().describe('Configured enabled MCP server name from list-mcp-servers.'),
+  name: z.string().describe('Prompt name from list-mcp-prompts.'),
+  arguments: z.record(z.string(), z.string()).optional().describe('String arguments for the prompt placeholders.'),
+})
+
+const getMCPPromptTool: ToolDefinition<typeof getMCPPromptSchema, string> = {
+  id: 'get-mcp-prompt',
+  displayName: 'Get MCP Prompt',
+  description: 'Fetch a prompt from a configured MCP server using a name from list-mcp-prompts and optional string arguments.',
+  inputSchema: getMCPPromptSchema,
+  execute: async ({ serverName, name, arguments: args }, context) => {
+    const { client } = await getOrCreateMCPClient(serverName)
+    const result = await client.getPrompt({ name, arguments: args }, { signal: context.signal })
+    const header = result.description ? `${result.description}\n` : ''
+    return `${header}${formatPromptMessages(result.messages)}`
+  },
+  getPermissionRequest: ({ serverName, name }) => ({
+    subject: `Get MCP prompt ${serverName}:${name}`,
+    metadata: { serverName, promptName: name },
+  }),
 }
 
 const listMCPServersSchema = z.object({
@@ -281,7 +527,7 @@ const listMCPServersTool: ToolDefinition<typeof listMCPServersSchema, string> = 
       name: config.name,
       type: config.type,
       enabled: config.enabled,
-      ...(config.type === 'stdio' ? { command: config.command, args: config.args ?? [] } : {}),
+      ...(config.type === 'stdio' ? { command: config.command, args: config.args ?? [], ...(config.cwd ? { cwd: config.cwd } : {}) } : {}),
       ...(config.type === 'streamable-http' ? { url: config.url } : {}),
       hasAuth: Boolean(config.auth && Object.keys(config.auth).length > 0),
     }))
@@ -294,8 +540,10 @@ const addMCPServerSchema = z.object({
   type: z.enum(['stdio', 'streamable-http']).describe('Transport type.'),
   command: z.string().optional().describe('Executable command for stdio transport; required when type is stdio.'),
   args: z.array(z.string()).optional().describe('Command arguments for stdio transport.'),
+  cwd: z.string().optional().describe('Working directory for stdio transport.'),
   url: z.string().optional().describe('Server URL for streamable-http transport; required when type is streamable-http.'),
   env: z.record(z.string(), z.string()).optional().describe('Additional environment variables for stdio transport.'),
+  headers: z.record(z.string(), z.string()).optional().describe('Additional HTTP headers for streamable-http requests.'),
   bearerToken: z.string().optional().describe('Bearer token for streamable-http Authorization header.'),
   apiKey: z.string().optional().describe('API key value for streamable-http requests.'),
   apiKeyHeader: z.string().optional().describe('Header name for the API key. Defaults to X-API-Key.'),
@@ -322,12 +570,16 @@ const addMCPServerTool: ToolDefinition<typeof addMCPServerSchema, string> = {
       auth.apiKey = input.apiKey
       if (input.apiKeyHeader) auth.headerName = input.apiKeyHeader
     }
+    if (input.headers && Object.keys(input.headers).length > 0) {
+      auth.customHeaders = input.headers
+    }
 
     const config: MCPServerConfig = {
       name: input.name,
       type: input.type,
       command: input.command,
       args: input.args,
+      cwd: input.cwd,
       url: input.url,
       env: input.env,
       enabled: input.enabled ?? true,
@@ -383,13 +635,20 @@ const toggleMCPServerTool: ToolDefinition<typeof toggleMCPServerSchema, string> 
     updateMCPServer(name, { enabled })
     return `MCP server '${name}' ${enabled ? 'enabled' : 'disabled'}.`
   },
+  getPermissionRequest: ({ name, enabled }) => ({
+    subject: `${enabled ? 'Enable' : 'Disable'} MCP server: ${name}`,
+    metadata: { name, enabled },
+  }),
 }
 
 export const mcpManagementTools: AnyToolDefinition[] = [
   listMCPResourcesTool,
+  listMCPResourceTemplatesTool,
   readMCPResourceTool,
   listMCPToolsTool,
   callMCPToolTool,
+  listMCPPromptsTool,
+  getMCPPromptTool,
   listMCPServersTool,
   addMCPServerTool,
   removeMCPServerTool,
@@ -520,9 +779,22 @@ export function buildZodSchemaForTool(tool: MCPListToolsEntry): ZodTypeAny {
   return jsonSchemaToZod({ ...jsonSchema, type: 'object' })
 }
 
+/** Tool annotations are untrusted server hints (spec security note); display only. */
+function pickAnnotationHints(tool: Tool): Record<string, unknown> {
+  const annotations = tool.annotations
+  if (!annotations) return {}
+  const hints: Record<string, unknown> = {}
+  if (annotations.readOnlyHint !== undefined) hints.readOnlyHint = annotations.readOnlyHint
+  if (annotations.destructiveHint !== undefined) hints.destructiveHint = annotations.destructiveHint
+  if (annotations.idempotentHint !== undefined) hints.idempotentHint = annotations.idempotentHint
+  if (annotations.openWorldHint !== undefined) hints.openWorldHint = annotations.openWorldHint
+  return hints
+}
+
 function buildDiscoveredToolDefinition({ serverName, tool }: DiscoveredTool): AnyToolDefinition {
   const id = formatMCPToolId(serverName, tool.name)
   const inputSchema = buildZodSchemaForTool(tool)
+  const displayName = tool.annotations?.title ?? tool.title ?? tool.name
   const baseDescription = tool.description
     ? `[MCP ${serverName}] ${tool.description}`
     : `Call the '${tool.name}' tool on MCP server '${serverName}'.`
@@ -530,20 +802,22 @@ function buildDiscoveredToolDefinition({ serverName, tool }: DiscoveredTool): An
 
   return {
     id,
-    displayName: `${serverName}: ${tool.name}`,
+    displayName: `${serverName}: ${displayName}`,
     description,
     inputSchema,
-    execute: async (parsed: unknown) => {
-      const client = await getOrCreateMCPClient(serverName)
+    execute: async (parsed: unknown, context: ToolExecutionContext) => {
+      const connection = await getOrCreateMCPClient(serverName)
       // Discovered schemas are runtime-dynamic by nature (MCP servers supply
       // arbitrary JSON Schema); narrow the validated input to a record here.
       const args: Record<string, unknown> = isPlainObject(parsed) ? parsed : {}
-      const result = await client.callTool({ name: tool.name, arguments: args })
+      const result = await callMCPTool(connection, serverName, { name: tool.name, arguments: args }, { signal: context.signal })
       return flattenCallToolResult(result)
     },
     getPermissionRequest: (input) => ({
       subject: `Call MCP tool ${serverName}:${tool.name}`,
-      metadata: { serverName, toolName: tool.name, arguments: input },
+      // Annotation hints are passed through for display/audit only; they never
+      // bypass the permission gate because server-supplied annotations are untrusted.
+      metadata: { serverName, toolName: tool.name, arguments: input, ...pickAnnotationHints(tool) },
     }),
   }
 }
@@ -563,8 +837,8 @@ export async function discoverMCPTools(options: { timeoutMs?: number } = {}): Pr
       }
 
       try {
-        const client = await withTimeout(getOrCreateMCPClient(server.name), timeoutMs, `connect to MCP server '${server.name}'`)
-        const listing = await withTimeout(client.listTools(), timeoutMs, `list tools for MCP server '${server.name}'`)
+        const { client } = await withTimeout(getOrCreateMCPClient(server.name), timeoutMs, `connect to MCP server '${server.name}'`)
+        const listing = await withTimeout(client.listTools(undefined), timeoutMs, `list tools for MCP server '${server.name}'`)
         const tools = listing.tools.map((tool) => buildDiscoveredToolDefinition({ serverName: server.name, tool }))
         discoveryCache.set(server.name, { tools })
         return tools

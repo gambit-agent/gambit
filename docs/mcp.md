@@ -1,0 +1,213 @@
+# Using MCP with Gambit
+
+Gambit is a Model Context Protocol **client**. It connects to MCP servers over
+`stdio` or `streamable-http` and exposes their tools, resources, and prompts to
+the agent. Server configuration, protocol coverage, and current limitations are
+described here.
+
+## Protocol support
+
+Gambit implements MCP specification revision **2026-07-28** on
+`@modelcontextprotocol/client` 2.6.0, and keeps working with older servers.
+
+Negotiation is automatic and happens on connect. Gambit probes the server with
+`server/discover`; a server that answers with 2026-07-28 support is driven over
+the stateless protocol (a per-request `_meta` envelope, `resultType`, and
+`subscriptions/listen`). Servers that do not answer the probe fall back to the
+legacy 2025-era `initialize` handshake. No user configuration chooses the era.
+
+| Feature | 2026-07-28 | Legacy fallback |
+|---|---|---|
+| Era negotiation | `server/discover` | `initialize` handshake |
+| Request envelope | per-request `_meta` | session-scoped, `initialize`-bound |
+| Sessions | stateless, no transport session | session per connection |
+| Tools | yes | yes |
+| Resources and templates | yes | yes |
+| Prompts | yes | yes |
+| Pagination | SDK aggregates pages, capped at 64 | same |
+| Caching hints | `ttlMs` / `cacheScope`, absent TTL treated as immediately stale | n/a |
+| Tasks extension | yes (Beta) | not available (extension is 2026-07-28 only) |
+| List-change subscriptions | `subscriptions/listen` | `notifications/*/list_changed` |
+| MRTR (`requestState` retry) | yes | n/a |
+
+Events, elicitation, sampling, roots, and logging are not implemented; see
+[Not supported or deprecated](#not-supported-or-deprecated).
+
+## Configuration
+
+Servers live in `~/.gambit/mcp-servers.json`. The path follows
+`GAMBIT_DATA_HOME` when that variable is set, so custom data homes and tests do
+not read the real user config. In headless mode, `--mcp-config <path>` points at
+a different file.
+
+```json
+{
+  "servers": {
+    "filesystem": {
+      "name": "filesystem",
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+      "cwd": "/workspace",
+      "env": { "LOG_LEVEL": "info" },
+      "enabled": true
+    },
+    "internal-api": {
+      "name": "internal-api",
+      "type": "streamable-http",
+      "url": "https://api.example.com/mcp",
+      "auth": {
+        "bearerToken": "your-token-here",
+        "customHeaders": { "X-Tenant": "acme" }
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+The `servers` object is keyed by server name; each entry repeats its `name` so the
+same document shape can be edited with tools. Fields:
+
+| Field | Applies to | Notes |
+|---|---|---|
+| `name` | all | Unique server id, used in tool names and permission subjects. |
+| `type` | all | `stdio` or `streamable-http`. |
+| `command`, `args` | stdio | Launch command and arguments. |
+| `cwd` | stdio | Working directory for the spawned process. |
+| `env` | stdio | Extra environment variables. |
+| `url` | streamable-http | Endpoint of the MCP server. |
+| `auth.bearerToken` | streamable-http | Sends `Authorization: Bearer <token>`. |
+| `auth.apiKey`, `auth.headerName` | streamable-http | Sends a key in a named header. |
+| `auth.customHeaders` | streamable-http | Static header map, also the storage for `headers` given to `add-mcp-server`. |
+| `enabled` | all | Disabled servers are skipped at startup. |
+
+Unknown fields are preserved when Gambit reads and re-saves the file, so
+hand-written or tool-specific keys survive a round trip. Protocol 2026-07-28 has
+no transport-level sessions, so HTTP auth headers are static and applied to
+every request.
+
+## Management tools
+
+Eleven built-in tools manage servers and browse their surface:
+
+| Tool | Purpose | Permission-gated |
+|---|---|---|
+| `list-mcp-servers` | List configured servers, including `cwd`. | no |
+| `add-mcp-server` | Add a server; accepts `cwd` and `headers`. | yes |
+| `remove-mcp-server` | Remove a server from the config. | yes |
+| `toggle-mcp-server` | Enable or disable a server. | yes |
+| `list-mcp-tools` | Discover tools; returns `title`, `outputSchema`, and `annotations`. | no |
+| `call-mcp-tool` | Invoke a server tool. | yes |
+| `list-mcp-resources` | Discover resources; returns `title` and `annotations`. | no |
+| `read-mcp-resource` | Read a resource; binary output includes `mimeType`. | yes |
+| `list-mcp-resource-templates` | List parameterized resource templates. | no |
+| `list-mcp-prompts` | List prompts exposed by a server. | no |
+| `get-mcp-prompt` | Fetch one prompt with arguments. | yes |
+
+Discovered tools are also registered directly as top-level tools named
+`mcp__<server>__<tool>`. Those entries are the preferred way to call a server
+tool once discovery has run; `call-mcp-tool` remains available for one-off
+calls, servers that changed tools mid-session, and cases where the model wants
+to bind arguments explicitly.
+
+Permission subjects read like `Call MCP tool <server>:<tool>`. A permission
+prompt is never skipped because of server-supplied metadata.
+
+## Tasks extension
+
+The Tasks extension (`io.modelcontextprotocol/tasks`, Beta) lets a server answer
+an expensive `tools/call` with a task handle instead of blocking. Gambit handles
+the polling transparently:
+
+- A task handle is polled with `tasks/get` at the interval the server reports in
+  `pollIntervalMs`.
+- The completed task's result is returned to the model exactly like a direct
+  tool result.
+- Failed and cancelled tasks are surfaced as tool errors, not empty results.
+- Aborting the run sends a cooperative `tasks/cancel` for the task.
+- If a task needs client input Gambit cannot supply, the task is cancelled and
+  the model gets a clear error rather than a hang.
+
+## Multi round-trip requests and client capabilities
+
+Gambit enables `inputRequired.autoFulfill`, so a server that needs another round
+trip can retry the request: when the server returns a retry that only needs
+`requestState` echoed back, Gambit resubmits automatically and the model sees a
+single normal result.
+
+Gambit deliberately does **not** declare elicitation, sampling, or roots client
+capabilities, and those features are deprecated in 2026-07-28. Servers that
+require them fail with a capability error (for example `-32021`, naming the
+missing capability) rather than prompting the user or hanging. The fix is
+server-side: expose the operation as a tool the client can drive with plain
+arguments.
+
+## List-change subscriptions
+
+Tools, prompts, and resources are subscribed for change notifications. On
+2026-07-28 the client auto-opens `subscriptions/listen`; on legacy servers it
+handles `notifications/tools/list_changed`, `prompts/list_changed`, and
+`resources/list_changed`. In both cases the notification refreshes the discovery
+cache, so a server can add or retract a tool mid-conversation and the next tool
+list reflects it without reconnecting.
+
+## Tool result handling
+
+- `structuredContent` is preferred over the mirrored text block whenever the
+  server provides it. The SDK validates `structuredContent` against the tool's
+  `outputSchema`; a mismatch is reported as a tool error instead of being passed
+  along silently.
+- Tool annotations - `title`, `readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint` - are surfaced by `list-mcp-tools`.
+- Display name precedence is `annotations.title` > `title` > `name`.
+- Annotations are untrusted server metadata. They are passed to the permission
+  layer and to display code only. A `readOnlyHint` on a server tool never
+  suppresses Gambit's own permission check.
+
+## Cancellation
+
+The tool-execution `AbortSignal` is forwarded into MCP list, call, and read
+requests, so pressing `Ctrl+C` or cancelling a background task aborts the
+in-flight request instead of letting it run to completion. When a cancelled call
+is a task, Gambit also sends `tasks/cancel` cooperatively.
+
+## Transport notes
+
+- `stdio` spawns the server as a child process with `command`, `args`, `cwd`,
+  and `env`. Process lifetime follows the Gambit session.
+- `streamable-http` posts JSON-RPC to `url` with static auth headers. There is
+  no transport session to re-establish in 2026-07-28.
+- HTTP+SSE is not supported. Servers that only offer it need an upgrade to
+  `streamable-http`.
+- Pagination is aggregated by the SDK up to a cap of 64 pages per listing.
+- Caching hints (`ttlMs`, `cacheScope`) are handled by the SDK; an absent TTL is
+  treated as immediately stale, so those listings are re-fetched rather than
+  reused.
+
+## Not supported or deprecated
+
+These are intentionally out of scope for now:
+
+- The Events extension (`io.modelcontextprotocol/events`).
+- MCP Apps and embedded UI.
+- Completions (`completion/complete`) tools.
+- OAuth flows; use static tokens and headers instead.
+- Client handlers for elicitation, sampling, roots, and logging (`logging/setLevel`).
+- `ping` as a liveness check.
+- MCP server mode: Gambit is a client only and never serves MCP to other clients.
+
+## Testing
+
+The MCP client has integration suites that spawn local servers and exercise both
+protocol eras over stdio, plus an in-process Streamable HTTP server:
+
+```bash
+bun test src/tools/mcp.integration.test.ts
+bun test src/tools/mcp-http.integration.test.ts
+```
+
+The suites resolve their config through `GAMBIT_DATA_HOME` (or the test
+override) instead of the real `~/.gambit/mcp-servers.json`. Run
+`bun run tsc --noEmit` alongside them when changing the MCP client bridge or the
+management tools.
