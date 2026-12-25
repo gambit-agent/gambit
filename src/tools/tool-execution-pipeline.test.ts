@@ -200,3 +200,27 @@ test('event observers see the outcome and cannot fail a completed call', async (
     ['tool.execute.after', 'completed'],
   ])
 })
+
+test('a tool that declares neither readOnly nor a permission request fails closed', async () => {
+  const requests: string[] = []
+  const permissionEngine = new PermissionEngine(async (input) => {
+    requests.push(input.subject)
+    return 'deny'
+  })
+  const define = (id: string, readOnly?: boolean) => ({
+    id,
+    displayName: id,
+    description: id,
+    inputSchema: z.object({}),
+    readOnly,
+    execute: async () => 'ran',
+  })
+  const pipeline = new DefaultToolExecutionPipeline(
+    createToolRegistry([define('undeclared'), define('reader', true)]),
+    pipelineOptions,
+  )
+
+  await expect(pipeline.run('undeclared', {}, { permissionEngine })).rejects.toThrow('Permission denied')
+  expect((await pipeline.run('reader', {}, { permissionEngine })).output).toBe('ran')
+  expect(requests).toEqual(['Run undeclared'])
+})

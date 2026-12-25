@@ -17,19 +17,17 @@ import {
   runShellInDirectory,
   runShell,
   summarizeBuiltInToolCompletion,
+  withLegacyAliases,
 } from './utils'
 import { relativeWorkspacePath, resolveWorkspacePath } from '../../lib/workspace'
 
 export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolDefinition[] {
-  const executeShellTool: ToolDefinition<typeof executeShellSchema, string> = {
-    id: 'executeShell',
-    displayName: 'Execute Shell',
+  const bashTool: ToolDefinition<typeof executeShellSchema, string> = {
+    id: 'bash',
+    displayName: 'Bash',
     description:
-      'Compatibility alias for bash. Run a bash command from the workspace root for inspections, tests, builds, or other CLI work.',
+      'Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations.',
     inputSchema: executeShellSchema,
-    hiddenFromModel: true,
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('executeShell', context.input, result, context.artifactPath),
     execute: async ({ command, background, timeoutMs, workdir, cwd }, context) => {
       if (typeof command !== 'string') {
         throw new Error('Parameter "command" must be a string.')
@@ -74,48 +72,28 @@ export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolD
     }),
   }
 
-  const bashTool: ToolDefinition<typeof executeShellSchema, string> = {
-    ...executeShellTool,
-    id: 'bash',
-    displayName: 'Bash',
-    hiddenFromModel: false,
-    description:
-      'Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations.',
-    summarize: (result, context) =>
-      summarizeBuiltInToolCompletion('bash', context.input, result, context.artifactPath),
-  }
-
-  // Previews captured at permission time, keyed by (name, arguments) and
-  // consumed by the matching execute call. Executing from the captured
-  // preview guarantees the shell directives that run are exactly the ones the
-  // user approved, even if the command file changes on disk in between.
-  // Entries expire after a short window so denied permissions don't leak
-  // stale approvals, and the map is capped to bound memory growth.
-  const PREVIEW_TTL_MS = 60_000
-  const MAX_APPROVED_PREVIEWS = 50
-  const approvedPreviews = new Map<string, { preview: SlashCommandPreview; createdAt: number }>()
-  const previewKey = (name: string, args: string | undefined) =>
-    JSON.stringify([name.replace(/^\//, '').trim(), args?.trim() ?? ''])
+  // The preview captured at permission time, keyed by the validated input the
+  // pipeline passes to both callbacks of one call. Executing it guarantees the
+  // shell directives that run are exactly the ones the user approved, however
+  // long approval took and whatever happened to the file meanwhile. Entries
+  // disappear with the call, so a denied approval can never be reused.
+  const approvedPreviews = new WeakMap<object, SlashCommandPreview>()
 
   const slashCommandTool: ToolDefinition<typeof slashCommandSchema, SlashCommandExecution> = {
     id: 'slashCommand',
     displayName: 'Slash Command',
     description: buildSlashCommandToolDescription(commands),
     inputSchema: slashCommandSchema,
-    execute: async ({ name, arguments: args }) => {
-      const key = previewKey(name, args)
-      const approved = approvedPreviews.get(key)
-      approvedPreviews.delete(key)
-      if (approved && Date.now() - approved.createdAt <= PREVIEW_TTL_MS) {
-        return executeSlashCommandFromPreview(approved.preview)
-      }
-      // No captured preview (e.g. no permission engine in this context):
-      // resolve from disk as before.
-      return executeSlashCommand(name, args)
+    execute: async (input) => {
+      const approved = approvedPreviews.get(input)
+      // Without a captured preview (no permission engine in this context) the
+      // command is resolved from disk.
+      return approved ? executeSlashCommandFromPreview(approved) : executeSlashCommand(input.name, input.arguments)
     },
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('slashCommand', context.input, result, context.artifactPath),
-    getPermissionRequest: async ({ name, arguments: args }) => {
+    getPermissionRequest: async (input) => {
+      const { name, arguments: args } = input
       // Resolve the command body and enumerate its embedded `!` shell
       // directives with the model-supplied arguments already substituted, so
       // the user approves the exact commands that would run. Directive-free
@@ -146,10 +124,7 @@ export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolD
       // Capture the resolved preview (even when directive-free) so execute
       // runs what was inspected here rather than re-reading the file — a file
       // that gains directives after approval cannot run them unapproved.
-      approvedPreviews.set(previewKey(name, args), { preview, createdAt: Date.now() })
-      while (approvedPreviews.size > MAX_APPROVED_PREVIEWS) {
-        approvedPreviews.delete(approvedPreviews.keys().next().value!)
-      }
+      approvedPreviews.set(input, preview)
 
       if (preview.shellDirectives.length === 0) {
         return null
@@ -168,5 +143,5 @@ export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolD
     },
   }
 
-  return [bashTool, executeShellTool, slashCommandTool]
+  return [...withLegacyAliases(bashTool, { executeShell: 'Execute Shell' }), slashCommandTool]
 }

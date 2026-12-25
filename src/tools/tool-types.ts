@@ -104,6 +104,13 @@ export interface ToolDefinition<InputSchema extends ZodTypeAny, Output> {
   shouldPersistLargeResult?: boolean
   maxInlineResultChars?: number
   hiddenFromModel?: boolean
+  /**
+   * Declares that the tool cannot change anything the user would want to
+   * approve. A tool that is neither `readOnly` nor provides
+   * `getPermissionRequest` goes through a generic permission request, so a
+   * forgotten callback fails closed.
+   */
+  readOnly?: boolean
   getPermissionRequest?: (
     input: z.infer<InputSchema>,
   ) => ToolPermissionRequest | null | Promise<ToolPermissionRequest | null>

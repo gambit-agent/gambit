@@ -1,3 +1,4 @@
+import { canonicalToolId, isFileMutationTool } from '../tools/tool-aliases'
 import type { PermissionDecision } from './permission-types'
 import { isReadOnlyShellCommand } from './shell-command-policy'
 
@@ -24,12 +25,8 @@ export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
 /** Tool IDs that are always safe to run (read-only). */
 const READ_ONLY_TOOLS = new Set([
   'read',
-  'readFile',
   'glob',
-  'globFiles',
   'grep',
-  'grepFiles',
-  'searchFiles',
   'readTaskOutput',
   'listTasks',
   'getTaskStatus',
@@ -44,12 +41,6 @@ const READ_ONLY_TOOLS = new Set([
  */
 const DELEGATION_TOOLS = new Set(['spawnAgent', 'runAgents', 'workflow'])
 
-/** Tools that write or edit workspace files. */
-const FILE_MUTATION_TOOLS = new Set(['write', 'writeFile', 'edit', 'editFile', 'patchFile'])
-
-/** Tools that execute shell commands. */
-const SHELL_TOOLS = new Set(['bash', 'executeShell'])
-
 export function evaluatePermissionMode(
   mode: PermissionMode,
   input: PermissionEvaluationInput,
@@ -58,14 +49,16 @@ export function evaluatePermissionMode(
     return 'allow'
   }
 
+  const toolId = canonicalToolId(input.toolId)
+
   // Read-only tools are always allowed
-  if (READ_ONLY_TOOLS.has(input.toolId)) {
+  if (READ_ONLY_TOOLS.has(toolId)) {
     return 'allow'
   }
 
   if (mode === 'Plan') {
     // exitPlanMode triggers the Plan approval overlay
-    if (input.toolId === 'exitPlanMode') {
+    if (toolId === 'exitPlanMode') {
       return 'ask'
     }
 
@@ -73,29 +66,29 @@ export function evaluatePermissionMode(
     // directives execute immediately — deny those in Plan mode. Directive-free
     // commands never reach the permission gate, but keep them allowed here for
     // defense in depth.
-    if (input.toolId === 'slashCommand') {
+    if (toolId === 'slashCommand') {
       return input.metadata?.hasShellDirectives ? 'deny' : 'allow'
     }
 
     // Allow writing to Plan files (detected by metadata)
-    if (FILE_MUTATION_TOOLS.has(input.toolId) && input.metadata?.isPlanFileWrite) {
+    if (isFileMutationTool(toolId) && input.metadata?.isPlanFileWrite) {
       return 'allow'
     }
 
-    if (DELEGATION_TOOLS.has(input.toolId)) {
+    if (DELEGATION_TOOLS.has(toolId)) {
       return 'allow'
     }
 
     // Research needs shell inspection (ls, cat, git status, grep...). Allow
     // commands that are strictly read-only and hard-deny anything that could
     // mutate the workspace, execute arbitrary code, or touch the network.
-    if (SHELL_TOOLS.has(input.toolId)) {
+    if (toolId === 'bash') {
       const command = typeof input.metadata?.command === 'string' ? input.metadata.command : ''
       return command && isReadOnlyShellCommand(command) ? 'allow' : 'deny'
     }
 
     // Workspace-mutating edits stay blocked while a Plan is being researched.
-    if (FILE_MUTATION_TOOLS.has(input.toolId)) {
+    if (isFileMutationTool(toolId)) {
       return 'deny'
     }
 

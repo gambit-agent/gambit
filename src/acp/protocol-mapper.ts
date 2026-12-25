@@ -14,6 +14,7 @@ import type {
 import { reasoningEfforts, type ReasoningEffort } from '../lib/model'
 import { createImageAttachment, type ImageAttachment } from '../lib/image-attachments'
 import type { PermissionMode } from '../permissions/permission-rules'
+import { canonicalToolId, isFileMutationTool } from '../tools/tool-aliases'
 import type { ConversationMessage, ConversationTurnRecord } from '../conversation/conversation-types'
 
 const MAX_ACP_TOOL_OUTPUT_CHARS = 16_384
@@ -62,10 +63,11 @@ export function promptBlocksToText(blocks: readonly ContentBlock[]): string {
 }
 
 export function getToolKind(toolName: string): ToolKind {
-  if (['read', 'readFile', 'glob', 'globFiles'].includes(toolName)) return 'read'
-  if (['grep', 'grepFiles', 'searchFiles'].includes(toolName)) return 'search'
-  if (['write', 'writeFile', 'edit', 'editFile', 'patchFile'].includes(toolName)) return 'edit'
-  if (['bash', 'executeShell', 'workflow'].includes(toolName)) return 'execute'
+  const toolId = canonicalToolId(toolName)
+  if (toolId === 'read' || toolId === 'glob') return 'read'
+  if (toolId === 'grep') return 'search'
+  if (isFileMutationTool(toolId)) return 'edit'
+  if (toolId === 'bash' || toolId === 'workflow') return 'execute'
   if (['spawnAgent', 'runAgents'].includes(toolName)) return 'think'
   if (toolName.toLowerCase().includes('fetch')) return 'fetch'
   if (toolName === 'enterPlanMode' || toolName === 'exitPlanMode') return 'switch_mode'

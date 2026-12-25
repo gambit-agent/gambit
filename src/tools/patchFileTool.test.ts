@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { setupTempWorkspace, type TempWorkspace } from "../lib/test-workspace";
+import { createFileTools } from "./builtins/file-tools";
+import { getSolePatchTarget } from "./builtins/patch-file";
 
 let workspace: TempWorkspace;
 let workspaceDir: string;
@@ -167,4 +169,60 @@ test("patch tool tolerates hunk offset backward by a few lines", async () => {
 
   expect(result).toContain(`Updated ${relativePath} via patch.`);
   expect(await Bun.file(absolutePath).text()).toBe("a\nb\nC\nd\ne\n");
+});
+
+function updateDiff(file: string, from: string, to: string): string {
+  return `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
+}
+
+test("a multi-file patch with one bad hunk changes nothing", async () => {
+  await writeFile(path.join(workspaceDir, "good.txt"), "one\n");
+  await writeFile(path.join(workspaceDir, "bad.txt"), "actual\n");
+
+  const patch = updateDiff("good.txt", "one", "two") + updateDiff("bad.txt", "expected", "new");
+  await expect(patchTool({ patch })).rejects.toThrow("Context mismatch");
+
+  expect(await Bun.file(path.join(workspaceDir, "good.txt")).text()).toBe("one\n");
+});
+
+test("a failed write rolls back the files already written", async () => {
+  await writeFile(path.join(workspaceDir, "first.txt"), "one\n");
+  // A file where the patch needs a directory makes the second write fail.
+  await writeFile(path.join(workspaceDir, "blocker"), "not a directory");
+
+  const patch = updateDiff("first.txt", "one", "two") +
+    "diff --git a/blocker/new.txt b/blocker/new.txt\n--- /dev/null\n+++ b/blocker/new.txt\n@@ -0,0 +1 @@\n+x\n";
+  await expect(patchTool({ patch })).rejects.toThrow("No files were changed.");
+
+  expect(await Bun.file(path.join(workspaceDir, "first.txt")).text()).toBe("one\n");
+});
+
+test("moving onto an existing file is refused, but changing only case works", async () => {
+  const dir = path.join(workspaceDir, "moves");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "a.txt"), "alpha\n");
+  await writeFile(path.join(dir, "b.txt"), "keep\n");
+  const move = (to: string) => `diff --git a/moves/a.txt b/moves/${to}\n--- a/moves/a.txt\n+++ b/moves/${to}\n@@ -1 +1 @@\n-alpha\n+beta\n`;
+
+  await expect(patchTool({ patch: move("b.txt") })).rejects.toThrow("already exists");
+  expect(await Bun.file(path.join(dir, "b.txt")).text()).toBe("keep\n");
+
+  await patchTool({ patch: move("A.txt") });
+  expect((await readdir(dir)).sort()).toEqual(["A.txt", "b.txt"]);
+  expect(await Bun.file(path.join(dir, "A.txt")).text()).toBe("beta\n");
+});
+
+test("the approval prompt names every file a patch touches", async () => {
+  const tool = createFileTools().find((definition) => definition.id === "patchFile")!;
+  const patch = updateDiff("one.txt", "a", "b") + updateDiff("two.txt", "a", "b");
+  const request = await tool.getPermissionRequest!({ patch });
+
+  expect(request?.subject).toBe("Apply patch: one.txt, two.txt");
+  expect(request?.metadata?.paths).toEqual(["one.txt", "two.txt"]);
+});
+
+test("only a patch confined to one file can count as a plan-file write", () => {
+  expect(getSolePatchTarget(updateDiff("plan.md", "a", "b"))).toBe(path.join(workspaceDir, "plan.md"));
+  const rename = "--- a/src/app.ts\n+++ b/plan.md\n@@ -1 +1 @@\n-a\n+b\n";
+  expect(getSolePatchTarget(rename, "plan.md")).toBeNull();
 });

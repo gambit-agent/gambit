@@ -345,6 +345,7 @@ const listMCPResourcesSchema = z.object({
 
 const listMCPResourcesTool: ToolDefinition<typeof listMCPResourcesSchema, string> = {
   id: 'list-mcp-resources',
+  readOnly: true,
   displayName: 'List MCP Resources',
   description:
     'List resource handles exposed by a configured MCP server. Returns mcp:// URIs to pass to read-mcp-resource. For parameterized resources, use list-mcp-resource-templates.',
@@ -370,6 +371,7 @@ const listMCPResourceTemplatesSchema = z.object({
 
 const listMCPResourceTemplatesTool: ToolDefinition<typeof listMCPResourceTemplatesSchema, string> = {
   id: 'list-mcp-resource-templates',
+  readOnly: true,
   displayName: 'List MCP Resource Templates',
   description:
     'List URI templates for parameterized resources exposed by a configured MCP server. Fill in the template and read the concrete URI with read-mcp-resource.',
@@ -424,6 +426,7 @@ const listMCPToolsSchema = z.object({
 
 const listMCPToolsTool: ToolDefinition<typeof listMCPToolsSchema, string> = {
   id: 'list-mcp-tools',
+  readOnly: true,
   displayName: 'List MCP Tools',
   description:
     'List raw tool names, namespaced IDs, descriptions, input schemas, output schemas, and annotations exposed by a configured MCP server.',
@@ -473,6 +476,7 @@ const listMCPPromptsSchema = z.object({
 
 const listMCPPromptsTool: ToolDefinition<typeof listMCPPromptsSchema, string> = {
   id: 'list-mcp-prompts',
+  readOnly: true,
   displayName: 'List MCP Prompts',
   description:
     'List prompts exposed by a configured MCP server. Returns prompt names, titles, descriptions, and argument definitions to pass to get-mcp-prompt.',
@@ -519,6 +523,7 @@ const listMCPServersSchema = z.object({
 
 const listMCPServersTool: ToolDefinition<typeof listMCPServersSchema, string> = {
   id: 'list-mcp-servers',
+  readOnly: true,
   displayName: 'List MCP Servers',
   description: 'List configured MCP servers, optionally including disabled entries. Use when the server name is unknown.',
   inputSchema: listMCPServersSchema,

@@ -172,11 +172,14 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     state: ExecutionState,
     context: Partial<ToolExecutionContext>,
   ): Promise<void> {
-    if (!state.definition.getPermissionRequest || !context.permissionEngine) {
+    const { definition } = state
+    if (!context.permissionEngine || (definition.readOnly && !definition.getPermissionRequest)) {
       return
     }
 
-    const permissionRequest = await state.definition.getPermissionRequest(state.parsedInput)
+    const permissionRequest = definition.getPermissionRequest
+      ? await definition.getPermissionRequest(state.parsedInput)
+      : { subject: `Run ${definition.displayName}` }
     if (!permissionRequest) {
       return
     }

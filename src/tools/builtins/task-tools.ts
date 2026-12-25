@@ -24,6 +24,7 @@ function inSession(context: ToolExecutionContext, id: string): boolean {
 export function createTaskTools(): AnyToolDefinition[] {
   const readTaskOutputTool: ToolDefinition<typeof readTaskOutputSchema, string> = {
     id: 'readTaskOutput',
+    readOnly: true,
     displayName: 'Read Task Output',
     description:
       'Read the most recent persisted stdout or agent output for a runtime task by taskId. Use after background shell or agent tasks finish.',
@@ -43,6 +44,7 @@ export function createTaskTools(): AnyToolDefinition[] {
 
   const listTasksTool: ToolDefinition<typeof listTasksSchema, Record<string, unknown>[]> = {
     id: 'listTasks',
+    readOnly: true,
     displayName: 'List Tasks',
     description: 'List runtime shell and agent tasks with status summaries. Use when you need to find a taskId.',
     inputSchema: listTasksSchema,
@@ -57,6 +59,7 @@ export function createTaskTools(): AnyToolDefinition[] {
 
   const getTaskStatusTool: ToolDefinition<typeof getTaskStatusSchema, Record<string, unknown> | string> = {
     id: 'getTaskStatus',
+    readOnly: true,
     displayName: 'Get Task Status',
     description: 'Read status metadata for a runtime task. Use readTaskOutput for full output.',
     inputSchema: getTaskStatusSchema,
@@ -72,6 +75,7 @@ export function createTaskTools(): AnyToolDefinition[] {
 
   const waitForTasksTool: ToolDefinition<typeof waitForTasksSchema, Record<string, unknown>[]> = {
     id: 'waitForTasks',
+    readOnly: true,
     displayName: 'Wait For Tasks',
     description:
       'Wait until runtime shell or agent tasks finish. Use this instead of sleeping or polling; then call readTaskOutput when full output is needed.',

@@ -108,3 +108,10 @@ test('agent role descriptions reflect intended tool scope', () => {
   expect(DEFAULT_AGENT_DEFINITIONS.worker.description).toContain('edits')
   expect(DEFAULT_AGENT_DEFINITIONS.worker.description).toContain('shell')
 })
+
+test('every built-in tool states how it is gated', () => {
+  const undeclared = [...catalog().values()]
+    .filter((tool) => !tool.readOnly && !tool.getPermissionRequest)
+    .map((tool) => tool.id)
+  expect(undeclared).toEqual([])
+})
