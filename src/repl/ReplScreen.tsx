@@ -1,6 +1,6 @@
 import { type ScrollBoxRenderable } from '@opentui/core'
 import { useRenderer, useTerminalDimensions } from '@opentui/react'
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useRef, type SetStateAction } from 'react'
 
 import type { LaunchOptions } from '../app/launch-options'
 import { getConversationGoal } from '../conversation/goal'
@@ -78,7 +78,6 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
 
   const composer = useReplComposer({ runtime })
   const { inputValue, setInputValue } = composer
-  const [thinkingEnabled, setThinkingEnabled] = useState(true)
   const overlays = useReplOverlays({ runtime })
   const { isLight, activeThemeId } = useTheme()
   const scrollboxRef = useRef<ScrollBoxRenderable | null>(null)
@@ -201,7 +200,6 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     apiKey,
     reasoningEffort,
     providerSlug,
-    thinkingEnabled,
     clearComposer: composer.clearComposer,
     openModelPicker,
     openSessionPicker,
@@ -241,6 +239,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   const { scrollToBottom } = useConversationAutoScroll(scrollboxRef, conversation.messages)
 
   const interactive = useInteractiveController({
+    initialThinkingEnabled: runtime.showThinking,
     inputValue,
     setInputValue,
     attachments: composer.attachments,
@@ -300,10 +299,6 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       return { row, lineCount }
     }, [composer.textareaRef]),
   })
-
-  useEffect(() => {
-    setThinkingEnabled(interactive.thinkingEnabled)
-  }, [interactive.thinkingEnabled])
 
   useFollowUpDrain({
     status: conversation.status,
@@ -384,6 +379,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     footerSegments,
   } = useReplStatus({
     conversation,
+    showThinking: interactive.thinkingEnabled,
     tasks: sessionTasks,
     modelId,
     reasoningEffort,
@@ -409,6 +405,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       <ReplHeader />
 
       <ConversationPanel
+        showThinking={interactive.thinkingEnabled}
         messages={conversation.messages}
         scrollboxRef={scrollboxRef}
         isLightTheme={isLight}
@@ -434,6 +431,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       />
 
       <ReplOverlayManager
+        showThinking={interactive.thinkingEnabled}
         sessionInitializing={sessionInitializing}
         modelId={modelId}
         modelPickerState={modelPickerState}

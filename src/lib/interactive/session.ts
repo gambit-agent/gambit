@@ -28,6 +28,8 @@ function compactSnapshotMessages(messages: UIMessage[]): UIMessage[] | null {
       ? {
           toolCallId: message.metadata.toolCallId,
           toolName: message.metadata.toolName,
+          // Keep the exact boundary between multi-paragraph traces and replies on rewind.
+          reasoningText: message.metadata.reasoningText,
         }
       : undefined,
   }))
@@ -39,7 +41,8 @@ function compactSnapshotMessages(messages: UIMessage[]): UIMessage[] | null {
 }
 
 export class InteractiveSession {
-  private thinking = true
+  constructor(private thinking = false) {}
+
   private permissionMode: PermissionMode = DEFAULT_INTERACTIVE_PERMISSION_MODE
   private abortController: AbortController | null = null
   private readonly snapshots: Snapshot[] = []

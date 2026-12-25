@@ -10,6 +10,7 @@ import { setWorkspaceRootForTesting } from '../../config'
 import { setUserGambitDirectoryForTesting } from '../../session/user-data-paths'
 import type { UIMessage } from '../../types/chat'
 import { useInteractiveController, type UseInteractiveControllerResult } from './controller'
+import { InteractiveSession } from './session'
 import { loadUserHistoryEntries, resetSessionHistoryForTesting } from './sessionHistory'
 
 let testSetup: Awaited<ReturnType<typeof testRender>> | null = null
@@ -134,6 +135,29 @@ async function settleHistory(entry: string): Promise<void> {
 function lines(count: number): string {
   return Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n')
 }
+
+test('an opt-in session preserves the reasoning boundary when rewinding', () => {
+  const session = new InteractiveSession(true)
+  expect(session.isThinkingEnabled).toBe(true)
+  const reasoningText = 'First paragraph.\n\nSecond paragraph.'
+  session.pushSnapshot([{
+    id: 'answer',
+    role: 'assistant',
+    content: `Reasoning:\n${reasoningText}\n\nAnswer.`,
+    timestamp: new Date(),
+    metadata: { reasoningText },
+  }])
+  expect(session.popSnapshot()?.[0]?.metadata?.reasoningText).toBe(reasoningText)
+})
+
+test('Tab toggles thinking traces on and off from a hidden default', async () => {
+  const harness = await mountHarness()
+  expect(harness.controller.thinkingEnabled).toBe(false)
+  await harness.press('\t')
+  expect(harness.controller.thinkingEnabled).toBe(true)
+  await harness.press('\t')
+  expect(harness.controller.thinkingEnabled).toBe(false)
+})
 
 test('submits the source text behind a collapsed paste label', async () => {
   const harness = await mountHarness()

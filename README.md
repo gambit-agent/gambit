@@ -178,11 +178,11 @@ Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.ga
 | `Ctrl+C` | Global | Abort current run (press twice within 800ms to exit) |
 | `Ctrl+D` | Global | Exit (press twice within 800ms to confirm) |
 | `Ctrl+L` | Global | Clear / redraw screen |
-| `Ctrl+O` | Global | Toggle transcript mode (expand tool call details) |
+| `Ctrl+O` | Global | Expand or collapse tool calls, including commands and output previews |
 | `Ctrl+R` | Global | Reverse history search |
 | `Ctrl+B` | Chat | Background current task / toggle task panel |
 | `Ctrl+S` | Chat | Stash prompt (save current input; press again to restore) |
-| `Tab` | Chat | Toggle thinking / extended reasoning |
+| `Tab` | Chat | Show or hide thinking traces for this session (hidden by default) |
 | `Shift+Tab` | Chat / Permission | Cycle Auto → Normal → Plan → Auto. Auto is the interactive default and allows edits and shell commands without prompting. |
 | `Page Up / Down` | Global | Scroll conversation by one page |
 | `Ctrl+Home / End` | Global | Jump to top / bottom of conversation |
@@ -313,6 +313,7 @@ Supported frontmatter fields: `name` (required, must match the directory), `desc
 
 ### Configuration
 
+- Set `"showThinking": true` in `~/.gambit/config.json` to show thinking traces at startup. Tab changes visibility for the current session, including saved messages. This display preference leaves model reasoning effort and transcript storage unchanged.
 - `max_depth` in `~/.gambit/config.json` — maximum nested delegated-agent launch depth (default `5`).
 - `GAMBIT_MAX_DELEGATION_DEPTH` — environment override for nested delegated-agent launch depth (default `5`).
 - `SKILL_CATALOG_CHAR_BUDGET` — truncation budget for the catalog embedded in the tool description (default `8000`). Long catalogs are summarized with a `… (N more skills)` note.

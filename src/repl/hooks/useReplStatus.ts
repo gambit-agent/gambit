@@ -20,6 +20,7 @@ interface UseReplStatusOptions {
     status: 'idle' | 'running'
   }
   tasks: TaskRecord[]
+  showThinking?: boolean
   modelId: string | null
   reasoningEffort: ReasoningEffort | null
   providerSlug: string | null
@@ -54,6 +55,7 @@ export function formatPendingInputLabel(followUpCount: number, steeringCount = 0
 
 export function useReplStatus({
   conversation,
+  showThinking = false,
   tasks,
   modelId,
   reasoningEffort,
@@ -167,6 +169,10 @@ export function useReplStatus({
       attributes: conversation.status === 'running' ? TextAttributes.BOLD : TextAttributes.DIM,
     },
   ]
+
+  if (showThinking) {
+    footerSegments.push({ key: 'thinking', content: 'traces on', fg: theme.reasoningFg })
+  }
 
   return {
     statusElapsed,

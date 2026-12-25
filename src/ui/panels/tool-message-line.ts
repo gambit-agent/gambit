@@ -89,7 +89,7 @@ function formatPath(value: unknown): string | null {
   return raw ? raw.replace(/\\/g, '/') : null
 }
 
-function parseEmbeddedDiff(value: unknown): { message: string; diff: string } | null {
+export function parseEmbeddedDiff(value: unknown): { message: string; diff: string } | null {
   if (typeof value !== 'string') {
     return null
   }

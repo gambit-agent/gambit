@@ -3,11 +3,13 @@ import { memo, useEffect, useMemo, useState, type RefObject } from 'react'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { inferFiletype } from '../../lib/change-diff'
+import { isRecord } from '../../session/jsonl'
 import { Markdown } from '../Markdown'
 import { getRolePresentation, layout, theme } from '../theme'
 import { HoverClipboardBox } from '../components/HoverClipboardBox'
 import {
   formatToolMessagePresentation,
+  parseEmbeddedDiff,
   previewTokenFg,
   toolMessageRunningFrames,
   toolMessageRunningIntervalMs,
@@ -15,6 +17,7 @@ import {
   type ToolMessagePresentationLine,
   type DiffPreviewSegment,
 } from './tool-message-line'
+import { formatActivitySummary, formatToolTranscript, shellExitCode } from './tool-transcript'
 
 /**
  * Presentation cache keyed on message identity. The animation frame only
@@ -48,6 +51,7 @@ export interface ConversationPanelProps {
   isLightTheme?: boolean
   activeThemeId?: string
   transcriptMode?: boolean
+  showThinking?: boolean
   onClipboardError?: (error: Error) => void
 }
 
@@ -60,51 +64,8 @@ const timestampFormatter = new Intl.DateTimeFormat(undefined, {
   second: '2-digit',
 })
 
-const timestampLabels: Record<ConversationMessage['role'], string> = {
-  system: 'System',
-  user: 'Sent',
-  assistant: 'Responded',
-  tool: 'Tool event',
-}
-
 function formatTimestamp(value: string): string {
   return timestampFormatter.format(new Date(value))
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
-}
-
-function parseEmbeddedDiff(value: unknown): { message: string; diff: string } | null {
-  if (typeof value !== 'string') {
-    return null
-  }
-
-  const match = value.match(/^(.*?)\n\nDiff:\n```diff\n([\s\S]*?)\n```\s*$/)
-  if (!match) {
-    return null
-  }
-
-  return { message: match[1] ?? '', diff: match[2] ?? '' }
-}
-
-function getToolResultMessage(value: unknown): unknown {
-  const embeddedDiff = parseEmbeddedDiff(value)
-  if (embeddedDiff) {
-    return embeddedDiff.message
-  }
-
-  const record = asRecord(value)
-  return typeof record?.message === 'string' ? record.message : value
-}
-
-function formatToolDetail(label: string, value: unknown, maxLength = 500): string | null {
-  if (value === undefined || value === null) {
-    return null
-  }
-  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
-  const truncated = text.length > maxLength ? `${text.slice(0, maxLength)}…` : text
-  return `${label}: ${truncated}`
 }
 
 export interface ParsedAssistantReasoning {
@@ -135,18 +96,25 @@ export function parseAssistantReasoning(content: string, reasoningText?: string)
   return { reasoning, response }
 }
 
+const reasoningCache = new WeakMap<ConversationMessage, ParsedAssistantReasoning>()
+
 function getAssistantReasoning(message: ConversationMessage): ParsedAssistantReasoning | null {
-  return message.role === 'assistant' ? parseAssistantReasoning(message.content, message.metadata?.reasoningText) : null
+  if (message.role !== 'assistant' || !message.content.startsWith('Reasoning:\n')) return null
+  const cached = reasoningCache.get(message)
+  if (cached) return cached
+  const parsed = parseAssistantReasoning(message.content, message.metadata?.reasoningText)
+  if (parsed) reasoningCache.set(message, parsed)
+  return parsed
 }
 
 export function shouldRenderMessageTimestamp(message: ConversationMessage, reasoning = getAssistantReasoning(message)): boolean {
-  return reasoning === null
+  return message.role !== 'user' && reasoning === null
 }
 
 function getToolDiff(message: ConversationMessage): { diff: string; filetype?: string } | null {
   const toolName = message.metadata?.toolName
-  const args = asRecord(message.metadata?.toolArgs)
-  const result = asRecord(message.metadata?.toolResult)
+  const args = isRecord(message.metadata?.toolArgs) ? message.metadata.toolArgs : null
+  const result = isRecord(message.metadata?.toolResult) ? message.metadata.toolResult : null
   const embeddedDiff = parseEmbeddedDiff(message.metadata?.toolResult)
   const diff =
     toolName === 'patchFile' && typeof args?.patch === 'string'
@@ -281,7 +249,7 @@ function ToolHeading({
     <text selectable>
       <span fg={bulletColor}>• </span>
       <span fg={theme.toolFg}>{leading}</span>
-      <span fg={theme.statusFg} attributes={TextAttributes.DIM}>{rest}</span>
+      <span fg={theme.mutedFg}>{rest}</span>
     </text>
   )
 }
@@ -300,7 +268,7 @@ function ToolNormalDetailLine({ text }: { text: string }) {
     <text selectable>
       <span fg={theme.userFg}>{match[1]}</span>
       <span fg={theme.toolFg}>{match[2]}</span>
-      <span fg={theme.statusFg} attributes={TextAttributes.DIM}>{match[3]}</span>
+      <span fg={theme.mutedFg}>{match[3]}</span>
     </text>
   )
 }
@@ -376,42 +344,21 @@ interface ConversationMessageItemProps {
   isLightTheme: boolean
   activeThemeId: string
   transcriptMode: boolean
+  showThinking: boolean
   toolMessageAnimationFrame: number
   onClipboardError?: (error: Error) => void
 }
 
-interface ToolMessageGroupProps {
-  messages: ConversationMessage[]
-  toolMessageAnimationFrame: number
-}
-
 type ConversationRenderItem =
   | { type: 'message'; message: ConversationMessage }
-  | { type: 'tool-group'; messages: ConversationMessage[] }
+  | { type: 'tool-group'; messages: ConversationMessage[]; thoughts: number }
 
-function canGroupToolPresentation(message: ConversationMessage): boolean {
-  const toolStatus = message.metadata?.toolStatus
-  // Failed and cancelled tools must stay visible on their own line instead of
-  // being folded invisibly into an "Explored" group.
-  if (message.role !== 'tool' || toolStatus === 'failed' || toolStatus === 'cancelled') {
+function canGroupTool(message: ConversationMessage): boolean {
+  if (message.role !== 'tool' || message.metadata?.toolStatus !== 'completed' || shellExitCode(message)) {
     return false
   }
-
-  const presentation = getToolMessagePresentation(message)
-  return presentation.heading === 'Explored' && presentation.detailLines.every((line) => line.kind === 'normal')
-}
-
-function getToolGroupKey(message: ConversationMessage): string | null {
-  if (!canGroupToolPresentation(message)) {
-    return null
-  }
-
-  return getToolMessagePresentation(message).heading
-}
-
-// Keyed by the first message only so appending to a group does not remount it.
-function getToolGroupRenderKey(messages: readonly ConversationMessage[]): string {
-  return `tool-group-${messages[0]?.id ?? 'empty'}`
+  // Keep inline change previews visible.
+  return getToolMessagePresentation(message).detailLines.every((line) => line.kind === 'normal')
 }
 
 /**
@@ -434,166 +381,123 @@ function collectAbsorbedPreambleIds(messages: readonly ConversationMessage[]): S
 export function groupConversationRenderItems(
   messages: readonly ConversationMessage[],
   transcriptMode: boolean,
+  showThinking = false,
 ): ConversationRenderItem[] {
-  // Transcript mode is the escape hatch for seeing the raw conversation, so it
-  // shows preamble messages in place rather than folded into the tool line.
-  if (transcriptMode) {
-    return messages.map((message) => ({ type: 'message', message }))
-  }
-
   const items: ConversationRenderItem[] = []
-  const absorbedPreambleIds = collectAbsorbedPreambleIds(messages)
+  const absorbed = transcriptMode ? null : collectAbsorbedPreambleIds(messages)
+  let pendingThoughts = 0
 
   for (const message of messages) {
-    if (message.role === 'assistant' && absorbedPreambleIds.has(message.id)) {
-      continue
-    }
-
-    const groupKey = getToolGroupKey(message)
-    const previous = items.at(-1)
-
-    if (groupKey && previous?.type === 'tool-group') {
-      const previousMessage = previous.messages.at(-1)
-      if (previousMessage && getToolGroupKey(previousMessage) === groupKey) {
-        previous.messages.push(message)
+    if (message.role === 'assistant') {
+      if (absorbed?.has(message.id)) continue
+      const reasoning = !showThinking && getAssistantReasoning(message)
+      if (reasoning && !reasoning.response.trim()) {
+        pendingThoughts++
         continue
       }
     }
 
-    if (groupKey) {
-      items.push({ type: 'tool-group', messages: [message] })
+    if (!transcriptMode && canGroupTool(message)) {
+      const previous = items.at(-1)
+      if (previous?.type === 'tool-group') {
+        previous.messages.push(message)
+        previous.thoughts += pendingThoughts
+      } else {
+        items.push({ type: 'tool-group', messages: [message], thoughts: pendingThoughts })
+      }
     } else {
       items.push({ type: 'message', message })
     }
+    pendingThoughts = 0
   }
 
   return items
 }
 
-const ToolMessageGroup = memo(function ToolMessageGroup({ messages, toolMessageAnimationFrame }: ToolMessageGroupProps) {
-  const latestMessage = messages[messages.length - 1]
-  if (!latestMessage) {
-    return null
-  }
-
-  const latestPresentation = getToolMessagePresentation(latestMessage, toolMessageAnimationFrame)
-  const detailLines = messages.flatMap((message) =>
-    getToolMessagePresentation(message, toolMessageAnimationFrame).detailLines,
-  )
+function ExpandedTool({ message, indicator }: { message: ConversationMessage; indicator?: string | null }) {
+  const { heading, output } = formatToolTranscript(message)
+  const status = message.metadata?.toolStatus
+  const artifactPath = message.metadata?.toolArtifactPath
+  const diff = status === 'completed' ? getToolDiff(message) : null
+  const exitCode = shellExitCode(message)
+  const problem = exitCode ? `Exit ${exitCode}` : status === 'failed' ? 'Failed' : status === 'cancelled' ? 'Cancelled' : null
 
   return (
     <box
       flexDirection="column"
-      gap={0}
-      paddingX={layout.messagePaddingX}
-      paddingY={0}
+      paddingX={layout.panelPaddingX}
+      paddingY={layout.messagePaddingY}
+      backgroundColor={theme.codeBlockBg}
+      border={['left']}
+      borderColor={problem ? theme.errorFg : theme.bodyBorder}
     >
-      <box flexDirection="row" gap={latestPresentation.indicator ? 1 : 0}>
-        {latestPresentation.indicator ? (
-          <text selectable fg={getToolStatusColor(latestMessage.metadata?.toolStatus)} attributes={TextAttributes.BOLD}>
-            {latestPresentation.indicator}
-          </text>
-        ) : null}
-        <ToolHeading heading={latestPresentation.heading} status={latestMessage.metadata?.toolStatus} />
-      </box>
-      {detailLines.map((line, index) => (
-        <ToolDetailLine key={`${line.kind}-${index}-${line.text}`} line={line} />
-      ))}
+      <text selectable fg={theme.headingFg}>
+        {indicator ? <span fg={theme.headerAccent}>{`${indicator} `}</span> : null}
+        {heading}
+      </text>
+      {output || problem || artifactPath ? (
+        <box flexDirection="column" marginTop={1}>
+          {output && output !== problem ? <text selectable fg={theme.mutedFg}>{output}</text> : null}
+          {problem ? <text selectable fg={status === 'cancelled' ? theme.warningFg : theme.errorFg}>{problem}</text> : null}
+          {artifactPath ? <text selectable fg={theme.mutedFg}>{`Full output · ${artifactPath}`}</text> : null}
+        </box>
+      ) : null}
+      {diff ? <ToolDiffView diff={diff.diff} filetype={diff.filetype} /> : null}
     </box>
   )
-}, areToolMessageGroupPropsEqual)
-
-function areToolMessageGroupPropsEqual(
-  previous: ToolMessageGroupProps,
-  next: ToolMessageGroupProps,
-): boolean {
-  if (previous.messages !== next.messages) {
-    if (previous.messages.length !== next.messages.length) {
-      return false
-    }
-    for (let index = 0; index < previous.messages.length; index += 1) {
-      if (previous.messages[index] !== next.messages[index]) {
-        return false
-      }
-    }
-  }
-
-  // Animation frames only matter while a grouped message is still running.
-  const hasRunningMessage = next.messages.some(
-    (message) => message.metadata?.toolStatus === 'started',
-  )
-  return !(hasRunningMessage && previous.toolMessageAnimationFrame !== next.toolMessageAnimationFrame)
 }
+
+interface ToolMessageGroupProps {
+  messages: ConversationMessage[]
+  thoughts: number
+  activeThemeId: string
+}
+
+const ToolMessageGroup = memo(function ToolMessageGroup({ messages, thoughts }: ToolMessageGroupProps) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <box flexDirection="column" gap={layout.sectionGap}>
+      <box
+        paddingX={layout.messagePaddingX}
+        onMouseDown={(event) => {
+          if (event.button !== MouseButton.LEFT) return
+          event.preventDefault()
+          setExpanded((current) => !current)
+        }}
+      >
+        <text selectable={false} fg={theme.mutedFg}>
+          {`${expanded ? '−' : '+'} ${formatActivitySummary(messages, thoughts)}`}
+        </text>
+      </box>
+      {expanded ? messages.map((message) => <ExpandedTool key={message.id} message={message} />) : null}
+    </box>
+  )
+}, (previous, next) =>
+  previous.activeThemeId === next.activeThemeId &&
+  previous.thoughts === next.thoughts &&
+  (previous.messages === next.messages || (
+    previous.messages.length === next.messages.length &&
+    previous.messages.every((message, index) => message === next.messages[index])
+  )),
+)
 
 const ConversationMessageItem = memo(function ConversationMessageItem({
   message,
   transcriptMode,
+  showThinking,
   toolMessageAnimationFrame,
   onClipboardError,
 }: ConversationMessageItemProps) {
   const isToolMessage = message.role === 'tool'
   const presentation = getRolePresentation(message.role, theme)
   const isUser = message.role === 'user'
-  const assistantReasoning = getAssistantReasoning(message)
-  const hasAssistantResponse = Boolean(assistantReasoning?.response.trim())
-  const renderTimestamp = shouldRenderMessageTimestamp(message, assistantReasoning)
-  const attachments = message.metadata?.attachments ?? []
-  const clipboardContent = attachments.length > 0
-    ? [message.content, ...attachments.map((attachment) => `[Image: ${attachment.name}]`)].filter(Boolean).join('\n')
-    : message.content
-
   if (isToolMessage) {
     const toolPresentation = getToolMessagePresentation(message, toolMessageAnimationFrame)
-    const toolLine = { indicator: toolPresentation.indicator, text: `• ${toolPresentation.heading}` }
-    const toolDiff = message.metadata?.toolStatus === 'completed' ? getToolDiff(message) : null
-
     if (transcriptMode) {
-      const argsDetail = formatToolDetail('Args', message.metadata?.toolArgs)
-      const resultDetail = formatToolDetail('Result', getToolResultMessage(message.metadata?.toolResult))
-      const artifactPath = message.metadata?.toolArtifactPath
-
-      return (
-        <box
-          flexDirection="column"
-          paddingX={layout.messagePaddingX}
-          paddingY={1}
-          gap={0}
-          style={{
-            border: ['left'],
-            borderColor: theme.toolFg,
-            paddingLeft: 2,
-          }}
-        >
-          <box flexDirection="row" gap={1}>
-            {toolLine.indicator ? (
-              <text selectable fg={getToolStatusColor(message.metadata?.toolStatus)} attributes={TextAttributes.BOLD}>
-                {toolLine.indicator}
-              </text>
-            ) : null}
-            <text selectable fg={theme.toolFg} attributes={TextAttributes.BOLD}>
-              {toolLine.text}
-            </text>
-          </box>
-          {argsDetail ? (
-            <text selectable fg={theme.statusFg} attributes={TextAttributes.DIM}>
-              {argsDetail}
-            </text>
-          ) : null}
-          {resultDetail ? (
-            <text selectable fg={theme.statusFg}>
-              {resultDetail}
-            </text>
-          ) : null}
-          {artifactPath ? (
-            <text selectable fg={theme.statusFg} attributes={TextAttributes.DIM}>
-              {`Path: ${artifactPath}`}
-            </text>
-          ) : null}
-          {toolDiff ? <ToolDiffView diff={toolDiff.diff} filetype={toolDiff.filetype} /> : null}
-        </box>
-      )
+      return <ExpandedTool message={message} indicator={toolPresentation.indicator} />
     }
 
+    const exitCode = shellExitCode(message)
     return (
       <box
         flexDirection="column"
@@ -607,7 +511,10 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
               {toolPresentation.indicator}
             </text>
           ) : null}
-          <ToolHeading heading={toolPresentation.heading} status={message.metadata?.toolStatus} />
+          <ToolHeading
+            heading={exitCode ? `Exit ${exitCode} · ${toolPresentation.heading}` : toolPresentation.heading}
+            status={exitCode ? 'failed' : message.metadata?.toolStatus}
+          />
         </box>
         {toolPresentation.detailLines.map((line, index) => (
           <ToolDetailLine key={`${line.kind}-${index}-${line.text}`} line={line} />
@@ -616,14 +523,26 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
     )
   }
 
+  const reasoning = getAssistantReasoning(message)
+  const response = reasoning?.response ?? message.content
+  const renderTimestamp = shouldRenderMessageTimestamp(message, reasoning)
+  const attachments = message.metadata?.attachments ?? []
+  const content = showThinking ? message.content : response
+  const clipboardContent = attachments.length > 0
+    ? [content, ...attachments.map((attachment) => `[Image: ${attachment.name}]`)].filter(Boolean).join('\n')
+    : content
+
   return (
     <HoverClipboardBox
       content={clipboardContent}
       onCopyError={onClipboardError}
       flexDirection="column"
-      alignItems={isUser ? 'flex-end' : 'flex-start'}
-      paddingX={layout.messagePaddingX}
-      paddingY={1}
+      alignItems="flex-start"
+      border={isUser ? ['left'] : undefined}
+      borderColor={isUser ? theme.headerAccent : undefined}
+      backgroundColor={isUser ? theme.userBg : undefined}
+      paddingX={isUser ? layout.panelPaddingX : layout.messagePaddingX}
+      paddingY={isUser ? layout.messagePaddingY : 0}
     >
       <box flexDirection="column" gap={0}>
         {attachments.map((attachment) => (
@@ -631,28 +550,20 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
             {`▧ ${attachment.name}`}
           </text>
         ))}
-        {assistantReasoning ? (
-          <>
-            <ReasoningSummary
-              content={assistantReasoning.reasoning}
-              tokens={message.metadata?.reasoningTokens}
-              hasResponse={hasAssistantResponse}
-            />
-            {hasAssistantResponse ? (
-              <Markdown
-                content={assistantReasoning.response}
-                textColor={presentation.textColor}
-                strongColor={theme.responseStrongFg}
-              />
-            ) : null}
-          </>
-        ) : (
+        {showThinking && reasoning ? (
+          <ReasoningSummary
+            content={reasoning.reasoning}
+            tokens={message.metadata?.reasoningTokens}
+            hasResponse={Boolean(response.trim())}
+          />
+        ) : null}
+        {response ? (
           <Markdown
-            content={message.content}
+            content={response}
             textColor={presentation.textColor}
             strongColor={message.role === 'assistant' ? theme.responseStrongFg : presentation.textColor}
           />
-        )}
+        ) : null}
       </box>
       {renderTimestamp ? (
         <box marginTop={1}>
@@ -674,6 +585,7 @@ function areConversationMessageItemPropsEqual(
     previous.isLightTheme !== next.isLightTheme ||
     previous.activeThemeId !== next.activeThemeId ||
     previous.transcriptMode !== next.transcriptMode ||
+    previous.showThinking !== next.showThinking ||
     previous.onClipboardError !== next.onClipboardError
   ) {
     return false
@@ -692,13 +604,14 @@ export function ConversationPanel({
   isLightTheme = false,
   activeThemeId = "",
   transcriptMode = false,
+  showThinking = false,
   onClipboardError,
 }: ConversationPanelProps) {
   const [toolMessageAnimationFrame, setToolMessageAnimationFrame] = useState(0)
   const visibleMessages = useMemo(() => messages.filter((message) => !message.hidden), [messages])
   const renderItems = useMemo(
-    () => groupConversationRenderItems(visibleMessages, transcriptMode),
-    [transcriptMode, visibleMessages],
+    () => groupConversationRenderItems(visibleMessages, transcriptMode, showThinking),
+    [transcriptMode, visibleMessages, showThinking],
   )
   const hasRunningToolMessage = messages.some(
     (message) => message.role === 'tool' && message.metadata?.toolStatus === 'started',
@@ -735,31 +648,37 @@ export function ConversationPanel({
         },
         contentOptions: {
           flexDirection: 'column',
-          gap: 0,
-          paddingY: 1,
+          gap: layout.sectionGap,
+          paddingY: layout.messagePaddingY,
           backgroundColor: theme.background,
         },
       }}
     >
-      {renderItems.map((item) =>
-        item.type === 'tool-group' ? (
-          <ToolMessageGroup
-            key={getToolGroupRenderKey(item.messages)}
-            messages={item.messages}
-            toolMessageAnimationFrame={toolMessageAnimationFrame}
-          />
-        ) : (
+      {renderItems.map((item) => {
+        if (item.type === 'tool-group' && item.messages.length > 1) {
+          return (
+            <ToolMessageGroup
+              key={`tool-group-${item.messages[0]!.id}`}
+              messages={item.messages}
+              thoughts={item.thoughts}
+              activeThemeId={activeThemeId}
+            />
+          )
+        }
+        const message = item.type === 'message' ? item.message : item.messages[0]!
+        return (
           <ConversationMessageItem
-            key={item.message.id}
-            message={item.message}
+            key={message.id}
+            message={message}
             isLightTheme={isLightTheme}
             activeThemeId={activeThemeId}
             transcriptMode={transcriptMode}
+            showThinking={showThinking}
             toolMessageAnimationFrame={toolMessageAnimationFrame}
             onClipboardError={onClipboardError}
           />
-        ),
-      )}
+        )
+      })}
     </scrollbox>
   )
 }

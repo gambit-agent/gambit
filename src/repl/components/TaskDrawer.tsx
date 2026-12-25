@@ -135,7 +135,7 @@ function formatPreviewLines(text: string, maxLines: number, maxWidth: number): s
     .slice(-maxLines)
 }
 
-async function readTranscriptLines(task: TaskRecord, maxLines: number): Promise<TranscriptLine[]> {
+async function readTranscriptLines(task: TaskRecord, maxLines: number, showThinking: boolean): Promise<TranscriptLine[]> {
   if (!task.transcriptPath) {
     return []
   }
@@ -145,6 +145,7 @@ async function readTranscriptLines(task: TaskRecord, maxLines: number): Promise<
     return entries
       .map((entry) => parseTranscriptEntry(entry))
       .filter((line): line is TranscriptLine => Boolean(line))
+      .filter((line) => showThinking || line.kind !== 'reasoning')
       .slice(-maxLines)
   } catch (error) {
     if ((error as { code?: string }).code === 'ENOENT') {
@@ -577,6 +578,7 @@ function EmptyDetail({ goal, width, filtered }: { goal: string | null; width: nu
 // ---------------------------------------------------------------------------
 
 export function TaskDrawer({
+  showThinking = false,
   activeTasks,
   recentTasks,
   selectedTaskIndex,
@@ -591,6 +593,7 @@ export function TaskDrawer({
   onSearchChange,
   onClose,
 }: {
+  showThinking?: boolean
   activeTasks: TaskRecord[]
   recentTasks: TaskRecord[]
   selectedTaskIndex: number
@@ -670,7 +673,7 @@ export function TaskDrawer({
       try {
         const [output, transcript] = await Promise.all([
           readTaskOutputTail(selectedTask.id, OUTPUT_TAIL_BYTES),
-          readTranscriptLines(selectedTask, MAX_TRANSCRIPT_LINES),
+          readTranscriptLines(selectedTask, MAX_TRANSCRIPT_LINES, showThinking),
         ])
         if (cancelled) {
           return
@@ -716,7 +719,7 @@ export function TaskDrawer({
         clearInterval(refresh)
       }
     }
-  }, [detailWidth, outputLineLimit, selectedTask?.id, selectedTask?.progressSummary, selectedTask?.status])
+  }, [detailWidth, outputLineLimit, selectedTask?.id, selectedTask?.progressSummary, selectedTask?.status, showThinking])
 
   const now = Date.now()
   const activeRows = rows.filter((row) => row.group === 'active')
