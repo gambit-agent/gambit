@@ -215,27 +215,28 @@ flowchart LR
 | Model / providers | `src/model/` registry + capability matrix | split across `src/lib/providers.ts`, `model.ts`, `model-info.ts`, `modelPicker.ts`, `directProviderModels.ts`, `openrouterModels.ts`, `codex-*.ts` |
 | Conversation | store + runner + `message-model.ts` | `src/conversation/*`; `UIMessage` (`src/types/chat.ts`) duplicates `ConversationMessage` |
 | Tools | registry + pool + executor | registry + pipeline in `src/tools/*`; per-turn tool selection is a filter inside `createAiToolMap` |
-| Commands | one command registry | inline dispatch duplicated in `src/repl/hooks/useReplSubmit.ts` and `src/app/headless-runner.ts` |
+| Commands | one command registry | `src/app/turn-input.ts` prepares and runs input for the TUI, headless mode and ACP; each front end keeps only the commands it owns |
 | Tasks | runtime separate from durable work items | `src/tasks/*` plus placeholder `src/workboard/*` |
 | Memory | typed markdown + retrieval | implemented in `src/memory/*` |
 | Extensions | plugins contribute hooks, later tools/providers | hooks only (`src/hooks/plugin-hooks.ts`); plugin ecosystem is a non-goal for this phase |
 | Frontends | shell + panels | `src/app/*` + `src/repl/*` + `src/ui/*`; ACP reuses bootstrap |
 
-## Known drift (from the audit backlog)
+## Rules the code relies on
 
-These are verified findings that this architecture still violates; see
-`docs/audit/work-notes.md` for detail and suggested fixes.
+- **Workspace root:** `config.workspaceRoot` is the single source of truth, one
+  per process. `bootstrapAppRuntime` binds it; `rootPath` arguments exist for
+  storage helpers and tests.
+- **User directory:** everything under `~/.gambit` resolves through
+  `getUserGambitDirectory()`, so `GAMBIT_DATA_HOME` moves all of it.
+  `~/.agents/skills` is a cross-client convention and does not move.
+- **Permissions fail closed:** a tool declares `readOnly` or
+  `getPermissionRequest`. With neither, the pipeline asks with a generic request.
+- **Diagnostics:** non-fatal problems go through `reportWarning`
+  (`src/lib/diagnostics.ts`). Never use `console.*`: stderr corrupts the TUI and
+  stdout is the ACP / `stream-json` channel.
+- **Tool ids:** branch on `canonicalToolId(id)` (`src/tools/tool-aliases.ts`)
+  instead of listing legacy aliases.
+- **Discovery caches** serve listings and autocomplete only. Anything about to be
+  executed is loaded with `{ fresh: true }`.
 
-- `workspaceRoot` is a mutable module global while
-  `ToolExecutionContext.workspaceRoot` is threaded and ignored by tools.
-- `getUserGambitDirectory()` is bypassed by `user-config.ts`,
-  `slash-command/loader.ts`, `skills.ts`, `promptTemplates.ts` (all read
-  `homedir()` directly).
-- Permission gating is opt-in: `DefaultToolExecutionPipeline` skips the gate
-  when a definition omits `getPermissionRequest`.
-- Tool identity, summaries and allow-lists are hardcoded in five modules
-  (`permissions/permission-rules.ts`, `lib/toolSummaries.ts`,
-  `ui/panels/tool-transcript.ts`, `agents/agent-tool-policy.ts`, plus alias
-  spreads in `tools/builtins/`).
-- `console.*` is still used in several modules even though stderr writes
-  corrupt the TUI alt-screen; `src/app/runtime-warnings.ts` is the intended sink.
+Open items are tracked in `docs/audit/work-notes.md`.

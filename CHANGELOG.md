@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- `GAMBIT_DATA_HOME` now also covers `config.json` and user skills, slash commands, prompt templates and plugins. If you set it, move those files from `~/.gambit` to the new directory.
+- `command.execute.after` runs when the command's model turn has ended and can no longer rewrite the prompt.
+- Tools that declare neither `readOnly` nor a permission request ask for approval instead of running unchecked.
+- `patchFile` approval prompts list every file the patch touches.
+- Default and worker subagents can activate skills.
 - MCP tool results prefer `structuredContent` over the mirrored text block when present, and the SDK validates it against the tool's `outputSchema`.
 - MCP tool annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) are surfaced by `list-mcp-tools`, used for display-name precedence (`annotations.title` > `title` > `name`), and passed to the permission layer as untrusted metadata only.
 - `list-mcp-tools` output now includes `title`, `outputSchema`, and `annotations`; `list-mcp-resources` includes `title` and `annotations`; `read-mcp-resource` binary output includes `mimeType`.
@@ -45,6 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- `gambit -p` no longer hangs when the model calls `askUserQuestion`; the tool is not offered in headless runs.
+- `edit` with `replaceAll`, slash-command arguments, and prompt-template arguments are inserted literally; `$&`, `$1` and similar were expanded.
+- Oversized shell and search output tells the model it was truncated instead of reporting a handful of missing characters.
+- `patchFile` applies all of a patch or none of it, refuses to move a file onto an existing one, and survives case-only renames on Windows and macOS.
+- A plugin that fails to load is reported in the TUI, headless and ACP; a hook that throws no longer hides the real tool error.
+- `/compact` and automatic compaction use the model's context window for direct providers, not a fixed 80k tokens.
+- `/swarm` starts explorers when sent through ACP.
+- `#` memory notes that begin with the same words no longer overwrite each other, and notes without latin characters can be saved.
+- Conversation, task and permission files survive brief file locks on Windows and keep their permissions and symlinks when rewritten.
+- Diagnostics no longer write to stdout, which ACP and `stream-json` use for protocol messages.
 - The TUI now runs React's production build. `bun run` leaves `NODE_ENV` unset and `bun build --compile` inlined `development`, so the npm launcher, `bun run src/gambit.tsx`, and released binaries were all rendering with React's development build. The CLI entry defaults `NODE_ENV` to `production` at startup and the compile script, Makefile, and release workflow set it at build time.
 - ACP cancellation now aborts active model turns and reports the protocol `cancelled` stop reason.
 - ACP model and slash-command capabilities are published after new and resumed session setup so clients such as Zed can render their native selectors and command menus.

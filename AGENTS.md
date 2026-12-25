@@ -24,7 +24,7 @@ Source lives in `src/` organized by feature:
 - `trajectory/` - ATIF trajectory export and validation
 - `types/` - TypeScript definitions
 - `ui/` - `@opentui/react` components
-- `workboard/` - Workboard UI
+- `workboard/` - Work-item store (placeholder; nothing imports it yet)
 - `workflows/` - Dynamic workflow parsing and runtime
 
 See [`docs/architecture.md`](docs/architecture.md) for the runtime diagrams: entry points, one conversation turn, the tool pipeline, delegation/tasks, persistence, and known layering drift.
@@ -36,7 +36,7 @@ Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtim
 - `bun install` — install dependencies
 - `bun run src/index.tsx` — start dev UI/CLI
 - `bun run src/gambit.tsx` — run standalone CLI
-- `bun test` — run all tests; add a path to run a specific file
+- `bun test` — run all tests; add a path to run a specific file, or `--parallel` for the fastest full run
 - `bun run typecheck` — type-check without building (runs `tsc --noEmit`)
 
 ## Coding Style & Naming Conventions

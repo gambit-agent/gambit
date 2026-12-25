@@ -117,70 +117,58 @@ Done:
   `make build` documented; the Makefile delegates to package scripts and
   exposes `install-local` as an alias of `install`; docs use `bun run typecheck`.
 
+## F — Follow-up pass: review findings and backlog
+
+Closes the nine findings from the review of A–E and most of the backlog.
+
+Corrections to the notes above:
+- The MCP elicitation failure was a **test** bug, not a pre-existing client bug.
+  `expect(promise).rejects` waits without draining the child's stdout, so the
+  reply was only read after the SDK's 60s timeout. The test now settles the call
+  first; the file went from 62s to 2.5s. Avoid `expect(promise).rejects` when the
+  promise depends on a child process.
+- B removed the tool events from the generic `event` hook; they are back.
+  `command.execute.after` now fires after the turn rather than after expansion.
+- C's caches are bypassed (`{ fresh: true }`) wherever a skill or command is
+  about to run, and both use `src/lib/catalog-cache.ts`.
+
+Backlog items closed: permission gate, slash-preview approval window, `/compact`
+context size, atomic `patchFile` and its approval prompt, memory slug collisions,
+skills for child agents, workspace-root ownership, `homedir()` bypasses, alias
+lists, `lib/jsonl.ts`, `console.*` sink, `AGENTS.md` workboard text, and the
+command dispatch duplicated between the TUI and headless mode.
+
+Found and fixed along the way: `$&`-style expansion in `edit`/commands/templates,
+`gambit -p` hanging on `askUserQuestion`, `/swarm` ignored over ACP, debug output
+on the protocol channel, and a plan-mode bypass through a patch that renames a
+workspace file onto the plan file.
+
+New shared modules: `src/app/turn-input.ts`, `src/lib/diagnostics.ts`,
+`src/lib/catalog-cache.ts`, `src/tools/tool-aliases.ts`,
+`src/tools/builtins/patch-file.ts`.
+
+### Plugin system decision
+
+Plugins stay hook-only. The prerequisites for plugin-contributed tools now exist
+(gating that fails closed, declared `readOnly`), but nothing needs them yet. When
+something does, add a `tools` entry to `GambitHookMap` and register it through
+`ToolRegistry`; no other layer has to change.
+
 ## Verification (whole tree)
 
-- `bun run tsc --noEmit` — clean.
-- `bun run lint` — `Checked 374 files. No fixes applied.`
-- `bun test` — 940 pass, 3 skip, 1 fail. The failure is pre-existing on `main`
-  and unrelated: `MCP 2026-07-28 client > surfaces a clear error when a server
-  requires unsupported elicitation` times out at 5s in
-  `src/tools/mcp.integration.test.ts` (reproduced on a clean `origin/main`
-  worktree). One skip is the POSIX-only signal test in
-  `src/tasks/shell-task-runner.test.ts`.
+- `bun run typecheck` and `bun run lint` — clean.
+- `bun test --parallel=10` — 969 pass, 4 skip, 0 fail in about 8s. The skips
+  include the POSIX-only signal and symlink/permission tests, so those two paths
+  have not been run on Windows; CI covers them on Linux.
+- Compiled binary: version and swarm smoke tests, a headless shell command, a
+  broken plugin, and an ACP `initialize` + `session/new` exchange.
 
-## Backlog — verified findings NOT fixed in this pass
+## Backlog — open
 
-Each item was observed in this audit but deliberately deferred. Pick one per
-worker; keep ownership disjoint as above.
-
-Correctness / security:
-- `src/tools/tool-execution-pipeline.ts`: permission gating is opt-in per tool
-  (`if (!state.definition.getPermissionRequest …) return`). A plugin or MCP
-  tool that forgets the callback bypasses plan-mode denial. Derive the gate from
-  declared metadata instead of callback presence.
-- `src/tools/builtins/command-tools.ts`: slash-command preview TTL is 60s from
-  *creation*, checked at execute time; an approval taking longer re-reads the
-  command file from disk, defeating the anti-TOCTOU guard. Arm the TTL at
-  approval.
-- `src/app/headless-runner.ts`: `/compact` calls `compact()` without
-  `apiKey`/`modelId`, so compaction falls back to the hard-coded 80k token
-  limit instead of the model's context window.
-- `src/tools/builtins/file-tools.ts`: `patchFile` writes files in a loop with no
-  rollback and asks for approval with `metadata.path: null` for multi-file
-  patches, so the user cannot see the targets.
-- `src/app/bootstrap.ts`: `saveMemoryEntry` hardcodes `type: 'feedback'` and
-  derives the slug from the first six words, so two different `#` entries with
-  the same prefix overwrite each other.
-- `src/agents/agent-tool-policy.ts`: child agents get neither `activateSkill`
-  nor MCP tools, but do get `askUserQuestion` (a background agent can block on
-  a question).
-
-Performance / architecture:
-- `src/config.ts` exports a mutable `workspaceRoot` while
-  `ToolExecutionContext.workspaceRoot` is threaded everywhere and ignored by
-  tools (`lib/workspace.ts`, `file-tools.ts`, `skills.ts`,
-  `slash-command/loader.ts`). Pick one source of truth.
-- `src/lib/skills.ts`, `lib/slash-command/loader.ts`, `lib/promptTemplates.ts`
-  and `session/user-config.ts` still build `~/.gambit` paths from `homedir()`,
-  bypassing `getUserGambitDirectory()`.
-- Tool identity and summaries are hardcoded across five places
-  (`permissions/permission-rules.ts` sets, `lib/toolSummaries.ts` name chains,
-  `ui/panels/tool-transcript.ts`, `agents/agent-tool-policy.ts`) plus
-  copy-pasted alias definitions in `file-tools.ts` / `command-tools.ts`.
-  Moving `category`/`readOnly`/`aliases` onto `ToolDefinition` is the first real
-  OCP win; a plugin contribution API should sit on top of that, not before it.
-- `src/lib/memory.ts` is gone, but `src/lib/interactive/sessionHistory.ts` still
-  uses the small `lib/jsonl.ts` append helper; fold it into `session/jsonl.ts`
-  when convenient.
-- `src/workboard/*` is still a placeholder with no production importer.
-
-Hygiene:
-- `console.*` calls remain across `tools/mcp.ts`, `lib/skills.ts`,
-  `lib/model-info.ts`, `lib/prompt.ts`, `lib/projectDocs.ts`,
-  `lib/codex-model.ts`, `app/runtime-warnings.ts` consumers, etc. A single sink
-  is needed because stderr writes corrupt the TUI alt-screen.
-- Formatting drift: `src/config.ts`, `src/lib/skills.ts`,
-  `src/lib/messages.ts`, `src/lib/workspace.ts`, `src/lib/interactive/*`,
-  `src/lib/modelPicker.ts` use double quotes/semicolons against `biome.json`.
-  A `biome format` commit was out of scope here.
-- `AGENTS.md` still describes `src/workboard/` as a UI; it is a store.
+- `src/workboard/*` has no production importer. Delete it or wire it up; it is
+  part of the target architecture, so that is the owner's call.
+- Formatting drift: `biome format` would touch 331 files. Do it as a single commit
+  when no other branch is in flight.
+- A background agent may still call `askUserQuestion`. The TUI shows the question,
+  but the agent waits until it is answered.
+- Child agents do not get MCP tools.

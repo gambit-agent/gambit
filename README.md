@@ -171,6 +171,16 @@ Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.
 
 Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.gambit/plugins/`. A plugin exports a function returning hooks such as `tool.execute.before`, `tool.execute.after`, `command.execute.before`, `command.execute.after`, and `event`.
 
+| Hook | Runs | Can change |
+|---|---|---|
+| `tool.execute.before` | Before validation and permission checks; throw to block the call | `output.args` |
+| `tool.execute.after` | Once per call. A failed call has `output.output` undefined and `output.metadata` set to `{ status: 'failed', error }` | `output.output`, `output.summary` (successful calls only) |
+| `command.execute.before` | After a custom slash command is expanded | `output.content` |
+| `command.execute.after` | Once the command's model turn has ended, including on failure or interruption | Nothing |
+| `event` | For `tool.execute.before`, `tool.execute.after` and `command.executed` | Nothing |
+
+A plugin that fails to load is skipped with a visible warning, and its hooks are not active for that session.
+
 ### Keyboard shortcuts
 
 | Shortcut | Context | Action |
@@ -386,7 +396,7 @@ src/
 ├── trajectory/     # ATIF trajectory export and validation
 ├── types/          # Shared TypeScript types
 ├── ui/             # @opentui/react components (panels, overlays, pickers)
-├── workboard/      # Workboard UI
+├── workboard/      # Work-item store (placeholder)
 ├── workflows/      # Dynamic workflow parsing and runtime
 ├── App.tsx         # Root component: launch options + bootstrap → AppShell
 ├── index.tsx       # Dev UI entry (hot-reload)

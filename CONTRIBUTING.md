@@ -123,7 +123,7 @@ See `AGENTS.md` for a detailed architecture guide. Key paths:
 - `src/trajectory/` — ATIF trajectory export and validation
 - `src/types/` — Shared TypeScript types
 - `src/ui/` — OpenTUI React components
-- `src/workboard/` — Workboard UI
+- `src/workboard/` — Work-item store (placeholder; nothing imports it yet)
 - `src/workflows/` — Dynamic workflow parsing and runtime
 
 ## Security
