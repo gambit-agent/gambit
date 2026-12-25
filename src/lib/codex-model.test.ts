@@ -298,3 +298,44 @@ test('maps cached input and reasoning tokens from the responses usage payload', 
 
   expect(extractUsage({ input_tokens: 10, output_tokens: 2 }).inputTokens.cacheRead).toBeUndefined()
 })
+
+async function codexErrorMessage(status: number, body: string): Promise<string> {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(body, { status })) as unknown as typeof fetch
+  try {
+    await makeModel().doGenerate(baseOptions)
+    return ''
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+test('an exhausted ChatGPT plan reports the plan and when it resets', async () => {
+  const resetsAt = Math.floor(new Date(2026, 11, 25, 20, 40).getTime() / 1000)
+  const error = { type: 'usage_limit_reached', message: 'The usage limit has been reached', plan_type: 'plus', resets_at: resetsAt }
+
+  const rejected = await codexErrorMessage(429, JSON.stringify({ error }))
+  expect(rejected).toContain('ChatGPT usage limit reached (plus plan). It resets ')
+  expect(rejected).toContain('25')
+  expect(rejected).toContain('40')
+
+  // The same limit can also be hit after the stream has opened.
+  await withMockedFetch(sseBody([{ type: 'response.failed', response: { status: 'failed', error } }]), async () => {
+    await expect(makeModel().doGenerate(baseOptions)).rejects.toThrow(rejected)
+  })
+})
+
+test('temporary rate limits and unreadable errors are not reported as an exhausted plan', async () => {
+  const rateLimited = await codexErrorMessage(429, JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'Try again in 11s.' } }))
+  expect(rateLimited).toBe('ChatGPT is rate limiting requests (429). Try again in 11s.')
+  expect(await codexErrorMessage(502, 'bad gateway')).toBe('Codex request failed (502): bad gateway')
+})
+
+test('response.failed surfaces the nested provider message', async () => {
+  const event = { type: 'response.failed', response: { error: { code: 'context_length_exceeded', message: 'Input too long.' } } }
+  await withMockedFetch(sseBody([event]), async () => {
+    await expect(makeModel().doGenerate(baseOptions)).rejects.toThrow(/^Input too long\.$/)
+  })
+})
