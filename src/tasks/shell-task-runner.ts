@@ -5,6 +5,7 @@ import { MAX_SHELL_OUTPUT, workspaceRoot } from '../config'
 import { bashExecutable } from '../lib/bash'
 import { getChildEnvObject } from '../lib/env'
 import { appendTruncationNotice, collectBoundedText } from '../lib/process-output'
+import { formatShellResult } from '../lib/shell-output'
 import { appendTaskOutput, writeTaskOutput } from './task-output'
 import type { TaskRecord } from './task-types'
 import { TaskRuntime } from './task-runtime'
@@ -78,12 +79,17 @@ function endStream(stream: Readable | null): void {
   }
 }
 
-function formatShellResult(exitCode: number | null, stdout: string, stderr: string): string {
-  return [
-    `exit_code: ${exitCode ?? 0}`,
-    stdout ? `stdout:\n${stdout}` : 'stdout: <empty>',
-    stderr ? `stderr:\n${stderr}` : 'stderr: <empty>',
-  ].join('\n\n')
+interface ShellExit {
+  exitCode: number | null
+  signal: string | null
+}
+
+/** Describe why a shell run failed without claiming a bogus exit code. */
+function describeShellFailure({ exitCode, signal }: ShellExit): string {
+  if (typeof exitCode === 'number') {
+    return `Shell exited with code ${exitCode}`
+  }
+  return signal ? `Shell terminated by signal ${signal}` : 'Shell exited without an exit code'
 }
 
 export class ShellTaskRunner {
@@ -222,9 +228,9 @@ export class ShellTaskRunner {
 
       // 'close' (rather than 'exit') guarantees every byte of stdio was read
       // before the run resolves.
-      const exited = new Promise<number | null>((resolve, reject) => {
+      const exited = new Promise<ShellExit>((resolve, reject) => {
         child.once('error', reject)
-        child.once('close', (code) => resolve(code))
+        child.once('close', (code, signal) => resolve({ exitCode: code, signal }))
       })
 
       // A cancelled run must not wait on a process that outlived the kill — on
@@ -250,7 +256,7 @@ export class ShellTaskRunner {
         const stderrStream = child.stderr
           ? (Readable.toWeb(child.stderr) as unknown as ReadableStream<Uint8Array>)
           : null
-        const [stdout, stderr, exitCode] = await Promise.all([
+        const [stdout, stderr, exit] = await Promise.all([
           collectBoundedText(stdoutStream, MAX_SHELL_OUTPUT),
           collectBoundedText(stderrStream, MAX_SHELL_OUTPUT),
           exited,
@@ -261,13 +267,15 @@ export class ShellTaskRunner {
         })
         const boundedStdout = appendTruncationNotice(stdout, 'stdout')
         const boundedStderr = appendTruncationNotice(stderr, 'stderr')
+        const { exitCode } = exit
+        const failure = describeShellFailure(exit)
 
         const wasCancelled = controller.signal.aborted
         const timeoutNotice =
           timedOut && effectiveTimeoutMs !== null
             ? `[Command timed out after ${formatTimeoutDuration(effectiveTimeoutMs)}. Pass timeoutMs for longer commands or use background:true.]`
             : null
-        const baseOutput = formatShellResult(exitCode, boundedStdout, boundedStderr)
+        const baseOutput = formatShellResult(exitCode, boundedStdout, boundedStderr, { signal: exit.signal })
         const formattedOutput = timeoutNotice
           ? `${baseOutput}\n\n${timeoutNotice}`
           : wasCancelled
@@ -284,8 +292,10 @@ export class ShellTaskRunner {
               ? 'Shell command cancelled'
               : exitCode === 0
                 ? 'Shell command completed'
-                : `Shell command failed with ${exitCode}`,
-          error: timeoutNotice ?? (wasCancelled ? null : exitCode === 0 ? null : `Shell exited with code ${exitCode}`),
+                : exitCode === null
+                  ? failure
+                  : `Shell command failed with ${exitCode}`,
+          error: timeoutNotice ?? (wasCancelled || exitCode === 0 ? null : failure),
         })
 
         return {

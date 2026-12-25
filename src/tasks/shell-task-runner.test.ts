@@ -101,6 +101,28 @@ describe('shell task runner', () => {
     expect((await runtime.getTask(result.task.id))?.status).toBe('failed')
   })
 
+  test('a timed-out command reports a failure exit code, not 0', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const result = await runner.run('sleep 60', { background: false, timeoutMs: 200 })
+
+    expect(result.exitCode).not.toBe(0)
+    const exitLine = result.formattedOutput.split('\n')[0] ?? ''
+    expect(exitLine).toMatch(/^exit_code: \d+$/)
+    expect(exitLine).not.toBe('exit_code: 0')
+  }, 30_000)
+
+  test.skipIf(process.platform === 'win32')('a signal-terminated command reports failure, not exit code 0', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const result = await runner.run('kill -TERM $$', { background: false })
+
+    expect(result.exitCode).toBeNull()
+    expect(result.formattedOutput).toContain('exit_code: 143')
+    expect(result.formattedOutput).toContain('signal: SIGTERM')
+    expect(result.formattedOutput).not.toContain('exit_code: 0')
+    expect(result.task.status).toBe('failed')
+    expect(result.task.error).toBe('Shell terminated by signal SIGTERM')
+  }, 30_000)
+
   test('a foreground spawn error clears the running task before rejecting', async () => {
     const runner = new ShellTaskRunner(runtime)
     await expect(runner.run('pwd', {

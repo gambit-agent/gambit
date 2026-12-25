@@ -322,11 +322,6 @@ export function formatAgentBatchResult(result: {
   return `${summary}\n\n${sections.join('\n\n---\n\n')}`
 }
 
-export function formatShellResult(exitCode: number, stdout: string, stderr: string): string {
-  const outputParts = [
-    `exit_code: ${exitCode}`,
-    stdout ? `stdout:\n${truncate(stdout, MAX_SHELL_OUTPUT)}` : 'stdout: <empty>',
-    stderr ? `stderr:\n${truncate(stderr, MAX_SHELL_OUTPUT)}` : 'stderr: <empty>',
-  ]
-  return outputParts.join('\n\n')
-}
+// Shell output formatting lives in `lib/` so the task layer can use it without
+// depending on the tool layer. Re-exported here for existing tool callers.
+export { formatShellResult, type ShellResultFormatOptions } from '../../lib/shell-output'
