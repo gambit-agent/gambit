@@ -1,6 +1,9 @@
 import type { PermissionDecision } from './permission-types'
+import { isReadOnlyShellCommand } from './shell-command-policy'
 
 export type PermissionMode = 'Normal' | 'Plan' | 'Auto-accept'
+
+export const DEFAULT_INTERACTIVE_PERMISSION_MODE: PermissionMode = 'Auto-accept'
 
 export interface PermissionEvaluationInput {
   toolId: string
@@ -8,10 +11,14 @@ export interface PermissionEvaluationInput {
   metadata?: Record<string, unknown>
 }
 
+const nextPermissionMode: Record<PermissionMode, PermissionMode> = {
+  'Auto-accept': 'Normal',
+  Normal: 'Plan',
+  Plan: 'Auto-accept',
+}
+
 export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
-  const order: PermissionMode[] = ['Normal', 'Auto-accept', 'Plan']
-  const index = order.indexOf(mode)
-  return order[(index + 1) % order.length] ?? 'Normal'
+  return nextPermissionMode[mode]
 }
 
 /** Tool IDs that are always safe to run (read-only). */
@@ -36,6 +43,12 @@ const READ_ONLY_TOOLS = new Set([
  * this same gate, so allowing the spawn itself grants no extra reach.
  */
 const DELEGATION_TOOLS = new Set(['spawnAgent', 'runAgents', 'workflow'])
+
+/** Tools that write or edit workspace files. */
+const FILE_MUTATION_TOOLS = new Set(['write', 'writeFile', 'edit', 'editFile', 'patchFile'])
+
+/** Tools that execute shell commands. */
+const SHELL_TOOLS = new Set(['bash', 'executeShell'])
 
 export function evaluatePermissionMode(
   mode: PermissionMode,
@@ -65,10 +78,7 @@ export function evaluatePermissionMode(
     }
 
     // Allow writing to Plan files (detected by metadata)
-    if (
-      (input.toolId === 'write' || input.toolId === 'writeFile' || input.toolId === 'patchFile') &&
-      input.metadata?.isPlanFileWrite
-    ) {
+    if (FILE_MUTATION_TOOLS.has(input.toolId) && input.metadata?.isPlanFileWrite) {
       return 'allow'
     }
 
@@ -76,10 +86,20 @@ export function evaluatePermissionMode(
       return 'allow'
     }
 
-    // Plan mode has the full tool set: research commands, builds, and even
-    // edits are available, they just stay behind the same prompt Normal mode
-    // uses. Nothing is hard-denied, so the model never hits a dead end
-    // mid-plan.
+    // Research needs shell inspection (ls, cat, git status, grep...). Allow
+    // commands that are strictly read-only and hard-deny anything that could
+    // mutate the workspace, execute arbitrary code, or touch the network.
+    if (SHELL_TOOLS.has(input.toolId)) {
+      const command = typeof input.metadata?.command === 'string' ? input.metadata.command : ''
+      return command && isReadOnlyShellCommand(command) ? 'allow' : 'deny'
+    }
+
+    // Workspace-mutating edits stay blocked while a Plan is being researched.
+    if (FILE_MUTATION_TOOLS.has(input.toolId)) {
+      return 'deny'
+    }
+
+    // Unknown tools still ask so the user can decide.
     return 'ask'
   }
 

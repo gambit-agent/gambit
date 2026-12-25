@@ -1,0 +1,103 @@
+import { maxAgentSteps } from '../config'
+import type { ConversationMessage } from './conversation-types'
+
+/**
+ * Minimal store surface the turn-finalization helpers need. Kept explicit
+ * (instead of taking the concrete `ConversationStore`) so these helpers stay
+ * unit-testable without a transcript directory on disk.
+ */
+export interface TurnFinalizationStore {
+  getSnapshot(): { messages: ConversationMessage[] }
+  updateMessage(id: string, patch: Partial<ConversationMessage>): void
+  persistMessages(messages: readonly ConversationMessage[]): Promise<void>
+}
+
+export type InFlightToolStatus = 'cancelled' | 'failed'
+
+/** Mark this turn's in-flight ('started') tool messages as cancelled. */
+export function cancelInFlightToolMessages(
+  store: TurnFinalizationStore,
+  initialMessageCount: number,
+): void {
+  finalizeInFlightToolMessages(store, initialMessageCount, 'cancelled', '[cancelled by user]')
+}
+
+/**
+ * Rewrite this turn's in-flight ('started') tool messages to a terminal
+ * status. A tool persisted frozen at 'started' renders as a forever-spinner
+ * when the conversation is resumed.
+ */
+export function finalizeInFlightToolMessages(
+  store: TurnFinalizationStore,
+  initialMessageCount: number,
+  status: InFlightToolStatus,
+  note: string,
+): void {
+  const turnMessages = store.getSnapshot().messages.slice(initialMessageCount)
+  for (const message of turnMessages) {
+    if (message.role !== 'tool' || message.metadata?.toolStatus !== 'started') {
+      continue
+    }
+    store.updateMessage(message.id, {
+      content: `${message.content}\n${note}`,
+      metadata: {
+        ...message.metadata,
+        toolResult: note,
+        toolStatus: status,
+      },
+    })
+  }
+}
+
+/** Note appended when the model stopped from output-token or step exhaustion. */
+export function buildTruncationNote(
+  finishReason: string | undefined,
+  stepCount: number,
+): string | null {
+  if (finishReason === 'length') {
+    return '[Note: response truncated — the model hit its maximum output length.]'
+  }
+  // Only note the step limit when the run was actually cut short: a model
+  // that finished cleanly ('stop') on exactly the last step was not truncated.
+  if (stepCount >= maxAgentSteps && finishReason !== 'stop') {
+    return `[Note: response stopped after reaching the ${maxAgentSteps}-step limit.]`
+  }
+  return null
+}
+
+/** Append a visible note to the turn's final assistant message (or add one). */
+export function appendTurnNote(
+  store: TurnFinalizationStore,
+  initialMessageCount: number,
+  finalContent: string,
+  note: string,
+): string {
+  const turnMessages = store.getSnapshot().messages.slice(initialMessageCount)
+  const lastAssistant = [...turnMessages].reverse().find((message) => message.role === 'assistant')
+  if (lastAssistant) {
+    store.updateMessage(lastAssistant.id, {
+      content: `${lastAssistant.content}\n\n${note}`,
+    })
+  }
+  return finalContent ? `${finalContent}\n\n${note}` : note
+}
+
+/**
+ * On a mid-turn error, persist the parts of the turn that really happened:
+ * tool messages recording executed side effects, and steering the user typed
+ * mid-turn (dropping that would silently discard their input).
+ */
+export async function persistExecutedToolMessages(
+  store: TurnFinalizationStore,
+  initialMessageCount: number,
+): Promise<void> {
+  try {
+    const turnMessages = store.getSnapshot().messages.slice(initialMessageCount)
+    const durableMessages = turnMessages.filter(
+      (message) => message.role === 'tool' || message.metadata?.steering === true,
+    )
+    await store.persistMessages(durableMessages)
+  } catch {
+    // Persisting the error-path transcript must never mask the original error.
+  }
+}

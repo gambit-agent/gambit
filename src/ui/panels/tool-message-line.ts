@@ -1,4 +1,5 @@
 import type { ConversationMessage } from '../../conversation/conversation-types'
+import { inferFiletype } from '../../lib/change-diff'
 import { summarizeToolEvent } from '../../lib/toolSummaries'
 
 /** Spinner characters shown while a tool call is in the "started" state. */
@@ -22,9 +23,30 @@ interface DiffFilePreview {
   rows: DiffPreviewRow[]
 }
 
+export type DiffPreviewTokenKind = 'string' | 'comment' | 'number'
+
+export interface DiffPreviewSegment {
+  text: string
+  /**
+   * Syntax token kind for a code span. Absent means the span inherits the
+   * line's diff color (prefix/marker tint or plain diff fg). The renderer
+   * maps this to a theme foreground at render time so theme switches apply
+   * without rebuilding the presentation model.
+   */
+  tokenKind?: DiffPreviewTokenKind
+}
+
 export interface ToolMessagePresentationLine {
   text: string
   kind: ToolMessageLineKind
+  /**
+   * Optional structured rendering of `text`: prefix (line number + marker)
+   * stays in diff fg while code spans carry per-token syntax colors.
+   * `text` remains the plain-text fallback for grouping, tests, clipboard.
+   */
+  segments?: DiffPreviewSegment[]
+  /** OpenTUI filetype used to tokenize this row, if any. */
+  filetype?: string
 }
 
 export interface ToolMessagePresentation {
@@ -67,7 +89,7 @@ function formatPath(value: unknown): string | null {
   return raw ? raw.replace(/\\/g, '/') : null
 }
 
-function parseEmbeddedDiff(value: unknown): { message: string; diff: string } | null {
+export function parseEmbeddedDiff(value: unknown): { message: string; diff: string } | null {
   if (typeof value !== 'string') {
     return null
   }
@@ -189,7 +211,103 @@ function selectPreviewRows(rows: readonly DiffPreviewRow[]): DiffPreviewRow[] {
   return rows.slice(start, end)
 }
 
-function formatDiffRows(rows: readonly DiffPreviewRow[]): ToolMessagePresentationLine[] {
+/**
+ * Lightweight token splitting for the compact preview. This is intentionally
+ * regex-based rather than tree-sitter: preview rows are single lines rendered
+ * as plain <text> spans, so full async highlighting would be overkill. The
+ * renderer splits each row's code content into string/comment/number runs and
+ * leaves the rest to the diff fg — an approximation of the full <diff>
+ * tree-sitter tint, not a replacement for it.
+ */
+interface PreviewToken {
+  text: string
+  kind: DiffPreviewTokenKind | 'plain'
+}
+
+/**
+ * Comment syntax is not universal, so the rule is chosen per filetype rather
+ * than unioned. One pattern carrying both `//` and `#` greys out CSS hex
+ * colours and JS `#private` fields as comments, and greys the tail of any
+ * shell line containing a `https://` URL.
+ */
+const SLASH_COMMENT_TOKEN_PATTERN =
+  /('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\\n]|\\.)*`|\/\/[^\n]*|\/\*[\s\S]*?\*\/|\b\d[\d_]*(?:\.\d+)?\b)/g
+
+const HASH_COMMENT_TOKEN_PATTERN =
+  /('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\\n]|\\.)*`|#[^\n]*|\b\d[\d_]*(?:\.\d+)?\b)/g
+
+/** Filetypes whose line comments start with `#` instead of `//`. */
+const HASH_COMMENT_FILETYPES = new Set(['bash', 'python', 'yaml', 'toml'])
+
+export function splitPreviewCodeTokens(content: string, filetype?: string): PreviewToken[] {
+  const previewTokenPattern =
+    filetype && HASH_COMMENT_FILETYPES.has(filetype)
+      ? HASH_COMMENT_TOKEN_PATTERN
+      : SLASH_COMMENT_TOKEN_PATTERN
+  const tokens: PreviewToken[] = []
+  let cursor = 0
+  previewTokenPattern.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = previewTokenPattern.exec(content)) !== null) {
+    const start = match.index
+    if (start > cursor) {
+      tokens.push({ text: content.slice(cursor, start), kind: 'plain' })
+    }
+    const text = match[0] ?? ''
+    const kind: PreviewToken['kind'] =
+      text.startsWith('//') || text.startsWith('#') || text.startsWith('/*')
+        ? 'comment'
+        : /^['"`]/.test(text)
+          ? 'string'
+          : /^\d/.test(text)
+            ? 'number'
+            : 'plain'
+    tokens.push({ text, kind })
+    cursor = start + text.length
+  }
+  if (cursor < content.length) {
+    tokens.push({ text: content.slice(cursor), kind: 'plain' })
+  }
+  return tokens.filter((token) => token.text.length > 0)
+}
+
+/** Map a preview token kind to a theme foreground, mirroring code-block tints. */
+export function previewTokenFg(
+  kind: DiffPreviewTokenKind | 'plain',
+  resolvedTheme: { codeBlockAccent: string; codeBlockFg: string; statusFg: string },
+): string | undefined {
+  switch (kind) {
+    case 'string':
+      return resolvedTheme.codeBlockAccent
+    case 'comment':
+      return resolvedTheme.statusFg
+    case 'number':
+      return resolvedTheme.codeBlockFg
+    default:
+      return undefined
+  }
+}
+
+function buildLineSegments(prefix: string, content: string, filetype: string | undefined): DiffPreviewSegment[] {
+  const segments: DiffPreviewSegment[] = [{ text: prefix }]
+  if (!filetype) {
+    if (content.length > 0) {
+      segments.push({ text: content })
+    }
+    return segments
+  }
+  for (const token of splitPreviewCodeTokens(content, filetype)) {
+    segments.push(
+      token.kind === 'plain' ? { text: token.text } : { text: token.text, tokenKind: token.kind },
+    )
+  }
+  return segments
+}
+
+function formatDiffRows(
+  rows: readonly DiffPreviewRow[],
+  filetype: string | undefined,
+): ToolMessagePresentationLine[] {
   if (rows.length === 0) {
     return []
   }
@@ -197,9 +315,12 @@ function formatDiffRows(rows: readonly DiffPreviewRow[]): ToolMessagePresentatio
   const lineNumberWidth = Math.max(2, ...rows.map((row) => String(row.lineNumber).length))
   return rows.map((row) => {
     const marker = row.kind === 'added' ? '+' : row.kind === 'removed' ? '-' : ' '
+    const prefix = `    ${String(row.lineNumber).padStart(lineNumberWidth, ' ')} ${marker}`
     return {
       kind: row.kind,
-      text: `    ${String(row.lineNumber).padStart(lineNumberWidth, ' ')} ${marker}${row.content}`,
+      text: `${prefix}${row.content}`,
+      segments: buildLineSegments(prefix, row.content, filetype),
+      ...(filetype ? { filetype } : {}),
     }
   })
 }
@@ -237,10 +358,11 @@ function extractChangePreview(message: ConversationMessage): {
 
   const target = files.length === 1 ? firstFile.path : `${files.length} files`
   const previewRows = selectPreviewRows(firstFile.rows)
+  const filetype = inferFiletype(firstFile.path)
 
   return {
     heading: `Edited ${target} (+${additions} -${removals})`,
-    lines: formatDiffRows(previewRows),
+    lines: formatDiffRows(previewRows, filetype),
   }
 }
 

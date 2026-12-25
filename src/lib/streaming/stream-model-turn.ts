@@ -9,6 +9,7 @@ export interface StreamToolPart {
 }
 
 export interface ModelStreamHandlers {
+  onStepFinish?: (reasoningTokens: number | undefined) => void
   onTextDelta?: (chunk: string, part: StreamToolPart) => Promise<void>
   onReasoningDelta?: (text: string, part: StreamToolPart) => Promise<void>
   onToolCall?: (part: StreamToolPart) => Promise<void>
@@ -56,6 +57,11 @@ export async function consumeModelStream(options: {
 
     if (part.type === 'finish-step') {
       stepCount++
+      const usage = (rawPart as { usage?: { outputTokenDetails?: { reasoningTokens?: unknown } } }).usage
+      const count = usage?.outputTokenDetails?.reasoningTokens
+      options.handlers.onStepFinish?.(
+        typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : undefined,
+      )
       continue
     }
 
@@ -147,7 +153,7 @@ function normalizeStreamPart(value: unknown): StreamToolPart & {
     output: record.output,
     preliminary: typeof record.preliminary === 'boolean' ? record.preliminary : undefined,
     error: record.error,
-    reasoningDelta: typeof record.text === 'string' && type === 'reasoning-delta' ? record.text : '',
+    reasoningDelta: type === 'reasoning-delta' ? textDelta : '',
     textDelta: type === 'text-delta' ? textDelta : '',
     textLength: textDelta ? textDelta.length : undefined,
     finishReason: typeof record.finishReason === 'string' ? record.finishReason : undefined,

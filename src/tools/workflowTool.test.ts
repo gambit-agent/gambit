@@ -2,42 +2,44 @@ import { expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import type { ToolSet } from 'ai'
 
 import { maxDelegationDepth, setWorkspaceRootForTesting, workspaceRoot } from '../config'
-import { createRuntimeToolRegistry } from './index'
-import { createToolExecutor } from './tool-executor'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import type { RunAgentTaskInput } from '../tasks/agent-task-runner'
 import { readTaskOutput } from '../tasks/task-output'
 import { TaskRuntime } from '../tasks/task-runtime'
+import { createRuntimeToolRegistry } from './index'
+import { createToolExecutor } from './tool-executor'
+import { fakeAgentTaskRunner, fakeTask, workflowSnapshotFromMetadata } from './test-fixtures'
 
-function createCompletedTask(id: string, title: string) {
-  return {
-    id,
-    kind: 'agent' as const,
-    title,
-    status: 'completed' as const,
-    background: false,
-    createdAt: new Date().toISOString(),
+/** Drive the structured_output extra tool the workflow runner hands to subagents. */
+async function invokeStructuredOutput(extraTools: ToolSet | undefined, params: unknown): Promise<void> {
+  const structuredOutput = extraTools?.['structured_output']
+  if (!structuredOutput || typeof structuredOutput !== 'object' || !('execute' in structuredOutput)) {
+    throw new Error('structured_output tool missing from subagent extra tools')
   }
+  const execute = (structuredOutput as { execute: (params: unknown, options: never) => Promise<unknown> }).execute
+  await execute(params, undefined as never)
 }
 
 test('workflow tool runs scripts through existing AgentTaskRunner and captures structured output', async () => {
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
   const captured: RunAgentTaskInput[] = []
-  const agentTaskRunner = {
-    run: async (input: RunAgentTaskInput) => {
-      captured.push(input)
-      if (input.extraTools?.structured_output) {
-        await (input.extraTools.structured_output as any).execute({ ok: true, note: 'captured' })
+  const agentTaskRunner = fakeAgentTaskRunner({
+    capturedRuns: captured,
+    onRun: async (input) => {
+      if (input.extraTools?.['structured_output']) {
+        await invokeStructuredOutput(input.extraTools, { ok: true, note: 'captured' })
       }
       return {
-        task: createCompletedTask(`task-${captured.length}`, input.title ?? 'workflow agent'),
+        task: fakeTask({ id: `task-${captured.length + 1}`, title: input.title ?? 'workflow agent' }),
         output: 'plain output',
         summary: 'plain summary',
       }
     },
-  }
+  })
 
   const result = await executor.execute(
     'workflow',
@@ -63,7 +65,7 @@ return value
       concurrency: 2,
     },
     {
-      agentTaskRunner: agentTaskRunner as any,
+      agentTaskRunner,
       agentExecutionOptions: {
         apiKey: 'test-key',
         modelId: 'default-model',
@@ -90,6 +92,9 @@ return value
 test('workflow tool rejects runs beyond the delegation depth limit', async () => {
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
+  const agentTaskRunner = fakeAgentTaskRunner({
+    onRun: async () => ({ task: fakeTask(), output: '', summary: '' }),
+  })
 
   await expect(
     executor.execute(
@@ -101,7 +106,7 @@ return await agent('nope')
 `,
       },
       {
-        agentTaskRunner: { run: async () => ({}) } as any,
+        agentTaskRunner,
         agentExecutionOptions: {
           apiKey: 'test-key',
           modelId: 'test-model',
@@ -118,16 +123,7 @@ test('workflow tool uses configured default max depth when omitted by context', 
   const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
   const executor = createToolExecutor(registry)
   const captured: RunAgentTaskInput[] = []
-  const agentTaskRunner = {
-    run: async (input: RunAgentTaskInput) => {
-      captured.push(input)
-      return {
-        task: createCompletedTask(`task-${captured.length}`, input.title ?? 'workflow agent'),
-        output: 'plain output',
-        summary: 'plain summary',
-      }
-    },
-  }
+  const agentTaskRunner = fakeAgentTaskRunner({ capturedRuns: captured })
 
   await executor.execute(
     'workflow',
@@ -138,7 +134,7 @@ return await agent('inspect', { label: 'inspect' })
 `,
     },
     {
-      agentTaskRunner: agentTaskRunner as any,
+      agentTaskRunner,
       agentExecutionOptions: {
         apiKey: 'test-key',
         modelId: 'test-model',
@@ -156,19 +152,14 @@ test('workflow tool publishes workflow task state for the TUI', async () => {
   const previousRoot = workspaceRoot
   const root = await mkdtemp(path.join(os.tmpdir(), 'gambit-workflow-task-'))
   setWorkspaceRootForTesting(root)
+  setUserGambitDirectoryForTesting(root)
 
   try {
     const taskRuntime = new TaskRuntime()
     await taskRuntime.initialize()
     const registry = await createRuntimeToolRegistry({ includeSpawnAgent: true, includeMCPTools: false })
     const executor = createToolExecutor(registry)
-    const agentTaskRunner = {
-      run: async (input: RunAgentTaskInput) => ({
-        task: createCompletedTask('agent-task-1', input.title ?? 'workflow agent'),
-        output: 'agent output',
-        summary: 'agent summary',
-      }),
-    }
+    const agentTaskRunner = fakeAgentTaskRunner()
 
     await executor.execute(
       'workflow',
@@ -182,7 +173,7 @@ return { value }
       },
       {
         taskRuntime,
-        agentTaskRunner: agentTaskRunner as any,
+        agentTaskRunner,
         agentExecutionOptions: {
           apiKey: 'test-key',
           modelId: 'test-model',
@@ -199,8 +190,10 @@ return { value }
       status: 'completed',
       title: 'Workflow - task_dashboard',
     })
-    expect(workflowTask?.metadata?.workflowName).toBe('task_dashboard')
-    const snapshot = workflowTask?.metadata?.workflowSnapshot as any
+    expect(workflowTask?.metadata?.['workflowName']).toBe('task_dashboard')
+    const snapshot = workflowSnapshotFromMetadata(
+      workflowTask?.metadata as Record<string, unknown> | undefined,
+    )
     expect(snapshot.currentPhase).toBe('Inspect')
     expect(snapshot.agents[0]).toMatchObject({
       label: 'inspector',
@@ -208,6 +201,7 @@ return { value }
     })
     expect(await readTaskOutput(workflowTask!.id)).toContain('Workflow task_dashboard completed')
   } finally {
+    setUserGambitDirectoryForTesting(null)
     setWorkspaceRootForTesting(previousRoot)
     await rm(root, { recursive: true, force: true })
   }

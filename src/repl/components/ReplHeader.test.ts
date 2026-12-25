@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import path from 'node:path'
 
 import { formatHeaderWorkspacePath } from './ReplHeader'
 
@@ -11,5 +12,5 @@ test('formats the home directory itself as a tilde', () => {
 })
 
 test('leaves paths outside the home directory absolute', () => {
-  expect(formatHeaderWorkspacePath('/opt/gambit', '/home/sergio')).toBe('/opt/gambit')
+  expect(formatHeaderWorkspacePath('/opt/gambit', '/home/sergio')).toBe(path.resolve('/opt/gambit'))
 })

@@ -1,5 +1,5 @@
 import { readTaskOutputTailResult } from '../../tasks/task-output'
-import type { AnyToolDefinition, ToolDefinition } from '../tool-types'
+import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
 import {
   cancelTaskSchema,
   getTaskStatusSchema,
@@ -15,6 +15,12 @@ import {
 const DEFAULT_TASK_OUTPUT_READ_BYTES = 64 * 1024
 const MAX_TASK_OUTPUT_READ_BYTES = 256 * 1024
 
+function inSession(context: ToolExecutionContext, id: string): boolean {
+  return !context.sessionId || Boolean(context.taskRuntime?.getSnapshot().tasks.some(
+    task => task.id === id && task.sessionId === context.sessionId,
+  ))
+}
+
 export function createTaskTools(): AnyToolDefinition[] {
   const readTaskOutputTool: ToolDefinition<typeof readTaskOutputSchema, string> = {
     id: 'readTaskOutput',
@@ -24,7 +30,8 @@ export function createTaskTools(): AnyToolDefinition[] {
     inputSchema: readTaskOutputSchema,
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('readTaskOutput', context.input, result, context.artifactPath),
-    execute: async ({ taskId, maxBytes }) => {
+    execute: async ({ taskId, maxBytes }, context) => {
+      if (!inSession(context, taskId)) throw new Error(`Task not found: ${taskId}`)
       const boundedMaxBytes = Math.min(maxBytes ?? DEFAULT_TASK_OUTPUT_READ_BYTES, MAX_TASK_OUTPUT_READ_BYTES)
       const result = await readTaskOutputTailResult(taskId, boundedMaxBytes)
       if (!result.truncated) {
@@ -44,7 +51,7 @@ export function createTaskTools(): AnyToolDefinition[] {
       summarizeBuiltInToolCompletion('listTasks', context.input, result, context.artifactPath),
     execute: async (_input, context) => {
       const tasks = context.taskRuntime?.getSnapshot().tasks ?? []
-      return tasks.map(summarizeTask)
+      return tasks.filter(task => !context.sessionId || task.sessionId === context.sessionId).map(summarizeTask)
     },
   }
 
@@ -57,6 +64,7 @@ export function createTaskTools(): AnyToolDefinition[] {
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('getTaskStatus', context.input, result, context.artifactPath),
     execute: async ({ taskId }, context) => {
+      if (!inSession(context, taskId)) return `Task not found: ${taskId}`
       const task = await context.taskRuntime?.getTask(taskId)
       return task ? summarizeTask(task) : `Task not found: ${taskId}`
     },
@@ -71,11 +79,15 @@ export function createTaskTools(): AnyToolDefinition[] {
     requiredCapabilities: ['taskRuntime'],
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('waitForTasks', context.input, result, context.artifactPath),
-    execute: async ({ taskIds, timeoutMs }, context) => {
+    execute: async ({ taskIds, timeoutMs, mode }, context) => {
       if (!context.taskRuntime) {
         throw new Error('Task runtime is not configured.')
       }
+      for (const id of taskIds) {
+        if (!inSession(context, id)) throw new Error(`Task not found: ${id}`)
+      }
       const tasks = await context.taskRuntime.waitForTasks(taskIds, {
+        mode,
         signal: context.signal,
         timeoutMs,
       })
@@ -95,6 +107,7 @@ export function createTaskTools(): AnyToolDefinition[] {
       if (!context.taskRuntime) {
         throw new Error('Task runtime is not configured.')
       }
+      if (!inSession(context, taskId)) return `Task not found: ${taskId}`
       const task = await context.taskRuntime.cancelTask(taskId)
       return task ? summarizeTask(task) : `Task not found: ${taskId}`
     },

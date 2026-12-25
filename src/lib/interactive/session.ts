@@ -1,6 +1,7 @@
-import type { UIMessage } from "../../types/chat"
+import { cyclePermissionMode, DEFAULT_INTERACTIVE_PERMISSION_MODE, type PermissionMode } from '../../permissions/permission-rules'
+import type { UIMessage } from '../../types/chat'
 
-export type PermissionMode = "Normal" | "Plan" | "Auto-accept"
+export type { PermissionMode }
 
 type Snapshot = {
   messages: UIMessage[]
@@ -11,7 +12,7 @@ const cloneMessages = (messages: UIMessage[]): UIMessage[] => {
     if (typeof structuredClone === "function") {
       return structuredClone(messages)
     }
-  } catch (error) {
+  } catch {
     // fall back to JSON clone below
   }
   return JSON.parse(JSON.stringify(messages)) as UIMessage[]
@@ -27,6 +28,8 @@ function compactSnapshotMessages(messages: UIMessage[]): UIMessage[] | null {
       ? {
           toolCallId: message.metadata.toolCallId,
           toolName: message.metadata.toolName,
+          // Keep the exact boundary between multi-paragraph traces and replies on rewind.
+          reasoningText: message.metadata.reasoningText,
         }
       : undefined,
   }))
@@ -38,8 +41,9 @@ function compactSnapshotMessages(messages: UIMessage[]): UIMessage[] | null {
 }
 
 export class InteractiveSession {
-  private thinking = true
-  private permissionMode: PermissionMode = "Normal"
+  constructor(private thinking = false) {}
+
+  private permissionMode: PermissionMode = DEFAULT_INTERACTIVE_PERMISSION_MODE
   private abortController: AbortController | null = null
   private readonly snapshots: Snapshot[] = []
   private readonly maxSnapshots = MAX_SNAPSHOTS
@@ -58,12 +62,7 @@ export class InteractiveSession {
   }
 
   cyclePermissionMode(): PermissionMode {
-    const next: Record<PermissionMode, PermissionMode> = {
-      Normal: "Plan",
-      Plan: "Auto-accept",
-      "Auto-accept": "Normal",
-    }
-    this.permissionMode = next[this.permissionMode]
+    this.permissionMode = cyclePermissionMode(this.permissionMode)
     return this.permissionMode
   }
 

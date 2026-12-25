@@ -932,7 +932,8 @@ export const layout = {
   panelPaddingX: 2,
   panelPaddingY: 1,
   statusGap: 2,
-  messagePaddingX: 2,
+  // Match the inset of bordered messages (left edge plus two cells).
+  messagePaddingX: 3,
   messagePaddingY: 1,
   markdownBlockGap: 1,
   inputRowMinHeight: 3,

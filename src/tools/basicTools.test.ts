@@ -1,45 +1,38 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { setWorkspaceRootForTesting, workspaceRoot } from "../config";
 import { setSkillDirectoriesForTesting } from "../lib/skills";
+import { setupTempWorkspace, type TempWorkspace } from "../lib/test-workspace";
 import { setRipgrepFallbackForTesting } from "./builtins/utils";
 import { createAgentToolMap, createRuntimeToolSuite, type AgentTools } from "./index";
 
+let workspace: TempWorkspace;
 let workspaceDir: string;
 let userSkillsDir: string;
-let originalWorkspaceRootEnv: string | undefined;
-let originalWorkspaceRootValue: string;
 let agentTools: AgentTools;
 
 beforeEach(async () => {
-  workspaceDir = await mkdtemp(path.join(tmpdir(), "gambit-tools-"));
+  workspace = await setupTempWorkspace("gambit-tools-");
+  workspaceDir = workspace.dir;
+  // Plain temp dir (not a workspace): it must not touch the global root,
+  // which setupTempWorkspace above just pointed at workspaceDir.
   userSkillsDir = await mkdtemp(path.join(tmpdir(), "gambit-tools-user-skills-"));
-  originalWorkspaceRootEnv = process.env.WORKSPACE_ROOT;
-  originalWorkspaceRootValue = workspaceRoot;
-  process.env.WORKSPACE_ROOT = workspaceDir;
-  setWorkspaceRootForTesting(workspaceDir);
   setSkillDirectoriesForTesting({ project: [], user: userSkillsDir });
   agentTools = await createAgentToolMap({ workspaceRoot: workspaceDir, includeMCPTools: false });
 });
 
 afterEach(async () => {
-  await rm(workspaceDir, { recursive: true, force: true });
+  await workspace.cleanup();
   await rm(userSkillsDir, { recursive: true, force: true });
-  if (originalWorkspaceRootEnv === undefined) {
-    delete process.env.WORKSPACE_ROOT;
-  } else {
-    process.env.WORKSPACE_ROOT = originalWorkspaceRootEnv;
-  }
-  setWorkspaceRootForTesting(originalWorkspaceRootValue);
   setSkillDirectoriesForTesting({ project: null, user: null });
   setRipgrepFallbackForTesting(false);
 });
 
 test("read rejects missing path", async () => {
-  await expect(agentTools.read.execute({} as any)).rejects.toThrow('"path"');
+  // intentionally invalid: omits the required `path` to assert the rejection.
+  await expect(agentTools.read.execute({} as unknown as { path: string })).rejects.toThrow('"path"');
 });
 
 test("read can read absolute paths inside user skill directories", async () => {
@@ -90,7 +83,7 @@ test("bash can run scripts from absolute paths inside user skill directories", a
   await writeFile(scriptPath, "printf 'hello from skill script\\n'");
   await chmod(scriptPath, 0o755);
 
-  const output = await agentTools.bash.execute({ command: scriptPath });
+  const output = await agentTools.bash.execute({ command: '"' + scriptPath.split(path.sep).join('/') + '"' });
   expect(output).toContain("exit_code: 0");
   expect(output).toContain("hello from skill script");
 });
@@ -102,7 +95,7 @@ test("bash can run in a workspace-relative workdir", async () => {
   const output = String(await agentTools.bash.execute({ command: "pwd && cat package.txt", workdir: "pkg" }));
 
   expect(output).toContain("exit_code: 0");
-  expect(output).toContain(path.join(workspaceDir, "pkg"));
+  expect(output).toContain(path.basename(workspaceDir) + '/pkg');
   expect(output).toContain("pkg");
 });
 
@@ -153,13 +146,15 @@ test("edit replaces a unique oldString and rejects ambiguous matches", async () 
 });
 
 test("write rejects non-string content", async () => {
+  // intentionally invalid: `content` must be a string; undefined asserts the rejection.
   await expect(
-    agentTools.write.execute({ path: "file.txt", content: undefined as any }),
+    agentTools.write.execute({ path: "file.txt", content: undefined as unknown as string }),
   ).rejects.toThrow('"content"');
 });
 
 test("bash rejects non-string command", async () => {
-  await expect(agentTools.bash.execute({ command: undefined as any })).rejects.toThrow(
+  // intentionally invalid: `command` must be a string; undefined asserts the rejection.
+  await expect(agentTools.bash.execute({ command: undefined as unknown as string })).rejects.toThrow(
     '"command"',
   );
 });

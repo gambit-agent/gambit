@@ -1,7 +1,7 @@
-import { useMemo } from 'react'
+import { useMemo, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
-import { TextAttributes } from '@opentui/core'
-import { useTerminalDimensions } from '@opentui/react'
+import { TextAttributes, type CliRenderer } from '@opentui/core'
+import { useRenderer } from '@opentui/react'
 import { marked, type Token, type Tokens } from 'marked'
 
 import {
@@ -39,6 +39,44 @@ interface RenderOptions {
 const HORIZONTAL_RULE = '─'.repeat(40)
 /** Screen padding plus message padding on both sides of a rendered block. */
 const CONVERSATION_CHROME_WIDTH = (layout.screenPadding + layout.messagePaddingX) * 2
+
+// A transcript can mount hundreds of Markdown blocks. Share the renderer
+// listener, and only invalidate their layouts when the width changes.
+function createWidthSource(renderer: CliRenderer) {
+  const listeners = new Set<() => void>()
+  const notify = () => {
+    for (const listener of listeners) listener()
+  }
+  return {
+    getSnapshot: () => renderer.width,
+    subscribe(listener: () => void) {
+      if (!listeners.size) renderer.on('resize', notify)
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+        if (!listeners.size) renderer.off('resize', notify)
+      }
+    },
+  }
+}
+
+const widthSources = new WeakMap<CliRenderer, ReturnType<typeof createWidthSource>>()
+const skipSubscription = () => () => {}
+
+function useMarkdownWidth(availableWidth?: number): number {
+  const renderer = useRenderer()
+  let source = widthSources.get(renderer)
+  if (!source) {
+    source = createWidthSource(renderer)
+    widthSources.set(renderer, source)
+  }
+  const terminalWidth = useSyncExternalStore(
+    availableWidth === undefined ? source.subscribe : skipSubscription,
+    source.getSnapshot,
+  )
+  return Math.max(0, availableWidth ?? terminalWidth - CONVERSATION_CHROME_WIDTH)
+}
+
 const headingSizeToAttributes: Record<number, number> = {
   1: TextAttributes.BOLD,
   2: TextAttributes.BOLD,
@@ -441,10 +479,9 @@ function renderBlocks(
 export function Markdown({ content, textColor, strongColor, availableWidth }: MarkdownProps) {
   const sanitizedContent = content.trimEnd()
   const tokens = useMemo(() => marked.lexer(sanitizedContent), [sanitizedContent])
-  const { width: terminalWidth } = useTerminalDimensions()
   const resolvedColor = textColor ?? theme.assistantFg
   const resolvedStrongColor = strongColor ?? theme.responseStrongFg
-  const resolvedWidth = Math.max(0, availableWidth ?? terminalWidth - CONVERSATION_CHROME_WIDTH)
+  const resolvedWidth = useMarkdownWidth(availableWidth)
   const renderedBlocks = useMemo(
     () =>
       renderBlocks(tokens, 'md', 0, {

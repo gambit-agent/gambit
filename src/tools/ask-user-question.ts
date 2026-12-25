@@ -15,6 +15,7 @@ const ASK_USER_QUESTION_TOOL_PROMPT = `Use this tool when you need to ask the us
 Usage notes:
 - Ask only when the answer is not discoverable from the workspace or available tools and a reasonable assumption would be risky.
 - Users will always be able to select "Other" to provide custom text input.
+- Users can add context to a choice. Read annotations[question].notes alongside the selected answer when present.
 - Use multiSelect: true to allow multiple answers to be selected for a question.
 - If you recommend a specific option, make that the first option in the list and add "(Recommended)" at the end of the label.
 - Optional \`preview\` on options renders a markdown box next to the options; use it only for concrete artifacts the user needs to visually compare (ASCII mockups, code snippets, diagram variations, configuration examples). Previews are ignored for multiSelect questions.`

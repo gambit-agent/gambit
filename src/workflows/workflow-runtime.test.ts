@@ -3,6 +3,47 @@ import { expect, test } from 'bun:test'
 import { runWorkflow } from './workflow-runtime'
 import type { WorkflowAgentRunOptions } from './workflow-types'
 
+const toolMeta = "export const meta = {name:'bounded', description:'bounded workflow'}\n"
+
+test('agents and tools share concurrency and recheck the output budget at admission', async () => {
+  let invoked = false
+  await expect(runWorkflow(toolMeta + `
+    return await Promise.all([agent('start'), callTool('read', {path: 'note'})])
+  `, {
+    concurrency: 1, tokenBudget: 1,
+    agent: { run: async () => 'budget spent' },
+    callTool: async () => { invoked = true },
+  })).rejects.toThrow('budget exhausted')
+  expect(invoked).toBe(false)
+})
+
+test('failed workflows abort active tool calls and discard queued work', async () => {
+  const events: string[] = []
+  await expect(runWorkflow(toolMeta + `
+    callTool('read', { path: 'first' })
+    callTool('read', { path: 'queued' })
+    throw new Error('stop workflow')
+  `, {
+    concurrency: 1,
+    agent: { run: async () => 'unused' },
+    callTool: async (_name, input, signal) => {
+      events.push(JSON.stringify(input))
+      await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      events.push('cancelled')
+    },
+  })).rejects.toThrow('stop workflow')
+  expect(events).toEqual(['{"path":"first"}', 'cancelled'])
+})
+
+test('a workflow enforces the direct call limit before dispatch', async () => {
+  let calls = 0
+  await expect(runWorkflow(toolMeta + "for (let n = 0; n < 65; n++) await callTool('listTasks', {})", {
+    agent: { run: async () => 'unused' },
+    callTool: async () => ++calls,
+  })).rejects.toThrow('limit reached')
+  expect(calls).toBe(64)
+})
+
 test('runWorkflow records runtime phases and delegates to injected agents', async () => {
   const calls: Array<{ prompt: string; options: WorkflowAgentRunOptions }> = []
   const phases: string[] = []

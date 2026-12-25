@@ -12,6 +12,7 @@ import {
   type DirectProviderId,
   type ProviderId,
 } from './providers'
+import { getTrimmedEnv } from './env'
 
 export interface ProviderCredential {
   apiKey: string | null
@@ -79,8 +80,8 @@ export function clearProviderCredential(id: ProviderId): void {
 export function getProviderCredential(id: ProviderId): ProviderCredential | null {
   const cached = cache.get(id)
   const definition = getProviderDefinition(id)
-  const envApiKey = definition.envVar ? Bun.env[definition.envVar]?.trim() || null : null
-  const envBaseURL = definition.baseUrlEnvVar ? Bun.env[definition.baseUrlEnvVar]?.trim() || null : null
+  const envApiKey = definition.envVar ? getTrimmedEnv(definition.envVar) ?? null : null
+  const envBaseURL = definition.baseUrlEnvVar ? getTrimmedEnv(definition.baseUrlEnvVar) ?? null : null
 
   const apiKey = cached?.apiKey || envApiKey
   const baseURL = cached?.baseURL || envBaseURL || null

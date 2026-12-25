@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { getConversationGoal } from '../conversation/goal'
 import { prepareHeadlessInput, resolveHeadlessTurnOutcome } from './headless-runner'
+import type { AppRuntime } from './bootstrap'
 
 function createRuntimeStub(initialMessages: ConversationMessage[] = []) {
   let messages = [...initialMessages]
@@ -10,6 +11,9 @@ function createRuntimeStub(initialMessages: ConversationMessage[] = []) {
 
   return {
     emitted,
+    // intentionally partial: prepareHeadlessInput only touches the stubbed
+    // services below; the parameter type is narrowed so the small fixture
+    // stays assignable without stubbing the full runtime.
     runtime: {
       conversationStore: {
         getSnapshot: () => ({
@@ -40,13 +44,13 @@ function createRuntimeStub(initialMessages: ConversationMessage[] = []) {
           emitted.push(event)
         },
       },
-    } as any,
+    } as unknown as AppRuntime,
   }
 }
 
 test('prepareHeadlessInput expands workflow slash commands into workflow prompts', async () => {
   const { runtime } = createRuntimeStub()
-  const result = await prepareHeadlessInput(runtime, '/workflow audit the parser')
+  const result = await prepareHeadlessInput(runtime as AppRuntime, '/workflow audit the parser')
 
   expect(result.kind).toBe('run')
   expect(result.kind === 'run' ? result.prompt : '').toContain('Workflow task: audit the parser')
@@ -55,23 +59,25 @@ test('prepareHeadlessInput expands workflow slash commands into workflow prompts
 
 test('prepareHeadlessInput manages conversation goals before model runs', async () => {
   const { runtime } = createRuntimeStub()
-  const saved = await prepareHeadlessInput(runtime, '/goal set ship headless parity')
+  const appRuntime = runtime as AppRuntime
+  const saved = await prepareHeadlessInput(appRuntime, '/goal set ship headless parity')
 
   expect(saved).toEqual({ kind: 'local', output: 'Goal saved: ship headless parity' })
   expect(getConversationGoal(runtime.conversationStore.getSnapshot().messages)).toBe('ship headless parity')
 
-  const run = await prepareHeadlessInput(runtime, '/goal run')
+  const run = await prepareHeadlessInput(appRuntime, '/goal run')
   expect(run.kind).toBe('run')
   expect(run.kind === 'run' ? run.prompt : '').toContain('Goal: ship headless parity')
 })
 
 test('prepareHeadlessInput keeps shell and memory shortcuts local', async () => {
   const { runtime } = createRuntimeStub()
+  const appRuntime = runtime as AppRuntime
 
-  const shell = await prepareHeadlessInput(runtime, '!echo hi')
+  const shell = await prepareHeadlessInput(appRuntime, '!echo hi')
   expect(shell).toEqual({ kind: 'local', output: 'ran: echo hi' })
 
-  const memory = await prepareHeadlessInput(runtime, '# remember this')
+  const memory = await prepareHeadlessInput(appRuntime, '# remember this')
   expect(memory).toEqual({ kind: 'local', output: 'Saved memory: remember this' })
 
   const messages = runtime.conversationStore.getSnapshot().messages

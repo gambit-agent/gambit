@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 
 import {
+  CHATGPT_MODELS_CLIENT_VERSION,
   fetchDirectProviderModels,
   getDefaultDirectProviderModels,
   testProviderConnection,
@@ -107,6 +108,7 @@ test('fetchDirectProviderModels uses the live ChatGPT catalog and its effort lev
   })
 
   expect(captured.url).toContain('https://chatgpt.com/backend-api/codex/models?client_version=')
+  expect(captured.url).toContain(`client_version=${encodeURIComponent(CHATGPT_MODELS_CLIENT_VERSION)}`)
   expect(models).toEqual([{
     id: 'gpt-5.6',
     name: 'GPT-5.6',
@@ -114,6 +116,19 @@ test('fetchDirectProviderModels uses the live ChatGPT catalog and its effort lev
     reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     defaultReasoningEffort: 'medium',
   }])
+})
+
+test('fetchDirectProviderModels preserves ChatGPT presets when the live catalog is empty', async () => {
+  globalThis.fetch = (async () => jsonResponse({ models: [] })) as unknown as typeof fetch
+
+  const models = await fetchDirectProviderModels('chatgpt', {
+    apiKey: null,
+    baseURL: null,
+    accessToken: 'access-token',
+    accountId: 'account-id',
+  })
+
+  expect(models.map((model) => model.id)).toEqual(['gpt-5.6', 'gpt-5.5', 'gpt-5.4'])
 })
 
 test('testProviderConnection reports success for a valid credential', async () => {
@@ -143,6 +158,21 @@ test('testProviderConnection reports failure with a message for a bad credential
   expect(result.ok).toBe(false)
   expect(result.unverifiable).toBe(false)
   expect(result.error).toContain('401')
+})
+
+test('testProviderConnection accepts a ChatGPT credential whose catalog is empty', async () => {
+  // The request succeeded, so the credential is valid; an empty (or fully
+  // hidden) catalog must not make `/connect` refuse to save it.
+  globalThis.fetch = (async () => jsonResponse({ models: [{ slug: 'gpt-5.6', visibility: 'hide' }] })) as unknown as typeof fetch
+
+  const result = await testProviderConnection('chatgpt', {
+    apiKey: null,
+    baseURL: null,
+    accessToken: 'access-token',
+    accountId: 'account-id',
+  })
+
+  expect(result).toEqual({ ok: true, unverifiable: false, error: null })
 })
 
 test('testProviderConnection treats Z.AI as unverifiable-but-trusted', async () => {

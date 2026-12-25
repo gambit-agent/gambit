@@ -8,33 +8,29 @@ import {
   primeProviderCredentials,
   setProviderCredential,
 } from './provider-credentials'
+import { withEnv } from './test-workspace'
 
 const envKeysUnderTest = ['OPENROUTER_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ZAI_API_KEY', 'LMSTUDIO_BASE_URL']
-const savedEnv = new Map<string, string | undefined>()
+
+function clearedTestEnv(): Record<string, string | undefined> {
+  const cleared: Record<string, string | undefined> = {}
+  for (const key of envKeysUnderTest) cleared[key] = undefined
+  return cleared
+}
 
 beforeEach(() => {
   primeProviderCredentials({})
-  for (const key of envKeysUnderTest) {
-    savedEnv.set(key, Bun.env[key])
-    delete Bun.env[key]
-  }
 })
 
 afterEach(() => {
   primeProviderCredentials({})
-  for (const key of envKeysUnderTest) {
-    const value = savedEnv.get(key)
-    if (value === undefined) {
-      delete Bun.env[key]
-    } else {
-      Bun.env[key] = value
-    }
-  }
 })
 
-test('an unconfigured provider is not connected', () => {
-  expect(isProviderConnected('openai')).toBe(false)
-  expect(getProviderCredential('openai')).toBeNull()
+test('an unconfigured provider is not connected', async () => {
+  await withEnv(clearedTestEnv(), async () => {
+    expect(isProviderConnected('openai')).toBe(false)
+    expect(getProviderCredential('openai')).toBeNull()
+  })
 })
 
 test('setProviderCredential connects an api-key provider', () => {
@@ -72,30 +68,36 @@ test('setProviderCredential connects an oauth provider', () => {
   })
 })
 
-test('clearProviderCredential disconnects a provider', () => {
-  setProviderCredential('anthropic', { apiKey: 'sk-ant', baseURL: null })
-  clearProviderCredential('anthropic')
+test('clearProviderCredential disconnects a provider', async () => {
+  await withEnv(clearedTestEnv(), async () => {
+    setProviderCredential('anthropic', { apiKey: 'sk-ant', baseURL: null })
+    clearProviderCredential('anthropic')
 
-  expect(isProviderConnected('anthropic')).toBe(false)
-})
-
-test('primeProviderCredentials loads a saved config snapshot and ignores unknown ids', () => {
-  primeProviderCredentials({
-    openai: { apiKey: 'sk-openai', baseURL: null },
-    'not-a-provider': { apiKey: 'sk-x', baseURL: null },
+    expect(isProviderConnected('anthropic')).toBe(false)
   })
-
-  expect(isProviderConnected('openai')).toBe(true)
-  expect(isProviderConnected('anthropic')).toBe(false)
 })
 
-test('local providers are connected once a base URL is present', () => {
-  expect(isProviderConnected('lmstudio')).toBe(false)
+test('primeProviderCredentials loads a saved config snapshot and ignores unknown ids', async () => {
+  await withEnv(clearedTestEnv(), async () => {
+    primeProviderCredentials({
+      openai: { apiKey: 'sk-openai', baseURL: null },
+      'not-a-provider': { apiKey: 'sk-x', baseURL: null },
+    })
 
-  setProviderCredential('lmstudio', { apiKey: null, baseURL: 'http://localhost:1234/v1' })
+    expect(isProviderConnected('openai')).toBe(true)
+    expect(isProviderConnected('anthropic')).toBe(false)
+  })
+})
 
-  expect(isProviderConnected('lmstudio')).toBe(true)
-  expect(getProviderCredential('lmstudio')).toEqual({ apiKey: null, baseURL: 'http://localhost:1234/v1' })
+test('local providers are connected once a base URL is present', async () => {
+  await withEnv(clearedTestEnv(), async () => {
+    expect(isProviderConnected('lmstudio')).toBe(false)
+
+    setProviderCredential('lmstudio', { apiKey: null, baseURL: 'http://localhost:1234/v1' })
+
+    expect(isProviderConnected('lmstudio')).toBe(true)
+    expect(getProviderCredential('lmstudio')).toEqual({ apiKey: null, baseURL: 'http://localhost:1234/v1' })
+  })
 })
 
 test('cached api-key credentials do not include a base URL unless explicitly saved', () => {
@@ -104,18 +106,19 @@ test('cached api-key credentials do not include a base URL unless explicitly sav
   expect(getProviderCredential('zai')).toEqual({ apiKey: 'zai-key', baseURL: null })
 })
 
-test('environment variables are used when nothing is cached', () => {
-  Bun.env.OPENAI_API_KEY = 'sk-from-env'
-
-  expect(isProviderConnected('openai')).toBe(true)
-  expect(getProviderCredential('openai')).toEqual({ apiKey: 'sk-from-env', baseURL: null })
+test('environment variables are used when nothing is cached', async () => {
+  await withEnv({ ...clearedTestEnv(), OPENAI_API_KEY: 'sk-from-env' }, async () => {
+    expect(isProviderConnected('openai')).toBe(true)
+    expect(getProviderCredential('openai')).toEqual({ apiKey: 'sk-from-env', baseURL: null })
+  })
 })
 
-test('cached credentials take priority over environment variables', () => {
-  Bun.env.OPENAI_API_KEY = 'sk-from-env'
-  setProviderCredential('openai', { apiKey: 'sk-from-cache', baseURL: null })
+test('cached credentials take priority over environment variables', async () => {
+  await withEnv({ ...clearedTestEnv(), OPENAI_API_KEY: 'sk-from-env' }, async () => {
+    setProviderCredential('openai', { apiKey: 'sk-from-cache', baseURL: null })
 
-  expect(getProviderCredential('openai')?.apiKey).toBe('sk-from-cache')
+    expect(getProviderCredential('openai')?.apiKey).toBe('sk-from-cache')
+  })
 })
 
 test('listConnectedDirectProviderIds only returns direct providers with a usable credential', () => {

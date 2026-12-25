@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdirSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
 import { setWorkspaceRootForTesting, workspaceRoot as originalWorkspaceRoot } from '../config'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS, ShellTaskRunner } from './shell-task-runner'
 import { TaskRuntime } from './task-runtime'
 
 function isProcessAlive(pid: number): boolean {
+  if (process.platform === 'win32') {
+    const result = Bun.spawnSync(['tasklist', '/fi', 'PID eq ' + pid, '/fo', 'csv', '/nh'])
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+    return result.stdout.toString().includes('","' + pid + '","')
+  }
   try {
     process.kill(pid, 0)
     return true
@@ -16,7 +23,7 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function waitForProcessDeath(pid: number, timeoutMs: number): Promise<boolean> {
+async function waitForProcessDeath(pid: number, timeoutMs = 5_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
@@ -43,17 +50,11 @@ async function waitForPidFile(filePath: string, timeoutMs: number): Promise<numb
   throw new Error(`pid file was not written: ${filePath}`)
 }
 
-function killProcessGroupSafely(pid: number): void {
-  try {
-    process.kill(-pid, 'SIGKILL')
-  } catch {
-    try {
-      process.kill(pid, 'SIGKILL')
-    } catch {
-      // Already gone.
-    }
-  }
-}
+// MSYS assigns a virtual PID. Use its native PID when checking liveness from Bun.
+const shellPid = process.platform === 'win32' ? '$(cat /proc/$$/winpid)' : '$$'
+const withGrandchild = process.platform === 'win32'
+  ? 'sleep 60 & echo "grandchild-pid:$(cat /proc/$!/winpid)"; wait'
+  : 'sleep 60 & echo "grandchild-pid:$!"; wait'
 
 describe('shell task runner', () => {
   let root = ''
@@ -62,10 +63,12 @@ describe('shell task runner', () => {
   beforeEach(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), 'gambit-shell-runner-'))
     setWorkspaceRootForTesting(root)
+    setUserGambitDirectoryForTesting(root)
     runtime = new TaskRuntime()
   })
 
   afterEach(async () => {
+    setUserGambitDirectoryForTesting(null)
     setWorkspaceRootForTesting(originalWorkspaceRoot)
     await rm(root, { recursive: true, force: true })
   })
@@ -85,13 +88,66 @@ describe('shell task runner', () => {
     expect(DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS).toBe(10 * 60_000)
   })
 
+  test('a nonzero exit publishes the failure before the command returns', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const result = await runner.run('echo failed >&2; exit 7', { background: false })
+
+    expect(result.exitCode).toBe(7)
+    expect(result.stderr).toContain('failed')
+    expect(runtime.getSnapshot().tasks[0]).toMatchObject({
+      status: 'failed',
+      error: 'Shell exited with code 7',
+    })
+    expect((await runtime.getTask(result.task.id))?.status).toBe('failed')
+  })
+
+  test('a foreground spawn error clears the running task before rejecting', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    await expect(runner.run('pwd', {
+      background: false,
+      cwd: path.join(root, 'missing'),
+    })).rejects.toThrow()
+
+    const task = runtime.getSnapshot().tasks[0]!
+    expect(task.status).toBe('failed')
+    expect(task.finishedAt).toBeTruthy()
+    expect(task.error).toBeTruthy()
+    expect((await runtime.getTask(task.id))?.status).toBe('failed')
+  })
+
+  test('a background spawn error wakes task waiters with a failure', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const { task } = await runner.run('pwd', { background: true, cwd: path.join(root, 'missing') })
+    const [finished] = await runtime.waitForTasks([task.id], { timeoutMs: 3000 })
+    expect(finished?.status).toBe('failed')
+    expect(finished?.error).toBeTruthy()
+  })
+
+  test('unwritable shell output does not prevent recording a failure', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const unsubscribe = runtime.subscribe(() => {
+      const task = runtime.getSnapshot().tasks[0]
+      // A directory at the output file path rejects both writes and appends.
+      if (task?.status === 'running' && task.outputPath) mkdirSync(task.outputPath)
+    })
+    try {
+      await expect(runner.run('exit 1', { background: false })).rejects.toThrow()
+      const task = runtime.getSnapshot().tasks[0]!
+      expect(task.status).toBe('failed')
+      expect(task.error).toBeTruthy()
+      expect((await runtime.getTask(task.id))?.status).toBe('failed')
+    } finally {
+      unsubscribe()
+    }
+  })
+
   test('timeout kills the entire process group, including grandchildren', async () => {
     const runner = new ShellTaskRunner(runtime)
     const startedAt = Date.now()
 
     // The grandchild `sleep` holds the stdout pipe open; without a group kill
     // the runner would hang until the grandchild exits on its own.
-    const result = await runner.run('sleep 60 & echo "grandchild-pid:$!"; wait', {
+    const result = await runner.run(withGrandchild, {
       background: false,
       timeoutMs: 500,
     })
@@ -114,7 +170,7 @@ describe('shell task runner', () => {
     setTimeout(() => controller.abort(), 300)
 
     const startedAt = Date.now()
-    const result = await runner.run('sleep 60 & echo "grandchild-pid:$!"; wait', {
+    const result = await runner.run(withGrandchild, {
       background: false,
       signal: controller.signal,
     })
@@ -162,7 +218,7 @@ describe('shell task runner', () => {
     const abortedController = new AbortController()
     abortedController.abort()
     const pidFileA = path.join(root, 'bg-pid-a')
-    const startedResult = await runner.run(`echo $$ > "${pidFileA}"; sleep 60`, {
+    const startedResult = await runner.run(`echo ${shellPid} > bg-pid-a; sleep 60`, {
       background: true,
       signal: abortedController.signal,
     })
@@ -173,7 +229,7 @@ describe('shell task runner', () => {
     // Aborting the signal after start must not kill a background task.
     const controller = new AbortController()
     const pidFileB = path.join(root, 'bg-pid-b')
-    await runner.run(`echo $$ > "${pidFileB}"; sleep 60`, {
+    const second = await runner.run(`echo ${shellPid} > bg-pid-b; sleep 60`, {
       background: true,
       signal: controller.signal,
     })
@@ -183,7 +239,8 @@ describe('shell task runner', () => {
     await new Promise((resolve) => setTimeout(resolve, 500))
     expect(isProcessAlive(pidB)).toBe(true)
 
-    killProcessGroupSafely(pidA)
-    killProcessGroupSafely(pidB)
+    await Promise.all([runtime.cancelTask(startedResult.task.id), runtime.cancelTask(second.task.id)])
+    expect(await waitForProcessDeath(pidA)).toBe(true)
+    expect(await waitForProcessDeath(pidB)).toBe(true)
   }, 30_000)
 })

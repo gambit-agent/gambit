@@ -65,6 +65,7 @@ export interface HandleSubmitOptions {
 }
 
 export interface UseInteractiveControllerOptions {
+  initialThinkingEnabled?: boolean
   inputValue: string
   setInputValue: Dispatch<SetStateAction<string>>
   attachments?: ImageAttachment[]
@@ -80,6 +81,12 @@ export interface UseInteractiveControllerOptions {
   onRewind?: () => void
   onBackgroundRequest?: (command: string) => boolean
   onToggleBackgroundTasks?: () => void
+  /**
+   * Accepts an inline composer suggestion when one is showing. Returns true
+   * when the key was consumed (Tab or right-arrow), so Tab does not also
+   * toggle thinking and right-arrow does not move the cursor.
+   */
+  acceptSuggestion?: () => boolean
   /**
    * Invoked synchronously whenever a submission is accepted (a run starts or
    * the value is queued as a follow-up). Used by the REPL to scroll the
@@ -119,6 +126,7 @@ export interface UseInteractiveControllerResult {
 }
 
 export function useInteractiveController({
+  initialThinkingEnabled = false,
   inputValue,
   setInputValue,
   attachments = [],
@@ -134,6 +142,7 @@ export function useInteractiveController({
   onRewind,
   onBackgroundRequest,
   onToggleBackgroundTasks,
+  acceptSuggestion,
   onSubmitted,
   keyboardEnabled = true,
   historyNavigationEnabled = true,
@@ -143,14 +152,14 @@ export function useInteractiveController({
   // Lazy init so the session is only constructed once, not on every render.
   const lazySessionRef = useRef<InteractiveSession | null>(null)
   if (lazySessionRef.current === null) {
-    lazySessionRef.current = new InteractiveSession()
+    lazySessionRef.current = new InteractiveSession(initialThinkingEnabled)
   }
   const sessionRef = lazySessionRef as MutableRefObject<InteractiveSession>
   const historyRef = useRef<InteractiveHistory | null>(null)
   // The session is the single source of truth for the thinking toggle; the
   // React state mirrors it for rendering.
   const [thinkingEnabled, setThinkingEnabled] = useState(() => sessionRef.current.isThinkingEnabled)
-  const [localPermissionMode, setLocalPermissionMode] = useState<PermissionMode>("Normal")
+  const [localPermissionMode, setLocalPermissionMode] = useState(() => sessionRef.current.currentPermissionMode)
   const {
     followUpQueue,
     enqueueFollowUp,
@@ -460,7 +469,7 @@ export function useInteractiveController({
         case "clear-screen": {
           try {
             renderer?.console?.clear()
-          } catch (error) {
+          } catch {
           }
           return match.preventDefault ?? false
         }
@@ -557,7 +566,15 @@ export function useInteractiveController({
           }
           return false
         }
+        case "accept-suggestion": {
+          // Decline when no suggestion is showing so the textarea still gets
+          // the arrow key for cursor movement.
+          return acceptSuggestion?.() === true
+        }
         case "toggle-thinking": {
+          if (acceptSuggestion?.()) {
+            return true
+          }
           const enabled = sessionRef.current.toggleThinking()
           setThinkingEnabled(enabled)
           return match.preventDefault ?? false
@@ -652,6 +669,7 @@ export function useInteractiveController({
       }
     },
     [
+      acceptSuggestion,
       collapsePastedText,
       enqueueFollowUp,
       getComposerCursor,

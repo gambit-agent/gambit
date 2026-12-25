@@ -75,7 +75,9 @@ export interface BackgroundTaskRuntimeServices {
 export interface AppRuntime
   extends ConversationRuntimeServices,
     ToolRuntimeServices,
-    BackgroundTaskRuntimeServices {}
+    BackgroundTaskRuntimeServices {
+  showThinking: boolean
+}
 
 export interface BootstrapAppRuntimeOptions {
   deferConversationInitialization?: boolean
@@ -148,7 +150,6 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     agentExecutionOptions: options.agentExecutionOptions,
   })
 
-  let agentTaskRunner: AgentTaskRunner
   const createToolSuite = async (
     options: {
       includeSpawnAgent?: boolean
@@ -166,13 +167,14 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     allowedToolIds?: readonly string[],
     agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
     sessionId?: string,
+    signal?: AbortSignal,
   ): Promise<ToolSet> => {
     const { registry, executor } = await createToolSuite({ includeSpawnAgent: true })
     const effectiveToolIds = (allowedToolIds ?? agentToolIds).filter(
       (toolId) => !options.disabledToolIds?.includes(toolId),
     )
     return createAiToolMap(registry, executor, {
-      ...createToolContext({ agentExecutionOptions }),
+      ...createToolContext({ agentExecutionOptions, signal }),
       sessionId,
       agentTaskRunner,
       allowedToolIds: effectiveToolIds,
@@ -180,7 +182,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     })
   }
 
-  agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools)
+  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools)
   const conversationStore = createConversationStore({ rootPath: runtimeRoot })
   if (!options.deferConversationInitialization) {
     await conversationStore.initialize()
@@ -202,6 +204,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   })
 
   return {
+    showThinking: userConfig?.showThinking ?? false,
     baseSystemPrompt,
     systemMessage,
     conversationStore,

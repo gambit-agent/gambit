@@ -87,13 +87,17 @@ export function inferFiletype(filePath: string | null | undefined): string | und
   const extension = filePath?.split('.').pop()?.toLowerCase()
   switch (extension) {
     case 'ts':
-    case 'tsx':
+    case 'mts':
+    case 'cts':
       return 'typescript'
+    case 'tsx':
+      return 'typescriptreact'
     case 'js':
-    case 'jsx':
     case 'mjs':
     case 'cjs':
       return 'javascript'
+    case 'jsx':
+      return 'javascriptreact'
     case 'json':
       return 'json'
     case 'md':
@@ -112,7 +116,18 @@ export function inferFiletype(filePath: string | null | undefined): string | und
     case 'sh':
     case 'bash':
       return 'bash'
+    case 'zig':
+      return 'zig'
+    case 'yaml':
+    case 'yml':
+      return 'yaml'
+    case 'toml':
+      return 'toml'
+    case 'sql':
+      return 'sql'
     default:
-      return extension
+      // Unknown extensions yield no highlighting: callers treat undefined as
+      // "render as plain text" instead of receiving a bogus language string.
+      return undefined
   }
 }

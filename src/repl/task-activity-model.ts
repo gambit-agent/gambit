@@ -139,6 +139,92 @@ export function countActivity(tasks: readonly TaskRecord[]): ActivityCounts {
   return counts
 }
 
+// ---------------------------------------------------------------------------
+// Row labels
+// ---------------------------------------------------------------------------
+
+/**
+ * Leading segments that only set up an environment and say nothing about what a
+ * shell task actually does. Harness-wrapped commands arrive as
+ * `{ export PATH="…"; real command; }`, so the distinguishing part is pushed
+ * past the truncation point and every row renders identically.
+ */
+const SHELL_PRELUDE = /^(?:export\s+[^;]*|cd\s+[^;]*|set\s+[-+][a-zA-Z]+|source\s+[^;]*|\.\s+[^;]*)\s*;\s*/
+
+/** A prelude is only safe to cut when it does not end inside a quoted string. */
+function hasBalancedQuotes(segment: string): boolean {
+  const doubles = segment.split('"').length - 1
+  const singles = segment.split("'").length - 1
+  return doubles % 2 === 0 && singles % 2 === 0
+}
+
+export function stripShellPrelude(command: string): string {
+  let rest = command.trim()
+  const wasGrouped = rest.startsWith('{')
+  if (wasGrouped) {
+    rest = rest.slice(1).trimStart()
+  }
+
+  for (;;) {
+    const match = SHELL_PRELUDE.exec(rest)
+    if (!match || !hasBalancedQuotes(match[0])) {
+      break
+    }
+    rest = rest.slice(match[0].length)
+  }
+
+  // Drop the `; }` that closes a wrapped group so the tail stays meaningful.
+  // Only when a leading `{` was actually consumed: stripping unconditionally
+  // mangles any command that legitimately ends in `}` (`echo ${HOME}`).
+  if (wasGrouped) {
+    rest = rest.replace(/\s*;?\s*\}\s*$/, '').trim()
+  }
+  return rest || command.trim()
+}
+
+function stripKindPrefix(title: string, kind: string): string {
+  const prefix = `${kind} · `
+  return title.toLowerCase().startsWith(prefix.toLowerCase()) ? title.slice(prefix.length).trim() : title
+}
+
+/**
+ * The row already spends a column on the task kind, so a `Shell · ` prefix in
+ * the title repeats it at the cost of the characters that identify the task.
+ */
+export function getTaskRowTitle(task: TaskRecord): string {
+  const title = stripKindPrefix(task.title.trim(), task.kind)
+  return task.kind === 'shell' ? stripShellPrelude(title) : title
+}
+
+const STATUS_ONLY_SUMMARY =
+  /^(?:running|starting|queued|pending|completed|complete|done|finished|cancelled|canceled|failed)$/i
+
+/**
+ * Drops the second row line when the summary reduces to the task's own kind
+ * plus its status — `Running shell command` under a spinning SHELL row says
+ * nothing the glyph and the kind column have not already said. Summaries that
+ * carry detail (an exit code, a timeout, real agent progress) are kept.
+ */
+export function getTaskRowSummary(task: TaskRecord): string | null {
+  if (task.error) {
+    return task.error
+  }
+
+  const summary = task.progressSummary?.trim()
+  if (!summary) {
+    return null
+  }
+
+  const noise = new Set([task.kind.toLowerCase(), 'command', 'commands'])
+  const reduced = summary
+    .split(/\s+/)
+    .filter((word) => !noise.has(word.toLowerCase()))
+    .join(' ')
+    .trim()
+
+  return STATUS_ONLY_SUMMARY.test(reduced) ? null : summary
+}
+
 export function isCancellableTask(task: TaskRecord | null | undefined): boolean {
   return task?.status === 'running' || task?.status === 'pending'
 }

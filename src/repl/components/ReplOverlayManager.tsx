@@ -28,6 +28,7 @@ import type { ActivityFilter } from '../task-activity-model'
 type FocusedOverlay = 'permission' | 'question' | 'mcp' | 'themes' | 'connect' | 'model' | 'session' | null
 
 export interface ReplOverlayManagerProps {
+  showThinking: boolean
   sessionInitializing: boolean
   modelId: string | null
   modelPickerState: ModelPickerState
@@ -125,6 +126,7 @@ export function getReplOverlayFocus(options: {
 }
 
 export function ReplOverlayManager({
+  showThinking,
   sessionInitializing,
   modelId,
   modelPickerState,
@@ -267,6 +269,7 @@ export function ReplOverlayManager({
 
       {tasksOpen ? (
         <TaskDrawer
+          showThinking={showThinking}
           activeTasks={activeTasks}
           recentTasks={recentTasks}
           selectedTaskIndex={selectedTaskIndex}

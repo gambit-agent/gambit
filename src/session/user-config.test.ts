@@ -24,12 +24,21 @@ afterEach(async () => {
 })
 
 test('returns an empty config when the user config file is missing or malformed', async () => {
-  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, providers: {} })
+  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, showThinking: false, providers: {} })
 
   await mkdir(path.dirname(configPath), { recursive: true })
   await writeFile(configPath, '{bad json', 'utf8')
 
-  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, providers: {} })
+  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, showThinking: false, providers: {} })
+})
+
+test('only an explicit boolean enables thinking traces at startup', async () => {
+  await mkdir(path.dirname(configPath), { recursive: true })
+  await writeFile(configPath, JSON.stringify({ showThinking: 'false' }))
+  expect((await readUserConfig(configPath)).showThinking).toBe(false)
+  await writeFile(configPath, JSON.stringify({ showThinking: true }))
+  await writeThemePreference('nord', configPath)
+  expect((await readUserConfig(configPath)).showThinking).toBe(true)
 })
 
 test('reads max_depth from the user config', async () => {
@@ -39,6 +48,7 @@ test('reads max_depth from the user config', async () => {
   await expect(readUserConfig(configPath)).resolves.toEqual({
     maxDepth: 7,
     theme: null,
+    showThinking: false,
     providers: {},
   })
 })
@@ -50,6 +60,7 @@ test('reads the theme preference from the user config', async () => {
   await expect(readUserConfig(configPath)).resolves.toEqual({
     maxDepth: null,
     theme: 'dracula',
+    showThinking: false,
     providers: {},
   })
 })
@@ -70,6 +81,7 @@ test('preserves unrelated fields when saving the theme preference', async () => 
   await expect(readUserConfig(configPath)).resolves.toEqual({
     maxDepth: 3,
     theme: 'gruvbox-dark',
+    showThinking: false,
     providers: { openrouter: { apiKey: 'sk-existing', baseURL: null } },
   })
 })
@@ -125,7 +137,7 @@ test('writes and reads an oauth provider credential', async () => {
   })
 })
 
-test('writes the user config with owner-only permissions', async () => {
+test.skipIf(process.platform === 'win32')('writes the user config with owner-only POSIX permissions', async () => {
   await writeProviderCredential('openai', { apiKey: 'sk-openai', baseURL: null }, configPath)
 
   const mode = (await stat(configPath)).mode & 0o777

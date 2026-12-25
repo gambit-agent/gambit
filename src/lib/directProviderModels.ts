@@ -21,7 +21,7 @@ const MODELS_TIMEOUT_MS = 8_000
  * 200. Gambit's own version (0.x) is below that cutoff, so a pinned
  * Codex-compatible version is sent instead of `appVersion`.
  */
-const CHATGPT_MODELS_CLIENT_VERSION = '1.0.0'
+export const CHATGPT_MODELS_CLIENT_VERSION = '1.0.0'
 
 export interface DirectProviderModel {
   id: string
@@ -171,7 +171,7 @@ async function fetchChatGptModels(token: CodexAuthToken): Promise<DirectProvider
   }
 
   const payload = (await response.json()) as ChatGptModelsResponse
-  return (payload.models ?? [])
+  const models = (payload.models ?? [])
     .filter((entry): entry is ChatGptModelEntry & { slug: string } =>
       typeof entry.slug === 'string'
       && entry.slug.length > 0
@@ -193,6 +193,13 @@ async function fetchChatGptModels(token: CodexAuthToken): Promise<DirectProvider
         defaultReasoningEffort,
       })
     })
+
+  // An empty catalog is not a credential failure: the HTTP call above already
+  // proved the token works. Throwing here would make `testProviderConnection`
+  // reject a valid credential whose catalog happens to come back empty (or
+  // with every entry hidden), so the empty list is returned and the callers
+  // that need models fall back to the curated defaults.
+  return models
 }
 
 function fallbackModels(providerId: DirectProviderId): DirectProviderModel[] {

@@ -67,7 +67,7 @@ interface ReplKeyboardOptions {
   setTranscriptMode: Dispatch<SetStateAction<boolean>>
   toggleTheme: () => void
   setPermissionExplainOpen: Dispatch<SetStateAction<boolean>>
-  taskDrawer?: {
+  taskDrawer: {
     isOpen: boolean
     searchActive: boolean
     detailFocused: boolean
@@ -78,7 +78,7 @@ interface ReplKeyboardOptions {
     cycleFilter: (delta: number) => void
     openSearch: () => void
     closeSearch: (options?: { clear?: boolean }) => void
-    setDetailFocused: (focused: boolean) => void
+    setDetailFocused: Dispatch<SetStateAction<boolean>>
     toggleOutputExpanded: () => void
     copySelectedPath: () => void
     killSelected: () => void
@@ -103,12 +103,12 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
       async (key: ParsedKey) => {
         if (key.name === 'm' && key.ctrl && !key.meta && !key.shift && !key.option) {
           consumeKey(key)
-          options.taskDrawer?.close()
+          options.taskDrawer.close()
           options.openModelPicker()
           return
         }
 
-        if (options.taskDrawer?.isOpen) {
+        if (options.taskDrawer.isOpen) {
           const drawer = options.taskDrawer
 
           // While the search field owns the keyboard, only arrows and Esc/Enter
@@ -181,6 +181,11 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
             drawer.killSelected()
             return
           }
+          return
+        }
+
+        if (options.questionSnapshot.activeRequest && !options.permissionSnapshot.activeRequest) {
+          if (options.questionController.handleKey(key)) consumeKey(key)
           return
         }
 
@@ -282,11 +287,6 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
             options.setPermissionExplainOpen((prev) => !prev)
             return
           }
-          return
-        }
-
-        if (options.questionSnapshot.activeRequest) {
-          options.questionController.handleKey(key)
           return
         }
 

@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { setWorkspaceRootForTesting, workspaceRoot as originalWorkspaceRoot } from "../config";
 import {
   buildSlashCommandToolDescription,
   executeSlashCommand,
@@ -12,15 +11,18 @@ import {
   previewSlashCommand,
   setSlashCommandDirectoriesForTesting,
 } from "./slashCommands";
+import { setupTempWorkspace, type TempWorkspace } from "./test-workspace";
 
+let workspace: TempWorkspace;
 let workspaceDir: string;
 let userRoot: string;
 let projectCommandsDir: string;
 let userCommandsDir: string;
-let originalWorkspaceRootEnv: string | undefined;
 
 beforeEach(async () => {
-  workspaceDir = await mkdtemp(path.join(tmpdir(), "gambit-slash-project-"));
+  workspace = await setupTempWorkspace("gambit-slash-project-");
+  workspaceDir = workspace.dir;
+  // Plain temp dir (not a workspace): the user root must not move the global root.
   userRoot = await mkdtemp(path.join(tmpdir(), "gambit-slash-user-"));
   projectCommandsDir = path.join(workspaceDir, ".gambit", "commands");
   userCommandsDir = path.join(userRoot, ".gambit", "commands");
@@ -28,22 +30,13 @@ beforeEach(async () => {
   await mkdir(projectCommandsDir, { recursive: true });
   await mkdir(userCommandsDir, { recursive: true });
 
-  originalWorkspaceRootEnv = process.env.WORKSPACE_ROOT;
-  process.env.WORKSPACE_ROOT = workspaceDir;
-  setWorkspaceRootForTesting(workspaceDir);
   setSlashCommandDirectoriesForTesting({ project: projectCommandsDir, user: userCommandsDir });
 });
 
 afterEach(async () => {
-  await removeDirectoryWithRetry(workspaceDir);
-  await removeDirectoryWithRetry(userRoot);
+  await workspace.cleanup();
+  await rm(userRoot, { recursive: true, force: true });
 
-  if (originalWorkspaceRootEnv === undefined) {
-    delete process.env.WORKSPACE_ROOT;
-  } else {
-    process.env.WORKSPACE_ROOT = originalWorkspaceRootEnv;
-  }
-  setWorkspaceRootForTesting(originalWorkspaceRoot);
   setSlashCommandDirectoriesForTesting({ project: null, user: null });
 });
 
@@ -258,17 +251,3 @@ test("allows direct user execution of model-disabled slash commands", async () =
   expect(result.command).toBe("/local-only");
   expect(result.content).toContain("Local content: now");
 });
-
-async function removeDirectoryWithRetry(directory: string): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      await rm(directory, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      if ((error as { code?: string }).code !== "EBUSY" || attempt === 4) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
-}

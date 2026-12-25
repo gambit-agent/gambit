@@ -3,6 +3,8 @@ import path from 'node:path'
 import { Glob } from 'bun'
 
 import { MAX_AGENT_BATCH_INLINE_OUTPUT_CHARS, MAX_SHELL_OUTPUT, workspaceRoot } from '../../config'
+import { getChildEnvObject } from '../../lib/env'
+import { bashExecutable } from '../../lib/bash'
 import { appendTruncationNotice, collectBoundedText } from '../../lib/process-output'
 import type { TaskRecord } from '../../tasks/task-types'
 import { formatToolSummary, summarizeToolCompletion } from '../../lib/toolSummaries'
@@ -62,10 +64,11 @@ export function setRipgrepFallbackForTesting(enabled: boolean): void {
 }
 
 async function runProcess(command: string, cwd: string): Promise<ProcessResult> {
-  const process = Bun.spawn(['bash', '-lc', command], {
+  const process = Bun.spawn([bashExecutable(), '-lc', command], {
     cwd,
     stdout: 'pipe',
     stderr: 'pipe',
+    env: getChildEnvObject(),
   })
 
   const stdoutPromise = collectBoundedText(process.stdout, MAX_SHELL_OUTPUT)
@@ -84,6 +87,7 @@ async function runExecutable(command: string, args: string[], cwd: string): Prom
       cwd,
       stdout: 'pipe',
       stderr: 'pipe',
+      env: getChildEnvObject(),
     })
 
     const stdoutPromise = collectBoundedText(process.stdout, MAX_SHELL_OUTPUT)
@@ -254,7 +258,7 @@ export async function runRipgrepSearch(input: { pattern: string; path?: string; 
 export async function runRipgrepGlob(input: { pattern: string; path?: string }): Promise<string> {
   const pattern = ensureNonEmptyString(input.pattern, 'pattern')
   const searchPath = input.path?.trim() ? relativeWorkspacePath(resolveWorkspacePath(input.path)) : '.'
-  const args = ['--files', '--color=never', '--glob', pattern, '--', searchPath]
+  const args = ['--files', '--color=never', '--path-separator', '/', '--glob', pattern, '--', searchPath]
 
   if (forceRipgrepFallbackForTesting) {
     return runFallbackGlob({ pattern, searchPath })
@@ -304,7 +308,7 @@ export function formatAgentBatchResult(result: {
       .join('\n')
     const body = truncate(
       output.trim() || task.progressSummary || '(no output)',
-      MAX_AGENT_BATCH_INLINE_OUTPUT_CHARS,
+      Math.floor(MAX_AGENT_BATCH_INLINE_OUTPUT_CHARS / result.tasks.length),
     )
     return `${header}\n\n${body}`
   })

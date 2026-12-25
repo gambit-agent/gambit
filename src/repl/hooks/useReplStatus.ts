@@ -20,6 +20,7 @@ interface UseReplStatusOptions {
     status: 'idle' | 'running'
   }
   tasks: TaskRecord[]
+  showThinking?: boolean
   modelId: string | null
   reasoningEffort: ReasoningEffort | null
   providerSlug: string | null
@@ -54,6 +55,7 @@ export function formatPendingInputLabel(followUpCount: number, steeringCount = 0
 
 export function useReplStatus({
   conversation,
+  showThinking = false,
   tasks,
   modelId,
   reasoningEffort,
@@ -141,14 +143,12 @@ export function useReplStatus({
   const footerSegments: FooterSegment[] = [
     {
       key: 'mode',
-      content: compactFooter ? permissionMode : `mode ${permissionMode}`,
+      content: permissionMode === 'Auto-accept' ? 'Auto' : permissionMode,
       fg: permissionModeColor,
     },
     {
       key: 'branch',
-      content: compactFooter
-        ? truncateMiddle(gitBranch || '?', 18)
-        : `git ${truncateMiddle(gitBranch || '?', 28)}`,
+      content: truncateMiddle(gitBranch || '?', compactFooter ? 18 : 28),
       fg: theme.statusFg,
       attributes: TextAttributes.DIM,
     },
@@ -157,7 +157,7 @@ export function useReplStatus({
       : [
           {
             key: 'session',
-            content: compactFooter ? conversation.conversationId.slice(0, 6) : `session ${conversation.conversationId.slice(0, 6)}`,
+            content: conversation.conversationId.slice(0, 6),
             fg: theme.statusFg,
             attributes: TextAttributes.DIM,
           },
@@ -169,6 +169,10 @@ export function useReplStatus({
       attributes: conversation.status === 'running' ? TextAttributes.BOLD : TextAttributes.DIM,
     },
   ]
+
+  if (showThinking) {
+    footerSegments.push({ key: 'thinking', content: 'traces on', fg: theme.reasoningFg })
+  }
 
   return {
     statusElapsed,

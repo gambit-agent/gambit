@@ -1,7 +1,8 @@
 import { generateId } from '../lib/id'
 import { createObservableStore } from '../lib/observable-store'
 
-import { createTask, getTask, listTasks, reconcileInterruptedTasks, removeTask, updateTask } from './task-store'
+import { getTaskStorePath } from '../session/session-paths'
+import { createTask, getTask, listTasks, reconcileInterruptedTasks, removeTask, updateTasks } from './task-store'
 import type { CreateTaskInput, TaskRecord, TaskStatus, UpdateTaskInput } from './task-types'
 
 export interface TaskRuntimeSnapshot {
@@ -12,13 +13,19 @@ export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
 
+interface PendingUpdates {
+  storePath: string
+  changes: { id: string; patch: UpdateTaskInput }[]
+  done: Promise<(TaskRecord | null)[]>
+}
+
 export class TaskRuntime {
   private readonly store = createObservableStore<TaskRuntimeSnapshot>({ tasks: [] })
   private readonly controllers = new Map<string, AbortController>()
+  private pending: PendingUpdates | null = null
 
   async initialize(): Promise<void> {
-    await reconcileInterruptedTasks()
-    await this.refresh()
+    this.publish(await reconcileInterruptedTasks())
   }
 
   subscribe(listener: () => void): () => void {
@@ -30,27 +37,42 @@ export class TaskRuntime {
   }
 
   async refresh(): Promise<void> {
-    const tasks = await listTasks()
+    this.publish(await listTasks())
+  }
+
+  private publish(tasks: TaskRecord[]): void {
     tasks.sort((left, right) => right.createdAt.localeCompare(left.createdAt))
     this.store.setState({ tasks })
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskRecord> {
     const task = await createTask(input)
-    await this.refresh()
+    this.publish([task, ...this.getSnapshot().tasks.filter(item => item.id !== task.id)])
     return task
   }
 
   async updateTask(id: string, patch: UpdateTaskInput): Promise<TaskRecord | null> {
-    const task = await updateTask(id, patch)
-    await this.refresh()
-    return task
+    if (patch.title !== undefined && !patch.title.trim()) throw new Error('Task title must not be empty.')
+    const storePath = getTaskStorePath()
+    // Calls made before the next microtask share one commit and one UI notification.
+    if (this.pending?.storePath !== storePath) {
+      const changes: PendingUpdates['changes'] = []
+      const done = Promise.resolve().then(async () => {
+        if (this.pending?.changes === changes) this.pending = null
+        const { results, tasks } = await updateTasks(changes, storePath)
+        this.publish(tasks)
+        return results
+      })
+      this.pending = { storePath, changes, done }
+    }
+    const index = this.pending.changes.push({ id, patch }) - 1
+    return (await this.pending.done)[index] ?? null
   }
 
   async removeTask(id: string): Promise<TaskRecord | null> {
     await this.cancelTask(id)
     const task = await removeTask(id)
-    await this.refresh()
+    this.store.setState({ tasks: this.getSnapshot().tasks.filter(task => task.id !== id) })
     return task
   }
 
@@ -68,6 +90,7 @@ export class TaskRuntime {
     }
 
     let timeout: ReturnType<typeof setTimeout> | null = null
+    let timedOut = false
     let pendingResolve: (() => void) | null = null
     let lastSignature = ''
     let pendingError: Error | null = null
@@ -116,10 +139,11 @@ export class TaskRuntime {
     options.signal?.addEventListener('abort', abort, { once: true })
 
     if (options.timeoutMs !== undefined) {
-      timeout = setTimeout(wake, options.timeoutMs)
+      timeout = setTimeout(() => {
+        timedOut = true
+        wake()
+      }, options.timeoutMs)
     }
-
-    const startedAt = Date.now()
 
     try {
       enqueueIfChanged()
@@ -130,7 +154,7 @@ export class TaskRuntime {
         if (pendingError) {
           throw pendingError
         }
-        if (options.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs) {
+        if (timedOut) {
           throw new Error(`Timed out waiting for tasks: ${uniqueIds.join(', ')}`)
         }
 
@@ -162,10 +186,14 @@ export class TaskRuntime {
 
   async waitForTasks(
     ids: readonly string[],
-    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    options: { signal?: AbortSignal; timeoutMs?: number; mode?: 'any' | 'all' } = {},
   ): Promise<TaskRecord[]> {
     let latest: TaskRecord[] = []
     for await (const tasks of this.watchTasks(ids, options)) {
+      if (options.mode === 'any') {
+        const finished = tasks.filter(task => isTerminalTaskStatus(task.status))
+        if (finished.length) return finished
+      }
       latest = tasks
     }
     return latest
@@ -181,7 +209,7 @@ export class TaskRuntime {
   }
 
   async cancelTask(id: string): Promise<TaskRecord | null> {
-    const current = await getTask(id)
+    const current = this.getSnapshot().tasks.find(task => task.id === id) ?? await getTask(id)
     if (!current) {
       return null
     }
@@ -193,17 +221,14 @@ export class TaskRuntime {
     this.controllers.delete(id)
 
     if (current.status !== 'pending' && current.status !== 'running') {
-      await this.refresh()
       return current
     }
 
-    const task = await updateTask(id, {
+    return this.updateTask(id, {
       status: 'cancelled',
       finishedAt: new Date().toISOString(),
       progressSummary: 'Task was cancelled.',
     })
-    await this.refresh()
-    return task
   }
 
   createEventId(): string {

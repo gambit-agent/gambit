@@ -1,5 +1,7 @@
 import { useCallback } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
 
+import { prepareSwarmInput } from '../../agents/swarm'
 import type { AppRuntime } from '../../app/bootstrap'
 import {
   buildGoalRunPrompt,
@@ -50,7 +52,6 @@ export function useReplSubmit({
   apiKey,
   reasoningEffort,
   providerSlug,
-  thinkingEnabled,
   clearComposer,
   openModelPicker,
   openSessionPicker,
@@ -68,7 +69,6 @@ export function useReplSubmit({
   apiKey: string
   reasoningEffort: ReasoningEffort | null
   providerSlug: string | null
-  thinkingEnabled: boolean
   clearComposer: () => void
   openModelPicker: (query?: string) => void
   openSessionPicker: (query?: string) => void
@@ -76,7 +76,7 @@ export function useReplSubmit({
   persistModelSelection: (nextModelId: string, nextReasoningEffort: ReasoningEffort | null) => void
   handleModelFilterSubmit: (value: string) => void
   modelPickerFetchState: string
-  setMcpOverlayOpen: (open: boolean) => void
+  setMcpOverlayOpen: Dispatch<SetStateAction<boolean>>
   openThemesPicker: () => void
   openConnectPicker: (providerId?: string) => void
 }) {
@@ -113,7 +113,7 @@ export function useReplSubmit({
     async (
       prompt: string,
       signal: AbortSignal,
-      options: { hiddenContext?: string; attachments?: ImageAttachment[] } = {},
+      options: { swarm?: boolean; hiddenContext?: string; attachments?: ImageAttachment[] } = {},
     ) => {
       const runConfig = getRunConfig('chatting')
       if (!runConfig) {
@@ -145,18 +145,20 @@ export function useReplSubmit({
       try {
         await runtime.conversationRunner.runTurn({
           userInput: prompt,
+          swarm: options.swarm,
           apiKey: runConfig.apiKey,
           modelId: runConfig.modelId,
           reasoningEffort,
           providerSlug,
-          showReasoning: thinkingEnabled,
+          // Keep provider summaries available for live Tab toggles and activity counts.
+          showReasoning: true,
           signal,
         })
       } catch {
         // Error already surfaced via conversationStore.setError by the runner.
       }
     },
-    [conversation.initialized, getRunConfig, providerSlug, reasoningEffort, runtime, thinkingEnabled],
+    [conversation.initialized, getRunConfig, providerSlug, reasoningEffort, runtime],
   )
 
   const handleGoalCommand = useCallback(
@@ -221,7 +223,7 @@ export function useReplSubmit({
           modelId: runConfig.modelId,
           reasoningEffort,
           providerSlug,
-          showReasoning: thinkingEnabled,
+          showReasoning: true,
           signal: goalSignal,
         })
       } catch {
@@ -229,7 +231,7 @@ export function useReplSubmit({
       }
       return true
     },
-    [getRunConfig, providerSlug, reasoningEffort, runtime, thinkingEnabled],
+    [getRunConfig, providerSlug, reasoningEffort, runtime],
   )
 
   return useCallback(
@@ -427,6 +429,13 @@ export function useReplSubmit({
           }
         }
 
+        if (routed.name === 'swarm') {
+          const command = await prepareSwarmInput(routed.argument)
+          if (command.kind === 'local') await pushSystemMessage(runtime, command.output)
+          else await runUserPrompt(command.prompt, signal, { swarm: true, attachments })
+          return
+        }
+
         if (routed.name === 'workflow') {
           const workflowCommand = parseWorkflowCommand(routed.argument)
           if (workflowCommand.action === 'help') {
@@ -544,7 +553,7 @@ export function useReplSubmit({
             modelId: runConfig.modelId,
             reasoningEffort,
             providerSlug,
-            showReasoning: thinkingEnabled,
+            showReasoning: true,
             signal,
           })
         } catch {
@@ -572,7 +581,6 @@ export function useReplSubmit({
       openThemesPicker,
       openConnectPicker,
       startFreshConversation,
-      thinkingEnabled,
     ],
   )
 }

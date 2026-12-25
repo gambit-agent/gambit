@@ -1,5 +1,5 @@
-import type { ParsedKey } from '@opentui/core'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ParsedKey, ScrollBoxRenderable, TextareaRenderable } from '@opentui/core'
+import { useEffect, useRef, useState } from 'react'
 
 import type {
   Question,
@@ -8,357 +8,345 @@ import type {
   QuestionRequestRecord,
 } from '../../questions/question-types'
 
-export interface AskUserQuestionController {
-  record: QuestionRequestRecord | null
-  currentIndex: number
-  currentQuestion: Question | null
-  totalQuestions: number
-  focusedIndex: number
-  selectedIndices: Set<number>
-  otherText: string
-  /** True while the Other row holds focus, which is also when it is typeable. */
-  isOtherFocused: boolean
-  /**
-   * Changes whenever the Other field is reset from code. OpenTUI's `<input>`
-   * keeps its own text and ignores later `value` props, so the overlay uses
-   * this as a React key to remount the field.
-   */
-  otherResetToken: number
-  showHelp: boolean
-  handleKey: (key: ParsedKey) => boolean
-  handleOtherInput: (value: string) => void
-  submit: () => void
-  cancel: () => void
-}
-
 interface UseAskUserQuestionControllerOptions {
   record: QuestionRequestRecord | null
   onResolve: (id: string, bundle: QuestionAnswerBundle) => void
   onReject: (id: string, reason: string) => void
 }
 
-type QuestionState = {
-  selected: Set<number>
+interface Draft {
+  focus: number
+  selected: number[]
   otherText: string
-  confirmed?: string | string[]
+  notes: Record<number, string>
 }
 
-export function useAskUserQuestionController(
-  options: UseAskUserQuestionControllerOptions,
-): AskUserQuestionController {
-  const { record, onResolve, onReject } = options
-  const [currentIndex, setCurrentIndex] = useState(0)
-  const [focusedIndex, setFocusedIndex] = useState(0)
-  const [perQuestionState, setPerQuestionState] = useState<Record<string, QuestionState>>({})
-  const [showHelp, setShowHelp] = useState(false)
-  const [otherResetToken, setOtherResetToken] = useState(0)
-  // Mirrors the focused question's Other text synchronously. Key events can
-  // arrive before React re-renders — typing then immediately pressing Enter —
-  // and reading the render closure there would submit stale text.
-  const otherTextRef = useRef('')
+interface FormState {
+  requestId?: string
+  index: number
+  page: 'question' | 'review' | 'edit'
+  drafts: Draft[]
+  beforeEdit?: Draft
+  editorRevision: number
+  showHelp: boolean
+  error: string | null
+}
+
+function initialState(record: QuestionRequestRecord | null): FormState {
+  return {
+    requestId: record?.id,
+    index: 0,
+    page: 'question',
+    drafts: record?.questions.map(() => ({ focus: 0, selected: [], otherText: '', notes: {} })) ?? [],
+    editorRevision: 0,
+    showHelp: false,
+    error: null,
+  }
+}
+
+function editorId(form: FormState): string {
+  return `answer-${form.requestId}-${form.index}-${form.drafts[form.index]?.focus}-${form.editorRevision}`
+}
+
+// Review and submission read the same drafts. Moving back never needs to
+// reconstruct a choice from its label (which may even match a custom answer).
+function readAnswer(question: Question, draft: Draft) {
+  const editedDescription = (i: number) => {
+    const text = draft.notes[i]?.trim()
+    return text && text !== question.options[i]?.description.trim() ? text : undefined
+  }
+  const option = question.options[draft.focus]
+  const other = draft.otherText.trim()
+  if (!question.multiSelect) {
+    return {
+      value: option?.label ?? other,
+      notes: editedDescription(draft.focus),
+      preview: option?.preview,
+    }
+  }
+
+  const values: string[] = []
+  const notes: string[] = []
+  for (const [i, item] of question.options.entries()) {
+    if (!draft.selected.includes(i)) continue
+    values.push(item.label)
+    const note = editedDescription(i)
+    if (note) notes.push(draft.selected.length > 1 || other ? `${item.label} — ${note}` : note)
+  }
+  if (other) values.push(other)
+  return { value: values.join(', '), notes: notes.join('\n') }
+}
+
+function buildBundle(questions: Question[], drafts: Draft[]): QuestionAnswerBundle {
+  const answers: Record<string, string> = {}
+  const annotations: Record<string, QuestionAnnotation> = {}
+  for (const [index, question] of questions.entries()) {
+    const { value, notes, preview } = readAnswer(question, drafts[index]!)
+    answers[question.question] = value
+    if (preview || notes) {
+      annotations[question.question] = {
+        ...(preview ? { preview } : {}),
+        ...(notes ? { notes } : {}),
+      }
+    }
+  }
+  return Object.keys(annotations).length ? { answers, annotations } : { answers }
+}
+
+export type AskUserQuestionController = ReturnType<typeof useAskUserQuestionController>
+
+export function useAskUserQuestionController({
+  record,
+  onResolve,
+  onReject,
+}: UseAskUserQuestionControllerOptions) {
+  const [form, setForm] = useState(() => initialState(record))
+  // Key bursts and input events can arrive between React renders. In particular,
+  // Enter must see the last character typed in Other or in the note field.
+  const latest = useRef(form)
+  const scrollRef = useRef<ScrollBoxRenderable | null>(null)
+  const editorRef = useRef<TextareaRenderable | null>(null)
+
+  function update(patch: Partial<FormState>, draftPatch?: Partial<Draft>) {
+    const current = latest.current
+    const next = { ...current, ...patch }
+    if (draftPatch) {
+      next.drafts = current.drafts.map((draft, i) =>
+        i === current.index ? { ...draft, ...draftPatch } : draft,
+      )
+    }
+    latest.current = next
+    setForm(next)
+  }
 
   useEffect(() => {
-    setCurrentIndex(0)
-    setFocusedIndex(0)
-    setPerQuestionState({})
-    setShowHelp(false)
-    otherTextRef.current = ''
-    setOtherResetToken((token) => token + 1)
+    const next = initialState(record)
+    latest.current = next
+    setForm(next)
   }, [record?.id])
 
-  const currentQuestion = record?.questions[currentIndex] ?? null
-  const totalQuestions = record?.questions.length ?? 0
-  const questionKey = currentQuestion?.question ?? ''
-  const state = perQuestionState[questionKey] ?? { selected: new Set<number>(), otherText: '' }
+  function focusOption(focus: number) {
+    syncEditor()
+    const current = latest.current
+    if (current.drafts[current.index]?.focus !== focus) update({ error: null }, { focus })
+  }
 
-  const totalOptionsForCurrent = useMemo(() => {
-    if (!currentQuestion) return 0
-    return currentQuestion.options.length + 1
-  }, [currentQuestion])
-
-  // The Other row is the last one. Focusing it is all it takes to type into
-  // it, so there is no separate "editing Other" mode to track.
-  const isOtherFocused = currentQuestion !== null && focusedIndex === currentQuestion.options.length
-
-  const ensureStateBucket = useCallback(
-    (updater: (current: QuestionState) => QuestionState) => {
-      setPerQuestionState((prev) => {
-        const existing = prev[questionKey] ?? { selected: new Set<number>(), otherText: '' }
-        return { ...prev, [questionKey]: updater(existing) }
-      })
-    },
-    [questionKey],
-  )
-
-  const handleOtherInput = useCallback(
-    (value: string) => {
-      otherTextRef.current = value
-      ensureStateBucket((current) => ({ ...current, otherText: value }))
-    },
-    [ensureStateBucket],
-  )
-
-  /** Reset the field and remount it, since the input ignores value changes. */
-  const clearOtherText = useCallback(() => {
-    otherTextRef.current = ''
-    ensureStateBucket((current) => ({ ...current, otherText: '' }))
-    setOtherResetToken((token) => token + 1)
-  }, [ensureStateBucket])
-
-  /** Point the field at another question's stored answer. */
-  const adoptOtherTextFor = useCallback((questionText: string, states: Record<string, QuestionState>) => {
-    otherTextRef.current = states[questionText]?.otherText ?? ''
-    setOtherResetToken((token) => token + 1)
-  }, [])
-
-  const commitCurrent = useCallback((overrideIndex?: number): { values: string[]; preview?: string; otherUsed: boolean } | null => {
-    if (!currentQuestion) return null
-    const effectiveIndex = overrideIndex ?? focusedIndex
-    const committingOther = effectiveIndex === currentQuestion.options.length
-    const selected = state.selected
-    const otherText = otherTextRef.current.trim()
-
-    if (currentQuestion.multiSelect) {
-      const values: string[] = []
-      let otherUsed = false
-      for (const [index, option] of currentQuestion.options.entries()) {
-        if (selected.has(index)) {
-          values.push(option.label)
-        }
-      }
-      // Text in the Other field counts as selecting it: having to also tick a
-      // box for something you just typed is the step this flow removes.
-      if (otherText) {
-        values.push(otherText)
-        otherUsed = true
-      }
-      if (values.length === 0) return null
-      return { values, otherUsed }
-    }
-
-    if (committingOther) {
-      if (!otherText) return null
-      return { values: [otherText], otherUsed: true }
-    }
-    const option = currentQuestion.options[effectiveIndex]
-    if (!option) return null
-    return {
-      values: [option.label],
-      preview: option.preview,
-      otherUsed: false,
-    }
-  }, [currentQuestion, focusedIndex, state.selected, state.otherText])
-
-  const submitRecord = useCallback(
-    (finalStates: Record<string, QuestionState>) => {
-      if (!record) return
-      const answers: Record<string, string> = {}
-      const annotations: Record<string, QuestionAnnotation> = {}
-
-      for (const question of record.questions) {
-        const bucket = finalStates[question.question]
-        if (!bucket) return
-        const confirmed = bucket.confirmed
-        if (confirmed === undefined) return
-        answers[question.question] = Array.isArray(confirmed) ? confirmed.join(', ') : confirmed
-        if (!question.multiSelect && !Array.isArray(confirmed)) {
-          const option = question.options.find((opt) => opt.label === confirmed)
-          if (option?.preview) {
-            annotations[question.question] = { preview: option.preview }
-          }
-        }
-      }
-
-      const bundle: QuestionAnswerBundle = {
-        answers,
-        ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
-      }
-      onResolve(record.id, bundle)
-    },
-    [record, onResolve],
-  )
-
-  const confirmAndAdvance = useCallback((overrideIndex?: number) => {
-    if (!record || !currentQuestion) return
-    const commit = commitCurrent(overrideIndex)
-    if (!commit) return
-
-    const confirmedValue = currentQuestion.multiSelect ? commit.values : commit.values[0]!
-    const nextStates: typeof perQuestionState = {
-      ...perQuestionState,
-      [currentQuestion.question]: {
-        selected: state.selected,
-        otherText: otherTextRef.current,
-        confirmed: confirmedValue,
+  // Once the user places the caret, digits and punctuation belong to the
+  // sentence even when they haven't changed the text yet.
+  function beginEditing(focus: number) {
+    syncEditor()
+    const { index, drafts } = latest.current
+    const draft = drafts[index]
+    const option = record?.questions[index]?.options[focus]
+    if (!draft || !option || (draft.focus === focus && draft.notes[focus] !== undefined)) return
+    update(
+      { error: null },
+      {
+        focus,
+        notes: { ...draft.notes, [focus]: draft.notes[focus] ?? option.description },
       },
-    }
-    setPerQuestionState(nextStates)
+    )
+  }
 
-    if (currentIndex + 1 < record.questions.length) {
-      const nextQuestion = record.questions[currentIndex + 1]
-      setCurrentIndex(currentIndex + 1)
-      setFocusedIndex(0)
-      if (nextQuestion) {
-        adoptOtherTextFor(nextQuestion.question, nextStates)
-      }
+  // Textarea change notifications can arrive after Enter or a mouse click.
+  // Read the live buffer before navigating, ignoring a previous row's editor.
+  function syncEditor() {
+    const editor = editorRef.current
+    const state = latest.current
+    if (!editor || editor.id !== editorId(state) || state.page === 'review') return
+    const { index, drafts } = state
+    const question = record?.questions[index]
+    const draft = drafts[index]
+    if (!question || !draft) return
+    const optionIndex = draft.focus
+    const value = editor.plainText
+    // OpenTUI also reports the initial content when mounting the editor.
+    const original = question.options[optionIndex]?.description
+    if (value === (original === undefined ? draft.otherText : (draft.notes[optionIndex] ?? original))) return
+    if (optionIndex === question.options.length) {
+      update({ error: null }, { otherText: value })
       return
     }
+    // Typing adds the annotated option to a multi-selection. Moving to
+    // another option keeps this text with its original choice.
+    const select =
+      question.multiSelect &&
+      value.trim() &&
+      value.trim() !== original?.trim() &&
+      !draft.selected.includes(optionIndex)
+    update(
+      { error: null },
+      {
+        notes: { ...draft.notes, [optionIndex]: value },
+        selected: select ? [...draft.selected, optionIndex] : draft.selected,
+      },
+    )
+  }
 
-    submitRecord(nextStates)
-  }, [
-    commitCurrent,
-    currentIndex,
-    currentQuestion,
-    perQuestionState,
-    record,
-    state.otherText,
-    state.selected,
-    submitRecord,
-  ])
+  function editAnswer(index: number) {
+    const state = latest.current
+    if (state.page !== 'review' || !state.drafts[index]) return
+    update({ index, page: 'edit', beforeEdit: state.drafts[index] })
+  }
 
-  const goPrev = useCallback(() => {
-    if (currentIndex === 0 || !record) return
-    const previousQuestion = record.questions[currentIndex - 1]
-    setCurrentIndex(currentIndex - 1)
-    setFocusedIndex(0)
-    if (previousQuestion) {
-      adoptOtherTextFor(previousQuestion.question, perQuestionState)
+  function advance(optionIndex?: number) {
+    syncEditor()
+    const { index, drafts, page } = latest.current
+    const question = record?.questions[index]
+    const draft = drafts[index]
+    if (!record || !question || !draft) return
+    if (page === 'review') {
+      onResolve(record.id, buildBundle(record.questions, drafts))
+      return
     }
-  }, [adoptOtherTextFor, currentIndex, perQuestionState, record])
+    const focus = optionIndex ?? draft.focus
+    if (!readAnswer(question, { ...draft, focus }).value) {
+      update({
+        error: question.multiSelect ? 'Choose at least one answer.' : 'Type an answer or choose an option.',
+      })
+      return
+    }
+    const review = page === 'edit' || index === drafts.length - 1
+    update(
+      {
+        page: review ? 'review' : 'question',
+        beforeEdit: undefined,
+        index: review ? index : index + 1,
+        error: null,
+      },
+      { focus },
+    )
+  }
 
-  const toggleMultiSelectCurrent = useCallback(() => {
-    if (!currentQuestion || !currentQuestion.multiSelect) return
-    if (focusedIndex >= currentQuestion.options.length) return
-    ensureStateBucket((current) => {
-      const next = new Set(current.selected)
-      if (next.has(focusedIndex)) {
-        next.delete(focusedIndex)
-      } else {
-        next.add(focusedIndex)
-      }
-      return { ...current, selected: next }
-    })
-  }, [currentQuestion, ensureStateBucket, focusedIndex])
+  function pickOption(focus: number) {
+    syncEditor()
+    const { index, drafts, page } = latest.current
+    const question = record?.questions[index]
+    const draft = drafts[index]
+    if (!question || !draft || page === 'review') return
+    if (focus === question.options.length) {
+      focusOption(focus)
+    } else if (question.multiSelect) {
+      const selected = draft.selected.includes(focus)
+        ? draft.selected.filter((i) => i !== focus)
+        : [...draft.selected, focus]
+      update({ error: null }, { focus, selected })
+    } else {
+      advance(focus)
+    }
+  }
 
-  const handleKey = useCallback(
-    (key: ParsedKey): boolean => {
-      if (!record || !currentQuestion) return false
+  function handleKey(key: ParsedKey): boolean {
+    syncEditor()
+    const state = latest.current
+    const { index, drafts, page } = state
+    const question = record?.questions[index]
+    const draft = drafts[index]
+    if (!record || record.id !== state.requestId || !question || !draft) return false
+    const enter = key.name === 'return' || key.name === 'enter'
+    const back = key.name === 'tab' && key.shift
+    const other = draft.focus === question.options.length
+    const typing = other || draft.notes[draft.focus] !== undefined
+    const digit = /^[1-9]$/.test(key.raw) ? Number(key.raw) - 1 : -1
 
-      // The Other row's input is live whenever the row is focused, so only the
-      // keys that would otherwise be lost are intercepted here. Everything
-      // else — digits, '?', space — must reach the field as typed text rather
-      // than firing the shortcut it triggers on the other rows.
-      if (isOtherFocused) {
-        if (key.name === 'escape') {
-          // Clear a draft first so a stray Esc cannot discard typing along
-          // with the whole request.
-          if (otherTextRef.current) {
-            clearOtherText()
-            return true
-          }
-          onReject(record.id, 'User cancelled the question.')
-          return true
-        }
-        if (key.name === 'up') {
-          setFocusedIndex((current) => Math.max(0, current - 1))
-          return true
-        }
-        if (key.name === 'down') {
-          setFocusedIndex((current) => Math.min(totalOptionsForCurrent - 1, current + 1))
-          return true
-        }
-        if (key.name === 'tab') {
-          if (key.shift) {
-            goPrev()
-          } else if (currentIndex + 1 < totalQuestions) {
-            confirmAndAdvance()
-          }
-          return true
-        }
-        if (key.name === 'return') {
-          confirmAndAdvance()
-          return true
-        }
-        return false
-      }
+    if (key.name === 'pageup' || key.name === 'pagedown') {
+      scrollRef.current?.scrollBy(key.name === 'pageup' ? -1 : 1, 'viewport')
+      return true
+    }
 
-      if (key.name === 'escape') {
-        onReject(record.id, 'User cancelled the question.')
-        return true
-      }
-      if (key.name === 'up') {
-        setFocusedIndex((current) => Math.max(0, current - 1))
-        return true
-      }
-      if (key.name === 'down') {
-        setFocusedIndex((current) => Math.min(totalOptionsForCurrent - 1, current + 1))
-        return true
-      }
-      if (key.name === 'tab') {
-        if (key.shift) {
-          goPrev()
-        } else if (currentIndex + 1 < totalQuestions) {
-          confirmAndAdvance()
-        }
-        return true
-      }
-      if (key.name === 'space' && currentQuestion.multiSelect) {
-        toggleMultiSelectCurrent()
-        return true
-      }
-      if (key.name === 'return') {
-        confirmAndAdvance()
-        return true
-      }
-      if (key.name === '?') {
-        setShowHelp((current) => !current)
-        return true
-      }
-      if (key.raw === '1' || key.raw === '2' || key.raw === '3' || key.raw === '4') {
-        const digit = Number.parseInt(key.raw, 10) - 1
-        if (digit < currentQuestion.options.length) {
-          setFocusedIndex(digit)
-          if (!currentQuestion.multiSelect) {
-            confirmAndAdvance(digit)
-          }
-        }
-        return true
-      }
+    if (state.showHelp) {
+      update({ showHelp: false })
+      return true
+    }
 
+    if ((page === 'review' || !typing) && !key.ctrl && !key.meta) {
+      if (key.name === '?' || key.raw === '?') {
+        update({ showHelp: true })
+        return true
+      }
+    }
+
+    if (page === 'review') {
+      if (enter) {
+        advance()
+      } else if (digit >= 0 && digit < drafts.length) {
+        editAnswer(digit)
+      } else if (key.name === 'up' || key.name === 'down') {
+        const delta = key.name === 'up' ? -1 : 1
+        update({ index: (index + delta + drafts.length) % drafts.length })
+      } else if (key.name === 'e' || key.name === 'left' || back || key.name === 'escape') {
+        editAnswer(index)
+      } else return false
+      return true
+    }
+
+    if (key.name === 'escape') {
+      if (page === 'edit') {
+        update({ page: 'review', beforeEdit: undefined, error: null }, state.beforeEdit)
+      } else if (other && draft.otherText) {
+        update({ error: null, editorRevision: state.editorRevision + 1 }, { otherText: '' })
+      } else if (!other && typing) {
+        const notes = { ...draft.notes }
+        delete notes[draft.focus]
+        update({ error: null, editorRevision: state.editorRevision + 1 }, { notes })
+      } else onReject(record.id, 'User cancelled the question.')
+      return true
+    }
+    if (key.name === 'up' || key.name === 'down') {
+      const delta = key.name === 'up' ? -1 : 1
+      const focus = Math.max(0, Math.min(question.options.length, draft.focus + delta))
+      focusOption(focus)
+      return true
+    }
+    if (back) {
+      if (index > 0) update({ index: index - 1, page: 'question', beforeEdit: undefined, error: null })
+      return true
+    }
+
+    if (
+      key.name === 'left' ||
+      key.name === 'right' ||
+      key.name === 'home' ||
+      key.name === 'end' ||
+      (key.ctrl && key.name === 'a')
+    ) {
+      beginEditing(draft.focus)
       return false
-    },
-    [
-      confirmAndAdvance,
-      currentIndex,
-      currentQuestion,
-      clearOtherText,
-      goPrev,
-      isOtherFocused,
-      focusedIndex,
-      onReject,
-      record,
-      toggleMultiSelectCurrent,
-      totalOptionsForCurrent,
-      totalQuestions,
-    ],
-  )
+    }
+    const numbered = !typing && digit >= 0 && digit <= question.options.length
+    if (numbered || (question.multiSelect && !other && key.ctrl && key.name === 'space')) {
+      pickOption(numbered ? digit : draft.focus)
+      return true
+    }
+    if (enter || key.name === 'tab') {
+      advance()
+      return true
+    }
+    return false
+  }
+
+  const question = form.requestId === record?.id ? record?.questions[form.index] : undefined
+  const draft = form.drafts[form.index]
+  const reviews =
+    form.page === 'review' && record && question
+      ? record.questions.map((item, i) => readAnswer(item, form.drafts[i]!))
+      : []
 
   return {
     record,
-    currentIndex,
-    currentQuestion,
-    totalQuestions,
-    focusedIndex,
-    selectedIndices: state.selected,
-    otherText: state.otherText,
-    isOtherFocused,
-    otherResetToken,
-    showHelp,
+    form,
+    question,
+    draft,
+    reviews,
+    scrollRef,
     handleKey,
-    handleOtherInput,
-    submit: confirmAndAdvance,
-    cancel: () => {
-      if (record) onReject(record.id, 'User cancelled the question.')
-    },
+    focusOption,
+    beginEditing,
+    pickOption,
+    editAnswer,
+    advance,
+    editorRef,
+    editorId: editorId(form),
+    syncEditor,
   }
 }

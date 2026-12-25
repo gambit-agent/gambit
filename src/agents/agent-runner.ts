@@ -31,6 +31,7 @@ export interface AgentRunnerOptions {
     allowedToolIds?: readonly string[],
     agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
     sessionId?: string,
+    signal?: AbortSignal,
   ) => Promise<ToolSet>
   extraTools?: ToolSet
   appendTranscript: (entry: unknown) => Promise<void>
@@ -53,8 +54,9 @@ export interface AgentRunnerResult {
  */
 export class AgentRunner {
   async run(options: AgentRunnerOptions): Promise<AgentRunnerResult> {
+    const parentTools = options.agentExecutionOptions?.toolIds
     const tools = await options.createTools(
-      options.definition.allowedToolIds,
+      options.definition.allowedToolIds?.filter(id => !parentTools || parentTools.includes(id)),
       {
         apiKey: options.apiKey,
         modelId: options.modelId,
@@ -66,6 +68,7 @@ export class AgentRunner {
         maxSteps: options.agentExecutionOptions?.maxSteps,
       },
       options.sessionId,
+      options.signal,
     )
     const mergedTools = {
       ...tools,
@@ -289,19 +292,16 @@ export class AgentRunner {
     }
 
     const finalText = result.text || assistantContent.trim()
-    const finalOutput = reasoningContent.trim()
-      ? `Reasoning:\n${reasoningContent.trim()}\n\n${finalText}`
-      : finalText
-
+    // Reasoning already has its own transcript entries. Keep the delegation result concise.
     await flushReasoning()
     await options.appendTranscript({
       type: 'assistant',
-      content: finalOutput,
+      content: finalText,
       timestamp: new Date().toISOString(),
     })
 
     return {
-      output: finalOutput,
+      output: finalText,
       summary: finalText.slice(0, 200) || `Completed ${options.definition.id} agent run`,
     }
   }

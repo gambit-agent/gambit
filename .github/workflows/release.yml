@@ -23,16 +23,23 @@ on:
 permissions:
   contents: write
 
+# Release runs must not overlap: the last job commits the version bump and
+# pushes the tag, so two concurrent runs would race on package.json and tags.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   test:
-    name: Test and prepare release
+    name: Test and resolve version
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      tag_exists: ${{ steps.version.outputs.tag_exists }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
           fetch-depth: 0
@@ -56,6 +63,7 @@ jobs:
         run: |
           set -euo pipefail
 
+          tag_exists=false
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
               echo "Manual releases must be run from a branch, not ${GITHUB_REF_TYPE} ${GITHUB_REF_NAME}." >&2
@@ -102,42 +110,28 @@ jobs:
             fi
 
             tag="v$version"
-            if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
-              echo "Tag $tag already exists locally." >&2
-              exit 1
-            fi
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-              echo "Tag $tag already exists." >&2
-              exit 1
+              # A previous run pushed the tag but died before creating the
+              # release. Reuse the tag only when the branch already carries
+              # the matching version bump; otherwise the tag is stale.
+              if [ "$current_version" != "$version" ]; then
+                echo "Tag $tag already exists, but package.json is at $current_version." >&2
+                echo "Bump to $version first or delete the tag if it is stale." >&2
+                exit 1
+              fi
+              tag_exists=true
+              echo "Tag $tag already exists at package.json version $current_version; reusing it."
             fi
-
-            node -e "
-              const fs = require('node:fs');
-              const version = process.argv[1];
-              const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-              pkg.version = version;
-              fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
-            " "$version"
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add package.json
-            if git diff --cached --quiet; then
-              echo "package.json already has version $version; tagging current commit."
-            else
-              git commit -m "chore(release): $tag"
-            fi
-            git tag -a "$tag" -m "Release $tag"
-            git push origin "HEAD:${{ github.ref_name }}"
-            git push origin "$tag"
           else
             tag="${GITHUB_REF_NAME}"
             tag="v${tag#v}"
             version="${tag#v}"
+            tag_exists=true
           fi
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag_exists=$tag_exists" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.name }}
@@ -153,20 +147,23 @@ jobs:
           - name: linux-arm64
             os: ubuntu-24.04-arm
             targets: linux-arm64 linux-arm64-musl
-          - name: darwin-x64
+          # Both darwin targets build on the intel runner. bun cross-compiles
+          # bun-darwin-arm64, but @opentui/core only installs a native package
+          # for the host arch, so the arm64 one is fetched explicitly below.
+          # This keeps the capacity-constrained macOS arm64 runner pool out of
+          # the matrix (jobs there can be cancelled before they start).
+          - name: darwin
             os: macos-15-intel
-            targets: darwin-x64
-          - name: darwin-arm64
-            os: macos-latest
-            targets: darwin-arm64
+            targets: darwin-x64 darwin-arm64
+            cross: core-darwin-arm64
           - name: windows-x64
             os: windows-latest
             targets: windows-x64
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
-          ref: ${{ needs.test.outputs.tag }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -175,6 +172,34 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Apply release version
+        if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const version = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = version;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
+          " "${{ needs.test.outputs.version }}"
+
+      - name: Fetch cross-compile native packages
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./node_modules/@opentui/core/package.json').version")"
+          for pkg in ${{ matrix.cross }}; do
+            dir="node_modules/@opentui/$pkg"
+            [ -d "$dir" ] && continue
+            echo "Fetching @opentui/$pkg@$version for cross-compilation..."
+            npm pack "@opentui/$pkg@$version" >/dev/null
+            mkdir -p "$dir"
+            tar -xzf "opentui-$pkg-$version.tgz" -C "$dir" --strip-components=1
+            rm -f "opentui-$pkg-$version.tgz"
+          done
 
       - name: Build binaries
         shell: bash
@@ -196,12 +221,12 @@ jobs:
           ls -la dist
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gambit-${{ matrix.name }}
           path: dist/gambit-*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 14
 
   release:
     name: Release
@@ -210,8 +235,14 @@ jobs:
       - build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
+          fetch-depth: 0
+
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -220,6 +251,65 @@ jobs:
           mkdir -p dist
           find artifacts -type f -name 'gambit-*' -exec cp -v {} dist/ \;
           ls -la dist
+
+      - name: Verify all binaries were built
+        run: |
+          expected="gambit-linux-x64 gambit-linux-x64-musl gambit-linux-arm64 gambit-linux-arm64-musl gambit-darwin-x64 gambit-darwin-arm64 gambit-windows-x64.exe"
+          missing=""
+          for bin in $expected; do
+            [ -f "dist/$bin" ] || missing="$missing $bin"
+          done
+          if [ -n "$missing" ]; then
+            echo "Missing release binaries:$missing" >&2
+            exit 1
+          fi
+
+      - name: Commit version bump and push tag
+        if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="${{ needs.test.outputs.tag }}"
+          version="${{ needs.test.outputs.version }}"
+          branch="${GITHUB_REF_NAME}"
+
+          node -e "
+            const fs = require('node:fs');
+            const version = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = version;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
+          " "$version"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json
+          if git diff --cached --quiet; then
+            echo "package.json already has version $version; tagging current commit."
+          else
+            git commit -m "chore(release): $tag"
+          fi
+          git tag -a "$tag" -m "Release $tag"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/$branch"; then
+              git push origin "$tag"
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt); rebasing on origin/$branch..."
+            sleep 5
+            git fetch origin "$branch"
+            if ! git rebase FETCH_HEAD; then
+              git rebase --abort
+              echo "Could not rebase the release commit onto origin/$branch." >&2
+              exit 1
+            fi
+            git tag -f -a "$tag" -m "Release $tag"
+          done
+
+          echo "Failed to push the release commit to $branch." >&2
+          exit 1
 
       - name: Generate manifest.json
         run: |
@@ -253,7 +343,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.test.outputs.tag }}
           name: ${{ needs.test.outputs.tag }}

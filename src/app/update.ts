@@ -2,6 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { getChildEnvObject, getEnvOr } from '../lib/env'
+import { output, type OutputWriter } from './output'
 import { appVersion } from './version'
 
 export interface UpdateOptions {
@@ -127,8 +129,8 @@ export function buildPowerShellInstallerArgs(options: UpdateOptions): string[] {
 }
 
 function resolveInstallerUrl(scriptName = 'install'): string {
-  const repo = process.env.GAMBIT_REPO || DEFAULT_REPO
-  const ref = process.env.GAMBIT_INSTALL_REF || DEFAULT_REF
+  const repo = getEnvOr('GAMBIT_REPO', DEFAULT_REPO)
+  const ref = getEnvOr('GAMBIT_INSTALL_REF', DEFAULT_REF)
   return `https://raw.githubusercontent.com/${repo}/${ref}/${scriptName}`
 }
 
@@ -442,10 +444,10 @@ export function resolveWindowsPowerShell(which: (bin: string) => string | null =
   return which('pwsh.exe') ? 'pwsh.exe' : 'powershell.exe'
 }
 
-async function runWindowsUpdate(options: UpdateOptions): Promise<number> {
-  const repo = process.env.GAMBIT_REPO || DEFAULT_REPO
+async function runWindowsUpdate(options: UpdateOptions, out: OutputWriter): Promise<number> {
+  const repo = getEnvOr('GAMBIT_REPO', DEFAULT_REPO)
 
-  console.log(`Updating Gambit from ${repo}/releases`)
+  out.info(`Updating Gambit from ${repo}/releases`)
 
   let tempDir: string | undefined
   try {
@@ -499,29 +501,29 @@ async function runWindowsUpdate(options: UpdateOptions): Promise<number> {
     )
     child.unref()
 
-    console.log('')
-    console.log('The Windows installer will continue after Gambit exits.')
-    console.log('')
-    console.log(`Update log: ${logPath}`)
-    console.log('')
-    console.log('Check the log file if the update does not complete.')
+    out.info('')
+    out.info('The Windows installer will continue after Gambit exits.')
+    out.info('')
+    out.info(`Update log: ${logPath}`)
+    out.info('')
+    out.info('Check the log file if the update does not complete.')
     return 0
   } catch (error) {
     if (tempDir) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {})
     }
-    console.error(error instanceof Error ? error.message : String(error))
+    out.error(error instanceof Error ? error.message : String(error))
     return 1
   }
 }
 
-export async function runUpdate(args: string[]): Promise<number> {
+export async function runUpdate(args: string[], out: OutputWriter = output): Promise<number> {
   let options: UpdateOptions
   try {
     options = parseUpdateArgs(args)
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    console.error('Run `gambit update --help` for usage.')
+    out.error(error instanceof Error ? error.message : String(error))
+    out.error('Run `gambit update --help` for usage.')
     return 1
   }
 
@@ -531,15 +533,15 @@ export async function runUpdate(args: string[]): Promise<number> {
   }
 
   if (process.platform === 'win32') {
-    return runWindowsUpdate(options)
+    return runWindowsUpdate(options, out)
   }
 
   const installerUrl = resolveInstallerUrl()
   const installerArgs = buildInstallerArgs(options)
-  const repo = process.env.GAMBIT_REPO || DEFAULT_REPO
+  const repo = getEnvOr('GAMBIT_REPO', DEFAULT_REPO)
   const versionLabel = options.version && options.version !== 'stable' ? options.version : 'latest'
 
-  console.log(`Updating Gambit using ${installerUrl}`)
+  out.info(`Updating Gambit using ${installerUrl}`)
 
   // Fast path: skip the (large) binary download entirely when the installed
   // version already matches the requested target. Best-effort — if we cannot
@@ -547,7 +549,7 @@ export async function runUpdate(args: string[]): Promise<number> {
   try {
     const { needed } = await isUpdateNeeded(repo, versionLabel, appVersion)
     if (!needed) {
-      console.log(`Gambit ${appVersion} is already up to date.`)
+      out.info(`Gambit ${appVersion} is already up to date.`)
       return 0
     }
   } catch {
@@ -557,7 +559,7 @@ export async function runUpdate(args: string[]): Promise<number> {
   let tempDir: string | undefined
   try {
     const installer = await downloadInstaller(installerUrl)
-    const patchedInstaller = patchInstallerScript(installer)
+    const patchedInstaller = patchInstallerScript(installer, (message) => out.warn(message))
     tempDir = await mkdtemp(path.join(tmpdir(), 'gambit-update-'))
     const installerPath = path.join(tempDir, 'install')
     await Bun.write(installerPath, patchedInstaller)
@@ -566,12 +568,12 @@ export async function runUpdate(args: string[]): Promise<number> {
       stdout: 'inherit',
       stderr: 'inherit',
       stdin: 'inherit',
-      env: process.env,
+      env: getChildEnvObject(),
     })
 
     return await child.exited
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
+    out.error(error instanceof Error ? error.message : String(error))
     return 1
   } finally {
     if (tempDir) {

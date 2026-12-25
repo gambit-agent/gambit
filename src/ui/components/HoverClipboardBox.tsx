@@ -76,7 +76,7 @@ export function HoverClipboardBox({
       paddingX={paddingX}
       paddingY={paddingY}
       backgroundColor={backgroundColor}
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      // biome-ignore lint/suspicious/noExplicitAny: OpenTUI box style prop is untyped; narrowed record cast at one site.
       style={Object.keys(style).length > 0 ? (style as any) : undefined}
     >
       {children}
