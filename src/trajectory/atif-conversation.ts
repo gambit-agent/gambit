@@ -1,5 +1,6 @@
 import { appVersion } from '../app/version'
 import { generateId } from '../lib/id'
+import { isRecord } from '../session/jsonl'
 import type { ConversationMessage, ConversationTurnRecord } from '../conversation/conversation-types'
 import { ATIF_SCHEMA_VERSION, type AtifContent, type AtifStep, type AtifTrajectory } from './atif-types'
 import { assertValidAtifTrajectory } from './atif-validator'
@@ -32,10 +33,6 @@ interface GambitToolExtra {
 export interface ConversationTrajectoryData {
   messages: ConversationMessage[]
   turnRecords: ConversationTurnRecord[]
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function contentToString(content: AtifContent | undefined): string {
