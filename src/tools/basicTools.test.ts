@@ -145,6 +145,14 @@ test("edit replaces a unique oldString and rejects ambiguous matches", async () 
   expect(await readFile(target, "utf8")).toBe("alpha\nBETA\nalpha\n");
 });
 
+test("edit with replaceAll inserts replacement patterns literally", async () => {
+  await writeFile(path.join(workspaceDir, "money.txt"), "cost cost\n");
+
+  await agentTools.edit.execute({ path: "money.txt", oldString: "cost", newString: "$& $1 $$", replaceAll: true });
+
+  expect(await readFile(path.join(workspaceDir, "money.txt"), "utf8")).toBe("$& $1 $$ $& $1 $$\n");
+});
+
 test("write rejects non-string content", async () => {
   // intentionally invalid: `content` must be a string; undefined asserts the rejection.
   await expect(

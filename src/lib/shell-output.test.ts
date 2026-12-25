@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
+import { MAX_SHELL_OUTPUT } from '../config'
+import { appendTruncationNotice } from './process-output'
 import { formatShellResult } from './shell-output'
 
 describe('formatShellResult', () => {
@@ -40,5 +42,13 @@ describe('formatShellResult', () => {
     expect(output).toContain('exit_code: 1')
     expect(output).not.toContain('exit_code: 0')
     expect(output).toContain('stdout: <empty>')
+  })
+
+  test('keeps the capture-time truncation notice of bounded output', () => {
+    const bounded = appendTruncationNotice({ text: 'x'.repeat(MAX_SHELL_OUTPUT), truncated: true }, 'stdout')
+    const output = formatShellResult(0, bounded, '')
+
+    expect(output).toContain('[stdout truncated]')
+    expect(output).not.toContain('[truncated 20 characters]')
   })
 })

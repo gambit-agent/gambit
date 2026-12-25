@@ -247,7 +247,7 @@ export async function runRipgrepSearch(input: { pattern: string; path?: string; 
     return runFallbackSearch({ pattern, searchPath, glob: input.glob })
   }
   if (result.exitCode === 0) {
-    return truncate(result.stdout, MAX_SHELL_OUTPUT)
+    return result.stdout
   }
   if (result.exitCode === 1) {
     return 'No matches found.'
@@ -269,7 +269,7 @@ export async function runRipgrepGlob(input: { pattern: string; path?: string }):
     return runFallbackGlob({ pattern, searchPath })
   }
   if (result.exitCode === 0) {
-    return truncate(result.stdout.trimEnd(), MAX_SHELL_OUTPUT) || 'No files found.'
+    return result.stdout.trimEnd() || 'No files found.'
   }
   if (result.exitCode === 1) {
     return 'No files found.'

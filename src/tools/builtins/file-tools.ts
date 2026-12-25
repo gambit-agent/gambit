@@ -134,7 +134,8 @@ function replaceExact(content: string, oldString: string, newString: string, rep
   }
 
   if (replaceAll) {
-    return content.replaceAll(oldString, newString)
+    // Replacer function: a plain string would expand `$&`, `$1`, `$$`, ...
+    return content.replaceAll(oldString, () => newString)
   }
 
   const last = content.lastIndexOf(oldString)

@@ -1,6 +1,3 @@
-import { MAX_SHELL_OUTPUT } from '../config'
-import { truncate } from './text'
-
 /** Shell convention: a process killed by signal N reports exit code 128 + N. */
 const SIGNAL_EXIT_CODES: Record<string, number> = {
   SIGHUP: 1,
@@ -35,6 +32,10 @@ export interface ShellResultFormatOptions {
  * Renders shell output for the model. A process killed by a signal (timeout,
  * cancellation) has no exit code; report that as a failure — 128 + signal
  * number plus the signal name — rather than letting it collapse to exit code 0.
+ *
+ * `stdout`/`stderr` must already be bounded (see `collectBoundedText`). They are
+ * emitted verbatim: truncating again here would cut off the capture-time
+ * truncation notice and report only the notice's own length as missing.
  */
 export function formatShellResult(
   exitCode: number | null | undefined,
@@ -50,7 +51,7 @@ export function formatShellResult(
   if (signal) {
     outputParts.push(`signal: ${signal}`)
   }
-  outputParts.push(stdout ? `stdout:\n${truncate(stdout, MAX_SHELL_OUTPUT)}` : 'stdout: <empty>')
-  outputParts.push(stderr ? `stderr:\n${truncate(stderr, MAX_SHELL_OUTPUT)}` : 'stderr: <empty>')
+  outputParts.push(stdout ? `stdout:\n${stdout}` : 'stdout: <empty>')
+  outputParts.push(stderr ? `stderr:\n${stderr}` : 'stderr: <empty>')
   return outputParts.join('\n\n')
 }

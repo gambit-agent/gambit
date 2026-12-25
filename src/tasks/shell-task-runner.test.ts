@@ -84,6 +84,14 @@ describe('shell task runner', () => {
     expect(result.formattedOutput).toContain('exit_code: 0')
   })
 
+  test('tells the model that oversized output was truncated', async () => {
+    const runner = new ShellTaskRunner(runtime)
+    const result = await runner.run('head -c 60000 /dev/zero | tr "\\0" x', { background: false })
+
+    expect(result.formattedOutput).toContain('[stdout truncated]')
+    expect(result.formattedOutput).not.toMatch(/\[truncated \d+ characters\]/)
+  })
+
   test('applies a default foreground timeout when none is provided', () => {
     expect(DEFAULT_FOREGROUND_SHELL_TIMEOUT_MS).toBe(10 * 60_000)
   })
