@@ -81,7 +81,8 @@ class PatchPlan {
 async function writeOrDelete(filePath: string, content: string | Uint8Array | null): Promise<void> {
   if (content === null) {
     await unlink(filePath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error
+      // Already absent. POSIX reports ENOTDIR when a parent is a regular file.
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
     })
     return
   }
