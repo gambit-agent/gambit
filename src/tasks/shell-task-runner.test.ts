@@ -52,9 +52,12 @@ async function waitForPidFile(filePath: string, timeoutMs: number): Promise<numb
 
 // MSYS assigns a virtual PID. Use its native PID when checking liveness from Bun.
 const shellPid = process.platform === 'win32' ? '$(cat /proc/$$/winpid)' : '$$'
-const withGrandchild = process.platform === 'win32'
-  ? 'sleep 60 & echo "grandchild-pid:$(cat /proc/$!/winpid)"; wait'
-  : 'sleep 60 & echo "grandchild-pid:$!"; wait'
+const grandchildPidFile = 'grandchild.pid'
+const withGrandchild = [
+  'sleep 60 &',
+  process.platform === 'win32' ? 'pid=$(cat /proc/$!/winpid);' : 'pid=$!;',
+  `echo "grandchild-pid:$pid"; echo "$pid" > ${grandchildPidFile}; wait`,
+].join(' ')
 
 describe('shell task runner', () => {
   let root = ''
@@ -179,13 +182,14 @@ describe('shell task runner', () => {
     // the runner would hang until the grandchild exits on its own.
     const result = await runner.run(withGrandchild, {
       background: false,
-      timeoutMs: 500,
+      // Long enough for a login shell to start on a loaded CI machine.
+      timeoutMs: 3_000,
     })
 
     expect(Date.now() - startedAt).toBeLessThan(15_000)
     expect(result.task.status).toBe('cancelled')
     expect(result.timedOut).toBe(true)
-    expect(result.formattedOutput).toContain('timed out after 500ms')
+    expect(result.formattedOutput).toContain('timed out after 3s')
     expect(result.formattedOutput).not.toContain('cancelled: true')
 
     const match = result.stdout.match(/grandchild-pid:(\d+)/)
@@ -197,15 +201,18 @@ describe('shell task runner', () => {
   test('external abort signal cancels a foreground command and its children', async () => {
     const runner = new ShellTaskRunner(runtime)
     const controller = new AbortController()
-    setTimeout(() => controller.abort(), 300)
 
-    const startedAt = Date.now()
-    const result = await runner.run(withGrandchild, {
+    const run = runner.run(withGrandchild, {
       background: false,
       signal: controller.signal,
     })
+    // Abort once the child exists, however long the shell took to start.
+    await waitForPidFile(path.join(root, grandchildPidFile), 15_000)
+    const abortedAt = Date.now()
+    controller.abort()
+    const result = await run
 
-    expect(Date.now() - startedAt).toBeLessThan(15_000)
+    expect(Date.now() - abortedAt).toBeLessThan(15_000)
     expect(result.task.status).toBe('cancelled')
     expect(result.timedOut).toBe(false)
     expect(result.formattedOutput).toContain('cancelled: true')
