@@ -7,6 +7,7 @@ export type ShortcutAction =
   | "history-search"
   | "history-previous"
   | "history-next"
+  | "accept-suggestion"
   | "toggle-thinking"
   | "cycle-permission"
   | "newline"
@@ -73,6 +74,14 @@ export function matchShortcut(key: ParsedKey): ShortcutMatch | null {
     case "down": {
       if (!key.ctrl && !key.meta && !key.shift && !key.option) {
         return { action: "history-next", preventDefault: true }
+      }
+      break
+    }
+    // Right-arrow accepts an inline suggestion when one is active; otherwise
+    // the controller declines it and the textarea moves the cursor instead.
+    case "right": {
+      if (!key.ctrl && !key.meta && !key.shift && !key.option) {
+        return { action: "accept-suggestion", preventDefault: true }
       }
       break
     }

@@ -60,7 +60,7 @@ export function formatInteractiveHelp(
   return [
     'Available commands',
     '',
-    'Tab toggles thinking traces. Ctrl+O expands tool calls.',
+    'Tab or right-arrow accepts a suggested next prompt, or toggles thinking traces when none is shown. Ctrl+O expands tool calls.',
     '',
     'Built-ins:',
     ...builtInCommands.map(([command, description]) => `- ${command} - ${description}`),

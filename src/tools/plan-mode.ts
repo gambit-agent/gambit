@@ -13,9 +13,10 @@ export const enterPlanModeTool: ToolDefinition<typeof enterPlanModeSchema, strin
   description: [
     'Enter Plan mode for complex tasks requiring exploration and design.',
     'Use this proactively when a task has multiple valid approaches, requires architectural decisions,',
-    'or involves multi-file changes. Plan mode keeps the full tool set — run commands, delegate explorer',
-    'subagents, read anything — but the goal is research, not implementation: write your Plan to the Plan',
-    'file and call exitPlanMode to request user approval before you start changing code.',
+    'or involves multi-file changes. Plan mode keeps the read tools, read-only shell inspection, and',
+    'delegated explorer subagents available for research, while blocking workspace-mutating edits and',
+    'commands. Write your Plan to the Plan file and call exitPlanMode to request user approval before',
+    'you start changing code.',
   ].join(' '),
   inputSchema: enterPlanModeSchema,
   execute: async (_input, context) => {

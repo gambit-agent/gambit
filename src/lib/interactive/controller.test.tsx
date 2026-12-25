@@ -57,9 +57,11 @@ interface Harness {
 function Composer({
   harness,
   performSubmit,
+  acceptSuggestion,
 }: {
   harness: Harness
   performSubmit: (value: string) => void
+  acceptSuggestion?: () => boolean
 }) {
   const [inputValue, setInputValue] = useState('')
   const controller = useInteractiveController({
@@ -80,6 +82,7 @@ function Composer({
     onRewind: () => {
       harness.rewinds += 1
     },
+    acceptSuggestion,
   })
   harness.controller = controller
   if (harness.inputValues.at(-1) !== inputValue) {
@@ -88,7 +91,7 @@ function Composer({
   return <text content="harness" />
 }
 
-async function mountHarness(): Promise<Harness> {
+async function mountHarness(options: { acceptSuggestion?: () => boolean } = {}): Promise<Harness> {
   const harness: Harness = {
     controller: null as unknown as UseInteractiveControllerResult,
     inputValues: [],
@@ -99,7 +102,11 @@ async function mountHarness(): Promise<Harness> {
     press: async () => {},
   }
   testSetup = await testRender(
-    <Composer harness={harness} performSubmit={(value) => harness.submitted.push(value)} />,
+    <Composer
+      harness={harness}
+      performSubmit={(value) => harness.submitted.push(value)}
+      acceptSuggestion={options.acceptSuggestion}
+    />,
     { width: 40, height: 6 },
   )
   const keys = createMockKeys(testSetup.renderer)
@@ -156,6 +163,50 @@ test('Tab toggles thinking traces on and off from a hidden default', async () =>
   await harness.press('\t')
   expect(harness.controller.thinkingEnabled).toBe(true)
   await harness.press('\t')
+  expect(harness.controller.thinkingEnabled).toBe(false)
+})
+
+test('Tab accepts an inline suggestion instead of toggling thinking', async () => {
+  let accepted = 0
+  const harness = await mountHarness({
+    acceptSuggestion: () => {
+      accepted += 1
+      return true
+    },
+  })
+
+  await harness.press('\t')
+
+  expect(accepted).toBe(1)
+  expect(harness.controller.thinkingEnabled).toBe(false)
+})
+
+test('right-arrow accepts an inline suggestion when one is showing', async () => {
+  let accepted = 0
+  const harness = await mountHarness({
+    acceptSuggestion: () => {
+      accepted += 1
+      return true
+    },
+  })
+
+  await harness.press('ARROW_RIGHT')
+
+  expect(accepted).toBe(1)
+})
+
+test('right-arrow is left to the cursor when no suggestion is showing', async () => {
+  let accepted = 0
+  const harness = await mountHarness({
+    acceptSuggestion: () => {
+      accepted += 1
+      return false
+    },
+  })
+
+  await harness.press('ARROW_RIGHT')
+
+  expect(accepted).toBe(1)
   expect(harness.controller.thinkingEnabled).toBe(false)
 })
 

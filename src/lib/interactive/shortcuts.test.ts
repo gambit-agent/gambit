@@ -30,6 +30,12 @@ describe('history keys', () => {
     expect(matchShortcut(key({ name: 'p' }))).toBeNull()
     expect(matchShortcut(key({ name: 'n' }))).toBeNull()
   })
+
+  test('right-arrow maps to accepting a suggestion', () => {
+    expect(matchShortcut(key({ name: 'right' }))?.action).toBe('accept-suggestion')
+    expect(matchShortcut(key({ name: 'right', shift: true }))).toBeNull()
+    expect(matchShortcut(key({ name: 'right', ctrl: true }))).toBeNull()
+  })
 })
 
 describe('permission mode', () => {
