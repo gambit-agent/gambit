@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `/memory` lists saved memories and `/memory forget <name>` removes one; the agent can do the same with `deleteMemory`.
 - Background task overlay (`Ctrl+B`) redesigned as an "Activity" panel: framed popup, live status counters, `all/running/done/failed` filter tabs, `/` search, ruled group headers with counts, animated running spinners, and inline workflow progress bars.
 - Task actions from the overlay: `x` cancels the selected in-flight task, `c` copies its output path, `o` expands the output tail, and `←/→` moves focus between the list and detail panes.
 - `mutedFg` theme token for secondary data text in every palette.
@@ -30,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- Saved memories are always part of the agent's instructions, in every session and for subagents. Before, a memory was only recalled when your message shared words with it, three at a time.
+- `project` and `reference` memories apply only in the repository they were saved in. Ones saved by earlier versions keep applying everywhere until they are saved again.
 - `GAMBIT_DATA_HOME` now also covers `config.json` and user skills, slash commands, prompt templates and plugins. If you set it, move those files from `~/.gambit` to the new directory.
 - `command.execute.after` runs when the command's model turn has ended and can no longer rewrite the prompt.
 - Tools that declare neither `readOnly` nor a permission request ask for approval instead of running unchecked.
@@ -50,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- Memory files can be read by the agent, hand-written ones are recognised without frontmatter, names in any script work, and same-named memories from different projects no longer overwrite each other.
 - `gambit -p` no longer hangs when the model calls `askUserQuestion`; the tool is not offered in headless runs.
 - `edit` with `replaceAll`, slash-command arguments, and prompt-template arguments are inserted literally; `$&`, `$1` and similar were expanded.
 - Oversized shell and search output tells the model it was truncated instead of reporting a handful of missing characters.

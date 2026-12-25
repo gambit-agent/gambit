@@ -257,7 +257,7 @@ describe('compactMessages', () => {
     expect(summaryMsg!.content).not.toContain('OLDEST-SUMMARY-START')
   })
 
-  it('keeps only the most recent hidden memory-context injection', () => {
+  it('drops recalled-memory messages from older versions', () => {
     const oldMemory = makeMessage('user', 'memory: old fact', {
       hidden: true,
       metadata: { memoryContext: true },
@@ -279,7 +279,7 @@ describe('compactMessages', () => {
     const result = compactMessages(messages, { maxTokens: 10000, keepRecentCount: 10 })
     expect(result.compacted).toBe(true)
     expect(result.messages.some((m) => m.id === oldMemory.id)).toBe(false)
-    expect(result.messages.some((m) => m.id === newMemory.id)).toBe(true)
+    expect(result.messages.some((m) => m.id === newMemory.id)).toBe(false)
     expect(result.messages.some((m) => m.id === otherHidden.id)).toBe(true)
   })
 })

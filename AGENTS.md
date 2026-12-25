@@ -76,5 +76,5 @@ PRs require:
 Memory policy:
 - Memory lives in `~/.gambit/memory/` as typed markdown files plus `MEMORY.md` index
 - Save only non-derivable context that will matter in future turns
-- Use only the relevant memory files for the current request
+- Saved memories are always listed in the system prompt; read a file when its entry says there is more
 - Prefer `user`, `feedback`, `project`, or `reference` memory types

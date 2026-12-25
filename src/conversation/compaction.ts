@@ -118,7 +118,8 @@ function findSafeSplitPoint(visibleMessages: ConversationMessage[], keepRecentCo
  * Retain hidden messages across compaction, but:
  * - drop prior compaction summaries (the new summary supersedes them; their
  *   content is folded into the new summary)
- * - keep only the most recent hidden memory-context injection
+ * - drop recalled-memory messages left by older versions; memories now live in
+ *   the system prompt
  * Ordering of the retained messages is stable for prompt-cache friendliness.
  */
 function partitionHiddenMessages(hiddenMessages: ConversationMessage[]): {
@@ -126,17 +127,9 @@ function partitionHiddenMessages(hiddenMessages: ConversationMessage[]): {
   priorSummaries: ConversationMessage[]
 } {
   const priorSummaries = hiddenMessages.filter(isCompactionSummaryMessage)
-  const memoryContextMessages = hiddenMessages.filter((m) => m.metadata?.memoryContext)
-  const latestMemoryContextId = memoryContextMessages[memoryContextMessages.length - 1]?.id
-  const retained = hiddenMessages.filter((message) => {
-    if (isCompactionSummaryMessage(message)) {
-      return false
-    }
-    if (message.metadata?.memoryContext) {
-      return message.id === latestMemoryContextId
-    }
-    return true
-  })
+  const retained = hiddenMessages.filter(
+    (message) => !isCompactionSummaryMessage(message) && !message.metadata?.memoryContext,
+  )
   return { retained, priorSummaries }
 }
 

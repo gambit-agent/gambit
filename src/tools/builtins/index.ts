@@ -8,7 +8,7 @@ import { askUserQuestionTool } from '../ask-user-question'
 import { createAgentTools } from './agent-tools'
 import { createCommandTools } from './command-tools'
 import { createFileTools } from './file-tools'
-import { createMemoryTool } from './memory-tool'
+import { createMemoryTools } from './memory-tool'
 import { createActivateSkillTool } from './skill-tool'
 import { createTaskTools } from './task-tools'
 import { createWorkflowTool } from './workflow-tool'
@@ -29,7 +29,7 @@ export async function createBuiltInToolDefinitions(
     ...createCommandTools(cachedSlashCommands),
     ...createTaskTools(),
     ...createWorkflowTool(),
-    createMemoryTool(),
+    ...createMemoryTools(),
     enterPlanModeTool,
     exitPlanModeTool,
     askUserQuestionTool,

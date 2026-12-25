@@ -45,6 +45,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'connect', argumentHint: '[provider]', description: 'Connect OpenRouter, OpenAI, ChatGPT Plus/Pro, Anthropic, LM Studio, or Z.AI.' },
   { name: 'resume', argumentHint: '[query]', description: 'Open saved conversations.' },
   { name: 'skill', argumentHint: '<name> [prompt]', description: 'Trigger an installed skill for a task.' },
+  { name: 'memory', argumentHint: '[forget <name>]', description: 'Show saved memories, or forget one.' },
   { name: 'reset', description: 'Start a fresh conversation.' },
   { name: 'mcp', description: 'Open MCP server management.' },
   { name: 'compact', description: 'Compact the current conversation.' },

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { workspaceRoot } from "../config";
+import { getMemoryDirectory } from "../memory/memory-paths";
 import { isSessionPlanFile } from "../plans/plan-store";
 import { getSkillDirectories } from "./skills";
 
@@ -101,9 +102,9 @@ export function resolveReadablePath(targetPath: string): ResolvedReadablePath {
     }
   }
 
-  for (const skillRoot of getSkillDirectories()) {
-    const resolvedSkillRoot = path.resolve(skillRoot)
-    if (isPathInside(resolvedSkillRoot, resolved) && isRealPathInside(resolvedSkillRoot, resolved)) {
+  for (const directory of [...getSkillDirectories(), getMemoryDirectory()]) {
+    const readableRoot = path.resolve(directory)
+    if (isPathInside(readableRoot, resolved) && isRealPathInside(readableRoot, resolved)) {
       return {
         absolutePath: resolved,
         displayPath: resolved,
@@ -111,7 +112,7 @@ export function resolveReadablePath(targetPath: string): ResolvedReadablePath {
     }
   }
 
-  throw new Error("Access denied: path escapes workspace root and installed skill directories.")
+  throw new Error("Access denied: path escapes workspace root, installed skill directories, and saved memories.")
 }
 
 export function relativeWorkspacePath(absolutePath: string): string {

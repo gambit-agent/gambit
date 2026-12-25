@@ -381,6 +381,7 @@ function getToolActionVerb(toolName: string): string {
     case 'edit':
     case 'patchFile':
     case 'writeMemory':
+    case 'deleteMemory':
     case 'add-mcp-server':
     case 'remove-mcp-server':
     case 'toggle-mcp-server':

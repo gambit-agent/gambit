@@ -270,7 +270,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 - `slashCommand` — invoke a registered slash command.
 - `activateSkill` — load an Agent Skill's full instructions on demand. Only registered when at least one skill is installed.
 - `listTasks`, `getTaskStatus`, `readTaskOutput`, `cancelTask` — inspect and control background shell/agent tasks.
-- `writeMemory` — persist typed memory records (`user`, `feedback`, `project`, `reference`).
+- `writeMemory` / `deleteMemory` — remember or forget something across sessions. See [Memory](#memory).
 - `spawnAgent` — delegate to a local subagent (`default`, `explorer`, or `worker`).
 - `runAgents` — launch and collect a batch, or return task IDs for background work.
 - `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
@@ -341,6 +341,23 @@ Supported frontmatter fields: `name` (required, must match the directory), `desc
 - `GAMBIT_MAX_AGENT_STEPS` — maximum model/tool loop steps per main or delegated agent turn (default `200`).
 
 When no skills are installed, the `activateSkill` tool is **not** registered, so there's zero overhead for users who don't use skills.
+
+## Memory
+
+Tell Gambit to remember something ("remember to always write commits in Spanish"), or start a message with `#` to save it directly. Saved memories are part of the agent's instructions in every later session, including for subagents, however you phrase the request.
+
+| Type | Holds | Applies in |
+|---|---|---|
+| `user` | Who you are and what you know | Every project |
+| `feedback` | How you want Gambit to work (`#` notes use this) | Every project |
+| `project` | Goals, constraints, decisions | The git repository it was saved in |
+| `reference` | Where to find things | The git repository it was saved in |
+
+- `/memory` lists what applies here; `/memory forget <name>`, or asking Gambit to forget it, removes one.
+- Each memory is a markdown file in `~/.gambit/memory/` that you can edit or write by hand; changes apply on the next turn. `MEMORY.md` there is a generated index.
+- `user` and `feedback` memories are included in full while they fit a 16,000-character budget. Others are one line each, and Gambit opens the file when it is relevant.
+
+For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 
 ## Runtime data
 

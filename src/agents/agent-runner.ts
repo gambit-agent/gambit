@@ -5,7 +5,6 @@ import { toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
-import { getMemoryPrompt } from '../memory/memory-prompt'
 import { maxAgentSteps } from '../config'
 import type { AgentDefinition } from './agent-types'
 import type { ConversationMessage } from '../conversation/conversation-types'
@@ -83,7 +82,6 @@ export class AgentRunner {
     // Compose the ephemeral system prompt for this agent run.
     const systemPrompt = [
       options.baseSystemPrompt,
-      getMemoryPrompt(),
       options.definition.systemPromptAddendum,
     ]
       .filter(Boolean)

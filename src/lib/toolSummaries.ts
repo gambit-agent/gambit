@@ -427,6 +427,8 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
         headline: `Saving ${asString(args?.type) ?? 'memory'} memory`,
         detail: formatInlineText(args?.name) ?? undefined,
       }
+    case 'deleteMemory':
+      return { headline: 'Forgetting memory', detail: formatInlineText(args?.name) ?? undefined }
     case 'activateSkill':
       return {
         headline: `Activating skill · ${formatInlineText(args?.name, 64) ?? 'skill'}`,
@@ -519,6 +521,13 @@ export function summarizeToolCompletion(
 
   if (toolId === 'writeMemory') {
     return withArtifactNote(summarizeWriteMemory(input), options.artifactPath)
+  }
+
+  if (toolId === 'deleteMemory') {
+    return withArtifactNote(
+      { headline: 'Forgot memory', detail: formatInlineText(asRecord(input)?.name) ?? undefined },
+      options.artifactPath,
+    )
   }
 
   if (toolId === 'activateSkill') {

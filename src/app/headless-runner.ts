@@ -44,6 +44,7 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   gettaskstatus: 'getTaskStatus',
   canceltask: 'cancelTask',
   writememory: 'writeMemory',
+  deletememory: 'deleteMemory',
 }
 
 function normalizeToolName(name: string): string {

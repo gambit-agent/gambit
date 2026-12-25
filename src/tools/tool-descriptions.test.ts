@@ -8,7 +8,7 @@ import { enterPlanModeTool, exitPlanModeTool } from './plan-mode'
 import { createAgentTools } from './builtins/agent-tools'
 import { createCommandTools } from './builtins/command-tools'
 import { createFileTools } from './builtins/file-tools'
-import { createMemoryTool } from './builtins/memory-tool'
+import { createMemoryTools } from './builtins/memory-tool'
 import { createTaskTools } from './builtins/task-tools'
 import { createWorkflowTool } from './builtins/workflow-tool'
 import type { AnyToolDefinition } from './tool-types'
@@ -20,7 +20,7 @@ function catalog(): Map<string, AnyToolDefinition> {
       ...createCommandTools([]),
       ...createTaskTools(),
       ...createWorkflowTool(),
-      createMemoryTool(),
+      ...createMemoryTools(),
       enterPlanModeTool,
       exitPlanModeTool,
       askUserQuestionTool,

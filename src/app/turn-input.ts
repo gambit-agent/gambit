@@ -20,6 +20,8 @@ import {
   type SlashCommandExecution,
 } from '../lib/slashCommands'
 import { activateSkill } from '../lib/skills'
+import { getMemoryDirectory } from '../memory/memory-paths'
+import { formatMemoryLine } from '../memory/memory-prompt'
 import { expandFileMentions } from '../repl/file-mentions'
 import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
@@ -163,6 +165,10 @@ export async function prepareTurnInput(
     return prepareWorkflowInput(runtime, routed.argument)
   }
 
+  if (routed.name === 'memory') {
+    return prepareMemoryInput(runtime, routed.argument)
+  }
+
   if (routed.name === 'skill') {
     const [skillName = '', ...taskParts] = routed.argument.split(/\s+/)
     const task = taskParts.join(' ').trim()
@@ -203,6 +209,30 @@ export async function prepareTurnInput(
   })
   await runtime.hookManager.emit({ type: 'command.executed', sessionID, data: command })
   return { kind: 'run', prompt, command }
+}
+
+async function prepareMemoryInput(runtime: AppRuntime, argument: string): Promise<PreparedTurnInput> {
+  const usage = 'Usage: /memory, or /memory forget <name>. Start a message with # to save one.'
+  const [, action, name] = argument.match(/^(\S+)\s*([\s\S]*)$/) ?? []
+
+  if (!action || action === 'list') {
+    const records = await runtime.memoryStore.list()
+    return {
+      kind: 'local',
+      output: records.length === 0
+        ? `No memories saved yet. ${usage}`
+        : [`Saved memories (${getMemoryDirectory()}):`, '', ...records.map(formatMemoryLine), '', usage].join('\n'),
+    }
+  }
+
+  if (action !== 'forget' || !name) {
+    return { kind: 'local', output: usage, isError: true }
+  }
+
+  const removed = await runtime.memoryStore.remove(name)
+  return removed
+    ? { kind: 'local', output: `Forgot memory: ${removed.name}` }
+    : { kind: 'local', output: `No saved memory is named "${name}". Use /memory to list them.`, isError: true }
 }
 
 async function prepareGoalInput(

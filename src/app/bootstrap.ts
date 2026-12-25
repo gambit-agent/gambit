@@ -287,7 +287,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     },
     saveMemoryEntry: async (content: string) => {
       const record = await memoryStore.addNote(content)
-      return `Saved memory: ${record.name}`
+      return `Saved memory: ${record.name} (applies in every project; /memory lists what is saved)`
     },
   }
 }

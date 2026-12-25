@@ -87,7 +87,7 @@ sequenceDiagram
 
   U->>CR: runTurn(userInput, signal)
   CR->>ST: compact() if over threshold
-  CR->>ST: append memory context + user message
+  CR->>CR: list saved memories into the system prompt
   CR->>CR: createRuntimeToolSuite() (cached discovery)
   loop until final text or max steps
     CR->>M: streamText(system + transcript + tools)
@@ -217,7 +217,7 @@ flowchart LR
 | Tools | registry + pool + executor | registry + pipeline in `src/tools/*`; per-turn tool selection is a filter inside `createAiToolMap` |
 | Commands | one command registry | `src/app/turn-input.ts` prepares and runs input for the TUI, headless mode and ACP; each front end keeps only the commands it owns |
 | Tasks | runtime separate from durable work items | `src/tasks/*` plus placeholder `src/workboard/*` |
-| Memory | typed markdown + retrieval | implemented in `src/memory/*` |
+| Memory | typed markdown, always listed in the system prompt | implemented in `src/memory/*` |
 | Extensions | plugins contribute hooks, later tools/providers | hooks only (`src/hooks/plugin-hooks.ts`); plugin ecosystem is a non-goal for this phase |
 | Frontends | shell + panels | `src/app/*` + `src/repl/*` + `src/ui/*`; ACP reuses bootstrap |
 
@@ -236,6 +236,9 @@ flowchart LR
   stdout is the ACP / `stream-json` channel.
 - **Tool ids:** branch on `canonicalToolId(id)` (`src/tools/tool-aliases.ts`)
   instead of listing legacy aliases.
+- **Memory** is never recalled by matching the user's words. Every memory that
+  applies is rendered into the system prompt each turn, for subagents too. The
+  text depends only on the saved memories, so the prompt stays cacheable.
 - **Discovery caches** serve listings and autocomplete only. Anything about to be
   executed is loaded with `{ fresh: true }`.
 

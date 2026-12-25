@@ -151,3 +151,26 @@ test('/compact uses the active model to size the context window', async () => {
   await prepareTurnInput(runtime, '/compact', { modelId: 'anthropic:claude-x', apiKey: '' })
   expect(received).toEqual([{ modelId: 'anthropic:claude-x', apiKey: '' }])
 })
+
+test('/memory lists memories and forgets one by name', async () => {
+  const { runtime } = createRuntimeStub()
+  const removed: string[] = []
+  const record = {
+    name: 'Tabs', description: 'Indent with tabs', type: 'feedback' as const, updated: '2026-01-01',
+    filePath: '/data/memory/tabs.md', content: 'Indent with tabs',
+  }
+  runtime.memoryStore = {
+    list: async () => [record],
+    remove: async (name: string) => {
+      removed.push(name)
+      return name === 'Tabs' ? record : null
+    },
+  } as unknown as AppRuntime['memoryStore']
+
+  const listed = await prepareTurnInput(runtime, '/memory')
+  expect(listed.kind === 'local' && listed.output).toContain('- **Tabs** (feedback, tabs.md): Indent with tabs')
+  expect(await prepareTurnInput(runtime, '/memory forget Tabs')).toEqual({ kind: 'local', output: 'Forgot memory: Tabs' })
+  expect(await prepareTurnInput(runtime, '/memory forget two words')).toMatchObject({ isError: true })
+  expect(await prepareTurnInput(runtime, '/memory forget')).toMatchObject({ isError: true })
+  expect(removed).toEqual(['Tabs', 'two words'])
+})
