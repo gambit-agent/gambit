@@ -1,8 +1,9 @@
+
 # Gambit CLI
 
 > Interactive AI agent development environment built with Bun, TypeScript, and OpenTUI.
 
-<img width="1605" height="1402" alt="image" src="https://github.com/user-attachments/assets/db7ad121-567b-4095-801a-79150989814b" />
+<img width="2288" height="1423" alt="gambit" src="https://github.com/user-attachments/assets/aebecb71-4de4-479c-a3c1-6db35bf9511a" />
 
 
 [![Bun](https://img.shields.io/badge/Bun-1.2+-f9f1e1?logo=bun&logoColor=f9f1e1&labelColor=14151a)](https://bun.sh)
