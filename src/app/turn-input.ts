@@ -204,7 +204,7 @@ export async function prepareTurnInput(
   }
 
   if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
-  if (routed.name === 'team') return prepareTeamInput(routed.argument)
+  if (routed.name === 'team') return prepareTeamInput(routed.argument, routed.raw)
 
   if (routed.name === 'workflow') {
     return prepareWorkflowInput(runtime, routed.argument)

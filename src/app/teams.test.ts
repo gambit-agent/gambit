@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
+import type { ConversationMessage } from '../conversation/conversation-types'
 import { primeProviderCredentials } from '../lib/provider-credentials'
 import { writeModelSelection } from '../session/model-selection'
 import { writeProviderCredential } from '../session/user-config'
@@ -261,8 +262,29 @@ test('gambit -p waits for the team and goes on with its report', async () => {
   expect(JSON.stringify(requests.lead![2]!.messages.at(-1))).toContain('2 of 2 tasks completed')
 }, 20_000)
 
-test('/team asks for one', async () => {
+test('/team asks for one and shows what the user typed, also after resume', async () => {
   await start()
-  expect(await prepareTurnInput(runtime, '/team add billing')).toMatchObject({ kind: 'run', prompt: expect.stringMatching(/startTeam[\s\S]*add billing/) })
+  const prepared = await prepareTurnInput(runtime, '/team add billing')
+  expect(prepared.kind).toBe('run')
+  if (prepared.kind !== 'run') throw new Error('expected a turn')
+  expect(prepared.prompt).toBe('/team add billing')
+  expect(prepared.hiddenContext).toMatch(/startTeam[\s\S]*add billing/)
   expect(await prepareTurnInput(runtime, '/team')).toMatchObject({ kind: 'local', output: expect.stringContaining('Usage: /team') })
+
+  scripts.lead = ['ok']
+  await runPreparedTurn(runtime, prepared, model)
+  expect(JSON.stringify(requests.lead![0]!.messages)).toMatch(/startTeam[\s\S]*add billing/)
+
+  const conversationId = runtime.conversationStore.conversationId
+  const userMessages = (messages: ConversationMessage[]) =>
+    messages.filter(({ role, hidden }) => role === 'user' && !hidden).map(({ content }) => content)
+  const hiddenInstructions = (messages: ConversationMessage[]) =>
+    messages.filter(({ role, hidden, content }) => role === 'user' && hidden && content.includes('startTeam')).map(({ content }) => content)
+  expect(userMessages(runtime.conversationStore.getSnapshot().messages)).toContain('/team add billing')
+  expect(hiddenInstructions(runtime.conversationStore.getSnapshot().messages)).toHaveLength(1)
+
+  const resumed = await bootstrapAppRuntime({ rootPath: root })
+  await resumed.resumeConversation(conversationId)
+  expect(userMessages(resumed.conversationStore.getSnapshot().messages)).toContain('/team add billing')
+  expect(hiddenInstructions(resumed.conversationStore.getSnapshot().messages)).toHaveLength(1)
 })
