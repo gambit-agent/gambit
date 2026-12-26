@@ -169,6 +169,8 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 | `Read(.env)` | Reading, and results of `grep` and `glob`. Without a slash, the name counts in any folder; with one, the path starts at the project, `~/` or the root of the disk. |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 | `Agent`, `Agent(reviewer)` | Starting agents, or that one |
+| `WebFetch(docs.python.org)` | Loading pages of that site. `*.python.org` stands for the sites below it; deny and ask rules include those anyway. |
+| `WebSearch` | Searching the web |
 
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
@@ -176,6 +178,14 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 - Allow rules do not apply in Plan mode where it forbids something.
 
 Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
+
+### Web
+
+The agent can load pages with `webFetch` and search with `webSearch`. Both ask first in Normal, Plan and Accept edits mode; `A` allows a site or searching from then on.
+
+- **Loading a page** is free and works with every provider, also for `localhost`. Gambit downloads the page itself, without cookies or logins, and turns it into text. Pages that need JavaScript stay empty. A redirect to another site is not followed until that site is allowed, too.
+- **Searching** needs OpenRouter connected, whichever model you use for the conversation. Each search is a small request of its own to a cheap model with Exa as the search engine, and costs a little under one cent of your OpenRouter credits. The result shows what it cost.
+- What a page says is passed on as information from the web, not as instructions. In Auto mode nobody checks what the agent does with it, so use rules or Normal mode for sites you do not trust.
 
 ### Long conversations
 
@@ -202,7 +212,7 @@ return await parallel(files.map(path => async () => {
 }))
 ```
 
-A workflow can make up to 64 direct calls to `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `listTasks`, `getTaskStatus`, `waitForTasks`, and `readTaskOutput`. Calls share the workflow concurrency limit with agents and use the active tool list, permission checks and hooks. Review scripts before approval. The JavaScript VM runs inside Gambit and provides no OS-level isolation.
+A workflow can make up to 64 direct calls to `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, `listTasks`, `getTaskStatus`, `waitForTasks`, and `readTaskOutput`. Calls share the workflow concurrency limit with agents and use the active tool list, permission checks and hooks. Review scripts before approval. The JavaScript VM runs inside Gambit and provides no OS-level isolation.
 
 Dynamic workflows are useful for decomposable work such as fan-out research, adversarial review, tournament-style comparisons, large migrations, and loop-until-done investigations. The model can also trigger a workflow from a plain prompt such as “use a workflow to verify every claim in this draft.”
 
@@ -307,6 +317,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 
 - `read` — read files or directories with line-numbered, paged output (`offset`, `limit`).
 - `glob`, `grep` — find files by glob and search file contents with ripgrep.
+- `webFetch`, `webSearch` — load web pages as text and search the web; see [Web](#web).
 - `edit`, `write`, `patchFile` — exact-string edits, full-file writes, and multi-file unified diffs.
 - `bash` — run shell commands via `bash -lc`, with optional workdir, background mode, and per-call timeout.
 - `slashCommand` — invoke a registered slash command.

@@ -69,9 +69,11 @@ function activityName(toolName = ''): string {
     case 'readTaskOutput':
     case 'read-mcp-resource':
     case 'get-mcp-prompt':
+    case 'webFetch':
       return 'read'
     case 'glob':
     case 'grep':
+    case 'webSearch':
       return 'search'
     case 'write':
     case 'edit':

@@ -4,7 +4,7 @@
 
 The interactive and headless paths share the same [command preparation](../src/agents/swarm.ts). The coordinator checks that `runAgents` is enabled and submits three explorer assignments through the tool executor. The conversation stores the batch as a tool call with its results, so a resumed session can replay the evidence. The coordinator then takes its normal model turn. The three assignments cover behavior, possible changes and verification. They use the selected model and receive the issue text and expanded file mentions.
 
-Explorers can read and search. The previous explorer policy included slash commands, which can expand embedded shell directives. That route is now closed. Each level of delegation intersects the role's tools with the caller's visible tools. With `--allowed-tools runAgents,read,grep,write`, the explorers receive only `read` and `grep`.
+Explorers can read and search, also on the web. The previous explorer policy included slash commands, which can expand embedded shell directives. That route is now closed. Each level of delegation intersects the role's tools with the caller's visible tools. With `--allowed-tools runAgents,read,grep,write`, the explorers receive only `read` and `grep`.
 
 [Custom agents](../README.md#custom-agents) go through the same steps. Their files are parsed in [agent-files.ts](../src/agents/agent-files.ts), where a limit that cannot be enforced removes the tool rather than being ignored. Command rules such as `Bash(git diff:*)` also apply to anything the agent delegates. Model precedence is the workflow call's `model`, then the agent file, then the caller's model.
 

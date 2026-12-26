@@ -31,7 +31,7 @@ interface StructuredOutputCapture {
 
 const workflowDescription = [
   'Execute a deterministic JavaScript orchestrator with optional subagents.',
-  'Use await callTool(name, input) for read, glob, grep, edit, write, patchFile, bash, listTasks, getTaskStatus, waitForTasks, readTaskOutput. Up to 64 calls, subject to current permissions.',
+  'Use await callTool(name, input) for read, glob, grep, edit, write, patchFile, bash, webFetch, webSearch, listTasks, getTaskStatus, waitForTasks, readTaskOutput. Up to 64 calls, subject to current permissions.',
   "The script must start with export const meta = { name: 'short_snake_case', description: 'non-empty description' }.",
   'Available globals: agent(prompt, opts), parallel(thunks), pipeline(items, ...stages), phase(title), log(message), args, cwd, process.cwd(), and budget.',
   'Date.now(), new Date(), and Math.random() are unavailable in workflow scripts.',

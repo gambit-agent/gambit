@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `webFetch` loads web pages as text, and `webSearch` searches the web when OpenRouter is connected, with any model. Agents and workflows can use both. Rules such as `WebFetch(docs.python.org)` and `WebSearch` allow or forbid them.
+- Models that can use their earlier reasoning keep it from one turn to the next, and more of the conversation comes from the prompt cache. After a restart, a rewind, compaction or a change of model it starts afresh.
+- Claude 4 to 4.5 think between tool calls when an effort is set, as newer models already do.
 - `Esc Esc` also takes back the files Gambit changed since that message, and `/redo` returns them. Files that changed since otherwise are left alone.
 - Permission rules: allow, ask about or forbid commands, files, MCP tools and agents, in every mode. Press `A` at a prompt to always allow something, or use `/permissions`.
 - Type to an agent directly in its `Ctrl+B` view, while it works or to have it continue.

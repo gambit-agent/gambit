@@ -201,6 +201,23 @@ function summarizeSearch(input: unknown, headline: string): ToolSummaryParts {
   }
 }
 
+function summarizeWeb(toolId: 'webFetch' | 'webSearch', input: unknown, output: unknown): ToolSummaryParts {
+  const args = asRecord(input)
+  const text = extractTextOutput(output)
+  if (toolId === 'webSearch') {
+    const outcome = text?.match(/\((\d+ results?(?: · \$[\d.]+)?)\)$/)?.[1]
+    return {
+      headline: 'Searched the web',
+      detail: [formatInlineText(args?.query), outcome].filter(Boolean).join(' · ') || undefined,
+    }
+  }
+  const content = text?.match(/<web_page[^>]*>\n([\s\S]*)\n<\/web_page>/)?.[1]
+  return {
+    headline: content === undefined ? 'Tried web page' : 'Read web page',
+    detail: [formatInlineText(args?.url), formatTextStats(content)].filter(Boolean).join(' · ') || undefined,
+  }
+}
+
 function summarizeWriteFile(input: unknown): ToolSummaryParts {
   const args = asRecord(input)
   const filePath = formatPath(args?.path) ?? 'file'
@@ -362,6 +379,8 @@ function summarizeFailure(toolName: string, input: unknown, output: unknown): To
   const detail =
     formatPath(args?.path) ??
     formatInlineText(args?.command) ??
+    formatInlineText(args?.url) ??
+    formatInlineText(args?.query) ??
     formatInlineText(args?.name) ??
     formatInlineText(args?.taskId)
 
@@ -382,6 +401,10 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
       return summarizeSearch(input, 'Finding files')
     case 'grep':
       return summarizeSearch(input, 'Searching files')
+    case 'webFetch':
+      return { headline: 'Loading web page', detail: formatInlineText(args?.url) ?? undefined }
+    case 'webSearch':
+      return { headline: 'Searching the web', detail: formatInlineText(args?.query) ?? undefined }
     case 'edit':
       return { headline: 'Editing file', detail: formatPath(args?.path) ?? 'file' }
     case 'write':
@@ -475,6 +498,10 @@ export function summarizeToolCompletion(
 
   if (toolId === 'grep') {
     return withArtifactNote(summarizeSearch(input, 'Searched files'), options.artifactPath)
+  }
+
+  if (toolId === 'webFetch' || toolId === 'webSearch') {
+    return withArtifactNote(summarizeWeb(toolId, input, output), options.artifactPath)
   }
 
   if (toolId === 'edit') {

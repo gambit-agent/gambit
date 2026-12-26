@@ -27,9 +27,10 @@ export function clampReasoningEffort(
 
 function parseClaudeVersion(modelId: string): { family: string; major: number; minor: number } | null {
   // The lookahead keeps a release date (claude-sonnet-4-20250514) out of the minor version.
-  const current = /claude-([a-z]+)-(\d+)(?:-(\d{1,2})(?!\d))?/i.exec(modelId)
+  // OpenRouter writes versions with a dot (claude-haiku-4.5).
+  const current = /claude-([a-z]+)-(\d+)(?:[-.](\d{1,2})(?!\d))?/i.exec(modelId)
   if (current) return { family: current[1]!.toLowerCase(), major: Number(current[2]), minor: Number(current[3] ?? 0) }
-  const legacy = /claude-(\d+)-(\d+)-([a-z]+)/i.exec(modelId)
+  const legacy = /claude-(\d+)[-.](\d+)-([a-z]+)/i.exec(modelId)
   return legacy ? { family: legacy[3]!.toLowerCase(), major: Number(legacy[1]), minor: Number(legacy[2]) } : null
 }
 
@@ -50,6 +51,27 @@ export function getAnthropicReasoningSupport(modelId: string): ReasoningSupport 
     return { efforts: ['none', 'low', 'medium', 'high'], defaultEffort: 'none' }
   }
   return null
+}
+
+/** Lets Claude think between tool calls. Newer models do so without being asked. */
+export const INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14'
+
+export function needsInterleavedThinkingBeta(modelId: string, effort: ReasoningEffort | null | undefined): boolean {
+  if (!effort || effort === 'none') return false
+  const version = parseClaudeVersion(modelId)
+  return version?.major === 4 && version.minor <= 5
+}
+
+/**
+ * Whether a model makes use of its reasoning from earlier turns. Older Claude
+ * models and local ones drop it, so it would only count against the context.
+ */
+export function usesEarlierReasoning(modelId: string): boolean {
+  if (modelId.startsWith('lmstudio:')) return false
+  const version = parseClaudeVersion(modelId)
+  if (!version) return true
+  const { family, major, minor } = version
+  return major >= 5 || (major === 4 && (minor >= 6 || (minor === 5 && family === 'opus')))
 }
 
 /** GLM 5.3 replaced the on/off switch with an effort that cannot be turned off. */

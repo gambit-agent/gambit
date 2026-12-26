@@ -19,7 +19,9 @@ import {
   buildZaiReasoningOptions,
   clampReasoningEffort,
   getAnthropicReasoningSupport,
+  INTERLEAVED_THINKING_BETA,
   LM_STUDIO_EFFORTS,
+  needsInterleavedThinkingBeta,
 } from './reasoning-support'
 import { writeProviderCredential } from '../session/user-config'
 
@@ -122,7 +124,13 @@ class RuntimeModelProvider implements ModelProvider {
       return buildDirectProviderModel(directProviderRef.providerId, directProviderRef.rawModelId, reasoningEffort)
     }
 
-    return this.openrouter(modelId, buildOpenRouterModelSettings(settings ?? {}))
+    const model = this.openrouter(modelId, buildOpenRouterModelSettings(settings ?? {}))
+    return needsInterleavedThinkingBeta(modelId, reasoningEffort)
+      ? withCallOptions(model, (options) => ({
+          ...options,
+          headers: { ...options.headers, 'x-anthropic-beta': INTERLEAVED_THINKING_BETA },
+        }))
+      : model
   }
 }
 
@@ -184,7 +192,11 @@ function buildDirectProviderModel(
   }
 }
 
-type ModelCallOptions = { reasoning?: string; providerOptions?: Record<string, Record<string, unknown>> }
+type ModelCallOptions = {
+  reasoning?: string
+  headers?: Record<string, string | undefined>
+  providerOptions?: Record<string, Record<string, unknown>>
+}
 
 /** Adjust the options of every request a model makes. */
 function withCallOptions(
@@ -226,7 +238,11 @@ function withAnthropicReasoning(
   const effort = support && reasoningEffort && clampReasoningEffort(reasoningEffort, support.efforts)
   // `reasoning` rather than `effort`: the SDK turns it into adaptive thinking or
   // a thinking budget, whichever this model understands.
-  return effort ? withCallOptions(model, (options) => ({ ...options, reasoning: effort })) : model
+  if (!effort) return model
+  const reasoning = withCallOptions(model, (options) => ({ ...options, reasoning: effort }))
+  return needsInterleavedThinkingBeta(modelId, effort)
+    ? withProviderOptions(reasoning, 'anthropic', { anthropicBeta: [INTERLEAVED_THINKING_BETA] })
+    : reasoning
 }
 
 export function createModelSelector(apiKey: string): ModelProvider['getModel'] {

@@ -1,8 +1,8 @@
 import { buildSwarmBatch } from '../agents/swarm'
 import { generateId } from '../lib/id'
-import { formatRuntimeNotice, toCoreMessages } from '../lib/messages'
+import { formatRuntimeNotice } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
-import { ModelStreamRunner, type SteeringText } from '../lib/streaming/model-stream-runner'
+import { type ModelStreamRunOptions, ModelStreamRunner, type SteeringText } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
 import { DEFAULT_MODEL_CONTEXT_LENGTH, maxAgentSteps, maxDelegationDepth } from '../config'
 import { reportWarning } from '../lib/diagnostics'
@@ -30,10 +30,12 @@ import type { MessageAgentInput } from '../tasks/agent-task-runner'
 import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
-import { buildGoalSystemPrompt, isGoalMessage } from './goal'
+import { buildGoalSystemPrompt } from './goal'
 import { getModelContextLength, getCompactionThreshold } from '../lib/model-info'
+import { usesEarlierReasoning } from '../lib/reasoning-support'
 import { AssistantMessageBuilder } from './assistant-message-builder'
 import { ConversationStore } from './conversation-store'
+import { ExactHistory } from './exact-history'
 import type { ConversationMessage, ConversationToolCall, ConversationTurnRecord } from './conversation-types'
 
 /**
@@ -122,6 +124,7 @@ export function buildDelegatedAgentBaseSystemPrompt(
  */
 export class ConversationRunner {
   private activeTurn: Promise<void> = Promise.resolve()
+  private readonly history = new ExactHistory()
 
   constructor(private readonly dependencies: ConversationRunnerDependencies) {}
 
@@ -355,6 +358,10 @@ export class ConversationRunner {
     const toolPreambles = new Map<string, ToolPreamble>()
     const streamRunner = this.dependencies.createModelStreamRunner?.() ?? new ModelStreamRunner()
 
+    /** Reasoning may only go back to the model and host it came from. */
+    const modelKey = `${options.modelId} ${options.providerSlug ?? ''}`
+    let sentMessages: Parameters<NonNullable<ModelStreamRunOptions['onContext']>>[0] = []
+
     try {
       if (options.swarm) {
         if (!tools.runAgents) throw new Error('/swarm requires the runAgents tool.')
@@ -380,23 +387,10 @@ export class ConversationRunner {
       const result = await streamRunner.run({
         streamId: turn.id,
         model: selectModel(options.modelId, modelSettings),
-        messages: toCoreMessages(
-          [
-            {
-              id: `${turn.id}-system`,
-              role: 'system',
-              content: systemPrompt,
-              timestamp: new Date(),
-              hidden: true,
-            },
-            ...this.dependencies.store.getSnapshot().messages
-              .filter((message) => !isGoalMessage(message) && !message.metadata?.memoryContext)
-              .map((message) => ({
-                ...message,
-                timestamp: new Date(message.timestamp),
-              })),
-          ],
-        ),
+        messages: this.history.build(modelKey, systemPrompt, this.dependencies.store.getSnapshot().messages),
+        onContext: (messages) => {
+          sentMessages = messages
+        },
         tools,
         maxSteps,
         signal: options.signal,
@@ -517,6 +511,14 @@ export class ConversationRunner {
         const truncationNote = buildTurnTruncationNote(result.finishReason, result.stepCount, maxSteps)
         if (truncationNote) {
           finalContent = this.appendTurnNote(initialMessageCount, finalContent, truncationNote)
+        } else if (sentMessages.length > 0 && usesEarlierReasoning(options.modelId)) {
+          this.history.keep({
+            model: modelKey,
+            before: snapshot.messages,
+            after: this.dependencies.store.getSnapshot().messages,
+            messages: sentMessages,
+            replyIds: assistantBuilder.messageIds,
+          })
         }
       }
 

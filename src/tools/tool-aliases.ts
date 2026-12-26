@@ -52,6 +52,8 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   sendmessage: 'sendMessage',
   waitfortasks: 'waitForTasks',
   workflow: 'workflow',
+  webfetch: 'webFetch',
+  websearch: 'webSearch',
   slashcommand: 'slashCommand',
   readtaskoutput: 'readTaskOutput',
   listtasks: 'listTasks',

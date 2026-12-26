@@ -12,6 +12,7 @@ import { createFileTools } from './file-tools'
 import { createMemoryTools } from './memory-tool'
 import { createActivateSkillTool } from './skill-tool'
 import { createTaskTools } from './task-tools'
+import { createWebTools } from './web-tools'
 import { createWorkflowTool } from './workflow-tool'
 
 export interface CreateBuiltInToolDefinitionOptions {
@@ -33,6 +34,7 @@ export async function createBuiltInToolDefinitions(
     ...createFileTools(),
     ...createCommandTools(cachedSlashCommands),
     ...createTaskTools(),
+    ...createWebTools(),
     ...createWorkflowTool(customAgents),
     ...createMemoryTools(),
     enterPlanModeTool,

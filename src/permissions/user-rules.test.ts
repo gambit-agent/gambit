@@ -81,6 +81,23 @@ test('MCP tools, agents and slash commands', () => {
   expect(decide({ allow: ['exitPlanMode'] }, 'exitPlanMode')).toBeNull()
 })
 
+test('rules for web pages name a site', () => {
+  const load = (rules: Parameters<typeof decide>[0], url: string) => decide(rules, 'webFetch', { url })
+  const allow = { allow: ['WebFetch(python.org)', 'WebFetch(*.github.io)', 'WebFetch(domain:localhost:3000)'] }
+  for (const url of ['https://python.org/3', 'http://www.python.org.', 'https://me.github.io/x', 'http://localhost:3000/a']) expect([url, load(allow, url)]).toEqual([url, 'allow'])
+  // Allowing a site does not allow what others may run below it, or what only looks like it.
+  for (const url of ['https://docs.python.org', 'https://github.io', 'https://python.org.evil.com', 'https://notpython.org', 'https://evil.com/python.org', 'https://python.org@evil.com', 'http://localhost:4000', 'nonsense']) {
+    expect([url, load(allow, url)]).toEqual([url, null])
+  }
+  for (const url of ['https://python.org', 'https://docs.PYTHON.org']) expect(load({ deny: ['WebFetch(python.org)'] }, url)).toBe('deny')
+  expect(load({ deny: ['WebFetch'] }, 'https://a.example')).toBe('deny')
+  expect(decide({ allow: ['WebSearch'] }, 'webSearch', { query: 'x' })).toBe('allow')
+  expect(suggestRule('webFetch', { url: 'https://www.python.org/a?b' })).toBe('WebFetch(python.org)')
+  expect(suggestRule('webFetch', { url: 'http://localhost:3000' })).toBe('WebFetch(localhost:3000)')
+  expect(suggestRule('webSearch', { query: 'x' })).toBe('WebSearch')
+  for (const rule of ['WebFetch(https://python.org/3)', 'WebFetch(a b)', 'WebFetch(py*.org)', 'WebSearch(x)']) expect([rule, explainInvalidRule(rule) === null]).toEqual([rule, false])
+})
+
 test('the agent cannot quietly change the rules of the project', () => {
   expect(decide({ allow: ['Edit'] }, 'write', { path: '.gambit/permissions.json' })).toBe('ask')
 })
@@ -114,7 +131,7 @@ test('rules that would not work are refused or named, and an unreadable file is 
   for (const rule of ['Bash(git push', 'Workflow(x)', '', 'mcp__github(x)']) expect(explainInvalidRule(rule)).not.toBeNull()
   for (const rule of ['Bash(echo (x))', 'Bash(*)', 'Read(a (1).txt)', 'mcp__github', 'Agent(worker)']) expect(explainInvalidRule(rule)).toBeNull()
   const store = new PermissionRuleStore(root, true)
-  await expect(store.add('deny', 'Workflow(x)')).rejects.toThrow('only commands, files and agents')
+  await expect(store.add('deny', 'Workflow(x)')).rejects.toThrow('only commands, files, agents and WebFetch')
   await Bun.write(getUserRulesPath(), '{ "everywhere": { "deny": [')
   await expect(store.load()).rejects.toThrow('Could not read the permission rules')
   // Adding a rule must not wipe the ones that could not be read.
