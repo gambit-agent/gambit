@@ -25,6 +25,7 @@ async function mountSubmit(options: { modelId?: string | null; status?: 'idle' |
     turnContext: { describe: async () => 'ctx' },
     taskRuntime: { getSnapshot: () => ({ tasks: [] }) },
     hookManager: HookManager.fromHooks([]),
+    teamRunner: { getTeam: () => null },
     permissionEngine: { getSnapshot: () => ({ mode: 'Normal' }) },
     conversationRunner: {
       runTurn: async (turn: Record<string, unknown>) => {

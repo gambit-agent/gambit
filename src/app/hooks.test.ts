@@ -139,6 +139,8 @@ test('a Stop hook sends the model back to work until it is satisfied', async () 
   expect(turn.assistantOutput).toBe('Now it is.')
   expect(requests).toHaveLength(3)
   expect(text(requests[1]!.messages.at(-1))).toContain('Tests fail: fixed is missing')
+  // Being sent back is not a failure of the run.
+  expect(runtime.conversationStore.getSnapshot().messages.find(({ metadata }) => metadata?.runtimeNotice)?.metadata).toMatchObject({ agentReport: 'message', reportTitle: 'Stop hook' })
   const stops = (await lines('stops.txt')).map((line) => JSON.parse(line) as object)
   expect(stops).toMatchObject([
     { stop_hook_active: false, last_assistant_message: 'All done!', permission_mode: 'bypassPermissions' },

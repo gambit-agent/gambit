@@ -13,7 +13,7 @@ import { parseToolRule, toolRuleMatches } from '../tools/tool-restriction'
 
 export const TOOL_HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'] as const
 export const HOOK_EVENTS = [
-  'SessionStart', 'UserPromptSubmit', ...TOOL_HOOK_EVENTS, 'Notification', 'Stop', 'SubagentStart', 'SubagentStop',
+  'SessionStart', 'UserPromptSubmit', ...TOOL_HOOK_EVENTS, 'Notification', 'Stop', 'SubagentStart', 'SubagentStop', 'TaskCompleted',
 ] as const
 export type HookEventName = (typeof HOOK_EVENTS)[number]
 
@@ -44,7 +44,7 @@ const SHORT_EVENTS: ReadonlySet<HookEventName> = new Set(['SessionStart', 'UserP
 /** Names of the tools in Claude Code, which hooks written for it look for. */
 const CLAUDE_CODE_NAMES: Readonly<Record<string, string>> = {
   bash: 'Bash', read: 'Read', edit: 'Edit', patchFile: 'Edit', write: 'Write', glob: 'Glob', grep: 'Grep',
-  webFetch: 'WebFetch', webSearch: 'WebSearch', spawnAgent: 'Agent', runAgents: 'Agent', activateSkill: 'Skill', updateTodos: 'TodoWrite',
+  webFetch: 'WebFetch', webSearch: 'WebSearch', spawnAgent: 'Agent', runAgents: 'Agent', startTeam: 'Agent', activateSkill: 'Skill', updateTodos: 'TodoWrite',
 }
 
 export function getHookToolName(toolId: string): string {

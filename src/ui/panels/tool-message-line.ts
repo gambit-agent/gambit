@@ -146,8 +146,10 @@ function getToolActionVerb(toolName: string): string {
       return 'Activated'
     case 'spawnAgent':
     case 'runAgents':
+    case 'startTeam':
       return 'Delegated'
     case 'sendMessage':
+    case 'messageTeam':
       return 'Messaged'
     case 'cancelTask':
       return 'Canceled'

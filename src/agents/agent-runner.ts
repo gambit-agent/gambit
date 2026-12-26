@@ -59,6 +59,11 @@ export interface AgentRunnerOptions {
   saveMessages?: (messages: readonly ModelMessage[]) => Promise<void>
   /** Conversation/session this agent run belongs to (used to scope listings). */
   sessionId?: string
+  /**
+   * For an agent that stays available: resolves with what to do next, or null
+   * when it should read its messages, or stop if there are none.
+   */
+  waitForWork?: (output: string) => Promise<string | null>
   /** Override for the model stream runner (used by tests). */
   streamRunner?: Pick<ModelStreamRunner, 'run'>
 }
@@ -181,7 +186,17 @@ export class AgentRunner {
         if (unfinished) {
           sentBack += 1
           received = [unfinished, ...(options.mailbox?.take() ?? [])]
-        } else received = options.mailbox?.takeOrClose() ?? []
+        } else {
+          received = options.mailbox?.take() ?? []
+          if (received.length > 0) continue
+          if (options.waitForWork) await options.updateProgress('Waiting for a task or a message')
+          // Nothing may come between looking at the mailbox and starting to listen.
+          received = options.mailbox?.take() ?? []
+          if (received.length > 0) continue
+          const work = await options.waitForWork?.(round.output)
+          sentBack = 0
+          received = work ? [work, ...(options.mailbox?.take() ?? [])] : options.mailbox?.takeOrClose() ?? []
+        }
       }
     } finally {
       options.mailbox?.close()

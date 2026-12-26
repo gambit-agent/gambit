@@ -225,6 +225,20 @@ Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **
 
 Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks, select a session row, and press **Enter** to open its full transcript. The Activity list includes goal runs, swarm runs, and every agent in the current session; reopening it from a zoomed view adds Main at the top, so **Ctrl+B** switches to another target and **Esc** returns to Main without interrupting anything.
 
+### Agent teams
+
+A team is for work whose parts depend on each other: a feature with an API, a page and tests, or three explanations of a bug that have to be held against each other. Its members share a list of tasks, get the next one as soon as it is free, and write to each other. Ask for a team in your own words, or use `/team`:
+
+```
+/team add billing: one for the API, one for the page, one who tests both
+```
+
+- The sidebar shows the tasks and who does them. **Ctrl+B** shows the members, and you can write to each one there, or stop it. Its tasks go to the others.
+- You can go on working with Gambit meanwhile, and ask it how the team is doing, to add tasks, or to stop it. One report comes at the end. Members only write to the conversation in between when you have to know something.
+- Members can be built-in or [custom agents](#custom-agents) and ask for permission like any agent. Give each its own files, or its own git worktree.
+- A `TaskCompleted` [hook](docs/hooks.md) can refuse a task until, for example, its tests pass.
+- A team costs as much as all its members together. For independent work, plain agents are cheaper. It does not survive a restart.
+
 For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Set `isolation: "worktree"` on an agent to give it its own git worktree, created from the last commit, so parallel edits cannot collide; its result says how to review the changes and bring them over. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
 
 Workflow scripts can filter results and feed one tool into another without an intermediate model round trip. For example, the model can pass this script to `workflow`.

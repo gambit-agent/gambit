@@ -6,6 +6,7 @@ import { countDone, type TodoItem } from '../../lib/todos'
 import type { TaskRecord } from '../../tasks/task-types'
 import { DiffStat } from '../../ui/components/DiffView'
 import { TodoList } from '../../ui/panels/TodoList'
+import { countCompleted, type TeamSnapshot } from '../../teams/team'
 import { theme } from '../../ui/theme'
 import { formatUsd } from '../../lib/usage-types'
 import type { ConversationCost } from '../hooks/useUsage'
@@ -68,9 +69,18 @@ function CostSection({ cost }: { cost: ConversationCost }) {
   )
 }
 
+/** A team's tasks with who does them. */
+export function getTeamTodos({ tasks }: TeamSnapshot): TodoItem[] {
+  return tasks.map(({ title, status, owner, assignee }) => {
+    const member = owner ?? assignee
+    return { content: member ? `${member}: ${title}` : title, status }
+  })
+}
+
 /** What is planned, what has changed and what is still running, next to the conversation. */
-export function Sidebar({ todos, files, jobs, goal, cost, onOpenChanges, onOpenJobs }: {
+export function Sidebar({ todos, team, files, jobs, goal, cost, onOpenChanges, onOpenJobs }: {
   todos: readonly TodoItem[]
+  team: TeamSnapshot | null
   files: readonly DiffFile[]
   jobs: readonly TaskRecord[]
   goal: string | null
@@ -100,6 +110,11 @@ export function Sidebar({ todos, files, jobs, goal, cost, onOpenChanges, onOpenJ
       {todos.length > 0 ? (
         <Section title="Todos" detail={<text fg={theme.mutedFg} content={`${countDone(todos)}/${todos.length}`} />}>
           <TodoList todos={todos} />
+        </Section>
+      ) : null}
+      {team ? (
+        <Section title={`Team ${team.name}`} detail={<text fg={theme.mutedFg} content={`${countCompleted(team.tasks)}/${team.tasks.length}`} />} onPress={onOpenJobs}>
+          <TodoList todos={getTeamTodos(team)} />
         </Section>
       ) : null}
       {files.length > 0 ? (

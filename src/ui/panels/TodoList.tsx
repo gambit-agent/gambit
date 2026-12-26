@@ -35,11 +35,11 @@ export function TodoList({ todos, maxRows = MAX_ROWS }: { todos: readonly TodoIt
 }
 
 /** The list in one line, for when there is no sidebar. */
-export function TodoStrip({ todos }: { todos: readonly TodoItem[] }) {
+export function TodoStrip({ todos, title = 'Todos' }: { todos: readonly TodoItem[]; title?: string }) {
   if (todos.length === 0) return null
   return (
     <box flexDirection="row" flexShrink={0} height={1} paddingX={2} gap={1}>
-      <text flexShrink={0} fg={theme.headerAccent} content="Todos" />
+      <text flexShrink={0} fg={theme.headerAccent} content={title} />
       <text flexShrink={1} wrapMode="none" truncate fg={theme.mutedFg} content={summarizeTodos(todos)} />
     </box>
   )

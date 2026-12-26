@@ -152,6 +152,7 @@ export function createAiToolMap(
     shellTaskRunner: options.shellTaskRunner,
     memoryStore: options.memoryStore,
     agentTaskRunner: options.agentTaskRunner,
+    teamRunner: options.teamRunner,
     hookManager: options.hookManager,
     fileHistory: options.fileHistory,
     usage: options.usage,

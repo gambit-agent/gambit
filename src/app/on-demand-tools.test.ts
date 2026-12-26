@@ -136,9 +136,9 @@ test('/context tells what is left out', async () => {
   await run('Hello')
   const { output, breakdown } = await describeContext(runtime, { modelId: 'x/model' })
   expect(breakdown.parts.mcp).toBe(0)
-  expect(breakdown.onDemand?.count).toBe(51)
+  expect(breakdown.onDemand?.count).toBe(54)
   expect(breakdown.onDemand?.tokens).toBeGreaterThan(5_000)
-  expect(output).toMatch(/51 more tools are loaded only when needed, which keeps [\d.]+k tokens out of every request/)
+  expect(output).toMatch(/54 more tools are loaded only when needed, which keeps [\d.]+k tokens out of every request/)
 })
 
 const toolNames = (request?: SentRequest) => request?.tools.map(({ function: { name } }) => name) ?? []

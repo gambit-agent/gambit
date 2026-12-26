@@ -33,6 +33,8 @@ import { expandFileMentions } from '../repl/file-mentions'
 import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
+import { describeTeam } from '../teams/team'
+import { prepareTeamInput } from '../teams/team-command'
 import {
   clearWorkflowMessages,
   findLatestWorkflowScript,
@@ -202,6 +204,7 @@ export async function prepareTurnInput(
   }
 
   if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
+  if (routed.name === 'team') return prepareTeamInput(routed.argument)
 
   if (routed.name === 'workflow') {
     return prepareWorkflowInput(runtime, routed.argument)
@@ -538,11 +541,12 @@ export async function runPreparedTurn(
     }
 
     if (!input.continuation) {
+      const team = runtime.teamRunner.getTeam(runtime.conversationStore.getSnapshot().conversationId)
       await pushConversationMessage(runtime, 'user', input.prompt, {
         metadata: {
           attachments: attachments?.length ? attachments : undefined,
           sessionRun: input.sessionRun,
-          turnContext: [await runtime.turnContext.describe(
+          turnContext: [team && describeTeam(team.getSnapshot()), await runtime.turnContext.describe(
             runtime.conversationStore.getSnapshot().conversationId,
             runtime.permissionEngine.getSnapshot().mode,
             getRunningTasks(
@@ -563,7 +567,7 @@ export async function runPreparedTurn(
     for (let sentBack = 0; !turn.interrupted; sentBack += 1) {
       const unfinished = await runStopHooks(runtime, turn, sentBack, options.signal)
       if (!unfinished) break
-      await appendRuntimeNotice(runtime.conversationStore, unfinished)
+      await appendRuntimeNotice(runtime.conversationStore, unfinished, { agentReport: 'message', reportTitle: 'Stop hook' })
       turn = await runtime.conversationRunner.runTurn({ ...turnOptions, userInput: unfinished, toolLimit: input.toolLimit })
     }
     return turn

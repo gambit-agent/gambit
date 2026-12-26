@@ -52,8 +52,8 @@ export interface ConversationMessage {
     turnContext?: string
     /** Marks a visible system message reporting a failure the model must also know about. */
     runtimeNotice?: boolean
-    /** Marks a runtime notice that carries the result of a background job. */
-    agentReport?: 'completed' | 'failed'
+    /** Marks a runtime notice from a background job: its result, or something it wants to say meanwhile. */
+    agentReport?: 'completed' | 'failed' | 'message'
     /** Name of that job. The panel shows it in place of the full report. */
     reportTitle?: string
     /** Display-only label on the user prompt that started a goal or swarm. */

@@ -88,6 +88,12 @@ const background = z.boolean().optional().describe('Return task IDs immediately.
 export const createSpawnAgentSchema = (customAgents: readonly string[]) =>
   createDelegationSchema(customAgents).extend({ background })
 
+export const createTeamMemberSchema = (customAgents: readonly string[]) =>
+  createDelegationSchema(customAgents).omit({ description: true }).extend({
+    name: z.string().trim().regex(/^[\w-]{1,24}$/, 'Use letters, digits, "-" and "_", 24 at most.').describe('Short name the others use to write to it, such as api or tests.'),
+    prompt: z.string().trim().min(1).describe('What this member is responsible for, its files and its limits. Start with one line that tells the others.'),
+  })
+
 export const createRunAgentsSchema = (customAgents: readonly string[]) => z.object({
   agents: z.array(createDelegationSchema(customAgents)).min(1).max(20),
   background,

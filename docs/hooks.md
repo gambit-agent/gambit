@@ -75,7 +75,8 @@ Format each file after a change:
 | `Notification` | Gambit waits for you | `permission_prompt` or `question` | Nothing |
 | `Stop` | The reply is finished. Not after an interruption or an error | | Send it back to work |
 | `SubagentStart` | An agent starts | The agent's name | Add context |
-| `SubagentStop` | An agent is finished | The agent's name | Send it back to work |
+| `SubagentStop` | An agent is finished, or a member of a team has nothing to do | The agent's name | Send it back to work |
+| `TaskCompleted` | A member of a team completes a task | | Refuse it, with what is missing |
 
 Hooks for tools also run for the calls of agents and workflows. After a Stop hook
 has sent the model back 8 times for one message, Gambit finishes anyway.
@@ -117,7 +118,8 @@ It gets JSON on its standard input:
 
 Depending on the event there are also `tool_response`, `error`, `prompt`,
 `source`, `message` and `notification_type`, `last_assistant_message`,
-`stop_hook_active` and `background_tasks`. In an agent there are `agent_id` and
+`stop_hook_active` and `background_tasks`, and for `TaskCompleted`
+`task_id`, `task_subject`, `task_description`, `teammate_name` and `team_name`. In an agent there are `agent_id` and
 `agent_type`. File tools have their path as `path` and as `file_path`.
 `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` are the project folder.
 

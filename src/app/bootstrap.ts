@@ -32,6 +32,8 @@ import { ShellTaskRunner } from '../tasks/shell-task-runner'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { TaskRuntime } from '../tasks/task-runtime'
 import type { TaskRecord } from '../tasks/task-types'
+import { describeTeam } from '../teams/team'
+import { TeamRunner } from '../teams/team-runner'
 import { getPlanFilePath, readPlan } from '../plans/plan-store'
 import { MOVED_TO_BACKGROUND } from '../tools/builtins/command-tools'
 import { createAiToolMap, createRuntimeToolSuite } from '../tools/index'
@@ -63,6 +65,7 @@ export interface ConversationRuntimeServices {
   steering: SteeringBridge
   /** Results of background agents the model has not seen yet. */
   agentReports: AgentReports
+  teamRunner: TeamRunner
   /** What the model is told with each message; see `turn-context.ts`. */
   turnContext: TurnContext
   /** What conversations cost. */
@@ -146,16 +149,18 @@ function extractShellTaskId(output: string): string | null {
 }
 
 /** What compaction must restate because the messages that said it are gone. */
-async function describeSessionState(taskRuntime: TaskRuntime, store: ConversationStore): Promise<string> {
+async function describeSessionState(taskRuntime: TaskRuntime, teams: TeamRunner, store: ConversationStore): Promise<string> {
   const { conversationId, messages } = store.getSnapshot()
   const todos = getTodos(messages)
   const plan = await readPlan(conversationId)
   const running = getRunningTasks(taskRuntime.getSnapshot().tasks, conversationId)
+  const team = teams.getTeam(conversationId)
   return [
     running.length > 0 && [
       'Background tasks still running (do not start them again; agents report to you when they finish):',
       ...running.map((task) => describeRunningTask(task)),
     ].join('\n'),
+    team && describeTeam(team.getSnapshot()),
     todos.length > 0 && `Todo list, as last set with updateTodos:\n${formatTodos(todos)}`,
     plan?.trim() && `Plan for this conversation (${getPlanFilePath(conversationId)}):\n${plan.trim()}`,
   ].filter(Boolean).join('\n\n')
@@ -338,6 +343,16 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   taskRuntime.onJobEnd = reportJob
   announcePrompts(hookManager, permissionEngine, questionEngine)
   const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, reportJob)
+  const teamRunner = new TeamRunner({
+    agents: agentTaskRunner,
+    tasks: taskRuntime,
+    hooks: hookManager,
+    tellLead: (sessionId, kind, text, title) => {
+      if (sessionId !== conversationStore.conversationId) return
+      void appendRuntimeNotice(conversationStore, text, { agentReport: kind, reportTitle: title })
+      agentReports.add(text)
+    },
+  })
   if (!options.deferConversationInitialization) {
     await conversationStore.initialize()
   }
@@ -355,11 +370,12 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     onTurnEnd: () => turnContext.remember(conversationStore.conversationId),
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
-    describeSessionState: () => describeSessionState(taskRuntime, conversationStore),
+    describeSessionState: () => describeSessionState(taskRuntime, teamRunner, conversationStore),
     describeEnvironment: createEnvironmentDescriber(runtimeRoot),
     createToolContext: (options) => ({
       ...createToolContext(options),
       agentTaskRunner,
+      teamRunner,
       onInterrupt: steering.onInterrupt,
       sessionId: conversationStore.getSnapshot().conversationId,
     }),
@@ -396,6 +412,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     hookManager,
     shellTaskRunner,
     agentTaskRunner,
+    teamRunner,
     resetConversation: async () => {
       agentReports.startTurn()
       return conversationStore.startNewConversation()
