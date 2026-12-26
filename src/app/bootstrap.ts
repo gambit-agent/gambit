@@ -6,6 +6,7 @@ import { generateId } from '../lib/id'
 import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
 import type { ConversationMessage } from '../conversation/conversation-types'
+import { AgentReports, formatAgentReport } from '../conversation/agent-reports'
 import { SteeringBridge } from '../conversation/steering'
 import { appendRuntimeNotice } from '../conversation/turn-finalization'
 import { resolveMaxDelegationDepth, setWorkspaceRoot, workspaceRoot } from '../config'
@@ -16,6 +17,7 @@ import { PermissionEngine, type PermissionRequestHandler } from '../permissions/
 import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace-trust'
 import { QuestionEngine } from '../questions/question-engine'
 import { HookManager } from '../hooks/plugin-hooks'
+import { formatRuntimeNotice } from '../lib/messages'
 import { loadSystemPrompt } from '../lib/prompt'
 import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
@@ -47,6 +49,8 @@ export interface ConversationRuntimeServices {
    * unconnected, which falls back to queueing until the turn ends.
    */
   steering: SteeringBridge
+  /** Results of background agents the model has not seen yet. */
+  agentReports: AgentReports
   memoryStore: MemoryStore
   resetConversation: () => Promise<string>
   resumeConversation: (conversationId: string) => Promise<ConversationSessionSummary>
@@ -236,12 +240,15 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   }
 
   const conversationStore = createConversationStore({ rootPath: runtimeRoot })
-  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, (task) => {
+  const agentReports = new AgentReports()
+  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, (task, output) => {
+    const report = formatAgentReport(task, output)
+    // An agent started by another agent reports to it while it is working.
+    const { startedBy } = task.metadata ?? {}
+    if (typeof startedBy === 'string' && agentTaskRunner.deliver(startedBy, formatRuntimeNotice(report))) return
     if (task.sessionId !== conversationStore.conversationId) return
-    void appendRuntimeNotice(
-      conversationStore,
-      `Background agent "${task.title}" failed: ${task.error ?? 'unknown error'}\nIts work may be incomplete (task ${task.id}).`,
-    )
+    void appendRuntimeNotice(conversationStore, report, task.status === 'failed' ? 'failed' : 'completed')
+    agentReports.add(report)
   })
   if (!options.deferConversationInitialization) {
     await conversationStore.initialize()
@@ -252,6 +259,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     store: conversationStore,
     baseSystemPrompt,
     steering,
+    agentReports,
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
     describeSessionState: () => describeSessionState(taskRuntime, conversationStore.conversationId),
@@ -272,6 +280,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     conversationStore,
     conversationRunner,
     steering,
+    agentReports,
     memoryStore,
     permissionEngine,
     questionEngine,
@@ -280,6 +289,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     shellTaskRunner,
     agentTaskRunner,
     resetConversation: async () => {
+      agentReports.startTurn()
       return conversationStore.startNewConversation()
     },
     resumeConversation: async (conversationId: string) => {
@@ -287,6 +297,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       if (!summary) {
         throw new Error(`Saved conversation not found: ${conversationId}`)
       }
+      agentReports.startTurn()
       await conversationStore.openConversation(summary.conversationId)
       return summary
     },
@@ -295,6 +306,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       if (!summary) {
         return null
       }
+      agentReports.startTurn()
       await conversationStore.openConversation(summary.conversationId)
       return summary
     },
@@ -304,6 +316,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     forkConversation: async (atMessageId?: string) => {
       const sourceId = conversationStore.getSnapshot().conversationId
       const result = await forkConversationImpl(sourceId, { atMessageId, root: runtimeRoot })
+      agentReports.startTurn()
       await conversationStore.openConversation(result.conversationId)
       return result
     },

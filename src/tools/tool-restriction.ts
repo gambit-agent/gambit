@@ -31,7 +31,7 @@ const TOOL_GROUPS: Readonly<Record<string, readonly string[]>> = {
   // A patch is another way to edit or create files.
   edit: ['edit', 'patchFile'],
   write: ['write', 'patchFile'],
-  spawnAgent: ['spawnAgent', 'runAgents'],
+  spawnAgent: ['spawnAgent', 'runAgents', 'sendMessage'],
 }
 
 /** Parse one `allowed-tools` entry. */

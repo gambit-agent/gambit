@@ -48,7 +48,12 @@ export interface PreparedRunInput {
   /** Set when the prompt came from a custom slash command. */
   command?: { command: string; arguments: string }
   toolLimit?: RunConversationTurnOptions['toolLimit']
+  /** Continue from what the conversation already holds; there is no new user message. */
+  continuation?: boolean
 }
+
+/** Runs a turn because background agents reported back. */
+export const AGENT_REPORT_TURN: PreparedRunInput = { kind: 'run', prompt: '', continuation: true }
 
 export interface PreparedLocalInput {
   kind: 'local'
@@ -362,11 +367,13 @@ export async function runPreparedTurn(
     await pushConversationMessage(runtime, 'user', input.hiddenContext, { hidden: true })
   }
 
-  await pushConversationMessage(runtime, 'user', input.prompt, {
-    metadata: attachments?.length || input.sessionRun
-      ? { attachments: attachments?.length ? attachments : undefined, sessionRun: input.sessionRun }
-      : undefined,
-  })
+  if (!input.continuation) {
+    await pushConversationMessage(runtime, 'user', input.prompt, {
+      metadata: attachments?.length || input.sessionRun
+        ? { attachments: attachments?.length ? attachments : undefined, sessionRun: input.sessionRun }
+        : undefined,
+    })
+  }
 
   let turn: ConversationTurnRecord | undefined
   try {

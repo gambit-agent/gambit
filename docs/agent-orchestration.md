@@ -21,6 +21,16 @@ A batch admits four agents by default. A queued task can be cancelled before it 
 
 Use `Ctrl+B` to inspect activity. Task tools in a conversation filter on its session ID. A wait in `any` mode returns the terminal subset, including failures and cancellations. Remove those IDs before waiting on the remainder.
 
+## Messages and reports
+
+Each working agent has a [mailbox](../src/agents/agent-mailbox.ts) that it reads between steps. A message that arrives after its last step starts another round. The mailbox closes in the same moment it is found empty, so a message is either read or refused, and a refused one resumes the agent instead.
+
+When a run ends, however it ends, its context is saved as `messages.json` next to its transcript. Resuming reopens the same task, with the current definition, prompt and permissions but the original model. Reopening is atomic in the task store, so two windows cannot resume the same agent.
+
+An agent can only message agents it started. Otherwise a read-only agent could have a more capable one act for it. The main conversation can message any agent in it.
+
+A background result goes to the agent that started the work if that agent is still working, and to the conversation otherwise. Nothing is reported while someone waits for the task with `waitForTasks`. In the conversation a report is written to the transcript at once, and [AgentReports](../src/conversation/agent-reports.ts) tracks what the model has not seen: a running turn takes it at its next step, and the TUI starts a turn when idle.
+
 ## Performance measurements
 
 Run `bun run bench:tasks`. The fixture uses an isolated data root, 500 historical records, eight active tasks and ten concurrent bursts per sample. Each sample checks that all 508 tasks and all eight final progress values survived. Times below are five local samples in milliseconds on Windows with Bun 1.4.2.

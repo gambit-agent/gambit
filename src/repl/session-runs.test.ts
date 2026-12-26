@@ -106,3 +106,9 @@ test('a runtime failure notice marks only the run it landed in as failed', () =>
   const afterOrdinary = getSessionRuns([goal, message('plain', 'user'), notice], false)
   expect(afterOrdinary).toMatchObject([{ id: goal.id, failed: false }])
 })
+
+test('a finished background agent does not mark the run it belongs to as failed', () => {
+  const report = (agentReport: 'completed' | 'failed') => message('report', 'system', { runtimeNotice: true, agentReport })
+  expect(getSessionRuns([goal, report('completed')], false)[0]?.failed).toBe(false)
+  expect(getSessionRuns([goal, report('failed')], false)[0]?.failed).toBe(true)
+})

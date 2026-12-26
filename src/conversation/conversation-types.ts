@@ -40,6 +40,8 @@ export interface ConversationMessage {
     steering?: boolean
     /** Marks a visible system message reporting a failure the model must also know about. */
     runtimeNotice?: boolean
+    /** Marks a runtime notice that carries the result of a background agent. */
+    agentReport?: 'completed' | 'failed'
     /** Display-only label on the user prompt that started a goal or swarm. */
     sessionRun?: SessionRunTag
     /** One-line reason the model gave for this tool call, shown with it. */

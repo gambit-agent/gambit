@@ -34,6 +34,7 @@ import {
 import { useClipboardSelection } from './hooks/useClipboardSelection'
 import { useComposerTextarea } from './hooks/useComposerTextarea'
 import { useConversationAutoScroll } from './hooks/useConversationAutoScroll'
+import { useAgentReportTurn } from './hooks/useAgentReportTurn'
 import { useFollowUpDrain } from './hooks/useFollowUpDrain'
 import { useConnectProvider } from './hooks/useConnectProvider'
 import { useMentionCompletion } from './hooks/useMentionCompletion'
@@ -280,10 +281,13 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     },
     performSubmit,
     onAbort: () => {
+      // The status turns idle before the turn has wound down.
+      runtime.agentReports.pause()
       runtime.conversationStore.setError('Generation cancelled.')
       runtime.conversationStore.setStatus('idle')
     },
     onRewind: () => {
+      runtime.agentReports.pause()
       runtime.conversationStore.setError(null)
       runtime.conversationStore.setStatus('idle')
     },
@@ -332,6 +336,12 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     isRunActive: interactive.isRunActive,
     drainFollowUp: interactive.drainFollowUp,
     submit: interactive.submitFollowUp,
+  })
+
+  useAgentReportTurn({
+    reports: runtime.agentReports,
+    ready: conversation.status === 'idle' && interactive.followUpQueue.length === 0 && !sessionInitializing,
+    continueConversation: interactive.continueConversation,
   })
 
   // Hand the composer's queue to the running turn. Registered here rather than

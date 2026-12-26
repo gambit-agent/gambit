@@ -405,6 +405,8 @@ function getToolActionVerb(toolName: string): string {
     case 'spawnAgent':
     case 'runAgents':
       return 'Delegated'
+    case 'sendMessage':
+      return 'Messaged'
     case 'cancelTask':
       return 'Canceled'
     default:

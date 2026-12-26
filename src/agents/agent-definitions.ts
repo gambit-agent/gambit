@@ -35,6 +35,7 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<BuiltInAgentName, AgentDefinition
       'cancelTask',
       'spawnAgent',
       'runAgents',
+      'sendMessage',
       'activateSkill',
     ],
   },

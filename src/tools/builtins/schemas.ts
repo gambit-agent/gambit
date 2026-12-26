@@ -94,6 +94,15 @@ export const createRunAgentsSchema = (customAgents: readonly string[]) => z.obje
   concurrency: z.number().int().min(1).max(16).optional().describe('Concurrent agents in this batch. Defaults to 4.'),
 })
 
+export const sendMessageSchema = z.object({
+  taskId: z.string().trim().min(1).describe('Task id of the agent, as returned when it was started.'),
+  message: z.string().trim().min(1).describe('What the agent should know or do next.'),
+  background: z
+    .boolean()
+    .optional()
+    .describe('For a finished agent: return at once instead of waiting for its reply. Defaults to waiting.'),
+})
+
 export const workflowSchema = z.object({
   script: z
     .string()

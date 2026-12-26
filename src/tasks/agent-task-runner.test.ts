@@ -68,14 +68,13 @@ test('only failures of agents nobody is awaiting are reported', async () => {
   const awaited = await runner.runBatch({ ...shared, agents: [{ role: 'worker', prompt: 'a', title: 'awaited' }] })
   expect(awaited.tasks[0]?.task.error).toBe('usage limit reached')
 
-  const detached = await runner.runBatch({
+  await runner.runBatch({
     ...shared,
     background: true,
     agents: [{ role: 'worker', prompt: 'b', title: 'batch' }],
   })
-  const single = await runner.run({ ...shared, background: true, role: 'worker', prompt: 'c', title: 'single' })
-  await runtime.waitForTasks([...detached.tasks.map(({ task }) => task.id), single.task.id])
-  await Bun.sleep(0)
+  await runner.run({ ...shared, background: true, role: 'worker', prompt: 'c', title: 'single' })
+  await runner.waitForDetached()
   expect(failures.sort()).toEqual(['batch: failed: usage limit reached', 'single: failed: usage limit reached'])
 })
 

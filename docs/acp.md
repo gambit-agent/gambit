@@ -115,6 +115,8 @@ implement every optional ACP feature:
   the CLI.
 - Slash-command changes are discovered when a session is created or resumed. Open
   a new thread or resume the session after adding command files.
+- A background agent that finishes after the turn has ended is reported at the
+  start of the next one, because a client has to start each turn.
 
 These omissions are optional protocol surfaces; clients must rely on the
 capabilities Gambit returns during initialization and session setup.

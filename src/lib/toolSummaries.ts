@@ -405,6 +405,8 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
         headline: 'Running delegated agents',
         detail: Array.isArray(args?.agents) ? `${args.agents.length} agents` : undefined,
       }
+    case 'sendMessage':
+      return { headline: 'Messaging agent', detail: formatInlineText(args?.message) ?? undefined }
     case 'workflow':
       return {
         headline: 'Running workflow',
@@ -501,6 +503,13 @@ export function summarizeToolCompletion(
 
   if (toolId === 'spawnAgent') {
     return withArtifactNote(summarizeSpawnAgent(input, output), options.artifactPath)
+  }
+
+  if (toolId === 'sendMessage') {
+    return withArtifactNote(
+      { headline: 'Messaged agent', detail: formatInlineText(asRecord(input)?.message) ?? undefined },
+      options.artifactPath,
+    )
   }
 
   if (toolId === 'runAgents') {

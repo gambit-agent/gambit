@@ -1,7 +1,12 @@
+import { existsSync } from 'node:fs'
+import type { ModelMessage } from '@ai-sdk/provider-utils'
 import type { ToolSet } from 'ai'
 
 import { createLimiter } from '../lib/concurrency'
-import { createAgentRun } from '../agents/agent-runtime'
+import { generateId } from '../lib/id'
+import { createSerialQueue } from '../lib/serial-queue'
+import { AgentMailbox } from '../agents/agent-mailbox'
+import { type AgentRunHandle, createAgentRun, reopenAgentRun } from '../agents/agent-runtime'
 import {
   type AgentWorktree,
   createAgentWorktree,
@@ -52,6 +57,31 @@ export interface AgentTaskResult {
   worktree?: KeptWorktree
 }
 
+export interface MessageAgentInput
+  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'isolation' | 'model' | 'extraTools'> {
+  taskId: string
+  message: string
+}
+
+export type MessageAgentResult =
+  /** The agent was working and reads the message before its next step. */
+  | { delivered: true; task: TaskRecord }
+  /** The agent had finished and went back to work. */
+  | ({ delivered: false } & AgentTaskResult)
+
+/** A finished agent that is being put back to work. */
+interface ResumedAgent {
+  task: TaskRecord
+  run: AgentRunHandle
+  messages: readonly ModelMessage[]
+}
+
+/** An agent that is set up, reachable by message, and ready to run. */
+interface PreparedAgent {
+  task: TaskRecord
+  execute: () => Promise<AgentTaskResult>
+}
+
 export interface RunAgentBatchItemInput {
   role: AgentRole
   prompt: string
@@ -80,13 +110,100 @@ export type AgentBatchEvent =
   | { type: 'completed'; tasks: AgentBatchTaskResult[] }
 
 export class AgentTaskRunner {
+  private readonly mailboxes = new Map<string, AgentMailbox>()
+  /** Runs in progress, including the moments after the agent's last step. */
+  private readonly runs = new Map<string, Promise<unknown>>()
+  /** Runs nobody is awaiting, with the conversation they belong to. */
+  private readonly detached = new Map<string, { sessionId?: string; done: Promise<void> }>()
+  private readonly messageQueue = createSerialQueue()
+
   constructor(
     private readonly taskRuntime: TaskRuntime,
     private readonly agentRunner: AgentRunner,
     private readonly createChildTools: AgentRunnerOptions['createTools'],
-    /** Called when an agent nobody is awaiting fails, since its error has no caller to reach. */
-    private readonly onDetachedFailure?: (task: TaskRecord) => void,
+    /** Called when an agent nobody is awaiting completes or fails. */
+    private readonly onDetachedEnd?: (task: TaskRecord, output: string) => void,
   ) {}
+
+  /** Leave a message for an agent that is working. False when it is not. */
+  deliver(taskId: string, message: string): boolean {
+    return this.mailboxes.get(taskId)?.post(message) ?? false
+  }
+
+  /** Wait until every background agent of a conversation has ended and reported. */
+  async waitForDetached(sessionId?: string): Promise<void> {
+    for (;;) {
+      const running = [...this.detached.values()].filter((run) => run.sessionId === sessionId)
+      if (running.length === 0) return
+      await Promise.all(running.map((run) => run.done))
+    }
+  }
+
+  countDetached(sessionId?: string): number {
+    return [...this.detached.values()].filter((run) => run.sessionId === sessionId).length
+  }
+
+  /** Steer a working agent, or continue a finished one from where it stopped. */
+  async message({ taskId, message, ...input }: MessageAgentInput): Promise<MessageAgentResult> {
+    for (;;) {
+      input.signal?.throwIfAborted()
+      const next = await this.messageQueue.run(async () => {
+        const task = await this.findMessageTarget(taskId, input)
+        if (this.deliver(taskId, `[Message from the agent that started you. Take it into account now.]\n\n${message}`)) {
+          return { delivered: task }
+        }
+        const ending = this.runs.get(taskId)
+        return ending ? { ending } : { prepared: await this.prepareResume(task, message, input) }
+      })
+      if (next.delivered) return { delivered: true, task: next.delivered }
+      if (next.prepared) return { delivered: false, ...await this.begin(next.prepared, input) }
+      // Past its last step but not finished yet; it can be resumed right after.
+      await next.ending
+    }
+  }
+
+  private async findMessageTarget(
+    taskId: string,
+    input: Pick<MessageAgentInput, 'sessionId' | 'agentExecutionOptions'>,
+  ): Promise<TaskRecord> {
+    const task = await this.taskRuntime.getTask(taskId)
+    if (task?.kind !== 'agent' || (input.sessionId && task.sessionId !== input.sessionId)) {
+      throw new Error(`Agent not found: ${taskId}`)
+    }
+    // Otherwise a restricted agent could have a more capable one act for it.
+    const caller = input.agentExecutionOptions?.agentTaskId
+    if (caller && task.metadata?.startedBy !== caller) {
+      throw new Error(`An agent can only message agents it started itself; ${taskId} is not one of them.`)
+    }
+    return task
+  }
+
+  private async prepareResume(
+    task: TaskRecord,
+    message: string,
+    input: Omit<MessageAgentInput, 'taskId' | 'message'>,
+  ): Promise<PreparedAgent> {
+    if (!isTerminalTaskStatus(task.status)) {
+      throw new Error(`Agent ${task.id} is running in another Gambit window.`)
+    }
+    const saved = typeof task.metadata?.agentRunId === 'string' ? await reopenAgentRun(task.metadata.agentRunId) : null
+    if (!saved) {
+      throw new Error(`Agent ${task.id} left no saved context to continue from. Start a new agent instead.`)
+    }
+    const stoppedEarly = task.status !== 'completed'
+      && '[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]'
+    return this.prepare(
+      {
+        ...input,
+        role: saved.run.record.role,
+        prompt: [stoppedEarly, message].filter(Boolean).join('\n\n'),
+        // Reasoning in the saved context only makes sense to the model that wrote it.
+        model: saved.run.record.modelId,
+        isolation: saved.run.record.isolation,
+      },
+      { resumed: { task, ...saved } },
+    )
+  }
 
   async *streamBatch(
     input: RunAgentBatchInput,
@@ -187,18 +304,38 @@ export class AgentTaskRunner {
   }
 
   async run(input: RunAgentTaskInput): Promise<AgentTaskResult> {
-    input.signal?.throwIfAborted()
-    return this.start(
-      (input.background ?? true) ? { ...input, signal: undefined } : input,
-    )
+    return this.start(input)
   }
 
   private async start(
     input: RunAgentTaskInput,
     limit?: ReturnType<typeof createLimiter>,
     /** False when a batch runs in the background internally but its caller awaits the results. */
-    detached = input.background ?? true,
+    detached?: boolean,
   ): Promise<AgentTaskResult> {
+    input.signal?.throwIfAborted()
+    return this.begin(await this.prepare(input, { limit, detached }), input)
+  }
+
+  private async begin(
+    { task, execute }: PreparedAgent,
+    { background = true }: Pick<RunAgentTaskInput, 'background'>,
+  ): Promise<AgentTaskResult> {
+    const run = execute()
+    if (!background) return run
+    // Background errors are persisted through task state.
+    run.catch(() => undefined)
+    return { task, output: '', summary: 'Delegated agent running in background' }
+  }
+
+  private async prepare(
+    input: RunAgentTaskInput,
+    options: { limit?: ReturnType<typeof createLimiter>; detached?: boolean; resumed?: ResumedAgent },
+  ): Promise<PreparedAgent> {
+    const { limit, resumed } = options
+    const detached = options.detached ?? input.background ?? true
+    // Work nobody awaits outlives the turn that started it.
+    const signal = detached ? undefined : input.signal
     const definition = await resolveAgentDefinition(input.role)
     const modelId = input.model ?? definition.modelId ?? input.modelId
     if (modelId !== input.modelId && modelNeedsOpenRouterApiKey(modelId) && !input.apiKey.trim()) {
@@ -206,42 +343,52 @@ export class AgentTaskRunner {
     }
     const isolation = input.isolation ?? definition.isolation
 
-    const runHandle = await createAgentRun(
+    const runHandle = resumed?.run ?? await createAgentRun(
       definition,
       input.title ?? `${definition.role} · ${input.prompt.slice(0, 40)}`,
+      { modelId, isolation },
     )
 
-    const createdTask = await this.taskRuntime.createTask({
-      kind: 'agent',
-      title: input.title ?? `Agent · ${definition.role}`,
-      background: input.background ?? true,
-      status: limit ? 'pending' : 'running',
-      startedAt: limit ? undefined : new Date().toISOString(),
-      progressSummary: limit
-        ? 'Queued for a batch slot'
-        : 'Starting delegated agent',
-      outputPath: runHandle.record.outputPath,
-      transcriptPath: runHandle.record.transcriptPath,
-      sessionId: input.sessionId,
-      metadata: {
-        agentRunId: runHandle.record.id,
-        agentRole: definition.role,
-      },
-    })
+    const metadata = {
+      agentRunId: runHandle.record.id,
+      agentRole: definition.role,
+      startedBy: input.agentExecutionOptions?.agentTaskId,
+    }
+    const createdTask = resumed
+      ? await this.taskRuntime.reopenTask(resumed.task.id, {
+          background: input.background ?? true,
+          progressSummary: 'Continuing after a message',
+          metadata,
+        })
+      : await this.taskRuntime.createTask({
+          kind: 'agent',
+          title: input.title ?? `Agent · ${definition.role}`,
+          background: input.background ?? true,
+          status: limit ? 'pending' : 'running',
+          startedAt: limit ? undefined : new Date().toISOString(),
+          progressSummary: limit
+            ? 'Queued for a batch slot'
+            : 'Starting delegated agent',
+          outputPath: runHandle.record.outputPath,
+          transcriptPath: runHandle.record.transcriptPath,
+          sessionId: input.sessionId,
+          metadata,
+        })
+    if (!createdTask) {
+      throw new Error(`Agent ${resumed?.task.id} is already running in another Gambit window.`)
+    }
+    const mailbox = new AgentMailbox()
+    this.mailboxes.set(createdTask.id, mailbox)
 
     const controller = new AbortController()
     const unregister = this.taskRuntime.registerController(
       createdTask.id,
       controller,
     )
+    controller.signal.addEventListener('abort', () => mailbox.close(), { once: true })
     const onAbort = () => controller.abort()
-    if (input.signal) {
-      if (input.signal.aborted) {
-        controller.abort()
-      } else {
-        input.signal.addEventListener('abort', onAbort, { once: true })
-      }
-    }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
 
     let worktree: AgentWorktree | null = null
     let keptWorktree: KeptWorktree | null = null
@@ -252,6 +399,7 @@ export class AgentTaskRunner {
       worktree = null
       try {
         keptWorktree = await finishAgentWorktree(finished)
+        await runHandle.setWorktree(keptWorktree ? finished : undefined)
       } catch (error) {
         reportWarning(`Could not finish the worktree ${finished.path}; it was left in place:`, error)
       }
@@ -267,13 +415,23 @@ export class AgentTaskRunner {
       }
       controller.signal.throwIfAborted()
       const parentRoot = input.agentExecutionOptions?.workspaceRoot ?? workspaceRoot
-      if (isolation === 'worktree') {
-        worktree = await createAgentWorktree(parentRoot, runHandle.record.id)
+      let prompt = input.prompt
+      const savedWorktree = runHandle.record.worktree
+      if (savedWorktree && existsSync(savedWorktree.path)) {
+        worktree = savedWorktree
+      } else if (isolation === 'worktree') {
+        worktree = await createAgentWorktree(parentRoot, resumed ? generateId() : runHandle.record.id)
         controller.signal.throwIfAborted()
+        if (resumed) {
+          prompt = `[Your earlier worktree is gone. This is a new one, created from the last commit, so changes you made before may be missing.]\n\n${prompt}`
+        }
       }
       return this.agentRunner.run({
         definition,
-        prompt: input.prompt,
+        prompt,
+        mailbox,
+        history: resumed?.messages,
+        saveMessages: runHandle.saveMessages,
         apiKey: input.apiKey,
         modelId,
         reasoningEffort: definition.reasoningEffort ?? input.reasoningEffort,
@@ -282,15 +440,14 @@ export class AgentTaskRunner {
         baseSystemPrompt: worktree
           ? `${input.baseSystemPrompt}\n\n${describeWorktreeToAgent(worktree)}`
           : input.baseSystemPrompt,
-        agentExecutionOptions: worktree
-          ? {
-              apiKey: input.apiKey,
-              modelId: input.modelId,
-              baseSystemPrompt: input.baseSystemPrompt,
-              ...input.agentExecutionOptions,
-              workspaceRoot: worktree.workspaceRoot,
-            }
-          : input.agentExecutionOptions,
+        agentExecutionOptions: {
+          apiKey: input.apiKey,
+          modelId: input.modelId,
+          baseSystemPrompt: input.baseSystemPrompt,
+          ...input.agentExecutionOptions,
+          ...(worktree ? { workspaceRoot: worktree.workspaceRoot } : {}),
+          agentTaskId: createdTask.id,
+        },
         createTools: this.createChildTools,
         sessionId: input.sessionId,
         extraTools: input.extraTools,
@@ -305,7 +462,12 @@ export class AgentTaskRunner {
       })
     }
 
-    const execute = async (): Promise<AgentTaskResult> => {
+    /** Report to whoever started the agent, unless they are already waiting for it. */
+    const reportEnd = (task: TaskRecord, output: string, awaited: boolean): void => {
+      if (detached && !awaited) this.onDetachedEnd?.(task, output)
+    }
+
+    const runToEnd = async (): Promise<AgentTaskResult> => {
       try {
         const result = await (limit
           ? limit(runAgent, controller.signal)
@@ -314,6 +476,7 @@ export class AgentTaskRunner {
         await finishWorktree()
         const output = keptWorktree ? `${result.output}\n\n${keptWorktree.note}` : result.output
         await runHandle.complete(output, result.summary)
+        const awaited = this.taskRuntime.isAwaited(createdTask.id)
         const completedTask = await this.taskRuntime.updateTask(
           createdTask.id,
           {
@@ -323,6 +486,8 @@ export class AgentTaskRunner {
           },
         )
 
+        // Cancelled at the last moment: the store keeps that status.
+        if (completedTask?.status === 'completed') reportEnd(completedTask, output, awaited)
         return {
           task: completedTask ?? createdTask,
           output,
@@ -335,6 +500,7 @@ export class AgentTaskRunner {
         const reason = error instanceof Error ? error.message : String(error)
         const message = keptWorktree ? `${reason}\n\n${keptWorktree.note}` : reason
         const cancelled = controller.signal.aborted
+        const awaited = this.taskRuntime.isAwaited(createdTask.id)
         const failedTask = await this.taskRuntime.updateTask(createdTask.id, {
           status: cancelled ? 'cancelled' : 'failed',
           finishedAt: new Date().toISOString(),
@@ -352,30 +518,29 @@ export class AgentTaskRunner {
             summary: 'Delegated agent cancelled',
           }
         }
+        reportEnd(failedTask ?? { ...createdTask, status: 'failed', error: message }, '', awaited)
         throw Object.assign(new Error(message), {
           task: failedTask ?? createdTask,
         })
       } finally {
-        if (input.signal) {
-          input.signal.removeEventListener('abort', onAbort)
-        }
+        signal?.removeEventListener('abort', onAbort)
+        mailbox.close()
+        this.mailboxes.delete(createdTask.id)
         unregister()
       }
     }
 
-    if (input.background ?? true) {
-      void execute().catch((error: { task?: TaskRecord }) => {
-        // Background errors are persisted through task state.
-        if (detached && error.task) this.onDetachedFailure?.(error.task)
+    const execute = (): Promise<AgentTaskResult> => {
+      const run = runToEnd()
+      const done = run.then(() => undefined, () => undefined).then(() => {
+        this.runs.delete(createdTask.id)
+        this.detached.delete(createdTask.id)
       })
-
-      return {
-        task: createdTask,
-        output: '',
-        summary: 'Delegated agent running in background',
-      }
+      this.runs.set(createdTask.id, done)
+      if (detached) this.detached.set(createdTask.id, { sessionId: input.sessionId, done })
+      return run
     }
 
-    return execute()
+    return { task: createdTask, execute }
   }
 }

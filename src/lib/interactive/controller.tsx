@@ -31,7 +31,12 @@ import { useExitShortcuts } from "./useExitShortcuts"
 import { useInteractiveHistorySearch, type HistorySearchState } from "./useInteractiveHistorySearch"
 import { useInteractiveKeyboard } from "./useInteractiveKeyboard"
 
-type SubmitOptions = { signal: AbortSignal; attachments: ImageAttachment[] }
+type SubmitOptions = {
+  signal: AbortSignal
+  attachments: ImageAttachment[]
+  /** Continue the conversation without a new user message. */
+  continuation?: boolean
+}
 
 export interface QueuedPrompt {
   value: string
@@ -122,6 +127,11 @@ export interface UseInteractiveControllerResult {
    * model loop at each step boundary — never during render.
    */
   drainSteerable: () => string[]
+  /**
+   * Run a turn that nobody typed anything for. It can be interrupted like any
+   * other. Resolves to false when a run is already active.
+   */
+  continueConversation: () => Promise<boolean>
   /** Synchronous run indicator (flips in `startRun`, before store snapshots update). */
   isRunActive: () => boolean
 }
@@ -346,6 +356,18 @@ export function useInteractiveController({
       setInputValueWithRef,
     ],
   )
+
+  const continueConversation = useCallback(async (): Promise<boolean> => {
+    const session = sessionRef.current
+    if (isRunning || session.isRunActive) return false
+    const signal = session.startRun()
+    try {
+      await performSubmit('', { signal, attachments: [], continuation: true })
+    } finally {
+      session.clearRun()
+    }
+    return true
+  }, [isRunning, performSubmit])
 
   const handleInput = useCallback(
     (value: string): string => {
@@ -738,8 +760,9 @@ export function useInteractiveController({
       drainFollowUp,
       submitFollowUp,
       drainSteerable,
+      continueConversation,
       isRunActive,
     }),
-    [drainFollowUp, drainSteerable, exitHistorySearch, exitPending, followUpQueue, handleInput, handleSubmit, historySearch, isRunActive, permissionMode, submitFollowUp, thinkingEnabled],
+    [continueConversation, drainFollowUp, drainSteerable, exitHistorySearch, exitPending, followUpQueue, handleInput, handleSubmit, historySearch, isRunActive, permissionMode, submitFollowUp, thinkingEnabled],
   )
 }

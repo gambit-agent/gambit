@@ -1,8 +1,8 @@
-import { type ToolSet } from 'ai'
+import type { ModelMessage } from '@ai-sdk/provider-utils'
+import type { LanguageModel, ToolSet } from 'ai'
 
 import { reportWarning } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
-import { toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
@@ -12,8 +12,8 @@ import { createStepCompactor, estimatePromptOverhead } from '../conversation/ste
 import { createSummarizer } from '../conversation/summarizer'
 import { loadSkillInstructions } from '../lib/skills'
 import { ToolRestriction } from '../tools/tool-restriction'
+import type { AgentMailbox } from './agent-mailbox'
 import type { AgentDefinition } from './agent-types'
-import type { ConversationMessage } from '../conversation/conversation-types'
 import type { ToolExecutionContext } from '../tools/tool-types'
 
 const AGENT_PROGRESS_INTERVAL_MS = 250
@@ -42,6 +42,12 @@ export interface AgentRunnerOptions {
   appendTranscript: (entry: unknown) => Promise<void>
   updateProgress: (summary: string) => Promise<void>
   signal?: AbortSignal
+  /** Messages that arrive while the agent works. */
+  mailbox?: AgentMailbox
+  /** Context of an earlier run to continue from. */
+  history?: readonly ModelMessage[]
+  /** Receives the context whenever a round ends, however it ended. */
+  saveMessages?: (messages: readonly ModelMessage[]) => Promise<void>
   /** Conversation/session this agent run belongs to (used to scope listings). */
   sessionId?: string
   /** Override for the model stream runner (used by tests). */
@@ -51,6 +57,15 @@ export interface AgentRunnerOptions {
 export interface AgentRunnerResult {
   output: string
   summary: string
+}
+
+interface AgentRound {
+  model: LanguageModel
+  systemPrompt: string
+  tools: ToolSet
+  overheadTokens: number
+  maxSteps: number
+  messages: readonly ModelMessage[]
 }
 
 /** The definition's instructions, its skills, and how long it may run. */
@@ -88,6 +103,7 @@ export class AgentRunner {
         delegationDepth: options.agentExecutionOptions?.delegationDepth ?? 1,
         maxDelegationDepth: options.agentExecutionOptions?.maxDelegationDepth,
         maxSteps: options.agentExecutionOptions?.maxSteps,
+        agentTaskId: options.agentExecutionOptions?.agentTaskId,
         toolRestriction: definition.toolRules
           ? new ToolRestriction({
               source: `agent "${definition.id}"`,
@@ -120,32 +136,63 @@ export class AgentRunner {
 
     const overheadTokens = await estimatePromptOverhead(systemPrompt, mergedTools)
 
-    const history: ConversationMessage[] = [
-      {
-        id: `${options.definition.id}-system`,
-        role: 'system',
+    if (!options.history) {
+      await options.appendTranscript({
+        type: 'system',
         content: systemPrompt,
         timestamp: new Date().toISOString(),
-        hidden: true,
-      },
-      {
-        id: `${options.definition.id}-user`,
-        role: 'user',
-        content: options.prompt,
-        timestamp: new Date().toISOString(),
-      },
-    ]
+      })
+    }
 
-    await options.appendTranscript({
-      type: 'system',
-      content: systemPrompt,
-      timestamp: new Date().toISOString(),
-    })
-    await options.appendTranscript({
-      type: 'user',
-      content: options.prompt,
-      timestamp: new Date().toISOString(),
-    })
+    const outputs: string[] = []
+    let messages = options.history ?? []
+    let received = [options.prompt]
+    try {
+      // A message can arrive after the agent's last step. It gets another round
+      // instead of being dropped.
+      while (received.length > 0) {
+        for (const content of received) await this.recordReceived(options, content)
+        const round = await this.runRound(options, {
+          model: selectModel(options.modelId, modelSettings),
+          systemPrompt,
+          tools: mergedTools,
+          overheadTokens,
+          maxSteps,
+          messages: [...messages, ...received.map((content) => ({ role: 'user' as const, content }))],
+        })
+        outputs.push(round.output)
+        if (round.aborted) break
+        messages = round.messages
+        received = options.mailbox?.takeOrClose() ?? []
+      }
+    } finally {
+      options.mailbox?.close()
+    }
+
+    const output = outputs.filter(Boolean).join('\n\n')
+    return {
+      output,
+      summary: output.slice(0, 200) || `Completed ${options.definition.id} agent run`,
+    }
+  }
+
+  private async recordReceived(options: AgentRunnerOptions, content: string): Promise<void> {
+    await options.appendTranscript({ type: 'user', content, timestamp: new Date().toISOString() })
+  }
+
+  /** Stream until the model stops calling tools, reaches its limit, or is aborted. */
+  private async runRound(
+    options: AgentRunnerOptions,
+    { model, systemPrompt, tools, overheadTokens, maxSteps, messages }: AgentRound,
+  ): Promise<{ output: string; aborted: boolean; messages: readonly ModelMessage[] }> {
+    let context = messages
+    const saveContext = async (): Promise<void> => {
+      try {
+        await options.saveMessages?.(context)
+      } catch (error) {
+        reportWarning('Could not save an agent\'s context, so it cannot be resumed later:', error)
+      }
+    }
 
     const turnId = `agent-${options.definition.id}-${generateId()}`
     // Tool calls that streamed a 'tool-call' transcript entry but no matching
@@ -197,17 +244,20 @@ export class AgentRunner {
     try {
       result = await (options.streamRunner ?? new ModelStreamRunner()).run({
         streamId: turnId,
-        model: selectModel(options.modelId, modelSettings),
-        messages: toCoreMessages(
-          history.map((message) => ({
-            ...message,
-            timestamp: new Date(message.timestamp),
-          })),
-        ),
-        tools: mergedTools,
+        model,
+        messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        tools,
         maxSteps,
         signal: options.signal,
         promptCacheKey: turnId,
+        inbox: () => {
+          const received = options.mailbox?.take() ?? []
+          for (const content of received) void this.recordReceived(options, content).catch(() => undefined)
+          return received
+        },
+        onContext: (next) => {
+          context = next
+        },
         compact: createStepCompactor({
           getMaxTokens: async () => getCompactionThreshold(await getModelContextLength(options.modelId, options.apiKey)),
           overheadTokens,
@@ -224,8 +274,8 @@ export class AgentRunner {
           modelId: options.modelId,
           reasoningEffort: options.reasoningEffort ?? null,
           providerSlug: options.providerSlug ?? null,
-          messageCount: history.length,
-          toolCount: Object.keys(mergedTools).length,
+          messageCount: messages.length,
+          toolCount: Object.keys(tools).length,
         },
         handlers: {
           onTextDelta: async (chunk) => {
@@ -318,6 +368,7 @@ export class AgentRunner {
       // The stream threw (e.g. network/API error): clean up the same way as
       // the abort path so the transcript has no dangling 'started' entries.
       await cancelInFlightToolCalls()
+      await saveContext()
       try {
         await flushReasoning()
       } catch {
@@ -347,9 +398,8 @@ export class AgentRunner {
       timestamp: new Date().toISOString(),
     })
 
-    return {
-      output: finalText,
-      summary: finalText.slice(0, 200) || `Completed ${options.definition.id} agent run`,
-    }
+    await saveContext()
+
+    return { output: finalText, aborted: result.aborted, messages: context }
   }
 }

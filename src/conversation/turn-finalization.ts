@@ -16,7 +16,7 @@ export interface TurnFinalizationStore {
 export type InFlightToolStatus = 'cancelled' | 'failed'
 
 /**
- * Record a runtime failure in the transcript, visible to the user and replayed
+ * Record a runtime event in the transcript, visible to the user and replayed
  * to the model on later turns. Notices are written to disk immediately because
  * they can arrive at any time, including outside a turn; end-of-turn
  * persistence must therefore skip them.
@@ -24,6 +24,7 @@ export type InFlightToolStatus = 'cancelled' | 'failed'
 export async function appendRuntimeNotice(
   store: { pushMessage(message: ConversationMessage): Promise<void> },
   content: string,
+  agentReport?: 'completed' | 'failed',
 ): Promise<void> {
   try {
     await store.pushMessage({
@@ -31,7 +32,7 @@ export async function appendRuntimeNotice(
       role: 'system',
       content,
       timestamp: new Date().toISOString(),
-      metadata: { runtimeNotice: true },
+      metadata: { runtimeNotice: true, agentReport },
     })
   } catch {
     // Failing to persist a notice must never mask the failure it reports.

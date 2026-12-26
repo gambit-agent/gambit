@@ -54,6 +54,17 @@ export interface ModelStreamRunOptions {
    * within a single turn, where compaction between turns never gets a chance.
    */
   compact?: ModelStreamCompactor
+  /**
+   * Text from somewhere other than the user, such as another agent. Called once
+   * per step boundary; it is added as it is, so it must say where it is from.
+   */
+  inbox?: () => readonly string[]
+  /**
+   * Receives the messages that make up the context: before every step, and
+   * once more with the reply when the stream ends normally. Each list is one
+   * the conversation could be continued from.
+   */
+  onContext?: (messages: readonly NonSystemModelMessage[]) => void
 }
 
 export interface ModelStreamRunResult {
@@ -305,6 +316,7 @@ export class ModelStreamRunner {
     let streamedText = ''
     let reasoning = ''
     const prompt = splitInstructionsFromMessages(options.messages)
+    let context: readonly NonSystemModelMessage[] = prompt.messages
 
     return await withFilteredAiSdkWarnings(async () => {
       const result = await streamText({
@@ -331,11 +343,15 @@ export class ModelStreamRunner {
         //    messages become the next step's input.
         prepareStep: async ({ messages, steps, stepNumber }) => {
           const steered = await applySteering(messages as NonSystemModelMessage[], options.steering)
+          const received = acceptsSteeringInjection(steered) ? options.inbox?.() ?? [] : []
+          const current = [...steered, ...received.map((content) => ({ role: 'user' as const, content }))]
           const usage = steps.at(-1)?.usage
-          const compacted = await options.compact?.(steered, {
+          const compacted = await options.compact?.(current, {
             stepNumber,
             reportedTokens: usage?.inputTokens === undefined ? undefined : usage.inputTokens + (usage.outputTokens ?? 0),
-          }) ?? steered
+          }) ?? current
+          context = stripCacheBreakpoints(compacted)
+          options.onContext?.(context)
           return { messages: reannotateCacheBreakpoints(compacted) }
         },
         providerOptions: options.promptCacheKey
@@ -370,6 +386,9 @@ export class ModelStreamRunner {
       // After a user abort the SDK's result promises may reject or never
       // settle; fall back to the streamed text instead of awaiting them.
       const text = consumeResult.aborted ? streamedText.trim() : ((await result.text) || streamedText).trim()
+      if (!consumeResult.aborted && options.onContext) {
+        options.onContext([...context, ...((await result.steps).at(-1)?.response.messages ?? [])])
+      }
 
       return {
         text,

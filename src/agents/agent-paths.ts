@@ -19,6 +19,11 @@ export function getAgentOutputPath(runId: string, rootPath: string = workspaceRo
   return path.join(getAgentRunDirectory(runId, rootPath), 'output.md')
 }
 
+/** What the agent had in context when it stopped, so it can continue later. */
+export function getAgentMessagesPath(runId: string, rootPath: string = workspaceRoot): string {
+  return path.join(getAgentRunDirectory(runId, rootPath), 'messages.json')
+}
+
 export function getAgentRecordPath(runId: string, rootPath: string = workspaceRoot): string {
   return path.join(getAgentRunDirectory(runId, rootPath), 'agent.json')
 }
