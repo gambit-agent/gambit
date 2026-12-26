@@ -104,6 +104,8 @@ export interface ReviewResult {
   counts: { important: number; minor: number; existing: number }
   /** Counts of real minor and existing findings not listed in the report. */
   hidden: { minor: number; existing: number }
+  /** Those findings in short, for when the user asks. */
+  notShown: Array<Pick<ReviewFinding, 'kind' | 'file' | 'line' | 'problem'>>
   reviewers: {
     total: number
     completed: number

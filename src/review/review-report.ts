@@ -62,7 +62,7 @@ export function formatReviewReport(result: ReviewResult): string {
     const parts: string[] = []
     if (result.hidden.minor > 0) parts.push(plural(result.hidden.minor, 'minor finding'))
     if (result.hidden.existing > 0) parts.push(plural(result.hidden.existing, 'existing finding'))
-    notes.push(`Also found: ${parts.join(' and ')} (not shown; run /review all to see them).`)
+    notes.push(`Also found: ${parts.join(' and ')} (not shown; ask to see them, or start a review with /review all).`)
   }
   if (result.omittedCount > 0) notes.push(`${plural(result.omittedCount, 'finding')} left out: the report shows at most 20.`)
   if (result.alreadySeen.length > 0) {
@@ -104,7 +104,7 @@ export function buildReviewActionRules(plan: ReviewPlan): string[] {
   return [
     'Do not change any files. This is a report only.',
     'Write the report in plain words, most serious first. For each finding: one line that says what goes wrong with its file and line; then one or two sentences saying for whom and when it happens; then the proof on one line. Do not use internal ids such as F1.',
-    'Only important findings and security problems are listed. Of minor and existing findings, say only how many there are and that /review all shows them, unless they are security problems.',
+    'Only important findings and security problems are listed. Of minor and existing findings, say only how many there are and that the user can ask to see them, unless they are security problems. When the user asks, take them from notShown instead of reviewing again.',
     'Findings marked undecided could not be decided by the check: include them marked as undecided with the reason.',
     'Say how many findings were refuted and dropped, and how many were left out because the report shows at most 20. Name those in alreadySeen in one short line each: they are still there since an earlier review.',
     'Name the files left out (lock files, generated code, binary files). If files changed in the working tree while the review ran, say which, without guessing who changed them. If REVIEW.md is part of the change, say so.',

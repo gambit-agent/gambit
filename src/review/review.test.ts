@@ -738,6 +738,34 @@ test('the check drops refuted findings, marks undecided ones, and findings come 
   expect(decodedRequestText('lead')).toContain('how many findings were refuted and dropped')
 })
 
+test('a finding the check calls the same as an earlier one is merged, and minor ones stay at hand', async () => {
+  await firstCommitWith()
+  await write('src/greeter.ts', 'export function greet(name: string) { return \'hi \' + name }\n')
+  await start()
+  const prepared = await prepareTurnInput(runtime, '/review')
+  if (prepared.kind !== 'run' || !prepared.review) throw new Error('expected a review turn')
+  const found = { file: 'src/greeter.ts', line: 1, security: false, input: 'greet("ada")', proof: 'Line 1.' }
+  scripts = {
+    'Reviewer 1': reviewer([
+      { ...found, kind: 'minor', problem: 'Names lose their capital letter.' },
+      { ...found, kind: 'important', problem: 'Output starts lowercase everywhere.' },
+      { ...found, kind: 'minor', problem: 'Nobody tests empty strings.' },
+    ]),
+    'Checker 1': [structured({ verdicts: [
+      { id: 'F1', verdict: 'confirmed', reason: 'Yes.' },
+      { id: 'F2', verdict: 'confirmed', reason: 'Yes.', sameAs: 'F1' },
+      { id: 'F3', verdict: 'confirmed', reason: 'Yes.', sameAs: 'F9' },
+    ] }), 'Done.'],
+    lead: ['Report.'],
+  }
+  await runPreparedTurn(runtime, prepared, model)
+  const result = reviewResult()!
+  // The more serious kind counts, and a reference to nothing is ignored.
+  expect(result.findings.map(({ problem, kind }) => [problem, kind])).toEqual([['Names lose their capital letter.', 'important']])
+  expect(result.notShown).toEqual([{ kind: 'minor', file: 'src/greeter.ts', line: 1, problem: 'Nobody tests empty strings.' }])
+  expect(result.complete).toBe(true)
+})
+
 test('a failed or unstructured reviewer does not lose the other findings and marks the review incomplete', async () => {
   await firstCommitWith()
   const lines = Array.from({ length: 180 }, (_, index) => `export const line${index} = ${index}`).join('\n')
@@ -1025,7 +1053,7 @@ test('only important and security findings are listed, minor and existing are co
   expect(result.counts).toEqual({ important: 1, minor: 2, existing: 1 })
   expect(result.findings[1]?.security).toBe(true)
   const reportText = decodedRequestText('lead')
-  expect(reportText).toContain('/review all')
+  expect(reportText).toContain('ask to see them')
   expect(reportText).toContain('unless they are security problems')
 
   const allPrepared = await prepareTurnInput(runtime, '/review all')
