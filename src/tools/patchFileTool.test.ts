@@ -110,6 +110,41 @@ test("patch tool creates file from empty base", async () => {
   expect(await Bun.file(path.join(workspaceDir, newPath)).text()).toBe("first line\nsecond line");
 });
 
+test("patch tool accepts leftover Begin/End Patch markers around a unified diff", async () => {
+  const relativePath = "markers.txt";
+  const absolutePath = path.join(workspaceDir, relativePath);
+  await writeFile(absolutePath, "old\n");
+
+  const diff = [
+    "*** Begin Patch",
+    `diff --git a/${relativePath} b/${relativePath}`,
+    `--- a/${relativePath}`,
+    `+++ b/${relativePath}`,
+    "@@ -1 +1 @@",
+    "-old",
+    "+new",
+    "*** End Patch",
+  ].join("\n");
+
+  const result = await patchTool({ path: relativePath, patch: diff });
+
+  expect(result).toContain(`Updated ${relativePath} via patch.`);
+  expect(await Bun.file(absolutePath).text()).toBe("new\n");
+});
+
+test("patch tool still refuses broken lines and real apply_patch file operations", async () => {
+  const relativePath = "broken.txt";
+  const absolutePath = path.join(workspaceDir, relativePath);
+  await writeFile(absolutePath, "old\n");
+
+  const broken = `--- a/${relativePath}\n+++ b/${relativePath}\n@@ -1 +1 @@\n-old\n+new\n*** Not A Marker\n`;
+  await expect(patchTool({ path: relativePath, patch: broken })).rejects.toThrow("Unsupported patch line");
+
+  const applyPatch = `*** Begin Patch\n*** Update File: ${relativePath}\n@@ -1 +1 @@\n-old\n+new\n*** End Patch`;
+  await expect(patchTool({ patch: applyPatch })).rejects.toThrow("apply_patch formatted patches are not supported");
+  expect(await Bun.file(absolutePath).text()).toBe("old\n");
+});
+
 test("patch tool tolerates trailing whitespace differences in context", async () => {
   const relativePath = "trailing.txt";
   const absolutePath = path.join(workspaceDir, relativePath);

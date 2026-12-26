@@ -1,4 +1,10 @@
 const hunkHeaderPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+/** Leftover apply_patch markers models put around a unified diff; nothing else is ignored. */
+const PATCH_MARKER_LINE = /^\s*\*\*\*\s+(?:Begin Patch|End Patch)\s*$/;
+
+function withoutPatchMarkers(lines: string[]): string[] {
+  return lines.filter((line) => !PATCH_MARKER_LINE.test(line));
+}
 
 /**
  * Validate that every file path referenced inside a unified diff patch is
@@ -65,7 +71,7 @@ export interface ParsedFilePatch {
  */
 export function splitUnifiedDiffByFile(patchText: string): ParsedFilePatch[] {
   const normalized = patchText.replace(/\r/g, "");
-  const lines = normalized.split("\n");
+  const lines = withoutPatchMarkers(normalized.split("\n"));
   const patches: ParsedFilePatch[] = [];
 
   let buffer: string[] = [];
@@ -229,7 +235,7 @@ function findHunkOffset(sourceLines: string[], startIdx: number, hunk: Hunk): nu
  */
 export function applyUnifiedDiff(baseText: string, diffText: string): string {
   const sourceLines = normalizeLines(baseText);
-  const patchLines = diffText.replace(/\r/g, "").split("\n");
+  const patchLines = withoutPatchMarkers(diffText.replace(/\r/g, "").split("\n"));
   const hunks = parseHunks(patchLines);
   const outputLines: string[] = [];
   let sourceIndex = 0;

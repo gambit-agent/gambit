@@ -301,7 +301,7 @@ export function createFileTools(): AnyToolDefinition[] {
       summarizeBuiltInToolCompletion('patchFile', context.input, result, context.artifactPath),
     execute: async ({ path: targetPath, patch }, context) => {
       const normalizedPatch = ensureNonEmptyString(patch, 'patch')
-      if (normalizedPatch.includes('*** Begin Patch')) {
+      if (/^\s*\*\*\*\s+(?:Add|Update|Delete) File:/m.test(normalizedPatch)) {
         throw new Error('apply_patch formatted patches are not supported.')
       }
       return applyPatch(normalizedPatch, targetPath, resolveWritePath, (filePath, content) => changeFile(context, filePath, content))
