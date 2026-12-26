@@ -404,8 +404,8 @@ Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.ga
 |---|---|
 | `description` | Required. Tells the model when to use the agent. |
 | `name` | Defaults to the file name. |
-| `tools` | Tools it may use. Defaults to all agent tools. An agent never gets a tool the caller does not have. |
-| `disallowedTools` | Tools to remove from that list. |
+| `tools` | Tools it may use. Defaults to all agent tools and those of MCP servers. A list needs to name MCP tools: `mcp__github` for a whole server, `mcp__github__create_issue` for one tool. An agent never gets a tool the caller does not have. |
+| `disallowedTools` | Tools to remove from that list, such as `mcp__github`. |
 | `model` | A Gambit model id, such as `openai/gpt-5` or `anthropic:claude-opus-4-5`. Defaults to the current model. |
 | `effort` | Reasoning effort. Defaults to the current one. |
 | `maxTurns` | Model turns before it is stopped. The result says when that happened. |
@@ -427,7 +427,7 @@ Claude Code's agent files work with these differences:
 
 - Its model names (`sonnet`, `claude-…`) use the current model.
 - `permissionMode: plan` gives the agent only read-only tools. Other modes have no effect.
-- `hooks`, `mcpServers`, `memory` and `background` have no effect. Web tools do not exist, and MCP tools are only available with `--agent`. `/agents` points these out.
+- `hooks`, `mcpServers`, `memory` and `background` have no effect, which `/agents` points out. Agents use the MCP servers set up in Gambit instead.
 - Only `Bash` can be limited with parentheses. Another tool with a limit, such as `Read(src/**)`, is left out.
 
 ## Several jobs at once

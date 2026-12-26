@@ -1,7 +1,8 @@
 import { reportWarning } from '../lib/diagnostics'
 import type { ReasoningEffort } from '../lib/model'
 import { canonicalToolId } from '../tools/tool-aliases'
-import { parseToolRule, ToolRestriction, toolRuleMatches } from '../tools/tool-restriction'
+import { ToolRestriction } from '../tools/tool-restriction'
+import { allowsOtherTool } from './agent-access'
 import { resolveAgentDefinition } from './agent-definitions'
 import { buildAgentInstructions } from './agent-instructions'
 import { agentToolIds } from './agent-tool-policy'
@@ -48,20 +49,15 @@ export async function loadSessionAgent(name: string): Promise<SessionAgent> {
 }
 
 /**
- * Whether the conversation may use a tool. The main conversation has tools
- * that delegated agents never get, such as MCP ones; those need an agent that
- * is not limited to a list, or one whose list names them.
+ * Whether the conversation may use a tool. Tools that delegated agents do not
+ * all have, such as MCP ones, need an agent that is not limited to a list, or
+ * one whose list names them.
  */
-export function allowsSessionTool({ allowedToolIds, sessionTools }: AgentDefinition, id: string): boolean {
+export function allowsSessionTool(definition: AgentDefinition, id: string): boolean {
   const toolId = canonicalToolId(id)
   if (CONVERSATION_TOOLS.has(toolId)) return true
-  if (delegatedToolIds.has(toolId)) return (allowedToolIds as readonly string[] | undefined)?.includes(toolId) ?? true
-  if (!sessionTools) return false
-  const { allow, deny } = sessionTools
-  if (deny.some((entry) => toolRuleMatches(parseToolRule(entry), toolId))) return false
-  // It can call any MCP tool by name, including a denied one.
-  if (toolId === 'call-mcp-tool' && deny.some((entry) => entry.startsWith('mcp__'))) return false
-  return allow === 'all' || allow.some((entry) => toolRuleMatches(parseToolRule(entry), toolId))
+  if (delegatedToolIds.has(toolId)) return (definition.allowedToolIds as readonly string[] | undefined)?.includes(toolId) ?? true
+  return allowsOtherTool(definition, toolId)
 }
 
 /** Limits within a tool, such as `Bash(git diff:*)`. */

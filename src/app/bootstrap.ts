@@ -15,7 +15,7 @@ import { SteeringBridge } from '../conversation/steering'
 import { appendRuntimeNotice } from '../conversation/turn-finalization'
 import { resolveMaxDelegationDepth, setWorkspaceRoot, workspaceRoot } from '../config'
 import { AgentRunner } from '../agents/agent-runner'
-import { agentToolIds } from '../agents/agent-tool-policy'
+import type { AgentToolAccess } from '../agents/agent-access'
 import { loadSessionAgent, type SessionAgent } from '../agents/session-agent'
 import { MemoryStore } from '../memory/memory-store'
 import { PermissionEngine, type PermissionRequestHandler } from '../permissions/permission-engine'
@@ -257,16 +257,13 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   }
 
   const createChildTools = async (
-    allowedToolIds?: readonly string[],
+    access: AgentToolAccess,
     agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
     sessionId?: string,
     signal?: AbortSignal,
     onInterrupt?: ToolExecutionContext['onInterrupt'],
   ): Promise<ToolSet> => {
-    const { registry, executor } = await createToolSuite({ includeSpawnAgent: true })
-    const effectiveToolIds = (allowedToolIds ?? agentToolIds).filter(
-      (toolId) => !options.disabledToolIds?.includes(toolId),
-    )
+    const { registry, executor } = await createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: access.usesMcp })
     return createAiToolMap(registry, executor, {
       ...createToolContext({ agentExecutionOptions, signal }),
       onInterrupt,
@@ -274,8 +271,9 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       toolRestriction: new ToolRestriction({ parent: agentExecutionOptions?.toolRestriction }),
       sessionId,
       agentTaskRunner,
-      allowedToolIds: effectiveToolIds,
+      isToolAllowed: access.isToolAllowed,
       disabledToolIds: options.disabledToolIds,
+      loadOnDemand: true,
     })
   }
 

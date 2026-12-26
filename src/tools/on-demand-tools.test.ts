@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { PermissionEngine } from '../permissions/permission-engine'
 import { createAiToolMap, listOnDemandTools } from './index'
 import {
-  countDefinitionTokens, createOnDemandTools, createToolCallRepair, findTools, searchTools, splitTools, unwrapToolCall, wrapToolCall,
+  countDefinitionTokens, createOnDemandTools, findTools, repairToolCall, searchTools, splitTools, unwrapToolCall, wrapToolCall,
 } from './on-demand-tools'
 import { mcpManagementTools } from './mcp'
 import { createToolExecutor } from './tool-executor'
@@ -120,9 +120,9 @@ test('tools that are not allowed cannot be found or called', async () => {
 })
 
 test('calls that are clear enough are put right', async () => {
-  const repair = createToolCallRepair(github)
+  const tools = createOnDemandTools(github, async () => '')
   const fix = (toolName: string, input: string, error: Error) =>
-    repair({ toolCall: { type: 'tool-call', toolCallId: 'c', toolName, input }, error } as unknown as Parameters<typeof repair>[0])
+    repairToolCall({ toolCall: { type: 'tool-call', toolCallId: 'c', toolName, input }, tools, error } as unknown as Parameters<typeof repairToolCall>[0])
   const unknown = (toolName: string) => new NoSuchToolError({ toolName })
   const invalid = new InvalidToolInputError({ toolName: 'useTool', toolInput: '', cause: null })
 

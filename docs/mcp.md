@@ -132,6 +132,23 @@ prompts, rules such as `mcp__github__create_issue`, `allowed-tools`, hooks and
 the transcript all see the real tool and its arguments. Tools that are not
 allowed are not named. `/context` shows how much is left out.
 
+## Agents
+
+The built-in `default` and `worker` agents can use the tools of all connected
+servers, and so can custom agents without a `tools` list. A custom agent with a
+list gets the server tools it names, such as `mcp__github` or
+`mcp__github__create_issue`; `disallowedTools` takes them away. The `explorer`
+gets none, because a server's word that a tool only reads cannot be verified.
+
+An agent never gets a tool that whoever started it does not have. Its calls ask
+for permission and follow your rules like those of the conversation. Adding,
+removing or switching servers, and reading their resources and prompts, stays
+with the conversation.
+
+An agent with `isolation: worktree` works in its own checkout, but servers do
+not know about that: one that edits files still sees the original folder. The
+agent is told not to change project files that way.
+
 ## Tasks extension
 
 The Tasks extension (`io.modelcontextprotocol/tasks`, Beta) lets a server answer

@@ -25,6 +25,9 @@ let root = ''
 let runtime: AppRuntime
 let requests: SentRequest[] = []
 let replies: Reply[] = []
+/** What agents answer, one after the other. */
+let agentRequests: SentRequest[] = []
+let agentReplies: Reply[] = []
 
 const TITLE = { owner: 'me', repo: 'app', title: 'Crash on start' }
 
@@ -38,13 +41,18 @@ beforeEach(async () => {
     args: [path.resolve(import.meta.dir, '../../scripts/mcp-many-tools-server.ts')],
   })
   requests = []
+  agentRequests = []
+  agentReplies = []
   globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
     if (!init?.body) return Response.json({ data: [] })
-    requests.push(JSON.parse(String(init.body)) as SentRequest)
-    const next = replies.shift() ?? { text: 'done' }
+    const request = JSON.parse(String(init.body)) as SentRequest
+    const isAgent = JSON.stringify(request.messages.find(({ role }) => role === 'user')).includes('AGENT JOB')
+    const sent = isAgent ? agentRequests : requests
+    sent.push(request)
+    const next = (isAgent ? agentReplies : replies).shift() ?? { text: 'done' }
     const delta = 'text' in next
       ? { content: next.text }
-      : { tool_calls: [{ index: 0, id: `call-${requests.length}`, type: 'function', function: { name: next.name, arguments: JSON.stringify(next.args) } }] }
+      : { tool_calls: [{ index: 0, id: `call-${isAgent}-${sent.length}`, type: 'function', function: { name: next.name, arguments: JSON.stringify(next.args) } }] }
     const chunk = {
       id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm',
       choices: [{ index: 0, delta, finish_reason: 'text' in next ? 'stop' : 'tool_calls' }],
@@ -131,4 +139,88 @@ test('/context tells what is left out', async () => {
   expect(breakdown.onDemand?.count).toBe(51)
   expect(breakdown.onDemand?.tokens).toBeGreaterThan(5_000)
   expect(output).toMatch(/51 more tools are loaded only when needed, which keeps [\d.]+k tokens out of every request/)
+})
+
+const toolNames = (request?: SentRequest) => request?.tools.map(({ function: { name } }) => name) ?? []
+const spawn = (role: string, script: Reply[] = []): Reply => {
+  agentReplies = script
+  return { name: 'spawnAgent', args: { role, prompt: 'AGENT JOB', description: 'Job', background: false } }
+}
+
+test('an agent finds and uses server tools, and its transcript shows them', async () => {
+  await run('Delegate', spawn('worker', [
+    { name: 'findTools', args: { query: 'create issue' } },
+    { name: 'useTool', args: { name: 'mcp__forge__create_issue', arguments: TITLE } },
+    { name: 'mcp__forge__get_issue', args: { owner: 'me', repo: 'app' } },
+    { text: 'filed' },
+  ]))
+  expect(agentRequests).toHaveLength(4)
+  expect(toolNames(agentRequests[0])).toContain('findTools')
+  const list = agentRequests[0]!.tools.find(({ function: { name } }) => name === 'findTools')!.function.description
+  expect(list).toContain('- mcp__forge__*: create_issue')
+  // Managing servers stays with the conversation.
+  expect(list).not.toContain('-mcp-')
+  expect(agentRequests.at(-1)!.tools).toEqual(agentRequests[0]!.tools)
+  expect(JSON.stringify(agentRequests[2]!.messages.at(-1))).toContain('create_issue done')
+  expect(JSON.stringify(agentRequests[3]!.messages.at(-1))).toContain('get_issue done')
+
+  const [task] = runtime.taskRuntime.getSnapshot().tasks
+  const transcript = await Bun.file(String(task?.transcriptPath)).text()
+  expect(transcript).toContain('"toolName":"mcp__forge__create_issue"')
+  expect(transcript).not.toContain('"toolName":"useTool"')
+})
+
+test('agents get no more than their role, their file or their caller allows', async () => {
+  await Bun.write(path.join(root, '.gambit/agents/filer.md'), '---\ndescription: Files\ntools: Read, mcp__forge__create_issue\n---\nFile it.')
+  await Bun.write(path.join(root, '.gambit/agents/lead.md'), '---\ndescription: Leads\ntools: Read, Agent\n---\nLead.')
+  await Bun.write(path.join(root, '.gambit/agents/careful.md'), '---\ndescription: d\ndisallowedTools: mcp__forge\n---\n')
+
+  await run('Look around', spawn('explorer'))
+  expect(toolNames(agentRequests.at(-1)).filter((name) => /mcp|findTools|useTool/.test(name))).toEqual([])
+  // A single tool is not worth a detour.
+  await run('File it', spawn('filer'))
+  expect(toolNames(agentRequests.at(-1))).toEqual(['read', 'mcp__forge__create_issue'])
+  await run('Be careful', spawn('careful'))
+  expect(toolNames(agentRequests.at(-1))).toContain('bash')
+  expect(toolNames(agentRequests.at(-1)).filter((name) => /mcp|findTools|useTool/.test(name))).toEqual([])
+
+  await runtime.usage.flush()
+  runtime = await bootstrapAppRuntime({ rootPath: root, agent: 'lead' })
+  runtime.permissionEngine.setMode('Auto-accept')
+  await run('Delegate', spawn('worker'))
+  expect(toolNames(agentRequests.at(-1))).toContain('read')
+  expect(toolNames(agentRequests.at(-1)).filter((name) => /mcp|findTools|useTool|bash/.test(name))).toEqual([])
+})
+
+test('an agent asks for permission like the conversation does, and rules hold', async () => {
+  await runtime.permissionEngine.rules?.add('deny', 'mcp__forge__create_secret')
+  await run('Delegate', spawn('worker', [
+    { name: 'useTool', args: { name: 'mcp__forge__create_secret', arguments: { owner: 'me', repo: 'app' } } },
+    { text: 'not allowed' },
+  ]))
+  expect(JSON.stringify(agentRequests[1]!.messages.at(-1))).not.toContain('create_secret done')
+
+  runtime.permissionEngine.setMode('Normal')
+  await runtime.permissionEngine.rules?.add('allow', 'Agent')
+  const asked: string[] = []
+  const unsubscribe = runtime.permissionEngine.subscribe(() => {
+    const { activeRequest } = runtime.permissionEngine.getSnapshot()
+    if (!activeRequest || asked.includes(activeRequest.id)) return
+    asked.push(activeRequest.id, activeRequest.subject)
+    void runtime.permissionEngine.resolve(activeRequest.id, 'deny')
+  })
+  agentRequests = []
+  await run('Again', spawn('worker', [
+    { name: 'useTool', args: { name: 'mcp__forge__create_issue', arguments: TITLE } },
+    { text: 'refused' },
+  ]))
+  unsubscribe()
+  expect(asked).toContain('Call MCP tool forge:create_issue')
+  expect(JSON.stringify(agentRequests[1]!.messages.at(-1))).toContain('Permission denied')
+})
+
+test('an agent the user writes to directly keeps its server tools', async () => {
+  const { agentExecutionOptions } = await runtime.conversationRunner.getDelegationDefaults({ apiKey: 'k', modelId: 'x/model' })
+  expect(agentExecutionOptions?.toolIds).toContain('mcp__forge__create_issue')
+  expect(agentExecutionOptions?.toolIds).toContain('read')
 })

@@ -10,7 +10,7 @@ import { getTodos } from '../lib/todos'
 import { formatSavedMemories, memoryPolicyPrompt } from '../memory/memory-prompt'
 import { MemoryStore } from '../memory/memory-store'
 import { createAiToolMap, createRuntimeToolSuite, listOnDemandTools, type RuntimeToolOptions, type RuntimeToolSuite } from '../tools/index'
-import { countDefinitionTokens, createToolCallRepair, unwrapToolCall } from '../tools/on-demand-tools'
+import { countDefinitionTokens, unwrapToolCall } from '../tools/on-demand-tools'
 import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
@@ -28,7 +28,6 @@ import {
   finalizeInFlightToolMessages as finalizeStoreInFlightToolMessages,
   persistExecutedToolMessages as persistStoreExecutedToolMessages,
 } from './turn-finalization'
-import { agentToolIds } from '../agents/agent-tool-policy'
 import { allowsSessionTool, createSessionRestriction, type SessionAgent } from '../agents/session-agent'
 import { describeModel } from '../lib/environment-context'
 import type { MessageAgentInput } from '../tasks/agent-task-runner'
@@ -297,7 +296,6 @@ export class ConversationRunner {
     const onDemand = listOnDemandTools(registry, selection)
     return {
       tools,
-      onDemand,
       sizes: { sent: await measureTools(tools), onDemand: { count: onDemand.length, tokens: countDefinitionTokens(onDemand) } },
     }
   }
@@ -393,7 +391,7 @@ export class ConversationRunner {
     }
     const toolSuite = await toolSuitePromise
     const { executor } = toolSuite
-    const { tools, onDemand, sizes } = await this.selectTools(toolSuite, {
+    const { tools, sizes } = await this.selectTools(toolSuite, {
       ...toolContext,
       allowedToolIds: options.allowedToolIds,
       disabledToolIds: options.disabledToolIds,
@@ -466,7 +464,6 @@ export class ConversationRunner {
           sentMessages = messages
         },
         tools,
-        repairToolCall: onDemand.length > 0 ? createToolCallRepair(onDemand) : undefined,
         maxSteps,
         signal: options.signal,
         promptCacheKey: this.dependencies.store.conversationId,
@@ -650,9 +647,10 @@ export class ConversationRunner {
     model: Pick<RunConversationTurnOptions, 'apiKey' | 'modelId' | 'reasoningEffort' | 'providerSlug'>,
   ): Promise<Pick<MessageAgentInput, 'apiKey' | 'modelId' | 'reasoningEffort' | 'providerSlug' | 'baseSystemPrompt' | 'agentExecutionOptions' | 'sessionId'>> {
     const { store, baseSystemPrompt: basePrompt, describeEnvironment, sessionAgent } = this.dependencies
-    const [savedMemories, environment] = await Promise.all([
+    const [savedMemories, environment, { registry }] = await Promise.all([
       this.loadSavedMemories(),
       describeEnvironment?.(store.conversationId) ?? '',
+      this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: true }),
     ])
     const baseSystemPrompt = buildDelegatedAgentBaseSystemPrompt(
       basePrompt, buildGoalSystemPrompt(store.getSnapshot().messages), savedMemories, environment,
@@ -667,7 +665,7 @@ export class ConversationRunner {
         delegationDepth: 1,
         maxDelegationDepth: this.dependencies.maxDelegationDepth ?? maxDelegationDepth,
         maxSteps: maxAgentSteps,
-        toolIds: agentToolIds.filter(this.isToolAllowed),
+        toolIds: registry.list().map(({ id }) => id).filter(this.isToolAllowed),
         toolRestriction: sessionAgent ? createSessionRestriction(sessionAgent.definition) : undefined,
       },
     }

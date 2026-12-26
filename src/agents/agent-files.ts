@@ -148,12 +148,12 @@ export function parseAgentFile(content: string, filePath: string, scope: AgentSc
 function parseTools(
   values: Record<string, string>,
   notes: string[],
-): Pick<AgentDefinition, 'allowedToolIds' | 'toolRules' | 'sessionTools'> {
+): Pick<AgentDefinition, 'allowedToolIds' | 'toolRules' | 'otherTools'> {
   const allowed = values.tools ? parseAllowedTools(values.tools) : ['*']
   const denied = parseAllowedTools(values.disallowedTools ?? '')
   const toolIds = new Set<string>()
   const toolRules: string[] = []
-  const sessionTools: string[] = []
+  const otherTools: string[] = []
 
   for (const entry of allowed) {
     if (entry === '*') {
@@ -161,9 +161,8 @@ function parseTools(
       continue
     }
     if (entry.startsWith('mcp__')) {
-      notes.push(`"${entry}" is only available when Gambit runs as this agent (--agent).`)
       toolRules.push(entry)
-      sessionTools.push(entry)
+      otherTools.push(entry)
       continue
     }
     const rule = parseToolRule(entry)
@@ -199,9 +198,9 @@ function parseTools(
   }
 
   return {
-    sessionTools: readOnly
+    otherTools: readOnly
       ? undefined
-      : { allow: allowed.includes('*') ? 'all' : sessionTools, deny: denied.map((entry) => entry.replace(/\(.*$/, '')) },
+      : { allow: allowed.includes('*') ? 'all' : otherTools, deny: denied.map((entry) => entry.replace(/\(.*$/, '')) },
     allowedToolIds: agentToolIds.filter((id): id is AgentToolId => toolIds.has(id)),
     // The tool list already covers plain names; rules are for `Bash(git diff:*)`.
     toolRules: !allowed.includes('*') && toolRules.some((entry) => parseToolRule(entry).command) ? toolRules : undefined,

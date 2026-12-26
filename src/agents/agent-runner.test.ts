@@ -15,8 +15,8 @@ test('default delegated agent uses the scoped child-agent tool policy', async ()
       apiKey: 'test-key',
       modelId: 'test-model',
       baseSystemPrompt: 'base',
-      createTools: async (allowedToolIds) => {
-        capturedAllowedToolIds = allowedToolIds
+      createTools: async (access) => {
+        capturedAllowedToolIds = [...agentToolIds, 'deleteMemory', 'add-mcp-server'].filter(access.isToolAllowed)
         throw new Error('stop before model stream')
       },
       appendTranscript: async () => {},
@@ -33,8 +33,9 @@ test('child tool creation inherits cancellation and intersects the parent and ro
   await expect(new AgentRunner().run({
     ...base, definition: DEFAULT_AGENT_DEFINITIONS.explorer, prompt: 'inspect', signal: controller.signal,
     agentExecutionOptions: { ...base, toolIds: ['grep', 'write', 'bash', 'slashCommand'] },
-    createTools: async (ids, _options, _session, signal) => {
-      expect(ids).toEqual(['grep'])
+    createTools: async (access, _options, _session, signal) => {
+      expect([...agentToolIds, 'mcp__docs__search'].filter(access.isToolAllowed)).toEqual(['grep'])
+      expect(access.usesMcp).toBe(false)
       expect(signal).toBe(controller.signal)
       throw new Error('stop before streaming')
     },

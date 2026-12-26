@@ -12,7 +12,9 @@ import { getCompactionThreshold, getModelContextLength } from '../lib/model-info
 import { maxAgentSteps } from '../config'
 import { createStepCompactor, estimatePromptOverhead } from '../conversation/step-compaction'
 import { createSummarizer } from '../conversation/summarizer'
+import { unwrapToolCall } from '../tools/on-demand-tools'
 import { ToolRestriction } from '../tools/tool-restriction'
+import { type AgentToolAccess, getAgentToolAccess } from './agent-access'
 import { buildAgentInstructions } from './agent-instructions'
 import type { AgentMailbox } from './agent-mailbox'
 import type { AgentDefinition } from './agent-types'
@@ -37,7 +39,7 @@ export interface AgentRunnerOptions {
   baseSystemPrompt: string
   agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions']
   createTools: (
-    allowedToolIds?: readonly string[],
+    access: AgentToolAccess,
     agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
     sessionId?: string,
     signal?: AbortSignal,
@@ -82,11 +84,10 @@ export class AgentRunner {
 
   async run(options: AgentRunnerOptions): Promise<AgentRunnerResult> {
     const { definition } = options
-    const parentTools = options.agentExecutionOptions?.toolIds
     const parentRestriction = options.agentExecutionOptions?.toolRestriction
     const maxSteps = Math.min(definition.maxTurns ?? Infinity, options.agentExecutionOptions?.maxSteps ?? maxAgentSteps)
     const tools = await options.createTools(
-      options.definition.allowedToolIds?.filter(id => !parentTools || parentTools.includes(id)),
+      getAgentToolAccess(definition, options.agentExecutionOptions?.toolIds),
       {
         apiKey: options.apiKey,
         modelId: options.modelId,
@@ -301,7 +302,8 @@ export class AgentRunner {
               await options.updateProgress(`Agent reasoning: ${preview}`)
             }
           },
-          onToolCall: async (part) => {
+          onToolCall: async (call) => {
+            const part = unwrapToolCall(call)
             const summary = formatToolEvent({
               toolName: part.toolName ?? 'unknown',
               status: 'started',
@@ -324,10 +326,11 @@ export class AgentRunner {
           })
           await options.updateProgress(summary)
         },
-        onToolResult: async (part) => {
-          if (part.preliminary) {
+        onToolResult: async (call) => {
+          if (call.preliminary) {
             return
           }
+          const part = unwrapToolCall(call)
           const summary = formatToolEvent({
             toolName: part.toolName ?? 'unknown',
             status: 'completed',
@@ -349,7 +352,8 @@ export class AgentRunner {
           })
           await options.updateProgress(summary)
         },
-        onToolError: async (part, errorMessage) => {
+        onToolError: async (call, errorMessage) => {
+          const part = unwrapToolCall(call)
           if (part.toolCallId) {
             inFlightToolCalls.delete(part.toolCallId)
           }
