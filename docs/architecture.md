@@ -232,6 +232,9 @@ flowchart LR
   (`src/lib/workspace-scope.ts`), which the pipeline sets from the call's
   `workspaceRoot`. Reading `config.workspaceRoot` in a tool would send an
   isolated agent's edits to the main checkout.
+- **Tracked edits:** tools change workspace files through `fileHistory` in their
+  context (`src/session/file-history.ts`), so that a rewind can undo them. A
+  write that bypasses it cannot be undone, and blocks undoing earlier ones.
 - **Stable prompt prefix:** providers cache a request from its start. Put what
   changes between turns in the message's `turnContext`
   (`src/lib/turn-context.ts`), which is saved with it, not in the system prompt.
