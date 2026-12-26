@@ -306,6 +306,43 @@ Server config lives at `~/.gambit/mcp-servers.json` (respects `GAMBIT_DATA_HOME`
 
 See [Using MCP with Gambit](docs/mcp.md) for config schema, protocol coverage, task behavior, and unsupported features.
 
+## Custom agents
+
+A custom agent is a markdown file: the frontmatter sets its limits and the body is its instructions. The model delegates to it by name through `spawnAgent`, `runAgents` or a workflow when a task matches its description, or when you ask for it. `/agents` lists what was found, with each agent's limits.
+
+```markdown
+---
+name: reviewer
+description: Reviews a diff for bugs. Use after finishing a change.
+tools: Read, Grep, Bash(git diff:*)
+model: openai/gpt-5
+effort: high
+maxTurns: 20
+---
+Read the diff first. Report only problems you can point to in the code.
+```
+
+Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.gambit/agents/` and `~/.claude/agents/`. The first file with a given name wins. `default`, `explorer` and `worker` are built in and cannot be replaced.
+
+| Field | Meaning |
+|---|---|
+| `description` | Required. Tells the model when to use the agent. |
+| `name` | Defaults to the file name. |
+| `tools` | Tools it may use. Defaults to all agent tools. An agent never gets a tool the caller does not have. |
+| `disallowedTools` | Tools to remove from that list. |
+| `model` | A Gambit model id, such as `openai/gpt-5` or `anthropic:claude-opus-4-5`. Defaults to the current model. |
+| `effort` | Reasoning effort. Defaults to the current one. |
+| `maxTurns` | Model turns before it is stopped. The result says when that happened. |
+| `skills` | Skills whose instructions it starts with. |
+| `isolation` | `worktree` gives it its own git worktree. |
+
+Claude Code's agent files work with these differences:
+
+- Its model names (`sonnet`, `claude-…`) use the current model.
+- `permissionMode: plan` gives the agent only read-only tools. Other modes have no effect.
+- `hooks`, `mcpServers`, `memory` and `background` have no effect, and MCP and web tools are not available to agents. `/agents` points these out.
+- Only `Bash` can be limited with parentheses. Another tool with a limit, such as `Read(src/**)`, is left out.
+
 ## Agent Skills
 
 Agent Skills follow the [agentskills.io](https://agentskills.io) specification: each skill is a directory containing a `SKILL.md` file with YAML frontmatter (`name`, `description`) plus any supporting `scripts/`, `references/`, or `assets/`. Gambit uses progressive disclosure to keep the context window small:
