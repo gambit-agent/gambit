@@ -536,6 +536,7 @@ Supported frontmatter fields: `name` (required, must match the directory), `desc
 ### Configuration
 
 - Set `"showThinking": true` in `~/.gambit/config.json` to show thinking traces at startup. Tab changes visibility for the current session, including saved messages. This display preference leaves model reasoning effort and transcript storage unchanged.
+- Set `"nextSteps": false` in `~/.gambit/config.json` if replies should not end with what you can do next.
 - Set `"animations": false` in `~/.gambit/config.json` to keep the picture behind the start screen still. It also stands still over SSH, and pauses while the terminal is not focused.
 - `max_depth` in `~/.gambit/config.json` — maximum nested delegated-agent launch depth (default `5`).
 - `GAMBIT_MAX_DELEGATION_DEPTH` — environment override for nested delegated-agent launch depth (default `5`).

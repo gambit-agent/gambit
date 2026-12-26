@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Replies end with what is waiting for you and the step Gambit recommends next, with the words that start it. `Tab` puts them in the message field. `"nextSteps": false` in `~/.gambit/config.json` turns this off.
 - Agent teams: agents that share a list of tasks, get the next one by themselves and write to each other, for work whose parts depend on each other. Ask for a team or use `/team <goal>`. The sidebar shows the tasks and who does them, and one report comes at the end. A `TaskCompleted` hook can decide when a task counts as done.
 - Hooks: your own commands run before and after tool calls, when you send a message, when Gambit or an agent finishes, and when Gambit needs you. They can block, ask, add notes or send the model back to work. `~/.gambit/hooks.json` holds them, in the format of Claude Code. `/hooks` lists them.
 - A chess piece turns in the light behind the start screen, drawn in dots, with stars around it. It pauses while the terminal is not focused. `"animations": false` in `~/.gambit/config.json` keeps it still.
