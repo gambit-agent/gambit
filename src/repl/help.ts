@@ -43,6 +43,7 @@ export function formatInteractiveHelp(
         promptTemplateDescription,
       ]
     : []
+  const customNames = new Set(commands.map((command) => command.id))
 
   return [
     'Available commands',
@@ -51,8 +52,10 @@ export function formatInteractiveHelp(
     'Ctrl+B opens Activity; press Enter on an agent, goal, or swarm to zoom in, Ctrl+B to switch sessions, and Esc to return to Main.',
     '',
     'Built-ins:',
-    ...builtInSlashCommands.map(({ name, argumentHint, description }) =>
-      `- /${name}${argumentHint ? ` ${argumentHint}` : ''} - ${description}`),
+    ...builtInSlashCommands
+      .filter(({ name }) => !customNames.has(name))
+      .map(({ name, argumentHint, description }) =>
+        `- /${name}${argumentHint ? ` ${argumentHint}` : ''} - ${description}`),
     ...composerShortcuts.map(([command, description]) => `- ${command} - ${description}`),
     '',
     'Custom slash commands:',

@@ -41,7 +41,7 @@ const READ_ONLY_TOOLS = new Set([
  * subagents are the main way a plan gets researched, and every tool the child
  * calls goes through this same gate, so allowing the spawn grants no extra reach.
  */
-const DELEGATION_TOOLS = new Set(['spawnAgent', 'runAgents', 'sendMessage', 'startTeam', 'workflow'])
+const DELEGATION_TOOLS = new Set(['spawnAgent', 'runAgents', 'sendMessage', 'startTeam', 'workflow', 'review'])
 
 export function evaluatePermissionMode(
   mode: PermissionMode,

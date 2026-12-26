@@ -1,4 +1,6 @@
 import { buildSwarmBatch } from '../agents/swarm'
+import type { ReviewPlan, ReviewResult } from '../review/review-types'
+import { summarizeReviewResult } from '../review/review-tool'
 import { generateId } from '../lib/id'
 import { formatRuntimeNotice } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
@@ -94,6 +96,7 @@ export interface ConversationRunnerDependencies {
 export interface RunConversationTurnOptions {
   userInput: string
   swarm?: boolean
+  review?: ReviewPlan
   apiKey: string
   modelId: string
   reasoningEffort?: ReasoningEffort | null
@@ -440,6 +443,33 @@ export class ConversationRunner {
     let sentMessages: Parameters<NonNullable<ModelStreamRunOptions['onContext']>>[0] = []
 
     try {
+      if (options.review) {
+        const toolCallId = generateId()
+        const args = options.review
+        await this.upsertToolMessage(toolCallId, {
+          toolName: 'review',
+          args,
+          status: 'started',
+          content: `Reviewing ${args.target.label}`,
+        })
+        const executed = await executor.execute('review', args, {
+          ...toolContext,
+          toolCallId,
+          agentExecutionOptions: toolContext.agentExecutionOptions && {
+            ...toolContext.agentExecutionOptions,
+            toolIds: Object.keys(tools),
+          },
+        })
+        const result = executed.output as ReviewResult
+        await this.upsertToolMessage(toolCallId, {
+          toolName: 'review',
+          args,
+          result,
+          status: 'completed',
+          content: summarizeReviewResult(result),
+        })
+        options.signal?.throwIfAborted()
+      }
       if (options.swarm) {
         if (!tools.runAgents) throw new Error('/swarm requires the runAgents tool.')
         const toolCallId = generateId()
