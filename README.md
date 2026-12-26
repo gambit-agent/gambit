@@ -360,7 +360,9 @@ Claude Code's agent files work with these differences:
 
 ## Several jobs at once
 
-You can send something at any time and get an answer right away, whatever is going on. If Gambit is waiting for an agent, a command or a workflow when you write, the wait ends, the work goes on in the background, and Gambit reads your message. Independent work becomes its own job, and a change to a running job is passed on to the agent doing it. That agent hears it right away as well, even while it waits for a command. The same goes for commands you type with `!`.
+You can send something at any time and get an answer right away, whatever is going on. If Gambit is waiting for an agent, a command or a workflow when you write, the wait ends, the work goes on in the background, and Gambit reads your message. Independent work becomes its own job, and a change to a running job is passed on to the agent doing it. That agent hears it right away as well, even while it waits for a command. The same goes for `/goal`, `/swarm`, workflows, and commands you type with `!`.
+
+A `/command`, `!command` or `# memory` you type meanwhile is not a message for the model. It runs as its own turn as soon as the current one ends, which is soon, because what the turn was waiting for moves to the background.
 
 Long commands such as test runs, builds and servers can also start in the background. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
 

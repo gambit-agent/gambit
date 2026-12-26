@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { AppRuntime } from '../../app/bootstrap'
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { copyTextWithRendererClipboard, type ClipboardRenderer } from '../../lib/clipboard'
+import { getRunningTasks } from '../../tasks/running-tasks'
 import type { TaskRecord } from '../../tasks/task-types'
 import { canOpenSession, getDrawerRows } from '../session-navigation'
 import { getSessionRuns } from '../session-runs'
@@ -46,9 +47,11 @@ export function useTaskDrawer({
   }, [conversation.conversationId, close])
 
   const visible = isOpen || zoomId !== null
+  // A goal goes on while its agents do, also between turns. A server left running is not work on it.
+  const agentsRunning = getRunningTasks(sessionTasks, conversation.conversationId).some(({ kind }) => kind !== 'shell')
   const runs = useMemo(
-    () => visible ? getSessionRuns(conversation.messages, conversation.status === 'running') : [],
-    [visible, conversation.messages, conversation.status],
+    () => visible ? getSessionRuns(conversation.messages, conversation.status === 'running' || agentsRunning) : [],
+    [agentsRunning, visible, conversation.messages, conversation.status],
   )
   // Search and filters change what we can select, never the transcript behind the drawer.
   const allRows = useMemo(

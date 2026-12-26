@@ -15,6 +15,17 @@ test('entries with attachments are not steerable', () => {
   expect(isSteerable({ value: '   ' })).toBe(false)
 })
 
+test('commands wait for the turn to end instead of reaching the model as words', () => {
+  for (const value of ['/goal ship it', '/swarm find the bug', '!npm test', '# always use tabs', '  /model']) {
+    expect(isSteerable({ value })).toBe(false)
+  }
+  for (const value of ['use and/or here', 'what about item #3?', 'wait!', '@reviewer check it', '@src/a.ts is wrong']) {
+    expect(isSteerable({ value })).toBe(true)
+  }
+  // Nothing overtakes a command typed before it.
+  expect(countSteerableEntries([{ value: 'one' }, { value: '/goal x' }, { value: 'two' }])).toBe(1)
+})
+
 test('counting stops at the first entry that cannot be steered', () => {
   const withImage = { value: 'and this', attachments: [{ mediaType: 'image/png', data: 'x' } as never] }
 

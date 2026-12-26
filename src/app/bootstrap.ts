@@ -38,6 +38,7 @@ import {
   type ConversationSessionSummary,
 } from '../session/conversation-sessions'
 import { forkConversation as forkConversationImpl, buildConversationTree, type ForkResult } from '../session/conversation-fork'
+import { prepareSteeringInput } from './turn-input'
 import { migrateProjectGambitData } from '../session/migrate-project-data'
 import { readUserConfig } from '../session/user-config'
 import { applyTheme } from '../ui/theme'
@@ -286,6 +287,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     store: conversationStore,
     baseSystemPrompt,
     steering,
+    prepareSteering: (text) => prepareSteeringInput({ conversationStore, taskRuntime }, text),
     agentReports,
     sessionAgent,
     onTurnEnd: () => turnContext.remember(conversationStore.conversationId),

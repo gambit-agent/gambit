@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- `/commands`, `!commands` and `# memories` typed while Gambit works are run once the turn ends. They used to be sent to the model as text. Files mentioned with `@` in such messages are attached.
 - `Ctrl+C` once interrupts a turn or clears a draft again instead of closing Gambit.
 - Quitting ends right away and stops background jobs. It used to wait for them with the screen already closed.
 - Opening a second Gambit no longer cancels the first one's running tasks or shows its approval prompts.

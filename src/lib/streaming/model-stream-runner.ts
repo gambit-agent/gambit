@@ -6,12 +6,21 @@ import { consumeModelStream, type ModelStreamHandlers } from './stream-model-tur
 type NonSystemModelMessage = Exclude<ModelMessage, { role: 'system' }>
 type WarningLoggerOptions = Parameters<LogWarningsFunction>[0]
 
+/** A message ready for the model. */
+export interface SteeringText {
+  text: string
+  /** Said to the model along with it, but not by the user. */
+  context?: string
+}
+
 export interface ModelStreamSteering {
   /**
    * Text the user typed while this turn was already running, oldest first.
    * Called once per step boundary; whatever it returns is consumed.
    */
   pull: () => string[]
+  /** Turns what was typed into what is sent, for example by attaching mentioned files. */
+  prepare?: (text: string) => Promise<SteeringText>
   /**
    * Notified with the texts that were actually injected, in order, before they
    * reach the model. Used to record them in the transcript.
@@ -224,10 +233,14 @@ export async function applySteering(
     return [...messages]
   }
 
-  const texts = steering.pull()
-  if (texts.length === 0) {
+  const pulled = steering.pull()
+  if (pulled.length === 0) {
     return [...messages]
   }
+  // The input has been taken off the queue: if preparing fails, send it as typed.
+  const inputs = await Promise.all(pulled.map(async (text): Promise<SteeringText> =>
+    await steering.prepare?.(text).catch(() => undefined) ?? { text }))
+  const texts = inputs.map(({ text }) => text)
 
   try {
     await steering.onSteered?.(texts)
@@ -236,7 +249,7 @@ export async function applySteering(
     // still see input that has already been taken off the queue.
   }
 
-  return appendSteeringMessages(messages, texts)
+  return appendSteeringMessages(messages, inputs.map(({ text, context }) => (context ? `${context}\n\n${text}` : text)))
 }
 
 export function filterKnownAiSdkWarnings(warnings: readonly Warning[]): Warning[] {

@@ -286,3 +286,19 @@ test('stopping a job is not reported as news', async () => {
   await runtime.taskRuntime.stopAll()
   expect(reported()).toEqual([])
 }, 20_000)
+
+test('files and agents mentioned mid-turn work as in any other message', async () => {
+  await Bun.write(path.join(root, 'notes.txt'), 'the port is 4711')
+  await start([spawn('one'), 'ok'])
+  const first = turn('go')
+  await until(() => 'one' in jobs)
+  send('have @explorer check @notes.txt')
+  await first
+  const message = text(mainRequests[1]!.at(-1))
+  expect(message).toContain('the port is 4711')
+  expect(message).toContain('@explorer: role "explorer"')
+  // The user sees their message, not the note for the model.
+  const shown = runtime.conversationStore.getSnapshot().messages.find(({ metadata }) => metadata?.steering)!.content
+  expect(shown).toStartWith('have @explorer check @notes.txt')
+  expect(shown).not.toContain('role "explorer"')
+}, 20_000)

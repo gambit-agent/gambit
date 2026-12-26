@@ -1,5 +1,6 @@
 import type { ImageAttachment } from '../lib/image-attachments'
 import { InterruptSource } from '../lib/interrupts'
+import { routeInput } from '../repl/input-router'
 
 /**
  * A pending composer entry that may be handed to an already-running turn
@@ -15,10 +16,15 @@ export interface SteerableEntry {
 /**
  * Entries carrying image attachments are not steerable: injection appends
  * plain text to the running message array, so steering one would silently drop
- * its images. Those entries stay queued and start their own turn instead.
+ * its images. Commands are not either: the model would get `/goal …` or
+ * `!npm test` as words instead of Gambit running it. Both stay queued and run
+ * as soon as the turn ends, which is soon, because queuing them ends its waits.
  */
 export function isSteerable(entry: SteerableEntry): boolean {
-  return entry.value.trim().length > 0 && !(entry.attachments && entry.attachments.length > 0)
+  if (!entry.value.trim() || (entry.attachments && entry.attachments.length > 0)) return false
+  const routed = routeInput(entry.value)
+  // `@name` may be a file, an agent or a template, all of which become text.
+  return routed.kind === 'prompt' || routed.channel === 'template'
 }
 
 /**
