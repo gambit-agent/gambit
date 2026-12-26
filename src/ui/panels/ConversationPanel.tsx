@@ -2,20 +2,16 @@ import { MouseButton, TextAttributes, type ScrollBoxRenderable } from '@opentui/
 import { memo, useEffect, useMemo, useState, type RefObject } from 'react'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
-import { inferFiletype } from '../../lib/change-diff'
-import { isRecord } from '../../session/jsonl'
 import { Markdown } from '../Markdown'
 import { getRolePresentation, layout, theme } from '../theme'
+import { DiffPreview } from '../components/DiffView'
 import { HoverClipboardBox } from '../components/HoverClipboardBox'
 import {
   formatToolMessagePresentation,
-  parseEmbeddedDiff,
-  previewTokenFg,
+  getChangedFiles,
   toolMessageRunningFrames,
   toolMessageRunningIntervalMs,
   type ToolMessagePresentation,
-  type ToolMessagePresentationLine,
-  type DiffPreviewSegment,
 } from './tool-message-line'
 import { formatActivitySummary, formatToolTranscript, shellExitCode } from './tool-transcript'
 
@@ -111,46 +107,10 @@ export function shouldRenderMessageTimestamp(message: ConversationMessage, reaso
   return message.role !== 'user' && reasoning === null
 }
 
-function getToolDiff(message: ConversationMessage): { diff: string; filetype?: string } | null {
-  const toolName = message.metadata?.toolName
-  const args = isRecord(message.metadata?.toolArgs) ? message.metadata.toolArgs : null
-  const result = isRecord(message.metadata?.toolResult) ? message.metadata.toolResult : null
-  const embeddedDiff = parseEmbeddedDiff(message.metadata?.toolResult)
-  const diff =
-    toolName === 'patchFile' && typeof args?.patch === 'string'
-      ? args.patch
-      : embeddedDiff?.diff ?? (typeof result?.diff === 'string' ? result.diff : null)
-
-  if (!diff?.trim()) {
-    return null
-  }
-
-  const path = typeof args?.path === 'string' ? args.path : undefined
-  return { diff, filetype: inferFiletype(path) }
-}
-
-function ToolDiffView({ diff, filetype }: { diff: string; filetype?: string }) {
-  const height = Math.min(18, Math.max(6, diff.split(/\r?\n/).length + 1))
-
-  return (
-    <box marginTop={1} width="100%" height={height}>
-      <diff
-        diff={diff}
-        view="unified"
-        filetype={filetype}
-        showLineNumbers
-        wrapMode="none"
-        addedBg={theme.successBg}
-        removedBg={theme.errorBg}
-        addedSignColor={theme.diffAddedFg}
-        removedSignColor={theme.diffRemovedFg}
-        lineNumberFg={theme.diffLineNumberFg}
-        width="100%"
-        height="100%"
-      />
-    </box>
-  )
-}
+/** Changed lines shown for an edit; Ctrl+O and the diff viewer have the rest. */
+const PREVIEW_ROWS = 14
+const TRANSCRIPT_ROWS = 80
+const MORE_CHANGES_HINT = 'Ctrl+G shows all changes'
 
 function ReasoningSummary({ content, tokens, hasResponse }: { content: string; tokens?: number; hasResponse: boolean }) {
   const [expanded, setExpanded] = useState(false)
@@ -273,72 +233,6 @@ function ToolNormalDetailLine({ text }: { text: string }) {
   )
 }
 
-/**
- * Resolve a segment's foreground: syntax tokens map through the theme at
- * render time, everything else inherits the line's diff color. Kept outside
- * the component so snapshot tests can assert the split without rendering.
- */
-export function resolvePreviewSegmentFg(
-  segment: DiffPreviewSegment,
-  lineFg: string,
-): string | undefined {
-  if (!segment.tokenKind) {
-    return undefined
-  }
-  return previewTokenFg(segment.tokenKind, theme) ?? lineFg
-}
-
-function ToolDetailLine({ line }: { line: ToolMessagePresentationLine }) {
-  if (line.kind === 'normal') {
-    return (
-      <box width="100%">
-        <ToolNormalDetailLine text={line.text} />
-      </box>
-    )
-  }
-
-  const isAdded = line.kind === 'added'
-  const isRemoved = line.kind === 'removed'
-  const backgroundColor = isAdded ? theme.successBg : isRemoved ? theme.errorBg : undefined
-  const color = isAdded ? theme.diffAddedFg : isRemoved ? theme.diffRemovedFg : theme.statusFg
-
-  // Segmented rows render the line-number/marker prefix in diff fg and tint
-  // only code tokens; marker-only tint (no segments) keeps today's look.
-  const segments = line.segments
-  if (!segments || segments.length === 0) {
-    return (
-      <box width="100%" backgroundColor={backgroundColor}>
-        <text
-          selectable
-          fg={color}
-          attributes={line.kind === 'context' ? TextAttributes.DIM : undefined}
-        >
-          {line.text}
-        </text>
-      </box>
-    )
-  }
-
-  return (
-    <box width="100%" backgroundColor={backgroundColor}>
-      <text
-        selectable
-        fg={color}
-        attributes={line.kind === 'context' ? TextAttributes.DIM : undefined}
-      >
-        {segments.map((segment, index) => {
-          const fg = resolvePreviewSegmentFg(segment, color)
-          return fg ? (
-            <span key={index} fg={fg}>{segment.text}</span>
-          ) : (
-            <span key={index}>{segment.text}</span>
-          )
-        })}
-      </text>
-    </box>
-  )
-}
-
 interface ConversationMessageItemProps {
   message: ConversationMessage
   isLightTheme: boolean
@@ -358,7 +252,7 @@ function canGroupTool(message: ConversationMessage): boolean {
     return false
   }
   // Keep inline change previews visible.
-  return getToolMessagePresentation(message).detailLines.every((line) => line.kind === 'normal')
+  return !getToolMessagePresentation(message).files
 }
 
 /**
@@ -418,7 +312,7 @@ function ExpandedTool({ message, indicator }: { message: ConversationMessage; in
   const { heading, output } = formatToolTranscript(message)
   const status = message.metadata?.toolStatus
   const artifactPath = message.metadata?.toolArtifactPath
-  const diff = status === 'completed' ? getToolDiff(message) : null
+  const files = getChangedFiles(message)
   const exitCode = shellExitCode(message)
   const problem = exitCode ? `Exit ${exitCode}` : status === 'failed' ? 'Failed' : status === 'cancelled' ? 'Cancelled' : null
 
@@ -442,7 +336,11 @@ function ExpandedTool({ message, indicator }: { message: ConversationMessage; in
           {artifactPath ? <text selectable fg={theme.mutedFg}>{`Full output · ${artifactPath}`}</text> : null}
         </box>
       ) : null}
-      {diff ? <ToolDiffView diff={diff.diff} filetype={diff.filetype} /> : null}
+      {files.length > 0 ? (
+        <box marginTop={1} width="100%">
+          <DiffPreview files={files} maxRows={TRANSCRIPT_ROWS} context={3} hint={MORE_CHANGES_HINT} />
+        </box>
+      ) : null}
     </box>
   )
 }
@@ -517,8 +415,11 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
           />
         </box>
         {toolPresentation.detailLines.map((line, index) => (
-          <ToolDetailLine key={`${line.kind}-${index}-${line.text}`} line={line} />
+          <ToolNormalDetailLine key={`${index}-${line.text}`} text={line.text} />
         ))}
+        {toolPresentation.files ? (
+          <DiffPreview files={toolPresentation.files} maxRows={PREVIEW_ROWS} hint={MORE_CHANGES_HINT} />
+        ) : null}
       </box>
     )
   }

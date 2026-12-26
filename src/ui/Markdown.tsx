@@ -1,16 +1,21 @@
-import { useMemo, useSyncExternalStore } from 'react'
+import { createContext, useContext, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { TextAttributes, type CliRenderer } from '@opentui/core'
 import { useRenderer } from '@opentui/react'
 import { marked, type Token, type Tokens } from 'marked'
 
+import { copyTextWithRendererClipboard } from '../lib/clipboard'
 import {
   buildBorderLine,
   buildRowLines,
-  layoutMarkdownTable,
+  type CellLine,
+  type CellRun,
   type ColumnAlign,
+  layoutMarkdownTable,
+  type RunStyle,
 } from './markdown-table'
 import { isMermaidLanguage, renderMermaid } from './mermaid'
+import { getSyntaxColor, splitTokenLines, type SyntaxToken, tokenizeCode } from './syntax'
 import { layout, theme } from './theme'
 
 marked.use({
@@ -23,9 +28,9 @@ interface MarkdownProps {
   textColor?: string
   strongColor?: string
   /**
-   * Columns available to block content. Defaults to the terminal width less
-   * the conversation's own padding; diagrams need it to decide whether they
-   * fit or must fall back to source.
+   * Columns available to block content. Defaults to the width of the
+   * conversation less its padding; diagrams and tables need it to decide
+   * whether they fit.
    */
   availableWidth?: number
 }
@@ -39,6 +44,9 @@ interface RenderOptions {
 const HORIZONTAL_RULE = '─'.repeat(40)
 /** Screen padding plus message padding on both sides of a rendered block. */
 const CONVERSATION_CHROME_WIDTH = (layout.screenPadding + layout.messagePaddingX) * 2
+
+/** Width of the conversation when something is shown next to it. */
+export const ConversationWidthContext = createContext<number | null>(null)
 
 // A transcript can mount hundreds of Markdown blocks. Share the renderer
 // listener, and only invalidate their layouts when the width changes.
@@ -70,20 +78,10 @@ function useMarkdownWidth(availableWidth?: number): number {
     source = createWidthSource(renderer)
     widthSources.set(renderer, source)
   }
-  const terminalWidth = useSyncExternalStore(
-    availableWidth === undefined ? source.subscribe : skipSubscription,
-    source.getSnapshot,
-  )
-  return Math.max(0, availableWidth ?? terminalWidth - CONVERSATION_CHROME_WIDTH)
-}
-
-const headingSizeToAttributes: Record<number, number> = {
-  1: TextAttributes.BOLD,
-  2: TextAttributes.BOLD,
-  3: TextAttributes.BOLD,
-  4: TextAttributes.BOLD,
-  5: TextAttributes.BOLD,
-  6: TextAttributes.BOLD,
+  const conversationWidth = useContext(ConversationWidthContext)
+  const isGiven = availableWidth !== undefined || conversationWidth !== null
+  const terminalWidth = useSyncExternalStore(isGiven ? skipSubscription : source.subscribe, source.getSnapshot)
+  return Math.max(0, availableWidth ?? (conversationWidth ?? terminalWidth) - CONVERSATION_CHROME_WIDTH)
 }
 
 type InlineNode = ReactNode
@@ -161,15 +159,14 @@ function renderInline(tokens: Token[] | undefined, keyPrefix: string, options: R
       case 'link': {
         const children = token.tokens?.length ? renderInline(token.tokens, key, options) : renderPlainText(token.text)
         nodes.push(
-          <span key={key} fg={theme.linkFg} attributes={TextAttributes.UNDERLINE}>
-            {children}
-          </span>,
+          <a key={key} href={token.href}>
+            <span fg={theme.linkFg} attributes={TextAttributes.UNDERLINE}>{children}</span>
+          </a>,
         )
-        if (token.href) {
+        // Not every terminal can open a link, so the address stays readable.
+        if (token.href && !isSameAddress(token.text, token.href)) {
           nodes.push(
-            <span key={`${key}-href`} fg={theme.linkSecondaryFg} attributes={TextAttributes.DIM}>
-              {` <${token.href}>`}
-            </span>,
+            <span key={`${key}-href`} fg={theme.linkSecondaryFg}>{` <${token.href}>`}</span>,
           )
         }
         break
@@ -195,78 +192,150 @@ function renderInline(tokens: Token[] | undefined, keyPrefix: string, options: R
   return nodes
 }
 
+function isSameAddress(label: string, href: string): boolean {
+  const normalize = (value: string) => value.replace(/^(?:https?:\/\/|mailto:)/, '').replace(/\/$/, '')
+  return normalize(label) === normalize(href)
+}
+
 function toColumnAlign(value: string | null | undefined): ColumnAlign {
   return value === 'center' || value === 'right' ? value : 'left'
 }
 
-/**
- * Flatten a table cell's inline tokens to plain text. The token's own `text`
- * still carries markdown syntax, so a cell holding `` `~/.gambit/` `` would
- * otherwise render with its backticks visible.
- */
-function cellPlainText(cell: Tokens.TableCell): string {
-  const collect = (tokens: Token[] | undefined): string => {
-    if (!tokens?.length) {
-      return ''
-    }
-    return tokens
-      .map((token) => {
-        if (token.type === 'br') {
-          return ' '
-        }
-        if ('tokens' in token && token.tokens?.length) {
-          return collect(token.tokens as Token[])
-        }
-        return (token as { text?: string }).text ?? token.raw ?? ''
-      })
-      .join('')
-  }
+const RUN_STYLES: Readonly<Record<string, RunStyle>> = { strong: 'strong', em: 'em', codespan: 'code', link: 'link', del: 'del' }
 
-  const flattened = collect(cell.tokens as Token[] | undefined)
-  return (flattened || cell.text).replace(/\s+/gu, ' ').trim()
+/** A cell's text in pieces of one style each. A style within another one replaces it. */
+function toCellRuns(tokens: readonly Token[] | undefined, inherited: Omit<CellRun, 'text'> = {}): CellRun[] {
+  return (tokens ?? []).flatMap((token): CellRun[] => {
+    if (token.type === 'br') return [{ text: ' ' }]
+    const style = RUN_STYLES[token.type]
+    const run = style ? { style, href: token.type === 'link' ? (token as Tokens.Link).href : inherited.href } : inherited
+    if ('tokens' in token && token.tokens?.length) return toCellRuns(token.tokens, run)
+    return [{ ...run, text: (token as { text?: string }).text ?? token.raw ?? '' }]
+  })
 }
 
-/**
- * Draw a GFM table with the same `<box>`/`<text>` primitives as every other
- * block. Cells are rendered as plain text: wrapping styled inline spans across
- * lines is not worth the complexity here, and the header carries the emphasis.
- */
+function renderRuns(line: CellLine, keyPrefix: string, options: RenderOptions, isHeader: boolean): InlineNode[] {
+  return line.map(({ text, style, href }, index) => {
+    const key = `${keyPrefix}-${index}`
+    if (style === 'code') return <span key={key} fg={theme.codeInlineFg} bg={theme.codeInlineBg}>{text}</span>
+    if (style === 'link') {
+      const label = <span key={key} fg={theme.linkFg} attributes={TextAttributes.UNDERLINE}>{text}</span>
+      return href ? <a key={key} href={href}>{label}</a> : label
+    }
+    const attributes = style === 'em' ? TextAttributes.ITALIC : style === 'del' ? TextAttributes.STRIKETHROUGH : undefined
+    const isStrong = style === 'strong' || isHeader
+    return (
+      <span
+        key={key}
+        fg={isHeader ? theme.headingFg : style === 'strong' ? options.strongColor : theme.tableFg}
+        attributes={isStrong ? TextAttributes.BOLD : attributes}
+      >
+        {text}
+      </span>
+    )
+  })
+}
+
 function renderTable(token: Tokens.Table, key: string, options: RenderOptions): ReactNode {
-  const header = token.header.map(cellPlainText)
-  const rows = token.rows.map((row) => row.map(cellPlainText))
-  const aligns = token.align.map(toColumnAlign)
+  const header = token.header.map((cell) => toCellRuns(cell.tokens))
+  const rows = token.rows.map((row) => row.map((cell) => toCellRuns(cell.tokens)))
+  const table = layoutMarkdownTable(header, rows, token.align.map(toColumnAlign), options.availableWidth)
+  if (!table) return renderTableAsList(header, rows, key, options)
 
-  const layout = layoutMarkdownTable(header, rows, aligns, options.availableWidth)
-  const { columnWidths, aligns: resolvedAligns } = layout
-
-  const line = (content: string, lineKey: string, bold = false): ReactNode => (
-    <text
-      selectable
-      key={lineKey}
-      content={content}
-      fg={bold ? theme.headingFg : theme.tableFg}
-      attributes={bold ? TextAttributes.BOLD : undefined}
-    />
+  const { columnWidths, aligns } = table
+  const border = (kind: Parameters<typeof buildBorderLine>[1], lineKey: string): ReactNode => (
+    <text key={lineKey} wrapMode="none" fg={theme.codeBlockBorder} content={buildBorderLine(columnWidths, kind)} />
   )
-
-  const elements: ReactNode[] = [line(buildBorderLine(columnWidths, 'top'), `${key}-top`)]
-
-  buildRowLines(layout.header, columnWidths, resolvedAligns).forEach((rowLine, index) => {
-    elements.push(line(rowLine, `${key}-header-${index}`, true))
-  })
-  elements.push(line(buildBorderLine(columnWidths, 'middle'), `${key}-header-rule`))
-
-  layout.rows.forEach((row, rowIndex) => {
-    buildRowLines(row, columnWidths, resolvedAligns).forEach((rowLine, index) => {
-      elements.push(line(rowLine, `${key}-row-${rowIndex}-${index}`))
-    })
-  })
-
-  elements.push(line(buildBorderLine(columnWidths, 'bottom'), `${key}-bottom`))
+  const drawRow = (cells: ReadonlyArray<readonly CellLine[]>, rowKey: string, isHeader = false): ReactNode[] =>
+    buildRowLines(cells, columnWidths, aligns).map((line, lineIndex) => (
+      <text selectable wrapMode="none" key={`${rowKey}-${lineIndex}`}>
+        {line.map((cell, index) => [
+          <span key={`edge-${index}`} fg={theme.codeBlockBorder}>│</span>,
+          ...renderRuns(cell, `cell-${index}`, options, isHeader),
+        ])}
+        <span fg={theme.codeBlockBorder}>│</span>
+      </text>
+    ))
+  // Rows of several lines run into each other without a rule between them.
+  const needsRules = table.rows.some((row) => row.some((lines) => lines.length > 1))
 
   return (
     <box key={key} flexDirection="column" gap={0}>
-      {elements}
+      {border('top', 'top')}
+      {drawRow(table.header, 'header', true)}
+      {border('middle', 'header-rule')}
+      {table.rows.flatMap((row, index) => [
+        ...(needsRules && index > 0 ? [border('middle', `rule-${index}`)] : []),
+        ...drawRow(row, `row-${index}`),
+      ])}
+      {border('bottom', 'bottom')}
+    </box>
+  )
+}
+
+/** For tables with more columns than fit: one block per row. */
+function renderTableAsList(
+  header: readonly CellRun[][],
+  rows: ReadonlyArray<readonly CellRun[][]>,
+  key: string,
+  options: RenderOptions,
+): ReactNode {
+  return (
+    <box key={key} flexDirection="column" border={['left']} borderColor={theme.codeBlockBorder} paddingLeft={1} gap={1}>
+      {rows.map((row, rowIndex) => (
+        <box key={rowIndex} flexDirection="column">
+          {row.map((cell, index) => (
+            <text selectable key={index}>
+              <span fg={theme.mutedFg}>{`${header[index]?.map(({ text }) => text).join('') || `Column ${index + 1}`}: `}</span>
+              {renderRuns(cell, `cell-${index}`, options, false)}
+            </text>
+          ))}
+        </box>
+      ))}
+    </box>
+  )
+}
+
+/** Lines of a diff in a code block, coloured by what they do. */
+function getDiffLineColor(line: string): string | undefined {
+  if (/^(?:\+\+\+|---|diff |index )/.test(line)) return theme.headingFg
+  if (line.startsWith('@@')) return theme.infoFg
+  return line.startsWith('+') ? theme.diffAddedFg : line.startsWith('-') ? theme.diffRemovedFg : undefined
+}
+
+function CodeBlock({ code, language }: { code: string; language: string }) {
+  const renderer = useRenderer()
+  const [copied, setCopied] = useState(false)
+  const isDiff = /^(?:diff|patch)$/i.test(language)
+  const lines = useMemo(
+    (): SyntaxToken[][] => splitTokenLines(tokenizeCode(code, isDiff ? undefined : language)),
+    [code, isDiff, language],
+  )
+  const copy = () => {
+    void copyTextWithRendererClipboard(renderer, code).then(() => setCopied(true), () => undefined)
+  }
+  return (
+    <box
+      flexDirection="column"
+      border={['left']}
+      borderColor={theme.codeBlockBorder}
+      paddingX={1}
+      backgroundColor={theme.codeBlockBg}
+    >
+      <box flexDirection="row" justifyContent="space-between" gap={2}>
+        <text selectable={false} fg={theme.mutedFg} content={language || 'text'} />
+        <box onMouseDown={copy}>
+          <text selectable={false} fg={copied ? theme.successFg : theme.mutedFg} content={copied ? 'copied' : 'copy'} />
+        </box>
+      </box>
+      {lines.map((line, index) => {
+        const text = line.map((token) => token.text).join('')
+        return (
+          <text selectable key={index} fg={(isDiff && getDiffLineColor(text)) || theme.codeBlockFg}>
+            {text ? line.map((token, at) => <span key={at} fg={getSyntaxColor(token.kind, theme)}>{token.text}</span>) : ' '}
+          </text>
+        )
+      })}
     </box>
   )
 }
@@ -282,6 +351,8 @@ function renderListItem(
   const nestedTokens: Token[] = []
 
   for (const child of item.tokens) {
+    // Drawn as the bullet.
+    if (child.type === 'checkbox') continue
     if (!inlineTokens && (child.type === 'text' || child.type === 'paragraph')) {
       inlineTokens = child.type === 'paragraph' ? child.tokens : child.tokens ?? [child]
       continue
@@ -292,7 +363,7 @@ function renderListItem(
   const inlineContent = inlineTokens?.length ? renderInline(inlineTokens, `${key}-inline`, options) : []
   const nestedContent = nestedTokens.length ? (
     <box flexDirection="column" gap={layout.markdownBlockGap}>
-      {renderBlocks(nestedTokens, `${key}-nested`, depth + 1, options)}
+      {renderBlocks(nestedTokens, `${key}-nested`, depth + 1, { ...options, availableWidth: options.availableWidth - 4 })}
     </box>
   ) : null
 
@@ -335,9 +406,14 @@ function renderBlocks(
         break
       }
       case 'heading': {
-        const attributes = headingSizeToAttributes[token.depth] ?? TextAttributes.BOLD
+        const isTitle = token.depth <= 2
         elements.push(
-          <text selectable key={key} attributes={attributes} fg={theme.headingFg}>
+          <text
+            selectable
+            key={key}
+            attributes={TextAttributes.BOLD | (token.depth === 1 ? TextAttributes.UNDERLINE : 0)}
+            fg={isTitle ? theme.responseStrongFg : theme.headingFg}
+          >
             {renderInline(token.tokens, key, options)}
           </text>,
         )
@@ -376,28 +452,7 @@ function renderBlocks(
           }
         }
 
-        const lines = token.text.replace(/\n$/u, '').split('\n')
-        elements.push(
-          <box
-            key={key}
-            flexDirection="column"
-            gap={0}
-            style={{
-              border: ['left'],
-              borderColor: theme.codeBlockBorder,
-              paddingLeft: 1,
-              paddingRight: 1,
-              backgroundColor: theme.codeBlockBg,
-            }}
-          >
-            {token.lang ? (
-              <text selectable fg={theme.codeBlockAccent} attributes={TextAttributes.BOLD} content={`// ${token.lang}`} />
-            ) : null}
-            {lines.map((line: string, lineIndex: number) => (
-              <text selectable key={`${key}-line-${lineIndex}`} content={line.length > 0 ? line : ' '} fg={theme.codeBlockFg} />
-            ))}
-          </box>,
-        )
+        elements.push(<CodeBlock key={key} code={token.text.replace(/\n$/u, '')} language={token.lang?.split(/\s/)[0] ?? ''} />)
         break
       }
       case 'blockquote': {
@@ -414,7 +469,7 @@ function renderBlocks(
               backgroundColor: theme.blockquoteBg,
             }}
           >
-            {renderBlocks(blockquoteToken.tokens, `${key}-quote`, depth + 1, options)}
+            {renderBlocks(blockquoteToken.tokens, `${key}-quote`, depth + 1, { ...options, availableWidth: options.availableWidth - 3 })}
           </box>,
         )
         break
@@ -423,7 +478,7 @@ function renderBlocks(
         const listToken = token as Tokens.List
         const start = listToken.start === '' ? 1 : Number(listToken.start || 1)
         const symbols = listToken.items.map((item: Tokens.ListItem, itemIndex: number) =>
-          item.task ? (item.checked ? '[x]' : '[ ]') : listToken.ordered ? `${start + itemIndex}.` : '•',
+          item.task ? (item.checked ? '✓' : '○') : listToken.ordered ? `${start + itemIndex}.` : '•',
         )
 
         elements.push(

@@ -55,7 +55,7 @@ test('an unsupported diagram type falls back to its source', async () => {
 
   // Nothing the model wrote may be lost to a rendering limit.
   expect(frame).toContain('pie title Tools')
-  expect(frame).toContain('// mermaid')
+  expect(frame).toContain('mermaid')
 })
 
 test('a diagram too wide to scale falls back to its source', async () => {
@@ -68,7 +68,7 @@ test('a non-mermaid code block is untouched', async () => {
   const frame = await renderMarkdown(['```ts', 'const value = 1', '```'].join('\n'), 60)
 
   expect(frame).toContain('const value = 1')
-  expect(frame).toContain('// ts')
+  expect(frame).toMatch(/ts +copy/)
 })
 
 test('a table is drawn as a grid that fits the available width', async () => {
@@ -102,4 +102,22 @@ test('a table nested in a list item is still drawn as a grid', async () => {
   expect(frame).toContain('Alice')
   // The raw delimiter row must never survive into the output.
   expect(frame).not.toContain('|---|')
+})
+
+test('a task list has one box per item and no gaps', async () => {
+  const frame = await renderMarkdown('- [x] First\n- [ ] Second', 30)
+  expect(frame.trimEnd().split('\n').map((line) => line.trimEnd())).toEqual(['✓ First', '○ Second'])
+})
+
+test('a table with too many columns for the width becomes a list', async () => {
+  const row = ['alpha beta', 'gamma delta', 'epsilon zeta', 'eta theta'].join(' | ')
+  const frame = await renderMarkdown(`| A | B | C | D |\n|--|--|--|--|\n| ${row} |`, 30)
+  expect(frame).toContain('A: alpha beta')
+  expect(frame).toContain('D: eta theta')
+  expect(frame).not.toContain('┌')
+})
+
+test('the address of a link is not repeated when it is the text', async () => {
+  const frame = await renderMarkdown('https://bun.sh and [docs](https://bun.sh/docs)', 70)
+  expect(frame.trim()).toBe('https://bun.sh and docs <https://bun.sh/docs>')
 })

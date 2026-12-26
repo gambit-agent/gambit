@@ -93,8 +93,8 @@ const gambitDark: Theme = {
   toolFg: '#FFB6C1',
   systemBg: '#1a2236',
   systemFg: '#b2c3f0',
-  statusFg: '#4D4E4E',
-  mutedFg: '#7A7B7B',
+  statusFg: '#707272',
+  mutedFg: '#919393',
   inputBg: '#0f1726',
   inputBorder: '#808080',
   inputFocusedBg: '#141414',
@@ -112,7 +112,7 @@ const gambitDark: Theme = {
   diffLineNumberFg: '#8b949e',
   selectedBg: '#241E22',
   selectedFg: '#FFB6C1',
-  descriptionFg: '#4D4E4E',
+  descriptionFg: '#707272',
   codeInlineBg: '#26313A',
   codeInlineFg: '#F4D3DD',
   codeBlockBg: '#171B22',
@@ -923,6 +923,14 @@ export function useTheme(): {
     applyTheme,
     toggleTheme,
   }
+}
+
+/** `from` with a share of `to`, both as `#rrggbb`. */
+export function mixColors(from: string, to: string, share: number): string {
+  const channel = (color: string, at: number) => Number.parseInt(color.slice(at, at + 2), 16)
+  return `#${[1, 3, 5]
+    .map((at) => Math.round(channel(from, at) + (channel(to, at) - channel(from, at)) * share).toString(16).padStart(2, '0'))
+    .join('')}`
 }
 
 export const layout = {

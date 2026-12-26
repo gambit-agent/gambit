@@ -1,24 +1,31 @@
 /**
- * Layout for GFM tables, computed from marked's table token.
+ * Layout for GFM tables. OpenTUI's own table has been reported rendering as raw
+ * pipe text on real terminals, so tables are laid out here and drawn with the
+ * same text as everything else.
  *
- * Tables used to be handed to OpenTUI's `<markdown>` renderable, which draws
- * them correctly here but has been reported rendering as raw pipe text on real
- * terminals. Everything else in the markdown renderer is plain `<box>`/`<text>`
- * and has never shown that failure, so tables are laid out here and drawn with
- * the same primitives.
- *
- * This module is pure string work: no rendering, so the column fitting and
- * wrapping can be tested directly.
+ * This is pure text work, measured in terminal cells: an emoji or a Chinese
+ * character takes two.
  */
 
 export type ColumnAlign = 'left' | 'center' | 'right'
+export type RunStyle = 'strong' | 'em' | 'code' | 'link' | 'del'
+
+/** A piece of a cell in one style. */
+export interface CellRun {
+  text: string
+  style?: RunStyle
+  href?: string
+}
+
+/** Runs that share a line. */
+export type CellLine = CellRun[]
 
 export interface MarkdownTableLayout {
   columnWidths: number[]
-  /** Header cell text, wrapped to its column. */
-  header: string[][]
-  /** Body rows, each an array of wrapped cell lines per column. */
-  rows: string[][][]
+  /** Lines of each header cell. */
+  header: CellLine[][]
+  /** Lines of each cell of each row. */
+  rows: CellLine[][][]
   aligns: ColumnAlign[]
 }
 
@@ -27,48 +34,84 @@ const CELL_PADDING = 1
 /** Columns never shrink below this until every column is already at it. */
 const PREFERRED_MIN_COLUMN = 3
 const ABSOLUTE_MIN_COLUMN = 1
+/** Narrower columns than this break most words, which reads worse than a list. */
+const READABLE_COLUMN = 8
 
-/** Wrap on whitespace, breaking mid-word only when a word cannot fit alone. */
-export function wrapCellText(text: string, width: number): string[] {
-  if (width <= 0) {
-    return ['']
-  }
+export function measureText(text: string): number {
+  return Bun.stringWidth(text)
+}
 
-  const words = text.split(/\s+/u).filter((word) => word.length > 0)
-  if (words.length === 0) {
-    return ['']
-  }
+function measureRuns(runs: readonly CellRun[]): number {
+  return runs.reduce((sum, { text }) => sum + measureText(text), 0)
+}
 
-  const lines: string[] = []
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+/** Cut a word into pieces of at most `width` cells. */
+function breakWord(word: string, width: number): string[] {
+  const pieces: string[] = []
   let current = ''
-
-  const pushLongWord = (word: string): string => {
-    let rest = word
-    while (rest.length > width) {
-      lines.push(rest.slice(0, width))
-      rest = rest.slice(width)
+  let used = 0
+  for (const { segment } of graphemes.segment(word)) {
+    const size = measureText(segment)
+    if (current && used + size > width) {
+      pieces.push(current)
+      current = ''
+      used = 0
     }
-    return rest
+    current += segment
+    used += size
+  }
+  return current ? [...pieces, current] : pieces
+}
+
+/** Wrap on whitespace, breaking a word only when it cannot fit on a line of its own. */
+export function wrapCell(runs: readonly CellRun[], width: number): CellLine[] {
+  const lines: CellLine[] = [[]]
+  let used = 0
+  let needsSpace = false
+  const append = (text: string, run: CellRun) => {
+    const line = lines.at(-1)!
+    const last = line.at(-1)
+    if (last && last.style === run.style && last.href === run.href) last.text += text
+    else line.push({ ...run, text })
+    used += measureText(text)
+  }
+  const startLine = () => {
+    lines.push([])
+    used = 0
   }
 
-  for (const word of words) {
-    if (!current) {
-      current = word.length <= width ? word : pushLongWord(word)
-      continue
+  // A word can span runs, such as `**bold**,`.
+  let word: CellRun[] = []
+  const placeWord = () => {
+    if (word.length === 0) return
+    const size = measureRuns(word)
+    if (needsSpace && used > 0) {
+      if (used + 1 + size <= width) append(' ', word[0]!.style === lines.at(-1)?.at(-1)?.style ? word[0]! : { text: '' })
+      else startLine()
     }
-    if (current.length + 1 + word.length <= width) {
-      current = `${current} ${word}`
-      continue
+    for (const run of word) {
+      const pieces = size <= width ? [run.text] : breakWord(run.text, Math.max(1, width))
+      for (const piece of pieces) {
+        if (used > 0 && used + measureText(piece) > width) startLine()
+        append(piece, run)
+      }
     }
-    lines.push(current)
-    current = word.length <= width ? word : pushLongWord(word)
+    word = []
+    needsSpace = false
   }
-
-  if (current) {
-    lines.push(current)
+  for (const run of runs) {
+    for (const part of run.text.split(/(\s+)/u)) {
+      if (!part) continue
+      if (/^\s/u.test(part)) {
+        placeWord()
+        needsSpace = true
+      } else word.push({ ...run, text: part })
+    }
   }
-
-  return lines.length > 0 ? lines : ['']
+  placeWord()
+  return lines
 }
 
 /**
@@ -77,87 +120,50 @@ export function wrapCellText(text: string, width: number): string[] {
  */
 export function fitColumnWidths(natural: readonly number[], contentWidth: number): number[] {
   const widths = natural.map((width) => Math.max(width, ABSOLUTE_MIN_COLUMN))
-  if (widths.length === 0) {
-    return widths
-  }
-
   const shrinkTo = (floor: number): void => {
     let total = widths.reduce((sum, width) => sum + width, 0)
     while (total > contentWidth) {
-      let widest = 0
-      for (let index = 1; index < widths.length; index += 1) {
-        if ((widths[index] ?? 0) > (widths[widest] ?? 0)) {
-          widest = index
-        }
-      }
-      const current = widths[widest] ?? 0
-      if (current <= floor) {
-        return
-      }
-      widths[widest] = current - 1
+      const widest = widths.indexOf(Math.max(...widths))
+      if (widest === -1 || widths[widest]! <= floor) return
+      widths[widest]! -= 1
       total -= 1
     }
   }
-
   shrinkTo(PREFERRED_MIN_COLUMN)
-  // Still too wide with every column at the preferred floor: keep going. A
-  // cramped table is better than one that overflows the terminal.
+  // A cramped table is better than one that overflows the terminal.
   shrinkTo(ABSOLUTE_MIN_COLUMN)
-
   return widths
 }
 
+/** Null when the table has too many columns for the width: show it as a list then. */
 export function layoutMarkdownTable(
-  header: readonly string[],
-  rows: ReadonlyArray<readonly string[]>,
+  header: ReadonlyArray<readonly CellRun[]>,
+  rows: ReadonlyArray<ReadonlyArray<readonly CellRun[]>>,
   aligns: ReadonlyArray<ColumnAlign>,
   availableWidth: number,
-): MarkdownTableLayout {
-  const columnCount = Math.max(
-    header.length,
-    ...rows.map((row) => row.length),
-    1,
-  )
-
-  const cellAt = (row: readonly string[], index: number): string => row[index] ?? ''
-
-  const natural: number[] = []
-  for (let index = 0; index < columnCount; index += 1) {
-    let widest = cellAt(header, index).length
-    for (const row of rows) {
-      widest = Math.max(widest, cellAt(row, index).length)
-    }
-    natural.push(Math.max(widest, ABSOLUTE_MIN_COLUMN))
-  }
-
+): MarkdownTableLayout | null {
+  const columns = Array.from({ length: Math.max(header.length, ...rows.map((row) => row.length), 1) }, (_, index) => index)
+  const natural = columns.map((index) =>
+    Math.max(ABSOLUTE_MIN_COLUMN, ...[header, ...rows].map((row) => measureRuns(row[index] ?? []))))
   // Borders take one column per separator plus the two outer edges.
-  const chrome = columnCount + 1 + columnCount * CELL_PADDING * 2
-  const contentWidth = Math.max(columnCount * ABSOLUTE_MIN_COLUMN, availableWidth - chrome)
-  const columnWidths = fitColumnWidths(natural, contentWidth)
+  const chrome = columns.length + 1 + columns.length * CELL_PADDING * 2
+  const columnWidths = fitColumnWidths(natural, Math.max(columns.length * ABSOLUTE_MIN_COLUMN, availableWidth - chrome))
+  if (columnWidths.some((width, index) => width < Math.min(natural[index]!, READABLE_COLUMN))) return null
 
+  const wrapRow = (row: ReadonlyArray<readonly CellRun[]>) => columnWidths.map((width, index) => wrapCell(row[index] ?? [], width))
   return {
     columnWidths,
-    header: columnWidths.map((width, index) => wrapCellText(cellAt(header, index), width)),
-    rows: rows.map((row) => columnWidths.map((width, index) => wrapCellText(cellAt(row, index), width))),
-    aligns: columnWidths.map((_, index) => aligns[index] ?? 'left'),
+    header: wrapRow(header),
+    rows: rows.map(wrapRow),
+    aligns: columns.map((index) => aligns[index] ?? 'left'),
   }
 }
 
-/** Pad a single wrapped line out to its column width, honouring alignment. */
-export function padCellLine(text: string, width: number, align: ColumnAlign): string {
-  const clipped = text.length > width ? text.slice(0, width) : text
-  const slack = width - clipped.length
-  if (slack <= 0) {
-    return clipped
-  }
-  if (align === 'right') {
-    return `${' '.repeat(slack)}${clipped}`
-  }
-  if (align === 'center') {
-    const left = Math.floor(slack / 2)
-    return `${' '.repeat(left)}${clipped}${' '.repeat(slack - left)}`
-  }
-  return `${clipped}${' '.repeat(slack)}`
+/** Pad a line out to its column width, honouring alignment. */
+export function padCellLine(line: CellLine, width: number, align: ColumnAlign): CellLine {
+  const slack = Math.max(0, width - measureRuns(line))
+  const left = align === 'right' ? slack : align === 'center' ? Math.floor(slack / 2) : 0
+  return [{ text: ' '.repeat(left) }, ...line, { text: ' '.repeat(slack - left) }].filter(({ text }) => text)
 }
 
 export type BorderKind = 'top' | 'middle' | 'bottom'
@@ -170,31 +176,19 @@ const BORDER_GLYPHS: Record<BorderKind, { left: string; join: string; right: str
 
 export function buildBorderLine(columnWidths: readonly number[], kind: BorderKind): string {
   const { left, join, right } = BORDER_GLYPHS[kind]
-  const segments = columnWidths.map((width) => '─'.repeat(width + CELL_PADDING * 2))
-  return `${left}${segments.join(join)}${right}`
+  return `${left}${columnWidths.map((width) => '─'.repeat(width + CELL_PADDING * 2)).join(join)}${right}`
 }
 
-/**
- * One printable row of the table: the wrapped cell lines padded, aligned and
- * separated by vertical rules. A row taller than one line repeats for each.
- */
+/** One row of the table as padded cells, line by line. */
 export function buildRowLines(
-  cells: ReadonlyArray<readonly string[]>,
+  cells: ReadonlyArray<readonly CellLine[]>,
   columnWidths: readonly number[],
   aligns: ReadonlyArray<ColumnAlign>,
-): string[] {
+): CellLine[][] {
   const height = Math.max(1, ...cells.map((lines) => lines.length))
-  const padding = ' '.repeat(CELL_PADDING)
-
-  const lines: string[] = []
-  for (let line = 0; line < height; line += 1) {
-    const rendered = columnWidths.map((width, index) => {
-      const text = cells[index]?.[line] ?? ''
-      return `${padding}${padCellLine(text, width, aligns[index] ?? 'left')}${padding}`
-    })
-    lines.push(`│${rendered.join('│')}│`)
-  }
-  return lines
+  const padding = { text: ' '.repeat(CELL_PADDING) }
+  return Array.from({ length: height }, (_, line) => columnWidths.map((width, index) =>
+    [padding, ...padCellLine(cells[index]?.[line] ?? [], width, aligns[index] ?? 'left'), padding]))
 }
 
 /** Total rendered width, including borders and padding. */
