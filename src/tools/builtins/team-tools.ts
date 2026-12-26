@@ -25,7 +25,7 @@ function getTeams(context: ToolExecutionContext): TeamRunner {
 export function createTeamTools(customAgents: readonly CustomAgentDefinition[] = []): AnyToolDefinition[] {
   const startTeamSchema = z.object({
     name: z.string().trim().min(1).max(40).describe('Short name for the team.'),
-    goal: z.string().trim().min(1).describe('What the team is to achieve together, with the facts and decisions everyone needs. They do not see the conversation.'),
+    goal: z.string().trim().min(1).describe('What the team is to achieve together, with the facts and decisions everyone needs. Put in it what you have already found out, so members do not look for it again: they do not see the conversation and start cold.'),
     members: z.array(createTeamMemberSchema(customAgents.map(({ id }) => id))).min(2).max(8).describe('Three to five are usually best. Each costs as much as an agent of its own.'),
     tasks: z.array(newTeamTaskSchema.extend({
       dependsOn: z.array(z.number().int().min(1)).optional().describe('Tasks that have to be completed first, by their place in this list, starting at 1. Only earlier ones.'),
@@ -41,6 +41,7 @@ export function createTeamTools(customAgents: readonly CustomAgentDefinition[] =
       'Use it when the parts depend on each other or profit from discussion: a feature across layers with an interface to agree on, competing explanations of a bug, a review from several sides.',
       'For independent work runAgents is cheaper, and for work that has to happen in order do it yourself.',
       'Give each member its own files. It returns at once: go on with something else or end your turn. Members can write to you, and you get one report with all results when they are done.',
+      'Members start cold and do not see the conversation: put what you have already found out into the goal, so they do not look for it again.',
       'Use teamTasks and messageTeam meanwhile.',
       describeCustomAgents(customAgents),
     ].filter(Boolean).join(' '),
