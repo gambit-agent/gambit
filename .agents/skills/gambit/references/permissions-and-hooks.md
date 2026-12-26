@@ -1,10 +1,8 @@
 # Permissions, Trusted Folders, Hooks, and Plugins
 
-Verified against `src/permissions/`, `src/hooks/`, `src/ui/WorkspaceTrustPrompt.tsx`, `src/app/turn-input.ts`, `src/repl/hooks/useReplKeyboard.ts`.
-
 ## Permission Modes
 
-`PermissionMode` is `Normal`, `Plan`, `Auto-accept`, or `Accept-edits`.
+The permission mode is one of `Normal`, `Plan`, `Auto-accept`, or `Accept-edits`.
 
 | Mode | Behavior |
 |---|---|
@@ -156,7 +154,7 @@ Not supported: other Claude Code events, hook types `http`/`prompt`/`agent`/`mcp
 
 ## Plugins
 
-Plugins are JavaScript/TypeScript files that export a function returning hooks (a `GambitHookMap`).
+Plugins are JavaScript/TypeScript files that export a function returning hooks.
 
 - Directories: `~/.gambit/plugins/`, project `.gambit/plugins/`, and `.opencode/plugins/` (the project directories only load in a trusted folder). Extensions: `.js`, `.mjs`, `.ts`.
 - A broken plugin file is skipped with a failure recorded in `/hooks`; other plugins still load.

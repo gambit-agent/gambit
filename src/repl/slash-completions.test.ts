@@ -111,3 +111,15 @@ test('replaces the skill argument inside /skill', () => {
   expect(result.value).toBe('/skill opentui ')
   expect(result.cursorOffset).toBe(result.value.length)
 })
+
+test('labels built-in skills distinctly from project and user skills', () => {
+  const [match] = getSlashCompletionMatchesFromCatalog(
+    'gambit',
+    'skill',
+    [],
+    [skill({ name: 'gambit', description: 'Answers questions about Gambit.', scope: 'builtin' })],
+  )
+
+  expect(match?.label).toBe('gambit')
+  expect(match?.description).toContain('[builtin]')
+})

@@ -1,10 +1,8 @@
 # Data Paths and Scopes
 
-Verified against `src/session/user-data-paths.ts`, `src/session/session-paths.ts`, `src/session/conversation-paths.ts`, `src/memory/memory-paths.ts`, `src/permissions/*`, `src/hooks/*`, `src/agents/*`, `src/lib/*`, `src/session/migrate-project-data.ts`, `src/config.ts`.
-
 ## User data home
 
-`getUserGambitDirectory()` resolves to:
+The user data home resolves to:
 
 1. `GAMBIT_DATA_HOME` if set and non-empty (trimmed, resolved to an absolute path; a relative value resolves against the current directory), otherwise
 2. `path.join(homedir(), '.gambit')` - `~/.gambit` (`%USERPROFILE%\.gambit` on Windows).
@@ -22,6 +20,7 @@ trusted-folders.json        trusted project roots
 hooks.json                  user command hooks
 plugins/                    user hook plugins (*.js, *.mjs, *.ts)
 skills/<name>/SKILL.md      user skills
+builtin-skills/<version>/   materialized built-in skills (gambit, gambit-config) for `read`
 agents/<name>.md            user custom agents (also stores <runId>/ run dirs)
 commands/**/*.md            user slash commands (subfolders = namespaces)
 prompts/*.md                user prompt templates
@@ -37,7 +36,7 @@ tool-results/, worktrees/   tool artifacts and delegated-agent worktrees
 workboard/                  work-item store (placeholder)
 ```
 
-`GAMBIT_DATA_HOME` moves **all** of the above, including `config.json`, `model-selection.json`, `memory/`, `skills/`, `commands/`, `prompts/`, and `plugins/`.
+`GAMBIT_DATA_HOME` moves **all** of the above, including `config.json`, `model-selection.json`, `memory/`, `skills/`, `commands/`, `prompts/`, `plugins/`, and `builtin-skills/`.
 
 Two compatibility directories stay in the OS home directory and are **not** moved by `GAMBIT_DATA_HOME`: `~/.agents/skills/` (user skills) and `~/.claude/agents/` (user custom agents).
 
@@ -55,10 +54,10 @@ The workspace root is `WORKSPACE_ROOT` if set, otherwise the current directory (
 <workspace>/.opencode/plugins/*.{js,mjs,ts}
 <workspace>/.gambit/hooks.json         project command hooks
 <workspace>/.gambit/permissions.json   project-shared permission rules
-<workspace>/.agents/skills/<name>/SKILL.md   project skills (cross-client, committed)
+<workspace>/.agents/skills/<name>/SKILL.md   project skills (cross-client)
 ```
 
-- The repository's `.gitignore` ignores `.gambit`; `.agents/skills/` is committed and is the right place for project skills that should be shared. `.claude/agents` and `.opencode/plugins` are compatibility paths.
+- `.agents/skills/` is the cross-client convention and the right place for project skills that should be shared or committed with a repository; `.gambit/` is Gambit-specific. `.claude/agents` and `.opencode/plugins` are compatibility paths.
 - Project hooks and project plugins load only when the workspace is trusted (`references/permissions-and-trust.md`).
 - There is no `.gambit/config.json` and no project `mcp-servers.json`; those are user-level.
 
@@ -67,7 +66,7 @@ The workspace root is `WORKSPACE_ROOT` if set, otherwise the current directory (
 Two related roots are used:
 
 - **Workspace root** (`workspaceRoot`, env `WORKSPACE_ROOT` or cwd): used for the `hooks.json` project path, custom agent/command/skill/prompt/plugin directories, workspace-relative path matching, and tool work. `Gambit` does not walk up to find these directories.
-- **Project root** (`findProjectRoot(root)`): walks up from the workspace root to the nearest ancestor directory containing `.git`; if none is found, the workspace root itself. Used for:
+- **Project root**: walks up from the workspace root to the nearest ancestor directory containing `.git`; if none is found, the workspace root itself. Used for:
   - `<project root>/.gambit/permissions.json` (project shared rules),
   - the key under `projects` in `permission-rules.json`,
   - the `project` field of memory files,
@@ -77,7 +76,7 @@ When Gambit runs in a repository root these are the same directory. When run fro
 
 ## Legacy project data migration
 
-On startup in a trusted workspace, `migrateProjectGambitData(projectRoot)` moves legacy project-local runtime data from `<projectRoot>/.gambit/` into the user data home if the target does not already exist: `conversations`, `session`, `tasks`, `permissions`, `workboard`, `plans`, `memory`, `memories`, `agents` (only when that folder has no `*.md` agent files), `tool-results`, `sessions`, `history.json`, `model-selection.json`. Existing user-level data is never overwritten. Config/customization files (`config.json`, `skills`, `commands`, `prompts`, `agents/*.md`) stay where they are.
+On startup in a trusted workspace, Gambit moves legacy project-local runtime data from `<projectRoot>/.gambit/` into the user data home if the target does not already exist: `conversations`, `session`, `tasks`, `permissions`, `workboard`, `plans`, `memory`, `memories`, `agents` (only when that folder has no `*.md` agent files), `tool-results`, `sessions`, `history.json`, `model-selection.json`. Existing user-level data is never overwritten. Config/customization files (`config.json`, `skills`, `commands`, `prompts`, `agents/*.md`) stay where they are.
 
 ## Which files are shared
 

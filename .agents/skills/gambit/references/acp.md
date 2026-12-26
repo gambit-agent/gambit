@@ -1,7 +1,5 @@
 # ACP Mode (Agent Client Protocol)
 
-Verified against `src/acp/agent-server.ts`, `src/acp/protocol-mapper.ts`, `src/app/cli-entry.tsx`, `src/app/help.ts`.
-
 ## Starting
 
 ```bash
@@ -11,7 +9,7 @@ gambit acp --help     # print ACP help
 
 `gambit acp` speaks ACP v1 over newline-delimited JSON-RPC on stdin/stdout. It takes no other options; any extra argument exits with an error. The ACP client supplies the absolute workspace directory when it creates or resumes a session. Configure provider credentials in the Gambit TUI with `/connect` before starting the ACP process (ACP has no connect UI). Model selection is available inside ACP clients.
 
-Zed setup (external agents): `agent_servers` entry with `"command": "gambit"`, `"args": ["acp"]`. If `gambit` is not on PATH, use the absolute binary path (`gambit.exe` on Windows) or, for source development, `bun run <repo>/src/gambit.tsx acp`.
+Zed setup (external agents): `agent_servers` entry with `"command": "gambit"`, `"args": ["acp"]`. If `gambit` is not on PATH, use the absolute binary path (`gambit.exe` on Windows).
 
 ## Session Configuration Options
 
@@ -61,4 +59,4 @@ Command files added while a session is open are picked up when a session is crea
 - HTTP and WebSocket transports are not exposed by the CLI.
 - Project plugins load only in folders trusted in the interactive Gambit; ACP follows the stored trust answer.
 - A background agent that finishes after a turn has ended is reported at the start of the next turn, because the client starts each turn.
-- Reasoning traces are not streamed as thinking content (`showReasoning: false`).
+- Reasoning traces are not streamed as thinking content.

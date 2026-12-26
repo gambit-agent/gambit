@@ -1,7 +1,5 @@
 # Permission Rules and Trusted Folders
 
-Verified against `src/permissions/permission-rules.ts`, `src/permissions/user-rules.ts`, `src/permissions/permission-engine.ts`, `src/permissions/command-match.ts`, `src/permissions/shell-command-policy.ts`, `src/permissions/workspace-trust.ts`, `src/app/turn-input.ts`, `src/app/headless-runner.ts`, `src/App.tsx`, `src/lib/interactive/session.ts`, `src/tools/tool-restriction.ts`, `src/tools/tool-aliases.ts`.
-
 ## Permission layers
 
 1. **Rules files** (user and project) decide before the session mode: order is **deny -> ask -> allow**.
@@ -47,14 +45,14 @@ Shared through the repository. Top-level lists only:
 }
 ```
 
-- Read from the **git project root** (`findProjectRoot`), even if Gambit is started in a subdirectory.
+- Read from the **git project root**, even if Gambit is started in a subdirectory.
 - When the workspace is **not trusted**, project `allow` rules do not count; project `deny` and `ask` rules still count.
 - Edits made by the agent to `.gambit/permissions.json` or `.gambit/hooks.json` always return `ask` before any `allow` rule is considered. The agent must not quietly loosen its own rules; only change these when the user asked.
 - Invalid rules are reported as warnings and have no effect. A broken file (bad JSON/not an object) makes rule loading fail closed to `ask`.
 
 ## Rule syntax
 
-A rule is `Tool` or `Tool(limit)`. `Tool(*)` is the same as no limit. Tool names accept Gambit tool ids and common aliases / Claude Code names (`Bash`, `Read`, `Edit`, `Write`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `Skill`, `TodoWrite`, `Patch`/`patchFile`, etc.; see `resolveToolName`).
+A rule is `Tool` or `Tool(limit)`. `Tool(*)` is the same as no limit. Tool names accept Gambit tool ids and common aliases / Claude Code names (`Bash`, `Read`, `Edit`, `Write`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `Skill`, `TodoWrite`, `Patch`/`patchFile`, etc.).
 
 Limits in parentheses are valid for: `Bash`, the file tools, `WebFetch`, and the agent tools. Other tools with a limit are reported as invalid and ignored.
 
@@ -73,14 +71,14 @@ Tool groups:
 
 - `Bash` - all shell commands.
 - `Bash(git push:*)` or `Bash(git push *)` - `git push` with no arguments or any extra arguments. Bare `Bash(git push)` matches only that exact command. `*` inside a pattern acts as a wildcard. Patterns are compared against single command words (extra whitespace normalized).
-- For **allow** rules, the command must be one simple command: no chaining (`;`, `&&`, `||`), pipes, redirects, subshells, or command substitution; a compound command does not match. See `isCommandCovered`.
+- For **allow** rules, the command must be one simple command: no chaining (`;`, `&&`, `||`), pipes, redirects, subshells, or command substitution; a compound command does not match.
 - For **deny/ask** rules, matching looks through command chains, env assignments, wrappers (`sudo`, `env`, `timeout`, `xargs`, `nohup`, ...), and nested shells (`bash -c`, `sh`, `eval`, `ssh`, `powershell`, ...). It can skip options on subcommands (for example `git -C dir push` still matches `Bash(git push:*)`). This is not a sandbox - a script can still do what a rule forbids typing.
 
 Examples: `Bash(git diff:*)`, `Bash(npm test:*)`, `Bash(rm -rf:*)` (deny), `Bash(git push:*)` (ask).
 
 ### File limits
 
-- Path globs: `Edit(src/**)`, `Write(docs/**)`, `Read(.env*)`, `Read(secrets/**)`, `Edit(./scripts/*.ts)`.
+- Path globs: `Edit(app/**)`, `Write(docs/**)`, `Read(.env*)`, `Read(secrets/**)`, `Edit(./scripts/*.ts)`.
 - A pattern without a slash matches a file or directory name in any folder (like `.gitignore`): `.env*` matches `.env`, `.env.local` anywhere. A pattern containing a slash is anchored to the workspace root. `~/` expands to the home directory; absolute paths are allowed; `**` and `*` globs work.
 - For `allow`, every file a call names must match (for `patchFile`, every patch target). For `deny`/`ask`, any matching path triggers.
 - A `Read(...)` deny rule also hides matching files from `grep` and `glob` results.
@@ -124,7 +122,7 @@ File: `$GAMBIT_DATA_HOME/trusted-folders.json` (default `~/.gambit/trusted-folde
 ```
 
 - Trust key is the **project root** (nearest ancestor with `.git`, else the workspace root) after `realpath`. Trusting a subdirectory records the repository root; the whole repository is covered, but a different repository nested inside it is not.
-- Only the `folders` array is read. Gambit's `trustWorkspace()` rewrites the file as `{ "folders": [...] }`, so extra keys there are not preserved if trust is added through the app.
+- Only the `folders` array is read. Gambit rewrites the file as `{ "folders": [...] }`, so extra keys there are not preserved if trust is added through the app.
 - Effects of trusting:
   - project hooks (`<workspace>/.gambit/hooks.json`) and project plugins (`.gambit/plugins`, `.opencode/plugins`) load;
   - project `allow` rules in `.gambit/permissions.json` count;

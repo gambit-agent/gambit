@@ -5,12 +5,17 @@ import { Glob } from "bun";
 
 import { skillCatalogCharBudget, workspaceRoot } from "../config";
 import { getUserGambitDirectory } from "../session/user-data-paths";
+import {
+  builtinSkillSources,
+  ensureBuiltinSkillsMaterialized,
+  getBuiltinSkillsRoot,
+} from "./builtin-skills";
 import { createCatalogCache } from "./catalog-cache";
 import { reportWarning } from "./diagnostics";
 import { parseFrontmatter, parseAllowedTools } from "./frontmatter";
 import { truncate } from "./text";
 
-export type SkillScope = "project" | "user";
+export type SkillScope = "project" | "user" | "builtin";
 
 export interface SkillDefinition {
   /** Skill name (matches the parent directory name). */
@@ -73,7 +78,7 @@ function getUserSkillDirs(): string[] {
 }
 
 export function getSkillDirectories(): string[] {
-  return [...getProjectSkillDirs(), ...getUserSkillDirs()];
+  return [...getProjectSkillDirs(), ...getUserSkillDirs(), getBuiltinSkillsRoot()];
 }
 
 export function setSkillDirectoriesForTesting(options: {
@@ -117,9 +122,10 @@ function normalizeDirOverride(value: string | string[] | null | undefined): stri
 }
 
 async function scanSkills(): Promise<SkillDefinition[]> {
-  const [projectSkillGroups, userSkillGroups] = await Promise.all([
+  const [projectSkillGroups, userSkillGroups, builtinSkills] = await Promise.all([
     Promise.all(getProjectSkillDirs().map((dir) => collectSkills(dir, "project"))),
     Promise.all(getUserSkillDirs().map((dir) => collectSkills(dir, "user"))),
+    collectBuiltinSkills(),
   ]);
   const projectSkills = projectSkillGroups.flat();
   const userSkills = userSkillGroups.flat();
@@ -128,10 +134,34 @@ async function scanSkills(): Promise<SkillDefinition[]> {
   const projectNames = new Set(deduplicatedProject.map((skill) => skill.name));
   const filteredUser = userSkills.filter((skill) => !projectNames.has(skill.name));
   const deduplicatedUser = dedupeByName(filteredUser);
+  const installedNames = new Set([...projectNames, ...deduplicatedUser.map((skill) => skill.name)]);
+  const filteredBuiltin = builtinSkills.filter((skill) => !installedNames.has(skill.name));
 
-  const skills = [...deduplicatedProject, ...deduplicatedUser];
+  const skills = [...deduplicatedProject, ...deduplicatedUser, ...filteredBuiltin];
   skills.sort((a, b) => a.name.localeCompare(b.name));
   return skills;
+}
+
+async function collectBuiltinSkills(): Promise<SkillDefinition[]> {
+  try {
+    await ensureBuiltinSkillsMaterialized();
+  } catch (error) {
+    reportWarning(
+      `Unable to write built-in skills to ${getBuiltinSkillsRoot()}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const root = getBuiltinSkillsRoot();
+  return builtinSkillSources.flatMap((source) => {
+    const content = source.files["SKILL.md"];
+    if (content === undefined) {
+      return [];
+    }
+    const directoryPath = path.join(root, source.name);
+    const filePath = path.join(directoryPath, "SKILL.md");
+    const definition = parseSkillContent(content, filePath, source.name, directoryPath, "builtin");
+    return definition ? [definition] : [];
+  });
 }
 
 export async function activateSkill(name: string): Promise<SkillActivation> {
@@ -182,7 +212,7 @@ export async function loadSkillInstructions(names: readonly string[]): Promise<{
 export function buildActivateSkillToolDescription(skills: SkillDefinition[]): string {
   const header = [
     "Activate an installed Agent Skill when a task matches its catalog description.",
-    "Skills are discovered from `.gambit/skills/` and `.agents/skills/` at the project and user scope.",
+    "Skills are discovered from `.gambit/skills/` and `.agents/skills/` at the project and user scope, plus built-in skills that ship with Gambit.",
     "Call this with the exact `name` listed below.",
     "The tool returns the skill's SKILL.md instructions and bundled resource paths to read only as needed.",
   ].join(" ");
@@ -193,8 +223,7 @@ export function buildActivateSkillToolDescription(skills: SkillDefinition[]): st
 
   const lines: string[] = [];
   for (const skill of skills) {
-    const scopeLabel = skill.scope === "project" ? "project" : "user";
-    lines.push(`- ${skill.name} (${scopeLabel}) — ${skill.description}`);
+    lines.push(`- ${skill.name} (${skill.scope}) — ${skill.description}`);
   }
 
   const budget = Math.max(0, skillCatalogCharBudget);
@@ -281,6 +310,16 @@ async function parseSkillFile(
   }
 
   const content = await file.text();
+  return parseSkillContent(content, filePath, directoryName, directoryPath, scope);
+}
+
+function parseSkillContent(
+  content: string,
+  filePath: string,
+  directoryName: string,
+  directoryPath: string,
+  scope: SkillScope,
+): SkillDefinition | null {
   const { frontmatter, body } = extractFrontmatter(content);
 
   const description = frontmatter.description?.trim();

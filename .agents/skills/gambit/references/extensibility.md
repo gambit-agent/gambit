@@ -1,7 +1,5 @@
 # Extensibility: Skills, Commands, Memory, MCP, Config, and Data Layout
 
-Verified against `src/lib/skills.ts`, `src/lib/slash-command/`, `src/lib/promptTemplates.ts`, `src/memory/`, `src/lib/mcp-config.ts`, `src/tools/mcp.ts`, `src/session/user-config.ts`, `src/session/user-data-paths.ts`, `src/lib/projectDocs.ts`, `src/lib/prompt.ts`.
-
 ## Where Things Live
 
 User-level (`~/.gambit`, or `$GAMBIT_DATA_HOME`):
@@ -20,6 +18,7 @@ User-level (`~/.gambit`, or `$GAMBIT_DATA_HOME`):
 | `tasks/` | Task runtime (`tasks.jsonl`, per-task transcripts and output) |
 | `plans/` | Plan-mode files (`<slug>.md`) |
 | `worktrees/` | Kept agent git worktrees (`<repo>-<id>`) |
+| `builtin-skills/<version>/` | Materialized built-in skill files (`gambit`, `gambit-config`) for the `read` tool; older versions are removed |
 | `tool-results/`, `usage/`, `permissions/`, `sessions/`, `history.json`, `logs/` | Tool result artifacts, daily usage records, permission request queue, composer histories, logs |
 
 Project-level (`.gambit/` in the workspace, plus cross-client directories):
@@ -39,12 +38,13 @@ Runtime state (conversations, tasks, memory, plans, worktrees) is user-level und
 
 ## Agent Skills
 
-Discovery (precedence order; project shadows user with the same name):
+Discovery (precedence order; project shadows user, and both shadow built-in):
 
 1. `./.gambit/skills/<name>/SKILL.md`
 2. `./.agents/skills/<name>/SKILL.md` (cross-client convention)
 3. `~/.gambit/skills/<name>/SKILL.md`
 4. `~/.agents/skills/<name>/SKILL.md`
+5. Built-in skills `gambit` and `gambit-config`, embedded in Gambit and available in every folder (also in the compiled binary). Their files are materialized under `$GAMBIT_DATA_HOME/builtin-skills/<version>/` (default `~/.gambit`) so references can be read; copies from older versions are deleted.
 
 Each skill is a directory containing `SKILL.md` with YAML frontmatter and a markdown body; supporting files (references, scripts, assets) live in the directory and are listed on activation.
 
@@ -59,7 +59,7 @@ Frontmatter fields:
 
 Progressive disclosure:
 
-1. The `activateSkill` tool description lists installed skills as `name (project|user) - description`, capped by `SKILL_CATALOG_CHAR_BUDGET` (default 8,000 chars; overflow shows `… (N more skills)`). If no skills are installed, the `activateSkill` tool is not registered at all.
+1. The `activateSkill` tool description lists installed skills as `name (project|user|builtin) - description`, capped by `SKILL_CATALOG_CHAR_BUDGET` (default 8,000 chars; overflow shows `… (N more skills)`). The built-in skills are always installed, so `activateSkill` is always registered. `/help` and slash-command completions show the same `[project]`, `[user]` or `[builtin]` label.
 2. `activateSkill({ name })` returns the `SKILL.md` body wrapped in `<skill_content>`, the skill directory path, and a `<skill_resources>` list (excluding `SKILL.md`, hidden files, `.git`, and `node_modules`; up to 100 files and depth 4).
 3. The model reads referenced files on demand with `read` using paths relative to the skill directory.
 

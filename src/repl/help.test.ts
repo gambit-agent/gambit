@@ -72,3 +72,13 @@ test('formats unknown slash command guidance without using the error panel', () 
   expect(message).not.toContain('/key')
   expect(message).toContain('/mcp')
 })
+
+test('labels built-in skills distinctly from project and user skills', () => {
+  const help = formatInteractiveHelp([], '', [
+    skill({ name: 'gambit', description: 'Answers questions about Gambit.', scope: 'builtin' }),
+    skill({ name: 'local', description: 'Local skill.', scope: 'user' }),
+  ])
+
+  expect(help).toContain('/skill gambit - Answers questions about Gambit. [builtin]')
+  expect(help).toContain('/skill local - Local skill. [user]')
+})
