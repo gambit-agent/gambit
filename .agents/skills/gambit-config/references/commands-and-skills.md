@@ -64,9 +64,10 @@ Skills live in `<skills-dir>/<name>/SKILL.md` and are discovered from, in order:
 2. `<workspace>/.agents/skills/` - project
 3. `$GAMBIT_DATA_HOME/skills/` (default `~/.gambit/skills/`) - user
 4. `~/.agents/skills/` - user (always the home directory, not moved by `GAMBIT_DATA_HOME`)
+5. Built-in `gambit` and `gambit-config` - embedded in Gambit (also in the compiled binary), available in every folder. Their files are materialized under `$GAMBIT_DATA_HOME/builtin-skills/<version>/` for the `read` tool; copies from older versions are removed on load.
 
 - The glob is `*/SKILL.md`: `SKILL.md` must be one directory level below a skills dir (skill directories do not nest further for discovery). Supporting files live inside the skill directory (`references/`, scripts, etc.).
-- Project skills win over user skills with the same name; within a scope, the earlier directory wins (`.gambit/skills` before `.agents/skills`); duplicate names warn. The catalog is sorted by name.
+- Project skills win over user skills with the same name, and both win over built-in skills with the same name; within a scope, the earlier directory wins (`.gambit/skills` before `.agents/skills`); duplicate names warn. The catalog is sorted by name. Listings show `(project)`, `(user)` or `(builtin)`.
 - Listing/autocomplete uses a 5-second catalog cache. `/skill <name>` activation and `activateSkill` re-scan fresh.
 - In this repository `.gambit/` is gitignored and `.agents/skills/` is committed (cross-client convention), so put shared project skills in `.agents/skills/<name>/SKILL.md`.
 
@@ -101,7 +102,7 @@ Unknown frontmatter keys are ignored by Gambit's parser (for example `metadata`)
 - The markdown body after the frontmatter is the instruction text. Keep SKILL.md concise and put long schemas/examples in `references/*.md`.
 - Activation returns the body plus a `<skill_resources>` list of every file in the skill directory except `SKILL.md` (up to 100 entries, depth 4; dot files/dirs and `node_modules`/`.git` skipped). Files are listed relative to the skill directory; read them with the `read` tool using the full absolute path (the activation output gives `Skill directory: <absolute path>`).
 - Skill scripts can be run with `bash` by absolute path after inspecting them.
-- Activation routes: `activateSkill` tool, or `/skill <name> [prompt]` from the composer. `/skill` suggests installed skills as arguments.
+- Activation routes: `activateSkill` tool, or `/skill <name> [prompt]` from the composer. `/skill` suggests installed skills as arguments. Built-in skills activate the same way; their listed resource paths point at the materialized copy under `$GAMBIT_DATA_HOME/builtin-skills/<version>/`.
 
 ### Example layout
 

@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { getBuiltinSkillsRoot } from "./builtin-skills";
+import { resolveReadablePath } from "./workspace";
 import {
   activateSkill,
   buildActivateSkillToolDescription,
@@ -12,6 +14,10 @@ import {
   setSkillDirectoriesForTesting,
 } from "./skills";
 import { setupTempWorkspace, type TempWorkspace } from "./test-workspace";
+
+async function loadInstalledSkills() {
+  return (await loadSkills()).filter((skill) => skill.scope !== "builtin");
+}
 
 let workspace: TempWorkspace;
 let workspaceDir: string;
@@ -70,7 +76,7 @@ test("discovers project and user skills with frontmatter metadata", async () => 
     ].join("\n"),
   );
 
-  const skills = await loadSkills();
+  const skills = await loadInstalledSkills();
   expect(skills.map((skill) => skill.name)).toEqual(["data-analysis", "pdf-processing"]);
 
   const pdf = skills.find((skill) => skill.name === "pdf-processing");
@@ -96,7 +102,7 @@ test("skips skills without a description", async () => {
     ["---", "name: no-description", "---", "body without description"].join("\n"),
   );
 
-  const skills = await loadSkills();
+  const skills = await loadInstalledSkills();
   expect(skills).toHaveLength(0);
 });
 
@@ -176,7 +182,7 @@ test("caches the skill catalog until it is invalidated", async () => {
     ["---", "name: cached", "description: Cached skill.", "---", "body"].join("\n"),
   );
 
-  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["cached"]);
+  expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["cached"]);
 
   await mkdir(path.join(projectSkillsDir, "added-later"), { recursive: true });
   await writeFile(
@@ -185,10 +191,10 @@ test("caches the skill catalog until it is invalidated", async () => {
   );
 
   // Served from the cache: the rescan that would find added-later is skipped.
-  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["cached"]);
+  expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["cached"]);
 
   invalidateSkillsCache();
-  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["added-later", "cached"]);
+  expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["added-later", "cached"]);
 });
 
 test("the cached skill catalog expires after the TTL", async () => {
@@ -197,7 +203,7 @@ test("the cached skill catalog expires after the TTL", async () => {
     path.join(projectSkillsDir, "initial", "SKILL.md"),
     ["---", "name: initial", "description: Initial skill.", "---", "body"].join("\n"),
   );
-  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["initial"]);
+  expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["initial"]);
 
   await mkdir(path.join(projectSkillsDir, "late"), { recursive: true });
   await writeFile(
@@ -207,7 +213,7 @@ test("the cached skill catalog expires after the TTL", async () => {
 
   try {
     setSystemTime(new Date(Date.now() + SKILLS_CACHE_TTL_MS + 1));
-    expect((await loadSkills()).map((skill) => skill.name)).toEqual(["initial", "late"]);
+    expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["initial", "late"]);
   } finally {
     setSystemTime();
   }
@@ -219,7 +225,7 @@ test("changing the skill directories invalidates the cache", async () => {
     path.join(projectSkillsDir, "original", "SKILL.md"),
     ["---", "name: original", "description: Original skill.", "---", "body"].join("\n"),
   );
-  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["original"]);
+  expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["original"]);
 
   const alternateSkillsDir = path.join(workspaceDir, ".gambit", "alternate-skills");
   await mkdir(path.join(alternateSkillsDir, "replacement"), { recursive: true });
@@ -229,11 +235,11 @@ test("changing the skill directories invalidates the cache", async () => {
   );
 
   setSkillDirectoriesForTesting({ project: alternateSkillsDir });
-  expect((await loadSkills()).map((skill) => skill.name)).toEqual(["replacement"]);
+  expect((await loadInstalledSkills()).map((skill) => skill.name)).toEqual(["replacement"]);
 });
 
 test("activating a skill reads the current file, not the cached catalog", async () => {
-  expect(await loadSkills()).toEqual([]);
+  expect(await loadInstalledSkills()).toEqual([]);
   const skillFile = path.join(projectSkillsDir, "fresh", "SKILL.md");
   await mkdir(path.dirname(skillFile), { recursive: true });
 
@@ -242,4 +248,88 @@ test("activating a skill reads the current file, not the cached catalog", async 
 
   await writeFile(skillFile, ["---", "name: fresh", "description: Fresh.", "---", "second"].join("\n"));
   expect((await activateSkill("fresh")).body).toBe("second");
+});
+
+test("ships only gambit and gambit-config as built-in skills", async () => {
+  const skills = await loadSkills({ fresh: true });
+  const builtins = skills.filter((skill) => skill.scope === "builtin");
+
+  expect(builtins.map((skill) => skill.name)).toEqual(["gambit", "gambit-config"]);
+  for (const skill of builtins) {
+    expect(skill.directoryPath).toBe(path.join(getBuiltinSkillsRoot(), skill.name));
+  }
+
+  const description = buildActivateSkillToolDescription(skills);
+  expect(description).toContain("- gambit (builtin) — ");
+  expect(description).toContain("- gambit-config (builtin) — ");
+  expect(description).not.toContain("- opentui");
+  expect(description).not.toContain("- thermo-nuclear-code-quality-review");
+});
+
+test("activating a built-in skill lists reference files that exist on disk and are readable", async () => {
+  const activation = await activateSkill("gambit");
+
+  expect(activation.scope).toBe("builtin");
+  expect(activation.directoryPath).toBe(path.join(getBuiltinSkillsRoot(), "gambit"));
+  expect(activation.content).toContain('<skill_content name="gambit" scope="builtin">');
+  expect(activation.resources).toEqual([
+    "references/acp.md",
+    "references/cli-and-tui.md",
+    "references/extensibility.md",
+    "references/permissions-and-hooks.md",
+    "references/tools-and-agents.md",
+  ]);
+
+  for (const resource of [...activation.resources, "SKILL.md"]) {
+    const absolute = path.join(activation.directoryPath, resource);
+    expect(await Bun.file(absolute).exists()).toBe(true);
+    expect(resolveReadablePath(absolute).absolutePath).toBe(path.resolve(absolute));
+  }
+
+  const sourceFile = path.join(import.meta.dir, "../../.agents/skills/gambit/references/extensibility.md");
+  const materializedFile = path.join(activation.directoryPath, "references", "extensibility.md");
+  expect(await Bun.file(materializedFile).text()).toBe(await Bun.file(sourceFile).text());
+});
+
+test("user and project skills shadow built-in skills with the same name", async () => {
+  const writeSkill = async (root: string, body: string) => {
+    const directory = path.join(root, "gambit");
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      path.join(directory, "SKILL.md"),
+      ["---", "name: gambit", "description: Custom gambit skill.", "---", body].join("\n"),
+    );
+  };
+
+  await writeSkill(userSkillsDir, "user body");
+  invalidateSkillsCache();
+  let matches = (await loadSkills({ fresh: true })).filter((skill) => skill.name === "gambit");
+  expect(matches).toHaveLength(1);
+  expect(matches[0]?.scope).toBe("user");
+  expect(matches[0]?.body).toContain("user body");
+
+  await writeSkill(projectSkillsDir, "project body");
+  invalidateSkillsCache();
+  matches = (await loadSkills({ fresh: true })).filter((skill) => skill.name === "gambit");
+  expect(matches).toHaveLength(1);
+  expect(matches[0]?.scope).toBe("project");
+  expect(matches[0]?.body).toContain("project body");
+});
+
+test("materializing built-in skills removes copies and files from older versions", async () => {
+  const dataHome = path.dirname(path.dirname(getBuiltinSkillsRoot()));
+  const staleVersionFile = path.join(dataHome, "builtin-skills", "0.0.0-previous", "gambit", "references", "stale.md");
+  const staleCurrentFile = path.join(getBuiltinSkillsRoot(), "gambit", "references", "removed-in-this-version.md");
+  await mkdir(path.dirname(staleVersionFile), { recursive: true });
+  await writeFile(staleVersionFile, "old reference");
+  await mkdir(path.dirname(staleCurrentFile), { recursive: true });
+  await writeFile(staleCurrentFile, "removed reference");
+
+  invalidateSkillsCache();
+  const activation = await activateSkill("gambit");
+
+  expect(await Bun.file(staleVersionFile).exists()).toBe(false);
+  expect(await Bun.file(staleCurrentFile).exists()).toBe(false);
+  expect(activation.resources).not.toContain("references/removed-in-this-version.md");
+  expect(await Bun.file(path.join(activation.directoryPath, "references", "acp.md")).exists()).toBe(true);
 });

@@ -22,6 +22,7 @@ trusted-folders.json        trusted project roots
 hooks.json                  user command hooks
 plugins/                    user hook plugins (*.js, *.mjs, *.ts)
 skills/<name>/SKILL.md      user skills
+builtin-skills/<version>/   materialized built-in skills (gambit, gambit-config) for `read`
 agents/<name>.md            user custom agents (also stores <runId>/ run dirs)
 commands/**/*.md            user slash commands (subfolders = namespaces)
 prompts/*.md                user prompt templates
@@ -37,7 +38,7 @@ tool-results/, worktrees/   tool artifacts and delegated-agent worktrees
 workboard/                  work-item store (placeholder)
 ```
 
-`GAMBIT_DATA_HOME` moves **all** of the above, including `config.json`, `model-selection.json`, `memory/`, `skills/`, `commands/`, `prompts/`, and `plugins/`.
+`GAMBIT_DATA_HOME` moves **all** of the above, including `config.json`, `model-selection.json`, `memory/`, `skills/`, `commands/`, `prompts/`, `plugins/`, and `builtin-skills/`.
 
 Two compatibility directories stay in the OS home directory and are **not** moved by `GAMBIT_DATA_HOME`: `~/.agents/skills/` (user skills) and `~/.claude/agents/` (user custom agents).
 

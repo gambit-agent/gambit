@@ -42,7 +42,7 @@ Use this skill whenever the user wants to inspect or change how Gambit itself be
 | Custom agents | `.gambit/agents/*.md`, `.claude/agents/*.md`, `~/.gambit/agents/*.md`, `~/.claude/agents/*.md` | Rescanned (5s cache; `/agents` refreshes) | Add/edit markdown; `/agents`; `--agent <name>` |
 | Slash commands | `<workspace>/.gambit/commands/**/*.md`, `$GAMBIT_DATA_HOME/commands/**/*.md` | Fresh on execute; 5s listing cache | Add/edit markdown; `/help` |
 | Prompt templates | `<workspace>/.gambit/prompts/*.md`, `$GAMBIT_DATA_HOME/prompts/*.md` | Live | Add/edit markdown; invoke with `@name` |
-| Skills | `.gambit/skills/<name>/SKILL.md`, `.agents/skills/<name>/SKILL.md`, `~/.gambit/skills/`, `~/.agents/skills/` | Fresh on activation; 5s catalog cache | Add/edit `SKILL.md`; `/skill <name>` |
+| Skills | `.gambit/skills/<name>/SKILL.md`, `.agents/skills/<name>/SKILL.md`, `~/.gambit/skills/`, `~/.agents/skills/`; built-ins `gambit` and `gambit-config` are materialized under `$GAMBIT_DATA_HOME/builtin-skills/<version>/` (project/user same name wins) | Fresh on activation; 5s catalog cache | Add/edit `SKILL.md`; `/skill <name>` |
 | Memory | `$GAMBIT_DATA_HOME/memory/*.md` + `MEMORY.md` | Next turn (live) | `/memory`, `/memory forget`, `# note`, `writeMemory` tool |
 
 ## Safe Edit Workflow
