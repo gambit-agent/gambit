@@ -29,10 +29,13 @@ const settle = async (ms = 20) => {
   await act(async () => {
     await view.renderOnce()
   })
+  // The app may start another frame by itself; the screen cannot be read while one is drawn.
+  while (view.renderer.getSchedulerState().isRendering) await Bun.sleep(1)
 }
 /** Waits for something that takes a moment, such as reading files. */
 const until = async (text: string) => {
-  for (let attempt = 0; attempt < 100 && !frame().includes(text); attempt += 1) await settle(20)
+  await settle()
+  for (let attempt = 0; attempt < 100 && !frame().includes(text); attempt += 1) await settle()
   expect(frame()).toContain(text)
 }
 const press = async (run: () => unknown) => {
