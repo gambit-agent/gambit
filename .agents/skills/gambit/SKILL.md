@@ -1,12 +1,12 @@
 ---
 name: gambit
-description: Answers questions about Gambit CLI itself: what it is, how to use its CLI and interactive TUI, and what its flags, slash commands, keyboard shortcuts, built-in tools, agents, teams, workflows, permission modes, hooks, MCP support, memory, skills, config files, and ACP mode do. Use when a user asks how Gambit works, how to do something in Gambit, or what a Gambit command, flag, feature, config key, or environment variable does.
+description: "Answers questions about Gambit CLI itself: what it is, how to use its CLI and interactive TUI, and what its flags, slash commands, keyboard shortcuts, built-in tools, agents, teams, workflows, permission modes, hooks, MCP support, memory, skills, config files, and ACP mode do. Use when a user asks how Gambit works, how to do something in Gambit, or what a Gambit command, flag, feature, config key, or environment variable does."
 license: MIT
 ---
 
 # Gambit CLI
 
-Gambit is an interactive terminal coding agent built with Bun, TypeScript, and OpenTUI. It runs as a TUI, as headless `-p` runs, and as an ACP agent for editors. This skill answers questions about Gambit itself. Facts are verified against Gambit 0.21.0 source in `src/`; source is the source of truth if something looks different.
+Gambit is an interactive terminal coding agent built with Bun, TypeScript, and OpenTUI. It runs as a TUI, as headless `-p` runs, and as an ACP agent for editors. This skill answers questions about Gambit itself. It ships with the Gambit version you are running. When a detail is not in the reference files, check `gambit --help` or `/help` in the TUI, and say plainly what you could not confirm.
 
 ## How to Answer
 
@@ -14,7 +14,7 @@ Gambit is an interactive terminal coding agent built with Bun, TypeScript, and O
 2. Use exact names: `/command`, CLI flag, tool id, config key, env var, file path.
 3. Prefer the shortest actionable answer: the command to type, the file to edit, or the flag to pass.
 4. State limits plainly: permission rules are guard rails, teams and background jobs live with the process, some pickers are TUI-only.
-5. Do not invent flags or commands. When unsure, read the relevant `src/` file.
+5. Do not invent flags or commands. When unsure, read the matching reference file, check `gambit --help` or `/help` in the TUI, and say so openly when the answer is not covered.
 
 ## Quick Facts
 

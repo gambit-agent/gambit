@@ -1,7 +1,5 @@
 # Extensibility: Skills, Commands, Memory, MCP, Config, and Data Layout
 
-Verified against `src/lib/skills.ts`, `src/lib/slash-command/`, `src/lib/promptTemplates.ts`, `src/memory/`, `src/lib/mcp-config.ts`, `src/tools/mcp.ts`, `src/session/user-config.ts`, `src/session/user-data-paths.ts`, `src/lib/projectDocs.ts`, `src/lib/prompt.ts`.
-
 ## Where Things Live
 
 User-level (`~/.gambit`, or `$GAMBIT_DATA_HOME`):

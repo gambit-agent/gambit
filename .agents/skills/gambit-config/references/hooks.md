@@ -1,7 +1,5 @@
 # Hooks and Plugins
 
-Verified against `src/hooks/hook-config.ts`, `src/hooks/command-hooks.ts`, `src/hooks/run-hook.ts`, `src/hooks/plugin-hooks.ts`, `src/hooks/hook-list.ts`, `src/app/turn-input.ts`, `src/app/bootstrap.ts`, `src/tools/tool-execution-pipeline.ts`, `src/agents/agent-runner.ts`, `src/teams/team-runner.ts`.
-
 ## Files and loading
 
 - User hooks: `$GAMBIT_DATA_HOME/hooks.json` (default `~/.gambit/hooks.json`).
@@ -48,9 +46,9 @@ Verified against `src/hooks/hook-config.ts`, `src/hooks/command-hooks.ts`, `src/
   - `timeout` (optional): seconds, must be `> 0`. Defaults: **30 s** for `SessionStart`, `UserPromptSubmit`, `Notification`; **600 s** for all other events. Timed-out hooks are killed (process tree) and count as failures.
   - `async` (optional boolean): `true` runs the hook without waiting. Its output and exit code are ignored; it cannot block, ask, allow, rewrite input, or add context.
   - `onFailure` (optional): `"block"` makes a failure (non-0/2 exit, timeout, spawn error) block instead of being passed over. Only events that can block are affected; for the others it is still passed over.
-  - `if` (optional): a permission-rule condition (same syntax as `references/permissions-and-trust.md`, for example `Bash(git commit:*)` or `Edit(src/**)`). Only valid on tool events (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`).
+  - `if` (optional): a permission-rule condition (same syntax as `references/permissions-and-trust.md`, for example `Bash(git commit:*)` or `Edit(app/**)`). Only valid on tool events (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`).
 - Matching for tool events: `matcher` is either a word list separated by `|` or `,` (for example `Bash|Edit` or `Bash,Read`, matched against Gambit tool ids, aliases, and Claude Code names) or a regular expression; `*`/absent matches all. MCP tools match `mcp__server__tool` (and `call-mcp-tool` also matches that namespaced id).
-- Matching for non-tool events: a word list or regex matched against the event's **subject** (see the table). `matchesSubject` treats words/lists as names; anything else as a regex.
+- Matching for non-tool events: a word list or regex matched against the event's **subject** (see the table). Word lists match by name; anything else is treated as a regex.
 
 ## Events
 
@@ -100,7 +98,7 @@ The hook receives one JSON object on stdin:
   "agent_type": "worker",
   "tool_name": "Edit",
   "gambit_tool": "edit",
-  "tool_input": { "path": "src/a.ts", "file_path": "src/a.ts", "oldString": "x", "new_string": "y" }
+  "tool_input": { "path": "app/a.ts", "file_path": "app/a.ts", "oldString": "x", "new_string": "y" }
 }
 ```
 
@@ -128,7 +126,7 @@ Recognized JSON fields:
 {
   "hookSpecificOutput": {
     "additionalContext": "note for the model",
-    "updatedInput": { "path": "src/b.ts" },
+    "updatedInput": { "path": "app/b.ts" },
     "permissionDecision": "allow",
     "permissionDecisionReason": "safe edit"
   },

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -332,4 +332,44 @@ test("materializing built-in skills removes copies and files from older versions
   expect(await Bun.file(staleCurrentFile).exists()).toBe(false);
   expect(activation.resources).not.toContain("references/removed-in-this-version.md");
   expect(await Bun.file(path.join(activation.directoryPath, "references", "acp.md")).exists()).toBe(true);
+});
+
+test("built-in skill texts never point at src/ or claim a fixed version", async () => {
+  const repoRoot = path.join(import.meta.dir, "../..");
+  const skillRoots = [
+    path.join(repoRoot, ".agents", "skills", "gambit"),
+    path.join(repoRoot, ".agents", "skills", "gambit-config"),
+  ];
+  const files: string[] = [];
+  const collect = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const fullPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) await collect(fullPath);
+      else if (entry.isFile()) files.push(fullPath);
+    }
+  };
+  await Promise.all(skillRoots.map(collect));
+  expect(files.length).toBeGreaterThan(0);
+
+  const problems: string[] = [];
+  for (const file of files) {
+    const content = await Bun.file(file).text();
+    const relative = path.relative(repoRoot, file).split(path.sep).join("/");
+    if (content.includes("src/")) {
+      problems.push(`${relative}: points at a source path; installed users have no source tree (use gambit --help, /help, or the reference files)`);
+    }
+    if (/verified against/i.test(content)) {
+      problems.push(`${relative}: claims verification against a specific source or version`);
+    }
+    const version = content.match(/\b\d+\.\d+\.\d+\b/);
+    if (version) {
+      problems.push(`${relative}: names a fixed version (${version[0]})`);
+    }
+  }
+  expect(problems).toEqual([]);
+
+  const gambitSkill = await Bun.file(path.join(skillRoots[0]!, "SKILL.md")).text();
+  expect(gambitSkill).toContain("gambit --help");
+  expect(gambitSkill).toContain("/help");
+  expect(gambitSkill).toMatch(/not covered|not in the reference files/i);
 });

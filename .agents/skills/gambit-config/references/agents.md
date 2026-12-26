@@ -1,7 +1,5 @@
 # Custom Agents
 
-Verified against `src/agents/agent-files.ts`, `src/agents/agent-definitions.ts`, `src/agents/agent-tool-policy.ts`, `src/agents/agent-types.ts`, `src/agents/session-agent.ts`, `src/tools/tool-restriction.ts`, `src/tools/tool-aliases.ts`, `src/app/turn-input.ts`.
-
 ## Locations and precedence
 
 Agent files are `*.md` files directly inside these directories, in precedence order (earlier wins when the id repeats):
