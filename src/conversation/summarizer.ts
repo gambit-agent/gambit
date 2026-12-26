@@ -2,6 +2,7 @@ import { generateText } from 'ai'
 
 import { buildModelRuntimeSettings, createModelSelector } from '../lib/model'
 import { getModelContextLength } from '../lib/model-info'
+import type { UsageMeter } from '../lib/usage-types'
 import { readUserConfig } from '../session/user-config'
 import { truncateMiddle, type Summarizer, type SummaryRequest } from './compaction'
 
@@ -38,15 +39,17 @@ export interface CreateSummarizerOptions {
   modelId: string
   providerSlug?: string | null
   signal?: AbortSignal
+  /** Counts what writing summaries costs. */
+  meter?: UsageMeter
 }
 
-export function createSummarizer({ apiKey, modelId, providerSlug, signal }: CreateSummarizerOptions): Summarizer {
+export function createSummarizer({ apiKey, modelId, providerSlug, signal, meter }: CreateSummarizerOptions): Summarizer {
   return async (request) => {
     const configured = (await readUserConfig().catch(() => null))?.compactionModel
     const summaryModelId = configured ?? modelId
     // The configured model may have a smaller window than the conversation's.
     const contextLength = await getModelContextLength(summaryModelId, apiKey)
-    const model = createModelSelector(apiKey)(
+    const model = createModelSelector(apiKey, meter)(
       summaryModelId,
       buildModelRuntimeSettings({ providerSlug: configured ? null : providerSlug }),
     )

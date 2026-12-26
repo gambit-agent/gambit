@@ -62,6 +62,7 @@ import { useReplSubmit } from './hooks/useReplSubmit'
 import { useScrolledUp } from './hooks/useScrolledUp'
 import { useSessionPicker } from './hooks/useSessionPicker'
 import { useTaskDrawer } from './hooks/useTaskDrawer'
+import { useUsage } from './hooks/useUsage'
 import { filterTasksBySession } from './task-activity-model'
 
 const textareaKeyBindings: TextareaKeyBinding[] = [
@@ -162,6 +163,10 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   const taskDrawer = useTaskDrawer({ sessionTasks, conversation, runtime, renderer })
   const zoomed = taskDrawer.zoom !== null
   const mention = useMentionCompletion({ inputValue, setInputValue, textareaRef: composer.textareaRef })
+  const suggestionMeter = useMemo(
+    () => runtime.usage.createMeter({ conversationId: conversation.conversationId, source: 'suggestion' }),
+    [conversation.conversationId, runtime.usage],
+  )
   const nextPromptSuggestion = useNextPromptSuggestion({
     messages: conversation.messages,
     status: conversation.status,
@@ -172,6 +177,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     providerSlug,
     inputValue,
     setInputValue,
+    meter: suggestionMeter,
   })
 
   const [viewer, setViewer] = useState<Viewer | null>(null)
@@ -521,6 +527,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   }, [runtime.conversationStore])
 
   const todos = useMemo(() => getTodos(conversation.messages), [conversation.messages])
+  const cost = useUsage(runtime.usage, conversation.conversationId)
   const changedFiles = useChangedFiles(runtime.fileHistory, conversation.conversationId)
   const permissionFiles = usePermissionDiff(permissionSnapshot.activeRequest)
   const isScrolledUp = useScrolledUp(scrollboxRef)
@@ -559,6 +566,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
             files={changedFiles}
             jobs={activeTasks}
             goal={currentGoal}
+            cost={cost}
             onOpenChanges={openChanges}
             onOpenJobs={() => taskDrawer.setOpen(true)}
           />
@@ -619,6 +627,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         taskSearchActive={taskDrawer.searchActive}
         taskDetailFocused={taskDrawer.detailFocused}
         taskOutputExpanded={taskDrawer.outputExpanded}
+        taskCosts={cost.byTask}
         onTaskSearchChange={taskDrawer.setSearchQuery}
         terminalWidth={terminalWidth}
         terminalHeight={terminalHeight}
@@ -683,6 +692,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         shortModelDisplay={shortModelDisplay}
         activeTasks={activeTasks}
         goalActive={Boolean(currentGoal)}
+        cost={showSidebar ? undefined : cost}
       />
 
       <SessionZoom

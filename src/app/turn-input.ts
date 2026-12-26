@@ -38,6 +38,7 @@ import {
 } from '../workflows/workflow-command'
 import { buildWorkflowEditPrompt, buildWorkflowRunPrompt } from '../workflows/workflow-prompt'
 import type { AppRuntime } from './bootstrap'
+import { runCostCommand } from './cost-report'
 
 /** Tools that wait for an answer only the interactive TUI can collect. */
 export const INTERACTIVE_ONLY_TOOL_IDS = ['askUserQuestion'] as const
@@ -206,6 +207,8 @@ export async function prepareTurnInput(
   if (routed.name === 'agents') {
     return { kind: 'local', output: formatAgentList(await loadCustomAgents({ fresh: true })) }
   }
+
+  if (routed.name === 'cost') return { kind: 'local', ...await runCostCommand(runtime, routed.argument) }
 
   if (routed.name === 'permissions') {
     return preparePermissionsInput(runtime, routed.argument)

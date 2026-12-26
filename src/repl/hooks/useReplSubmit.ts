@@ -267,5 +267,6 @@ async function pushSystemMessage(
     role: 'system',
     content,
     timestamp: new Date().toISOString(),
+    metadata: { localOutput: true },
   })
 }

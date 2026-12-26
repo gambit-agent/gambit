@@ -28,6 +28,8 @@ import { agentToolIds } from '../agents/agent-tool-policy'
 import { allowsSessionTool, createSessionRestriction, type SessionAgent } from '../agents/session-agent'
 import { describeModel } from '../lib/environment-context'
 import type { MessageAgentInput } from '../tasks/agent-task-runner'
+import type { UsageMeter, UsageSource } from '../lib/usage-types'
+import type { UsageTracker } from '../session/usage-tracker'
 import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
@@ -73,6 +75,8 @@ export interface ConversationRunnerDependencies {
   steering?: SteeringBridge
   /** Expands what the user typed mid-turn, as for a message of its own. */
   prepareSteering?: (text: string) => Promise<SteeringText>
+  /** Counts what the conversation costs, and holds requests at its limit. */
+  usage?: UsageTracker
   /** Results of background agents that arrive while a turn runs. */
   agentReports?: AgentReports
   /** The agent this conversation runs as. */
@@ -232,7 +236,12 @@ export class ConversationRunner {
       modelId: options.modelId,
       providerSlug: options.providerSlug,
       signal: options.signal,
+      meter: this.createMeter('summary'),
     })
+  }
+
+  private createMeter(source: UsageSource): UsageMeter | undefined {
+    return this.dependencies.usage?.createMeter({ conversationId: this.dependencies.store.conversationId, source })
   }
 
   /**
@@ -269,6 +278,7 @@ export class ConversationRunner {
   }
 
   private async executeTurn(options: RunConversationTurnOptions): Promise<ConversationTurnRecord> {
+    this.dependencies.usage?.resume(this.dependencies.store.conversationId)
     const preflightToolContext = this.dependencies.createToolContext({ signal: options.signal })
     const toolSuitePromise = this.createToolSuite({
       includeSpawnAgent: true,
@@ -339,7 +349,7 @@ export class ConversationRunner {
     const snapshot = this.dependencies.store.getSnapshot()
     const initialMessageCount = snapshot.messages.length
 
-    const selectModel = createModelSelector(options.apiKey)
+    const selectModel = createModelSelector(options.apiKey, this.createMeter('conversation'))
     const modelSettings = buildModelRuntimeSettings({
       reasoningEffort: options.reasoningEffort,
       providerSlug: options.providerSlug,

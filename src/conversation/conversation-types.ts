@@ -35,6 +35,8 @@ export interface ConversationMessage {
     memoryContext?: boolean
     /** Marks a hidden message produced by context compaction. */
     compactionSummary?: boolean
+    /** Output of a command such as /help, shown to the user only. */
+    localOutput?: boolean
     /** The todo list as it was when older messages were summarized. */
     todos?: TodoItem[]
     /** Images supplied with a user message. */

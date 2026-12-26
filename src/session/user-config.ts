@@ -22,6 +22,8 @@ export interface UserConfig {
   showThinking: boolean
   /** Whether the sidebar shows when there is room for it. */
   sidebar: boolean
+  /** US dollars a conversation may cost before Gambit asks; null for no limit. */
+  spendingLimit: number | null
   /** Model that writes compaction summaries; the conversation's own when null. */
   compactionModel: string | null
   providers: Record<string, UserConfigProviderCredential>
@@ -32,7 +34,7 @@ export function getUserConfigPath(): string {
 }
 
 function emptyUserConfig(): UserConfig {
-  return { maxDepth: null, theme: null, showThinking: false, sidebar: true, compactionModel: null, providers: {} }
+  return { maxDepth: null, theme: null, showThinking: false, sidebar: true, spendingLimit: null, compactionModel: null, providers: {} }
 }
 
 function parseProviderCredential(value: unknown): UserConfigProviderCredential | null {
@@ -91,6 +93,7 @@ function parseUserConfig(value: unknown): UserConfig {
       : null,
     showThinking: (value.showThinking ?? value.show_thinking) === true,
     sidebar: value.sidebar !== false,
+    spendingLimit: typeof value.spendingLimit === 'number' && value.spendingLimit > 0 ? value.spendingLimit : null,
     compactionModel: typeof value.compactionModel === 'string' && value.compactionModel.trim()
       ? value.compactionModel.trim()
       : null,
@@ -181,6 +184,12 @@ export async function writeThemePreference(
     }
 
     await writeUserConfigRecord(configPath, next)
+  })
+}
+
+export async function writeSpendingLimit(spendingLimit: number | null, configPath: string = getUserConfigPath()): Promise<void> {
+  return enqueueConfigUpdate(async () => {
+    await writeUserConfigRecord(configPath, { ...await readUserConfigRecord(configPath), spendingLimit })
   })
 }
 

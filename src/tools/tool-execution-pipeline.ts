@@ -260,6 +260,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       agentTaskRunner: context.agentTaskRunner,
       hookManager: context.hookManager,
       fileHistory: context.fileHistory,
+      usage: context.usage,
       toolRestriction: context.toolRestriction,
       agentExecutionOptions: context.agentExecutionOptions,
     }

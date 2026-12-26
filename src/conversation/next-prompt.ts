@@ -1,6 +1,7 @@
 import { generateText, type LanguageModel } from 'ai'
 
 import { buildModelRuntimeSettings, createModelSelector } from '../lib/model'
+import type { UsageMeter } from '../lib/usage-types'
 import type { ConversationMessage } from './conversation-types'
 
 /** Hard cap so a stray long completion cannot take over the composer. */
@@ -32,6 +33,8 @@ export interface GenerateNextPromptSuggestionOptions {
   modelId: string
   providerSlug?: string | null
   signal?: AbortSignal
+  /** Counts what the suggestion costs. */
+  meter?: UsageMeter
   /** Test seam: replaces the network model call. */
   generate?: NextPromptGenerator
 }
@@ -145,6 +148,7 @@ export async function generateNextPromptSuggestion({
   modelId,
   providerSlug,
   signal,
+  meter,
   generate,
 }: GenerateNextPromptSuggestionOptions): Promise<string | null> {
   const entries = collectNextPromptContext(messages)
@@ -154,7 +158,7 @@ export async function generateNextPromptSuggestion({
   }
 
   try {
-    const selectModel = createModelSelector(apiKey)
+    const selectModel = createModelSelector(apiKey, meter)
     // No reasoning effort: the suggestion is a cheap UI hint and should not
     // make the user wait on a thinking pass.
     const model = selectModel(trimmedModelId, buildModelRuntimeSettings({ providerSlug }))

@@ -1,3 +1,5 @@
+import { parseAmount } from '../lib/usage-types'
+
 export type LaunchMode = 'new' | 'continue' | 'resume-id' | 'resume-picker'
 export type OutputFormat = 'text' | 'json' | 'stream-json'
 export type HeadlessPermissionMode = 'Normal' | 'Plan' | 'Auto-accept' | 'acceptEdits'
@@ -18,6 +20,8 @@ export interface HeadlessLaunchOptions {
   permissionMode?: HeadlessPermissionMode
   mcpConfigPath?: string
   images?: string[]
+  /** US dollars this run may cost. */
+  maxCostUsd?: number
   /** Trust the folder for this run, so its plugins load. */
   trustWorkspace?: boolean
 }
@@ -83,6 +87,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
   let mcpConfigPath: string | undefined
   const images: string[] = []
   let trustWorkspace = false
+  let maxCostUsd: number | undefined
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -134,6 +139,16 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
       const next = readRequiredValue(argv, index)
       if (next.value && (OUTPUT_FORMATS as string[]).includes(next.value)) {
         outputFormat = next.value as OutputFormat
+        index += next.consumed
+      }
+      continue
+    }
+
+    if (arg === '--max-cost') {
+      const next = readRequiredValue(argv, index)
+      if (next.value !== undefined) {
+        // An amount that cannot be read must not mean no limit.
+        maxCostUsd = parseAmount(next.value) ?? 0
         index += next.consumed
       }
       continue
@@ -239,6 +254,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
           mcpConfigPath,
           images: images.length > 0 ? images : undefined,
           ...(trustWorkspace ? { trustWorkspace } : {}),
+          ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
         }
       : undefined
 
