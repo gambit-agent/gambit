@@ -176,6 +176,7 @@ async function executeWorkflowTool(
         isolation: options.isolation,
         model: options.modelId,
         extraTools,
+        partOf: workflowTask?.id,
         signal: options.signal,
       })
 

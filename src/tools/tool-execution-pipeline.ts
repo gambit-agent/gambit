@@ -249,6 +249,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       memoryStore: context.memoryStore,
       agentTaskRunner: context.agentTaskRunner,
       hookManager: context.hookManager,
+      fileHistory: context.fileHistory,
       toolRestriction: context.toolRestriction,
       agentExecutionOptions: context.agentExecutionOptions,
     }

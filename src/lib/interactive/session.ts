@@ -1,52 +1,16 @@
 import { cyclePermissionMode, DEFAULT_INTERACTIVE_PERMISSION_MODE, type PermissionMode } from '../../permissions/permission-rules'
-import type { UIMessage } from '../../types/chat'
 
 export type { PermissionMode }
 
-type Snapshot = {
-  messages: UIMessage[]
-}
+const MAX_REWIND_POINTS = 50
 
-const cloneMessages = (messages: UIMessage[]): UIMessage[] => {
-  try {
-    if (typeof structuredClone === "function") {
-      return structuredClone(messages)
-    }
-  } catch {
-    // fall back to JSON clone below
-  }
-  return JSON.parse(JSON.stringify(messages)) as UIMessage[]
-}
-
-const MAX_SNAPSHOTS = 5
-const MAX_SNAPSHOT_CHARS = 500_000
-
-function compactSnapshotMessages(messages: UIMessage[]): UIMessage[] | null {
-  const compacted = messages.map((message) => ({
-    ...message,
-    metadata: message.metadata
-      ? {
-          toolCallId: message.metadata.toolCallId,
-          toolName: message.metadata.toolName,
-          // Keep the exact boundary between multi-paragraph traces and replies on rewind.
-          reasoningText: message.metadata.reasoningText,
-        }
-      : undefined,
-  }))
-
-  if (JSON.stringify(compacted).length > MAX_SNAPSHOT_CHARS) {
-    return null
-  }
-  return compacted
-}
-
-export class InteractiveSession {
+/** `Point` is whatever a rewind needs to return to the moment before a message. */
+export class InteractiveSession<Point = unknown> {
   constructor(private thinking = false) {}
 
   private permissionMode: PermissionMode = DEFAULT_INTERACTIVE_PERMISSION_MODE
   private abortController: AbortController | null = null
-  private readonly snapshots: Snapshot[] = []
-  private readonly maxSnapshots = MAX_SNAPSHOTS
+  private readonly rewindPoints: Point[] = []
 
   get isThinkingEnabled(): boolean {
     return this.thinking
@@ -92,33 +56,12 @@ export class InteractiveSession {
     this.abortController = null
   }
 
-  pushSnapshot(messages: UIMessage[]): void {
-    try {
-      const compacted = compactSnapshotMessages(messages)
-      if (!compacted) {
-        return
-      }
-      this.snapshots.push({ messages: cloneMessages(compacted) })
-      while (this.snapshots.length > this.maxSnapshots) {
-        this.snapshots.shift()
-      }
-    } catch {
-      // best-effort snapshot; ignore failures
-    }
+  pushRewindPoint(point: Point): void {
+    this.rewindPoints.push(point)
+    if (this.rewindPoints.length > MAX_REWIND_POINTS) this.rewindPoints.shift()
   }
 
-  popSnapshot(): UIMessage[] | null {
-    if (!this.snapshots.length) {
-      return null
-    }
-    const snapshot = this.snapshots.pop()
-    if (!snapshot) {
-      return null
-    }
-    try {
-      return cloneMessages(snapshot.messages)
-    } catch {
-      return snapshot.messages.map((message) => ({ ...message }))
-    }
+  popRewindPoint(): Point | undefined {
+    return this.rewindPoints.pop()
   }
 }

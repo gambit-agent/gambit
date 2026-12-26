@@ -15,7 +15,7 @@ import { DOUBLE_ESC_INTERVAL_MS } from "../../config"
 import { readClipboardImage, readClipboardText } from "../clipboard-image"
 import { reportWarning } from "../diagnostics"
 import type { ImageAttachment } from "../image-attachments"
-import type { UIMessage } from "../../types/chat"
+import type { RewindPoint } from "../../app/rewind"
 import {
   resolveDownArrowAction,
   resolveUpArrowAction,
@@ -77,14 +77,15 @@ export interface UseInteractiveControllerOptions {
   attachments?: ImageAttachment[]
   setAttachments?: Dispatch<SetStateAction<ImageAttachment[]>>
   onImagePaste?: (image: { bytes?: Uint8Array; mediaType?: string; path?: string }) => void
-  messages: UIMessage[]
-  setMessages: Dispatch<SetStateAction<UIMessage[]>>
+  /** Marks the moment before a message is sent. */
+  createRewindPoint?: () => RewindPoint
   isRunning: boolean
   permissionMode?: PermissionMode
   onCyclePermissionMode?: () => void
   performSubmit: (value: string, options: SubmitOptions) => Promise<void>
   onAbort?: () => void
-  onRewind?: () => void
+  /** Go back to a point. The running turn has been told to stop. */
+  onRewind?: (point: RewindPoint) => void
   onBackgroundRequest?: (command: string) => boolean
   onToggleBackgroundTasks?: () => void
   /**
@@ -143,8 +144,7 @@ export function useInteractiveController({
   attachments = [],
   setAttachments,
   onImagePaste,
-  messages,
-  setMessages,
+  createRewindPoint,
   isRunning,
   permissionMode: externalPermissionMode,
   onCyclePermissionMode,
@@ -161,11 +161,11 @@ export function useInteractiveController({
   getComposerCursor,
 }: UseInteractiveControllerOptions): UseInteractiveControllerResult {
   // Lazy init so the session is only constructed once, not on every render.
-  const lazySessionRef = useRef<InteractiveSession | null>(null)
+  const lazySessionRef = useRef<InteractiveSession<RewindPoint> | null>(null)
   if (lazySessionRef.current === null) {
-    lazySessionRef.current = new InteractiveSession(initialThinkingEnabled)
+    lazySessionRef.current = new InteractiveSession<RewindPoint>(initialThinkingEnabled)
   }
-  const sessionRef = lazySessionRef as MutableRefObject<InteractiveSession>
+  const sessionRef = lazySessionRef as MutableRefObject<InteractiveSession<RewindPoint>>
   const historyRef = useRef<InteractiveHistory | null>(null)
   // The session is the single source of truth for the thinking toggle; the
   // React state mirrors it for rendering.
@@ -314,7 +314,7 @@ export function useInteractiveController({
         return "queued"
       }
 
-      session.pushSnapshot(messages)
+      if (createRewindPoint) session.pushRewindPoint(createRewindPoint())
       const signal = session.startRun()
 
       clearComposerDraft()
@@ -346,7 +346,7 @@ export function useInteractiveController({
       enqueueFollowUp,
       isRunning,
       materializePastedText,
-      messages,
+      createRewindPoint,
       onSubmitted,
       performSubmit,
       persistHistory,
@@ -428,11 +428,10 @@ export function useInteractiveController({
         setAttachmentsWithRef([])
         return
       }
-      const snapshot = sessionRef.current.popSnapshot()
-      if (snapshot) {
+      const point = sessionRef.current.popRewindPoint()
+      if (point) {
         sessionRef.current.abortRun()
-        setMessages(snapshot)
-        onRewind?.()
+        onRewind?.(point)
       }
       return
     }
@@ -455,7 +454,6 @@ export function useInteractiveController({
     resetPastedText,
     setAttachmentsWithRef,
     setInputValueWithRef,
-    setMessages,
   ])
 
   const handleShortcut = useCallback(

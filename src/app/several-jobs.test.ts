@@ -7,7 +7,7 @@ import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
 import { clearProviderCredential, setProviderCredential } from '../lib/provider-credentials'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { type AppRuntime, bootstrapAppRuntime } from './bootstrap'
-import { AGENT_REPORT_TURN, runPreparedTurn } from './turn-input'
+import { AGENT_REPORT_TURN, prepareTurnInput, runPreparedTurn } from './turn-input'
 
 /** The user sends more work while the main agent waits for agents. */
 
@@ -378,3 +378,87 @@ test('writing to an agent directly does not get around the limits of the convers
   expect(agentExecutionOptions?.toolIds).toContain('read')
   for (const id of ['write', 'bash', 'edit']) expect(agentExecutionOptions?.toolIds).not.toContain(id)
 })
+
+const file = async (name: string) => Bun.file(path.join(root, name)).text().catch(() => null)
+const writeFileCall = (name: string, content: string): Reply => ({ tool: 'write', args: { path: name, content } })
+
+test('rewinding takes back the files with the conversation, and /redo returns both', async () => {
+  await Bun.write(path.join(root, 'a.txt'), 'original')
+  await start([
+    writeFileCall('a.txt', 'one'), 'did one',
+    { tool: 'edit', args: { path: 'a.txt', oldString: 'one', newString: 'two' } },
+    { tool: 'patchFile', args: { patch: '--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n' } }, 'did two',
+    'and on',
+  ])
+  await turn('first')
+  const before = runtime.conversationStore.getSnapshot().messages
+  const point = runtime.rewinder.createPoint()
+  await turn('second')
+  expect([await file('a.txt'), await file('new.txt')]).toEqual(['two', 'new'])
+
+  await runtime.rewinder.rewind(point)
+  const { messages } = runtime.conversationStore.getSnapshot()
+  // Unabridged: the model still knows what its tools returned.
+  expect(messages.slice(0, -1)).toEqual(before)
+  expect(messages.at(-1)!.content).toBe('Rewound the conversation. /redo brings it back.\nRestored: a.txt, new.txt')
+  expect([await file('a.txt'), await file('new.txt')]).toEqual(['one', null])
+
+  expect(await prepareTurnInput(runtime, '/redo')).toMatchObject({ kind: 'local', output: expect.stringContaining('Files changed again: a.txt, new.txt') })
+  expect([await file('a.txt'), await file('new.txt')]).toEqual(['two', 'new'])
+  expect(runtime.conversationStore.getSnapshot().messages.some(({ content }) => content === 'did two')).toBe(true)
+
+  // Once the user goes on, there is no way back that would not lose something.
+  await runtime.rewinder.rewind(point)
+  await turn('something else')
+  expect(await runtime.rewinder.redo()).toContain('Nothing to redo')
+  expect(await file('a.txt')).toBe('one')
+}, 20_000)
+
+test('rewinding stops jobs started since and undoes their edits, but leaves an earlier job alone', async () => {
+  agentReplies = [
+    writeFileCall('early.txt', 'early job'), { tool: 'bash', args: { command: whenFile('go', 'echo x') } },
+    writeFileCall('late.txt', 'late job'), { tool: 'bash', args: { command: whenFile('go', 'echo x') } },
+    'early done',
+  ]
+  await start([spawn('one', { background: true }), 'ok', spawn('two', { background: true }), 'ok'])
+  const shells = () => runtime.taskRuntime.getSnapshot().tasks.filter(({ kind, status }) => kind === 'shell' && status === 'running').length
+  await turn('start one')
+  await until(() => shells() === 1)
+  const point = runtime.rewinder.createPoint()
+  await turn('start two')
+  await until(() => shells() === 2)
+
+  await runtime.rewinder.rewind(point)
+  expect([await file('early.txt'), await file('late.txt')]).toEqual(['early job', null])
+  expect(agents().map(({ title, status }) => [title, status]).sort()).toEqual([['Job one', 'running'], ['Job two', 'cancelled']])
+  expect(runtime.conversationStore.getSnapshot().messages.at(-1)!.content).toContain('Stopped 1 background job started since.')
+  await release('go')
+  await until(() => reported().length === 1)
+  expect(reported()[0]).toContain('early done')
+}, 20_000)
+
+test('rewinding in the middle of a turn waits for it to stop', async () => {
+  const slow = Promise.withResolvers<void>()
+  await start([writeFileCall('a.txt', 'half done'), () => {
+    slow.resolve()
+    return { tool: 'bash', args: { command: 'sleep 30' } }
+  }])
+  const point = runtime.rewinder.createPoint()
+  const controller = new AbortController()
+  const interrupted = turn('go', controller.signal)
+  await slow.promise
+  controller.abort()
+  await runtime.rewinder.rewind(point)
+  await interrupted
+  expect(await file('a.txt')).toBeNull()
+  expect(runtime.conversationStore.getSnapshot().messages.map(({ role }) => role)).toEqual(['system'])
+}, 20_000)
+
+test('a point of another conversation does nothing', async () => {
+  await start([writeFileCall('a.txt', 'kept'), 'ok'])
+  const point = runtime.rewinder.createPoint()
+  await turn('go')
+  await runtime.resetConversation()
+  await runtime.rewinder.rewind(point)
+  expect(await file('a.txt')).toBe('kept')
+}, 20_000)

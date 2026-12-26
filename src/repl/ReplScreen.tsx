@@ -1,6 +1,6 @@
 import { type ScrollBoxRenderable } from '@opentui/core'
 import { useRenderer, useTerminalDimensions } from '@opentui/react'
-import { useCallback, useEffect, useMemo, useRef, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 
 import type { LaunchOptions } from '../app/launch-options'
 import { subscribeRuntimeWarnings } from '../app/runtime-warnings'
@@ -13,7 +13,7 @@ import {
   useQuestionSnapshot,
   useTaskSnapshot,
 } from '../app/providers'
-import type { UIMessage } from '../types/chat'
+import { describeError } from '../lib/diagnostics'
 import { routeInput } from './input-router'
 import { layout, theme, useTheme } from '../ui/theme'
 import { useAskUserQuestionController } from '../ui/overlays/AskUserQuestionOverlay'
@@ -132,10 +132,6 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     selectById: selectModelById, setSelection: setModelSelection,
   } = modelPicker
 
-  const interactiveMessages = useMemo<UIMessage[]>(
-    () => conversation.messages.map((message) => ({ ...message, timestamp: new Date(message.timestamp) })),
-    [conversation.messages],
-  )
   const currentGoal = useMemo(() => getConversationGoal(conversation.messages), [conversation.messages])
   // The task store is scoped to the workspace, so it accumulates tasks from
   // every past conversation. The activity drawer and footer only surface the
@@ -235,16 +231,6 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     openConnectPicker: connectProvider.open,
   })
 
-  const setConversationMessages = useCallback(
-    (next: SetStateAction<UIMessage[]>) => {
-      const resolvedMessages = typeof next === 'function' ? next(interactiveMessages) : next
-      void runtime.conversationStore.replaceMessages(
-        resolvedMessages.map((message) => ({ ...message, timestamp: message.timestamp.toISOString() })),
-      )
-    },
-    [interactiveMessages, runtime.conversationStore],
-  )
-
   const composerInputActive =
     !sessionInitializing &&
     !zoomed &&
@@ -269,8 +255,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     attachments: composer.attachments,
     setAttachments: composer.setAttachments,
     onImagePaste: composer.handleImagePaste,
-    messages: interactiveMessages,
-    setMessages: setConversationMessages,
+    createRewindPoint: runtime.rewinder.createPoint,
     isRunning: conversation.status === 'running',
     permissionMode: permissionSnapshot.mode,
     onCyclePermissionMode: () => {
@@ -287,10 +272,12 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       runtime.conversationStore.setError('Generation cancelled.')
       runtime.conversationStore.setStatus('idle')
     },
-    onRewind: () => {
-      runtime.agentReports.pause()
+    onRewind: (point) => {
       runtime.conversationStore.setError(null)
       runtime.conversationStore.setStatus('idle')
+      void runtime.rewinder.rewind(point).catch((error: unknown) => {
+        runtime.conversationStore.setError(`Could not rewind: ${describeError(error)}`)
+      })
     },
     onBackgroundRequest: (rawCommand) => {
       const routed = routeInput(rawCommand)

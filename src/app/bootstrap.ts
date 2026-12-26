@@ -8,6 +8,8 @@ import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { AgentReports, formatJobReport, getJobTitle } from '../conversation/agent-reports'
+import { FileHistory } from '../session/file-history'
+import { Rewinder } from './rewind'
 import { SteeringBridge } from '../conversation/steering'
 import { appendRuntimeNotice } from '../conversation/turn-finalization'
 import { resolveMaxDelegationDepth, setWorkspaceRoot, workspaceRoot } from '../config'
@@ -59,6 +61,8 @@ export interface ConversationRuntimeServices {
   agentReports: AgentReports
   /** What the model is told with each message; see `turn-context.ts`. */
   turnContext: TurnContext
+  /** Takes the conversation and the files Gambit changed back to an earlier message. */
+  rewinder: Rewinder
   memoryStore: MemoryStore
   resetConversation: () => Promise<string>
   resumeConversation: (conversationId: string) => Promise<ConversationSessionSummary>
@@ -201,6 +205,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   await taskRuntime.initialize()
 
   const { endsWithTurn } = options
+  const fileHistory = new FileHistory()
   const createToolContext = (
     options: {
       allowedToolIds?: readonly string[]
@@ -215,6 +220,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     shellTaskRunner,
     memoryStore,
     hookManager,
+    fileHistory,
     signal: options.signal,
     endsWithTurn,
     agentExecutionOptions: options.agentExecutionOptions,
@@ -315,6 +321,14 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     steering,
     agentReports,
     turnContext,
+    rewinder: new Rewinder({
+      store: conversationStore,
+      runner: conversationRunner,
+      tasks: taskRuntime,
+      files: fileHistory,
+      reports: agentReports,
+      turnContext,
+    }),
     memoryStore,
     permissionEngine,
     questionEngine,

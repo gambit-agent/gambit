@@ -17,8 +17,6 @@ test('a message is visible during a running tool, editable, and removed when the
     controller = useInteractiveController({
       inputValue: draft,
       setInputValue: setDraft,
-      messages: [],
-      setMessages: () => {},
       isRunning: true,
       performSubmit: async () => {
         throw new Error('Unexpected second turn')

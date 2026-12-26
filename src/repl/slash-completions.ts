@@ -51,6 +51,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'agents', description: 'List the agents available for delegation, with their limits.' },
   { name: 'themes', description: 'Open the color theme picker.' },
+  { name: 'redo', description: 'Bring back what Esc Esc just undid, files included.' },
   { name: 'fork', argumentHint: '[title]', description: 'Fork the current conversation.' },
   { name: 'tree', description: 'Show the conversation tree.' },
 ]
