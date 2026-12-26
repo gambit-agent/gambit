@@ -55,8 +55,8 @@ function normalizeToolName(name: string): string {
   return mapped ?? trimmed
 }
 
-function mapPermissionMode(mode: HeadlessPermissionMode): PermissionMode {
-  if (mode === 'acceptEdits') return 'Auto-accept'
+export function mapPermissionMode(mode: HeadlessPermissionMode): PermissionMode {
+  if (mode === 'acceptEdits') return 'Accept-edits'
   return mode
 }
 
