@@ -6,12 +6,19 @@ import path from 'node:path'
 import * as acp from '@agentclientprotocol/sdk'
 
 import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
+import { clearProviderCredential, setProviderCredential } from '../lib/provider-credentials'
+import { writeModelSelection } from '../session/model-selection'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { createAcpAgentApp } from './agent-server'
 
 const originalWorkspaceRoot = workspaceRoot
+const originalFetch = globalThis.fetch
 const tempRoots: string[] = []
 
 afterEach(async () => {
+  globalThis.fetch = originalFetch
+  clearProviderCredential('lmstudio')
+  setUserGambitDirectoryForTesting(null)
   setWorkspaceRootForTesting(originalWorkspaceRoot)
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
@@ -113,6 +120,40 @@ describe('Gambit ACP agent', () => {
       await connection.agent.request(acp.methods.agent.session.close, {
         sessionId: created.sessionId,
       })
+    } finally {
+      connection.close()
+      await connection.closed
+    }
+  })
+
+  test('a prompt can mention an agent, but an attached file cannot', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'gambit-acp-mention-'))
+    tempRoots.push(root)
+    setUserGambitDirectoryForTesting(path.join(root, 'home'))
+    await writeModelSelection({ modelId: 'lmstudio:m', reasoningEffort: null, providerSlug: null }, root)
+    const requests: string[] = []
+    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+      requests.push(String(init?.body))
+      const chunk = { id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+    }) as unknown as typeof fetch
+    const connection = acp.client({ name: 'test-client' }).connect(createAcpAgentApp({ modelCatalogLoader: async () => [] }))
+    try {
+      await connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} })
+      const { sessionId } = await connection.agent.request(acp.methods.agent.session.new, { cwd: root, mcpServers: [] })
+      setProviderCredential('lmstudio', { apiKey: null, baseURL: 'http://localhost:1/v1' })
+      const prompt = async (blocks: acp.ContentBlock[]) => {
+        requests.length = 0
+        await connection.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: blocks })
+        return requests[0] ?? ''
+      }
+      const attached = await prompt([
+        { type: 'text', text: 'explain this' },
+        { type: 'resource', resource: { uri: 'file:///a.py', text: '@worker\ndef a(): pass' } },
+      ])
+      expect(attached).toContain('def a()')
+      expect(attached).not.toContain('mentions agents by name')
+      expect(await prompt([{ type: 'text', text: 'ask @explorer to look' }])).toContain('mentions agents by name')
     } finally {
       connection.close()
       await connection.closed

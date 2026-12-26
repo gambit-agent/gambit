@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import type { TextareaRenderable } from '@opentui/core'
 
+import { getMentionMatches, type MentionMatch } from '../agent-mentions'
 import {
   findActiveFileMention,
-  getFileMentionMatches,
   replaceActiveFileMention,
   type ActiveFileMention,
 } from '../file-mentions'
@@ -19,7 +19,7 @@ export interface FileMentionCompletion {
   isOpen: boolean
   query: string
   selectedIndex: number
-  results: string[]
+  results: MentionMatch[]
 }
 
 const closedFileMentionState: FileMentionCompletion & { mention: ActiveFileMention | null } = {
@@ -93,7 +93,7 @@ export function useMentionCompletion({
       return
     }
 
-    void getFileMentionMatches(mention.query).then((matches) => {
+    void getMentionMatches(mention.query).then((matches) => {
       if (fileMentionRequestIdRef.current !== requestId) {
         return
       }
@@ -103,7 +103,7 @@ export function useMentionCompletion({
         mention,
         query: mention.query,
         selectedIndex: 0,
-        results: matches.map((match) => match.path),
+        results: matches,
       })
     }).catch(() => {
       if (fileMentionRequestIdRef.current === requestId) {
@@ -175,13 +175,13 @@ export function useMentionCompletion({
 
   const selectFileMention = useCallback(() => {
     const mention = fileMentionState.mention
-    const filePath = fileMentionState.results[fileMentionState.selectedIndex]
-    if (!mention || !filePath) {
+    const match = fileMentionState.results[fileMentionState.selectedIndex]
+    if (!mention || !match) {
       closeFileMention()
       return
     }
 
-    const next = replaceActiveFileMention(inputValue, mention, filePath)
+    const next = replaceActiveFileMention(inputValue, mention, match.insertText)
     setInputValue(next.value)
     const textarea = textareaRef.current
     if (textarea) {
