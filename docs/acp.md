@@ -9,9 +9,10 @@ server uses newline-delimited JSON-RPC over standard input and output.
 gambit acp
 ```
 
-The client supplies the absolute workspace directory when it creates or resumes a
-session. Configure provider credentials with Gambit's `/connect` flow before
-starting the ACP process. Model selection itself is available inside ACP clients.
+The client supplies the absolute workspace directory when it creates, lists or
+resumes a session; the first workspace a process receives binds it. Configure
+provider credentials with Gambit's `/connect` flow before starting the ACP
+process. Model selection itself is available inside ACP clients.
 
 ## Configure Zed
 
@@ -59,12 +60,13 @@ messages exchanged with Gambit.
 
 Gambit exposes three ACP session configuration options:
 
-- **Model** (`category: model`) — loaded from the same fallback and live provider
-  catalogs as the TUI. The selected model is persisted in the workspace's Gambit
-  model-selection file.
-- **Permission mode** (`category: mode`) — Normal, Auto-accept, or Plan.
-- **Reasoning effort** (`category: thought_level`) — Default or a supported Gambit
-  reasoning level.
+- **Model** (`id: model`, `category: model`) — loaded from the same fallback and
+  live provider catalogs as the TUI. The selected model is persisted in the user
+  data directory's `model-selection.json` (`~/.gambit`, or `GAMBIT_DATA_HOME`).
+- **Permission mode** (`id: permission-mode`, `category: mode`) — Normal,
+  Auto-accept, or Plan.
+- **Reasoning effort** (`id: reasoning-effort`, `category: thought_level`) — Default
+  or a supported Gambit reasoning level.
 
 Project plugins load only in folders you have trusted in the interactive Gambit.
 
@@ -76,16 +78,19 @@ live provider discovery. `/model` reports the current model, and
 
 On new and resumed sessions Gambit publishes an ACP
 `available_commands_update`. It includes the canonical built-in catalog plus
-project and user commands loaded from `.gambit/commands`.
+project commands from `.gambit/commands` and user commands from `~/.gambit/commands`
+(or `GAMBIT_DATA_HOME/commands`).
 
 | Commands | ACP behavior |
 | --- | --- |
 | `/help` | Lists the commands advertised for the current workspace. |
 | `/model [model-id]` | Shows or changes the active model. |
 | `/clear`, `/reset` | Clears Gambit's context while retaining the ACP session identity. |
-| `/goal`, `/workflow`, `/skill`, `/compact`, `/tree` | Use Gambit's headless command path; commands that produce prompts continue through the normal model turn. |
+| `/goal`, `/swarm`, `/workflow`, `/team`, `/skill` | Use the shared command path in `src/app/turn-input.ts`; commands that produce prompts continue through the normal model turn. |
+| `/compact`, `/tree`, `/agents`, `/hooks`, `/permissions`, `/memory`, `/context`, `/cost`, `/redo` | Use the shared command path and return text only. |
 | Project/user custom commands | Expand and execute through the same command and hook machinery as headless mode. |
 | `/connect`, `/resume`, `/themes`, `/mcp`, `/fork` | Are advertised for catalog parity and return ACP-specific guidance because their interactive UI or session ownership belongs to Gambit TUI or the client. |
+| `/diff`, `/sidebar` | Are advertised for catalog parity but are interactive-TUI only; with no project/user command of the same name they fall through to the shared command path, which answers with the unknown-command message. |
 
 ## Supported protocol surface
 

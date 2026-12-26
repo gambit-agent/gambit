@@ -24,13 +24,14 @@ legacy 2025-era `initialize` handshake. No user configuration chooses the era.
 | Tools | yes | yes |
 | Resources and templates | yes | yes |
 | Prompts | yes | yes |
-| Pagination | SDK aggregates pages, capped at 64 | same |
+| Pagination | SDK aggregates pages; more than 64 pages fails with `LIST_PAGINATION_EXCEEDED` | same |
 | Caching hints | `ttlMs` / `cacheScope`, absent TTL treated as immediately stale | n/a |
-| Tasks extension | yes (Beta) | not available (extension is 2026-07-28 only) |
+| Tasks extension | yes (experimental in the 2.6.0 client) | not available (extension is 2026-07-28 only) |
 | List-change subscriptions | `subscriptions/listen` | `notifications/*/list_changed` |
 | MRTR (`requestState` retry) | yes | n/a |
 
-Events, elicitation, sampling, roots, and logging are not implemented; see
+The Events extension and client handlers for elicitation, sampling, roots, and
+logging are not implemented; see
 [Not supported or deprecated](#not-supported-or-deprecated).
 
 ## Configuration
@@ -71,7 +72,7 @@ same document shape can be edited with tools. Fields:
 
 | Field | Applies to | Notes |
 |---|---|---|
-| `name` | all | Unique server id, used in tool names and permission subjects. |
+| `name` | all | Server id shown in config; keep it equal to the object key, which connection lookup and permission subjects use (discovered tool ids use this `name`). |
 | `type` | all | `stdio` or `streamable-http`. |
 | `command`, `args` | stdio | Launch command and arguments. |
 | `cwd` | stdio | Working directory for the spawned process. |
@@ -93,7 +94,7 @@ Eleven built-in tools manage servers and browse their surface:
 
 | Tool | Purpose | Permission-gated |
 |---|---|---|
-| `list-mcp-servers` | List configured servers, including `cwd`. | no |
+| `list-mcp-servers` | List configured servers (enabled only unless `includeDisabled`), including `cwd` for stdio. | no |
 | `add-mcp-server` | Add a server; accepts `cwd` and `headers`. | yes |
 | `remove-mcp-server` | Remove a server from the config. | yes |
 | `toggle-mcp-server` | Enable or disable a server. | yes |
@@ -121,6 +122,10 @@ tens of thousands of tokens that way. So the model gets some tools only by name:
 - all `mcp__` tools, when their definitions take more than 2,000 tokens together.
   `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that limit. With `0` they are always
   loaded on demand, and with a very high number never.
+
+Moving tools out of the request only happens when the on-demand set is worth at
+least 500 tokens, since the two loader tools would otherwise save nothing; the
+management and team tools alone already clear that bar.
 
 Two tools stand in for them. `findTools` lists the names and returns the
 description and parameters of the ones asked for, or of those that match a
@@ -151,12 +156,12 @@ agent is told not to change project files that way.
 
 ## Tasks extension
 
-The Tasks extension (`io.modelcontextprotocol/tasks`, Beta) lets a server answer
-an expensive `tools/call` with a task handle instead of blocking. Gambit handles
-the polling transparently:
+The Tasks extension (`io.modelcontextprotocol/tasks`, experimental in the 2.6.0
+client) lets a server answer an expensive `tools/call` with a task handle
+instead of blocking. Gambit handles the polling transparently:
 
 - A task handle is polled with `tasks/get` at the interval the server reports in
-  `pollIntervalMs`.
+  `pollIntervalMs` (1 second when the server gives none).
 - The completed task's result is returned to the model exactly like a direct
   tool result.
 - Failed and cancelled tasks are surfaced as tool errors, not empty results.
@@ -166,26 +171,29 @@ the polling transparently:
 
 ## Multi round-trip requests and client capabilities
 
-Gambit enables `inputRequired.autoFulfill`, so a server that needs another round
-trip can retry the request: when the server returns a retry that only needs
-`requestState` echoed back, Gambit resubmits automatically and the model sees a
-single normal result.
+Gambit enables `inputRequired.autoFulfill` (the SDK default, up to 10 rounds),
+so a server that needs another round trip can retry the request: when it answers
+`input_required` with only `requestState`, Gambit waits briefly and resubmits
+with the state echoed back; the model sees a single normal result.
 
 Gambit deliberately does **not** declare elicitation, sampling, or roots client
-capabilities, and those features are deprecated in 2026-07-28. Servers that
-require them fail with a capability error (for example `-32021`, naming the
-missing capability) rather than prompting the user or hanging. The fix is
-server-side: expose the operation as a tool the client can drive with plain
-arguments.
+capabilities. Sampling and roots are deprecated in 2026-07-28 (SEP-2577);
+elicitation is still current, but Gambit registers no handler for it either.
+Servers that require a missing capability fail with a capability error (for
+example `-32021`, naming the missing capability) rather than prompting the user
+or hanging, and an embedded input request that needs one fails with the SDK's
+missing-handler `CAPABILITY_NOT_SUPPORTED` error. The fix is server-side: expose
+the operation as a tool the client can drive with plain arguments.
 
 ## List-change subscriptions
 
 Tools, prompts, and resources are subscribed for change notifications. On
 2026-07-28 the client auto-opens `subscriptions/listen`; on legacy servers it
 handles `notifications/tools/list_changed`, `prompts/list_changed`, and
-`resources/list_changed`. In both cases the notification refreshes the discovery
-cache, so a server can add or retract a tool mid-conversation and the next tool
-list reflects it without reconnecting.
+`resources/list_changed`. A tools notification refreshes the discovery cache,
+so a server can add or retract a tool mid-conversation and the next tool list
+reflects it without reconnecting; prompts and resources are fetched on demand,
+so their notifications only need to report errors.
 
 ## Tool result handling
 
@@ -210,15 +218,17 @@ is a task, Gambit also sends `tasks/cancel` cooperatively.
 ## Transport notes
 
 - `stdio` spawns the server as a child process with `command`, `args`, `cwd`,
-  and `env`. Process lifetime follows the Gambit session.
+  and `env` (the inherited environment plus overrides). Process lifetime follows
+  the Gambit session.
 - `streamable-http` posts JSON-RPC to `url` with static auth headers. There is
   no transport session to re-establish in 2026-07-28.
 - HTTP+SSE is not supported. Servers that only offer it need an upgrade to
   `streamable-http`.
-- Pagination is aggregated by the SDK up to a cap of 64 pages per listing.
+- Pagination is aggregated by the SDK; `listMaxPages` defaults to 64 and
+  exceeding it fails the listing with `LIST_PAGINATION_EXCEEDED`.
 - Caching hints (`ttlMs`, `cacheScope`) are handled by the SDK; an absent TTL is
-  treated as immediately stale, so those listings are re-fetched rather than
-  reused.
+  treated as immediately stale (the default TTL is 0), so those listings are
+  re-fetched rather than reused.
 
 ## Not supported or deprecated
 
@@ -226,7 +236,7 @@ These are intentionally out of scope for now:
 
 - The Events extension (`io.modelcontextprotocol/events`).
 - MCP Apps and embedded UI.
-- Completions (`completion/complete`) tools.
+- Completions (`completion/complete`).
 - OAuth flows; use static tokens and headers instead.
 - Client handlers for elicitation, sampling, roots, and logging (`logging/setLevel`).
 - `ping` as a liveness check.
@@ -242,7 +252,7 @@ bun test src/tools/mcp.integration.test.ts
 bun test src/tools/mcp-http.integration.test.ts
 ```
 
-The suites resolve their config through `GAMBIT_DATA_HOME` (or the test
-override) instead of the real `~/.gambit/mcp-servers.json`. Run
-`bun run tsc --noEmit` alongside them when changing the MCP client bridge or the
-management tools.
+Both suites point the config at a temporary file with `setMCPConfigPathOverride`,
+and Bun's test preload sets `GAMBIT_DATA_HOME` to a temporary root, so the real
+`~/.gambit/mcp-servers.json` is never touched. Run `bun run typecheck` alongside
+them when changing the MCP client bridge or the management tools.

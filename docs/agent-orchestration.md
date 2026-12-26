@@ -2,13 +2,13 @@
 
 ## What happens during a swarm
 
-The interactive and headless paths share the same [command preparation](../src/agents/swarm.ts). The coordinator checks that `runAgents` is enabled and submits three explorer assignments through the tool executor. The conversation stores the batch as a tool call with its results, so a resumed session can replay the evidence. The coordinator then takes its normal model turn. The three assignments cover behavior, possible changes and verification. They use the selected model and receive the issue text and expanded file mentions.
+The interactive, headless and ACP paths share the same [swarm preparation](../src/agents/swarm.ts). The coordinator checks that `runAgents` is enabled and submits three explorer assignments through the tool executor. The conversation stores the batch as a tool call with its results, so a resumed session can replay the evidence. The coordinator then takes its normal model turn. The three assignments cover behavior, possible changes and verification. They use the selected model and receive the issue text and expanded file mentions.
 
 Explorers can read and search, also on the web. The previous explorer policy included slash commands, which can expand embedded shell directives. That route is now closed. Tools of MCP servers go to the default agent, workers and custom agents that allow them, never to explorers. Each level of delegation intersects the role's tools with the caller's visible tools. With `--allowed-tools runAgents,read,grep,write`, the explorers receive only `read` and `grep`.
 
 [Custom agents](../README.md#custom-agents) go through the same steps. Their files are parsed in [agent-files.ts](../src/agents/agent-files.ts), where a limit that cannot be enforced removes the tool rather than being ignored. Command rules such as `Bash(git diff:*)` also apply to anything the agent delegates. Model precedence is the workflow call's `model`, then the agent file, then the caller's model.
 
-With `--agent`, the [session agent](../src/agents/session-agent.ts) narrows the main conversation in the same way. The main conversation has tools that delegated agents never get, so an agent with a tool list does not receive them unless it names them. Delegated agents get the plain base prompt, not the session agent's instructions, and at most its tools.
+With `--agent`, the [session agent](../src/agents/session-agent.ts) narrows the main conversation in the same way. The conversation controls (`askUserQuestion`, `enterPlanMode`, `exitPlanMode`, `updateTodos`) always stay; tools outside the delegated set follow the definition's `otherTools` rule, so a custom agent with a `tools` list gets only the `mcp__…` entries it names (or `*` for all), and a read-only definition gets none. Delegated agents get the plain base prompt, not the session agent's instructions, and at most its tools.
 
 ## Running work concurrently
 
@@ -40,7 +40,7 @@ Unlike other agents, members can write to agents they did not start. The convers
 
 Each working agent has a [mailbox](../src/agents/agent-mailbox.ts) that it reads between steps. A message that arrives after its last step starts another round. The mailbox closes in the same moment it is found empty, so a message is either read or refused, and a refused one resumes the agent instead.
 
-When a run ends, however it ends, its context is saved as `messages.json` next to its transcript. Resuming reopens the same task, with the current definition, prompt and permissions but the original model. Reopening is atomic in the task store, so two windows cannot resume the same agent.
+When a run ends, however it ends, its context is saved as `messages.json` next to its transcript. Resuming reopens the same task with the current definition, permissions and tool policy and the new message as prompt, but on the original model. Reopening is atomic in the task store, so two windows cannot resume the same agent.
 
 Outside a team, an agent can only message agents it started. Otherwise a read-only agent could have a more capable one act for it. The main conversation can message any agent in it.
 
@@ -48,22 +48,22 @@ A background result goes to the agent that started the work if that agent is sti
 
 ## Staying available
 
-A turn reads new messages between steps, so a tool that waits for something would hold them up. Tools that can wait long (`bash`, `workflow`, `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`) take `onInterrupt` from the tool context, which comes from an [InterruptSource](../src/lib/interrupts.ts). When a message arrives, the wait ends and the work is detached: it no longer follows the turn's abort signal, and it is reported when it ends. A new tool that can wait long should do the same.
+A turn reads new messages between steps, so a tool that waits for something would hold them up. Tools that can wait long (`bash`, `workflow`, `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `webFetch`, `webSearch`) take `onInterrupt` from the tool context, which comes from an [InterruptSource](../src/lib/interrupts.ts). When a message arrives, the wait ends and the work is detached: it no longer follows the turn's abort signal, and it is reported when it ends. A new tool that can wait long should do the same.
 
 A message also ends a step in which the model has only been thinking: the [stream runner](../src/lib/streaming/model-stream-runner.ts) drops it and starts again from the same context plus the message. Once text or a tool call has begun, the step is finished. A message the turn cannot take, such as a command, does not drop a thought.
 
 The user can write to an agent from its view. The message goes to its mailbox like any other, or resumes it with the prompt and limits a turn would give it. Its report quotes the user's messages, so that the conversation that started it understands the result.
 
 - In the main conversation the source is the [steering bridge](../src/conversation/steering.ts), told by the user's queued messages.
-- In an agent it is the agent's mailbox. Only `sendMessage` interrupts; reports from work the agent started wait until it looks.
+- In an agent it is the agent's mailbox. `sendMessage` and a message from the user or the lead interrupt; reports and teammate messages wait until it looks.
 
 A job decides whether to report just before it saves its result (`beginFinishing` in the [task runtime](../src/tasks/task-runtime.ts)). From then on it cannot be detached, and the caller waits the last moment for it. So a result is either returned or reported, never both or neither. A message the turn could not take, such as one with an image, interrupts the current step only; otherwise the turn could never wait again.
 
-All kinds of jobs report through one function in `bootstrap.ts`: to the agent that started the job if it is still working, otherwise to the conversation. Cancelled jobs are not reported.
+All kinds of jobs report through one function in `bootstrap.ts`: to the agent that started the job if it is still working, otherwise to the conversation. Cancelled jobs are not reported; a command that timed out is, when nobody is waiting for it.
 
 ## Performance measurements
 
-Run `bun run bench:tasks`. The fixture uses an isolated data root, 500 historical records, eight active tasks and ten concurrent bursts per sample. Each sample checks that all 508 tasks and all eight final progress values survived. Times below are five local samples in milliseconds on Windows with Bun 1.4.2.
+Run `bun run bench:tasks`. The fixture uses an isolated data root, 500 historical records, eight active tasks and ten rounds of eight concurrent updates per sample. Each sample checks that all 508 tasks and all eight final progress values survived. Times below are five local samples in milliseconds on Windows with Bun 1.4.2.
 
 | Implementation | Samples | Median | Decision |
 | --- | --- | ---: | --- |
@@ -71,7 +71,7 @@ Run `bun run bench:tasks`. The fixture uses an isolated data root, 500 historica
 | Batch updates and merge changed rows in memory | 57.7, 59.5, 59.7, 59.3, 54.4 | 59.3 | Replaced to simplify snapshot consistency |
 | Batch updates and publish the committed records | 74.2, 59.5, 66.8, 66.9, 61.9 | 66.8 | Kept |
 
-The final median is about 7 times faster for this workload. The test suite checks the number of notifications per burst to avoid machine-dependent timing failures. These figures measure task persistence and notification overhead. Model latency and network time are outside the benchmark.
+The final median is about 7 times faster for this workload. The test suite checks the number of notifications per batch of updates to avoid machine-dependent timing failures. These figures measure task persistence and notification overhead. Model latency and network time are outside the benchmark.
 
 ## Verification and limits
 
