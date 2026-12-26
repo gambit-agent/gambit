@@ -33,6 +33,12 @@ An agent can only message agents it started. Otherwise a read-only agent could h
 
 A background result goes to the agent that started the work if that agent is still working, and to the conversation otherwise. Nothing is reported while someone waits for the task with `waitForTasks`. In the conversation a report is written to the transcript at once, and [AgentReports](../src/conversation/agent-reports.ts) tracks what the model has not seen: a running turn takes it at its next step, and the TUI starts a turn when idle.
 
+## Staying available
+
+A turn reads new messages between steps, so a tool that waits for agents would hold them up. `spawnAgent`, `runAgents`, `sendMessage` and `waitForTasks` therefore listen for user input in the main conversation (`onUserInput` in the tool context, fed by the [steering bridge](../src/conversation/steering.ts)). When the user queues a message, the wait ends and the agents are detached: they no longer follow the turn's abort signal, and they report like any background agent.
+
+An agent decides whether to report just before it saves its result. From then on it cannot be detached, and the caller waits the last moment for it. So a result is either returned or reported, never both or neither. A message that cannot be steered, such as one with an image, interrupts the current step only; otherwise the turn could never wait again.
+
 ## Performance measurements
 
 Run `bun run bench:tasks`. The fixture uses an isolated data root, 500 historical records, eight active tasks and ten concurrent bursts per sample. Each sample checks that all 508 tasks and all eight final progress values survived. Times below are five local samples in milliseconds on Windows with Bun 1.4.2.
