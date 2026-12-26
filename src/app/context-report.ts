@@ -56,12 +56,14 @@ export function adviseOnContext({ parts, used, compactAt, results, items }: Cont
 
 /** Everything below the bar and its legend. */
 export function formatContextDetails(breakdown: ContextBreakdown): string {
-  const { tools, results, items, measured, hasUnknownMcpTools } = breakdown
+  const { tools, onDemand, results, items, measured, hasUnknownMcpTools } = breakdown
   const advice = adviseOnContext(breakdown)
   return [
     formatItems('Largest in the conversation', items),
     results.length > 1 && formatItems('Tool results', results),
     formatItems('Largest tool definitions', tools, 5),
+    onDemand && onDemand.count > 0
+      && `${onDemand.count} more tools are loaded only when needed, which keeps ${formatTokens(onDemand.tokens)} tokens out of every request.`,
     [
       'Sizes are estimates.',
       measured !== null && `The provider counted ${formatTokens(measured)} tokens for the last request and its reply.`,

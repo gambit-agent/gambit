@@ -124,6 +124,8 @@ export interface ToolDefinition<InputSchema extends ZodTypeAny, Output> {
   shouldPersistLargeResult?: boolean
   maxInlineResultChars?: number
   hiddenFromModel?: boolean
+  /** Rarely needed: the model only gets the name, and loads the rest when it wants the tool. */
+  onDemand?: boolean
   /**
    * Declares that the tool cannot change anything the user would want to
    * approve. A tool that is neither `readOnly` nor provides

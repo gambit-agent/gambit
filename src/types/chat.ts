@@ -14,6 +14,8 @@ export interface UIMessage {
     toolArgs?: unknown;
     toolResult?: unknown;
     toolStatus?: "started" | "completed" | "failed" | "cancelled";
+    /** The model made this call through `useTool`. */
+    toolOnDemand?: boolean;
     /** Display-only reasoning text; excluded from content replayed to the model. */
     reasoningText?: string;
     memoryContext?: boolean;

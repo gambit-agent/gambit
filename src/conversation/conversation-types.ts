@@ -24,6 +24,8 @@ export interface ConversationMessage {
     toolResult?: unknown
     toolStatus?: 'started' | 'completed' | 'failed' | 'cancelled'
     toolArtifactPath?: string
+    /** The model made this call through `useTool`. */
+    toolOnDemand?: boolean
     /** ATIF subagent trajectory references attached to a tool result. */
     subagentTrajectoryRefs?: AtifSubagentTrajectoryRef[]
     reasoningStartedAt?: string

@@ -7,6 +7,7 @@ import type {
 } from "@ai-sdk/provider-utils";
 import type { JSONValue } from "@ai-sdk/provider";
 
+import { wrapToolCall } from "../tools/on-demand-tools";
 import type { UIMessage } from "../types/chat";
 
 type ToolResultContentPart =
@@ -161,7 +162,9 @@ export function toCoreMessages(messages: UIMessage[]): ModelMessage[] {
   for (const message of messages) {
     if (message.role === "tool") {
       const toolCallId = message.metadata?.toolCallId ?? message.id;
-      const toolName = message.metadata?.toolName ?? "tool";
+      const { toolName, input } = message.metadata?.toolOnDemand
+        ? wrapToolCall(message.metadata.toolName ?? "tool", message.metadata.toolArgs)
+        : { toolName: message.metadata?.toolName ?? "tool", input: message.metadata?.toolArgs };
       const toolSource = resolveToolReplaySource(message);
 
       if (!openAssistant) {
@@ -181,7 +184,7 @@ export function toCoreMessages(messages: UIMessage[]): ModelMessage[] {
           type: "tool-call",
           toolCallId,
           toolName,
-          input: normalizeJsonValue(message.metadata?.toolArgs ?? {}),
+          input: normalizeJsonValue(input ?? {}),
         };
         openAssistant.content.push(toolCall);
       }

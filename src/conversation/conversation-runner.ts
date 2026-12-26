@@ -9,7 +9,8 @@ import { reportWarning } from '../lib/diagnostics'
 import { getTodos } from '../lib/todos'
 import { formatSavedMemories, memoryPolicyPrompt } from '../memory/memory-prompt'
 import { MemoryStore } from '../memory/memory-store'
-import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '../tools/index'
+import { createAiToolMap, createRuntimeToolSuite, listOnDemandTools, type RuntimeToolOptions, type RuntimeToolSuite } from '../tools/index'
+import { countDefinitionTokens, createToolCallRepair, unwrapToolCall } from '../tools/on-demand-tools'
 import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
@@ -133,8 +134,8 @@ export function buildDelegatedAgentBaseSystemPrompt(
 export class ConversationRunner {
   private activeTurn: Promise<void> = Promise.resolve()
   private readonly history = new ExactHistory()
-  /** Tool definitions of the last request. */
-  private lastTools: Map<string, number> | null = null
+  /** Tool definitions of the last request, and those it only named. */
+  private lastTools: { sent: Map<string, number>; onDemand: ContextBreakdown['onDemand'] } | null = null
 
   constructor(private readonly dependencies: ConversationRunnerDependencies) {}
 
@@ -256,13 +257,13 @@ export class ConversationRunner {
   async measureContextOverhead(): Promise<void> {
     const { store, baseSystemPrompt, sessionAgent } = this.dependencies
     if (store.getSnapshot().contextOverheadTokens > 0) return
-    const [{ registry, executor }, savedMemories] = await Promise.all([
+    const [toolSuite, savedMemories] = await Promise.all([
       this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: false }),
       this.loadSavedMemories(),
     ])
     const tokens = await estimatePromptOverhead(
       [baseSystemPrompt, sessionAgent?.instructions, memoryPolicyPrompt, savedMemories].filter(Boolean).join('\n\n'),
-      createAiToolMap(registry, executor, { isToolAllowed: this.isToolAllowed }),
+      (await this.selectTools(toolSuite)).tools,
     )
     if (store.getSnapshot().contextOverheadTokens === 0) store.setContextOverhead(tokens)
   }
@@ -290,6 +291,17 @@ export class ConversationRunner {
     return { basePrompt, goalSystemPrompt, savedMemories, environment, sections }
   }
 
+  private async selectTools({ registry, executor }: RuntimeToolSuite, options: RuntimeToolOptions = {}) {
+    const selection = { ...options, isToolAllowed: this.isToolAllowed, loadOnDemand: true }
+    const tools = createAiToolMap(registry, executor, selection)
+    const onDemand = listOnDemandTools(registry, selection)
+    return {
+      tools,
+      onDemand,
+      sizes: { sent: await measureTools(tools), onDemand: { count: onDemand.length, tokens: countDefinitionTokens(onDemand) } },
+    }
+  }
+
   /** What the next request would be made of. */
   async measureContext({ modelId, apiKey = '' }: { modelId?: string; apiKey?: string } = {}): Promise<ContextBreakdown> {
     const { store, usage } = this.dependencies
@@ -298,12 +310,9 @@ export class ConversationRunner {
       this.buildPrompt({ modelId }),
       modelId ? getModelContextLength(modelId, apiKey) : DEFAULT_MODEL_CONTEXT_LENGTH,
     ])
-    let tools = this.lastTools
-    if (!tools) {
-      // Without connecting to MCP servers, which waits until they are needed.
-      const { registry, executor } = await this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: false })
-      tools = await measureTools(createAiToolMap(registry, executor, { isToolAllowed: this.isToolAllowed }))
-    }
+    // Without connecting to MCP servers, which waits until they are needed.
+    const { sent: tools, onDemand } = this.lastTools
+      ?? (await this.selectTools(await this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: false }))).sizes
     const sumTools = (isWanted: (id: string) => boolean) => [...tools].reduce((sum, [id, tokens]) => sum + (isWanted(id) ? tokens : 0), 0)
     const docs = estimateTokens(basePrompt.split(PROJECT_DOC_SEPARATOR).slice(1).join(PROJECT_DOC_SEPARATOR))
     const memory = estimateTokens(savedMemories)
@@ -321,6 +330,7 @@ export class ConversationRunner {
     return {
       parts,
       tools: bySize(tools),
+      onDemand,
       results: analyzed.results,
       items: analyzed.items,
       used: Object.values(parts).reduce((sum, tokens) => sum + tokens, 0),
@@ -381,15 +391,14 @@ export class ConversationRunner {
         parent: sessionAgent ? createSessionRestriction(sessionAgent.definition) : undefined,
       }),
     }
-    const { registry, executor } = await toolSuitePromise
-    const tools = createAiToolMap(registry, executor, {
+    const toolSuite = await toolSuitePromise
+    const { executor } = toolSuite
+    const { tools, onDemand, sizes } = await this.selectTools(toolSuite, {
       ...toolContext,
       allowedToolIds: options.allowedToolIds,
       disabledToolIds: options.disabledToolIds,
-      isToolAllowed: this.isToolAllowed,
     })
-
-    this.lastTools = await measureTools(tools)
+    this.lastTools = sizes
     const overheadTokens = await estimatePromptOverhead(systemPrompt, tools)
     this.dependencies.store.setContextOverhead(overheadTokens)
     await this.compact({
@@ -457,6 +466,7 @@ export class ConversationRunner {
           sentMessages = messages
         },
         tools,
+        repairToolCall: onDemand.length > 0 ? createToolCallRepair(onDemand) : undefined,
         maxSteps,
         signal: options.signal,
         promptCacheKey: this.dependencies.store.conversationId,
@@ -495,7 +505,8 @@ export class ConversationRunner {
           onTextDelta: async (chunk) => {
             await assistantBuilder.appendText(chunk)
           },
-          onToolCall: async (part) => {
+          onToolCall: async (call) => {
+            const part = unwrapToolCall(call)
             // The text streamed since the last tool call is this call's
             // preamble, so closing the segment has to happen before anything
             // else can overwrite it.
@@ -516,13 +527,15 @@ export class ConversationRunner {
               content,
               args: part.input ?? {},
               status: 'started',
+              onDemand: part.onDemand,
               preamble: toolPreambles.get(toolCallId),
             })
           },
-          onToolResult: async (part) => {
-            if (part.preliminary) {
+          onToolResult: async (call) => {
+            if (call.preliminary) {
               return
             }
+            const part = unwrapToolCall(call)
             const toolCallId = part.toolCallId ?? generateId()
             const content = formatToolEvent({
               toolName: part.toolName ?? 'unknown',
@@ -537,10 +550,12 @@ export class ConversationRunner {
               args: part.input ?? {},
               result: part.output,
               status: 'completed',
+              onDemand: part.onDemand,
               preamble: toolPreambles.get(toolCallId),
             })
           },
-          onToolError: async (part, errorMessage) => {
+          onToolError: async (call, errorMessage) => {
+            const part = unwrapToolCall(call)
             const toolCallId = part.toolCallId ?? generateId()
             const content = formatToolEvent({
               toolName: part.toolName ?? 'unknown',
@@ -555,6 +570,7 @@ export class ConversationRunner {
               args: part.input ?? {},
               result: `Error: ${errorMessage}`,
               status: 'failed',
+              onDemand: part.onDemand,
               preamble: toolPreambles.get(toolCallId),
             })
           },
@@ -735,6 +751,7 @@ export class ConversationRunner {
       result?: unknown
       status: 'started' | 'completed' | 'failed'
       artifactPath?: string
+      onDemand?: boolean
       preamble?: ToolPreamble
     },
   ): Promise<void> {
@@ -752,6 +769,7 @@ export class ConversationRunner {
           toolResult: options.result,
           toolStatus: options.status,
           toolArtifactPath: options.artifactPath,
+          toolOnDemand: options.onDemand,
           // Metadata is replaced wholesale here, so the preamble captured when
           // the call started has to be re-applied on every later update.
           toolPreamble: options.preamble?.text,
@@ -774,6 +792,7 @@ export class ConversationRunner {
           toolResult: options.result,
           toolStatus: options.status,
           toolArtifactPath: options.artifactPath,
+          toolOnDemand: options.onDemand,
           toolPreamble: options.preamble?.text,
           toolPreambleSourceId: options.preamble?.sourceId,
         },
