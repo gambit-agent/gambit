@@ -7,6 +7,7 @@ import type { QuestionEngine } from '../questions/question-engine'
 import type { ShellTaskRunner } from '../tasks/shell-task-runner'
 import type { HookManager } from '../hooks/plugin-hooks'
 import type { TaskRuntime } from '../tasks/task-runtime'
+import type { TeamRunner } from '../teams/team-runner'
 import type { OnInterrupt } from '../lib/interrupts'
 import type { FileHistory } from '../session/file-history'
 import type { UsageTracker } from '../session/usage-tracker'
@@ -35,6 +36,8 @@ export interface ToolExecutionContext {
   shellTaskRunner?: ShellTaskRunner
   memoryStore?: MemoryStore
   agentTaskRunner?: AgentTaskRunner
+  /** Absent for agents, which cannot start teams. */
+  teamRunner?: TeamRunner
   hookManager?: HookManager
   /** Remembers files as they were before a change, for rewinding. */
   fileHistory?: FileHistory

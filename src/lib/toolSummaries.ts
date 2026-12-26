@@ -219,6 +219,16 @@ function summarizeWeb(toolId: 'webFetch' | 'webSearch', input: unknown, output: 
   }
 }
 
+function describeTeamStart(args: Record<string, unknown> | null): string | undefined {
+  const names = Array.isArray(args?.members) ? args.members.flatMap((member) => asString(asRecord(member)?.name) ?? []) : []
+  return [asString(args?.name), names.join(', ')].filter(Boolean).join(': ') || undefined
+}
+
+function describeTeamTasks(args: Record<string, unknown> | null): string | undefined {
+  const id = asString(args?.id)
+  return [asString(args?.action), id && `#${id.replace(/^#/, '')}`, formatInlineText(args?.result)].filter(Boolean).join(' ') || undefined
+}
+
 /** What `findTools` was asked for. */
 export function describeToolLookup(args: Record<string, unknown> | null): string | undefined {
   const names = Array.isArray(args?.names) ? args.names.filter((name) => typeof name === 'string') : []
@@ -439,6 +449,12 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
         headline: 'Running delegated agents',
         detail: Array.isArray(args?.agents) ? `${args.agents.length} agents` : undefined,
       }
+    case 'startTeam':
+      return { headline: 'Starting team', detail: describeTeamStart(args) }
+    case 'teamTasks':
+      return { headline: 'Team tasks', detail: describeTeamTasks(args) }
+    case 'messageTeam':
+      return { headline: `Writing to ${asString(args?.to) ?? 'the team'}`, detail: formatInlineText(args?.message) ?? undefined }
     case 'sendMessage':
       return { headline: 'Messaging agent', detail: formatInlineText(args?.message) ?? undefined }
     case 'workflow':
@@ -549,6 +565,12 @@ export function summarizeToolCompletion(
 
   if (toolId === 'spawnAgent') {
     return withArtifactNote(summarizeSpawnAgent(input, output), options.artifactPath)
+  }
+
+  if (toolId === 'startTeam') return { headline: 'Started team', detail: describeTeamStart(asRecord(input)) }
+  if (toolId === 'teamTasks') return { headline: 'Team tasks', detail: describeTeamTasks(asRecord(input)) }
+  if (toolId === 'messageTeam') {
+    return { headline: `Wrote to ${asString(asRecord(input)?.to) ?? 'the team'}`, detail: formatInlineText(asRecord(input)?.message) ?? undefined }
   }
 
   if (toolId === 'sendMessage') {

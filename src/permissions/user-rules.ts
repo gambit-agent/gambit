@@ -44,7 +44,7 @@ const RULE_GROUPS: Readonly<Record<string, readonly string[]>> = {
   read: ['read', 'grep', 'glob'],
 }
 const FILE_TOOLS = new Set(['read', 'grep', 'glob', 'edit', 'write', 'patchFile'])
-const AGENT_TOOLS = new Set(['spawnAgent', 'runAgents'])
+const AGENT_TOOLS = new Set(['spawnAgent', 'runAgents', 'startTeam'])
 /** Questions to the user, which no rule can answer. */
 const USER_DECISIONS = new Set(['exitPlanMode', 'enterPlanMode', 'askUserQuestion'])
 
@@ -70,7 +70,7 @@ export function explainInvalidRule(text: string): string | null {
   if (toolIds.includes('webFetch')) {
     return parseSitePattern(argument) ? null : 'needs the name of a site in parentheses, such as docs.python.org or *.python.org'
   }
-  return toolIds.every((id) => id === 'bash' || FILE_TOOLS.has(id) || AGENT_TOOLS.has(id) || id === 'sendMessage')
+  return toolIds.every((id) => id === 'bash' || FILE_TOOLS.has(id) || AGENT_TOOLS.has(id) || ['sendMessage', 'teamTasks', 'messageTeam'].includes(id))
     ? null
     : 'has a limit in parentheses, which only commands, files, agents and WebFetch support'
 }
@@ -171,7 +171,8 @@ function matchesRule(text: string, action: RuleAction, toolId: string, input: Re
     return restricts ? paths.some(matches) : paths.length > 0 && paths.every(matches)
   }
   if (AGENT_TOOLS.has(id)) {
-    const agents = Array.isArray(input.agents) ? input.agents as Array<{ role?: unknown }> : [input]
+    const several = input.agents ?? input.members
+    const agents = Array.isArray(several) ? several as Array<{ role?: unknown }> : [input]
     const matches = ({ role }: { role?: unknown }) => String(role ?? 'default') === argument
     return restricts ? agents.some(matches) : agents.length > 0 && agents.every(matches)
   }

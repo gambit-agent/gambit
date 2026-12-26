@@ -12,6 +12,9 @@ export class AgentMailbox {
   private open = true
   private readonly interrupts = new InterruptSource()
 
+  /** Hears about every message that was accepted. */
+  onPost?: () => void
+
   /** For the agent's tools, so that it hears a message while it waits for something. */
   readonly onInterrupt = this.interrupts.on
 
@@ -23,6 +26,7 @@ export class AgentMailbox {
     if (this.open) {
       this.messages.push(message)
       if (urgent) this.interrupts.notify()
+      this.onPost?.()
     }
     return this.open
   }

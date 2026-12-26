@@ -1,6 +1,6 @@
 import { type ScrollBoxRenderable } from '@opentui/core'
 import { useRenderer, useTerminalDimensions } from '@opentui/react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 
 import type { LaunchOptions } from '../app/launch-options'
 import { subscribeRuntimeWarnings } from '../app/runtime-warnings'
@@ -35,7 +35,7 @@ import { ReplFooter } from './components/ReplFooter'
 import { ReplHeader } from './components/ReplHeader'
 import { ReplNotices } from './components/ReplNotices'
 import { SessionZoom } from './components/SessionZoom'
-import { hasSidebarRoom, Sidebar, SIDEBAR_WIDTH } from './components/Sidebar'
+import { getTeamTodos, hasSidebarRoom, Sidebar, SIDEBAR_WIDTH } from './components/Sidebar'
 import {
   ReplOverlayManager,
   getReplOverlayFocus,
@@ -527,12 +527,16 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   }, [runtime.conversationStore])
 
   const todos = useMemo(() => getTodos(conversation.messages), [conversation.messages])
+  const team = useSyncExternalStore(
+    runtime.teamRunner.subscribe,
+    () => runtime.teamRunner.getTeam(conversation.conversationId)?.getSnapshot() ?? null,
+  )
   const cost = useUsage(runtime.usage, conversation.conversationId)
   const changedFiles = useChangedFiles(runtime.fileHistory, conversation.conversationId)
   const permissionFiles = usePermissionDiff(permissionSnapshot.activeRequest)
   const isScrolledUp = useScrolledUp(scrollboxRef)
   const showSidebar = wantsSidebar && hasSidebarRoom(terminalWidth)
-    && (todos.length > 0 || changedFiles.length > 0 || activeTasks.length > 0 || Boolean(currentGoal))
+    && (todos.length > 0 || team !== null || changedFiles.length > 0 || activeTasks.length > 0 || Boolean(currentGoal))
   const isEmpty = !sessionInitializing && conversation.messages.every(({ hidden }) => hidden)
 
   return (
@@ -563,6 +567,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         {showSidebar ? (
           <Sidebar
             todos={todos}
+            team={team}
             files={changedFiles}
             jobs={activeTasks}
             goal={currentGoal}
@@ -579,6 +584,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         </box>
       ) : null}
       {showSidebar ? null : <TodoStrip todos={todos} />}
+      {showSidebar || !team ? null : <TodoStrip title={`Team ${team.name}`} todos={getTeamTodos(team)} />}
 
       <ReplNotices
         error={conversation.error}

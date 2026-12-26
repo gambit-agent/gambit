@@ -499,6 +499,16 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
   }
 
   const { agentReport, reportTitle } = message.metadata ?? {}
+  if (agentReport === 'message' && reportTitle && !transcriptMode) {
+    // The first paragraph only tells the model who it is from.
+    const [, ...said] = message.content.split('\n\n')
+    return (
+      <box flexDirection="row" gap={1} paddingX={layout.messagePaddingX}>
+        <text flexShrink={0} fg={theme.infoFg} attributes={TextAttributes.BOLD}>{`${reportTitle}:`}</text>
+        <text flexShrink={1} selectable fg={theme.assistantFg}>{said.join('\n\n')}</text>
+      </box>
+    )
+  }
   if (agentReport && reportTitle && !transcriptMode) {
     // Gambit sums the result up in its reply; Ctrl+O shows it in full.
     const failed = agentReport === 'failed'

@@ -17,11 +17,24 @@ With `--agent`, the [session agent](../src/agents/session-agent.ts) narrows the 
 | `/swarm <issue>` | A user requests parallel investigation | The coordinator receives the three reports before its first model step |
 | `spawnAgent` | One independent assignment | Foreground output or a background task ID |
 | `runAgents` | Several independent assignments | Ordered reports or an ordered list of background IDs |
+| `startTeam` | Parts that depend on each other or need discussion | One report when the team is done, and messages of members in between |
 | `workflow` | Data-dependent calls, branching or aggregation | A script returns the selected evidence and a run summary |
 
 A batch admits four agents by default. A queued task can be cancelled before it obtains a slot. A foreground batch follows the caller's signal. Background work has its own controller so a later turn can collect the results. A failed launch cancels siblings already submitted. A failed agent appears in the completed batch alongside successful results.
 
 Use `Ctrl+B` to inspect activity. Task tools in a conversation filter on its session ID. A wait in `any` mode returns the terminal subset, including failures and cancellations. Remove those IDs before waiting on the remainder.
+
+## Teams
+
+[Team](../src/teams/team.ts) holds the members, the tasks and the rules for who gets what; it knows nothing about agents. [TeamRunner](../src/teams/team-runner.ts) starts the members as ordinary background agents and connects the two.
+
+- **Tasks are handed out.** A member gets its next task with the answer to completing one, or when it ends its turn: first those meant for it, then the first free one. A task is free when everything it depends on is completed. New tasks can only depend on earlier ones, so there are no circles.
+- **Waiting costs nothing.** A member without work stays in `waitForWork` between two rounds of its [runner](../src/agents/agent-runner.ts), with its mailbox open. A task or a message wakes it. It counts as working from the moment the message is accepted, or the team could end while an answer is on its way.
+- **Tasks are not lost.** What a member gives back, or held when it failed or was stopped, goes to the others with the reason. The same member does not get it again by itself. A member that ends its turn with a task in hand is reminded once.
+- **The end.** A team is over when all members wait, no background job of theirs is running, and whoever still holds a task has had a last call. Open tasks are named in the report. The members' own results are not reported one by one.
+- **Limits.** One team per conversation, two to eight members, 60 tasks, and 30 messages per member so that two agents cannot talk forever. Agents cannot start teams. Teams end with the process and are not resumed.
+
+Unlike other agents, members can write to agents they did not start. The conversation put them together, and a message says who it is from and that it allows nothing. Still, a read-only member can ask a more capable one to do something, so do not mix members you would not let talk.
 
 ## Messages and reports
 
@@ -29,7 +42,7 @@ Each working agent has a [mailbox](../src/agents/agent-mailbox.ts) that it reads
 
 When a run ends, however it ends, its context is saved as `messages.json` next to its transcript. Resuming reopens the same task, with the current definition, prompt and permissions but the original model. Reopening is atomic in the task store, so two windows cannot resume the same agent.
 
-An agent can only message agents it started. Otherwise a read-only agent could have a more capable one act for it. The main conversation can message any agent in it.
+Outside a team, an agent can only message agents it started. Otherwise a read-only agent could have a more capable one act for it. The main conversation can message any agent in it.
 
 A background result goes to the agent that started the work if that agent is still working, and to the conversation otherwise. Nothing is reported while someone waits for the task with `waitForTasks`. In the conversation a report is written to the transcript at once, and [AgentReports](../src/conversation/agent-reports.ts) tracks what the model has not seen: a running turn takes it at its next step, and the TUI starts a turn when idle.
 

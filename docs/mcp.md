@@ -117,7 +117,7 @@ prompt is never skipped because of server-supplied metadata.
 The definition of a tool is sent with every request, and a large server can add
 tens of thousands of tokens that way. So the model gets some tools only by name:
 
-- the management tools above, always;
+- the management tools above, and those for agent teams, always;
 - all `mcp__` tools, when their definitions take more than 2,000 tokens together.
   `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that limit. With `0` they are always
   loaded on demand, and with a very high number never.

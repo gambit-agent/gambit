@@ -12,6 +12,7 @@ import { createFileTools } from './file-tools'
 import { createMemoryTools } from './memory-tool'
 import { createActivateSkillTool } from './skill-tool'
 import { createTaskTools } from './task-tools'
+import { createTeamTools } from './team-tools'
 import { createTodoTool } from './todo-tool'
 import { createWebTools } from './web-tools'
 import { createWorkflowTool } from './workflow-tool'
@@ -63,7 +64,7 @@ export async function createBuiltInToolDefinitions(
   }
 
   if (options.includeSpawnAgent !== false) {
-    tools.push(...createAgentTools(customAgents))
+    tools.push(...createAgentTools(customAgents), ...createTeamTools(customAgents))
   }
 
   return tools

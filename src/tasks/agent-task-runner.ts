@@ -47,6 +47,14 @@ export interface RunAgentTaskInput {
   extraTools?: ToolSet
   /** Task of the workflow the agent works for. */
   partOf?: string
+  /** For a member of a team, which stays available until the team is done. */
+  membership?: {
+    tools: ToolSet
+    waitForWork: NonNullable<AgentRunnerOptions['waitForWork']>
+    onMessage: () => void
+    /** Called in place of a report, however the agent ended. */
+    onEnd: (task: TaskRecord, result?: AgentTaskResult) => void
+  }
   signal?: AbortSignal
   /** Lets a caller that is waiting be interrupted by the user; the agent then goes on in the background. */
   onInterrupt?: OnInterrupt
@@ -65,7 +73,7 @@ export interface AgentTaskResult {
 }
 
 export interface MessageAgentInput
-  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'isolation' | 'model' | 'extraTools'> {
+  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'isolation' | 'model' | 'extraTools' | 'membership'> {
   taskId: string
   message: string
   /** The user wrote to the agent directly, past the one that started it. */
@@ -101,7 +109,7 @@ export interface RunAgentBatchItemInput {
 }
 
 export interface RunAgentBatchInput
-  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools' | 'isolation' | 'model'> {
+  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools' | 'isolation' | 'model' | 'membership'> {
   agents: RunAgentBatchItemInput[]
   concurrency?: number
 }
@@ -429,6 +437,7 @@ export class AgentTaskRunner {
       throw new Error(`Agent ${resumed?.task.id} is already running in another Gambit window.`)
     }
     const mailbox = new AgentMailbox()
+    mailbox.onPost = input.membership?.onMessage
     this.mailboxes.set(createdTask.id, mailbox)
 
     const controller = new AbortController()
@@ -501,7 +510,8 @@ export class AgentTaskRunner {
         },
         createTools: this.createChildTools,
         sessionId: input.sessionId,
-        extraTools: input.extraTools,
+        extraTools: input.membership?.tools ?? input.extraTools,
+        waitForWork: input.membership?.waitForWork,
         appendTranscript: runHandle.appendTranscript,
         updateProgress: async (summary) => {
           await runHandle.updateProgress(summary)
@@ -532,7 +542,7 @@ export class AgentTaskRunner {
 
     /** Report to whoever started the agent, unless they are already waiting for it. */
     const reportEnd = (task: TaskRecord, output: string, wanted: boolean): void => {
-      if (wanted) this.onDetachedEnd?.(task, output)
+      if (wanted && !input.membership) this.onDetachedEnd?.(task, output)
     }
 
     const runToEnd = async (): Promise<AgentTaskResult> => {
@@ -556,12 +566,14 @@ export class AgentTaskRunner {
 
         // Cancelled at the last moment: the store keeps that status.
         if (completedTask?.status === 'completed') reportEnd(completedTask, output, report)
-        return {
+        const ended: AgentTaskResult = {
           task: completedTask ?? createdTask,
           output,
           summary: result.summary,
           ...(keptWorktree ? { worktree: keptWorktree } : {}),
         }
+        input.membership?.onEnd(ended.task, ended)
+        return ended
       } catch (error) {
         await finishWorktree()
         await runHandle.fail(error)
@@ -580,12 +592,16 @@ export class AgentTaskRunner {
           error: cancelled ? null : message,
         })
         if (cancelled) {
-          return {
-            task: failedTask ?? createdTask,
+          const ended: AgentTaskResult = {
+            task: failedTask ?? { ...createdTask, status: 'cancelled' },
             output: (keptWorktree as KeptWorktree | null)?.note ?? '',
             summary: 'Delegated agent cancelled',
+            ...(keptWorktree ? { worktree: keptWorktree } : {}),
           }
+          input.membership?.onEnd(ended.task, ended)
+          return ended
         }
+        input.membership?.onEnd(failedTask ?? { ...createdTask, status: 'failed', error: message })
         reportEnd(failedTask ?? { ...createdTask, status: 'failed', error: message }, '', report)
         throw Object.assign(new Error(message), {
           task: failedTask ?? createdTask,
