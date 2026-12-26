@@ -69,6 +69,13 @@ function CostSection({ cost }: { cost: ConversationCost }) {
   )
 }
 
+/** The team section already names the team, so a member's job shows just its name. */
+export function formatSidebarJobTitle(title: string, teamName: string | undefined): string {
+  const formatted = formatTaskTitle(title)
+  const prefix = teamName ? `${teamName}: ` : ''
+  return prefix && formatted.startsWith(prefix) ? formatted.slice(prefix.length) : formatted
+}
+
 /** A team's tasks with who does them. */
 export function getTeamTodos({ tasks }: TeamSnapshot): TodoItem[] {
   return tasks.map(({ title, status, owner, assignee }) => {
@@ -145,7 +152,7 @@ export function Sidebar({ todos, team, files, jobs, goal, cost, onOpenChanges, o
             const elapsed = [spent?.costUsd ? formatUsd(spent.costUsd, spent.isEstimated) : null, formatTaskElapsed(job, now)].filter(Boolean).join(' ')
             return (
               <box key={job.id} flexDirection="row" justifyContent="space-between" height={1}>
-                <text wrapMode="none" fg={theme.assistantFg} content={truncateMiddle(formatTaskTitle(job.title), innerWidth - elapsed.length - 1)} />
+                <text wrapMode="none" fg={theme.assistantFg} content={truncateMiddle(formatSidebarJobTitle(job.title, team?.name), innerWidth - elapsed.length - 1)} />
                 <text wrapMode="none" fg={theme.mutedFg} content={elapsed} />
               </box>
             )
