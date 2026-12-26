@@ -221,3 +221,27 @@ while (true) {}
     ),
   ).rejects.toThrow('Script execution timed out')
 })
+
+test('custom agents are roles, and a role that does not exist is an error', async () => {
+  const calls: WorkflowAgentRunOptions[] = []
+  const run = (options: string) => runWorkflow(
+    `export const meta = { name: 'roles', description: 'roles' }\nreturn await agent('x', ${options})`,
+    {
+      customAgents: ['reviewer'],
+      agent: {
+        run: async (_prompt, agentOptions) => {
+          calls.push(agentOptions)
+          return 'ok'
+        },
+      },
+    },
+  )
+  await run("{ role: 'reviewer' }")
+  await run("{ agentType: 'reviewer' }")
+  await run("{ agentType: 'a careful historian' }")
+  expect(calls.map(({ role }) => role)).toEqual(['reviewer', 'reviewer', 'default'])
+  expect(calls[1]?.instructions).not.toContain('persona')
+  expect(calls[2]?.instructions).toContain('persona: a careful historian')
+  // Falling back to the default role would give it every tool.
+  await expect(run("{ role: 'reviewr' }")).rejects.toThrow('unknown agent role "reviewr"')
+})

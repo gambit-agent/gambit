@@ -161,6 +161,24 @@ export async function activateSkill(name: string): Promise<SkillActivation> {
   };
 }
 
+/**
+ * Instructions of skills an agent starts with. Their `allowed-tools` does not
+ * apply: the agent's own definition says which tools it has.
+ */
+export async function loadSkillInstructions(names: readonly string[]): Promise<{ content: string; missing: string[] }> {
+  if (names.length === 0) return { content: "", missing: [] };
+  const skills = await loadSkills({ fresh: true });
+  const found = names.flatMap((name) => skills.find((skill) => skill.name === name) ?? []);
+  const rendered = await Promise.all(
+    found.map(async (skill) =>
+      renderSkillContent({ ...skill, allowedTools: undefined }, await listSkillResources(skill.directoryPath))),
+  );
+  return {
+    content: rendered.join("\n\n"),
+    missing: names.filter((name) => !found.some((skill) => skill.name === name)),
+  };
+}
+
 export function buildActivateSkillToolDescription(skills: SkillDefinition[]): string {
   const header = [
     "Activate an installed Agent Skill when a task matches its catalog description.",

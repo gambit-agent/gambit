@@ -1,4 +1,5 @@
 import { loadSlashCommands } from '../../lib/slashCommands'
+import { loadCustomAgents } from '../../agents/agent-files'
 import { loadSkills } from '../../lib/skills'
 import { reportWarning } from '../../lib/diagnostics'
 import type { AnyToolDefinition } from '../tool-types'
@@ -22,13 +23,17 @@ export interface CreateBuiltInToolDefinitionOptions {
 export async function createBuiltInToolDefinitions(
   options: CreateBuiltInToolDefinitionOptions = {},
 ): Promise<AnyToolDefinition[]> {
-  const [cachedSlashCommands, cachedSkills] = await Promise.all([loadSlashCommands(), loadSkills()])
+  const [cachedSlashCommands, cachedSkills, customAgents] = await Promise.all([
+    loadSlashCommands(),
+    loadSkills(),
+    loadCustomAgents(),
+  ])
 
   const tools: AnyToolDefinition[] = [
     ...createFileTools(),
     ...createCommandTools(cachedSlashCommands),
     ...createTaskTools(),
-    ...createWorkflowTool(),
+    ...createWorkflowTool(customAgents),
     ...createMemoryTools(),
     enterPlanModeTool,
     exitPlanModeTool,
@@ -54,7 +59,7 @@ export async function createBuiltInToolDefinitions(
   }
 
   if (options.includeSpawnAgent !== false) {
-    tools.push(...createAgentTools())
+    tools.push(...createAgentTools(customAgents))
   }
 
   return tools

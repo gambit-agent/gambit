@@ -49,6 +49,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'reset', description: 'Start a fresh conversation.' },
   { name: 'mcp', description: 'Open MCP server management.' },
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
+  { name: 'agents', description: 'List the agents available for delegation, with their limits.' },
   { name: 'themes', description: 'Open the color theme picker.' },
   { name: 'fork', argumentHint: '[title]', description: 'Fork the current conversation.' },
   { name: 'tree', description: 'Show the conversation tree.' },

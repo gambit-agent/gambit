@@ -22,3 +22,23 @@ export const agentToolIds = [
 ] as const
 
 export type AgentToolId = (typeof agentToolIds)[number]
+
+/** Follow up on background work. */
+export const taskToolIds: readonly AgentToolId[] = [
+  'readTaskOutput',
+  'listTasks',
+  'getTaskStatus',
+  'waitForTasks',
+  'cancelTask',
+]
+
+/** Cannot change anything. */
+export const readOnlyAgentToolIds: readonly AgentToolId[] = [
+  'read',
+  'glob',
+  'grep',
+  'readTaskOutput',
+  'listTasks',
+  'getTaskStatus',
+  'waitForTasks',
+]

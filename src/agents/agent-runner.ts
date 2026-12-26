@@ -1,5 +1,6 @@
 import { type ToolSet } from 'ai'
 
+import { reportWarning } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
 import { toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
@@ -9,6 +10,8 @@ import { getCompactionThreshold, getModelContextLength } from '../lib/model-info
 import { maxAgentSteps } from '../config'
 import { createStepCompactor, estimatePromptOverhead } from '../conversation/step-compaction'
 import { createSummarizer } from '../conversation/summarizer'
+import { loadSkillInstructions } from '../lib/skills'
+import { ToolRestriction } from '../tools/tool-restriction'
 import type { AgentDefinition } from './agent-types'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -50,13 +53,30 @@ export interface AgentRunnerResult {
   summary: string
 }
 
+/** The definition's instructions, its skills, and how long it may run. */
+async function buildAgentInstructions(definition: AgentDefinition): Promise<string> {
+  const skills = await loadSkillInstructions(definition.skills ?? [])
+  if (skills.missing.length > 0) {
+    reportWarning(`Agent "${definition.id}" lists skills that are not installed: ${skills.missing.join(', ')}`)
+  }
+  return [
+    definition.systemPromptAddendum,
+    skills.content,
+    definition.maxTurns
+      && `You are stopped after ${definition.maxTurns} model turns. A turn can hold several tool calls. Write your final answer before then.`,
+  ].filter(Boolean).join('\n\n')
+}
+
 /**
  * Runs a single background agent turn with its own tool context and transcript.
  * Streams reasoning and tool calls back to the caller via progress callbacks.
  */
 export class AgentRunner {
   async run(options: AgentRunnerOptions): Promise<AgentRunnerResult> {
+    const { definition } = options
     const parentTools = options.agentExecutionOptions?.toolIds
+    const parentRestriction = options.agentExecutionOptions?.toolRestriction
+    const maxSteps = Math.min(definition.maxTurns ?? Infinity, options.agentExecutionOptions?.maxSteps ?? maxAgentSteps)
     const tools = await options.createTools(
       options.definition.allowedToolIds?.filter(id => !parentTools || parentTools.includes(id)),
       {
@@ -68,7 +88,13 @@ export class AgentRunner {
         delegationDepth: options.agentExecutionOptions?.delegationDepth ?? 1,
         maxDelegationDepth: options.agentExecutionOptions?.maxDelegationDepth,
         maxSteps: options.agentExecutionOptions?.maxSteps,
-        toolRestriction: options.agentExecutionOptions?.toolRestriction,
+        toolRestriction: definition.toolRules
+          ? new ToolRestriction({
+              source: `agent "${definition.id}"`,
+              allowedTools: definition.toolRules,
+              parent: parentRestriction,
+            })
+          : parentRestriction,
         workspaceRoot: options.agentExecutionOptions?.workspaceRoot,
       },
       options.sessionId,
@@ -87,7 +113,7 @@ export class AgentRunner {
     // Compose the ephemeral system prompt for this agent run.
     const systemPrompt = [
       options.baseSystemPrompt,
-      options.definition.systemPromptAddendum,
+      await buildAgentInstructions(definition),
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -179,7 +205,7 @@ export class AgentRunner {
           })),
         ),
         tools: mergedTools,
-        maxSteps: options.agentExecutionOptions?.maxSteps ?? maxAgentSteps,
+        maxSteps,
         signal: options.signal,
         promptCacheKey: turnId,
         compact: createStepCompactor({
@@ -307,7 +333,12 @@ export class AgentRunner {
       await cancelInFlightToolCalls()
     }
 
-    const finalText = result.text || assistantContent.trim()
+    // Still calling tools on its last step: it was cut off rather than done.
+    const cutOff = !result.aborted && result.finishReason === 'tool-calls' && result.stepCount >= maxSteps
+    const finalText = [
+      result.text || assistantContent.trim(),
+      cutOff && `[Agent stopped at its limit of ${maxSteps} turns. Its work may be unfinished.]`,
+    ].filter(Boolean).join('\n\n')
     // Reasoning already has its own transcript entries. Keep the delegation result concise.
     await flushReasoning()
     await options.appendTranscript({

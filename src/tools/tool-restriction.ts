@@ -9,6 +9,8 @@ interface ToolRule {
   toolIds: readonly string[]
   /** Restricts bash to matching commands, from `Bash(git add:*)`. */
   command?: string
+  /** An argument such as `src/**` in `Read(src/**)`, which is not enforced. */
+  ignoredArgument?: string
 }
 
 /** Never blocked: they cannot change anything, and are how work is finished or handed back. */
@@ -32,13 +34,16 @@ const TOOL_GROUPS: Readonly<Record<string, readonly string[]>> = {
   spawnAgent: ['spawnAgent', 'runAgents'],
 }
 
-function parseRule(entry: string): ToolRule {
+/** Parse one `allowed-tools` entry. */
+export function parseToolRule(entry: string): ToolRule {
   const [, name = entry, argument] = /^([^(]+)\(([^)]*)\)$/.exec(entry) ?? []
   const toolId = canonicalToolId(resolveToolName(name))
-  const command = argument?.trim()
+  const limit = argument?.trim()
+  const effective = limit && limit !== '*' ? limit : undefined
   return {
     toolIds: TOOL_GROUPS[toolId] ?? [toolId],
-    command: toolId === 'bash' && command && command !== '*' ? command : undefined,
+    command: toolId === 'bash' ? effective : undefined,
+    ignoredArgument: toolId === 'bash' ? undefined : effective,
   }
 }
 
@@ -78,7 +83,7 @@ interface Layer {
 }
 
 function createLayer(source: string, allowedTools: readonly string[] | undefined): Layer | null {
-  return allowedTools?.length ? { source, entries: allowedTools, rules: allowedTools.map(parseRule) } : null
+  return allowedTools?.length ? { source, entries: allowedTools, rules: allowedTools.map(parseToolRule) } : null
 }
 
 export class ToolRestriction {

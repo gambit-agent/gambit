@@ -12,8 +12,8 @@ import {
 import { workspaceRoot } from '../config'
 import { reportWarning } from '../lib/diagnostics'
 import { AgentRunner, type AgentRunnerOptions } from '../agents/agent-runner'
-import { DEFAULT_AGENT_DEFINITIONS } from '../agents/agent-definitions'
-import type { ReasoningEffort } from '../lib/model'
+import { resolveAgentDefinition } from '../agents/agent-definitions'
+import { modelNeedsOpenRouterApiKey, type ReasoningEffort } from '../lib/model'
 import type { AgentRole } from '../agents/agent-types'
 import { readOutputFileTail } from './task-output'
 import { isTerminalTaskStatus, TaskRuntime } from './task-runtime'
@@ -29,7 +29,10 @@ export interface RunAgentTaskInput {
   background?: boolean
   /** Run in a separate git worktree instead of the shared workspace. */
   isolation?: 'worktree'
+  /** Model asked for in this call. It wins over the agent's own model. */
+  model?: string
   apiKey: string
+  /** Model of the delegating agent, used when nothing else is set. */
   modelId: string
   reasoningEffort?: ReasoningEffort | null
   providerSlug?: string | null
@@ -57,7 +60,7 @@ export interface RunAgentBatchItemInput {
 }
 
 export interface RunAgentBatchInput
-  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools' | 'isolation'> {
+  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools' | 'isolation' | 'model'> {
   agents: RunAgentBatchItemInput[]
   concurrency?: number
 }
@@ -196,10 +199,12 @@ export class AgentTaskRunner {
     /** False when a batch runs in the background internally but its caller awaits the results. */
     detached = input.background ?? true,
   ): Promise<AgentTaskResult> {
-    const definition = DEFAULT_AGENT_DEFINITIONS[input.role]
-    if (!definition) {
-      throw new Error(`Unknown agent role: ${input.role}`)
+    const definition = await resolveAgentDefinition(input.role)
+    const modelId = input.model ?? definition.modelId ?? input.modelId
+    if (modelId !== input.modelId && modelNeedsOpenRouterApiKey(modelId) && !input.apiKey.trim()) {
+      throw new Error(`The ${definition.id} agent uses ${modelId}, which needs OpenRouter (/connect openrouter).`)
     }
+    const isolation = input.isolation ?? definition.isolation
 
     const runHandle = await createAgentRun(
       definition,
@@ -262,7 +267,7 @@ export class AgentTaskRunner {
       }
       controller.signal.throwIfAborted()
       const parentRoot = input.agentExecutionOptions?.workspaceRoot ?? workspaceRoot
-      if (input.isolation === 'worktree') {
+      if (isolation === 'worktree') {
         worktree = await createAgentWorktree(parentRoot, runHandle.record.id)
         controller.signal.throwIfAborted()
       }
@@ -270,9 +275,10 @@ export class AgentTaskRunner {
         definition,
         prompt: input.prompt,
         apiKey: input.apiKey,
-        modelId: input.modelId,
-        reasoningEffort: input.reasoningEffort,
-        providerSlug: input.providerSlug,
+        modelId,
+        reasoningEffort: definition.reasoningEffort ?? input.reasoningEffort,
+        // Pins one host of the delegating agent's model; another model may not be there.
+        providerSlug: modelId === input.modelId ? input.providerSlug : null,
         baseSystemPrompt: worktree
           ? `${input.baseSystemPrompt}\n\n${describeWorktreeToAgent(worktree)}`
           : input.baseSystemPrompt,

@@ -33,6 +33,17 @@ describe('migrateProjectGambitData', () => {
     expect(existsSync(path.join(userDataRoot, 'model-selection.json'))).toBe(true)
   })
 
+  test('leaves the project\'s agent files in the repository', async () => {
+    const agents = path.join(projectRoot, '.gambit', 'agents')
+    mkdirSync(agents, { recursive: true })
+    writeFileSync(path.join(agents, 'reviewer.md'), '---\ndescription: d\n---\n')
+
+    await migrateProjectGambitData(projectRoot)
+
+    expect(existsSync(path.join(agents, 'reviewer.md'))).toBe(true)
+    expect(existsSync(path.join(userDataRoot, 'agents'))).toBe(false)
+  })
+
   test('keeps project data when user-level target already exists', async () => {
     const sourceDir = path.join(projectRoot, '.gambit', 'conversations')
     mkdirSync(sourceDir, { recursive: true })

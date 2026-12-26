@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { BUILT_IN_AGENT_NAMES } from '../../agents/agent-types'
+
 export const readFileSchema = z.object({
   path: z
     .string()
@@ -69,11 +71,11 @@ export const slashCommandSchema = z.object({
     .optional(),
 })
 
-const delegationSchema = z.object({
+const createDelegationSchema = (customAgents: readonly string[]) => z.object({
   role: z
-    .enum(['default', 'explorer', 'worker'])
+    .enum([...BUILT_IN_AGENT_NAMES, ...customAgents])
     .default('default')
-    .describe('Delegated agent role: explorer is read-only, worker can edit/run shell, default has the broad default tool set.'),
+    .describe('Delegated agent role: explorer is read-only, worker can edit/run shell, default has the broad default tool set. Custom agents are listed in the tool description.'),
   prompt: z.string().trim().min(1).describe('Clear prompt for the delegated agent, including objective, relevant files, and constraints.'),
   description: z.string().trim().min(1).max(160).optional().describe('Task title shown in the drawer.'),
   isolation: z
@@ -83,10 +85,11 @@ const delegationSchema = z.object({
 })
 
 const background = z.boolean().optional().describe('Return task IDs immediately. Defaults to waiting for results.')
-export const spawnAgentSchema = delegationSchema.extend({ background })
+export const createSpawnAgentSchema = (customAgents: readonly string[]) =>
+  createDelegationSchema(customAgents).extend({ background })
 
-export const runAgentsSchema = z.object({
-  agents: z.array(delegationSchema).min(1).max(20),
+export const createRunAgentsSchema = (customAgents: readonly string[]) => z.object({
+  agents: z.array(createDelegationSchema(customAgents)).min(1).max(20),
   background,
   concurrency: z.number().int().min(1).max(16).optional().describe('Concurrent agents in this batch. Defaults to 4.'),
 })

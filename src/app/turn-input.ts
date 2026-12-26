@@ -1,3 +1,5 @@
+import { formatAgentList } from '../agents/agent-definitions'
+import { loadCustomAgents } from '../agents/agent-files'
 import { prepareSwarmInput } from '../agents/swarm'
 import type { RunConversationTurnOptions } from '../conversation/conversation-runner'
 import type { ConversationMessage, ConversationTurnRecord, SessionRunTag } from '../conversation/conversation-types'
@@ -172,6 +174,10 @@ export async function prepareTurnInput(
 
   if (routed.name === 'memory') {
     return prepareMemoryInput(runtime, routed.argument)
+  }
+
+  if (routed.name === 'agents') {
+    return { kind: 'local', output: formatAgentList(await loadCustomAgents({ fresh: true })) }
   }
 
   if (routed.name === 'skill') {

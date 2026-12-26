@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-import type { AgentRole } from '../agents/agent-types'
+import { setAgentDirectoriesForTesting } from '../agents/agent-files'
 import { setWorkspaceRootForTesting, workspaceRoot as originalWorkspaceRoot } from '../config'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { AgentTaskRunner } from './agent-task-runner'
@@ -37,8 +37,7 @@ test('streamBatch cancels already launched agents when another launch fails', as
     runner.runBatch({
       agents: [
         { role: 'worker', prompt: 'keep running' },
-        // intentionally invalid: exercises the unknown-role launch failure path.
-        { role: 'missing' as unknown as AgentRole, prompt: 'fail during launch' },
+        { role: 'missing', prompt: 'fail during launch' },
       ],
       apiKey: 'test-key',
       modelId: 'test-model',
@@ -78,4 +77,31 @@ test('only failures of agents nobody is awaiting are reported', async () => {
   await runtime.waitForTasks([...detached.tasks.map(({ task }) => task.id), single.task.id])
   await Bun.sleep(0)
   expect(failures.sort()).toEqual(['batch: failed: usage limit reached', 'single: failed: usage limit reached'])
+})
+
+test('a call\'s model wins over the agent\'s, which wins over the inherited one', async () => {
+  const directory = path.join(root, 'definitions')
+  await mkdir(directory)
+  await writeFile(path.join(directory, 'cheap.md'), '---\ndescription: d\nmodel: vendor/small\n---\n')
+  setAgentDirectoriesForTesting([{ path: directory, scope: 'project' }])
+  try {
+    const runtime = new TaskRuntime()
+    await runtime.initialize()
+    const seen: Array<[string, string | null | undefined]> = []
+    const runner = new AgentTaskRunner(runtime, fakeAgentRunner(async ({ modelId, providerSlug }) => {
+      seen.push([modelId, providerSlug])
+      return { output: 'done', summary: 'done' }
+    }), async () => ({}))
+    const shared = { prompt: 'x', background: false, apiKey: 'key', modelId: 'vendor/big', providerSlug: 'host', baseSystemPrompt: '' }
+
+    await runner.run({ ...shared, role: 'worker' })
+    await runner.run({ ...shared, role: 'cheap' })
+    await runner.run({ ...shared, role: 'cheap', model: 'vendor/asked' })
+    // The pinned host serves the main model; it may not have the others.
+    expect(seen).toEqual([['vendor/big', 'host'], ['vendor/small', null], ['vendor/asked', null]])
+
+    await expect(runner.run({ ...shared, role: 'cheap', apiKey: '' })).rejects.toThrow('needs OpenRouter')
+  } finally {
+    setAgentDirectoriesForTesting(null)
+  }
 })

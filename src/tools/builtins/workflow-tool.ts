@@ -8,6 +8,7 @@ import {
   renderWorkflowText,
   type WorkflowSnapshot,
 } from '../../workflows/workflow-display'
+import type { CustomAgentDefinition } from '../../agents/agent-files'
 import { delegationContext } from './agent-tools'
 import { createSerialQueue } from '../../lib/serial-queue'
 import { writeTaskOutput } from '../../tasks/task-output'
@@ -36,22 +37,25 @@ const workflowDescription = [
   'Do not use workflow for a single quick file read or edit.',
   'parallel() takes functions, not promises: await parallel(items.map(item => () => agent(...))).',
   'Every agent() call should include a unique short label option.',
-  "agent options support label, phase, role ('default' | 'explorer' | 'worker'), agentType, model, isolation, and schema.",
+  "agent options support label, phase, role ('default' | 'explorer' | 'worker', or a custom agent's name), model, isolation, and schema.",
   "isolation: 'worktree' runs the subagent in its own git worktree, created from the last commit. Its changes stay there; the result says how to bring them over.",
   'When opts.schema is a JSON Schema object, the subagent must call structured_output and agent() returns that object.',
   'Return a compact JSON-serializable workflow result with the important outputs and verdict.',
 ].join(' ')
 
-export function createWorkflowTool(): AnyToolDefinition[] {
+export function createWorkflowTool(customAgents: readonly CustomAgentDefinition[] = []): AnyToolDefinition[] {
+  const customNames = customAgents.map((agent) => agent.id)
   const workflowTool: ToolDefinition<typeof workflowSchema, string> = {
     id: 'workflow',
     displayName: 'Workflow',
-    description: workflowDescription,
+    description: customNames.length > 0
+      ? `${workflowDescription} Custom agents: ${customNames.join(', ')}.`
+      : workflowDescription,
     inputSchema: workflowSchema,
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('workflow', context.input, result, context.artifactPath),
-    execute: async (input, context) => executeWorkflowTool(input, context),
+    execute: async (input, context) => executeWorkflowTool(input, context, customNames),
     getPermissionRequest: (input) => {
       const script = normalizeWorkflowScript(input.script)
       let name = 'dynamic workflow'
@@ -73,7 +77,11 @@ export function createWorkflowTool(): AnyToolDefinition[] {
   return [workflowTool]
 }
 
-async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionContext): Promise<string> {
+async function executeWorkflowTool(
+  input: WorkflowInput,
+  context: ToolExecutionContext,
+  customAgents: readonly string[],
+): Promise<string> {
   const { runner, shared } = delegationContext(context)
   const script = normalizeWorkflowScript(input.script)
   const parsed = parseWorkflowScript(script)
@@ -161,7 +169,7 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
         title: options.label,
         background: false,
         isolation: options.isolation,
-        modelId: options.modelId ?? shared.modelId,
+        model: options.modelId,
         extraTools,
         signal: options.signal,
       })
@@ -184,6 +192,7 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
       cwd: context.cwd ?? context.workspaceRoot,
       args: input.args,
       agent,
+      customAgents,
       signal,
       callTool: context.callTool,
       concurrency: input.concurrency,
