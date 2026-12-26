@@ -135,14 +135,19 @@ export class Team {
     return next ? this.update(next.id, { status: 'in_progress', owner: member }) : null
   }
 
-  claim(id: string, member: string): TeamTask {
-    const task = this.getTask(id)
+  private assertCanClaim(task: TeamTask, member: string): void {
     if (task.status === 'completed') throw new Error(`Task ${task.id} is already completed.`)
-    if (task.owner === member) return task
+    if (task.owner === member) return
     if (task.owner) throw new Error(`"${task.owner}" is working on task ${task.id}.`)
     if (task.assignee && task.assignee !== member) throw new Error(`Task ${task.id} is meant for "${task.assignee}".`)
     const open = task.dependsOn.filter((other) => this.getTask(other).status !== 'completed')
     if (open.length > 0) throw new Error(`Task ${task.id} has to wait for ${open.map((other) => `task ${other}`).join(' and ')}.`)
+  }
+
+  claim(id: string, member: string): TeamTask {
+    const task = this.getTask(id)
+    if (task.owner === member && task.status !== 'completed') return task
+    this.assertCanClaim(task, member)
     return this.update(task.id, { status: 'in_progress', owner: member })
   }
 
@@ -151,13 +156,14 @@ export class Team {
     return this.getSnapshot().tasks.filter(({ status, owner }) => status === 'in_progress' && owner === member)
   }
 
-  /** The conversation can complete any task, a member only its own. */
+  /** The conversation can complete any task, a member only its own or one it could claim now. */
   assertCanFinish(id: string, by: string): TeamTask {
     const task = this.getTask(id)
     if (task.status === 'completed') throw new Error(`Task ${task.id} is already completed.`)
-    if (by !== LEAD && task.owner !== by) {
-      throw new Error(task.owner ? `"${task.owner}" is working on task ${task.id}, not you.` : `Claim task ${task.id} before you complete it.`)
-    }
+    if (by === LEAD || task.owner === by) return task
+    if (task.owner) throw new Error(`"${task.owner}" is working on task ${task.id}, not you.`)
+    // Completing a free task it could claim now claims and finishes it.
+    this.assertCanClaim(task, by)
     return task
   }
 

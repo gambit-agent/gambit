@@ -180,4 +180,24 @@ describe('generateNextPromptSuggestion', () => {
 
     expect(suggestion).toBeNull()
   })
+
+  test('does not suggest an offered step while background work is running', async () => {
+    let called = false
+    const suggestion = await generateNextPromptSuggestion({
+      messages: [
+        message('user', 'Run a team'),
+        message('assistant', 'The team is working.\n\n**Next**\n\nOnce it is done, say **"check the results"**.'),
+      ],
+      apiKey: 'test-key',
+      modelId: 'test/model',
+      hasRunningBackgroundWork: true,
+      generate: async () => {
+        called = true
+        return { text: 'Ignored' }
+      },
+    })
+
+    expect(suggestion).toBeNull()
+    expect(called).toBe(false)
+  })
 })

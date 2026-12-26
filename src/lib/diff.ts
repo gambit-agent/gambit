@@ -1,4 +1,32 @@
 const hunkHeaderPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+/** Leftover apply_patch markers models put around a unified diff. */
+const PATCH_MARKER_LINE = /^\*\*\*\s+(?:Begin Patch|End Patch)\s*$/;
+const DIFF_HEADER_OR_HUNK = /^(?:diff --git |--- |\+\+\+ |@@ )/;
+
+/**
+ * Drop leftover apply_patch markers around a unified diff. Only lines that
+ * start with "***" in the first column and stand outside the diff count: before
+ * the first header or hunk, or after the last hunk. A context line reads
+ * " *** End Patch" and must stay.
+ */
+function withoutPatchMarkers(lines: string[]): string[] {
+  const firstDiff = lines.findIndex((line) => DIFF_HEADER_OR_HUNK.test(line));
+  if (firstDiff === -1) return lines;
+  const drop = new Set<number>();
+  for (let i = 0; i < firstDiff; i++) {
+    if (PATCH_MARKER_LINE.test(lines[i] ?? "")) drop.add(i);
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? "";
+    if (!line.trim()) continue;
+    if (PATCH_MARKER_LINE.test(line)) {
+      drop.add(i);
+      continue;
+    }
+    break;
+  }
+  return drop.size === 0 ? lines : lines.filter((_, index) => !drop.has(index));
+}
 
 /**
  * Validate that every file path referenced inside a unified diff patch is
@@ -65,7 +93,7 @@ export interface ParsedFilePatch {
  */
 export function splitUnifiedDiffByFile(patchText: string): ParsedFilePatch[] {
   const normalized = patchText.replace(/\r/g, "");
-  const lines = normalized.split("\n");
+  const lines = withoutPatchMarkers(normalized.split("\n"));
   const patches: ParsedFilePatch[] = [];
 
   let buffer: string[] = [];
@@ -229,7 +257,7 @@ function findHunkOffset(sourceLines: string[], startIdx: number, hunk: Hunk): nu
  */
 export function applyUnifiedDiff(baseText: string, diffText: string): string {
   const sourceLines = normalizeLines(baseText);
-  const patchLines = diffText.replace(/\r/g, "").split("\n");
+  const patchLines = withoutPatchMarkers(diffText.replace(/\r/g, "").split("\n"));
   const hunks = parseHunks(patchLines);
   const outputLines: string[] = [];
   let sourceIndex = 0;

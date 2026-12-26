@@ -103,6 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- A team member can complete a free task meant for it without claiming it first; everything that forbids claiming still forbids completing.
+- `gambit -p` without a model tells you to choose one with `/model`, not `:model`.
+- `patchFile` accepts a unified diff wrapped in leftover `*** Begin Patch` and `*** End Patch` markers, while still refusing broken lines and apply_patch file operations.
+- The sidebar shows just the member name for a running team job, since the team name is already above it.
+- Next-step suggestions stay off while background agents, teams or workflows run, and a shell command left running all day no longer turns them off.
+- Replies no longer start a step just because they offered it, also on a turn that starts because a background job reported.
+- `/team <goal>` shows what you typed while the model gets the team instruction.
+- `startTeam` asks the lead to put what it already found out into the goal, so members do not look for the same things again.
 - The output of commands such as `/help` was sent to the model with every later message.
 - Pasted text went to the end of the message instead of to the cursor.
 - `@` and `/` completion and image labels landed in the wrong place after emoji and other wide characters.

@@ -222,7 +222,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   }
 
   if (prepared.kind === 'run' && !modelId) {
-    stderr.write('Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL or choose one in the TUI with :model <model-id>.\n')
+    stderr.write('Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL or choose one in the TUI with /model <model-id>.\n')
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
     unsubscribePermissions()

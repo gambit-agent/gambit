@@ -10,6 +10,7 @@ import { createCommandTools } from './builtins/command-tools'
 import { createFileTools } from './builtins/file-tools'
 import { createMemoryTools } from './builtins/memory-tool'
 import { createTaskTools } from './builtins/task-tools'
+import { createTeamTools } from './builtins/team-tools'
 import { createWorkflowTool } from './builtins/workflow-tool'
 import type { AnyToolDefinition } from './tool-types'
 
@@ -100,6 +101,12 @@ test('mcp tool descriptions distinguish discovery, resources, and fallback calls
   expect(description(tools, 'get-mcp-prompt')).toContain('list-mcp-prompts')
   expect(description(tools, 'get-mcp-prompt')).toContain('string arguments')
   expect(description(tools, 'add-mcp-server')).toContain('stdio requires command')
+})
+
+test('startTeam asks the lead to put what it already found out into the goal', () => {
+  const startTeam = createTeamTools().find((tool) => tool.id === 'startTeam')!
+  expect(startTeam.description).toContain('put what you have already found out into the goal')
+  expect(startTeam.description).toContain('do not look for it again')
 })
 
 test('agent role descriptions reflect intended tool scope', () => {

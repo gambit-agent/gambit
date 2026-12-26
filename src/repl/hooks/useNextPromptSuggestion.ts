@@ -7,6 +7,7 @@ import {
 } from '../../conversation/next-prompt'
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import type { UsageMeter } from '../../lib/usage-types'
+import type { TaskRecord } from '../../tasks/task-types'
 
 /** Give the side call a bounded lifetime so it cannot linger in the background. */
 export const NEXT_PROMPT_SUGGESTION_TIMEOUT_MS = 15_000
@@ -24,6 +25,21 @@ export interface NextPromptTriggerInput {
   previousConversationId: string | null
   inputValue: string
   hasContext: boolean
+  hasRunningBackgroundWork: boolean
+}
+
+/**
+ * Agents, teams and workflows hold suggestions back while they are at work.
+ * A shell command left running all day, such as a dev server or file watcher,
+ * does not.
+ */
+export function hasRunningBackgroundWork(
+  tasks: readonly TaskRecord[],
+  hasTeam: boolean,
+): boolean {
+  return hasTeam || tasks.some(
+    ({ kind, status }) => kind !== 'shell' && (status === 'running' || status === 'pending'),
+  )
 }
 
 /**
@@ -39,6 +55,7 @@ export function shouldRequestNextPromptSuggestion({
   previousConversationId,
   inputValue,
   hasContext,
+  hasRunningBackgroundWork,
 }: NextPromptTriggerInput): boolean {
   return (
     previousStatus === 'running' &&
@@ -47,7 +64,8 @@ export function shouldRequestNextPromptSuggestion({
     previousConversationId !== null &&
     conversationId === previousConversationId &&
     inputValue === '' &&
-    hasContext
+    hasContext &&
+    !hasRunningBackgroundWork
   )
 }
 
@@ -61,6 +79,7 @@ export function useNextPromptSuggestion({
   providerSlug,
   inputValue,
   setInputValue,
+  hasRunningBackgroundWork,
   meter,
   generate,
 }: {
@@ -73,6 +92,8 @@ export function useNextPromptSuggestion({
   providerSlug: string | null
   inputValue: string
   setInputValue: (value: string) => void
+  /** Background agents, teams or workflows of the conversation are still running. */
+  hasRunningBackgroundWork: boolean
   /** Counts what suggestions cost. */
   meter?: UsageMeter
   /** Test seam forwarded to the generator. */
@@ -124,6 +145,13 @@ export function useNextPromptSuggestion({
       return
     }
 
+    if (hasRunningBackgroundWork) {
+      if (suggestionRef.current !== null || abortRef.current !== null) {
+        clearSuggestion()
+      }
+      return
+    }
+
     if (inputValue !== '') {
       if (suggestionRef.current !== null || abortRef.current !== null) {
         clearSuggestion()
@@ -141,6 +169,7 @@ export function useNextPromptSuggestion({
         previousConversationId,
         inputValue,
         hasContext: context !== null,
+        hasRunningBackgroundWork,
       })
     ) {
       return
@@ -167,6 +196,7 @@ export function useNextPromptSuggestion({
           providerSlug,
           signal: controller.signal,
           meter,
+          hasRunningBackgroundWork,
           generate,
         })
         if (requestIdRef.current !== requestId) {
@@ -187,6 +217,7 @@ export function useNextPromptSuggestion({
     conversationId,
     error,
     generate,
+    hasRunningBackgroundWork,
     inputValue,
     messages,
     meter,

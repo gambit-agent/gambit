@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 
-import { shouldRequestNextPromptSuggestion, type NextPromptTriggerInput } from './useNextPromptSuggestion'
+import type { TaskRecord } from '../../tasks/task-types'
+import {
+  hasRunningBackgroundWork,
+  shouldRequestNextPromptSuggestion,
+  type NextPromptTriggerInput,
+} from './useNextPromptSuggestion'
 
 const base: NextPromptTriggerInput = {
   previousStatus: 'running',
@@ -10,6 +15,7 @@ const base: NextPromptTriggerInput = {
   previousConversationId: 'conversation-1',
   inputValue: '',
   hasContext: true,
+  hasRunningBackgroundWork: false,
 }
 
 describe('shouldRequestNextPromptSuggestion', () => {
@@ -35,5 +41,41 @@ describe('shouldRequestNextPromptSuggestion', () => {
       conversationId: 'conversation-2',
     })).toBe(false)
     expect(shouldRequestNextPromptSuggestion({ ...base, previousConversationId: null })).toBe(false)
+  })
+
+  test('suppresses suggestions while background work is still running', () => {
+    expect(shouldRequestNextPromptSuggestion({ ...base, hasRunningBackgroundWork: true })).toBe(false)
+  })
+})
+
+function task(overrides: Partial<TaskRecord>): TaskRecord {
+  return {
+    id: 't1',
+    kind: 'agent',
+    title: 'Agent · worker',
+    status: 'running',
+    background: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+describe('hasRunningBackgroundWork', () => {
+  test('holds suggestions back for agents, workflows and teams', () => {
+    expect(hasRunningBackgroundWork([task({ kind: 'agent', status: 'running' })], false)).toBe(true)
+    expect(hasRunningBackgroundWork([task({ kind: 'agent', status: 'pending' })], false)).toBe(true)
+    expect(hasRunningBackgroundWork([task({ kind: 'workflow', status: 'running' })], false)).toBe(true)
+    expect(hasRunningBackgroundWork([], true)).toBe(true)
+  })
+
+  test('ignores shell commands such as a dev server or file watcher left running', () => {
+    expect(hasRunningBackgroundWork([task({ kind: 'shell', status: 'running' })], false)).toBe(false)
+    expect(hasRunningBackgroundWork([task({ kind: 'shell', status: 'pending' })], false)).toBe(false)
+  })
+
+  test('ignores finished work', () => {
+    expect(hasRunningBackgroundWork([task({ kind: 'agent', status: 'completed' })], false)).toBe(false)
+    expect(hasRunningBackgroundWork([task({ kind: 'workflow', status: 'failed' })], false)).toBe(false)
+    expect(hasRunningBackgroundWork([], false)).toBe(false)
   })
 })

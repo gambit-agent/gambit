@@ -8,7 +8,7 @@ import { runPreparedTurn } from '../app/turn-input'
 import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { generateNextPromptSuggestion } from './next-prompt'
-import { findOfferedMessage } from './next-steps'
+import { findOfferedMessage, nextStepsPrompt } from './next-steps'
 
 const originalRoot = workspaceRoot
 const originalFetch = globalThis.fetch
@@ -57,6 +57,11 @@ test('nobody is offered a step who cannot take it or does not want it', async ()
   expect(await run({}, { systemPromptOverride: 'Only say yes.' })).not.toContain(true)
   await Bun.write(path.join(root, 'home/config.json'), '{ "nextSteps": false }')
   expect(await run()).not.toContain(true)
+})
+
+test('offering a step is not permission, also after a background report', () => {
+  expect(nextStepsPrompt).toContain('Offering a step is not permission to do it.')
+  expect(nextStepsPrompt).toContain('a turn caused by a background job reporting does not')
 })
 
 test('finds the message of the first step in the last part of a reply', () => {
