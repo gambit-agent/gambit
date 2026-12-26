@@ -20,6 +20,7 @@ Source lives in `src/` organized by feature:
 - `repl/` - Interactive REPL
 - `session/` - Session transcripts and model selection
 - `tasks/` - Background tasks
+- `teams/` - Agent teams: shared task list, member messaging, team runner
 - `tools/` - Tool implementations, registry, MCP bridge
 - `trajectory/` - ATIF trajectory export and validation
 - `types/` - TypeScript definitions
@@ -29,7 +30,7 @@ Source lives in `src/` organized by feature:
 
 See [`docs/architecture.md`](docs/architecture.md) for the runtime diagrams: entry points, one conversation turn, the tool pipeline, delegation/tasks, persistence, and known layering drift.
 
-Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtime data (conversations, tasks, memory, plans) lives in the user-level `~/.gambit/`; project-level `.gambit/` holds customization only (skills, prompts, commands, plugins). Configuration in `tsconfig.json` and `package.json`. Use `.env` for secrets (not committed).
+Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtime data (conversations, tasks, memory, plans, usage, config) lives in the user-level `~/.gambit/`, overridable with `GAMBIT_DATA_HOME`; project-level `.gambit/` holds customization only (skills, prompts, commands, agents, plugins, hooks, permission rules). Committed project-scope Agent Skills live under `.agents/skills/` because `.gambit/` is gitignored. Configuration in `tsconfig.json` and `package.json`. Use `.env` for secrets (not committed).
 
 ## Build, Test, and Development Commands
 
@@ -38,6 +39,8 @@ Entry points: `src/index.tsx` (dev UI) and `src/gambit.tsx` (CLI binary). Runtim
 - `bun run src/gambit.tsx` — run standalone CLI
 - `bun test` — run all tests; add a path to run a specific file, or `--parallel` for the fastest full run
 - `bun run typecheck` — type-check without building (runs `tsc --noEmit`)
+- `bun run lint` — lint `src/` with Biome (also `bun run format`)
+- `make build` — type-check and test; `make compile` builds the native binary, `make install` installs it to `~/.local/bin`
 
 ## Coding Style & Naming Conventions
 

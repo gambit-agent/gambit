@@ -4,13 +4,14 @@ Hooks are commands of yours that Gambit runs at certain points: before a commit,
 when an agent finishes, or when Gambit needs you. They can stop something, add a
 note for the model, or send it back to work.
 
-They live in `~/.gambit/hooks.json` for every project and in
-`.gambit/hooks.json` for one. A project's hooks only run in a
+They live in `~/.gambit/hooks.json` (or `GAMBIT_DATA_HOME/hooks.json`) for
+every project and in `.gambit/hooks.json` for one. A project's hooks only run in a
 [trusted folder](../README.md#trusted-folders). `/hooks` lists what is active.
 Changes apply after a restart.
 
 The format is that of Claude Code: the `hooks` part of its `settings.json` can be
-copied over. Gambit does not read Claude Code's settings by itself.
+copied over. Gambit does not read Claude Code's settings by itself. A top-level
+`"disableAllHooks": true` turns all hooks in that file off.
 
 ## Examples
 
@@ -76,7 +77,7 @@ Format each file after a change:
 | `Stop` | The reply is finished. Not after an interruption or an error | | Send it back to work |
 | `SubagentStart` | An agent starts | The agent's name | Add context |
 | `SubagentStop` | An agent is finished, or a member of a team has nothing to do | The agent's name | Send it back to work |
-| `TaskCompleted` | A member of a team completes a task | | Refuse it, with what is missing |
+| `TaskCompleted` | A task of a team is completed, by its member or by the conversation for it | | Refuse it, with what is missing |
 
 Hooks for tools also run for the calls of agents and workflows. After a Stop hook
 has sent the model back 8 times for one message, Gambit finishes anyway.
@@ -88,10 +89,10 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 | `command` | Runs with `bash`, in the project folder. On Windows this is Git Bash. |
 | `shell` | `powershell` runs it there instead. |
 | `args` | A list. Starts `command` directly with these arguments, without a shell. |
-| `if` | For tools: a [permission rule](../README.md#permission-rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
+| `if` | Only for the three tool events: a [permission rule](../README.md#permission-rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
 | `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit` and `Notification`. |
 | `async` | `true` does not wait for it. It cannot change anything then. |
-| `onFailure` | `block` counts a crash or timeout as a no. By default Gambit warns you and goes on. |
+| `onFailure` | `block` counts a crash or timeout as a no, on events that can refuse the request. By default, and on events that cannot block, Gambit warns you and goes on. |
 
 A `matcher` made of names, such as `Edit|Write`, has to fit exactly; `mcp__github`
 covers the whole server. With other characters it is a regular expression. Tools
@@ -115,6 +116,10 @@ It gets JSON on its standard input:
   "tool_use_id": "…"
 }
 ```
+
+`permission_mode` uses Claude Code's names for Gambit's modes: `default` for
+Normal, `plan` for Plan, `acceptEdits` for Accept-edits and `bypassPermissions`
+for Auto-accept.
 
 Depending on the event there are also `tool_response`, `error`, `prompt`,
 `source`, `message` and `notification_type`, `last_assistant_message`,

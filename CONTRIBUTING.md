@@ -60,18 +60,21 @@ make compile
 
 ### Testing
 
-All changes must pass the test suite and TypeScript type-check:
+All changes must pass the test suite, TypeScript type-check and lint:
 
 ```bash
 bun test
 bun run typecheck
+bun run lint
 ```
 
 Run a specific test file:
 
 ```bash
-bun test src/lib/diff.test.ts
+bun test src/lib/slashCommands.test.ts
 ```
+
+CI runs `bun run typecheck`, `bun run lint`, `bun test`, `bun run compile` and `bun run smoke` on Linux and Windows.
 
 ## Commit conventions
 
@@ -108,10 +111,12 @@ See `AGENTS.md` for a detailed architecture guide. Key paths:
 - `src/agents/` — Agent definitions and runtime
 - `src/app/` — Bootstrap, launch options, help, headless runner, install
 - `src/App.tsx` — Root component: parses launch options, bootstraps the runtime, renders `AppShell`
+- `src/gambit.tsx` — CLI entry (binary target)
+- `src/index.tsx` — Dev UI entry (hot-reload)
 - `src/config.ts` — Environment-driven configuration (paths, budgets, limits)
 - `src/conversation/` — Conversation state machine and runner
-- `src/hooks/` — Plugin hook loading and dispatch
-- `src/lib/` — Shared utilities (diff, model picker, MCP config, …)
+- `src/hooks/` — Hooks: commands from `hooks.json`, and plugins
+- `src/lib/` — Shared utilities (diff, slash commands, model picker, MCP config, …)
 - `src/memory/` — Typed memory persistence
 - `src/permissions/` — Permission engine and prompts
 - `src/plans/` — Plan mode storage
@@ -119,12 +124,15 @@ See `AGENTS.md` for a detailed architecture guide. Key paths:
 - `src/repl/` — Interactive REPL screen
 - `src/session/` — Session transcripts and model selection
 - `src/tasks/` — Background task runtime
+- `src/teams/` — Agent teams: shared task list, member messaging, team runner
 - `src/tools/` — Built-in tools, registry, MCP client bridge
 - `src/trajectory/` — ATIF trajectory export and validation
 - `src/types/` — Shared TypeScript types
 - `src/ui/` — OpenTUI React components
 - `src/workboard/` — Work-item store (placeholder; nothing imports it yet)
 - `src/workflows/` — Dynamic workflow parsing and runtime
+
+Project-scope Agent Skills live in `.agents/skills/`; `.gambit/` is gitignored.
 
 ## Security
 
