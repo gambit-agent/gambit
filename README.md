@@ -311,6 +311,8 @@ See [Using MCP with Gambit](docs/mcp.md) for config schema, protocol coverage, t
 
 A custom agent is a markdown file: the frontmatter sets its limits and the body is its instructions. The model delegates to it by name through `spawnAgent`, `runAgents` or a workflow when a task matches its description, or when you ask for it. `/agents` lists what was found, with each agent's limits.
 
+Type `@` and a name anywhere in a message to choose the agent yourself, for example `have @reviewer check the parser`. The built-in `@explorer` and `@worker` work too. Gambit still writes the agent's prompt from your message, and continues an earlier run when you follow up on it. A file or prompt template with the same name takes precedence; `@agent-reviewer` always means the agent.
+
 ```markdown
 ---
 name: reviewer
