@@ -36,4 +36,8 @@ describe('shouldRequestNextPromptSuggestion', () => {
     })).toBe(false)
     expect(shouldRequestNextPromptSuggestion({ ...base, previousConversationId: null })).toBe(false)
   })
+
+  test('suppresses suggestions while background work is still running', () => {
+    expect(shouldRequestNextPromptSuggestion({ ...base, hasRunningBackgroundWork: true })).toBe(false)
+  })
 })

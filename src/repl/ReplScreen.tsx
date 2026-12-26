@@ -159,6 +159,12 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     () => filterTasksBySession(taskSnapshot.tasks, conversation.conversationId),
     [taskSnapshot.tasks, conversation.conversationId],
   )
+  const team = useSyncExternalStore(
+    runtime.teamRunner.subscribe,
+    () => runtime.teamRunner.getTeam(conversation.conversationId)?.getSnapshot() ?? null,
+  )
+  const hasRunningBackgroundWork =
+    team !== null || sessionTasks.some(({ status }) => status === 'running' || status === 'pending')
 
   const taskDrawer = useTaskDrawer({ sessionTasks, conversation, runtime, renderer })
   const zoomed = taskDrawer.zoom !== null
@@ -177,6 +183,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     providerSlug,
     inputValue,
     setInputValue,
+    hasRunningBackgroundWork,
     meter: suggestionMeter,
   })
 
@@ -527,10 +534,6 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   }, [runtime.conversationStore])
 
   const todos = useMemo(() => getTodos(conversation.messages), [conversation.messages])
-  const team = useSyncExternalStore(
-    runtime.teamRunner.subscribe,
-    () => runtime.teamRunner.getTeam(conversation.conversationId)?.getSnapshot() ?? null,
-  )
   const cost = useUsage(runtime.usage, conversation.conversationId)
   const changedFiles = useChangedFiles(runtime.fileHistory, conversation.conversationId)
   const permissionFiles = usePermissionDiff(permissionSnapshot.activeRequest)

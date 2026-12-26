@@ -15,7 +15,7 @@ export const nextStepsPrompt = [
   '- Never invent work to have something to offer. Leave the part out after small talk and quick facts, when nothing sensible follows, or when you end with a question anyway.',
   '- Do not start a step before the user says so, unless they already asked for it. "Yes" or "go ahead" means the step you recommended.',
   '- Do not offer a step again that the user has passed over, unless something about it has changed.',
-  '- While work you were asked for is still going on, say what is running and what you will do with the result, instead of offering more.',
+  '- While work you were asked for is still going on, say what is running and what you will do with the result. Do not put a step for after it in quotes and bold: the message field offers that at once.',
 ].join('\n')
 
 /** Bold and in quotes, either way around. */

@@ -36,6 +36,8 @@ export interface GenerateNextPromptSuggestionOptions {
   signal?: AbortSignal
   /** Counts what the suggestion costs. */
   meter?: UsageMeter
+  /** Agents, teams or commands of the conversation are still running in the background. */
+  hasRunningBackgroundWork?: boolean
   /** Test seam: replaces the network model call. */
   generate?: NextPromptGenerator
 }
@@ -150,11 +152,16 @@ export async function generateNextPromptSuggestion({
   providerSlug,
   signal,
   meter,
+  hasRunningBackgroundWork,
   generate,
 }: GenerateNextPromptSuggestionOptions): Promise<string | null> {
   const entries = collectNextPromptContext(messages)
   const trimmedModelId = modelId.trim()
   if (!entries || !trimmedModelId) {
+    return null
+  }
+  // Background work can make a reply's offered step a later one; suggesting it now is too early.
+  if (hasRunningBackgroundWork) {
     return null
   }
 

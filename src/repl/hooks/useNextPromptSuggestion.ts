@@ -24,6 +24,7 @@ export interface NextPromptTriggerInput {
   previousConversationId: string | null
   inputValue: string
   hasContext: boolean
+  hasRunningBackgroundWork: boolean
 }
 
 /**
@@ -39,6 +40,7 @@ export function shouldRequestNextPromptSuggestion({
   previousConversationId,
   inputValue,
   hasContext,
+  hasRunningBackgroundWork,
 }: NextPromptTriggerInput): boolean {
   return (
     previousStatus === 'running' &&
@@ -47,7 +49,8 @@ export function shouldRequestNextPromptSuggestion({
     previousConversationId !== null &&
     conversationId === previousConversationId &&
     inputValue === '' &&
-    hasContext
+    hasContext &&
+    !hasRunningBackgroundWork
   )
 }
 
@@ -61,6 +64,7 @@ export function useNextPromptSuggestion({
   providerSlug,
   inputValue,
   setInputValue,
+  hasRunningBackgroundWork,
   meter,
   generate,
 }: {
@@ -73,6 +77,8 @@ export function useNextPromptSuggestion({
   providerSlug: string | null
   inputValue: string
   setInputValue: (value: string) => void
+  /** Background agents, teams or commands of the conversation are still running. */
+  hasRunningBackgroundWork: boolean
   /** Counts what suggestions cost. */
   meter?: UsageMeter
   /** Test seam forwarded to the generator. */
@@ -124,6 +130,13 @@ export function useNextPromptSuggestion({
       return
     }
 
+    if (hasRunningBackgroundWork) {
+      if (suggestionRef.current !== null || abortRef.current !== null) {
+        clearSuggestion()
+      }
+      return
+    }
+
     if (inputValue !== '') {
       if (suggestionRef.current !== null || abortRef.current !== null) {
         clearSuggestion()
@@ -141,6 +154,7 @@ export function useNextPromptSuggestion({
         previousConversationId,
         inputValue,
         hasContext: context !== null,
+        hasRunningBackgroundWork,
       })
     ) {
       return
@@ -167,6 +181,7 @@ export function useNextPromptSuggestion({
           providerSlug,
           signal: controller.signal,
           meter,
+          hasRunningBackgroundWork,
           generate,
         })
         if (requestIdRef.current !== requestId) {
@@ -187,6 +202,7 @@ export function useNextPromptSuggestion({
     conversationId,
     error,
     generate,
+    hasRunningBackgroundWork,
     inputValue,
     messages,
     meter,
