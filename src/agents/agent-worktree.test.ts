@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, setDefaultTimeout, test } from 'bun:test'
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,6 +11,9 @@ import { createAgentWorktree, finishAgentWorktree } from './agent-worktree'
 
 const originalRoot = workspaceRoot
 const originalFetch = globalThis.fetch
+// Every test starts git a dozen times, which takes seconds on a busy Windows machine.
+setDefaultTimeout(30_000)
+
 let temp = ''
 let repo = ''
 
