@@ -81,6 +81,18 @@ test('a file never grants more than it says', () => {
   expect(parse('isolation: remote').isolation).toBe('worktree')
 })
 
+test('tools of servers are kept, and /agents tells which', () => {
+  const list = (frontmatter: string) => formatAgentList([parse(frontmatter)]).match(/tools: ([^|\n]*)/)?.[1]?.trim()
+  const agent = parse('tools: Read, mcp__github')
+  expect(agent.otherTools).toEqual({ allow: ['mcp__github'], deny: [] })
+  expect(agent.notes).toEqual([])
+  expect(list('tools: Read, mcp__github')).toBe('read, mcp__github')
+  expect(list('')).toBe('all')
+  expect(list('disallowedTools: mcp__github')).toBe('all, not mcp__github')
+  expect(list('permissionMode: plan')).not.toContain('MCP')
+  expect(parse('permissionMode: plan').otherTools).toBeUndefined()
+})
+
 test('command rules are kept, and background commands can be followed', () => {
   const agent = parse('tools: Read, Bash(git diff:*)')
   expect(agent.toolRules).toEqual(['Read', 'Bash(git diff:*)'])

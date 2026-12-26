@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Tools are loaded on demand: MCP tools beyond about 2,000 tokens, and those for managing servers, are only named in a request. The model gets the rest when it needs a tool, so large servers no longer fill every request. `/context` shows what this saves.
+- Agents can use the tools of MCP servers, within the limits of their file and of whoever started them. Explorers stay read-only and get none.
 - `/context` shows what fills the context window, the largest items in it, and how to free up room.
 - Cost tracking: the footer and sidebar show what a conversation has cost, agents and web searches included. `/cost` breaks it down.
 - `/cost limit <amount>` sets a spending limit. When it is reached, everything waits, background agents included, until you decide. `gambit -p --max-cost <usd>` limits one run, and its JSON output says what it cost.

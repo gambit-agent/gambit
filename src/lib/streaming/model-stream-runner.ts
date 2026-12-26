@@ -1,6 +1,7 @@
-import { stepCountIs, streamText, type LanguageModel, type LogWarningsFunction, type ToolCallRepairFunction, type ToolSet, type Warning } from 'ai'
+import { stepCountIs, streamText, type LanguageModel, type LogWarningsFunction, type ToolSet, type Warning } from 'ai'
 import type { ModelMessage } from '@ai-sdk/provider-utils'
 
+import { repairToolCall } from '../../tools/on-demand-tools'
 import type { OnInterrupt } from '../interrupts'
 import { consumeModelStream, type ModelStreamHandlers } from './stream-model-turn'
 
@@ -44,8 +45,6 @@ export interface ModelStreamRunOptions {
   model: LanguageModel
   messages: ModelMessage[]
   tools: ToolSet
-  /** Fixes calls that do not match any tool. */
-  repairToolCall?: ToolCallRepairFunction<ToolSet>
   maxSteps: number
   signal?: AbortSignal
   logMetadata?: Record<string, unknown>
@@ -358,7 +357,7 @@ export class ModelStreamRunner {
         // would be dead work.
         messages: [...context],
         tools: options.tools,
-        repairToolCall: options.repairToolCall,
+        repairToolCall,
         stopWhen: stepCountIs(options.maxSteps - completedSteps),
         abortSignal: options.signal ? AbortSignal.any([options.signal, restart.signal]) : restart.signal,
         // Runs before every step, and the messages returned here carry forward

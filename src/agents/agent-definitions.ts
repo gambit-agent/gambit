@@ -8,7 +8,7 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<BuiltInAgentName, AgentDefinition
     role: 'default',
     description: 'General-purpose delegated agent with the broad default tool set.',
     allowedToolIds: agentToolIds,
-    sessionTools: { allow: 'all', deny: [] },
+    otherTools: { allow: 'all', deny: [] },
   },
   explorer: {
     id: 'explorer',
@@ -20,6 +20,7 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<BuiltInAgentName, AgentDefinition
     id: 'worker',
     role: 'worker',
     description: 'Delegated agent for constrained edits, shell work, and implementation checks.',
+    otherTools: { allow: ['mcp__*'], deny: [] },
     allowedToolIds: [
       'read',
       'glob',
@@ -86,9 +87,17 @@ export function describeCustomAgents(agents: readonly CustomAgentDefinition[]): 
 
 /** What `/agents` prints. */
 export function formatAgentList(custom: readonly CustomAgentDefinition[]): string {
+  const describeTools = ({ toolRules, allowedToolIds = [], otherTools }: CustomAgentDefinition): string => {
+    if (toolRules) return toolRules.join(', ')
+    const { allow = [], deny = [] } = otherTools ?? {}
+    return [
+      ...(allowedToolIds.length === agentToolIds.length ? ['all'] : [...allowedToolIds, ...(allow === 'all' ? ['MCP tools'] : allow)]),
+      ...deny.filter((entry) => entry.startsWith('mcp__')).map((entry) => `not ${entry}`),
+    ].join(', ') || 'none'
+  }
   const describe = (agent: CustomAgentDefinition): string => {
     const settings = [
-      `tools: ${agent.toolRules?.join(', ') ?? (agent.allowedToolIds?.length === agentToolIds.length ? 'all' : agent.allowedToolIds?.join(', ') || 'none')}`,
+      `tools: ${describeTools(agent)}`,
       agent.modelId && `model: ${agent.modelId}`,
       agent.reasoningEffort && `effort: ${agent.reasoningEffort}`,
       agent.maxTurns && `max turns: ${agent.maxTurns}`,

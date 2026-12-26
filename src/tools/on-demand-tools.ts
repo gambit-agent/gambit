@@ -143,7 +143,7 @@ export function createOnDemandTools(
   definitions: readonly AnyToolDefinition[],
   execute: (toolId: string, input: unknown, toolCallId: string) => Promise<unknown>,
 ): ToolSet {
-  return {
+  const tools: ToolSet = {
     [FIND_TOOLS_ID]: tool({
       description: `Get the description and parameters of tools that are not in your tool list. Then call them with ${USE_TOOL_ID}. What you got stays valid for the conversation.\n\nAvailable:\n${listNames(definitions)}`,
       inputSchema: findToolsSchema,
@@ -167,7 +167,12 @@ export function createOnDemandTools(
       },
     }),
   }
+  reachableTools.set(tools[USE_TOOL_ID]!, new Set(definitions.map(({ id }) => id)))
+  return tools
 }
+
+/** What each `useTool` can call. */
+const reachableTools = new WeakMap<ToolSet[string], ReadonlySet<string>>()
 
 function parseRecord(text: unknown): Record<string, unknown> | null {
   if (typeof text !== 'string') return null
@@ -183,19 +188,18 @@ function parseRecord(text: unknown): Record<string, unknown> | null {
  * Models call a tool they have read about by its own name, or write the
  * arguments as text. Both are clear enough to go through.
  */
-export function createToolCallRepair(definitions: readonly AnyToolDefinition[]): ToolCallRepairFunction<ToolSet> {
-  return async ({ toolCall, error }) => {
-    const input = parseRecord(toolCall.input)
-    if (!input) return null
-    if (NoSuchToolError.isInstance(error) && definitions.some(({ id }) => id === toolCall.toolName)) {
-      return { ...toolCall, toolName: USE_TOOL_ID, input: JSON.stringify({ name: toolCall.toolName, arguments: input }) }
-    }
-    if (InvalidToolInputError.isInstance(error) && toolCall.toolName === USE_TOOL_ID) {
-      const args = parseRecord(input.arguments)
-      return args && { ...toolCall, input: JSON.stringify({ ...input, arguments: args }) }
-    }
-    return null
+export const repairToolCall: ToolCallRepairFunction<ToolSet> = async ({ toolCall, tools, error }) => {
+  const useTool = tools[USE_TOOL_ID]
+  const input = parseRecord(toolCall.input)
+  if (!useTool || !input) return null
+  if (NoSuchToolError.isInstance(error) && reachableTools.get(useTool)?.has(toolCall.toolName)) {
+    return { ...toolCall, toolName: USE_TOOL_ID, input: JSON.stringify({ name: toolCall.toolName, arguments: input }) }
   }
+  if (InvalidToolInputError.isInstance(error) && toolCall.toolName === USE_TOOL_ID) {
+    const args = parseRecord(input.arguments)
+    return args && { ...toolCall, input: JSON.stringify({ ...input, arguments: args }) }
+  }
+  return null
 }
 
 /** The tool a call is really about, for showing and recording it. */

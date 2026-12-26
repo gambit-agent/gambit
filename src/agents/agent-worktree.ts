@@ -106,7 +106,8 @@ export function describeWorktreeToAgent(worktree: AgentWorktree): string {
     '## Isolated worktree',
     '',
     `You work in your own git worktree: ${worktree.workspaceRoot} (branch ${worktree.branch}). This replaces the working directory and branch given above.`,
-    'Every tool already uses it, so use relative paths, and never reach into the original checkout by absolute path.',
+    'Every built-in tool already uses it, so use relative paths, and never reach into the original checkout by absolute path.',
+    'MCP tools (`mcp__...`) do not know about it. Do not change project files with them.',
     'It was created from the last commit. Uncommitted changes and ignored files such as installed dependencies are not here; install what you need.',
     'You do not need to commit. Your changes are handed to the agent that started you.',
   ].join('\n')
