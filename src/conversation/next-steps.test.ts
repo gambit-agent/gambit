@@ -64,6 +64,13 @@ test('offering a step is not permission, also after a background report', () => 
   expect(nextStepsPrompt).toContain('a turn caused by a background job reporting does not')
 })
 
+test('offered steps are not suggested while agents, teams or workflows run', async () => {
+  expect(nextStepsPrompt).toContain('offered steps are not suggested while agents, teams or workflows run')
+  expect(nextStepsPrompt).not.toContain('offers that at once')
+  const architecture = await Bun.file(path.join(import.meta.dir, '../../docs/architecture.md')).text()
+  expect(architecture).toMatch(/offered steps are not\s+suggested while\s+agents, teams or workflows/i)
+})
+
 test('finds the message of the first step in the last part of a reply', () => {
   const reply = (end: string) => `**Done**\n\nThe button says **"Save all"** now.\n\n${end}`
   expect(findOfferedMessage(reply('**Next**\n\nI did not test it on Linux.\n\nI would add a test first: **"add a test for saving"**. Or **"open the pull request"**.'))).toBe('add a test for saving')
