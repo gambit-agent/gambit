@@ -84,6 +84,8 @@ export interface WorkflowContextRunOptions {
   onAgentEnd?: (event: { label: string; phase?: string; result: unknown }) => void
   /** False when a user message must not detach this run from the turn. Defaults true. */
   allowBackground?: boolean
+  /** Host functions usable as globals in the script; see WorkflowRunOptions.helpers. */
+  helpers?: Readonly<Record<string, (...args: unknown[]) => unknown>>
 }
 
 export interface WorkflowContextRunOutcome {
@@ -222,6 +224,7 @@ export async function runWorkflowInContext(
         customAgents,
         signal,
         callTool: context.callTool,
+        helpers: options.helpers,
         concurrency: input.concurrency,
         tokenBudget: input.tokenBudget,
         onLog(message) {

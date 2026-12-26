@@ -16,7 +16,7 @@ import { createTeamTools } from './team-tools'
 import { createTodoTool } from './todo-tool'
 import { createWebTools } from './web-tools'
 import { createWorkflowTool } from './workflow-tool'
-import { createReviewTool } from '../../review/review-tool'
+import { createReviewTools } from '../../review/review-tool'
 
 export interface CreateBuiltInToolDefinitionOptions {
   includeSpawnAgent?: boolean
@@ -40,7 +40,7 @@ export async function createBuiltInToolDefinitions(
     createTodoTool(),
     ...createWebTools(),
     ...createWorkflowTool(customAgents),
-    ...createReviewTool(),
+    ...createReviewTools(),
     ...createMemoryTools(),
     enterPlanModeTool,
     exitPlanModeTool,

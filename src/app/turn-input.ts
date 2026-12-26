@@ -37,6 +37,8 @@ import { describeTeam } from '../teams/team'
 import { prepareTeamInput } from '../teams/team-command'
 import { prepareReviewInput } from '../review/review-command'
 import type { ReviewPlan } from '../review/review-types'
+import { buildVerificationHiddenContext } from '../review/review-report'
+import { verifyFixedReviewIfNeeded } from '../review/review-verification-flow'
 import {
   clearWorkflowMessages,
   findLatestWorkflowScript,
@@ -580,6 +582,19 @@ export async function runPreparedTurn(
       if (!unfinished) break
       await appendRuntimeNotice(runtime.conversationStore, unfinished, { agentReport: 'message', reportTitle: 'Stop hook' })
       turn = await runtime.conversationRunner.runTurn({ ...turnOptions, userInput: unfinished, toolLimit: input.toolLimit })
+    }
+    if (!turn.interrupted && !options.signal?.aborted) {
+      // After `/review fix`, a fresh agent checks each fixed finding once.
+      const verification = await verifyFixedReviewIfNeeded(runtime, turnOptions)
+      if (verification) {
+        await pushConversationMessage(runtime, 'user', buildVerificationHiddenContext(verification), { hidden: true })
+        const reportTurn = await runtime.conversationRunner.runTurn({
+          ...turnOptions,
+          userInput: '',
+          toolLimit: input.toolLimit,
+        })
+        if (!reportTurn.interrupted) turn = reportTurn
+      }
     }
     return turn
   } finally {

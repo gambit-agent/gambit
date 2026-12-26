@@ -48,7 +48,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'memory', argumentHint: '[forget <name>]', description: 'Show saved memories, or forget one.' },
   { name: 'reset', description: 'Start a fresh conversation.' },
   { name: 'mcp', description: 'Open MCP server management.' },
-  { name: 'review', argumentHint: '[fix] [ref|range]', description: 'Review a change with independent agents, prove findings, then report or fix.' },
+  { name: 'review', argumentHint: '[fix] [deep] [all] [target]', description: 'Review a change with independent agents, prove findings, check them, then report or fix.' },
   { name: 'team', argumentHint: '<goal>', description: 'Work on a goal with several agents that share tasks and write to each other.' },
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'agents', description: 'List the agents available for delegation, with their limits.' },

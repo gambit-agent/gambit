@@ -62,7 +62,7 @@ test('formats interactive help with built-in and custom slash commands', () => {
 
 test('lists the built-in review command, unless a custom review hides it', () => {
   const builtIn = formatInteractiveHelp([], '', [])
-  expect(builtIn).toContain('/review [fix] [ref|range] - Review a change with independent agents')
+  expect(builtIn).toContain('/review [fix] [deep] [all] [target] - Review a change with independent agents, prove findings, check them, then report or fix.')
 
   const custom = formatInteractiveHelp(
     [command({ id: 'review', name: 'review', description: 'My own review.' })],

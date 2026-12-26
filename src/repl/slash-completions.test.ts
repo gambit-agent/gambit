@@ -82,7 +82,7 @@ test('lists moved colon commands as slash built-ins', () => {
 
 test('lists the built-in review command and lets a custom review win', () => {
   const builtIn = getSlashCompletionMatchesFromCatalog('review', 'command', [], [])
-  expect(builtIn.map((match) => match.label)).toContain('/review [fix] [ref|range]')
+  expect(builtIn.map((match) => match.label)).toContain('/review [fix] [deep] [all] [target]')
 
   const custom = getSlashCompletionMatchesFromCatalog(
     'review',

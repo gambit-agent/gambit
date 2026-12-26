@@ -1,6 +1,8 @@
 import { buildSwarmBatch } from '../agents/swarm'
-import type { ReviewPlan, ReviewResult } from '../review/review-types'
-import { summarizeReviewResult } from '../review/review-tool'
+import type { ReviewOutcome, ReviewPending, ReviewPlan, ReviewResult } from '../review/review-types'
+import { summarizeReviewOutcome } from '../review/review-tool'
+import { formatReviewBackgroundReport, formatReviewFailureReport } from '../review/review-report'
+import { isInterrupted } from '../lib/interrupts'
 import { generateId } from '../lib/id'
 import { formatRuntimeNotice } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
@@ -446,29 +448,72 @@ export class ConversationRunner {
       if (options.review) {
         const toolCallId = generateId()
         const args = options.review
+        const conversationId = this.dependencies.store.conversationId
         await this.upsertToolMessage(toolCallId, {
           toolName: 'review',
           args,
           status: 'started',
           content: `Reviewing ${args.target.label}`,
         })
-        const executed = await executor.execute('review', args, {
+        // Its own controller so a message can detach the review from this turn.
+        const reviewController = new AbortController()
+        let detached = false
+        const onTurnAbort = () => {
+          if (!detached) reviewController.abort()
+        }
+        if (toolContext.signal?.aborted) reviewController.abort()
+        else toolContext.signal?.addEventListener('abort', onTurnAbort, { once: true })
+        const execution = executor.execute('review', args, {
           ...toolContext,
+          signal: reviewController.signal,
           toolCallId,
           agentExecutionOptions: toolContext.agentExecutionOptions && {
             ...toolContext.agentExecutionOptions,
             toolIds: Object.keys(tools),
           },
         })
-        const result = executed.output as ReviewResult
-        await this.upsertToolMessage(toolCallId, {
-          toolName: 'review',
-          args,
-          result,
-          status: 'completed',
-          content: summarizeReviewResult(result),
-        })
-        options.signal?.throwIfAborted()
+        const raced = execution.then(
+          (result) => ({ ok: true as const, result }),
+          (error) => ({ ok: false as const, error }),
+        )
+        // A message answered right away: the review keeps running in the background.
+        const interrupted = await isInterrupted(raced, toolContext.onInterrupt)
+        if (interrupted) {
+          detached = true
+          toolContext.signal?.removeEventListener('abort', onTurnAbort)
+          const pending: ReviewPending = {
+            kind: 'review-pending',
+            target: args.target,
+            note: `The review of ${args.target.label} is still running in the background; its result will be reported when it finishes.`,
+          }
+          await this.upsertToolMessage(toolCallId, {
+            toolName: 'review',
+            args,
+            result: pending,
+            status: 'completed',
+            content: summarizeReviewOutcome(pending),
+          })
+          void raced.then(async (outcome) => {
+            if (!outcome.ok) {
+              await this.reportBackgroundReviewFailure(conversationId, args, outcome.error)
+              return
+            }
+            await this.finishBackgroundReview(conversationId, toolCallId, args, outcome.result.output as ReviewOutcome)
+          })
+        } else {
+          const outcome = await raced
+          toolContext.signal?.removeEventListener('abort', onTurnAbort)
+          if (!outcome.ok) throw outcome.error
+          const result = outcome.result.output as ReviewOutcome
+          await this.upsertToolMessage(toolCallId, {
+            toolName: 'review',
+            args,
+            result,
+            status: 'completed',
+            content: summarizeReviewOutcome(result),
+          })
+          options.signal?.throwIfAborted()
+        }
       }
       if (options.swarm) {
         if (!tools.runAgents) throw new Error('/swarm requires the runAgents tool.')
@@ -762,6 +807,47 @@ export class ConversationRunner {
    */
   private async persistExecutedToolMessages(initialMessageCount: number): Promise<void> {
     await persistStoreExecutedToolMessages(this.dependencies.store, initialMessageCount)
+  }
+
+  /** A review that went on after a user message finished: update its message and report it. */
+  private async finishBackgroundReview(
+    conversationId: string,
+    toolCallId: string,
+    plan: ReviewPlan,
+    outcome: ReviewOutcome,
+  ): Promise<void> {
+    const { store, agentReports } = this.dependencies
+    if (store.conversationId !== conversationId) return
+    if (outcome.kind === 'review-pending') return
+    const result: ReviewResult = outcome
+    const rewritten = await store.rewriteMessage(toolCallId, {
+      content: summarizeReviewOutcome(result),
+      metadata: {
+        toolCallId,
+        toolName: 'review',
+        toolArgs: plan,
+        toolResult: result,
+        toolStatus: 'completed',
+      },
+    }).catch(() => false)
+    if (!rewritten) reportWarning('Could not update the review result in the transcript:', toolCallId)
+    const report = formatReviewBackgroundReport(plan, result)
+    await appendRuntimeNotice(store, report, {
+      agentReport: 'completed',
+      reportTitle: `Review of ${plan.target.label}`,
+    })
+    agentReports?.add(report)
+  }
+
+  private async reportBackgroundReviewFailure(conversationId: string, plan: ReviewPlan, error: unknown): Promise<void> {
+    const { store, agentReports } = this.dependencies
+    if (store.conversationId !== conversationId) return
+    const report = formatReviewFailureReport(plan, error)
+    await appendRuntimeNotice(store, report, {
+      agentReport: 'failed',
+      reportTitle: `Review of ${plan.target.label}`,
+    })
+    agentReports?.add(report)
   }
 
   private async loadSavedMemories(): Promise<string> {
