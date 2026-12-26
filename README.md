@@ -362,7 +362,7 @@ Claude Code's agent files work with these differences:
 
 You can send more work while Gambit is busy. If it is waiting for an agent when you write, the wait ends, the agent keeps working in the background, and Gambit reads your message right away. Independent work becomes its own job with its own agent, and a change to a running job is passed on to the agent doing it.
 
-With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going at any time. When a job finishes it tells you the result and what is still running. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing.
+With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going at any time. When a job finishes it tells you the result and what is still running. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
 If Gambit is running a workflow or a long shell command itself, that still has to finish first. In editors using ACP, a message has to wait until the turn ends.
 

@@ -475,6 +475,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         error={conversation.error}
         historySearch={interactive.historySearch}
         exitPending={interactive.exitPending}
+        runningJobs={activeTasks.length}
         transcriptMode={overlays.transcriptMode}
         sessionInitializing={sessionInitializing}
       />

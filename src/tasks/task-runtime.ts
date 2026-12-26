@@ -14,6 +14,9 @@ export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
 
+/** Longer than the two seconds a command gets between being asked to stop and being killed. */
+const STOP_TIMEOUT_MS = 2_500
+
 interface PendingUpdates {
   storePath: string
   changes: { id: string; patch: UpdateTaskInput }[]
@@ -23,6 +26,8 @@ interface PendingUpdates {
 export class TaskRuntime {
   private readonly store = createObservableStore<TaskRuntimeSnapshot>({ tasks: [] })
   private readonly controllers = new Map<string, AbortController>()
+  /** Tasks this process is working on, until they have fully stopped. */
+  private readonly working = new Set<string>()
   /** How many callers are waiting for each task. */
   private readonly waiters = new Map<string, number>()
   private pending: PendingUpdates | null = null
@@ -224,10 +229,22 @@ export class TaskRuntime {
 
   registerController(id: string, controller: AbortController): () => void {
     this.controllers.set(id, controller)
+    this.working.add(id)
     return () => {
+      this.working.delete(id)
       if (this.controllers.get(id) === controller) {
         this.controllers.delete(id)
       }
+    }
+  }
+
+  /** Cancel everything this process runs and wait until it has stopped, so commands do not outlive Gambit. */
+  async stopAll(timeoutMs = STOP_TIMEOUT_MS): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    // An agent can start one more command while it is being stopped.
+    while (this.working.size > 0 && Date.now() < deadline) {
+      await Promise.all([...this.controllers.keys()].map((id) => this.cancelTask(id)))
+      await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }
 

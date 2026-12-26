@@ -59,3 +59,8 @@ test('one-line notices stay readable below a long conversation', async () => {
   expect(frame).toContain('Press again to exit.')
   expect(frame).toContain('Transcript mode')
 })
+
+test('quitting says which work it stops', async () => {
+  expect(await renderBelowConversation(1, { exitPending: true, runningJobs: 2 })).toContain('This stops 2 background jobs.')
+  expect(await renderBelowConversation(1, { exitPending: true, runningJobs: 0 })).not.toContain('stops')
+})
