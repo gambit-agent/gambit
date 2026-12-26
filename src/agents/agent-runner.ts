@@ -16,6 +16,8 @@ import { ToolRestriction } from '../tools/tool-restriction'
 import { buildAgentInstructions } from './agent-instructions'
 import type { AgentMailbox } from './agent-mailbox'
 import type { AgentDefinition } from './agent-types'
+import type { UsageMeter, UsageSource } from '../lib/usage-types'
+import type { UsageTracker } from '../session/usage-tracker'
 import type { ToolExecutionContext } from '../tools/tool-types'
 
 const AGENT_PROGRESS_INTERVAL_MS = 250
@@ -76,6 +78,8 @@ interface AgentRound {
  * Streams reasoning and tool calls back to the caller via progress callbacks.
  */
 export class AgentRunner {
+  constructor(private readonly usage?: UsageTracker) {}
+
   async run(options: AgentRunnerOptions): Promise<AgentRunnerResult> {
     const { definition } = options
     const parentTools = options.agentExecutionOptions?.toolIds
@@ -110,7 +114,7 @@ export class AgentRunner {
       ...tools,
       ...(options.extraTools ?? {}),
     }
-    const selectModel = createModelSelector(options.apiKey)
+    const selectModel = createModelSelector(options.apiKey, this.createMeter(options, 'agent'))
     const modelSettings = buildModelRuntimeSettings({
       reasoningEffort: options.reasoningEffort,
       providerSlug: options.providerSlug,
@@ -165,6 +169,10 @@ export class AgentRunner {
       output,
       summary: output.slice(0, 200) || `Completed ${options.definition.id} agent run`,
     }
+  }
+
+  private createMeter({ sessionId, agentExecutionOptions }: AgentRunnerOptions, source: UsageSource): UsageMeter | undefined {
+    return sessionId ? this.usage?.createMeter({ conversationId: sessionId, source, taskId: agentExecutionOptions?.agentTaskId }) : undefined
   }
 
   private async recordReceived(options: AgentRunnerOptions, content: string): Promise<void> {
@@ -258,6 +266,7 @@ export class AgentRunner {
             modelId: options.modelId,
             providerSlug: options.providerSlug,
             signal: options.signal,
+            meter: this.createMeter(options, 'summary'),
           }),
           onCompact: () => options.updateProgress('Compacting context'),
         }),

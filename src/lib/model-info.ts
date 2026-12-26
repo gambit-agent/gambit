@@ -6,10 +6,54 @@
 import { DEFAULT_MODEL_CONTEXT_LENGTH, MODEL_METADATA_TIMEOUT_MS } from '../config'
 import { isCodexModel, normalizeCodexModelId } from './codex-auth'
 import { getEnv } from './env'
+import { isRecord } from '../session/jsonl'
+
+/** US dollars per token. */
+interface TokenPrices {
+  input: number
+  output: number
+  cacheRead?: number
+  cacheWrite?: number
+}
+
+export interface ModelPrices extends TokenPrices {
+  /** Prices for long inputs, shortest first. */
+  tiers: Array<TokenPrices & { minInputTokens: number }>
+}
 
 interface ModelInfo {
   id: string
   contextLength: number
+  prices: ModelPrices | null
+}
+
+function parsePrices(value: unknown): TokenPrices | null {
+  if (!isRecord(value)) return null
+  const price = (key: string): number | undefined => {
+    const amount = Number(value[key] ?? Number.NaN)
+    return Number.isFinite(amount) && amount >= 0 ? amount : undefined
+  }
+  const [input, output] = [price('prompt'), price('completion')]
+  if (input === undefined || output === undefined) return null
+  return { input, output, cacheRead: price('input_cache_read'), cacheWrite: price('input_cache_write') }
+}
+
+function parseModelPrices(value: unknown): ModelPrices | null {
+  const base = parsePrices(value)
+  if (!base || !isRecord(value)) return null
+  const overrides = Array.isArray(value.overrides) ? value.overrides : []
+  const tiers = overrides.flatMap((override: unknown) => {
+    const prices = parsePrices(override)
+    return prices && isRecord(override) && typeof override.min_prompt_tokens === 'number'
+      ? [{ ...prices, minInputTokens: override.min_prompt_tokens }]
+      : []
+  })
+  return { ...base, tiers: tiers.sort((left, right) => left.minInputTokens - right.minInputTokens) }
+}
+
+/** Providers write `claude-opus-4-5-20251101` where the catalog has `claude-opus-4.5`. */
+function toCatalogKey(modelId: string): string {
+  return modelId.toLowerCase().replaceAll('.', '-').replace(/-(?:20\d{6}|20\d\d-\d\d-\d\d|latest)$/, '')
 }
 
 const cache = new Map<string, ModelInfo>()
@@ -108,35 +152,41 @@ export function resolveStaticContextLength(modelId: string): number | null {
   return null
 }
 
+/** Forget the catalog, which tests replace. */
+export function resetModelCatalogForTesting(): void {
+  cache.clear()
+  allModelsFetched = false
+}
+
 /**
  * Fetch all models from OpenRouter and populate the cache.
  */
-async function fetchAllModels(apiKey: string): Promise<void> {
+async function fetchAllModels(apiKey?: string): Promise<void> {
   if (allModelsFetched) return
   if (allModelsFetchPromise) return allModelsFetchPromise
 
   allModelsFetchPromise = (async () => {
     try {
       const response = await fetch('https://openrouter.ai/api/v1/models', {
-        headers: { Authorization: `Bearer ${apiKey}` },
+        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
         signal: AbortSignal.timeout(MODEL_METADATA_TIMEOUT_MS),
       })
 
       if (!response.ok) return
 
-      const data = (await response.json()) as { data?: Array<{ id?: string; context_length?: number }> }
+      const data = (await response.json()) as { data?: Array<{ id?: string; context_length?: number; pricing?: unknown }> }
       if (!Array.isArray(data.data)) return
 
       for (const model of data.data) {
         if (typeof model.id === 'string' && typeof model.context_length === 'number') {
-          cache.set(model.id, {
-            id: model.id,
-            contextLength: model.context_length,
-          })
+          const info = { id: model.id, contextLength: model.context_length, prices: parseModelPrices(model.pricing) }
+          cache.set(model.id, info)
+          // Exact names win over ones that only look the same this way.
+          if (!cache.has(toCatalogKey(model.id))) cache.set(toCatalogKey(model.id), info)
         }
       }
 
-      allModelsFetched = true
+      allModelsFetched = cache.size > 0
     } catch {
       // Offline or unreachable catalog: fall through to the static family
       // table so locally-known models still get a sane context length.
@@ -149,14 +199,24 @@ async function fetchAllModels(apiKey: string): Promise<void> {
   return allModelsFetchPromise
 }
 
+function lookupModel(modelId: string, normalizedId: string | null): ModelInfo | null {
+  return cache.get(modelId) ?? (normalizedId ? cache.get(normalizedId) ?? cache.get(toCatalogKey(normalizedId)) : undefined) ?? null
+}
+
 function lookupCachedContextLength(modelId: string, normalizedId: string | null): number | null {
-  const direct = cache.get(modelId)
-  if (direct) return direct.contextLength
-  if (normalizedId) {
-    const normalized = cache.get(normalizedId)
-    if (normalized) return normalized.contextLength
-  }
-  return null
+  return lookupModel(modelId, normalizedId)?.contextLength ?? null
+}
+
+/**
+ * List prices of a model, or null when it is not in OpenRouter's catalog. The
+ * catalog is public, so this works without OpenRouter: it lists the prices
+ * Anthropic and OpenAI charge directly.
+ */
+export async function getModelPrices(modelId: string): Promise<ModelPrices | null> {
+  const normalizedId = normalizeModelIdForLookup(modelId)
+  if (normalizedId === null) return null
+  if (!lookupModel(modelId, normalizedId)) await fetchAllModels()
+  return lookupModel(modelId, normalizedId)?.prices ?? null
 }
 
 /**

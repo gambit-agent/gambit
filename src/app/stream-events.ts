@@ -60,6 +60,11 @@ export interface StreamEventResult {
   duration_ms: number
   num_turns: number
   model: string
+  /** US dollars this run cost, agents and searches included. */
+  total_cost_usd: number
+  /** Whether part of the cost is worked out from list prices. */
+  cost_is_estimated: boolean
+  usage: { input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number; output_tokens: number }
 }
 
 export type StreamEvent =

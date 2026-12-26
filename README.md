@@ -194,6 +194,20 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
 - **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn sharply in terminals with Kitty or Sixel graphics, such as Kitty, Ghostty and recent versions of Windows Terminal, and in coloured blocks elsewhere; click one or press `Ctrl+Y` to enlarge it.
 
+### Costs
+
+The footer, or the sidebar when it is open, shows what the conversation has cost: every request of the conversation and its agents, web searches, compaction and prompt suggestions. `/cost` breaks it down by purpose, agent and model, with the totals of today and the last 30 days.
+
+With OpenRouter, these are the amounts it charged. For Anthropic and OpenAI directly, Gambit works them out from the list prices in OpenRouter's public model catalog and marks them with `~`; discounts and taxes are not in there. Requests you interrupt are estimated as well. ChatGPT Plus/Pro, Z.AI Coding Plan and LM Studio count as $0.00.
+
+```text
+/cost limit 5               ask before going on once this conversation has cost $5
+/cost limit 5 everywhere    the same for every conversation without a limit of its own
+/cost limit off
+```
+
+At the limit, everything waits before its next request, background agents included, until you raise it or stop. A request that is already on its way is finished, so the final amount can be a little higher. `gambit -p` has nobody to ask and stops; `--max-cost 0.50` limits a single run, and the JSON output has `total_cost_usd`.
+
 ### Long conversations
 
 When a conversation nears the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
@@ -300,6 +314,7 @@ Flags:
 | `--append-system-prompt-file` | Append the contents of a file (repeatable). |
 | `--permission-mode` | `Normal`, `Plan`, `Auto-accept` (default), or `acceptEdits`, which allows file edits and read-only commands. Calls that would ask are denied. |
 | `--agent` | Run as an [agent](#run-a-conversation-as-an-agent). Also works without `-p`. |
+| `--max-cost <usd>` | Stop when this run has cost that much. |
 | `--trust` | Load the project's plugins without having trusted the folder. |
 | `--mcp-config` | Path to an MCP config file. |
 | `-c` / `--continue` | Continue this project's last conversation. |

@@ -25,6 +25,7 @@ import { listMCPServerConfigs } from '../../lib/mcp-config'
 import type { SessionPickerState } from '../hooks/useSessionPicker'
 import { TaskDrawer } from './TaskDrawer'
 import type { DrawerRow } from '../session-navigation'
+import type { UsageTotals } from '../../session/usage-tracker'
 import type { ActivityFilter } from '../task-activity-model'
 
 type FocusedOverlay = 'permission' | 'question' | 'mcp' | 'themes' | 'connect' | 'model' | 'session' | null
@@ -59,6 +60,7 @@ export interface ReplOverlayManagerProps {
   taskSearchActive: boolean
   taskDetailFocused: boolean
   taskOutputExpanded: boolean
+  taskCosts?: ReadonlyMap<string, UsageTotals>
   onTaskSearchChange: (value: string) => void
   terminalWidth: number
   terminalHeight: number
@@ -157,6 +159,7 @@ export function ReplOverlayManager({
   taskSearchActive,
   taskDetailFocused,
   taskOutputExpanded,
+  taskCosts,
   onTaskSearchChange,
   goal,
   terminalWidth,
@@ -283,6 +286,7 @@ export function ReplOverlayManager({
           searchActive={taskSearchActive}
           detailFocused={taskDetailFocused}
           outputExpanded={taskOutputExpanded}
+          costs={taskCosts}
           terminalWidth={terminalWidth}
           terminalHeight={terminalHeight}
           onSearchChange={onTaskSearchChange}

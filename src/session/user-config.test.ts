@@ -27,12 +27,12 @@ afterEach(async () => {
 })
 
 test('returns an empty config when the user config file is missing or malformed', async () => {
-  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, showThinking: false, sidebar: true, compactionModel: null, providers: {} })
+  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, showThinking: false, sidebar: true, spendingLimit: null, compactionModel: null, providers: {} })
 
   await mkdir(path.dirname(configPath), { recursive: true })
   await writeFile(configPath, '{bad json', 'utf8')
 
-  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, showThinking: false, sidebar: true, compactionModel: null, providers: {} })
+  await expect(readUserConfig(configPath)).resolves.toEqual({ maxDepth: null, theme: null, showThinking: false, sidebar: true, spendingLimit: null, compactionModel: null, providers: {} })
 })
 
 test('only an explicit boolean enables thinking traces at startup', async () => {
@@ -51,7 +51,7 @@ test('reads max_depth from the user config', async () => {
   await expect(readUserConfig(configPath)).resolves.toEqual({
     maxDepth: 7,
     theme: null,
-    showThinking: false, sidebar: true, compactionModel: null,
+    showThinking: false, sidebar: true, spendingLimit: null, compactionModel: null,
     providers: {},
   })
 })
@@ -63,7 +63,7 @@ test('reads the theme preference from the user config', async () => {
   await expect(readUserConfig(configPath)).resolves.toEqual({
     maxDepth: null,
     theme: 'dracula',
-    showThinking: false, sidebar: true, compactionModel: null,
+    showThinking: false, sidebar: true, spendingLimit: null, compactionModel: null,
     providers: {},
   })
 })
@@ -84,7 +84,7 @@ test('preserves unrelated fields when saving the theme preference', async () => 
   await expect(readUserConfig(configPath)).resolves.toEqual({
     maxDepth: 3,
     theme: 'gruvbox-dark',
-    showThinking: false, sidebar: true, compactionModel: null,
+    showThinking: false, sidebar: true, spendingLimit: null, compactionModel: null,
     providers: { openrouter: { apiKey: 'sk-existing', baseURL: null } },
   })
 })

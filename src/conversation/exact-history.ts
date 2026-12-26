@@ -16,11 +16,11 @@ interface KeptTurn {
 
 /** Not part of the exchange: these go into the instructions. */
 function isInstruction({ role, metadata }: ConversationMessage): boolean {
-  return role === 'system' && !metadata?.runtimeNotice
+  return role === 'system' && !metadata?.runtimeNotice && !metadata?.localOutput
 }
 
 function isExchanged(message: ConversationMessage): boolean {
-  return !isInstruction(message) && !message.metadata?.memoryContext
+  return !isInstruction(message) && !message.metadata?.memoryContext && !message.metadata?.localOutput
 }
 
 function convert(messages: readonly ConversationMessage[]): ModelMessage[] {

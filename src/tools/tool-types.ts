@@ -9,6 +9,7 @@ import type { HookManager } from '../hooks/plugin-hooks'
 import type { TaskRuntime } from '../tasks/task-runtime'
 import type { OnInterrupt } from '../lib/interrupts'
 import type { FileHistory } from '../session/file-history'
+import type { UsageTracker } from '../session/usage-tracker'
 import type { ToolRestriction } from './tool-restriction'
 
 /**
@@ -37,6 +38,8 @@ export interface ToolExecutionContext {
   hookManager?: HookManager
   /** Remembers files as they were before a change, for rewinding. */
   fileHistory?: FileHistory
+  /** Counts what paid tools cost. */
+  usage?: UsageTracker
   /** Limits from the `allowed-tools` of active skills and commands. */
   toolRestriction?: ToolRestriction
   agentExecutionOptions?: {

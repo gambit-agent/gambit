@@ -2,6 +2,7 @@ import { getProviderCredential } from '../../lib/provider-credentials'
 import { SharedWork } from '../../lib/shared-work'
 import { fetchWebPage, type WebPage, type WebRedirect } from '../../lib/web-fetch'
 import { searchWeb, type WebSearchResults } from '../../lib/web-search'
+import { NO_TOKENS } from '../../lib/usage-types'
 import { getSite, parseSitePattern, parseWebUrl } from '../../lib/web-url'
 import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
 import { getInterruptNote } from './job-notes'
@@ -89,7 +90,16 @@ const webSearchTool: ToolDefinition<typeof webSearchSchema, string> = {
       if (!pattern) throw new Error(`"${site}" is not a site, such as docs.python.org.`)
       return pattern.host
     })
-    const found = await searches.get(JSON.stringify([query, count, hosts]), () => searchWeb({ query, count, sites: hosts }, apiKey), {
+    const meter = context.sessionId
+      ? context.usage?.createMeter({ conversationId: context.sessionId, source: 'search', taskId: context.agentExecutionOptions?.agentTaskId })
+      : undefined
+    const search = async () => {
+      await meter?.beforeRequest(context.signal)
+      const outcome = await searchWeb({ query, count, sites: hosts }, apiKey)
+      meter?.record({ ...NO_TOKENS, modelId: 'Web search', costUsd: outcome.costUsd ?? 0, basis: outcome.costUsd === null ? 'unknown' : 'billed' })
+      return outcome
+    }
+    const found = await searches.get(JSON.stringify([query, count, hosts]), search, {
       reuse: true,
       signal: context.signal,
       onInterrupt: context.onInterrupt,

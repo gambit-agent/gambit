@@ -12,7 +12,8 @@ import { resolveToolName } from '../tools/tool-aliases'
 import { applyAgentModel } from '../agents/session-agent'
 import { type AppRuntime, bootstrapAppRuntime } from './bootstrap'
 import type { HeadlessLaunchOptions, HeadlessPermissionMode, LaunchMode, OutputFormat } from './launch-options'
-import type { StreamEvent } from './stream-events'
+import { sumUsage, type UsageTotals } from '../session/usage-tracker'
+import type { StreamEvent, StreamEventResult } from './stream-events'
 import {
   AGENT_REPORT_TURN,
   INTERACTIVE_ONLY_TOOL_IDS,
@@ -60,6 +61,19 @@ export function resolveHeadlessTurnOutcome(
   return { finalAssistant, exitCode: 0 }
 }
 
+function describeRunCost(total: UsageTotals): Pick<StreamEventResult, 'total_cost_usd' | 'cost_is_estimated' | 'usage'> {
+  return {
+    total_cost_usd: total.costUsd,
+    cost_is_estimated: total.isEstimated,
+    usage: {
+      input_tokens: total.input,
+      cache_read_input_tokens: total.cacheRead,
+      cache_creation_input_tokens: total.cacheWrite,
+      output_tokens: total.output,
+    },
+  }
+}
+
 /** Wait for the background agents of this conversation. True when the model has reports to read. */
 async function waitForAgentReports(
   runtime: AppRuntime,
@@ -87,6 +101,11 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   const trimmedPrompt = headless.prompt.trim()
   if (!trimmedPrompt && !headless.images?.length) {
     stderr.write('Error: --prompt/-p requires a non-empty prompt.\n')
+    return 1
+  }
+
+  if (headless.maxCostUsd === 0) {
+    stderr.write('Error: --max-cost requires an amount in US dollars, such as 0.50.\n')
     return 1
   }
 
@@ -152,6 +171,12 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
     sessionId = summary.conversationId
   } else {
     sessionId = await runtime.resetConversation()
+  }
+
+  await runtime.usage.load(sessionId)
+  const entriesBefore = runtime.usage.getEntries(sessionId).length
+  if (headless.maxCostUsd !== undefined) {
+    runtime.usage.limitRun(sessionId, sumUsage(runtime.usage.getEntries(sessionId)).costUsd + headless.maxCostUsd)
   }
 
   const format: OutputFormat = headless.outputFormat
@@ -364,6 +389,8 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
     unsubscribePermissions()
 
     const durationMs = Date.now() - startTime
+    const runCost = sumUsage(runtime.usage.getEntries(sessionId).slice(entriesBefore))
+    await runtime.usage.flush()
 
     if (format === 'stream-json') {
       if (finalAssistant) {
@@ -382,6 +409,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
         duration_ms: durationMs,
         num_turns: turns,
         model: modelId ?? '',
+        ...describeRunCost(runCost),
       })
     } else if (format === 'json') {
       emitJsonLine({
@@ -393,6 +421,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
         duration_ms: durationMs,
         num_turns: turns,
         model: modelId ?? '',
+        ...describeRunCost(runCost),
       })
     } else if (errorMessage) {
       stderr.write(`\nError: ${errorMessage}\n`)

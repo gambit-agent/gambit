@@ -145,6 +145,7 @@ export function createAiToolMap(
         agentTaskRunner: options.agentTaskRunner,
         hookManager: options.hookManager,
         fileHistory: options.fileHistory,
+        usage: options.usage,
         toolRestriction: options.toolRestriction,
         agentExecutionOptions: options.agentExecutionOptions && { ...options.agentExecutionOptions, toolIds },
       }),

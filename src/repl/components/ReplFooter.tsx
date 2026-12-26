@@ -4,6 +4,8 @@ import { TextAttributes } from '@opentui/core'
 import type { TaskRecord } from '../../tasks/task-types'
 import { TaskPanel } from '../../ui/panels/TaskPanel'
 import { theme } from '../../ui/theme'
+import { formatUsd } from '../../lib/usage-types'
+import type { ConversationCost } from '../hooks/useUsage'
 import { formatTokenCount } from '../repl-format'
 
 export interface FooterSegment {
@@ -13,18 +15,28 @@ export interface FooterSegment {
   attributes?: number
 }
 
+/** Share of the spending limit from which on it stands out. */
+const NEAR_LIMIT = 0.8
+
+export function getCostColor({ total, limit }: ConversationCost): string {
+  if (limit === null || total.costUsd < limit * NEAR_LIMIT) return theme.statusFg
+  return total.costUsd >= limit ? theme.errorFg : theme.warningFg
+}
+
 export function ReplFooter({
   segments,
   contextUsage,
   shortModelDisplay,
   activeTasks,
   goalActive,
+  cost,
 }: {
   segments: FooterSegment[]
   contextUsage: { used: number; max: number } | null
   shortModelDisplay: string
   activeTasks: TaskRecord[]
   goalActive: boolean
+  cost?: ConversationCost
 }) {
   return (
     <box flexDirection="row" flexShrink={0} justifyContent="space-between" paddingX={1} paddingTop={1}>
@@ -54,6 +66,9 @@ export function ReplFooter({
             <span fg={theme.headerAccent}>{shortModelDisplay}</span>
             {` ${formatTokenCount(contextUsage.used)}/${formatTokenCount(contextUsage.max)}`}
           </text>
+        ) : null}
+        {cost && cost.total.costUsd > 0 ? (
+          <text wrapMode="none" fg={getCostColor(cost)} content={formatUsd(cost.total.costUsd, cost.total.isEstimated)} />
         ) : null}
         <TaskPanel tasks={activeTasks} goalActive={goalActive} />
       </box>

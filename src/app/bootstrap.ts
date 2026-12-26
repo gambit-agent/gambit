@@ -9,6 +9,7 @@ import { createConversationStore, type ConversationStore } from '../conversation
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { AgentReports, formatJobReport, getJobTitle } from '../conversation/agent-reports'
 import { FileHistory } from '../session/file-history'
+import { UsageTracker } from '../session/usage-tracker'
 import { Rewinder } from './rewind'
 import { SteeringBridge } from '../conversation/steering'
 import { appendRuntimeNotice } from '../conversation/turn-finalization'
@@ -63,6 +64,8 @@ export interface ConversationRuntimeServices {
   agentReports: AgentReports
   /** What the model is told with each message; see `turn-context.ts`. */
   turnContext: TurnContext
+  /** What conversations cost. */
+  usage: UsageTracker
   /** What Gambit's own tools changed in this session. */
   fileHistory: FileHistory
   /** Takes the conversation and the files Gambit changed back to an earlier message. */
@@ -211,7 +214,8 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     }
   }
   const shellTaskRunner = new ShellTaskRunner(taskRuntime)
-  const agentRunner = new AgentRunner()
+  const usage = new UsageTracker(runtimeRoot, userConfig?.spendingLimit ?? null)
+  const agentRunner = new AgentRunner(usage)
 
   await permissionEngine.initialize()
   await taskRuntime.initialize()
@@ -233,6 +237,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     memoryStore,
     hookManager,
     fileHistory,
+    usage,
     signal: options.signal,
     endsWithTurn,
     agentExecutionOptions: options.agentExecutionOptions,
@@ -307,6 +312,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     steering,
     prepareSteering: (text) => prepareSteeringInput({ conversationStore, taskRuntime }, text),
     agentReports,
+    usage,
     sessionAgent,
     onTurnEnd: () => turnContext.remember(conversationStore.conversationId),
     maxDelegationDepth: runtimeMaxDelegationDepth,
@@ -335,6 +341,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     agentReports,
     turnContext,
     fileHistory,
+    usage,
     rewinder: new Rewinder({
       store: conversationStore,
       runner: conversationRunner,

@@ -6,6 +6,7 @@ import {
   type NextPromptGenerator,
 } from '../../conversation/next-prompt'
 import type { ConversationMessage } from '../../conversation/conversation-types'
+import type { UsageMeter } from '../../lib/usage-types'
 
 /** Give the side call a bounded lifetime so it cannot linger in the background. */
 export const NEXT_PROMPT_SUGGESTION_TIMEOUT_MS = 15_000
@@ -60,6 +61,7 @@ export function useNextPromptSuggestion({
   providerSlug,
   inputValue,
   setInputValue,
+  meter,
   generate,
 }: {
   messages: ConversationMessage[]
@@ -71,6 +73,8 @@ export function useNextPromptSuggestion({
   providerSlug: string | null
   inputValue: string
   setInputValue: (value: string) => void
+  /** Counts what suggestions cost. */
+  meter?: UsageMeter
   /** Test seam forwarded to the generator. */
   generate?: NextPromptGenerator
 }): NextPromptSuggestionControls {
@@ -162,6 +166,7 @@ export function useNextPromptSuggestion({
           modelId: trimmedModelId,
           providerSlug,
           signal: controller.signal,
+          meter,
           generate,
         })
         if (requestIdRef.current !== requestId) {
@@ -184,6 +189,7 @@ export function useNextPromptSuggestion({
     generate,
     inputValue,
     messages,
+    meter,
     modelId,
     providerSlug,
     status,

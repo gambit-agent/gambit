@@ -29,6 +29,7 @@ HEADLESS
   --append-system-prompt <text>             Append text to the system prompt (repeatable)
   --append-system-prompt-file <path>        Append the contents of a file (repeatable)
   --permission-mode <mode>                  One of: Normal, Plan, Auto-accept, acceptEdits
+  --max-cost <usd>                          Stop when this run has cost that much
   --trust                                   Load the project's plugins without having trusted the folder
   --mcp-config <path>                       Path to an MCP server config JSON
 

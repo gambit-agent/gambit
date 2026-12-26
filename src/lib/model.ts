@@ -8,6 +8,8 @@ import { refererHeader, titleHeader } from '../config'
 import { isCodexModel, modelRequiresApiKey } from './codex-auth'
 import { createCodexLanguageModel } from './codex-model'
 import { resolveChatGptAuthToken } from './chatgpt-oauth'
+import { meterModel } from './model-meter'
+import type { UsageMeter } from './usage-types'
 import { getProviderCredential, setProviderCredential } from './provider-credentials'
 import {
   getDirectProviderDefinition,
@@ -245,7 +247,11 @@ function withAnthropicReasoning(
     : reasoning
 }
 
-export function createModelSelector(apiKey: string): ModelProvider['getModel'] {
+/** Models that report to `meter` what each of their requests cost. */
+export function createModelSelector(apiKey: string, meter?: UsageMeter): ModelProvider['getModel'] {
   const provider = new RuntimeModelProvider(apiKey)
-  return provider.getModel.bind(provider)
+  return (modelId, settings) => {
+    const model = provider.getModel(modelId, settings)
+    return meter ? meterModel(model, modelId, meter) : model
+  }
 }

@@ -34,6 +34,9 @@ function estimateMessageTokens(message: ConversationMessage): number {
     return cached
   }
 
+  // Never sent.
+  if (message.metadata?.localOutput) return 0
+
   let total = estimateTokens(message.content)
   if (message.metadata?.toolArgs) {
     total += estimateTokens(toText(message.metadata.toolArgs))

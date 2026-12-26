@@ -5,6 +5,8 @@ import type { TaskRecord, TaskStatus } from '../../tasks/task-types'
 import { readTaskOutputTail } from '../../tasks/task-output'
 import type { WorkflowAgentStatus, WorkflowSnapshot } from '../../workflows/workflow-display'
 import { getPopupWidth, PopupOverlay } from '../../ui/components/PopupOverlay'
+import { formatUsd } from '../../lib/usage-types'
+import type { UsageTotals } from '../../session/usage-tracker'
 import { theme } from '../../ui/theme'
 import { readRawJsonlTailEntries } from '../../session/jsonl'
 import { canOpenSession, type DrawerRow } from '../session-navigation'
@@ -467,6 +469,7 @@ function TaskDetail({
   now,
   tick,
   outputExpanded,
+  cost,
 }: {
   task: TaskRecord
   preview: TaskPreview
@@ -474,6 +477,7 @@ function TaskDetail({
   now: number
   tick: number
   outputExpanded: boolean
+  cost?: UsageTotals
 }) {
   const snapshot = getWorkflowSnapshot(task)
   const statusColor = getStatusColor(task.status)
@@ -487,6 +491,7 @@ function TaskDetail({
     task.finishedAt ? `ran ${elapsed}` : task.startedAt ? `started ${elapsed} ago` : 'not started',
     ...(snapshot ? [`${summarizeWorkflowPhases(snapshot).length} phases`, `${snapshot.agentCount} agents`] : []),
     ...(typeof task.metadata?.agentRole === 'string' ? [task.metadata.agentRole] : []),
+    ...(cost?.costUsd ? [formatUsd(cost.costUsd, cost.isEstimated)] : []),
   ].join(' · ')
 
   return (
@@ -599,6 +604,7 @@ export function TaskDrawer({
   searchActive,
   detailFocused,
   outputExpanded,
+  costs,
   terminalWidth,
   terminalHeight,
   onSearchChange,
@@ -614,6 +620,8 @@ export function TaskDrawer({
   searchActive: boolean
   detailFocused: boolean
   outputExpanded: boolean
+  /** What agents have cost, by task. */
+  costs?: ReadonlyMap<string, UsageTotals>
   terminalWidth: number
   terminalHeight: number
   onSearchChange: (value: string) => void
@@ -877,6 +885,7 @@ export function TaskDrawer({
                 now={now}
                 tick={tick}
                 outputExpanded={outputExpanded}
+                cost={costs?.get(selectedTask.id)}
               />
             ) : (
               selected ? (

@@ -7,7 +7,10 @@ import type { TaskRecord } from '../../tasks/task-types'
 import { DiffStat } from '../../ui/components/DiffView'
 import { TodoList } from '../../ui/panels/TodoList'
 import { theme } from '../../ui/theme'
-import { formatTaskTitle, truncateMiddle } from '../repl-format'
+import { formatUsd } from '../../lib/usage-types'
+import type { ConversationCost } from '../hooks/useUsage'
+import { formatTaskTitle, formatTokenCount, truncateMiddle } from '../repl-format'
+import { getCostColor } from './ReplFooter'
 import { formatTaskElapsed } from '../task-activity-model'
 
 export const SIDEBAR_WIDTH = 38
@@ -41,12 +44,37 @@ const STATUS_COLOR = {
   renamed: () => theme.infoFg,
 } satisfies Record<DiffFile['status'], () => string>
 
+function CostSection({ cost }: { cost: ConversationCost }) {
+  const { total, limit, byTask } = cost
+  const agents = [...byTask.values()].reduce((sum, { costUsd }) => sum + costUsd, 0)
+  const width = SIDEBAR_WIDTH - CHROME
+  const filled = limit === null ? 0 : Math.min(width, Math.round((total.costUsd / limit) * width))
+  return (
+    <Section
+      title="Cost"
+      detail={<text fg={getCostColor(cost)} content={`${formatUsd(total.costUsd, total.isEstimated)}${limit === null ? '' : ` of ${formatUsd(limit)}`}`} />}
+    >
+      {limit === null ? null : (
+        <text wrapMode="none">
+          <span fg={getCostColor(cost)}>{'━'.repeat(filled)}</span>
+          <span fg={theme.bodyBorder}>{'━'.repeat(width - filled)}</span>
+        </text>
+      )}
+      {agents > 0 ? <text fg={theme.mutedFg} content={`${formatUsd(agents, total.isEstimated)} by agents`} /> : null}
+      {total.input > 0 ? (
+        <text fg={theme.mutedFg} content={`${formatTokenCount(total.input)} in, ${Math.round((total.cacheRead / total.input) * 100)}% cached · ${formatTokenCount(total.output)} out`} />
+      ) : null}
+    </Section>
+  )
+}
+
 /** What is planned, what has changed and what is still running, next to the conversation. */
-export function Sidebar({ todos, files, jobs, goal, onOpenChanges, onOpenJobs }: {
+export function Sidebar({ todos, files, jobs, goal, cost, onOpenChanges, onOpenJobs }: {
   todos: readonly TodoItem[]
   files: readonly DiffFile[]
   jobs: readonly TaskRecord[]
   goal: string | null
+  cost: ConversationCost
   onOpenChanges: (index: number) => void
   onOpenJobs: () => void
 }) {
@@ -98,7 +126,8 @@ export function Sidebar({ todos, files, jobs, goal, onOpenChanges, onOpenJobs }:
       {jobs.length > 0 ? (
         <Section title="Running" detail={<text fg={theme.mutedFg} attributes={TextAttributes.DIM} content="Ctrl+B" />} onPress={onOpenJobs}>
           {jobs.slice(0, MAX_JOBS).map((job) => {
-            const elapsed = formatTaskElapsed(job, now)
+            const spent = cost.byTask.get(job.id)
+            const elapsed = [spent?.costUsd ? formatUsd(spent.costUsd, spent.isEstimated) : null, formatTaskElapsed(job, now)].filter(Boolean).join(' ')
             return (
               <box key={job.id} flexDirection="row" justifyContent="space-between" height={1}>
                 <text wrapMode="none" fg={theme.assistantFg} content={truncateMiddle(formatTaskTitle(job.title), innerWidth - elapsed.length - 1)} />
@@ -109,6 +138,7 @@ export function Sidebar({ todos, files, jobs, goal, onOpenChanges, onOpenJobs }:
           {jobs.length > MAX_JOBS ? <text fg={theme.mutedFg} content={`${jobs.length - MAX_JOBS} more`} /> : null}
         </Section>
       ) : null}
+      {cost.total.costUsd > 0 ? <CostSection cost={cost} /> : null}
     </scrollbox>
   )
 }
