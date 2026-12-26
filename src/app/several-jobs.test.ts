@@ -302,3 +302,48 @@ test('files and agents mentioned mid-turn work as in any other message', async (
   expect(shown).toStartWith('have @explorer check @notes.txt')
   expect(shown).not.toContain('role "explorer"')
 }, 20_000)
+
+test('a message sent while the model only thinks restarts the thought with it', async () => {
+  await start([])
+  const requests: Message[][] = []
+  const signals: Array<AbortSignal | null | undefined> = []
+  // Thinks forever on the first request, writes slowly on the third.
+  globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    const number = requests.push((JSON.parse(String(init?.body)) as { messages: Message[] }).messages.filter(({ role }) => role !== 'system'))
+    signals.push(init?.signal)
+    const chunk = (delta: object, finish_reason: string | null = null) =>
+      `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+    return new Response(new ReadableStream({
+      async start(controller) {
+        const write = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+        init?.signal?.addEventListener('abort', () => { try { controller.error(new DOMException('aborted', 'AbortError')) } catch { /* closed */ } })
+        if (number === 1) return write(chunk({ reasoning_content: 'hmm, let me think' }))
+        write(chunk({ content: 'Part one' }))
+        if (number === 3) await jobs.writing!.promise
+        write(chunk({ content: ', part two.' }, 'stop') + 'data: [DONE]\n\n')
+        controller.close()
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } })
+  }) as unknown as typeof fetch
+
+  const first = runPreparedTurn(runtime, { kind: 'run', prompt: 'think hard' }, { ...model, showReasoning: true })
+  const shows = (part: string) => runtime.conversationStore.getSnapshot().messages.some(({ content }) => content.includes(part))
+  await until(() => shows('let me think'))
+  send('in French please')
+  expect((await first).assistantOutput).toContain('Part one, part two.')
+  expect((await first).interrupted).toBeUndefined()
+  expect(signals[0]?.aborted).toBe(true)
+  expect(requests).toHaveLength(2)
+  expect(requests[1]!.map(({ role }) => role)).toEqual(['user', 'user'])
+  expect(text(requests[1]!.at(-1))).toContain('in French please')
+
+  // Text the user can already see is finished, and the message starts the next turn.
+  jobs.writing = Promise.withResolvers()
+  const second = turn('write')
+  await until(() => runtime.conversationStore.getSnapshot().messages.at(-1)!.content === 'Part one')
+  send('late')
+  jobs.writing.resolve()
+  expect((await second).assistantOutput).toBe('Part one, part two.')
+  expect(requests).toHaveLength(3)
+  expect(queue).toEqual(['late'])
+}, 20_000)

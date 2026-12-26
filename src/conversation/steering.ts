@@ -59,6 +59,7 @@ export type SteeringSource = () => string[]
 export class SteeringBridge {
   private source: SteeringSource | null = null
   private readonly interrupts = new InterruptSource()
+  private readonly steers = new InterruptSource()
 
   setSource(source: SteeringSource | null): void {
     this.source = source
@@ -69,15 +70,20 @@ export class SteeringBridge {
   }
 
   /** The user queued a message. Whatever the turn is waiting for steps aside. */
-  notifyQueued(): void {
+  notifyQueued({ steerable = true }: { steerable?: boolean } = {}): void {
     this.interrupts.notify()
+    if (steerable) this.steers.notify()
   }
 
   /** For tools of the main conversation; see {@link InterruptSource}. */
   readonly onInterrupt = this.interrupts.on
 
+  /** Only for messages the turn can take. Dropping a thought for any other gains nothing. */
+  readonly onSteer = this.steers.on
+
   pull(): string[] {
     this.interrupts.clear()
+    this.steers.clear()
     if (!this.source) {
       return []
     }

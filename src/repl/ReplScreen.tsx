@@ -356,9 +356,10 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
 
   // Whatever the turn is waiting for steps aside, so it gets to the message.
   const newestQueued = interactive.followUpQueue.at(-1)
+  const canSteer = countSteerableEntries(interactive.followUpQueue) > 0
   useEffect(() => {
-    if (newestQueued) runtime.steering.notifyQueued()
-  }, [newestQueued, runtime.steering])
+    if (newestQueued) runtime.steering.notifyQueued({ steerable: canSteer })
+  }, [canSteer, newestQueued, runtime.steering])
 
   useEffect(() => {
     overlays.setPermissionExplainOpen(false)

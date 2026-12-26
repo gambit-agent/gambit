@@ -406,6 +406,7 @@ export class ConversationRunner {
           describeState: this.dependencies.describeSessionState,
         }),
         inbox: () => (this.dependencies.agentReports?.take() ?? []).map(formatRuntimeNotice),
+        onInterrupt: this.dependencies.steering?.onSteer,
         steering: this.dependencies.steering
           ? {
               pull: () => this.dependencies.steering!.pull(),
@@ -424,6 +425,9 @@ export class ConversationRunner {
         },
         handlers: {
           onStepFinish: (tokens) => assistantBuilder.finishStep(tokens),
+          onRestart: async () => {
+            await assistantBuilder.startNextSegment()
+          },
           onReasoningDelta: async (text) => {
             await assistantBuilder.appendReasoning(text)
           },

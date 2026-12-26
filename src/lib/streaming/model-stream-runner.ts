@@ -1,6 +1,7 @@
 import { stepCountIs, streamText, type LanguageModel, type LogWarningsFunction, type ToolSet, type Warning } from 'ai'
 import type { ModelMessage } from '@ai-sdk/provider-utils'
 
+import type { OnInterrupt } from '../interrupts'
 import { consumeModelStream, type ModelStreamHandlers } from './stream-model-turn'
 
 type NonSystemModelMessage = Exclude<ModelMessage, { role: 'system' }>
@@ -68,6 +69,12 @@ export interface ModelStreamRunOptions {
    * per step boundary; it is added as it is, so it must say where it is from.
    */
   inbox?: () => readonly string[]
+  /**
+   * Announces a message that `steering` or `inbox` will hand over. While the
+   * model has only been thinking, the step is dropped and started again with
+   * the message. Text and tool calls are never thrown away.
+   */
+  onInterrupt?: OnInterrupt
   /**
    * Receives the messages that make up the context: before every step, and
    * once more with the reply when the stream ends normally. Each list is one
@@ -330,18 +337,27 @@ export class ModelStreamRunner {
     let reasoning = ''
     const prompt = splitInstructionsFromMessages(options.messages)
     let context: readonly NonSystemModelMessage[] = prompt.messages
+    let completedSteps = 0
 
-    return await withFilteredAiSdkWarnings(async () => {
+    /** One stream, or null when it was dropped to start again from `context`. */
+    const stream = async (): Promise<ModelStreamRunResult | null> => {
+      const restart = new AbortController()
+      let stopListening: (() => void) | undefined
+      /** From here on the step has produced something worth keeping. */
+      const commitStep = () => {
+        stopListening?.()
+        stopListening = undefined
+      }
       const result = await streamText({
         model: options.model,
         instructions: prompt.instructions,
         // Cache breakpoints are added exclusively by `prepareStep`, which runs
         // before every step (including the first); annotating here as well
         // would be dead work.
-        messages: prompt.messages,
+        messages: [...context],
         tools: options.tools,
-        stopWhen: stepCountIs(options.maxSteps),
-        abortSignal: options.signal,
+        stopWhen: stepCountIs(options.maxSteps - completedSteps),
+        abortSignal: options.signal ? AbortSignal.any([options.signal, restart.signal]) : restart.signal,
         // Runs before every step, and the messages returned here carry forward
         // into later steps. Three jobs:
         //
@@ -365,6 +381,9 @@ export class ModelStreamRunner {
           }) ?? current
           context = stripCacheBreakpoints(compacted)
           options.onContext?.(context)
+          commitStep()
+          // Also hears a message that came in while the context was compacted.
+          stopListening = options.onInterrupt?.(() => restart.abort())
           return { messages: reannotateCacheBreakpoints(compacted) }
         },
         providerOptions: options.promptCacheKey
@@ -373,7 +392,7 @@ export class ModelStreamRunner {
       })
 
       const consumeResult = await consumeModelStream({
-        stream: result.fullStream as AsyncIterable<unknown>,
+        stream: watchForOutput(result.fullStream as AsyncIterable<unknown>, commitStep),
         handlers: {
           onStepFinish: options.handlers?.onStepFinish,
           onReasoningDelta: async (text, part) => {
@@ -394,7 +413,15 @@ export class ModelStreamRunner {
             await options.handlers?.onToolError?.(part, errorMessage)
           },
         },
-      })
+      }).catch((error: unknown) => {
+        if (restart.signal.aborted) return null
+        throw error
+      }).finally(commitStep)
+      if (restart.signal.aborted && !options.signal?.aborted) {
+        completedSteps += consumeResult?.stepCount ?? 0
+        return null
+      }
+      if (!consumeResult) return { text: streamedText.trim(), streamedText, reasoning, aborted: true, stepCount: completedSteps }
 
       // After a user abort the SDK's result promises may reject or never
       // settle; fall back to the streamed text instead of awaiting them.
@@ -409,8 +436,25 @@ export class ModelStreamRunner {
         reasoning,
         aborted: consumeResult.aborted,
         finishReason: consumeResult.finishReason,
-        stepCount: consumeResult.stepCount,
+        stepCount: completedSteps + consumeResult.stepCount,
+      }
+    }
+
+    return await withFilteredAiSdkWarnings(async () => {
+      for (;;) {
+        const result = await stream()
+        if (result) return result
+        await options.handlers?.onRestart?.()
       }
     })
+  }
+}
+
+/** Calls `onOutput` as soon as the stream carries text or the start of a tool call. */
+async function* watchForOutput(stream: AsyncIterable<unknown>, onOutput: () => void): AsyncGenerator<unknown> {
+  for await (const part of stream) {
+    const { type } = part as { type?: string }
+    if (type === 'text-delta' || type === 'tool-input-start' || type === 'tool-call') onOutput()
+    yield part
   }
 }

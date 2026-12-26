@@ -10,6 +10,8 @@ export interface StreamToolPart {
 
 export interface ModelStreamHandlers {
   onStepFinish?: (reasoningTokens: number | undefined) => void
+  /** The current step was dropped while the model was thinking, and starts again. */
+  onRestart?: () => Promise<void>
   onTextDelta?: (chunk: string, part: StreamToolPart) => Promise<void>
   onReasoningDelta?: (text: string, part: StreamToolPart) => Promise<void>
   onToolCall?: (part: StreamToolPart) => Promise<void>
