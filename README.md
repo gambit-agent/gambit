@@ -148,6 +148,35 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
 
 The first time you open a repository, Gambit asks whether you trust it. Until you do, its plugins are not loaded and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to load the plugins of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
 
+### Permission rules
+
+Rules decide what may run without asking, what always asks, and what never runs. They come before the permission mode and also apply in Auto: deny first, then ask, then allow. Agents and `gambit -p` follow them, too.
+
+When Gambit asks, press `A` to always allow that kind of call in this project. The prompt shows the exact rule it would add. Or manage them yourself:
+
+```text
+/permissions                                     list the rules
+/permissions deny Bash(git push:*) everywhere    in every project
+/permissions ask Bash(npm publish:*)             in this project
+/permissions allow Edit(docs/**)
+/permissions remove Edit(docs/**)
+```
+
+| Rule | Covers |
+|---|---|
+| `Bash(git push:*)` | The command with any arguments. `Bash(npm test)` allows exactly that. |
+| `Edit(src/**)` | Every way to change files there, also `write` and `patchFile` |
+| `Read(.env)` | Reading, and results of `grep` and `glob`. Without a slash, the name counts in any folder; with one, the path starts at the project, `~/` or the root of the disk. |
+| `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
+| `Agent`, `Agent(reviewer)` | Starting agents, or that one |
+
+- **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
+- **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
+- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, or use a separate account.
+- Allow rules do not apply in Plan mode where it forbids something.
+
+Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
+
 ### Long conversations
 
 When a conversation nears the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
@@ -211,6 +240,7 @@ A plugin that fails to load is skipped with a visible warning, and its hooks are
 | `Up / Down` | Chat | Navigate command history |
 | `Ctrl+Enter` | Chat | Insert newline (also `Alt+Enter`, `Shift+Enter`, `Ctrl+J`) |
 | `Y` / `Enter` | Permission | Allow |
+| `A` | Permission | Always allow in this project, by the [rule](#permission-rules) shown |
 | `N` / `Escape` | Permission | Deny |
 | `Ctrl+E` | Permission | Toggle explanation details |
 | Click, `↑` / `↓`, numbers | Questions | Click a label to pick or toggle it. Use ↑ / ↓ to highlight and numbers to pick. Ctrl+Space toggles a multi-select choice. |
