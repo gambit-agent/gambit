@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `sendMessage` steers a working agent, or continues a finished, failed or cancelled one with everything it already knows, also after a restart.
+- Background agents report their results. An idle conversation continues by itself when one arrives.
 - Custom agents: markdown files in `.gambit/agents/` or `~/.gambit/agents/` that set an agent's instructions, tools, model, effort, turn limit, skills and isolation. Files in `.claude/agents/` work too. `/agents` lists them.
 - An agent stopped by its turn limit says so in its result.
 - Gambit asks whether you trust a repository the first time you open it. `--trust` does the same for one `-p` run.
@@ -37,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- `gambit -p` waits for background agents and continues with their results. It used to exit and stop them.
 - A workflow that asks for an agent `role` that does not exist fails instead of using the default agent.
 - Project plugins and legacy `.gambit` data are ignored until the folder is trusted, and untrusted folders start in Normal mode instead of Auto.
 - `--permission-mode acceptEdits` allows file edits and read-only commands only. It used to allow everything; use `Auto-accept` for that.

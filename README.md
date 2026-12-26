@@ -284,6 +284,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 - `writeMemory` / `deleteMemory` — remember or forget something across sessions. See [Memory](#memory).
 - `spawnAgent` — delegate to a local subagent (`default`, `explorer`, or `worker`).
 - `runAgents` — launch and collect a batch, or return task IDs for background work.
+- `sendMessage` — steer a working agent, or have a finished one continue.
 - `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
 - `EnterPlanMode` / `ExitPlanMode` — structured plan-then-execute workflow. The agent explores the codebase, writes a plan, gets user approval, then implements.
 - MCP management: `list-mcp-servers`, `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server`, `list-mcp-tools`, `call-mcp-tool`, `list-mcp-resources`, `read-mcp-resource`, `list-mcp-resource-templates`, `list-mcp-prompts`, `get-mcp-prompt`. Tools exposed by connected servers are also registered as top-level `mcp__<server>__<tool>` tools.
@@ -342,6 +343,18 @@ Claude Code's agent files work with these differences:
 - `permissionMode: plan` gives the agent only read-only tools. Other modes have no effect.
 - `hooks`, `mcpServers`, `memory` and `background` have no effect, and MCP and web tools are not available to agents. `/agents` points these out.
 - Only `Bash` can be limited with parentheses. Another tool with a limit, such as `Read(src/**)`, is left out.
+
+## Messaging agents
+
+You can keep working with an agent after it answers. Ask Gambit to follow up, for example "tell the reviewer to skip the tests" or "have it fix what it found", and it uses `sendMessage`:
+
+- A **working** agent reads the message before its next step.
+- A **finished, failed or cancelled** agent continues with everything it already knows, on the same model and in its own worktree if it still has one. This also works after restarting Gambit.
+- An agent started by an older version, or cut off because Gambit exited, has no saved context and cannot continue.
+
+Background agents report back when they finish. If a turn is running, the result joins it. If the conversation is idle, Gambit continues by itself, which uses your model without you typing anything. It stays idle after you interrupt a turn or a turn fails, until your next message. Cancelled agents do not report, and neither do agents whose conversation you have left; their output stays in Activity (`Ctrl+B`).
+
+With `-p`, Gambit waits for background agents and lets the model act on their results before it exits.
 
 ## Agent Skills
 
