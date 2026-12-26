@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Type to an agent directly in its `Ctrl+B` view, while it works or to have it continue.
+- A message that arrives while the model is only thinking is taken in right away instead of after the thought.
 - Messages no longer wait for commands or workflows either: they move to the background, also for agents and for commands typed with `!`.
 - Background commands report how they ended, and results are shown as one line (`Ctrl+O` for all of it).
 - Send more work while Gambit waits for an agent: the agent moves to the background and your message is read right away. The agent sees which jobs are running with each message and tells you what is left when one finishes.

@@ -66,6 +66,8 @@ export interface MessageAgentInput
   extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'isolation' | 'model' | 'extraTools'> {
   taskId: string
   message: string
+  /** The user wrote to the agent directly, past the one that started it. */
+  fromUser?: boolean
 }
 
 export type MessageAgentResult =
@@ -118,6 +120,9 @@ export type AgentBatchEvent =
   | { type: 'progress'; tasks: TaskRecord[] }
   | { type: 'completed'; tasks: AgentBatchTaskResult[] }
 
+/** Starts a message the user typed in the agent's own view. */
+export const USER_MESSAGE_HEADING = '[Message from the user, sent to you directly. Take it into account now.]'
+
 export class AgentTaskRunner {
   private readonly mailboxes = new Map<string, AgentMailbox>()
   /** Runs in progress, including the moments after the agent's last step. */
@@ -154,16 +159,28 @@ export class AgentTaskRunner {
   }
 
   /** Steer a working agent, or continue a finished one from where it stopped. */
-  async message({ taskId, message, ...input }: MessageAgentInput): Promise<MessageAgentResult> {
+  async message(input: MessageAgentInput): Promise<MessageAgentResult> {
+    const result = await this.deliverOrResume(input)
+    if (input.fromUser) {
+      // Its starter reads this in the report. Otherwise the result would not match the task it gave.
+      const { metadata } = this.taskRuntime.getSnapshot().tasks.find(({ id }) => id === input.taskId) ?? result.task
+      const earlier = Array.isArray(metadata?.userMessages) ? metadata.userMessages : []
+      await this.taskRuntime.updateTask(input.taskId, { metadata: { ...metadata, userMessages: [...earlier, input.message] } })
+    }
+    return result
+  }
+
+  private async deliverOrResume({ taskId, message, fromUser, ...input }: MessageAgentInput): Promise<MessageAgentResult> {
+    const heading = fromUser ? USER_MESSAGE_HEADING : '[Message from the agent that started you. Take it into account now.]'
     for (;;) {
       input.signal?.throwIfAborted()
       const next = await this.messageQueue.run(async () => {
         const task = await this.findMessageTarget(taskId, input)
-        if (this.deliver(taskId, `[Message from the agent that started you. Take it into account now.]\n\n${message}`, { urgent: true })) {
+        if (this.deliver(taskId, `${heading}\n\n${message}`, { urgent: true })) {
           return { delivered: task }
         }
         const ending = this.runs.get(taskId)
-        return ending ? { ending } : { prepared: await this.prepareResume(task, message, input) }
+        return ending ? { ending } : { prepared: await this.prepareResume(task, fromUser ? `${heading}\n\n${message}` : message, input) }
       })
       if (next.delivered) return { delivered: true, task: next.delivered }
       if (next.prepared) return { delivered: false, ...await this.begin(next.prepared, input) }

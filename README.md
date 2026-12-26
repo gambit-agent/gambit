@@ -201,7 +201,7 @@ A plugin that fails to load is skipped with a visible warning, and its hooks are
 | `Ctrl+O` | Global | Expand or collapse tool calls, including commands and output previews |
 | `Ctrl+R` | Global | Reverse history search |
 | `Ctrl+B` | Chat / Session view | Background current task / toggle the Activity panel. While viewing an agent or run, opens the switcher to jump to Main or another target |
-| `Enter` | Activity | Zoom into the highlighted agent transcript, goal run, or swarm run (`Main` returns to the main conversation) |
+| `Enter` | Activity | Zoom into the highlighted agent transcript, goal run, or swarm run (`Main` returns to the main conversation). In an agent's view, type to message that agent |
 | `Esc` | Activity / Session view | Close the Activity panel, then return to Main |
 | `Ctrl+S` | Chat | Stash prompt (save current input; press again to restore) |
 | `Tab` | Chat | Show or hide thinking traces for this session (hidden by default) |
@@ -368,7 +368,7 @@ Long commands such as test runs, builds and servers can also start in the backgr
 
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
-While the model is thinking or writing, your message is read as soon as that step is done. MCP tools still have to finish first. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
+If the model has only been thinking when you write, it starts over with your message, which costs the thinking tokens spent so far. Text and tool calls it has begun are finished first. MCP tools still have to finish first, too. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
 
 ## Messaging agents
 
@@ -376,6 +376,7 @@ You can keep working with an agent after it answers. Ask Gambit to follow up, fo
 
 - A **working** agent reads the message before its next step.
 - A **finished, failed or cancelled** agent continues with everything it already knows, on the same model and in its own worktree if it still has one. This also works after restarting Gambit.
+- You can also **write to an agent yourself**: open it with `Ctrl+B` and `Enter`, and type. It works the same for a working and a finished agent, and Gambit learns about it from the agent's report.
 - An agent started by an older version, or cut off because Gambit exited, has no saved context and cannot continue.
 
 Background agents report back when they finish. If a turn is running, the result joins it. If the conversation is idle, Gambit continues by itself, which uses your model without you typing anything. It stays idle after you interrupt a turn or a turn fails, until your next message. Cancelled agents do not report, and neither do agents whose conversation you have left; their output stays in Activity (`Ctrl+B`).

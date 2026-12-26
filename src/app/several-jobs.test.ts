@@ -302,3 +302,79 @@ test('files and agents mentioned mid-turn work as in any other message', async (
   expect(shown).toStartWith('have @explorer check @notes.txt')
   expect(shown).not.toContain('role "explorer"')
 }, 20_000)
+
+test('a message sent while the model only thinks restarts the thought with it', async () => {
+  await start([])
+  const requests: Message[][] = []
+  const signals: Array<AbortSignal | null | undefined> = []
+  // Thinks forever on the first request, writes slowly on the third.
+  globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    const number = requests.push((JSON.parse(String(init?.body)) as { messages: Message[] }).messages.filter(({ role }) => role !== 'system'))
+    signals.push(init?.signal)
+    const chunk = (delta: object, finish_reason: string | null = null) =>
+      `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+    return new Response(new ReadableStream({
+      async start(controller) {
+        const write = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+        init?.signal?.addEventListener('abort', () => { try { controller.error(new DOMException('aborted', 'AbortError')) } catch { /* closed */ } })
+        if (number === 1) return write(chunk({ reasoning_content: 'hmm, let me think' }))
+        write(chunk({ content: 'Part one' }))
+        if (number === 3) await jobs.writing!.promise
+        write(chunk({ content: ', part two.' }, 'stop') + 'data: [DONE]\n\n')
+        controller.close()
+      },
+    }), { headers: { 'Content-Type': 'text/event-stream' } })
+  }) as unknown as typeof fetch
+
+  const first = runPreparedTurn(runtime, { kind: 'run', prompt: 'think hard' }, { ...model, showReasoning: true })
+  const shows = (part: string) => runtime.conversationStore.getSnapshot().messages.some(({ content }) => content.includes(part))
+  await until(() => shows('let me think'))
+  send('in French please')
+  expect((await first).assistantOutput).toContain('Part one, part two.')
+  expect((await first).interrupted).toBeUndefined()
+  expect(signals[0]?.aborted).toBe(true)
+  expect(requests).toHaveLength(2)
+  expect(requests[1]!.map(({ role }) => role)).toEqual(['user', 'user'])
+  expect(text(requests[1]!.at(-1))).toContain('in French please')
+
+  // Text the user can already see is finished, and the message starts the next turn.
+  jobs.writing = Promise.withResolvers()
+  const second = turn('write')
+  await until(() => runtime.conversationStore.getSnapshot().messages.at(-1)!.content === 'Part one')
+  send('late')
+  jobs.writing.resolve()
+  expect((await second).assistantOutput).toBe('Part one, part two.')
+  expect(requests).toHaveLength(3)
+  expect(queue).toEqual(['late'])
+}, 20_000)
+
+test('the user can write to an agent directly, while it works and after', async () => {
+  agentReplies = [{ tool: 'bash', args: { command: whenFile('go', 'echo built') } }, 'done as asked', 'done again']
+  await start([spawn('one', { background: true }), 'Started.'])
+  await turn('build it')
+  await until(() => Boolean(running('shell')))
+  const taskId = agents()[0]!.id
+  const write = async (message: string) => runtime.agentTaskRunner.message({
+    ...await runtime.conversationRunner.getDelegationDefaults(model), taskId, message, fromUser: true, background: true,
+  })
+  expect((await write('use tabs')).delivered).toBe(true)
+  await until(() => reported().length === 1)
+  expect(text(agentRequests[1]!.at(-1))).toBe('[Message from the user, sent to you directly. Take it into account now.]\n\nuse tabs')
+  // The main conversation learns why the result differs from what it asked for.
+  expect(reported()[0]).toStartWith('The user wrote to this agent directly:\n> use tabs\n\nBackground agent "Job one" finished')
+
+  expect((await write('now the docs')).delivered).toBe(false)
+  await until(() => reported().length === 2)
+  expect(agentRequests[2]!.length).toBeGreaterThan(agentRequests[1]!.length)
+  expect(text(agentRequests[2]!.at(-1))).toContain('now the docs')
+  expect(reported()[1]).toContain('> now the docs')
+  await release('go')
+}, 20_000)
+
+test('writing to an agent directly does not get around the limits of the conversation', async () => {
+  await Bun.write(path.join(root, '.gambit/agents/reader.md'), '---\ndescription: d\ntools: Read, Agent\n---\n')
+  await start([])
+  const { agentExecutionOptions } = await (await bootstrapAppRuntime({ rootPath: root, agent: 'reader' })).conversationRunner.getDelegationDefaults(model)
+  expect(agentExecutionOptions?.toolIds).toContain('read')
+  for (const id of ['write', 'bash', 'edit']) expect(agentExecutionOptions?.toolIds).not.toContain(id)
+})

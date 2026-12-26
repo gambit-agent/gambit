@@ -34,6 +34,7 @@ import {
 import { useClipboardSelection } from './hooks/useClipboardSelection'
 import { useComposerTextarea } from './hooks/useComposerTextarea'
 import { useConversationAutoScroll } from './hooks/useConversationAutoScroll'
+import type { TaskRecord } from '../tasks/task-types'
 import { useAgentReportTurn } from './hooks/useAgentReportTurn'
 import { useFollowUpDrain } from './hooks/useFollowUpDrain'
 import { useConnectProvider } from './hooks/useConnectProvider'
@@ -356,9 +357,10 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
 
   // Whatever the turn is waiting for steps aside, so it gets to the message.
   const newestQueued = interactive.followUpQueue.at(-1)
+  const canSteer = countSteerableEntries(interactive.followUpQueue) > 0
   useEffect(() => {
-    if (newestQueued) runtime.steering.notifyQueued()
-  }, [newestQueued, runtime.steering])
+    if (newestQueued) runtime.steering.notifyQueued({ steerable: canSteer })
+  }, [canSteer, newestQueued, runtime.steering])
 
   useEffect(() => {
     overlays.setPermissionExplainOpen(false)
@@ -394,8 +396,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     inputValue,
     textareaRef: composer.textareaRef,
     activeThemeId,
-    // The drawer and the zoomed transcript are read-only views over the same
-    // session: a stray Enter must never submit the draft they are covering.
+    // The drawer and the zoomed transcript cover the composer: a stray Enter must never submit the draft they are covering.
     enabled: overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed,
     onInput: (value) => {
       const displayValue = interactive.handleInput(value)
@@ -447,6 +448,16 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     followUpCount,
     steeringCount,
   })
+  const sendToAgent = useCallback(async (task: TaskRecord, message: string): Promise<string> => {
+    if (!modelId?.trim()) throw new Error('Select a model first (/model).')
+    const defaults = await runtime.conversationRunner.getDelegationDefaults({
+      modelId, apiKey: apiKey.trim(), reasoningEffort, providerSlug,
+    })
+    const { delivered } = await runtime.agentTaskRunner.message({
+      ...defaults, taskId: task.id, message, fromUser: true, background: true,
+    })
+    return delivered ? 'Sent. The agent reads it now.' : 'Sent. The agent is working again.'
+  }, [apiKey, modelId, providerSlug, reasoningEffort, runtime])
   const handleConversationClipboardError = useCallback((error: Error) => {
     runtime.conversationStore.setError(error.message)
   }, [runtime.conversationStore])
@@ -583,6 +594,9 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         activeThemeId={activeThemeId}
         scrollboxRef={zoomScrollboxRef}
         onClipboardError={handleConversationClipboardError}
+        inputFocused={overlayFocus.mainInput && !taskDrawer.isOpen}
+        keyBindings={textareaKeyBindings}
+        onSendMessage={sendToAgent}
       />
     </box>
   )

@@ -447,7 +447,7 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
           return
         }
 
-        // A zoomed agent/run view is read-only: only navigation works here.
+        // A zoomed view has its own input; besides that only navigation works here.
         // Permission and question overlays above are handled before this.
         if (options.taskDrawer.zoom) {
           if (key.name === 'escape') {

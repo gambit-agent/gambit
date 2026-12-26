@@ -23,8 +23,10 @@ import {
   finalizeInFlightToolMessages as finalizeStoreInFlightToolMessages,
   persistExecutedToolMessages as persistStoreExecutedToolMessages,
 } from './turn-finalization'
+import { agentToolIds } from '../agents/agent-tool-policy'
 import { allowsSessionTool, createSessionRestriction, type SessionAgent } from '../agents/session-agent'
 import { describeModel } from '../lib/environment-context'
+import type { MessageAgentInput } from '../tasks/agent-task-runner'
 import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
@@ -406,6 +408,7 @@ export class ConversationRunner {
           describeState: this.dependencies.describeSessionState,
         }),
         inbox: () => (this.dependencies.agentReports?.take() ?? []).map(formatRuntimeNotice),
+        onInterrupt: this.dependencies.steering?.onSteer,
         steering: this.dependencies.steering
           ? {
               pull: () => this.dependencies.steering!.pull(),
@@ -424,6 +427,9 @@ export class ConversationRunner {
         },
         handlers: {
           onStepFinish: (tokens) => assistantBuilder.finishStep(tokens),
+          onRestart: async () => {
+            await assistantBuilder.startNextSegment()
+          },
           onReasoningDelta: async (text) => {
             await assistantBuilder.appendReasoning(text)
           },
@@ -550,6 +556,37 @@ export class ConversationRunner {
       await this.finishTurn()
       this.dependencies.store.setError(errorMessage)
       throw error
+    }
+  }
+
+  /**
+   * What an agent gets when it is started or resumed outside a turn, because
+   * the user writes to it directly: the same prompt and limits as from a turn.
+   */
+  async getDelegationDefaults(
+    model: Pick<RunConversationTurnOptions, 'apiKey' | 'modelId' | 'reasoningEffort' | 'providerSlug'>,
+  ): Promise<Pick<MessageAgentInput, 'apiKey' | 'modelId' | 'reasoningEffort' | 'providerSlug' | 'baseSystemPrompt' | 'agentExecutionOptions' | 'sessionId'>> {
+    const { store, baseSystemPrompt: basePrompt, describeEnvironment, sessionAgent } = this.dependencies
+    const [savedMemories, environment] = await Promise.all([
+      this.loadSavedMemories(),
+      describeEnvironment?.(store.conversationId) ?? '',
+    ])
+    const baseSystemPrompt = buildDelegatedAgentBaseSystemPrompt(
+      basePrompt, buildGoalSystemPrompt(store.getSnapshot().messages), savedMemories, environment,
+    )
+    return {
+      ...model,
+      baseSystemPrompt,
+      sessionId: store.conversationId,
+      agentExecutionOptions: {
+        ...model,
+        baseSystemPrompt,
+        delegationDepth: 1,
+        maxDelegationDepth: this.dependencies.maxDelegationDepth ?? maxDelegationDepth,
+        maxSteps: maxAgentSteps,
+        toolIds: agentToolIds.filter(this.isToolAllowed),
+        toolRestriction: sessionAgent ? createSessionRestriction(sessionAgent.definition) : undefined,
+      },
     }
   }
 

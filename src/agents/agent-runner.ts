@@ -246,6 +246,7 @@ export class AgentRunner {
           for (const content of received) void this.recordReceived(options, content).catch(() => undefined)
           return received
         },
+        onInterrupt: options.mailbox?.onInterrupt,
         onContext: (next) => {
           context = next
         },
@@ -269,6 +270,7 @@ export class AgentRunner {
           toolCount: Object.keys(tools).length,
         },
         handlers: {
+          onRestart: flushReasoning,
           onTextDelta: async (chunk) => {
             assistantContent += chunk
             const now = Date.now()
