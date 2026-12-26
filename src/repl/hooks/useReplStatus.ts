@@ -25,6 +25,8 @@ interface UseReplStatusOptions {
   reasoningEffort: ReasoningEffort | null
   providerSlug: string | null
   permissionMode: PermissionMode
+  /** Agent the conversation runs as. */
+  agentName?: string
   isLight: boolean
   terminalWidth: number
   followUpCount: number
@@ -61,6 +63,7 @@ export function useReplStatus({
   reasoningEffort,
   providerSlug,
   permissionMode,
+  agentName,
   isLight,
   terminalWidth,
   followUpCount,
@@ -146,6 +149,9 @@ export function useReplStatus({
       content: permissionMode === 'Auto-accept' ? 'Auto' : permissionMode === 'Accept-edits' ? 'Accept edits' : permissionMode,
       fg: permissionModeColor,
     },
+    ...(agentName
+      ? [{ key: 'agent', content: `@${truncateMiddle(agentName, compactFooter ? 18 : 28)}`, fg: theme.headerAccent }]
+      : []),
     {
       key: 'branch',
       content: truncateMiddle(gitBranch || '?', compactFooter ? 18 : 28),

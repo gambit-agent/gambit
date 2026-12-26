@@ -15,6 +15,7 @@ SESSION
   -c, --continue                            Continue this project's most recent conversation
   -r, --resume [id|query]                   Resume by conversation id, or open the session picker
                                               (optional query pre-filters the list)
+  --agent <name>                            Run the conversation as an agent: its instructions, tools and model
 
 HEADLESS
   -p, --prompt, --print <text>              Run a single turn non-interactively and print the result

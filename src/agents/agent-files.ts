@@ -148,15 +148,22 @@ export function parseAgentFile(content: string, filePath: string, scope: AgentSc
 function parseTools(
   values: Record<string, string>,
   notes: string[],
-): Pick<AgentDefinition, 'allowedToolIds' | 'toolRules'> {
+): Pick<AgentDefinition, 'allowedToolIds' | 'toolRules' | 'sessionTools'> {
   const allowed = values.tools ? parseAllowedTools(values.tools) : ['*']
   const denied = parseAllowedTools(values.disallowedTools ?? '')
   const toolIds = new Set<string>()
   const toolRules: string[] = []
+  const sessionTools: string[] = []
 
   for (const entry of allowed) {
     if (entry === '*') {
       for (const id of agentToolIds) toolIds.add(id)
+      continue
+    }
+    if (entry.startsWith('mcp__')) {
+      notes.push(`"${entry}" is only available when Gambit runs as this agent (--agent).`)
+      toolRules.push(entry)
+      sessionTools.push(entry)
       continue
     }
     const rule = parseToolRule(entry)
@@ -179,7 +186,8 @@ function parseTools(
     }
   }
 
-  if (values.permissionMode === 'plan') {
+  const readOnly = values.permissionMode === 'plan'
+  if (readOnly) {
     for (const id of agentToolIds) if (!readOnlyAgentToolIds.includes(id)) toolIds.delete(id)
   } else if (values.permissionMode && values.permissionMode !== 'default') {
     notes.push(`permissionMode "${values.permissionMode}" is not supported; the session's mode applies.`)
@@ -191,6 +199,9 @@ function parseTools(
   }
 
   return {
+    sessionTools: readOnly
+      ? undefined
+      : { allow: allowed.includes('*') ? 'all' : sessionTools, deny: denied.map((entry) => entry.replace(/\(.*$/, '')) },
     allowedToolIds: agentToolIds.filter((id): id is AgentToolId => toolIds.has(id)),
     // The tool list already covers plain names; rules are for `Bash(git diff:*)`.
     toolRules: !allowed.includes('*') && toolRules.some((entry) => parseToolRule(entry).command) ? toolRules : undefined,

@@ -57,12 +57,24 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
 
   const launchOptions = parseLaunchOptions(rawArgs)
 
+  if (launchOptions.agent !== undefined) {
+    // Fail here, on the plain terminal, rather than after taking over the screen.
+    const { resolveSessionAgent } = await import('../agents/session-agent')
+    try {
+      await resolveSessionAgent(launchOptions.agent)
+    } catch (error) {
+      out.error(error instanceof Error ? error.message : String(error))
+      process.exit(1)
+    }
+  }
+
   if (launchOptions.headless) {
     const { runHeadless } = await import('./headless-runner')
     const exitCode = await runHeadless({
       headless: launchOptions.headless,
       sessionMode: launchOptions.mode,
       resumeConversationId: launchOptions.conversationId,
+      agent: launchOptions.agent,
     })
     process.exit(exitCode)
   }

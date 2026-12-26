@@ -78,6 +78,7 @@ export function finalizeInFlightToolMessages(
 export function buildTruncationNote(
   finishReason: string | undefined,
   stepCount: number,
+  maxSteps: number = maxAgentSteps,
 ): string | null {
   if (finishReason === 'length') {
     return '[Note: response truncated — the model hit its maximum output length.]'
@@ -87,8 +88,8 @@ export function buildTruncationNote(
   }
   // Only note the step limit when the run was actually cut short: a model
   // that finished cleanly ('stop') on exactly the last step was not truncated.
-  if (stepCount >= maxAgentSteps && finishReason !== 'stop') {
-    return `[Note: response stopped after reaching the ${maxAgentSteps}-step limit.]`
+  if (stepCount >= maxSteps && finishReason !== 'stop') {
+    return `[Note: response stopped after reaching the ${maxSteps}-step limit.]`
   }
   return null
 }

@@ -12,6 +12,7 @@ import { appendRuntimeNotice } from '../conversation/turn-finalization'
 import { resolveMaxDelegationDepth, setWorkspaceRoot, workspaceRoot } from '../config'
 import { AgentRunner } from '../agents/agent-runner'
 import { agentToolIds } from '../agents/agent-tool-policy'
+import { loadSessionAgent, type SessionAgent } from '../agents/session-agent'
 import { MemoryStore } from '../memory/memory-store'
 import { PermissionEngine, type PermissionRequestHandler } from '../permissions/permission-engine'
 import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace-trust'
@@ -89,6 +90,8 @@ export interface AppRuntime
   showThinking: boolean
   /** Whether the user trusted this folder; see `workspace-trust.ts`. */
   workspaceTrusted: boolean
+  /** The agent the conversation runs as, from `--agent`. */
+  sessionAgent: SessionAgent | null
 }
 
 export interface BootstrapAppRuntimeOptions {
@@ -98,6 +101,8 @@ export interface BootstrapAppRuntimeOptions {
   disabledToolIds?: readonly string[]
   /** Trust the workspace for this run only, without remembering it. */
   trustWorkspace?: boolean
+  /** Run the conversation as this agent. Bootstrapping fails when it does not exist. */
+  agent?: string
 }
 
 function buildSystemMessage(content: string): ConversationMessage {
@@ -142,6 +147,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     setWorkspaceRoot(options.rootPath)
   }
   const runtimeRoot = workspaceRoot
+  const sessionAgent = options.agent === undefined ? null : await loadSessionAgent(options.agent)
   const workspaceTrusted = options.trustWorkspace === true || await isWorkspaceTrusted(runtimeRoot)
   if (workspaceTrusted) {
     // Migration moves project files (memories, plans) into the user directory,
@@ -260,6 +266,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     baseSystemPrompt,
     steering,
     agentReports,
+    sessionAgent,
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
     describeSessionState: () => describeSessionState(taskRuntime, conversationStore.conversationId),
@@ -275,6 +282,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   return {
     showThinking: userConfig?.showThinking ?? false,
     workspaceTrusted,
+    sessionAgent,
     baseSystemPrompt,
     systemMessage,
     conversationStore,

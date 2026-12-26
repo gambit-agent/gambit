@@ -6,6 +6,7 @@ import { DEFAULT_INTERACTIVE_PERMISSION_MODE } from './permissions/permission-ru
 const launchOptions = parseLaunchOptions(Bun.argv.slice(2))
 const runtime = await bootstrapAppRuntime({
   deferConversationInitialization: launchOptions.mode !== 'new',
+  agent: launchOptions.agent,
 })
 runtime.permissionEngine.setMode(runtime.workspaceTrusted ? DEFAULT_INTERACTIVE_PERMISSION_MODE : 'Normal')
 

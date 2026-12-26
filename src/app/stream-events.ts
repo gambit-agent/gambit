@@ -11,6 +11,8 @@ export interface StreamEventInit {
   provider: string | null
   cwd: string
   permission_mode: string
+  /** Agent the conversation runs as, from `--agent`. */
+  agent: string | null
   tools: string[] | null
 }
 
