@@ -546,7 +546,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       <ReplHeader />
 
       <box flexDirection="row" flexGrow={1} flexShrink={1} minHeight={0}>
-        {isEmpty ? <WelcomePanel model={modelId} /> : (
+        {isEmpty ? <WelcomePanel model={modelId} isAnimated={runtime.showAnimations} /> : (
           <ConversationWidthContext.Provider value={showSidebar ? terminalWidth - SIDEBAR_WIDTH : null}>
             <ConversationPanel
               showThinking={interactive.thinkingEnabled}

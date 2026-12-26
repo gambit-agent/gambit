@@ -106,6 +106,8 @@ export interface AppRuntime
     ToolRuntimeServices,
     BackgroundTaskRuntimeServices {
   showThinking: boolean
+  /** Whether the start screen moves. Over SSH every frame would have to be sent. */
+  showAnimations: boolean
   /** Whether the user wants the sidebar. */
   showSidebar: boolean
   /** Whether the user trusted this folder; see `workspace-trust.ts`. */
@@ -330,6 +332,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
 
   return {
     showThinking: userConfig?.showThinking ?? false,
+    showAnimations: (userConfig?.animations ?? true) && !Bun.env.SSH_CONNECTION,
     showSidebar: userConfig?.sidebar ?? true,
     workspaceTrusted,
     sessionAgent,

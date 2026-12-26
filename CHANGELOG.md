@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- A chess piece turns in the light behind the start screen, drawn in dots, with stars around it. It pauses while the terminal is not focused. `"animations": false` in `~/.gambit/config.json` keeps it still.
 - Tools are loaded on demand: MCP tools beyond about 2,000 tokens, and those for managing servers, are only named in a request. The model gets the rest when it needs a tool, so large servers no longer fill every request. `/context` shows what this saves.
 - `/context` shows what fills the context window, the largest items in it, and how to free up room.
 - Cost tracking: the footer and sidebar show what a conversation has cost, agents and web searches included. `/cost` breaks it down.
