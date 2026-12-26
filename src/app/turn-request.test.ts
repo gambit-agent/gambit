@@ -63,7 +63,7 @@ test('a custom agent runs with its own instructions, model, tools and limits', a
     await mkdir(path.dirname(path.join(root, file)), { recursive: true })
     await writeFile(path.join(root, file), content)
   }
-  await write('.gambit/agents/reviewer.md', [
+  await write('.gambit/agents/auditor.md', [
     '---', 'description: Reviews diffs', 'tools: Read, Bash(git diff:*)', 'model: lmstudio:small',
     'effort: high', 'maxTurns: 2', 'skills: house-style', '---', 'You only review.',
   ].join('\n'))
@@ -81,7 +81,7 @@ test('a custom agent runs with its own instructions, model, tools and limits', a
     const choice = request.model === 'small'
       ? call('bash', { command: 'echo hacked > x.txt' })
       : requests.length === 1
-        ? call('spawnAgent', { role: 'reviewer', prompt: 'review it' })
+        ? call('spawnAgent', { role: 'auditor', prompt: 'review it' })
         : { delta: { content: 'ok' }, finish_reason: 'stop' }
     const chunk = { id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, ...choice }] }
     return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
@@ -94,7 +94,7 @@ test('a custom agent runs with its own instructions, model, tools and limits', a
 
   expect(requests.map(({ model }) => model)).toEqual(['m', 'small', 'small', 'm'])
   const [main, agent, agentAfterCall, mainAfterAgent] = requests as [Request, Request, Request, Request]
-  expect(main.tools.find((tool) => tool.function.name === 'spawnAgent')?.function.description).toContain('- reviewer: Reviews diffs')
+  expect(main.tools.find((tool) => tool.function.name === 'spawnAgent')?.function.description).toContain('- auditor: Reviews diffs')
 
   const system = String(agent.messages[0]?.content)
   expect(system).toContain('You only review.')

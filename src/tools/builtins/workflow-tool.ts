@@ -39,7 +39,7 @@ const workflowDescription = [
   'Do not use workflow for a single quick file read or edit.',
   'parallel() takes functions, not promises: await parallel(items.map(item => () => agent(...))).',
   'Every agent() call should include a unique short label option.',
-  "agent options support label, phase, role ('default' | 'explorer' | 'worker', or a custom agent's name), model, isolation, and schema.",
+  "agent options support label, phase, role ('default' | 'explorer' | 'worker' | 'reviewer', or a custom agent's name), model, isolation, and schema.",
   "isolation: 'worktree' runs the subagent in its own git worktree, created from the last commit. Its changes stay there; the result says how to bring them over.",
   'When opts.schema is a JSON Schema object, the subagent must call structured_output and agent() returns that object.',
   'Return a compact JSON-serializable workflow result with the important outputs and verdict.',
@@ -57,7 +57,7 @@ export function createWorkflowTool(customAgents: readonly CustomAgentDefinition[
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('workflow', context.input, result, context.artifactPath),
-    execute: async (input, context) => executeWorkflowTool(input, context, customNames),
+    execute: async (input, context) => (await runWorkflowInContext(input, context, customNames)).output,
     getPermissionRequest: (input) => {
       const script = normalizeWorkflowScript(input.script)
       let name = 'dynamic workflow'
@@ -79,11 +79,30 @@ export function createWorkflowTool(customAgents: readonly CustomAgentDefinition[
   return [workflowTool]
 }
 
-async function executeWorkflowTool(
+export interface WorkflowContextRunOptions {
+  /** Sees every agent's result as it ends, for callers that must keep partial work. */
+  onAgentEnd?: (event: { label: string; phase?: string; result: unknown }) => void
+  /** False when a user message must not detach this run from the turn. Defaults true. */
+  allowBackground?: boolean
+}
+
+export interface WorkflowContextRunOutcome {
+  output: string
+  result: unknown
+  snapshot: WorkflowSnapshot
+}
+
+/**
+ * Run a workflow script through the same task, progress, cancellation and
+ * structured-output path as the workflow tool. Exported for built-in commands
+ * such as /review that drive their own script before the model's turn.
+ */
+export async function runWorkflowInContext(
   input: WorkflowInput,
   context: ToolExecutionContext,
   customAgents: readonly string[],
-): Promise<string> {
+  options: WorkflowContextRunOptions = {},
+): Promise<WorkflowContextRunOutcome> {
   const { runner, shared } = delegationContext(context)
   const script = normalizeWorkflowScript(input.script)
   const parsed = parseWorkflowScript(script)
@@ -194,7 +213,7 @@ async function executeWorkflowTool(
   }
 
   let movedToBackground = false
-  const execute = async (): Promise<string> => {
+  const execute = async (): Promise<WorkflowContextRunOutcome> => {
     try {
       const result = await runWorkflow(script, {
         cwd: context.cwd ?? context.workspaceRoot,
@@ -233,6 +252,7 @@ async function executeWorkflowTool(
             agentSnapshot.status = event.result === null ? 'error' : 'done'
             agentSnapshot.resultPreview = preview(event.result)
           }
+          options.onAgentEnd?.(event)
           update()
         },
       })
@@ -270,7 +290,7 @@ async function executeWorkflowTool(
       }
 
       signal.throwIfAborted()
-      return output
+      return { output, result: result.result, snapshot }
     } catch (error) {
       await flushWorkflowTaskUpdates()
       if (context.taskRuntime && workflowTask) {
@@ -292,7 +312,7 @@ async function executeWorkflowTool(
   }
 
   const run = execute()
-  if (!context.taskRuntime || !workflowTask) return run
+  if (options.allowBackground === false || !context.taskRuntime || !workflowTask) return run
   const { id, title } = workflowTask
   const interrupted = await isInterrupted(run, context.onInterrupt)
   if (!interrupted || signal.aborted || context.taskRuntime.isFinishing(id)) return run
@@ -301,7 +321,11 @@ async function executeWorkflowTool(
   await context.taskRuntime.updateTask(id, { background: true })
   // Its errors reach the model as a report.
   run.catch(() => undefined)
-  return `"${title}" (task ${id}) keeps running in the background. Its result will be reported to you when it finishes.\n\n${getInterruptNote(context)}`
+  return {
+    output: `"${title}" (task ${id}) keeps running in the background. Its result will be reported to you when it finishes.\n\n${getInterruptNote(context)}`,
+    result: undefined,
+    snapshot,
+  }
 }
 
 function createStructuredOutputTools(schema: JsonSchema, capture: StructuredOutputCapture): ToolSet {

@@ -18,7 +18,7 @@ beforeEach(async () => {
   setUserGambitDirectoryForTesting(path.join(workspace.dir, 'home'))
   const agents = path.join(workspace.dir, '.gambit', 'agents')
   setAgentDirectoriesForTesting([{ path: agents, scope: 'project' }])
-  await write('.gambit/agents/reviewer.md', '---\ndescription: Reviews diffs\n---\nReview.')
+  await write('.gambit/agents/auditor.md', '---\ndescription: Audits diffs\n---\nAudit.')
   await write('notes.txt', 'some notes')
 })
 
@@ -108,7 +108,7 @@ test('a name that starts with what was typed comes first', async () => {
 
 test('the picker offers agents and files together', async () => {
   const labels = async (query: string) => (await getMentionMatches(query)).map(({ kind, label }) => `${kind}:${label}`)
-  expect((await labels(''))[0]).toBe('agent:reviewer')
+  expect((await labels(''))[0]).toBe('agent:auditor')
   expect(await labels('')).toContain('file:notes.txt')
   expect(await labels('')).not.toContain('agent:worker')
   expect(await labels('work')).toContain('agent:worker')
