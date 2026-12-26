@@ -269,3 +269,19 @@ test('lists Main and session runs ahead of tasks and hints Enter to zoom', async
   expect(frame).toContain('trace parser')
   expect(frame).toContain('zoom')
 })
+
+test('a command an agent runs is shown under the agent, as one job', async () => {
+  const frame = await renderDrawer({
+    activeTasks: [
+      createTask({ id: 'c1', status: 'running', kind: 'shell', title: 'Shell · sleep 1200', metadata: { startedBy: 'a1' } }),
+      createTask({ id: 'a1', status: 'running', title: '20-minute sleep job', progressSummary: 'Waiting for a background task' }),
+    ],
+  })
+  const lines = frame.split('\n')
+  // The title is in the detail pane as well.
+  const agent = lines.findIndex((line) => line.includes('AGENT    20-minute sleep job'))
+  const command = lines.findIndex((line) => line.includes('└') && line.includes('sleep 1200'))
+  expect(agent).toBeGreaterThan(0)
+  expect(command).toBe(agent + 2)
+  expect(frame).toContain('1 running')
+})

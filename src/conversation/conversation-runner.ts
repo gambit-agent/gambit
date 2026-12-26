@@ -117,6 +117,8 @@ export function buildDelegatedAgentBaseSystemPrompt(
  * Handles streaming, reasoning display, tool execution, compaction, and error recovery.
  */
 export class ConversationRunner {
+  private activeTurn: Promise<void> = Promise.resolve()
+
   constructor(private readonly dependencies: ConversationRunnerDependencies) {}
 
   async appendMessage(message: ConversationMessage): Promise<void> {
@@ -245,7 +247,18 @@ export class ConversationRunner {
    * Run one full turn: build system prompt, stream the model response,
    * execute any requested tools, and commit everything to the store.
    */
-  async runTurn(options: RunConversationTurnOptions): Promise<ConversationTurnRecord> {
+  runTurn(options: RunConversationTurnOptions): Promise<ConversationTurnRecord> {
+    const turn = this.executeTurn(options)
+    this.activeTurn = turn.then(() => undefined, () => undefined)
+    return turn
+  }
+
+  /** Resolves once the last turn has saved what it did, also when it was interrupted. */
+  waitForTurn(): Promise<void> {
+    return this.activeTurn
+  }
+
+  private async executeTurn(options: RunConversationTurnOptions): Promise<ConversationTurnRecord> {
     const preflightToolContext = this.dependencies.createToolContext({ signal: options.signal })
     const toolSuitePromise = this.createToolSuite({
       includeSpawnAgent: true,

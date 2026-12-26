@@ -268,7 +268,8 @@ function TaskRow({
   const glyph = getStatusGlyph(task.status, tick)
   const recent = row.group === 'recent'
 
-  const titleWidth = Math.max(6, width - KIND_COLUMN - elapsed.length - 6)
+  const indent = row.nested ? '  └' : ''
+  const titleWidth = Math.max(6, width - KIND_COLUMN - elapsed.length - 6 - indent.length)
   const title = truncateTaskLine(formatTaskTitle(getTaskRowTitle(task)), titleWidth)
 
   const snapshot = getWorkflowSnapshot(task)
@@ -285,6 +286,7 @@ function TaskRow({
       <box flexDirection="row" justifyContent="space-between" width="100%">
         <text>
           <span fg={selected ? theme.headerAccent : statusColor}>{selected ? '▌' : ' '}</span>
+          <span fg={theme.statusFg}>{indent}</span>
           <span fg={statusColor}>{` ${glyph} `}</span>
           <span fg={theme.statusFg}>{task.kind.toUpperCase().padEnd(KIND_COLUMN)}</span>
           <span
@@ -314,9 +316,9 @@ function TaskRow({
       ) : summary ? (
         <text>
           <span fg={selected ? theme.headerAccent : statusColor}>{selected ? '▌' : ' '}</span>
-          <span>{'    '}</span>
+          <span>{'    '.padEnd(4 + indent.length)}</span>
           <span fg={task.error ? theme.errorFg : theme.mutedFg}>
-            {truncateTaskLine(summary, Math.max(6, width - 7))}
+            {truncateTaskLine(summary, Math.max(6, width - 7 - indent.length))}
           </span>
         </text>
       ) : null}
@@ -831,7 +833,7 @@ export function TaskDrawer({
 
             {groups.map(([name, items]) => (
               <Fragment key={name}>
-                <GroupHeader label={name.toUpperCase()} count={items.length} width={listWidth} />
+                <GroupHeader label={name.toUpperCase()} count={items.filter((row) => row.kind !== 'task' || !row.activity.nested).length} width={listWidth} />
                 {items.map((row) => (
                   <box key={row.id} id={'activity-' + row.id} flexShrink={0}>
                     {row.kind === 'task' ? (

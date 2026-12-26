@@ -48,6 +48,7 @@ export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolD
           timeoutMs,
           cwd: resolvedCwd,
           sessionId: context.sessionId,
+          startedBy: context.agentExecutionOptions?.agentTaskId,
           // Background tasks must outlive the turn: linking them to the turn's
           // cancellation signal would kill them on ESC or the next turn.
           signal: background ? undefined : context.signal,

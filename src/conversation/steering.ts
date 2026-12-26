@@ -51,6 +51,9 @@ export type SteeringSource = () => string[]
  */
 export class SteeringBridge {
   private source: SteeringSource | null = null
+  /** Something was queued since the running turn last looked. */
+  private unread = false
+  private readonly listeners = new Set<() => void>()
 
   setSource(source: SteeringSource | null): void {
     this.source = source
@@ -60,7 +63,27 @@ export class SteeringBridge {
     return this.source !== null
   }
 
+  /** The user queued a message. Whatever the turn is waiting for should step aside. */
+  notifyQueued(): void {
+    this.unread = true
+    for (const listener of [...this.listeners]) listener()
+  }
+
+  /**
+   * Call `listener` when the user queues a message, or right away when there is
+   * one the turn has not looked at yet. Returns a function that stops it.
+   *
+   * A message that cannot be steered stays queued, but counts as looked at
+   * after the next `pull`. Otherwise a turn could never wait for anything again.
+   */
+  onUserInput = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    if (this.unread) queueMicrotask(() => this.listeners.has(listener) && listener())
+    return () => this.listeners.delete(listener)
+  }
+
   pull(): string[] {
+    this.unread = false
     if (!this.source) {
       return []
     }

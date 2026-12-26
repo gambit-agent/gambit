@@ -46,13 +46,18 @@ const MAX_REPORT_CHARS = 4_000
 export function formatAgentReport(
   task: { id: string; title: string; status: string; error?: string },
   output: string,
+  /** Other work that is still going on, so the model can tell the user where things stand. */
+  stillRunning: readonly { id: string; title: string }[] = [],
 ): string {
+  const others = stillRunning.length > 0
+    ? `\n\nStill working: ${stillRunning.map(({ id, title }) => `"${title}" (task ${id})`).join(', ')}`
+    : ''
   if (task.status === 'failed') {
-    return `Background agent "${task.title}" failed: ${task.error ?? 'unknown error'}\nIts work may be incomplete (task ${task.id}).`
+    return `Background agent "${task.title}" failed: ${task.error ?? 'unknown error'}\nIts work may be incomplete (task ${task.id}).${others}`
   }
   const text = output.trim()
   const shown = text.length > MAX_REPORT_CHARS
     ? `${text.slice(0, MAX_REPORT_CHARS)}\n[shortened; readTaskOutput has all ${text.length} characters]`
     : text || '(no output)'
-  return `Background agent "${task.title}" finished (task ${task.id}). Its result:\n\n${shown}`
+  return `Background agent "${task.title}" finished (task ${task.id}). Its result:\n\n${shown}${others}`
 }

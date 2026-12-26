@@ -432,3 +432,18 @@ test('getTaskRowSummary keeps summaries that carry detail, and prefers the error
   expect(getTaskRowSummary(timedOut)).toBe('Shell command timed out after 30s')
   expect(getTaskRowSummary(errored)).toBe('Shell exited with code 2')
 })
+
+test('what an agent started follows it and is not counted as another job', () => {
+  const make = (id: string, kind: TaskRecord['kind'], status: TaskRecord['status'], startedBy?: string): TaskRecord =>
+    ({ id, kind, title: id, status, background: true, createdAt: '2026-01-01T00:00:00Z', metadata: { startedBy } })
+  // Newest first, so the command comes before the agent running it.
+  const active = [make('sleep', 'shell', 'running', 'agent'), make('agent', 'agent', 'running'), make('own', 'shell', 'running')]
+  const recent = [make('orphan', 'shell', 'completed', 'agent')]
+  expect(buildActivityRows(active, recent).map(({ task, nested }) => [task.id, Boolean(nested)])).toEqual([
+    ['agent', false], ['sleep', true], ['own', false], ['orphan', false],
+  ])
+  // Found by a search on its own, it stands on its own.
+  expect(buildActivityRows(active, recent, 'all', 'sleep')).toEqual([{ task: active[0]!, group: 'active' }])
+  expect(countActivity([...active, ...recent])).toMatchObject({ running: 2, done: 0 })
+  expect(countActivity([active[0]!])).toMatchObject({ running: 1 })
+})

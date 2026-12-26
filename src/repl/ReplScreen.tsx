@@ -354,6 +354,12 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     }
   }, [interactive.drainSteerable, runtime.steering])
 
+  // Whatever the turn is waiting for steps aside, so it gets to the message.
+  const newestQueued = interactive.followUpQueue.at(-1)
+  useEffect(() => {
+    if (newestQueued) runtime.steering.notifyQueued()
+  }, [newestQueued, runtime.steering])
+
   useEffect(() => {
     overlays.setPermissionExplainOpen(false)
   }, [permissionSnapshot.activeRequest, overlays.setPermissionExplainOpen])
@@ -469,6 +475,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         error={conversation.error}
         historySearch={interactive.historySearch}
         exitPending={interactive.exitPending}
+        runningJobs={activeTasks.length}
         transcriptMode={overlays.transcriptMode}
         sessionInitializing={sessionInitializing}
       />

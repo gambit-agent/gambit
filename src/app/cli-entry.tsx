@@ -1,9 +1,13 @@
 import { parseLaunchOptions } from './launch-options'
 import { output, type OutputWriter } from './output'
 import { installRuntimeWarningGuard } from './runtime-warnings'
+import { onShutdown, runShutdownTasks } from './shutdown'
 import { appVersion } from './version'
 import { cleanupAllMCPClients } from '../tools/mcp'
 import type { WorkspaceTrustAnswer } from '../ui/WorkspaceTrustPrompt'
+
+/** Quitting waits this long for jobs and servers to stop. */
+const SHUTDOWN_TIMEOUT_MS = 3_000
 
 export interface RunCliOptions {
   destroyRendererOnShutdown?: boolean
@@ -91,11 +95,12 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
   let renderer: Awaited<ReturnType<typeof createCliRenderer>> | null = null
   let shutdownRequested = false
 
-  const shutdown = async (signal: NodeJS.Signals) => {
+  /** Without a signal the user quit from inside the app. */
+  const shutdown = async (signal?: NodeJS.Signals) => {
     if (shutdownRequested) return
     shutdownRequested = true
 
-    if (options.announceShutdown) {
+    if (signal && options.announceShutdown) {
       out.info(`\nShutting down gracefully (${signal})...`)
     }
 
@@ -108,17 +113,23 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     }
 
     try {
-      await Promise.race([
-        cleanupAllMCPClients(),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
-      ])
+      await runShutdownTasks(SHUTDOWN_TIMEOUT_MS)
     } catch (error) {
       out.error('Error during shutdown:', error)
     }
 
     disposeRuntimeWarnings()
-    process.exit(options.getSignalExitCode?.(signal) ?? 0)
+    process.exit(signal ? options.getSignalExitCode?.(signal) ?? 0 : 0)
   }
+
+  onShutdown(cleanupAllMCPClients)
+
+  /**
+   * Gambit handles Ctrl+C itself: it interrupts, clears a draft, and quits only
+   * when pressed twice. Closing the screen is how the app quits, and has to end
+   * the process too, or it would stay until the last background job is done.
+   */
+  const openRenderer = () => createCliRenderer({ exitOnCtrlC: false, onDestroy: () => void shutdown() })
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
@@ -133,27 +144,27 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     const root = config.workspaceRoot
     if (await trust.isWorkspaceTrusted(root)) {
       const { App } = await import('../App')
-      renderer = await createCliRenderer()
+      renderer = await openRenderer()
       createRoot(renderer).render(<App />)
       return
     }
 
     const plugins = await trust.listProjectPlugins(root)
-    renderer = await createCliRenderer()
+    renderer = await openRenderer()
     const reactRoot = createRoot(renderer)
     const answer = await new Promise<WorkspaceTrustAnswer>((resolve) => {
       reactRoot.render(<WorkspaceTrustPrompt root={root} plugins={plugins} onAnswer={resolve} />)
     })
     if (answer === 'exit') {
-      // Restore the terminal even where shutdown leaves the renderer alone.
       renderer.destroy()
-      await shutdown('SIGINT')
       return
     }
     if (answer === 'trust') await trust.trustWorkspace(root)
     const { App } = await import('../App')
     reactRoot.render(<App />)
   } catch (error) {
+    // This path ends the process itself, with its own message and exit code.
+    shutdownRequested = true
     try {
       renderer?.destroy()
     } catch {
@@ -161,7 +172,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     }
     out.error('Failed to start Gambit:', error)
     disposeRuntimeWarnings()
-    process.exitCode = 1
+    process.exit(1)
   }
 }
 

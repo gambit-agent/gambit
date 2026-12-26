@@ -135,6 +135,7 @@ export function createAiToolMap(
         outputDirectory: options.outputDirectory,
         sessionId: options.sessionId,
         signal: options.signal,
+        onUserInput: options.onUserInput,
         taskRuntime: options.taskRuntime,
         permissionEngine: options.permissionEngine,
         questionEngine: options.questionEngine,

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Send more work while Gambit waits for an agent: the agent moves to the background and your message is read right away. The agent sees which jobs are running with each message and tells you what is left when one finishes.
 - The agent knows the local time, the permission mode and which model it runs on, and is told what changed in the repository since its last turn.
 - `gambit --agent <name>` runs the conversation as an agent, with its instructions, tools, model and limits.
 - `@name` in a message delegates to that agent. The `@` picker lists agents next to files.
@@ -71,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- `Ctrl+C` once interrupts a turn or clears a draft again instead of closing Gambit.
+- Quitting ends right away and stops background jobs. It used to wait for them with the screen already closed.
 - Opening a second Gambit no longer cancels the first one's running tasks or shows its approval prompts.
 - `gambit -c` and the session picker no longer offer conversations from other projects. Older conversations, whose project is unknown, are still listed in the picker.
 - Reasoning effort is sent to directly connected Anthropic, Z.AI and LM Studio models.

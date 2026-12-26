@@ -13,6 +13,8 @@ export interface ReplNoticesProps {
     match: string | null
   }
   exitPending: boolean
+  /** Background jobs that quitting would stop. */
+  runningJobs?: number
   transcriptMode: boolean
   sessionInitializing: boolean
 }
@@ -21,6 +23,7 @@ export function ReplNotices({
   error,
   historySearch,
   exitPending,
+  runningJobs = 0,
   transcriptMode,
   sessionInitializing,
 }: ReplNoticesProps) {
@@ -65,7 +68,9 @@ export function ReplNotices({
 
       {exitPending ? (
         <box paddingY={0} paddingX={layout.panelPaddingX}>
-          <text fg={theme.errorFg} attributes={TextAttributes.BOLD} content="Press again to exit." />
+          <text fg={theme.errorFg} attributes={TextAttributes.BOLD} content={runningJobs > 0
+            ? `Press again to exit. This stops ${runningJobs} background job${runningJobs === 1 ? '' : 's'}.`
+            : 'Press again to exit.'} />
         </box>
       ) : null}
 

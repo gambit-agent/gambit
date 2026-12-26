@@ -1,6 +1,7 @@
 import { AppShell } from './app/AppShell'
 import { bootstrapAppRuntime } from './app/bootstrap'
 import { parseLaunchOptions } from './app/launch-options'
+import { onShutdown } from './app/shutdown'
 import { DEFAULT_INTERACTIVE_PERMISSION_MODE } from './permissions/permission-rules'
 
 const launchOptions = parseLaunchOptions(Bun.argv.slice(2))
@@ -9,6 +10,8 @@ const runtime = await bootstrapAppRuntime({
   agent: launchOptions.agent,
 })
 runtime.permissionEngine.setMode(runtime.workspaceTrusted ? DEFAULT_INTERACTIVE_PERMISSION_MODE : 'Normal')
+
+onShutdown(() => Promise.all([runtime.taskRuntime.stopAll(), runtime.conversationRunner.waitForTurn()]))
 
 export function App() {
   return <AppShell runtime={runtime} launchOptions={launchOptions} />

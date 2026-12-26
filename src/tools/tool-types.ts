@@ -19,6 +19,11 @@ export interface ToolExecutionContext {
   toolCallId: string
   callTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<unknown>
   signal?: AbortSignal
+  /**
+   * Tells a tool that waits for agents that the user wants attention. Only the
+   * main conversation has it. Returns a function that stops listening.
+   */
+  onUserInput?: (listener: () => void) => () => void
   cwd?: string
   outputDirectory?: string
   sessionId?: string

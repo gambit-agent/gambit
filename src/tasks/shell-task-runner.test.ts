@@ -281,3 +281,29 @@ describe('shell task runner', () => {
     expect(await waitForProcessDeath(pidB)).toBe(true)
   }, 30_000)
 })
+
+test('quitting stops running commands, so none outlives Gambit', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'gambit-stop-all-'))
+  setWorkspaceRootForTesting(root)
+  setUserGambitDirectoryForTesting(root)
+  try {
+    const runtime = new TaskRuntime()
+    await runtime.initialize()
+    // Nothing to stop must not cost any time.
+    await runtime.stopAll()
+    const pidFile = path.join(root, 'pid')
+    const { task } = await new ShellTaskRunner(runtime).run(
+      process.platform === 'win32' ? 'cat /proc/$$/winpid > pid; sleep 60' : 'echo $$ > pid; sleep 60',
+      { background: true, cwd: root },
+    )
+    const pid = await waitForPidFile(pidFile, 10_000)
+    expect(isProcessAlive(pid)).toBe(true)
+    await runtime.stopAll()
+    expect(await waitForProcessDeath(pid)).toBe(true)
+    expect((await runtime.getTask(task.id))?.status).toBe('cancelled')
+  } finally {
+    setUserGambitDirectoryForTesting(null)
+    setWorkspaceRootForTesting(originalWorkspaceRoot)
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+}, 30_000)
