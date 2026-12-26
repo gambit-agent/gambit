@@ -171,3 +171,9 @@ test('collects repeatable --image paths', () => {
   const options = parseLaunchOptions(['-p', 'compare these', '--image', './a.png', '--image', './b.jpg'])
   expect(options.headless?.images).toEqual(['./a.png', './b.jpg'])
 })
+
+test('--agent applies to every way of starting, and a missing name is not ignored', () => {
+  expect(parseLaunchOptions(['--agent', 'reviewer', '-c'])).toMatchObject({ mode: 'continue', agent: 'reviewer' })
+  expect(parseLaunchOptions(['-p', 'hi', '--agent', 'reviewer'])).toMatchObject({ agent: 'reviewer', headless: { prompt: 'hi' } })
+  expect(parseLaunchOptions(['--agent', '-p', 'hi'])).toMatchObject({ agent: '', headless: { prompt: 'hi' } })
+})

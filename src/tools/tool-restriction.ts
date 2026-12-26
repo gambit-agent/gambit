@@ -5,7 +5,7 @@ import { canonicalToolId, resolveToolName } from './tool-aliases'
  * turn it was activated in, and the agents that turn delegates to.
  */
 
-interface ToolRule {
+export interface ToolRule {
   toolIds: readonly string[]
   /** Restricts bash to matching commands, from `Bash(git add:*)`. */
   command?: string
@@ -68,7 +68,8 @@ function matchesCommand(pattern: string, command: string): boolean {
     : normalized === prefix || normalized.startsWith(`${prefix} `)
 }
 
-function matchesTool(rule: ToolRule, toolId: string): boolean {
+/** Whether a rule is about a tool, leaving aside any limit on its input. */
+export function toolRuleMatches(rule: ToolRule, toolId: string): boolean {
   return rule.toolIds.some((allowed) => {
     if (allowed === toolId) return true
     if (!allowed.startsWith('mcp__')) return false
@@ -125,7 +126,7 @@ export class ToolRestriction {
   private permits(layers: readonly Layer[], toolId: string, input: unknown): boolean {
     const command = (input as { command?: unknown } | null | undefined)?.command
     return layers.some((layer) => layer.rules.some((rule) =>
-      matchesTool(rule, toolId)
+      toolRuleMatches(rule, toolId)
       && (rule.command === undefined || (typeof command === 'string' && matchesCommand(rule.command, command)))))
   }
 

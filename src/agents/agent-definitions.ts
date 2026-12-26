@@ -8,6 +8,7 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<BuiltInAgentName, AgentDefinition
     role: 'default',
     description: 'General-purpose delegated agent with the broad default tool set.',
     allowedToolIds: agentToolIds,
+    sessionTools: { allow: 'all', deny: [] },
   },
   explorer: {
     id: 'explorer',

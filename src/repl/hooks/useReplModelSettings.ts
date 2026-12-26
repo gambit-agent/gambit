@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
+import { applyAgentModel } from '../../agents/session-agent'
 import type { AppRuntime } from '../../app/bootstrap'
 import { DEFAULT_MODEL_CONTEXT_LENGTH, defaultModel } from '../../config'
 import { estimateContextTokens } from '../../conversation/compaction'
@@ -19,9 +20,11 @@ interface UseReplModelSettingsOptions {
 }
 
 export function useReplModelSettings({ runtime, messages, contextOverheadTokens }: UseReplModelSettingsOptions) {
-  const [modelId, setModelId] = useState<string | null>(defaultModel)
+  const [initialChoice] = useState(() =>
+    applyAgentModel(runtime.sessionAgent, { modelId: defaultModel, reasoningEffort: null, providerSlug: null }))
+  const [modelId, setModelId] = useState<string | null>(initialChoice.modelId)
   const [apiKey, setApiKey] = useState<string>(() => getProviderCredential('openrouter')?.apiKey ?? '')
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort | null>(null)
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort | null>(initialChoice.reasoningEffort)
   const [providerSlug, setProviderSlug] = useState<string | null>(null)
   const [contextLength, setContextLength] = useState<number | null>(null)
   const modelSelectionDirtyRef = useRef(false)
@@ -90,9 +93,11 @@ export function useReplModelSettings({ runtime, messages, contextOverheadTokens 
           return
         }
 
-        setModelId(persistedSelection.modelId)
-        setReasoningEffort(persistedSelection.reasoningEffort)
-        setProviderSlug(persistedSelection.providerSlug)
+        // The agent's own model wins until the user picks another one.
+        const choice = applyAgentModel(runtime.sessionAgent, persistedSelection)
+        setModelId(choice.modelId)
+        setReasoningEffort(choice.reasoningEffort)
+        setProviderSlug(choice.providerSlug)
       } catch (error) {
         if (!cancelled) {
           runtime.conversationStore.setError(error instanceof Error ? error.message : String(error))
@@ -103,7 +108,7 @@ export function useReplModelSettings({ runtime, messages, contextOverheadTokens 
     return () => {
       cancelled = true
     }
-  }, [runtime.conversationStore])
+  }, [runtime.conversationStore, runtime.sessionAgent])
 
   // The model's context length only depends on the selection, so it is looked
   // up when that changes rather than on every message update: streaming

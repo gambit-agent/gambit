@@ -435,6 +435,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     reasoningEffort,
     providerSlug,
     permissionMode: permissionSnapshot.mode,
+    agentName: runtime.sessionAgent?.definition.id,
     isLight,
     terminalWidth,
     followUpCount,

@@ -9,6 +9,7 @@ import type { PermissionMode } from '../permissions/permission-rules'
 import { readModelSelection } from '../session/model-selection'
 import { cleanupAllMCPClients } from '../tools/mcp'
 import { resolveToolName } from '../tools/tool-aliases'
+import { applyAgentModel } from '../agents/session-agent'
 import { type AppRuntime, bootstrapAppRuntime } from './bootstrap'
 import type { HeadlessLaunchOptions, HeadlessPermissionMode, LaunchMode, OutputFormat } from './launch-options'
 import type { StreamEvent } from './stream-events'
@@ -29,6 +30,8 @@ export interface RunHeadlessOptions {
   headless: HeadlessLaunchOptions
   sessionMode: LaunchMode
   resumeConversationId?: string
+  /** Agent the conversation runs as. */
+  agent?: string
   stdout?: NodeJS.WriteStream
   stderr?: NodeJS.WriteStream
 }
@@ -117,6 +120,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   const runtime = await bootstrapAppRuntime({
     deferConversationInitialization: deferInit,
     trustWorkspace: headless.trustWorkspace,
+    agent: options.agent,
     // Nobody can answer a question here; the turn would wait forever.
     disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
   })
@@ -162,9 +166,10 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   process.on('SIGTERM', onSignal)
 
   const selection = await readModelSelection().catch(() => null)
-  const modelId = selection?.modelId ?? defaultModel
-  const reasoningEffort = selection?.reasoningEffort ?? null
-  const providerSlug = selection?.providerSlug ?? null
+  const { modelId, reasoningEffort, providerSlug } = applyAgentModel(
+    runtime.sessionAgent,
+    selection ?? { modelId: defaultModel, reasoningEffort: null, providerSlug: null },
+  )
 
   let exitCode = 0
   let turns = 1
@@ -230,6 +235,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
       provider: providerSlug,
       cwd: process.cwd(),
       permission_mode: permissionMode,
+      agent: runtime.sessionAgent?.definition.id ?? null,
       tools: allowedToolIds ?? null,
     })
     emitJsonLine({

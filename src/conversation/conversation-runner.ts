@@ -23,6 +23,7 @@ import {
   finalizeInFlightToolMessages as finalizeStoreInFlightToolMessages,
   persistExecutedToolMessages as persistStoreExecutedToolMessages,
 } from './turn-finalization'
+import { allowsSessionTool, createSessionRestriction, type SessionAgent } from '../agents/session-agent'
 import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
@@ -66,6 +67,8 @@ export interface ConversationRunnerDependencies {
   steering?: SteeringBridge
   /** Results of background agents that arrive while a turn runs. */
   agentReports?: AgentReports
+  /** The agent this conversation runs as. */
+  sessionAgent?: SessionAgent | null
 }
 
 export interface RunConversationTurnOptions {
@@ -203,6 +206,11 @@ export class ConversationRunner {
     }
   }
 
+  private readonly isToolAllowed = (toolId: string): boolean => {
+    const { sessionAgent } = this.dependencies
+    return !sessionAgent || allowsSessionTool(sessionAgent.definition, toolId)
+  }
+
   private createSummarizer(options: CompactConversationOptions & { modelId: string }): Summarizer {
     return (this.dependencies.createSummarizer ?? createSummarizer)({
       apiKey: options.apiKey ?? '',
@@ -217,15 +225,15 @@ export class ConversationRunner {
    * it. MCP tools are left out: connecting to servers waits until they are needed.
    */
   async measureContextOverhead(): Promise<void> {
-    const { store, baseSystemPrompt } = this.dependencies
+    const { store, baseSystemPrompt, sessionAgent } = this.dependencies
     if (store.getSnapshot().contextOverheadTokens > 0) return
     const [{ registry, executor }, savedMemories] = await Promise.all([
       this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: false }),
       this.loadSavedMemories(),
     ])
     const tokens = await estimatePromptOverhead(
-      [baseSystemPrompt, memoryPolicyPrompt, savedMemories].join('\n\n'),
-      createAiToolMap(registry, executor),
+      [baseSystemPrompt, sessionAgent?.instructions, memoryPolicyPrompt, savedMemories].filter(Boolean).join('\n\n'),
+      createAiToolMap(registry, executor, { isToolAllowed: this.isToolAllowed }),
     )
     if (store.getSnapshot().contextOverheadTokens === 0) store.setContextOverhead(tokens)
   }
@@ -250,9 +258,12 @@ export class ConversationRunner {
     const environment = await this.dependencies.describeEnvironment?.(this.dependencies.store.conversationId) ?? ''
 
     const basePrompt = options.systemPromptOverride ?? this.dependencies.baseSystemPrompt
+    const { sessionAgent } = this.dependencies
+    const maxSteps = Math.min(maxAgentSteps, sessionAgent?.definition.maxTurns ?? Infinity)
     const goalSystemPrompt = buildGoalSystemPrompt(this.dependencies.store.getSnapshot().messages)
     const systemPrompt = [
       basePrompt,
+      sessionAgent?.instructions,
       goalSystemPrompt,
       options.appendSystemPrompt,
       memoryPolicyPrompt,
@@ -275,12 +286,19 @@ export class ConversationRunner {
         maxSteps: maxAgentSteps,
       },
     })
-    const toolContext = { ...baseToolContext, toolRestriction: new ToolRestriction(options.toolLimit) }
+    const toolContext = {
+      ...baseToolContext,
+      toolRestriction: new ToolRestriction({
+        ...options.toolLimit,
+        parent: sessionAgent ? createSessionRestriction(sessionAgent.definition) : undefined,
+      }),
+    }
     const { registry, executor } = await toolSuitePromise
     const tools = createAiToolMap(registry, executor, {
       ...toolContext,
       allowedToolIds: options.allowedToolIds,
       disabledToolIds: options.disabledToolIds,
+      isToolAllowed: this.isToolAllowed,
     })
 
     const overheadTokens = await estimatePromptOverhead(systemPrompt, tools)
@@ -359,7 +377,7 @@ export class ConversationRunner {
           ],
         ),
         tools,
-        maxSteps: maxAgentSteps,
+        maxSteps,
         signal: options.signal,
         promptCacheKey: this.dependencies.store.conversationId,
         compact: createStepCompactor({
@@ -470,7 +488,7 @@ export class ConversationRunner {
         this.dependencies.agentReports?.pause()
         this.cancelInFlightToolMessages(initialMessageCount)
       } else {
-        const truncationNote = this.buildTruncationNote(result.finishReason, result.stepCount)
+        const truncationNote = buildTurnTruncationNote(result.finishReason, result.stepCount, maxSteps)
         if (truncationNote) {
           finalContent = this.appendTurnNote(initialMessageCount, finalContent, truncationNote)
         }
@@ -552,11 +570,6 @@ export class ConversationRunner {
     note: string,
   ): void {
     finalizeStoreInFlightToolMessages(this.dependencies.store, initialMessageCount, status, note)
-  }
-
-  /** Note appended when the model stopped from output-token or step exhaustion. */
-  private buildTruncationNote(finishReason: string | undefined, stepCount: number): string | null {
-    return buildTurnTruncationNote(finishReason, stepCount)
   }
 
   /** Append a visible note to the turn's final assistant message (or add one). */

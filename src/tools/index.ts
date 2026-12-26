@@ -15,6 +15,8 @@ export interface RuntimeToolOptions extends Partial<ToolExecutionContext> {
   discoverMCPServerTools?: boolean
   allowedToolIds?: readonly string[]
   disabledToolIds?: readonly string[]
+  /** Further narrows the tools, by id. */
+  isToolAllowed?: (toolId: string) => boolean
   onEvent?: (event: ToolEventRecord) => void
 }
 
@@ -112,6 +114,9 @@ export function createAiToolMap(
         return false
       }
       if (options.disabledToolIds?.includes(definition.id)) {
+        return false
+      }
+      if (options.isToolAllowed && !options.isToolAllowed(definition.id)) {
         return false
       }
       if (!options.allowedToolIds && definition.hiddenFromModel) {

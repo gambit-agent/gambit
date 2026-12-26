@@ -17,6 +17,11 @@ export interface AgentDefinition {
   allowedToolIds?: readonly AgentToolId[]
   /** Limits within a tool, such as `Bash(git diff:*)`, in `allowed-tools` syntax. */
   toolRules?: readonly string[]
+  /**
+   * Tools only the main conversation has, such as MCP ones, for when it runs
+   * as this agent. Absent when it gets none of them.
+   */
+  sessionTools?: { allow: 'all' | readonly string[]; deny: readonly string[] }
   /** Runs on this model instead of the one that delegated to it. */
   modelId?: string
   reasoningEffort?: ReasoningEffort

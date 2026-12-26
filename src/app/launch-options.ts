@@ -26,6 +26,8 @@ export interface LaunchOptions {
   mode: LaunchMode
   conversationId?: string
   query?: string
+  /** Agent the conversation runs as. Empty when `--agent` has no name. */
+  agent?: string
   headless?: HeadlessLaunchOptions
 }
 
@@ -67,6 +69,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
   let mode: LaunchMode = 'new'
   let conversationId: string | undefined
   let query: string | undefined
+  let agent: string | undefined
 
   let prompt: string | undefined
   let outputFormat: OutputFormat = 'text'
@@ -105,6 +108,13 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
       mode = 'resume-picker'
       conversationId = undefined
       query = value || undefined
+      continue
+    }
+
+    if (arg === '--agent') {
+      const next = readOptionalValue(argv, index)
+      agent = next.value?.trim() ?? ''
+      index += next.consumed
       continue
     }
 
@@ -236,6 +246,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
     mode,
     conversationId,
     query,
+    ...(agent === undefined ? {} : { agent }),
     headless,
   }
 }

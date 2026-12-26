@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `gambit --agent <name>` runs the conversation as an agent, with its instructions, tools, model and limits.
 - `@name` in a message delegates to that agent. The `@` picker lists agents next to files.
 - `sendMessage` steers a working agent, or continues a finished, failed or cancelled one with everything it already knows, also after a restart.
 - Background agents report their results. An idle conversation continues by itself when one arrives.
