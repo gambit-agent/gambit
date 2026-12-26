@@ -1,7 +1,5 @@
 # config.json and Model Selection
 
-Verified against `src/session/user-config.ts`, `src/config.ts`, `src/lib/providers.ts`, `src/lib/provider-credentials.ts`, `src/app/bootstrap.ts`, `src/conversation/summarizer.ts`, `src/session/model-selection.ts`, `src/lib/codex-auth.ts`, `src/ui/theme.ts`.
-
 ## Location and file behavior
 
 - Path: `$GAMBIT_DATA_HOME/config.json` when `GAMBIT_DATA_HOME` is set, otherwise `~/.gambit/config.json`.
@@ -15,10 +13,10 @@ Verified against `src/session/user-config.ts`, `src/config.ts`, `src/lib/provide
 
 | Key | Type | Default | Accepted shapes / notes | When read |
 |---|---|---|---|---|
-| `maxDepth` | number \| null | `null` (effective `5`) | Aliases accepted: `max_depth`, `maxDelegationDepth` (first present wins). Parsed as a positive integer (floored, minimum 1). Env `GAMBIT_MAX_DELEGATION_DEPTH` (legacy `GAMBIT_MAX_DEPTH`) overrides both config and default. | Startup (`resolveMaxDelegationDepth`) |
+| `maxDepth` | number \| null | `null` (effective `5`) | Aliases accepted: `max_depth`, `maxDelegationDepth` (first present wins). Parsed as a positive integer (floored, minimum 1). Env `GAMBIT_MAX_DELEGATION_DEPTH` (legacy `GAMBIT_MAX_DEPTH`) overrides both config and default. | Startup |
 | `theme` | string \| null | `null` -> `gambit-dark` | Valid IDs: `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`. Unknown ID falls back to `gambit-dark` at apply time. | Startup; `/themes` applies live and writes |
 | `showThinking` | boolean | `false` | Only literal `true` enables it. Alias `show_thinking` accepted. TUI has a session-only toggle (Tab when no next-prompt suggestion is shown); it does not persist. | Startup |
-| `sidebar` | boolean | `true` | Only `false` disables it. `writeSidebarPreference` writes this key. | Startup; `/sidebar` toggles live and writes |
+| `sidebar` | boolean | `true` | Only `false` disables it. `/sidebar` writes this key. | Startup; `/sidebar` toggles live and writes |
 | `animations` | boolean | `true` | Only `false` disables it. Also disabled when `SSH_CONNECTION` is set. | Startup |
 | `nextSteps` | boolean | `true` | Only `false` disables it. Replies end with what to do next; headless runs never offer next steps. | Startup |
 | `spendingLimit` | number \| null | `null` (no limit) | US dollars. Only a number `> 0` is kept; `0`, negative, non-number -> `null`. Default limit for conversations without their own limit. `/cost limit <amount> everywhere` / `off everywhere` writes this key live; `/cost limit <amount>` without `everywhere` only sets a per-conversation limit in that conversation's `usage.jsonl`. | Startup |
@@ -65,7 +63,7 @@ Example (values are placeholders - never echo real ones):
 }
 ```
 
-Credential resolution (`getProviderCredential`): saved `providers[id]` first, then the provider's environment variable as fallback. Requirements:
+Credential resolution: saved `providers[id]` first, then the provider's environment variable as fallback. Requirements:
 
 | Provider id | Auth method | Routing / model ids | Env fallback |
 |---|---|---|---|
@@ -106,7 +104,7 @@ How it is used:
 
 ## Environment variables (startup)
 
-Read from the process environment when Gambit starts (`src/config.ts`, `src/app/help.ts`):
+Read from the process environment when Gambit starts:
 
 | Variable | Effect / default |
 |---|---|
@@ -120,7 +118,7 @@ Read from the process environment when Gambit starts (`src/config.ts`, `src/app/
 | `SKILL_CATALOG_CHAR_BUDGET` | Budget for the skill catalog in the `activateSkill` description; default `8000` |
 | `PROJECT_DOC_MAX_BYTES` | Byte limit for the project-doc prompt fragment; default `64000` |
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Fallback project doc filenames, separated by comma/semicolon/newline |
-| `SSH_CONNECTION` | When set, animations are disabled (`showAnimations = config.animations && !SSH_CONNECTION`) |
+| `SSH_CONNECTION` | When set, animations are disabled |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, `LMSTUDIO_BASE_URL` | Provider credential/base URL fallbacks (see provider table) |
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Codex subscription token / auth file (`~/.codex/auth.json` default) |
 | `OPENROUTER_REFERRER`, `OPENROUTER_TITLE` | Outbound OpenRouter attribution headers |

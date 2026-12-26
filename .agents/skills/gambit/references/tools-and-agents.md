@@ -1,7 +1,5 @@
 # Tools, Delegation, Agents, Teams, and Workflows
 
-Verified against `src/tools/`, `src/agents/`, `src/teams/`, `src/workflows/`, `src/tasks/`, `src/app/turn-input.ts`.
-
 ## How Tools Run
 
 Every model tool call goes through one pipeline: `tool.execute.before` plugin hook, schema parsing/validation, `PreToolUse` hooks, the `toolRestriction` check (from skill/command `allowed-tools`, `--allowed-tools`, or an agent definition), permission rules (`deny` > `ask` > `allow`) then permission mode and user decisions, execution, output normalization (inline cap is 8,000 chars; larger results are stored as artifacts under `~/.gambit/tool-results/`), then `tool.execute.after` and `PostToolUse` hooks. A failed call runs `tool.execute.after` and `PostToolUseFailure` instead. Workflow `callTool()` calls and child agents use the same pipeline.
@@ -30,7 +28,7 @@ Legacy tool ids are still accepted and canonicalized: `readFile` -> `read`, `glo
 | `askUserQuestion` | Ask the user 1-4 multiple-choice questions (2-4 options each, optional `multiSelect` and markdown `preview`). Interactive only; disabled in headless mode |
 | `enterPlanMode` | Switch to Plan mode and print the plan file path (`~/.gambit/plans/<slug>.md`) |
 | `exitPlanMode` | Submit the written plan for user approval; approval restores the pre-Plan mode |
-| `activateSkill` | Load an installed skill's `SKILL.md` body and resource listing. Only registered when at least one skill exists |
+| `activateSkill` | Load an installed or built-in skill's `SKILL.md` body and resource listing |
 | `listTasks` | List runtime shell/agent/workflow tasks with status summaries |
 | `getTaskStatus` | Read status metadata for one task |
 | `readTaskOutput` | Read the most recent persisted output for a task (default 64 KB, max 256 KB) |
@@ -110,7 +108,7 @@ Read the diff first. Report only problems you can point to in the code.
 |---|---|
 | `description` | Required; how the model knows when to use it |
 | `name` | Defaults to the file name; pattern `[A-Za-z0-9][\w.:-]{0,63}`; built-in names (`default`, `explorer`, `worker`) are reserved |
-| `tools` | Allowed tools; defaults to all agent tools plus MCP tools. `Bash(git diff:*)` limits shell commands. Other parenthesized entries (e.g. `Read(src/**)`) are left out entirely with a note, so that tool is not granted. Only `Bash` supports limits |
+| `tools` | Allowed tools; defaults to all agent tools plus MCP tools. `Bash(git diff:*)` limits shell commands. Other parenthesized entries (e.g. `Read(app/**)`) are left out entirely with a note, so that tool is not granted. Only `Bash` supports limits |
 | `disallowedTools` | Removes whole tools from the list (a command limit removes the whole tool with a note) |
 | `model` | Gambit model id (e.g. `openai/gpt-5`, `anthropic:claude-opus-4-5`). Claude Code-style names (`sonnet`, `opus`, `claude-*`, `inherit`, `default`) mean "use the current model" |
 | `effort` | Reasoning effort (`ultra`, `max`, `xhigh`, `high`, `medium`, `low`, `minimal`, `none`) |
@@ -131,7 +129,7 @@ Claude Code agent files load as-is. `hooks`, `mcpServers`, `memory`, and `backgr
 
 - `startTeam`: `name` (1-40 chars), shared `goal` with facts (members do not see the conversation), 2-8 `members` (each with name, role built-in/custom, own files), optional `tasks` (up to 40 with 1-based `dependsOn` referencing only earlier tasks). It returns at once; members run as background agents.
 - Members get tasks automatically: their own first, then free tasks whose dependencies are complete. A member without work waits; a task or message wakes it. Failed/stopped work goes back to the pool with the reason.
-- Team limits: one team per conversation; `MAX_TEAM_TASKS` is 60; each member can send at most 30 messages. Members may message each other (messages say who sent them). The team ends when all members wait with no work and no running jobs; open tasks are named in the final report.
+- Team limits: one team per conversation; a team has at most 60 tasks; each member can send at most 30 messages. Members may message each other (messages say who sent them). The team ends when all members wait with no work and no running jobs; open tasks are named in the final report.
 - Teams end with the process and are not resumed. Each member costs model calls of its own.
 - Lead tools: `teamTasks` (`list`, `add` with up to 20 tasks, `complete`, `release`, `stop`), `messageTeam` (write to a member by name). Members have their own `teamTasks` (`list`, `add`, `claim`, `complete`, `release`) and `messageTeam` (write to a member or `lead`) tools, which need no permission.
 - In the TUI: sidebar shows team tasks; `Ctrl+B` shows members and lets you write to or stop one. A `TaskCompleted` hook can refuse a task until conditions are met.
@@ -151,4 +149,3 @@ The `workflow` tool runs a deterministic JavaScript script in the CLI process wi
 ## Swarms
 
 `/swarm <issue>` submits three read-only `explorer` assignments through `runAgents` (trace behavior, assess changes, plan verification), using the selected model and expanded file mentions; the main agent receives the reports and continues the requested work itself, implementing and verifying. Requires delegation approval in gated modes. Monitor and cancel in Activity (`Ctrl+B`). The run appears as a swarm row in Activity; `Enter` zooms in.
-nitor and cancel in Activity (`Ctrl+B`). The run appears as a swarm row in Activity; `Enter` zooms in.

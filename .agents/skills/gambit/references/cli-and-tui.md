@@ -1,7 +1,5 @@
 # CLI, Headless Mode, and Interactive TUI
 
-Verified against `src/app/launch-options.ts`, `src/app/help.ts`, `src/app/cli-entry.tsx`, `src/app/headless-runner.ts`, `src/config.ts`, `src/repl/`, `src/lib/interactive/`.
-
 ## Launch Modes
 
 ```text
@@ -47,7 +45,7 @@ Triggered by `-p` / `--prompt` / `--print <text>`.
 
 Headless behavior:
 
-- Permission mode defaults to `Auto-accept`. `acceptEdits` maps to internal `Accept-edits` (allows file edits and read-only shell commands; anything else asks, and since nobody can answer, pending permission requests are denied). Explicit permission rules still apply.
+- Permission mode defaults to `Auto-accept`. `acceptEdits` maps to `Accept-edits` (allows file edits and read-only shell commands; anything else asks, and since nobody can answer, pending permission requests are denied). Explicit permission rules still apply.
 - `askUserQuestion` is disabled in headless mode (nobody can answer).
 - A run needs a selected model (`--model` does not exist; set `GAMBIT_MODEL`/`OPENROUTER_MODEL` or choose one in the TUI) and credentials for its provider (OpenRouter key or a connected direct provider).
 - With `-p`, Gambit waits for background *agents* and runs the model on their reports before exiting; it does not wait for background shell commands.

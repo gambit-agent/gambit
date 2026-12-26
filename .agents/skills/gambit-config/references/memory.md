@@ -1,7 +1,5 @@
 # Memory Files
 
-Verified against `src/memory/memory-files.ts`, `src/memory/memory-types.ts`, `src/memory/memory-paths.ts`, `src/memory/memory-store.ts`, `src/memory/memory-prompt.ts`, `src/tools/builtins/memory-tool.ts`, `src/app/turn-input.ts`, `src/conversation/conversation-runner.ts`, `src/repl/slash-completions.ts`.
-
 ## Location and layout
 
 - Directory: `$GAMBIT_DATA_HOME/memory` (default `~/.gambit/memory`), shared by all projects.
@@ -57,12 +55,12 @@ Preferred actions:
 ```markdown
 ---
 name: Release checklist
-description: Steps to ship a Gambit release in this repository
+description: Steps to release the payments service safely
 type: project
 updated: 2026-12-26
-project: C:/Users/me/DEV/repo
+project: C:/Users/me/DEV/payments
 ---
-Run `bun run release:check` before tagging; it runs typecheck, lint, tests, compile, and smoke checks.
+Run `npm test` and deploy to staging before tagging a release.
 ```
 
-The `project` value must match the repository root path used by Gambit (resolved path, case-insensitive on Windows); otherwise the memory will not appear for that project via `MemoryStore.list()`.
+The `project` value must match the repository root path used by Gambit (resolved path, case-insensitive on Windows); otherwise the memory will not appear for that project in `/memory` or in the model's saved memories.

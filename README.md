@@ -260,7 +260,7 @@ A workflow can make up to 64 direct calls to `read`, `glob`, `grep`, `edit`, `wr
 
 Dynamic workflows are useful for decomposable work such as fan-out research, adversarial review, tournament-style comparisons, large migrations, and loop-until-done investigations. The model can also trigger a workflow from a plain prompt such as “use a workflow to verify every claim in this draft.”
 
-Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.gambit/skills/` (and the cross-client `.agents/skills/` convention at both scopes). See [Agent Skills](#agent-skills) below.
+Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.gambit/skills/` (and the cross-client `.agents/skills/` convention at both scopes), plus the built-in `gambit` and `gambit-config` skills that ship with Gambit. See [Agent Skills](#agent-skills) below.
 
 ### Hooks
 
@@ -508,7 +508,7 @@ With `-p`, Gambit waits for background agents and lets the model act on their re
 
 Agent Skills follow the [agentskills.io](https://agentskills.io) specification: each skill is a directory containing a `SKILL.md` file with YAML frontmatter (`name`, `description`) plus any supporting `scripts/`, `references/`, or `assets/`. Gambit uses progressive disclosure to keep the context window small:
 
-1. **Catalog (~100 tokens per skill)** — discovered skills are listed as `name — description` in the description of the `activateSkill` tool. The model sees the list up front.
+1. **Catalog (~100 tokens per skill)** — discovered skills are listed as `name (scope) — description` in the description of the `activateSkill` tool, where scope is `project`, `user` or `builtin`. The model sees the list up front.
 2. **Instructions** — calling `activateSkill({ name })` returns the full `SKILL.md` body wrapped in `<skill_content>` tags, plus the skill's directory path and a `<skill_resources>` listing of bundled files.
 3. **Resources** — files inside the skill directory (scripts, references, assets) are loaded on demand via the existing `read` tool.
 
@@ -520,8 +520,11 @@ Skills are discovered, in precedence order, from:
 - `./.agents/skills/` — project scope, cross-client convention.
 - `~/.gambit/skills/` — user scope, Gambit-native.
 - `~/.agents/skills/` — user scope, cross-client convention.
+- Built-in skills — `gambit` (answers questions about Gambit itself) and `gambit-config` (inspects and safely changes Gambit's settings). They are embedded in the compiled binary, need no files next to it, and are available in every folder.
 
-Project-scope skills shadow user-scope skills with the same `name`.
+Project-scope skills shadow user-scope skills with the same `name`, and both shadow built-in skills with the same `name`. Built-in skills show as `builtin` in the catalog, `/help`, and slash-command completions.
+
+Built-in reference files are written to `<user data>/builtin-skills/<version>/` (inside `~/.gambit` or `GAMBIT_DATA_HOME`) the first time skills are loaded, so the `read` tool can open them with the paths returned by `activateSkill`. Copies from older Gambit versions are removed.
 
 ### `SKILL.md` format
 
@@ -547,9 +550,9 @@ General settings such as `showThinking`, `nextSteps`, `animations` and `maxDepth
 
 - `SKILL_CATALOG_CHAR_BUDGET` — truncation budget for the catalog embedded in the tool description (default `8000`). Long catalogs are summarized with a `… (N more skills)` note.
 - `GAMBIT_MAX_DIRECT_MCP_TOKENS` — MCP tools that take more than this together are loaded only when needed (default `2000`; `0` for always). See [Tools on demand](docs/mcp.md#tools-on-demand).
-- This repository ships project-scope skills under `.agents/skills/`, including `gambit` (answers questions about Gambit itself) and `gambit-config` (inspects and safely edits Gambit's own configuration). Copy a skill directory to `~/.gambit/skills/` to make it available in every project.
+- `gambit` and `gambit-config` live under `.agents/skills/` and are embedded into Gambit as built-in skills, so every installation has them in every folder. A project or user skill with the same name overrides the built-in one.
 
-When no skills are installed, the `activateSkill` tool is **not** registered, so there's zero overhead for users who don't use skills.
+The `activateSkill` tool is always registered because the built-in skills are always installed.
 
 ## Memory
 
@@ -621,6 +624,7 @@ Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in
 - `memory/` — typed memory markdown files (`user`, `feedback`, `project`, `reference`) and the generated `MEMORY.md` index.
 - `plans/` — plan mode documents.
 - `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — user-scope customization.
+- `builtin-skills/<version>/` — materialized files of the built-in skills, rewritten per Gambit version.
 - `hooks.json` — user command hooks.
 - `mcp-servers.json` — MCP server config.
 - `model-selection.json` — active model.
@@ -681,7 +685,7 @@ src/
 └── gambit.tsx      # CLI entry (binary target)
 ```
 
-Project-scope Agent Skills live in `.agents/skills/`.
+Project-scope Agent Skills live in `.agents/skills/`; the `gambit` and `gambit-config` skills there are the built-ins embedded at build time.
 
 ### Cutting a release
 

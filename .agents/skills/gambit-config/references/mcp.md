@@ -1,7 +1,5 @@
 # MCP Servers
 
-Verified against `src/lib/mcp-config.ts`, `src/tools/mcp.ts`, `src/ui/overlays/MCPServerManagerOverlay.tsx`, `src/app/headless-runner.ts`, `src/session/user-data-paths.ts`.
-
 ## Location
 
 - `$GAMBIT_DATA_HOME/mcp-servers.json`, otherwise `~/.gambit/mcp-servers.json`.
