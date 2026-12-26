@@ -8,6 +8,7 @@ import {
   type ImageAttachment,
 } from '../../lib/image-attachments'
 import { insertImageMarker } from '../../lib/image-markers'
+import { getCursorIndex, setTextAndCursor } from '../composer-cursor'
 
 export interface ReplComposerState {
   inputValue: string
@@ -17,6 +18,8 @@ export interface ReplComposerState {
   textareaRef: RefObject<TextareaRenderable | null>
   clearComposer: () => void
   handleImagePaste: (image: { bytes?: Uint8Array; mediaType?: string; path?: string }) => void
+  /** Insert at the cursor, replacing the selection. */
+  insertText: (text: string) => void
 }
 
 /**
@@ -28,6 +31,8 @@ export function useReplComposer({ runtime }: { runtime: AppRuntime }): ReplCompo
   const [inputValue, setInputValue] = useState('')
   const [attachments, setAttachments] = useState<ImageAttachment[]>([])
   const textareaRef = useRef<TextareaRenderable | null>(null)
+  /** Several images dropped at once are attached one after the other, in order. */
+  const attaching = useRef<Promise<void>>(Promise.resolve())
 
   const clearComposer = useCallback(() => {
     setInputValue('')
@@ -40,7 +45,7 @@ export function useReplComposer({ runtime }: { runtime: AppRuntime }): ReplCompo
     mediaType?: string
     path?: string
   }) => {
-    void (async () => {
+    attaching.current = attaching.current.then(async () => {
       try {
         const attachment = image.path
           ? await loadImageAttachment(image.path)
@@ -49,18 +54,17 @@ export function useReplComposer({ runtime }: { runtime: AppRuntime }): ReplCompo
         // this image by position rather than by attachment order alone.
         const textarea = textareaRef.current
         const source = textarea?.plainText ?? ''
-        const insertion = insertImageMarker(source, textarea?.cursorOffset ?? source.length)
+        const insertion = insertImageMarker(source, getCursorIndex(textarea, source))
         setInputValue(insertion.value)
-        if (textarea) {
-          textarea.setText(insertion.value)
-          textarea.cursorOffset = insertion.cursorOffset
-        }
+        setTextAndCursor(textarea, insertion.value, insertion.cursorOffset)
         setAttachments((current) => [...current, { ...attachment, marker: insertion.marker }])
       } catch (error) {
         runtime.conversationStore.setError(error instanceof Error ? error.message : String(error))
       }
-    })()
+    })
   }, [runtime.conversationStore])
+
+  const insertText = useCallback((text: string) => textareaRef.current?.insertText(text), [])
 
   return {
     inputValue,
@@ -70,5 +74,6 @@ export function useReplComposer({ runtime }: { runtime: AppRuntime }): ReplCompo
     textareaRef,
     clearComposer,
     handleImagePaste,
+    insertText,
   }
 }

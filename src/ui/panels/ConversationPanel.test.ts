@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { groupConversationRenderItems, parseAssistantReasoning } from './ConversationPanel'
+import { foldMessage, formatTimestamp, groupConversationRenderItems, parseAssistantReasoning, splitAttachedFiles } from './ConversationPanel'
 import { shouldRenderMessageTimestamp } from './ConversationPanel'
 import type { ConversationMessage } from '../../conversation/conversation-types'
 
@@ -58,6 +58,32 @@ test('omits timestamp footer for assistant thought blocks', () => {
 test('keeps timestamps on ordinary answers and omits them on user prompts', () => {
   expect(shouldRenderMessageTimestamp(createMessage('assistant', 'Done.'))).toBe(true)
   expect(shouldRenderMessageTimestamp(createMessage('user', 'Please inspect this.'))).toBe(false)
+})
+
+test('long messages are folded, short ones are not', () => {
+  const log = Array.from({ length: 40 }, (_, index) => `line ${index}`).join('\n')
+  expect(foldMessage(log)).toEqual({ shown: log.split('\n').slice(0, 8).join('\n'), hiddenLines: 32 })
+  expect(foldMessage('one\ntwo')).toBeNull()
+  expect(foldMessage('x'.repeat(5_000))?.shown).toHaveLength(800)
+})
+
+test('attached files are named instead of shown', () => {
+  const content = 'fix @a.ts\n\nFile context from @ mentions:\n\n<file_context>\n<file path="a.ts">\ncode\n\n</file>\n<file path="b/c.ts">\nmore\n\n</file>\n</file_context>'
+  expect(splitAttachedFiles(content)).toEqual({ text: 'fix @a.ts', files: ['a.ts', 'b/c.ts'] })
+  expect(splitAttachedFiles('plain')).toEqual({ text: 'plain', files: [] })
+})
+
+test('the date is only shown when it is another day', () => {
+  const noon = new Date(2026, 3, 1, 12, 5)
+  expect(formatTimestamp(noon.toISOString(), new Date(2026, 3, 1, 18))).toMatch(/^12:05/)
+  expect(formatTimestamp(noon.toISOString(), new Date(2026, 3, 2))).toMatch(/, 12:05/)
+})
+
+test('todo updates are left out, because the list is always in view', () => {
+  const update = createToolMessage('t', 'updateTodos', { todos: [] })
+  expect(groupConversationRenderItems([update], false)).toEqual([])
+  expect(groupConversationRenderItems([update], true)).toHaveLength(1)
+  expect(groupConversationRenderItems([createToolMessage('t', 'updateTodos', {}, 'failed')], false)).toHaveLength(1)
 })
 
 test('groups adjacent explored tool messages in normal mode', () => {

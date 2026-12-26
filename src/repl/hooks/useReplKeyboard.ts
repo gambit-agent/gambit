@@ -17,6 +17,11 @@ function consumeKey(key: ParsedKey): void {
 }
 
 interface ReplKeyboardOptions {
+  /** A full-screen viewer is open and handles the keys itself. */
+  viewerOpen: boolean
+  openChanges: () => void
+  openAttachments: () => void
+  toggleSidebar: () => void
   runtime: AppRuntime
   scrollboxRef: RefObject<ScrollBoxRenderable | null>
   zoomScrollboxRef: RefObject<ScrollBoxRenderable | null>
@@ -107,6 +112,7 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
   useKeyboard(
     useCallback(
       async (key: ParsedKey) => {
+        if (options.viewerOpen) return
         if (key.name === 'm' && key.ctrl && !key.meta && !key.shift && !key.option) {
           consumeKey(key)
           options.taskDrawer.close()
@@ -259,6 +265,26 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
               }
             }
           }
+        }
+
+        const hasDialog = options.permissionSnapshot.activeRequest || options.mcpOverlayOpen || options.themePicker?.isOpen
+          || options.connectPicker?.isOpen || options.sessionPickerState.isOpen || options.modelPickerState.isOpen
+        if (!hasDialog && key.ctrl && !key.meta && !key.option && !key.shift) {
+          if (key.name === 'g') {
+            consumeKey(key)
+            options.openChanges()
+            return
+          }
+          if (key.name === 'y') {
+            consumeKey(key)
+            options.openAttachments()
+            return
+          }
+        }
+        if (!hasDialog && key.name === 's' && (key.meta || key.option) && !key.ctrl && !key.shift) {
+          consumeKey(key)
+          options.toggleSidebar()
+          return
         }
 
         if (key.name === 't' && key.ctrl) {

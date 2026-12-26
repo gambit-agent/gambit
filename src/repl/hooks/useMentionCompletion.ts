@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import type { TextareaRenderable } from '@opentui/core'
 
+import { getCursorIndex, setTextAndCursor } from '../composer-cursor'
 import { getMentionMatches, type MentionMatch } from '../agent-mentions'
 import {
   findActiveFileMention,
@@ -83,7 +84,7 @@ export function useMentionCompletion({
   const [slashCompletionState, setSlashCompletionState] = useState<SlashCompletionInternalState>(closedSlashCompletionState)
 
   useEffect(() => {
-    const cursorOffset = textareaRef.current?.cursorOffset ?? inputValue.length
+    const cursorOffset = getCursorIndex(textareaRef.current, inputValue)
     const mention = findActiveFileMention(inputValue, cursorOffset)
     const requestId = fileMentionRequestIdRef.current + 1
     fileMentionRequestIdRef.current = requestId
@@ -113,7 +114,7 @@ export function useMentionCompletion({
   }, [inputValue, textareaRef])
 
   useEffect(() => {
-    const cursorOffset = textareaRef.current?.cursorOffset ?? inputValue.length
+    const cursorOffset = getCursorIndex(textareaRef.current, inputValue)
     const completion = findActiveSlashCompletion(inputValue, cursorOffset)
     const requestId = slashCompletionRequestIdRef.current + 1
     slashCompletionRequestIdRef.current = requestId
@@ -183,11 +184,7 @@ export function useMentionCompletion({
 
     const next = replaceActiveFileMention(inputValue, mention, match.insertText)
     setInputValue(next.value)
-    const textarea = textareaRef.current
-    if (textarea) {
-      textarea.setText(next.value)
-      textarea.cursorOffset = next.cursorOffset
-    }
+    setTextAndCursor(textareaRef.current, next.value, next.cursorOffset)
     closeFileMention()
   }, [closeFileMention, fileMentionState, inputValue, setInputValue, textareaRef])
 
@@ -201,11 +198,7 @@ export function useMentionCompletion({
 
     const next = replaceActiveSlashCompletion(inputValue, completion, match)
     setInputValue(next.value)
-    const textarea = textareaRef.current
-    if (textarea) {
-      textarea.setText(next.value)
-      textarea.cursorOffset = next.cursorOffset
-    }
+    setTextAndCursor(textareaRef.current, next.value, next.cursorOffset)
     closeSlashCompletion()
   }, [closeSlashCompletion, inputValue, setInputValue, slashCompletionState, textareaRef])
 

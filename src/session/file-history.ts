@@ -1,6 +1,10 @@
 import { chmod, mkdir, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
+import { createUnifiedDiff } from '../lib/change-diff'
+import { type DiffFile, parseUnifiedDiff } from '../lib/diff-model'
+import { createObservableStore } from '../lib/observable-store'
+
 /**
  * Remembers what Gambit's own tools changed, so that rewinding a conversation
  * can take the files back with it. Changes made by shell commands are not seen.
@@ -41,6 +45,9 @@ export interface RedoEntry {
 
 const MAX_REMEMBERED_BYTES = 100 * 1024 * 1024
 
+/** Larger files are listed without their changes. */
+const MAX_DIFF_BYTES = 2 * 1024 * 1024
+
 const ABSENT = 'absent'
 
 function fingerprint(content: Bytes | null): string {
@@ -77,7 +84,34 @@ export class FileHistory {
   /** Work that began up to here may be missing changes. */
   private forgottenUntil = -Infinity
 
+  /** Counts up with every change, for whoever shows them. */
+  private readonly version = createObservableStore(0)
+
   constructor(private readonly maxBytes = MAX_REMEMBERED_BYTES) {}
+
+  subscribe = (listener: () => void): (() => void) => this.version.subscribe(listener)
+  getVersion = (): number => this.version.getSnapshot()
+
+  /** What work that began at `time` or later changed altogether, by file. */
+  async listChanges(time: number, root: string): Promise<DiffFile[]> {
+    const first = new Map<string, FileChange>()
+    for (const change of this.changes) {
+      const key = toKey(change.path)
+      if (change.since >= time && !first.has(key)) first.set(key, change)
+    }
+    const files = await Promise.all([...first.values()].map(async ({ path: filePath, before }): Promise<DiffFile | null> => {
+      const after = await readFileBytes(filePath).catch(() => null)
+      if (fingerprint(before) === fingerprint(after)) return null
+      const name = path.relative(root, filePath).replaceAll('\\', '/')
+      const status = before === null ? 'added' : after === null ? 'deleted' : 'modified'
+      const unseen: DiffFile = { path: name, status, additions: 0, removals: 0, hunks: [] }
+      if ([before, after].some((content) => content !== null && (content.byteLength > MAX_DIFF_BYTES || content.subarray(0, 8_192).includes(0)))) return unseen
+      const text = (content: Bytes | null) => (content === null ? '' : new TextDecoder().decode(content))
+      const diff = createUnifiedDiff({ oldPath: before && name, newPath: after && name, oldText: text(before), newText: text(after) })
+      return parseUnifiedDiff(diff, name)[0] ?? unseen
+    }))
+    return files.filter((file) => file !== null).sort((left, right) => left.path.localeCompare(right.path))
+  }
 
   /** Change a file and remember how it was. */
   async change(filePath: string, content: string | null, since: number = Date.now()): Promise<void> {
@@ -101,6 +135,7 @@ export class FileHistory {
       this.rememberedBytes -= dropped.before?.byteLength ?? 0
       this.forgottenUntil = Math.max(this.forgottenUntil, dropped.since)
     }
+    this.version.setState((count) => count + 1)
   }
 
   /**
@@ -146,6 +181,7 @@ export class FileHistory {
     }
     this.changes = this.changes.filter((change) => !undone.has(change))
     this.rememberedBytes = this.changes.reduce((sum, { before }) => sum + (before?.byteLength ?? 0), 0)
+    this.version.setState((count) => count + 1)
     return result
   }
 

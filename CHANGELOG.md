@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- A todo list for longer work, shown in a new sidebar with the changed files and running jobs. `Alt+S` or `/sidebar` toggles it. Narrow terminals show the current step above the message field.
+- `Ctrl+G` or `/diff` looks through the changes of the conversation or everything not committed, in one column or side by side.
+- Permission prompts for edits show what would change.
+- Images are drawn in the message field and the conversation. `Ctrl+Y` or a click enlarges them.
+- Long pastes are inserted at the cursor as one piece. `Ctrl+Y` shows or expands them.
+- Files dropped on the terminal are attached or mentioned.
+- Code blocks and diffs are coloured in about 25 languages, and code blocks can be copied with a click.
+- A start screen for new conversations, and a way back down when you scrolled up.
 - `webFetch` loads web pages as text, and `webSearch` searches the web when OpenRouter is connected, with any model. Agents and workflows can use both. Rules such as `WebFetch(docs.python.org)` and `WebSearch` allow or forbid them.
 - Models that can use their earlier reasoning keep it from one turn to the next, and more of the conversation comes from the prompt cache. After a restart, a rewind, compaction or a change of model it starts afresh.
 - Claude 4 to 4.5 think between tool calls when an effort is set, as newer models already do.
@@ -52,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- Edits report only the changed lines with a little around them, to you and to the model. Before, every edit repeated the whole file: about 25,000 tokens for one line in a file of 3,000.
+- Tables use OpenTUI's own table, keep bold, code and links in cells, and become a list when they have too many columns for the width.
+- Long messages of yours are folded, and attached files show as their names.
+- OpenTUI 0.9.19.
 - `gambit -p` waits for background agents and continues with their results. It used to exit and stop them.
 - A workflow that asks for an agent `role` that does not exist fails instead of using the default agent.
 - Project plugins and legacy `.gambit` data are ignored until the folder is trusted, and untrusted folders start in Normal mode instead of Auto.
@@ -81,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- Pasted text went to the end of the message instead of to the cursor.
+- `@` and `/` completion and image labels landed in the wrong place after emoji and other wide characters.
+- Tables lost their alignment with wide characters.
+- Edits showed only the first of several changes.
+- Checkboxes in task lists were drawn twice.
+- Interruptions and warnings were labelled as errors.
 - Rewinding keeps the results of earlier tool calls. The model used to lose them, and long conversations could not be rewound at all.
 - `/commands`, `!commands` and `# memories` typed while Gambit works are run once the turn ends. They used to be sent to the model as text. Files mentioned with `@` in such messages are attached.
 - `Ctrl+C` once interrupts a turn or clears a draft again instead of closing Gambit.

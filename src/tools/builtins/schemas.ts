@@ -131,6 +131,13 @@ export const workflowSchema = z.object({
     .describe('Optional rough token budget for workflow subagent outputs.'),
 })
 
+export const updateTodosSchema = z.object({
+  todos: z.array(z.object({
+    content: z.string().trim().min(1).max(200).describe('The step in a few words, such as "Add tests for the parser".'),
+    status: z.enum(['pending', 'in_progress', 'completed']).describe('Keep one step in_progress, or several when agents work on them at once.'),
+  })).max(50).describe('The complete list, in order.'),
+})
+
 export const webFetchSchema = z.object({
   url: z.string().trim().min(1).describe('Full address of the page, starting with https:// or http://.'),
   offset: z.number().int().nonnegative().optional().describe('Character to start from, to read on in a long page.'),

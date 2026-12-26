@@ -8,6 +8,8 @@ import { FileMentionOverlay } from '../../ui/overlays/FileMentionOverlay'
 import { SlashCompletionOverlay } from '../../ui/overlays/SlashCompletionOverlay'
 import type { SlashCompletionMatch, SlashCompletionMode } from '../slash-completions'
 import type { ImageAttachment } from '../../lib/image-attachments'
+import type { PastedText } from '../../lib/interactive/pasted-text'
+import { ComposerAttachments } from './ComposerAttachments'
 
 export interface TextareaKeyBinding {
   name: string
@@ -22,7 +24,11 @@ const DEFAULT_PLACEHOLDER = 'Ask anything or @ tag files/folders'
 export function ReplComposer({
   inputValue,
   attachments,
+  pastedTexts,
+  terminalWidth,
+  terminalHeight,
   onRemoveAttachment,
+  onOpenAttachment,
   textareaRef,
   focused,
   keyBindings,
@@ -34,7 +40,12 @@ export function ReplComposer({
 }: {
   inputValue: string
   attachments: ImageAttachment[]
+  pastedTexts: readonly PastedText[]
+  terminalWidth: number
+  terminalHeight: number
   onRemoveAttachment: (id: string) => void
+  /** Index among the images, then the pasted texts. */
+  onOpenAttachment: (index: number) => void
   textareaRef: RefObject<TextareaRenderable | null>
   focused: boolean
   keyBindings: TextareaKeyBinding[]
@@ -69,27 +80,14 @@ export function ReplComposer({
       }}
     >
       <box flexDirection="column">
-        {attachments.length > 0 ? (
-          <box flexDirection="row" flexWrap="wrap" gap={1} paddingX={1} paddingTop={1}>
-            {attachments.map((attachment) => (
-              <box
-                key={attachment.id}
-                flexDirection="row"
-                gap={1}
-                paddingX={1}
-                backgroundColor={theme.systemBg}
-                onMouseDown={(event) => {
-                  event.preventDefault()
-                  onRemoveAttachment(attachment.id)
-                }}
-              >
-                <text fg={theme.headerAccent} content="▧" />
-                <text fg={theme.userFg} content={attachment.name} />
-                <text fg={theme.statusFg} attributes={TextAttributes.DIM} content="×" />
-              </box>
-            ))}
-          </box>
-        ) : null}
+        <ComposerAttachments
+          images={attachments}
+          pastedTexts={pastedTexts}
+          terminalWidth={terminalWidth}
+          terminalHeight={terminalHeight}
+          onOpen={onOpenAttachment}
+          onRemoveImage={onRemoveAttachment}
+        />
         {slashCompletion ? (
           <SlashCompletionOverlay
             isOpen={slashCompletion.isOpen}

@@ -44,6 +44,10 @@ function fakeScrollBox() {
 function makeOptions(overrides: Partial<ReplKeyboardOptions> = {}): ReplKeyboardOptions {
   const noop = () => {}
   return {
+    viewerOpen: false,
+    openChanges: noop,
+    openAttachments: noop,
+    toggleSidebar: noop,
     runtime: {
       conversationStore: { setError: noop },
       permissionEngine: {

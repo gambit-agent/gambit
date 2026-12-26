@@ -1,6 +1,6 @@
 import { type ScrollBoxRenderable } from '@opentui/core'
 import { useRenderer, useTerminalDimensions } from '@opentui/react'
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { LaunchOptions } from '../app/launch-options'
 import { subscribeRuntimeWarnings } from '../app/runtime-warnings'
@@ -17,20 +17,30 @@ import { describeError } from '../lib/diagnostics'
 import { routeInput } from './input-router'
 import { layout, theme, useTheme } from '../ui/theme'
 import { useAskUserQuestionController } from '../ui/overlays/AskUserQuestionOverlay'
+import { ConversationWidthContext } from '../ui/Markdown'
+import { AttachmentViewer, type ViewedAttachment } from '../ui/overlays/AttachmentViewer'
 import { ConversationPanel } from '../ui/panels/ConversationPanel'
+import { TodoStrip } from '../ui/panels/TodoList'
+import { WelcomePanel } from '../ui/panels/WelcomePanel'
+import type { ImageAttachment } from '../lib/image-attachments'
+import { getTodos } from '../lib/todos'
+import { writeSidebarPreference } from '../session/user-config'
 import { generateId } from '../lib/id'
 import { syncImageAttachments } from '../lib/image-markers'
 import { useInteractiveController } from '../lib/interactive/controller'
+import { ChangesViewer } from './components/ChangesViewer'
 import { PendingPrompts } from './components/PendingPrompts'
 import { ReplComposer, type TextareaKeyBinding } from './components/ReplComposer'
 import { ReplFooter } from './components/ReplFooter'
 import { ReplHeader } from './components/ReplHeader'
 import { ReplNotices } from './components/ReplNotices'
 import { SessionZoom } from './components/SessionZoom'
+import { hasSidebarRoom, Sidebar, SIDEBAR_WIDTH } from './components/Sidebar'
 import {
   ReplOverlayManager,
   getReplOverlayFocus,
 } from './components/ReplOverlayManager'
+import { useChangedFiles } from './hooks/useChangedFiles'
 import { useClipboardSelection } from './hooks/useClipboardSelection'
 import { useComposerTextarea } from './hooks/useComposerTextarea'
 import { useConversationAutoScroll } from './hooks/useConversationAutoScroll'
@@ -40,6 +50,7 @@ import { useFollowUpDrain } from './hooks/useFollowUpDrain'
 import { useConnectProvider } from './hooks/useConnectProvider'
 import { useMentionCompletion } from './hooks/useMentionCompletion'
 import { useNextPromptSuggestion } from './hooks/useNextPromptSuggestion'
+import { usePermissionDiff } from './hooks/usePermissionDiff'
 import { usePlanApprovalPreview } from './hooks/usePlanApprovalPreview'
 import { useReplComposer } from './hooks/useReplComposer'
 import { useReplKeyboard } from './hooks/useReplKeyboard'
@@ -48,6 +59,7 @@ import { useReplOverlays } from './hooks/useReplOverlays'
 import { useReplSessionLaunch } from './hooks/useReplSessionLaunch'
 import { useReplStatus } from './hooks/useReplStatus'
 import { useReplSubmit } from './hooks/useReplSubmit'
+import { useScrolledUp } from './hooks/useScrolledUp'
 import { useSessionPicker } from './hooks/useSessionPicker'
 import { useTaskDrawer } from './hooks/useTaskDrawer'
 import { filterTasksBySession } from './task-activity-model'
@@ -62,6 +74,12 @@ const textareaKeyBindings: TextareaKeyBinding[] = [
   { name: 'return', meta: true, action: 'newline' as const },
   { name: 'enter', meta: true, action: 'newline' as const },
 ]
+
+type Viewer =
+  | { kind: 'changes'; index: number }
+  /** What is attached to the message being written. */
+  | { kind: 'draft'; index: number }
+  | { kind: 'sent'; index: number; images: readonly ImageAttachment[] }
 
 export interface ReplScreenProps {
   launchOptions: LaunchOptions
@@ -156,7 +174,36 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     setInputValue,
   })
 
+  const [viewer, setViewer] = useState<Viewer | null>(null)
+  const closeViewer = useCallback(() => setViewer(null), [])
+  const openChanges = useCallback((index = 0) => setViewer({ kind: 'changes', index }), [])
+  const openSentImages = useCallback(
+    (images: readonly ImageAttachment[], index: number) => setViewer({ kind: 'sent', images, index }),
+    [],
+  )
+  /** Set below, once it is known what is attached. */
+  const draftItemsRef = useRef<readonly ViewedAttachment[]>([])
+  const openDraftAttachments = useCallback((index = 0) => {
+    if (draftItemsRef.current.length > 0) setViewer({ kind: 'draft', index })
+  }, [])
+
+  const [wantsSidebar, setWantsSidebar] = useState(runtime.showSidebar)
+  const toggleSidebar = useCallback(() => {
+    if (!hasSidebarRoom(terminalWidth)) {
+      runtime.conversationStore.setError('Warning: The terminal is too narrow for the sidebar.')
+      return
+    }
+    setWantsSidebar(!wantsSidebar)
+    void writeSidebarPreference(!wantsSidebar).catch((error: unknown) => {
+      runtime.conversationStore.setError(describeError(error))
+    })
+  }, [runtime.conversationStore, terminalWidth, wantsSidebar])
+
   useReplKeyboard({
+    viewerOpen: viewer !== null,
+    openChanges: () => openChanges(),
+    openAttachments: () => openDraftAttachments(),
+    toggleSidebar,
     runtime,
     scrollboxRef,
     zoomScrollboxRef,
@@ -229,10 +276,13 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     setMcpOverlayOpen: overlays.setMcpOpen,
     openThemesPicker: overlays.themePicker.open,
     openConnectPicker: connectProvider.open,
+    openChanges: () => openChanges(),
+    toggleSidebar,
   })
 
   const composerInputActive =
     !sessionInitializing &&
+    !viewer &&
     !zoomed &&
     !modelPickerState.isOpen &&
     !sessionPickerState.isOpen &&
@@ -255,6 +305,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     attachments: composer.attachments,
     setAttachments: composer.setAttachments,
     onImagePaste: composer.handleImagePaste,
+    insertText: composer.insertText,
     createRewindPoint: runtime.rewinder.createPoint,
     isRunning: conversation.status === 'running',
     permissionMode: permissionSnapshot.mode,
@@ -379,12 +430,32 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     questionOpen: Boolean(questionSnapshot.activeRequest),
   })
 
+  const { pastedTexts, expandPastedText } = interactive
+  const draftItems = useMemo((): ViewedAttachment[] => [
+    ...composer.attachments.map((image) => ({ kind: 'image' as const, image })),
+    ...pastedTexts.map(({ label, text }) => ({ kind: 'text' as const, label, text })),
+  ], [composer.attachments, pastedTexts])
+  draftItemsRef.current = draftItems
+  const chips = useMemo(
+    () => [...composer.attachments.flatMap(({ marker }) => marker ?? []), ...pastedTexts.map(({ label }) => label)],
+    [composer.attachments, pastedTexts],
+  )
+  /** Takes the label out of the message, and with it what it stands for. */
+  const removeDraftItem = useCallback((item: ViewedAttachment) => {
+    const label = item.kind === 'image' ? item.image.marker : item.label
+    if (label) setInputValue((current) => current.replace(label, '').replace(/ {2,}/g, ' '))
+    if (item.kind === 'image') composer.setAttachments((current) => current.filter(({ id }) => id !== item.image.id))
+    if (draftItemsRef.current.length <= 1) closeViewer()
+    else setViewer((current) => (current?.kind === 'draft' ? { ...current, index: Math.max(0, current.index - 1) } : current))
+  }, [closeViewer, composer.setAttachments, setInputValue])
+
   const { handleTextareaContentChange, handleTextareaSubmit } = useComposerTextarea({
+    chips,
     inputValue,
     textareaRef: composer.textareaRef,
     activeThemeId,
     // The drawer and the zoomed transcript cover the composer: a stray Enter must never submit the draft they are covering.
-    enabled: overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed,
+    enabled: overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed && !viewer,
     onInput: (value) => {
       const displayValue = interactive.handleInput(value)
       // Deleting an `[Image #N]` marker detaches the image it stood for.
@@ -449,6 +520,14 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     runtime.conversationStore.setError(error.message)
   }, [runtime.conversationStore])
 
+  const todos = useMemo(() => getTodos(conversation.messages), [conversation.messages])
+  const changedFiles = useChangedFiles(runtime.fileHistory, conversation.conversationId)
+  const permissionFiles = usePermissionDiff(permissionSnapshot.activeRequest)
+  const isScrolledUp = useScrolledUp(scrollboxRef)
+  const showSidebar = wantsSidebar && hasSidebarRoom(terminalWidth)
+    && (todos.length > 0 || changedFiles.length > 0 || activeTasks.length > 0 || Boolean(currentGoal))
+  const isEmpty = !sessionInitializing && conversation.messages.every(({ hidden }) => hidden)
+
   return (
     <box
       flexDirection="column"
@@ -459,15 +538,39 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     >
       <ReplHeader />
 
-      <ConversationPanel
-        showThinking={interactive.thinkingEnabled}
-        messages={conversation.messages}
-        scrollboxRef={scrollboxRef}
-        isLightTheme={isLight}
-        activeThemeId={activeThemeId}
-        transcriptMode={overlays.transcriptMode}
-        onClipboardError={handleConversationClipboardError}
-      />
+      <box flexDirection="row" flexGrow={1} flexShrink={1} minHeight={0}>
+        {isEmpty ? <WelcomePanel model={modelId} /> : (
+          <ConversationWidthContext.Provider value={showSidebar ? terminalWidth - SIDEBAR_WIDTH : null}>
+            <ConversationPanel
+              showThinking={interactive.thinkingEnabled}
+              messages={conversation.messages}
+              scrollboxRef={scrollboxRef}
+              isLightTheme={isLight}
+              activeThemeId={activeThemeId}
+              transcriptMode={overlays.transcriptMode}
+              onClipboardError={handleConversationClipboardError}
+              onOpenImages={openSentImages}
+            />
+          </ConversationWidthContext.Provider>
+        )}
+        {showSidebar ? (
+          <Sidebar
+            todos={todos}
+            files={changedFiles}
+            jobs={activeTasks}
+            goal={currentGoal}
+            onOpenChanges={openChanges}
+            onOpenJobs={() => taskDrawer.setOpen(true)}
+          />
+        ) : null}
+      </box>
+
+      {isScrolledUp && !isEmpty ? (
+        <box alignItems="center" flexShrink={0} height={1} onMouseDown={(event) => { event.preventDefault(); scrollToBottom() }}>
+          <text fg={theme.headerAccent} bg={theme.selectedBg} content=" ↓ To the latest · Ctrl+End " />
+        </box>
+      ) : null}
+      {showSidebar ? null : <TodoStrip todos={todos} />}
 
       <ReplNotices
         error={conversation.error}
@@ -501,6 +604,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         connectPickerState={connectProvider.state}
         permissionRequest={permissionSnapshot.activeRequest}
         permissionExplainOpen={overlays.permissionExplainOpen}
+        permissionFiles={permissionFiles}
         activePlanContent={activePlanContent}
         planScrollboxRef={planScrollboxRef}
         questionOpen={Boolean(questionSnapshot.activeRequest)}
@@ -556,9 +660,16 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
       <ReplComposer
         inputValue={inputValue}
         attachments={composer.attachments}
-        onRemoveAttachment={(id) => composer.setAttachments((current) => current.filter((item) => item.id !== id))}
+        pastedTexts={pastedTexts}
+        terminalWidth={terminalWidth}
+        terminalHeight={terminalHeight}
+        onRemoveAttachment={(id) => {
+          const image = composer.attachments.find((item) => item.id === id)
+          if (image) removeDraftItem({ kind: 'image', image })
+        }}
+        onOpenAttachment={openDraftAttachments}
         textareaRef={composer.textareaRef}
-        focused={overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed}
+        focused={overlayFocus.mainInput && !taskDrawer.isOpen && !zoomed && !viewer}
         keyBindings={textareaKeyBindings}
         onContentChange={handleTextareaContentChange}
         onSubmit={handleTextareaSubmit}
@@ -585,6 +696,24 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
         keyBindings={textareaKeyBindings}
         onSendMessage={sendToAgent}
       />
+
+      {viewer?.kind === 'changes' ? (
+        <ChangesViewer files={changedFiles} initialIndex={viewer.index} onClose={closeViewer} />
+      ) : null}
+      {viewer && viewer.kind !== 'changes' ? (
+        <AttachmentViewer
+          items={viewer.kind === 'draft' ? draftItems : viewer.images.map((image) => ({ kind: 'image', image }))}
+          index={viewer.index}
+          isDraft={viewer.kind === 'draft'}
+          onSelect={(index) => setViewer({ ...viewer, index })}
+          onRemove={removeDraftItem}
+          onEdit={(label) => {
+            expandPastedText(label)
+            closeViewer()
+          }}
+          onClose={closeViewer}
+        />
+      ) : null}
     </box>
   )
 }

@@ -1,6 +1,7 @@
 import path from 'node:path'
 
 import { canonicalToolId } from '../tools/tool-aliases'
+import { parseTodos, summarizeTodos, TODO_TOOL_ID } from './todos'
 import { relativeWorkspacePath } from './workspace'
 import type { ToolEventPayload, ToolEventStatus } from '../types/tools'
 import type { SlashCommandExecution } from './slashCommands'
@@ -401,6 +402,8 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
       return summarizeSearch(input, 'Finding files')
     case 'grep':
       return summarizeSearch(input, 'Searching files')
+    case 'updateTodos':
+      return { headline: 'Updating todos', detail: summarizeTodos(parseTodos(args?.todos)) }
     case 'webFetch':
       return { headline: 'Loading web page', detail: formatInlineText(args?.url) ?? undefined }
     case 'webSearch':
@@ -498,6 +501,10 @@ export function summarizeToolCompletion(
 
   if (toolId === 'grep') {
     return withArtifactNote(summarizeSearch(input, 'Searched files'), options.artifactPath)
+  }
+
+  if (toolId === TODO_TOOL_ID) {
+    return { headline: 'Updated todos', detail: summarizeTodos(parseTodos(asRecord(input)?.todos)) }
   }
 
   if (toolId === 'webFetch' || toolId === 'webSearch') {

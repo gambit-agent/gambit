@@ -47,6 +47,8 @@ export function useReplSubmit({
   setMcpOverlayOpen,
   openThemesPicker,
   openConnectPicker,
+  openChanges,
+  toggleSidebar,
 }: {
   runtime: AppRuntime
   conversation: SubmitConversationSnapshot
@@ -64,6 +66,8 @@ export function useReplSubmit({
   setMcpOverlayOpen: Dispatch<SetStateAction<boolean>>
   openThemesPicker: () => void
   openConnectPicker: (providerId?: string) => void
+  openChanges: () => void
+  toggleSidebar: () => void
 }) {
   const getRunConfig = useCallback(
     (action: string): RunConfig | null => {
@@ -156,6 +160,14 @@ export function useReplSubmit({
             clearComposer()
             openConnectPicker(routed.argument || undefined)
             return
+          case 'diff':
+            clearComposer()
+            openChanges()
+            return
+          case 'sidebar':
+            clearComposer()
+            toggleSidebar()
+            return
           case 'mcp':
             setMcpOverlayOpen(true)
             return
@@ -238,6 +250,8 @@ export function useReplSubmit({
       setMcpOverlayOpen,
       openThemesPicker,
       openConnectPicker,
+      openChanges,
+      toggleSidebar,
       providerSlug,
       startFreshConversation,
     ],

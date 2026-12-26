@@ -82,14 +82,14 @@ test('a table is drawn as a grid that fits the available width', async () => {
   const frame = await renderMarkdown(table, 34)
   const lines = frame.split('\n')
 
-  expect(frame).toContain('┌')
+  expect(frame).toContain('╭')
   expect(frame).toContain('Name')
   expect(frame).toContain('Alice')
   // Columns shrink to fit rather than the grid being clipped mid-cell.
   for (const line of lines) {
     expect(line.trimEnd().length).toBeLessThanOrEqual(34)
   }
-  expect(lines.some((line) => line.includes('┐'))).toBe(true)
+  expect(lines.some((line) => line.includes('╮'))).toBe(true)
 })
 
 test('a table nested in a list item is still drawn as a grid', async () => {
@@ -98,7 +98,7 @@ test('a table nested in a list item is still drawn as a grid', async () => {
   const frame = await renderMarkdown(content, 50)
 
   expect(frame).toContain('here is the data:')
-  expect(frame).toContain('┌')
+  expect(frame).toContain('╭')
   expect(frame).toContain('Alice')
   // The raw delimiter row must never survive into the output.
   expect(frame).not.toContain('|---|')
@@ -114,7 +114,7 @@ test('a table with too many columns for the width becomes a list', async () => {
   const frame = await renderMarkdown(`| A | B | C | D |\n|--|--|--|--|\n| ${row} |`, 30)
   expect(frame).toContain('A: alpha beta')
   expect(frame).toContain('D: eta theta')
-  expect(frame).not.toContain('┌')
+  expect(frame).not.toContain('╭')
 })
 
 test('the address of a link is not repeated when it is the text', async () => {

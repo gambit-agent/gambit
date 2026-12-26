@@ -25,6 +25,7 @@ const ALWAYS_ALLOWED = new Set([
   'readTaskOutput',
   'waitForTasks',
   'cancelTask',
+  'updateTodos',
 ])
 
 /** Names that stand for more than one Gambit tool. */

@@ -1,5 +1,6 @@
 import type { AtifSubagentTrajectoryRef } from '../trajectory/atif-types'
 import type { ImageAttachment } from '../lib/image-attachments'
+import type { TodoItem } from '../lib/todos'
 
 export type ConversationRole = 'system' | 'user' | 'assistant' | 'tool'
 
@@ -34,6 +35,8 @@ export interface ConversationMessage {
     memoryContext?: boolean
     /** Marks a hidden message produced by context compaction. */
     compactionSummary?: boolean
+    /** The todo list as it was when older messages were summarized. */
+    todos?: TodoItem[]
     /** Images supplied with a user message. */
     attachments?: ImageAttachment[]
     /** Marks a user message injected into a turn that was already running. */

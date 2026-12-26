@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 
 import { inferFiletype } from '../../lib/change-diff'
 import { type DiffFile, type DiffRow, type DisplayRow, listDiffRows, pairDiffRows, type SplitRow } from '../../lib/diff-model'
+import { stripControls } from '../../lib/text'
 import { getSyntaxColor, type SyntaxToken, tokenizeCode } from '../syntax'
 import { mixColors, theme } from '../theme'
 
@@ -13,12 +14,6 @@ export type LayoutRow = DisplayRow | SplitRow
 export function layoutDiff(file: DiffFile, layout: DiffLayout): LayoutRow[] {
   const rows = listDiffRows(file)
   return layout === 'split' ? pairDiffRows(rows) : rows
-}
-
-/** Characters that would move the cursor or change its style. */
-function clean(text: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this removes.
-  return text.replaceAll('\t', '  ').replace(/\u001b\[[0-9;?]*[A-Za-z]|[\u0000-\u001f\u007f]/g, '')
 }
 
 interface Piece extends SyntaxToken {
@@ -48,7 +43,8 @@ function DiffLine({ row, filetype, digits, side, scrollX, width }: {
   scrollX: number
   width?: number | `${number}%`
 }) {
-  if (!row) return <box width={width} flexGrow={width ? 0 : 1} height={1} backgroundColor={theme.panel} />
+  const grow = side && !width ? 1 : 0
+  if (!row) return <box width={width} flexGrow={grow} height={1} backgroundColor={theme.panel} />
   const isAdded = row.kind === 'added'
   const isRemoved = row.kind === 'removed'
   const lineBg = isAdded ? theme.successBg : isRemoved ? theme.errorBg : undefined
@@ -57,11 +53,11 @@ function DiffLine({ row, filetype, digits, side, scrollX, width }: {
   const pieces = markChanged(tokenizeCode(row.text, filetype), row.changed)
   let skipped = 0
   return (
-    <box width={width} flexGrow={width ? 0 : 1} flexShrink={1} height={1} backgroundColor={lineBg} overflow="hidden">
-      <text selectable wrapMode="none" truncate fg={row.kind === 'context' ? theme.mutedFg : theme.codeBlockFg}>
+    <box width={width} flexGrow={grow} flexShrink={side ? 1 : 0} height={1} backgroundColor={lineBg} overflow="hidden">
+      <text selectable wrapMode="none" fg={row.kind === 'context' ? theme.mutedFg : theme.codeBlockFg}>
         <span fg={signFg}>{`${String(number ?? '').padStart(digits)} ${isAdded ? '+' : isRemoved ? '-' : ' '} `}</span>
         {pieces.map(({ text: part, kind, changed }, index) => {
-          let shown = clean(part)
+          let shown = stripControls(part)
           const hidden = Math.min(shown.length, Math.max(0, scrollX - skipped))
           skipped += shown.length
           shown = shown.slice(hidden)

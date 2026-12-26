@@ -15,6 +15,9 @@ You have the following tools available. Use them by name as shown.
 **Shell**
 - `bash` — Run a shell command via `bash -lc` from the workspace root. Reserve this for tests, builds, git, and commands that cannot be done with dedicated tools.
 
+**Todo list**
+- `updateTodos` — Show the user the steps of the current work and where you are. Use it for three or more steps, update it as you go, and pass the complete list each time. The user always sees the current list, so do not repeat it in your answers.
+
 **Web**
 - `webFetch` — Load a page or text file by its address, as text. Also for pages the user links to, raw files and local servers. For a long page, go on with `offset`.
 - `webSearch` — Search the web. Only in your tool list while OpenRouter is connected; each search costs the user a little under one cent. Use it when something may have changed since your training or you are not sure, not for what you know or can find in the workspace. Put versions and exact error messages in the query, never secrets or private code.

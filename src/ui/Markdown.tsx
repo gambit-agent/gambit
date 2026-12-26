@@ -1,19 +1,12 @@
 import { createContext, useContext, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
-import { TextAttributes, type CliRenderer } from '@opentui/core'
+import { RGBA, StyledText, TextAttributes, type CliRenderer } from '@opentui/core'
 import { useRenderer } from '@opentui/react'
 import { marked, type Token, type Tokens } from 'marked'
 
 import { copyTextWithRendererClipboard } from '../lib/clipboard'
-import {
-  buildBorderLine,
-  buildRowLines,
-  type CellLine,
-  type CellRun,
-  type ColumnAlign,
-  layoutMarkdownTable,
-  type RunStyle,
-} from './markdown-table'
+import './components/TextTable'
+import { type CellRun, chooseTableForm, type RunStyle, type TableCell, toChunks } from './markdown-table'
 import { isMermaidLanguage, renderMermaid } from './mermaid'
 import { getSyntaxColor, splitTokenLines, type SyntaxToken, tokenizeCode } from './syntax'
 import { layout, theme } from './theme'
@@ -197,10 +190,6 @@ function isSameAddress(label: string, href: string): boolean {
   return normalize(label) === normalize(href)
 }
 
-function toColumnAlign(value: string | null | undefined): ColumnAlign {
-  return value === 'center' || value === 'right' ? value : 'left'
-}
-
 const RUN_STYLES: Readonly<Record<string, RunStyle>> = { strong: 'strong', em: 'em', codespan: 'code', link: 'link', del: 'del' }
 
 /** A cell's text in pieces of one style each. A style within another one replaces it. */
@@ -214,69 +203,38 @@ function toCellRuns(tokens: readonly Token[] | undefined, inherited: Omit<CellRu
   })
 }
 
-function renderRuns(line: CellLine, keyPrefix: string, options: RenderOptions, isHeader: boolean): InlineNode[] {
-  return line.map(({ text, style, href }, index) => {
-    const key = `${keyPrefix}-${index}`
-    if (style === 'code') return <span key={key} fg={theme.codeInlineFg} bg={theme.codeInlineBg}>{text}</span>
-    if (style === 'link') {
-      const label = <span key={key} fg={theme.linkFg} attributes={TextAttributes.UNDERLINE}>{text}</span>
-      return href ? <a key={key} href={href}>{label}</a> : label
-    }
-    const attributes = style === 'em' ? TextAttributes.ITALIC : style === 'del' ? TextAttributes.STRIKETHROUGH : undefined
-    const isStrong = style === 'strong' || isHeader
-    return (
-      <span
-        key={key}
-        fg={isHeader ? theme.headingFg : style === 'strong' ? options.strongColor : theme.tableFg}
-        attributes={isStrong ? TextAttributes.BOLD : attributes}
-      >
-        {text}
-      </span>
-    )
-  })
-}
-
 function renderTable(token: Tokens.Table, key: string, options: RenderOptions): ReactNode {
   const header = token.header.map((cell) => toCellRuns(cell.tokens))
   const rows = token.rows.map((row) => row.map((cell) => toCellRuns(cell.tokens)))
-  const table = layoutMarkdownTable(header, rows, token.align.map(toColumnAlign), options.availableWidth)
-  if (!table) return renderTableAsList(header, rows, key, options)
-
-  const { columnWidths, aligns } = table
-  const border = (kind: Parameters<typeof buildBorderLine>[1], lineKey: string): ReactNode => (
-    <text key={lineKey} wrapMode="none" fg={theme.codeBlockBorder} content={buildBorderLine(columnWidths, kind)} />
-  )
-  const drawRow = (cells: ReadonlyArray<readonly CellLine[]>, rowKey: string, isHeader = false): ReactNode[] =>
-    buildRowLines(cells, columnWidths, aligns).map((line, lineIndex) => (
-      <text selectable wrapMode="none" key={`${rowKey}-${lineIndex}`}>
-        {line.map((cell, index) => [
-          <span key={`edge-${index}`} fg={theme.codeBlockBorder}>│</span>,
-          ...renderRuns(cell, `cell-${index}`, options, isHeader),
-        ])}
-        <span fg={theme.codeBlockBorder}>│</span>
-      </text>
-    ))
-  // Rows of several lines run into each other without a rule between them.
-  const needsRules = table.rows.some((row) => row.some((lines) => lines.length > 1))
-
+  const form = chooseTableForm([header, ...rows], options.availableWidth)
+  if (form === 'list') return renderTableAsList(header, rows, key, options)
   return (
-    <box key={key} flexDirection="column" gap={0}>
-      {border('top', 'top')}
-      {drawRow(table.header, 'header', true)}
-      {border('middle', 'header-rule')}
-      {table.rows.flatMap((row, index) => [
-        ...(needsRules && index > 0 ? [border('middle', `rule-${index}`)] : []),
-        ...drawRow(row, `row-${index}`),
-      ])}
-      {border('bottom', 'bottom')}
-    </box>
+    // Rebuilt when the form changes, because the borders take part in the layout.
+    <text-table
+      key={`${key}-${form}`}
+      content={[
+        header.map((cell) => toChunks(cell, { isHeader: true })),
+        ...rows.map((row) => row.map((cell) => toChunks(cell, { strongColor: options.strongColor }))),
+      ]}
+      maxWidth={options.availableWidth}
+      columnAlignments={token.align.map((align) => align ?? 'left')}
+      columnWidthMode="content"
+      columnFitter="balanced"
+      wrapMode="word"
+      cellPaddingX={1}
+      border={form === 'grid'}
+      outerBorder
+      columnGap={1}
+      borderStyle="rounded"
+      borderColor={theme.codeBlockBorder}
+    />
   )
 }
 
 /** For tables with more columns than fit: one block per row. */
 function renderTableAsList(
-  header: readonly CellRun[][],
-  rows: ReadonlyArray<readonly CellRun[][]>,
+  header: readonly TableCell[],
+  rows: ReadonlyArray<readonly TableCell[]>,
   key: string,
   options: RenderOptions,
 ): ReactNode {
@@ -284,12 +242,19 @@ function renderTableAsList(
     <box key={key} flexDirection="column" border={['left']} borderColor={theme.codeBlockBorder} paddingLeft={1} gap={1}>
       {rows.map((row, rowIndex) => (
         <box key={rowIndex} flexDirection="column">
-          {row.map((cell, index) => (
-            <text selectable key={index}>
-              <span fg={theme.mutedFg}>{`${header[index]?.map(({ text }) => text).join('') || `Column ${index + 1}`}: `}</span>
-              {renderRuns(cell, `cell-${index}`, options, false)}
-            </text>
-          ))}
+          {row.map((cell, index) => {
+            const name = header[index]?.map(({ text }) => text).join('') || `Column ${index + 1}`
+            return (
+              <text
+                selectable
+                key={index}
+                content={new StyledText([
+                  { __isChunk: true, text: `${name}: `, fg: RGBA.fromHex(theme.mutedFg) },
+                  ...toChunks(cell, { strongColor: options.strongColor }),
+                ])}
+              />
+            )
+          })}
         </box>
       ))}
     </box>

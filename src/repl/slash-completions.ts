@@ -51,6 +51,8 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'agents', description: 'List the agents available for delegation, with their limits.' },
   { name: 'permissions', argumentHint: '[allow|ask|deny|remove <rule>]', description: 'List or change what may run without asking, and what never may.' },
+  { name: 'diff', description: 'Look through what changed, in this conversation or since the last commit.' },
+  { name: 'sidebar', description: 'Show or hide the sidebar with todos, changes and running work.' },
   { name: 'themes', description: 'Open the color theme picker.' },
   { name: 'redo', description: 'Bring back what Esc Esc just undid, files included.' },
   { name: 'fork', argumentHint: '[title]', description: 'Fork the current conversation.' },
