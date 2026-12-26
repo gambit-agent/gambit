@@ -177,7 +177,8 @@ export class Team {
   /** Take a task to complete it: a free one is claimed before the completion is checked. */
   claimForCompletion(id: string, by: string): TeamTask {
     const task = this.assertCanFinish(id, by)
-    return task.owner ? task : this.update(task.id, { status: 'in_progress', owner: by })
+    // The lead is no member: a task it held would be lost if a hook refuses.
+    return task.owner || by === LEAD ? task : this.update(task.id, { status: 'in_progress', owner: by })
   }
 
   /** Give a task back, for someone else to do. Only its owner or the lead may. */

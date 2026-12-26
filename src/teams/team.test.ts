@@ -57,6 +57,14 @@ test('a task given back goes to someone else, with the reason', () => {
   expect(team.claim('1', 'a').owner).toBe('a')
 })
 
+test('the lead does not hold a task it wants to complete', () => {
+  const team = create('a')
+  team.addTasks([{ title: 'Free' }])
+  // A hook may refuse it now, and then somebody still has to be able to do it.
+  team.claimForCompletion('1', LEAD)
+  expect(team.claimNext('a')?.id).toBe('1')
+})
+
 test('only the owner or the lead can give a task back', () => {
   const team = create('a', 'b')
   team.addTasks([{ title: 'Free' }, { title: 'Held', assignee: 'a' }])
