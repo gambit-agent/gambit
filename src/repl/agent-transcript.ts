@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { formatToolEvent } from '../lib/toolSummaries'
 import { isRecord, readRawJsonlEntries } from '../session/jsonl'
+import { USER_MESSAGE_HEADING } from '../tasks/agent-task-runner'
 import { isTerminalTaskStatus } from '../tasks/task-runtime'
 import type { TaskRecord } from '../tasks/task-types'
 import type { ToolEventStatus } from '../types/tools'
@@ -38,7 +39,7 @@ class Transcript {
         const reasoningText = content.trim()
         this.messages.push({ id, timestamp, role: 'assistant', content: `Reasoning:\n${reasoningText}`, metadata: { reasoningText } })
       } else {
-        this.messages.push({ id, timestamp, role: type, content })
+        this.messages.push({ id, timestamp, role: type, content: content.replace(`${USER_MESSAGE_HEADING}\n\n`, '') })
       }
       return
     }

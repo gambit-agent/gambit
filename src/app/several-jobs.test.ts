@@ -347,3 +347,34 @@ test('a message sent while the model only thinks restarts the thought with it', 
   expect(requests).toHaveLength(3)
   expect(queue).toEqual(['late'])
 }, 20_000)
+
+test('the user can write to an agent directly, while it works and after', async () => {
+  agentReplies = [{ tool: 'bash', args: { command: whenFile('go', 'echo built') } }, 'done as asked', 'done again']
+  await start([spawn('one', { background: true }), 'Started.'])
+  await turn('build it')
+  await until(() => Boolean(running('shell')))
+  const taskId = agents()[0]!.id
+  const write = async (message: string) => runtime.agentTaskRunner.message({
+    ...await runtime.conversationRunner.getDelegationDefaults(model), taskId, message, fromUser: true, background: true,
+  })
+  expect((await write('use tabs')).delivered).toBe(true)
+  await until(() => reported().length === 1)
+  expect(text(agentRequests[1]!.at(-1))).toBe('[Message from the user, sent to you directly. Take it into account now.]\n\nuse tabs')
+  // The main conversation learns why the result differs from what it asked for.
+  expect(reported()[0]).toStartWith('The user wrote to this agent directly:\n> use tabs\n\nBackground agent "Job one" finished')
+
+  expect((await write('now the docs')).delivered).toBe(false)
+  await until(() => reported().length === 2)
+  expect(agentRequests[2]!.length).toBeGreaterThan(agentRequests[1]!.length)
+  expect(text(agentRequests[2]!.at(-1))).toContain('now the docs')
+  expect(reported()[1]).toContain('> now the docs')
+  await release('go')
+}, 20_000)
+
+test('writing to an agent directly does not get around the limits of the conversation', async () => {
+  await Bun.write(path.join(root, '.gambit/agents/reader.md'), '---\ndescription: d\ntools: Read, Agent\n---\n')
+  await start([])
+  const { agentExecutionOptions } = await (await bootstrapAppRuntime({ rootPath: root, agent: 'reader' })).conversationRunner.getDelegationDefaults(model)
+  expect(agentExecutionOptions?.toolIds).toContain('read')
+  for (const id of ['write', 'bash', 'edit']) expect(agentExecutionOptions?.toolIds).not.toContain(id)
+})

@@ -1,10 +1,12 @@
 import { TextAttributes, type ScrollBoxRenderable } from '@opentui/core'
 import { useTerminalDimensions } from '@opentui/react'
-import { useEffect, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
 
 import type { TaskRecord, TaskStatus } from '../../tasks/task-types'
 import { ConversationPanel } from '../../ui/panels/ConversationPanel'
 import { layout, theme } from '../../ui/theme'
+import { AgentMessageInput } from './AgentMessageInput'
+import type { TextareaKeyBinding } from './ReplComposer'
 import { useAgentTranscript } from '../hooks/useAgentTranscript'
 import { formatTaskTitle, truncateTaskLine } from '../repl-format'
 import type { ZoomTarget } from '../session-navigation'
@@ -20,6 +22,11 @@ export interface SessionZoomProps {
   activeThemeId: string
   scrollboxRef: RefObject<ScrollBoxRenderable | null>
   onClipboardError: (error: Error) => void
+  /** Absent while something in front of the view has the keyboard. */
+  inputFocused?: boolean
+  keyBindings?: TextareaKeyBinding[]
+  /** Sends a message to the agent on screen; resolves to what to tell the user. */
+  onSendMessage?: (task: TaskRecord, message: string) => Promise<string>
 }
 
 export function SessionZoom({
@@ -29,7 +36,12 @@ export function SessionZoom({
   activeThemeId,
   scrollboxRef,
   onClipboardError,
+  inputFocused = false,
+  keyBindings = [],
+  onSendMessage,
 }: SessionZoomProps) {
+  // Leaving the view must not lose what was typed there.
+  const drafts = useRef(new Map<string, string>())
   const { width: terminalWidth, height: terminalHeight } = useTerminalDimensions()
   const taskForHook = target?.kind === 'task' ? target.activity.task : null
   const transcript = useAgentTranscript(taskForHook)
@@ -126,6 +138,20 @@ export function SessionZoom({
           />
         </box>
       )}
+
+      {task && onSendMessage ? (
+        <box flexShrink={0} width="100%" border={['top']} style={{ borderColor: theme.bodyBorder }}>
+          <AgentMessageInput
+            key={task.id}
+            working={isActive}
+            focused={inputFocused}
+            keyBindings={keyBindings}
+            draft={drafts.current.get(task.id) ?? ''}
+            onDraftChange={(value) => drafts.current.set(task.id, value)}
+            onSend={(message) => onSendMessage(task, message)}
+          />
+        </box>
+      ) : null}
 
       <box
         flexDirection="row"

@@ -53,7 +53,7 @@ export function getJobTitle({ title }: Pick<TaskRecord, 'title'>): string {
 
 /** What whoever started a background job is told when it ends. */
 export function formatJobReport(
-  task: Pick<TaskRecord, 'id' | 'kind' | 'title' | 'status' | 'error'>,
+  task: Pick<TaskRecord, 'id' | 'kind' | 'title' | 'status' | 'error' | 'metadata'>,
   output: string,
   /** Other work that is still going on, so the model can tell the user where things stand. */
   stillRunning: readonly Pick<TaskRecord, 'id' | 'title'>[] = [],
@@ -66,8 +66,11 @@ export function formatJobReport(
     : isCommand
       ? `[shortened; readTaskOutput has all ${text.length} characters]\n${text.slice(-MAX_REPORT_CHARS)}`
       : `${text.slice(0, MAX_REPORT_CHARS)}\n[shortened; readTaskOutput has all ${text.length} characters]`
+  const userMessages = Array.isArray(task.metadata?.userMessages) ? task.metadata.userMessages : []
   const name = `Background ${JOB_NAMES[task.kind]} "${getJobTitle(task)}"`
   return [
+    userMessages.length > 0
+      && `The user wrote to this agent directly:\n${userMessages.map((message) => `> ${message}`).join('\n')}`,
     task.error
       ? `${name} failed: ${task.error}${isCommand ? ` (task ${task.id})` : `\nIts work may be incomplete (task ${task.id}).`}`
       : `${name} finished (task ${task.id}).`,
