@@ -3,6 +3,7 @@ import type { ToolSet } from 'ai'
 import { reportWarning } from '../lib/diagnostics'
 import { createEnvironmentDescriber } from '../lib/environment-context'
 import { generateId } from '../lib/id'
+import { TurnContext } from '../lib/turn-context'
 import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
 import type { ConversationMessage } from '../conversation/conversation-types'
@@ -52,6 +53,8 @@ export interface ConversationRuntimeServices {
   steering: SteeringBridge
   /** Results of background agents the model has not seen yet. */
   agentReports: AgentReports
+  /** What the model is told with each message; see `turn-context.ts`. */
+  turnContext: TurnContext
   memoryStore: MemoryStore
   resetConversation: () => Promise<string>
   resumeConversation: (conversationId: string) => Promise<ConversationSessionSummary>
@@ -261,12 +264,14 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   }
 
   const steering = new SteeringBridge()
+  const turnContext = new TurnContext(runtimeRoot)
   const conversationRunner = new ConversationRunner({
     store: conversationStore,
     baseSystemPrompt,
     steering,
     agentReports,
     sessionAgent,
+    onTurnEnd: () => turnContext.remember(conversationStore.conversationId),
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
     describeSessionState: () => describeSessionState(taskRuntime, conversationStore.conversationId),
@@ -289,6 +294,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     conversationRunner,
     steering,
     agentReports,
+    turnContext,
     memoryStore,
     permissionEngine,
     questionEngine,

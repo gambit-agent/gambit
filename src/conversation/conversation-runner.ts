@@ -24,6 +24,7 @@ import {
   persistExecutedToolMessages as persistStoreExecutedToolMessages,
 } from './turn-finalization'
 import { allowsSessionTool, createSessionRestriction, type SessionAgent } from '../agents/session-agent'
+import { describeModel } from '../lib/environment-context'
 import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
@@ -69,6 +70,8 @@ export interface ConversationRunnerDependencies {
   agentReports?: AgentReports
   /** The agent this conversation runs as. */
   sessionAgent?: SessionAgent | null
+  /** Runs when a turn is over, before the conversation counts as idle. */
+  onTurnEnd?: () => Promise<void>
 }
 
 export interface RunConversationTurnOptions {
@@ -269,6 +272,7 @@ export class ConversationRunner {
       memoryPolicyPrompt,
       savedMemories,
       environment,
+      describeModel(options.modelId),
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -500,7 +504,7 @@ export class ConversationRunner {
         .slice(initialMessageCount)
         .filter((message) => !message.metadata?.runtimeNotice)
       await this.dependencies.store.persistMessages(turnMessages)
-      this.dependencies.store.setStatus('idle')
+      await this.finishTurn()
       return turn
     } catch (error) {
       this.dependencies.agentReports?.pause()
@@ -513,7 +517,7 @@ export class ConversationRunner {
         this.cancelInFlightToolMessages(initialMessageCount)
         await this.persistExecutedToolMessages(initialMessageCount)
         assistantBuilder.removeTurnMessages()
-        this.dependencies.store.setStatus('idle')
+        await this.finishTurn()
         return { ...turn, interrupted: true, finishedAt: new Date().toISOString() }
       }
       this.finalizeInFlightToolMessages(initialMessageCount, 'failed', '[interrupted by error]')
@@ -527,10 +531,15 @@ export class ConversationRunner {
         this.dependencies.store,
         `Stopped before finishing: ${errorMessage}\nCompleted tool calls were kept. Send a message to continue, or switch models with /model.`,
       )
-      this.dependencies.store.setStatus('idle')
+      await this.finishTurn()
       this.dependencies.store.setError(errorMessage)
       throw error
     }
+  }
+
+  private async finishTurn(): Promise<void> {
+    await this.dependencies.onTurnEnd?.().catch(() => undefined)
+    this.dependencies.store.setStatus('idle')
   }
 
   /**

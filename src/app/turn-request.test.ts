@@ -23,7 +23,7 @@ afterEach(async () => {
   clearProviderCredential('lmstudio')
   setWorkspaceRootForTesting(originalRoot)
   setUserGambitDirectoryForTesting(null)
-  await rm(root, { recursive: true, force: true })
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
 test('a turn tells the model where it is and holds it to the command\'s allowed tools', async () => {
@@ -108,4 +108,50 @@ test('a custom agent runs with its own instructions, model, tools and limits', a
   expect(JSON.stringify(agentAfterCall.messages.at(-1))).toContain('limits this turn to Read, Bash(git diff:*)')
   expect(await Bun.file(path.join(root, 'x.txt')).exists()).toBe(false)
   expect(JSON.stringify(mainAfterAgent.messages.at(-1))).toContain('stopped at its limit of 2 turns')
+})
+
+test('each message carries the time, mode and outside changes, and is repeated unchanged', async () => {
+  const git = (...args: string[]) => Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: root })
+  await writeFile(path.join(root, '.gitignore'), 'home\n')
+  await writeFile(path.join(root, 'a.txt'), 'one')
+  git('init', '-b', 'main')
+  git('add', '.')
+  git('commit', '-m', 'first')
+  const requests: Array<Array<{ role: string; content: string }>> = []
+  globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)).messages)
+    const chunk = { id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+  }) as unknown as typeof fetch
+  const start = async () => {
+    const runtime = await bootstrapAppRuntime({ rootPath: root })
+    // Git can take longer than usual while the whole suite runs.
+    runtime.turnContext.waitMs = 10_000
+    setProviderCredential('lmstudio', { apiKey: null, baseURL: 'http://localhost:1/v1' })
+    return runtime
+  }
+  const model = { apiKey: '', modelId: 'lmstudio:m' }
+
+  const runtime = await start()
+  runtime.permissionEngine.setMode('Auto-accept')
+  await runPreparedTurn(runtime, { kind: 'run', prompt: 'hello' }, model)
+  await writeFile(path.join(root, 'a.txt'), 'changed by the user')
+  runtime.permissionEngine.setMode('Plan')
+  await runPreparedTurn(runtime, { kind: 'run', prompt: 'again' }, model)
+
+  const [first, second] = requests as [typeof requests[0], typeof requests[0]]
+  expect(first[0]!.content).toContain('running on the model `lmstudio:m`')
+  expect(first[1]!.content).toMatch(/^hello\n\n<turn_context>\nTime: \w+day \d{4}-\d\d-\d\d \d\d:\d\d \(.+, UTC[+-]\d\d:\d\d\)\nPermission mode: Auto\n<\/turn_context>$/)
+  const latest = second.at(-1)!.content
+  expect(latest).toContain('Permission mode: Plan')
+  expect(latest).toContain('- modified: a.txt')
+  // Prompt caching needs the start of the request to stay the same, also after a restart.
+  expect(second.slice(0, 2)).toEqual(first)
+  const resumed = await start()
+  await resumed.resumeConversation(runtime.conversationStore.conversationId)
+  await runPreparedTurn(resumed, { kind: 'run', prompt: 'later' }, model)
+  expect(requests[2]!.slice(1, 4)).toEqual(second.slice(1))
+  // The user sees what they typed.
+  expect(resumed.conversationStore.getSnapshot().messages.filter(({ role }) => role === 'user').map(({ content }) => content))
+    .toEqual(['hello', 'again', 'later'])
 })

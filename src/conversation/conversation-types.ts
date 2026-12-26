@@ -38,6 +38,8 @@ export interface ConversationMessage {
     attachments?: ImageAttachment[]
     /** Marks a user message injected into a turn that was already running. */
     steering?: boolean
+    /** Time, permission mode and outside changes when the user sent this message. */
+    turnContext?: string
     /** Marks a visible system message reporting a failure the model must also know about. */
     runtimeNotice?: boolean
     /** Marks a runtime notice that carries the result of a background agent. */

@@ -116,6 +116,8 @@ test('command.execute.after fires once the turn is over, even when it fails', as
           return { assistantOutput: 'done' }
         },
       },
+      turnContext: { describe: async () => 'ctx' },
+      permissionEngine: { getSnapshot: () => ({ mode: 'Normal' }) },
       hookManager: {
         runCommandAfter: async (input: { command: string; content?: string }) => {
           calls.push(`after:${input.command}:${input.content}`)

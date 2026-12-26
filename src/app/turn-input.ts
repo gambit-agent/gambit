@@ -385,9 +385,14 @@ export async function runPreparedTurn(
 
   if (!input.continuation) {
     await pushConversationMessage(runtime, 'user', input.prompt, {
-      metadata: attachments?.length || input.sessionRun
-        ? { attachments: attachments?.length ? attachments : undefined, sessionRun: input.sessionRun }
-        : undefined,
+      metadata: {
+        attachments: attachments?.length ? attachments : undefined,
+        sessionRun: input.sessionRun,
+        turnContext: await runtime.turnContext.describe(
+          runtime.conversationStore.getSnapshot().conversationId,
+          runtime.permissionEngine.getSnapshot().mode,
+        ),
+      },
     })
   }
 

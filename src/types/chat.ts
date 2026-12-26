@@ -19,6 +19,8 @@ export interface UIMessage {
     memoryContext?: boolean;
     /** Marks a visible system message reporting a failure the model must also know about. */
     runtimeNotice?: boolean;
+    /** Appended to a user message when it is sent to the model. */
+    turnContext?: string;
     attachments?: ImageAttachment[];
   };
 }
