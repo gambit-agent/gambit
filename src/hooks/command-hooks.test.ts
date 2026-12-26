@@ -146,6 +146,14 @@ test('a hook that fails is passed over unless it says otherwise', async () => {
   expect((await create('Stop', { command: `echo "can't open file" >&2; exit 2` }).run('Stop')).blocked).toBeUndefined()
 })
 
+test('stopping one hook leaves those that start right after it alone', async () => {
+  const slow = create('PreToolUse', { command: 'sleep 30', timeout: 0.1 })
+  const next = create('PreToolUse', { command: 'sleep 1.5; echo alive >&2; exit 2' })
+  await slow.run('PreToolUse', bash('ls'))
+  const outcomes = await Promise.all(Array.from({ length: 4 }, () => next.run('PreToolUse', bash('ls'))))
+  expect(outcomes.map(({ blocked }) => blocked)).toEqual(['alive', 'alive', 'alive', 'alive'])
+}, 20_000)
+
 test('nobody waits for a hook in the background', async () => {
   const hooks = create('Notification', { command: 'sleep 1; echo done > done.txt', async: true }, 'question')
   const started = performance.now()

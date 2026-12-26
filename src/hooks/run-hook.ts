@@ -50,14 +50,15 @@ export async function runHookProcess(
   })
   const { kill, release } = trackProcessTree(child)
   let timedOut = false
+  let secondKill: ReturnType<typeof setTimeout> | undefined
   const stop = () => {
     kill(isWindows)
-    setTimeout(() => {
+    secondKill ??= setTimeout(() => {
       kill(true)
       // Something it started may still hold on to these.
       child.stdout.destroy()
       child.stderr.destroy()
-    }, KILL_GRACE_MS).unref()
+    }, KILL_GRACE_MS)
   }
   const timeout = setTimeout(() => {
     timedOut = true
@@ -80,6 +81,8 @@ export async function runHookProcess(
     return { exitCode, stdout: stdout.trim(), stderr: stderr.trim(), timedOut }
   } finally {
     clearTimeout(timeout)
+    // Once it is gone, its id and handle can belong to another command.
+    clearTimeout(secondKill)
     signal?.removeEventListener('abort', stop)
     release()
   }
