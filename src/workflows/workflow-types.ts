@@ -48,6 +48,7 @@ export interface WorkflowAgentRunOptions {
   role: AgentRole
   schema?: JsonSchema
   modelId?: string
+  isolation?: 'worktree'
   instructions?: string
   signal?: AbortSignal
 }

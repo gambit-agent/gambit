@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { workspaceRoot } from "../config";
 import { getMemoryDirectory } from "../memory/memory-paths";
 import { isSessionPlanFile } from "../plans/plan-store";
 import { getSkillDirectories } from "./skills";
+import { getActiveWorkspaceRoot } from "./workspace-scope";
 
 export interface ResolvedReadablePath {
   absolutePath: string
@@ -79,6 +79,7 @@ function isRealPathInside(root: string, candidate: string): boolean {
 }
 
 export function resolveWorkspacePath(targetPath: string): string {
+  const workspaceRoot = getActiveWorkspaceRoot();
   const resolved = path.resolve(workspaceRoot, targetPath);
   if (!isPathInside(workspaceRoot, resolved) || !isRealPathInside(workspaceRoot, resolved)) {
     throw new Error("Access denied: path escapes workspace root.");
@@ -87,6 +88,7 @@ export function resolveWorkspacePath(targetPath: string): string {
 }
 
 export function resolveReadablePath(targetPath: string): ResolvedReadablePath {
+  const workspaceRoot = getActiveWorkspaceRoot()
   const resolved = path.resolve(workspaceRoot, targetPath)
   if (isPathInside(workspaceRoot, resolved) && isRealPathInside(workspaceRoot, resolved)) {
     return {
@@ -116,6 +118,6 @@ export function resolveReadablePath(targetPath: string): ResolvedReadablePath {
 }
 
 export function relativeWorkspacePath(absolutePath: string): string {
-  const relative = path.relative(workspaceRoot, absolutePath);
+  const relative = path.relative(getActiveWorkspaceRoot(), absolutePath);
   return relative === "" ? "." : relative;
 }

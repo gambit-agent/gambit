@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 
 import { MAX_INLINE_TOOL_RESULT_CHARS, workspaceRoot as defaultWorkspaceRoot } from '../config'
+import { runInWorkspace } from '../lib/workspace-scope'
 import { describeError, reportWarning } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
 import { getUserGambitDirectory } from '../session/user-data-paths'
@@ -72,6 +73,15 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     toolId: string,
     input: unknown,
     context: Partial<ToolExecutionContext> = {},
+  ): Promise<ToolExecutionResult> {
+    // Permission checks and the tool resolve paths against the same root.
+    return runInWorkspace(context.workspaceRoot ?? this.workspaceRoot, () => this.runInScope(toolId, input, context))
+  }
+
+  private async runInScope(
+    toolId: string,
+    input: unknown,
+    context: Partial<ToolExecutionContext>,
   ): Promise<ToolExecutionResult> {
     const state = this.createState(toolId, input, context)
     this.emitStart(state)
@@ -225,7 +235,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       },
       toolCallId,
       signal: context.signal,
-      cwd: context.cwd ?? this.workspaceRoot,
+      cwd: context.cwd ?? context.workspaceRoot ?? this.workspaceRoot,
       outputDirectory: context.outputDirectory ?? this.outputDirectory,
       sessionId: context.sessionId,
       taskRuntime: context.taskRuntime,

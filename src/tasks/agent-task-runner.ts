@@ -2,6 +2,15 @@ import type { ToolSet } from 'ai'
 
 import { createLimiter } from '../lib/concurrency'
 import { createAgentRun } from '../agents/agent-runtime'
+import {
+  type AgentWorktree,
+  createAgentWorktree,
+  describeWorktreeToAgent,
+  finishAgentWorktree,
+  type KeptWorktree,
+} from '../agents/agent-worktree'
+import { workspaceRoot } from '../config'
+import { reportWarning } from '../lib/diagnostics'
 import { AgentRunner, type AgentRunnerOptions } from '../agents/agent-runner'
 import { DEFAULT_AGENT_DEFINITIONS } from '../agents/agent-definitions'
 import type { ReasoningEffort } from '../lib/model'
@@ -18,6 +27,8 @@ export interface RunAgentTaskInput {
   prompt: string
   title?: string
   background?: boolean
+  /** Run in a separate git worktree instead of the shared workspace. */
+  isolation?: 'worktree'
   apiKey: string
   modelId: string
   reasoningEffort?: ReasoningEffort | null
@@ -34,16 +45,19 @@ export interface AgentTaskResult {
   task: TaskRecord
   output: string
   summary: string
+  /** Set when an isolated agent left changes to bring over. */
+  worktree?: KeptWorktree
 }
 
 export interface RunAgentBatchItemInput {
   role: AgentRole
   prompt: string
   title?: string
+  isolation?: 'worktree'
 }
 
 export interface RunAgentBatchInput
-  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools'> {
+  extends Omit<RunAgentTaskInput, 'role' | 'prompt' | 'title' | 'extraTools' | 'isolation'> {
   agents: RunAgentBatchItemInput[]
   concurrency?: number
 }
@@ -224,6 +238,20 @@ export class AgentTaskRunner {
       }
     }
 
+    let worktree: AgentWorktree | null = null
+    let keptWorktree: KeptWorktree | null = null
+    /** Runs however the agent ended: a failed one may still have useful changes. */
+    const finishWorktree = async (): Promise<void> => {
+      if (!worktree) return
+      const finished = worktree
+      worktree = null
+      try {
+        keptWorktree = await finishAgentWorktree(finished)
+      } catch (error) {
+        reportWarning(`Could not finish the worktree ${finished.path}; it was left in place:`, error)
+      }
+    }
+
     const runAgent = async () => {
       if (limit) {
         await this.taskRuntime.updateTask(createdTask.id, {
@@ -233,6 +261,11 @@ export class AgentTaskRunner {
         })
       }
       controller.signal.throwIfAborted()
+      const parentRoot = input.agentExecutionOptions?.workspaceRoot ?? workspaceRoot
+      if (input.isolation === 'worktree') {
+        worktree = await createAgentWorktree(parentRoot, runHandle.record.id)
+        controller.signal.throwIfAborted()
+      }
       return this.agentRunner.run({
         definition,
         prompt: input.prompt,
@@ -240,8 +273,18 @@ export class AgentTaskRunner {
         modelId: input.modelId,
         reasoningEffort: input.reasoningEffort,
         providerSlug: input.providerSlug,
-        baseSystemPrompt: input.baseSystemPrompt,
-        agentExecutionOptions: input.agentExecutionOptions,
+        baseSystemPrompt: worktree
+          ? `${input.baseSystemPrompt}\n\n${describeWorktreeToAgent(worktree)}`
+          : input.baseSystemPrompt,
+        agentExecutionOptions: worktree
+          ? {
+              apiKey: input.apiKey,
+              modelId: input.modelId,
+              baseSystemPrompt: input.baseSystemPrompt,
+              ...input.agentExecutionOptions,
+              workspaceRoot: worktree.workspaceRoot,
+            }
+          : input.agentExecutionOptions,
         createTools: this.createChildTools,
         sessionId: input.sessionId,
         extraTools: input.extraTools,
@@ -262,7 +305,9 @@ export class AgentTaskRunner {
           ? limit(runAgent, controller.signal)
           : runAgent())
         controller.signal.throwIfAborted()
-        await runHandle.complete(result.output, result.summary)
+        await finishWorktree()
+        const output = keptWorktree ? `${result.output}\n\n${keptWorktree.note}` : result.output
+        await runHandle.complete(output, result.summary)
         const completedTask = await this.taskRuntime.updateTask(
           createdTask.id,
           {
@@ -274,25 +319,30 @@ export class AgentTaskRunner {
 
         return {
           task: completedTask ?? createdTask,
-          output: result.output,
+          output,
           summary: result.summary,
+          ...(keptWorktree ? { worktree: keptWorktree } : {}),
         }
       } catch (error) {
+        await finishWorktree()
         await runHandle.fail(error)
-        const message = error instanceof Error ? error.message : String(error)
+        const reason = error instanceof Error ? error.message : String(error)
+        const message = keptWorktree ? `${reason}\n\n${keptWorktree.note}` : reason
         const cancelled = controller.signal.aborted
         const failedTask = await this.taskRuntime.updateTask(createdTask.id, {
           status: cancelled ? 'cancelled' : 'failed',
           finishedAt: new Date().toISOString(),
           progressSummary: cancelled
-            ? 'Delegated agent cancelled'
+            ? keptWorktree
+              ? `Delegated agent cancelled. Its partial changes are in ${(keptWorktree as KeptWorktree).path}`
+              : 'Delegated agent cancelled'
             : 'Delegated agent failed',
           error: cancelled ? null : message,
         })
         if (cancelled) {
           return {
             task: failedTask ?? createdTask,
-            output: '',
+            output: (keptWorktree as KeptWorktree | null)?.note ?? '',
             summary: 'Delegated agent cancelled',
           }
         }

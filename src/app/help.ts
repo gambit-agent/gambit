@@ -12,7 +12,7 @@ USAGE
   gambit --version | -V                     Print the version
 
 SESSION
-  -c, --continue                            Continue the most recent conversation
+  -c, --continue                            Continue this project's most recent conversation
   -r, --resume [id|query]                   Resume by conversation id, or open the session picker
                                               (optional query pre-filters the list)
 

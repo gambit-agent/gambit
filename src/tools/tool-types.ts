@@ -41,6 +41,8 @@ export interface ToolExecutionContext {
     maxDelegationDepth?: number
     maxSteps?: number
     toolIds?: readonly string[]
+    /** Set when the agent works outside the main workspace, in a git worktree. */
+    workspaceRoot?: string
     /** The delegating agent's restriction, which its children inherit. */
     toolRestriction?: ToolRestriction
   }

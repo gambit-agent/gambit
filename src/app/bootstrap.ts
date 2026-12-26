@@ -226,6 +226,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     )
     return createAiToolMap(registry, executor, {
       ...createToolContext({ agentExecutionOptions, signal }),
+      workspaceRoot: agentExecutionOptions?.workspaceRoot ?? runtimeRoot,
       toolRestriction: new ToolRestriction({ parent: agentExecutionOptions?.toolRestriction }),
       sessionId,
       agentTaskRunner,
