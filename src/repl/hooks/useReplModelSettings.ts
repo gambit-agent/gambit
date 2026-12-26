@@ -14,9 +14,11 @@ import type { ConversationMessage } from '../../conversation/conversation-types'
 interface UseReplModelSettingsOptions {
   runtime: AppRuntime
   messages: ConversationMessage[]
+  /** Size of the system prompt and tool definitions. */
+  contextOverheadTokens: number
 }
 
-export function useReplModelSettings({ runtime, messages }: UseReplModelSettingsOptions) {
+export function useReplModelSettings({ runtime, messages, contextOverheadTokens }: UseReplModelSettingsOptions) {
   const [modelId, setModelId] = useState<string | null>(defaultModel)
   const [apiKey, setApiKey] = useState<string>(() => getProviderCredential('openrouter')?.apiKey ?? '')
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort | null>(null)
@@ -113,7 +115,8 @@ export function useReplModelSettings({ runtime, messages }: UseReplModelSettings
     const selectedModelId = modelId?.trim()
     const trimmedKey = apiKey.trim()
 
-    if (!selectedModelId || !trimmedKey) {
+    // Direct providers have no OpenRouter key; their window comes from a table.
+    if (!selectedModelId) {
       setContextLength(DEFAULT_MODEL_CONTEXT_LENGTH)
       return
     }
@@ -129,7 +132,13 @@ export function useReplModelSettings({ runtime, messages }: UseReplModelSettings
     }
   }, [modelId, apiKey])
 
-  const usedContextTokens = useMemo(() => estimateContextTokens(messages), [messages])
+  useEffect(() => {
+    void runtime.conversationRunner.measureContextOverhead().catch(() => undefined)
+  }, [runtime.conversationRunner])
+
+  const messageTokens = useMemo(() => estimateContextTokens(messages), [messages])
+  // The system prompt and tool definitions are sent with every request too.
+  const usedContextTokens = messageTokens + contextOverheadTokens
   const contextUsage = useMemo(
     () => (contextLength === null ? null : { used: usedContextTokens, max: contextLength }),
     [contextLength, usedContextTokens],

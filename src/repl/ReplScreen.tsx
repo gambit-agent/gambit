@@ -108,7 +108,11 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
   const {
     modelId, apiKey, reasoningEffort, providerSlug, contextUsage,
     persistModelSelection, refreshOpenRouterCredential, modelPicker,
-  } = useReplModelSettings({ runtime, messages: conversation.messages })
+  } = useReplModelSettings({
+    runtime,
+    messages: conversation.messages,
+    contextOverheadTokens: conversation.contextOverheadTokens,
+  })
 
   const connectProvider = useConnectProvider({
     runtime,

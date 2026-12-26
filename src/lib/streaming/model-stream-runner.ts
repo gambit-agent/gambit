@@ -19,6 +19,16 @@ export interface ModelStreamSteering {
   onSteered?: (texts: readonly string[]) => void | Promise<void>
 }
 
+/** Shortens the message list when the context is nearly full. */
+export type ModelStreamCompactor = (
+  messages: readonly NonSystemModelMessage[],
+  step: {
+    stepNumber: number
+    /** Size of the previous request and its reply as counted by the provider. */
+    reportedTokens?: number
+  },
+) => Promise<readonly NonSystemModelMessage[]>
+
 export interface ModelStreamRunOptions {
   streamId: string
   model: LanguageModel
@@ -39,6 +49,11 @@ export interface ModelStreamRunOptions {
    * it can only be answered by a later turn.
    */
   steering?: ModelStreamSteering
+  /**
+   * Runs before every step. A long tool loop can outgrow the context window
+   * within a single turn, where compaction between turns never gets a chance.
+   */
+  compact?: ModelStreamCompactor
 }
 
 export interface ModelStreamRunResult {
@@ -303,21 +318,26 @@ export class ModelStreamRunner {
         stopWhen: stepCountIs(options.maxSteps),
         abortSignal: options.signal,
         // Runs before every step, and the messages returned here carry forward
-        // into later steps. Two jobs:
+        // into later steps. Three jobs:
         //
         // 1. Inject anything the user typed since the last step, so mid-turn
         //    input reaches the model without waiting for the turn to end.
-        // 2. (Re-)annotate the trailing messages as cache breakpoints: the
+        // 2. Compact the messages when they are about to outgrow the context.
+        // 3. (Re-)annotate the trailing messages as cache breakpoints: the
         //    loop appends tool traffic after the previous step's breakpoints,
         //    and a frozen breakpoint would re-send all intra-turn messages
         //    uncached on each step. The strip inside
         //    `reannotateCacheBreakpoints` stays required because the returned
         //    messages become the next step's input.
-        prepareStep: async ({ messages }) => ({
-          messages: reannotateCacheBreakpoints(
-            await applySteering(messages as NonSystemModelMessage[], options.steering),
-          ),
-        }),
+        prepareStep: async ({ messages, steps, stepNumber }) => {
+          const steered = await applySteering(messages as NonSystemModelMessage[], options.steering)
+          const usage = steps.at(-1)?.usage
+          const compacted = await options.compact?.(steered, {
+            stepNumber,
+            reportedTokens: usage?.inputTokens === undefined ? undefined : usage.inputTokens + (usage.outputTokens ?? 0),
+          }) ?? steered
+          return { messages: reannotateCacheBreakpoints(compacted) }
+        },
         providerOptions: options.promptCacheKey
           ? { openai: { promptCacheKey: options.promptCacheKey } }
           : undefined,

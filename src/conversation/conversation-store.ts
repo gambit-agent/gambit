@@ -23,6 +23,8 @@ export interface ConversationStoreSnapshot {
   status: 'idle' | 'running'
   error: string | null
   initialized: boolean
+  /** Tokens the system prompt and tool definitions add to every request. */
+  contextOverheadTokens: number
 }
 
 /** Maximum size of a persisted tool result, so transcripts stay bounded. */
@@ -100,6 +102,7 @@ export class ConversationStore {
   private status: 'idle' | 'running' = 'idle'
   private error: string | null = null
   private initialized = false
+  private contextOverheadTokens = 0
   /** Conversation whose project is already on disk, so it is written once. */
   private projectRecordedFor: string | null = null
   private readonly store: ObservableStore<ConversationStoreSnapshot>
@@ -167,6 +170,12 @@ export class ConversationStore {
 
   setStatus(status: 'idle' | 'running'): void {
     this.status = status
+    this.refreshSnapshot()
+  }
+
+  setContextOverhead(tokens: number): void {
+    if (tokens === this.contextOverheadTokens) return
+    this.contextOverheadTokens = tokens
     this.refreshSnapshot()
   }
 
@@ -261,6 +270,7 @@ export class ConversationStore {
       status: this.status,
       error: this.error,
       initialized: this.initialized,
+      contextOverheadTokens: this.contextOverheadTokens,
     }
   }
 

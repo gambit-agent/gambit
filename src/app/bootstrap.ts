@@ -19,7 +19,8 @@ import { HookManager } from '../hooks/plugin-hooks'
 import { loadSystemPrompt } from '../lib/prompt'
 import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
-import { TaskRuntime } from '../tasks/task-runtime'
+import { isTerminalTaskStatus, TaskRuntime } from '../tasks/task-runtime'
+import { getPlanFilePath, readPlan } from '../plans/plan-store'
 import { createAiToolMap, createRuntimeToolSuite } from '../tools/index'
 import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -108,6 +109,21 @@ function buildSystemMessage(content: string): ConversationMessage {
 function extractShellTaskId(output: string): string | null {
   const match = output.match(/(?:^|\n)task_id:\s*(\S+)/)
   return match?.[1] ?? null
+}
+
+/** What compaction must restate because the messages that said it are gone. */
+async function describeSessionState(taskRuntime: TaskRuntime, conversationId: string): Promise<string> {
+  const plan = await readPlan(conversationId)
+  const running = taskRuntime.getSnapshot().tasks.filter(
+    (task) => task.sessionId === conversationId && task.background && !isTerminalTaskStatus(task.status),
+  )
+  return [
+    running.length > 0 && [
+      'Background tasks still running (do not start them again; use waitForTasks and readTaskOutput):',
+      ...running.map((task) => `- ${task.id}: ${task.title}`),
+    ].join('\n'),
+    plan?.trim() && `Plan for this conversation (${getPlanFilePath(conversationId)}):\n${plan.trim()}`,
+  ].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -237,6 +253,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     steering,
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
+    describeSessionState: () => describeSessionState(taskRuntime, conversationStore.conversationId),
     describeEnvironment: createEnvironmentDescriber(runtimeRoot),
     createToolContext: (options) => ({
       ...createToolContext(options),

@@ -20,6 +20,8 @@ export interface UserConfig {
   maxDepth: number | null
   theme: string | null
   showThinking: boolean
+  /** Model that writes compaction summaries; the conversation's own when null. */
+  compactionModel: string | null
   providers: Record<string, UserConfigProviderCredential>
 }
 
@@ -28,7 +30,7 @@ export function getUserConfigPath(): string {
 }
 
 function emptyUserConfig(): UserConfig {
-  return { maxDepth: null, theme: null, showThinking: false, providers: {} }
+  return { maxDepth: null, theme: null, showThinking: false, compactionModel: null, providers: {} }
 }
 
 function parseProviderCredential(value: unknown): UserConfigProviderCredential | null {
@@ -86,6 +88,9 @@ function parseUserConfig(value: unknown): UserConfig {
       ? value.theme.trim()
       : null,
     showThinking: (value.showThinking ?? value.show_thinking) === true,
+    compactionModel: typeof value.compactionModel === 'string' && value.compactionModel.trim()
+      ? value.compactionModel.trim()
+      : null,
     providers: parseProviders(value.providers),
   }
 }

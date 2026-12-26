@@ -71,7 +71,7 @@ export type PreparedTurnInput = PreparedRunInput | PreparedLocalInput
 export async function prepareTurnInput(
   runtime: AppRuntime,
   input: string,
-  model: { modelId?: string; apiKey?: string } = {},
+  model: { modelId?: string; apiKey?: string; providerSlug?: string | null; signal?: AbortSignal } = {},
 ): Promise<PreparedTurnInput> {
   const routed = routeInput(input)
 
@@ -134,12 +134,16 @@ export async function prepareTurnInput(
   }
 
   if (routed.name === 'compact') {
-    const result = await runtime.conversationRunner.compact(model)
+    const result = await runtime.conversationRunner.compact({
+      ...model,
+      focus: routed.argument || undefined,
+      force: true,
+    })
     return {
       kind: 'local',
       output: result.compacted
-        ? `Compacted conversation: ${result.summarizedCount} older messages summarized.`
-        : 'No compaction needed; context is within limits.',
+        ? `Compacted conversation: ${result.summarizedCount} older messages summarized (about ${result.originalTokens} -> ${result.compactedTokens} tokens).`
+        : 'Nothing to compact: the conversation is still short.',
     }
   }
 

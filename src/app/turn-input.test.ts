@@ -28,7 +28,7 @@ function createRuntimeStub(initialMessages: ConversationMessage[] = []) {
         },
       },
       conversationRunner: {
-        compact: async () => ({ compacted: false, summarizedCount: 0 }),
+        compact: async () => ({ compacted: false, summarizedCount: 0, originalTokens: 0, compactedTokens: 0 }),
       },
       runShellCommand: async (command: string) => ({
         taskId: 'task-1',
@@ -146,10 +146,14 @@ test('/compact uses the active model to size the context window', async () => {
   const received: unknown[] = []
   runtime.conversationRunner.compact = async (options) => {
     received.push(options)
-    return { compacted: false, summarizedCount: 0 }
+    return { compacted: false, summarizedCount: 0, originalTokens: 0, compactedTokens: 0 }
   }
   await prepareTurnInput(runtime, '/compact', { modelId: 'anthropic:claude-x', apiKey: '' })
-  expect(received).toEqual([{ modelId: 'anthropic:claude-x', apiKey: '' }])
+  await prepareTurnInput(runtime, '/compact the parser bug', { modelId: 'anthropic:claude-x', apiKey: '' })
+  expect(received).toEqual([
+    { modelId: 'anthropic:claude-x', apiKey: '', force: true, focus: undefined },
+    { modelId: 'anthropic:claude-x', apiKey: '', force: true, focus: 'the parser bug' },
+  ])
 })
 
 test('/memory lists memories and forgets one by name', async () => {

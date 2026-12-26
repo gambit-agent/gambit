@@ -5,7 +5,10 @@ import { toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
+import { getCompactionThreshold, getModelContextLength } from '../lib/model-info'
 import { maxAgentSteps } from '../config'
+import { createStepCompactor, estimatePromptOverhead } from '../conversation/step-compaction'
+import { createSummarizer } from '../conversation/summarizer'
 import type { AgentDefinition } from './agent-types'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -87,6 +90,8 @@ export class AgentRunner {
     ]
       .filter(Boolean)
       .join('\n\n')
+
+    const overheadTokens = await estimatePromptOverhead(systemPrompt, mergedTools)
 
     const history: ConversationMessage[] = [
       {
@@ -176,6 +181,17 @@ export class AgentRunner {
         maxSteps: options.agentExecutionOptions?.maxSteps ?? maxAgentSteps,
         signal: options.signal,
         promptCacheKey: turnId,
+        compact: createStepCompactor({
+          getMaxTokens: async () => getCompactionThreshold(await getModelContextLength(options.modelId, options.apiKey)),
+          overheadTokens,
+          summarize: createSummarizer({
+            apiKey: options.apiKey,
+            modelId: options.modelId,
+            providerSlug: options.providerSlug,
+            signal: options.signal,
+          }),
+          onCompact: () => options.updateProgress('Compacting context'),
+        }),
         logMetadata: {
           agentId: options.definition.id,
           modelId: options.modelId,
