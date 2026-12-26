@@ -283,12 +283,13 @@ export async function prepareSteeringInput(
   runtime: Pick<AppRuntime, 'conversationStore' | 'taskRuntime' | 'hookManager'>,
   input: string,
 ): Promise<{ text: string; context?: string }> {
+  const prepared = await expandSteeringInput(runtime, input)
   const { blocked, context: notes } = await runtime.hookManager.announce('UserPromptSubmit', {
-    sessionID: runtime.conversationStore.conversationId, data: { prompt: input },
+    sessionID: runtime.conversationStore.conversationId,
+    data: promptHookData(prepared.text, prepared.context),
   })
   // The model hears that there was something, or it would wonder why it was interrupted.
   if (blocked) return { text: `[A message of the user was held back by a hook: ${blocked}]` }
-  const prepared = await expandSteeringInput(runtime, input)
   return { ...prepared, context: [prepared.context, formatHookContext(notes)].filter(Boolean).join('\n\n') || undefined }
 }
 
@@ -475,8 +476,13 @@ async function pushConversationMessage(
 /** Conversations whose SessionStart hooks have run, by runtime. */
 const startedSessions = new WeakMap<AppRuntime, string>()
 
+/** What a UserPromptSubmit hook is told: the message and any hidden text sent with it. */
+function promptHookData(prompt: string, hiddenContext?: string): Record<string, unknown> {
+  return hiddenContext?.trim() ? { prompt, hidden_context: hiddenContext } : { prompt }
+}
+
 /** Runs the hooks for a new message. Returns what they add to it, and throws when one holds it back. */
-async function runPromptHooks(runtime: AppRuntime, prompt: string, signal?: AbortSignal): Promise<string> {
+async function runPromptHooks(runtime: AppRuntime, prompt: string, hiddenContext: string | undefined, signal?: AbortSignal): Promise<string> {
   const { hookManager, conversationStore } = runtime
   const { conversationId, messages } = conversationStore.getSnapshot()
   const context: string[] = []
@@ -486,7 +492,7 @@ async function runPromptHooks(runtime: AppRuntime, prompt: string, signal?: Abor
     const source = messages.some(({ role }) => role !== 'system') ? 'resume' : lastSession ? 'clear' : 'startup'
     context.push(...(await hookManager.announce('SessionStart', { subject: source, sessionID: conversationId, data: { source }, signal })).context)
   }
-  const outcome = await hookManager.announce('UserPromptSubmit', { sessionID: conversationId, data: { prompt }, signal })
+  const outcome = await hookManager.announce('UserPromptSubmit', { sessionID: conversationId, data: promptHookData(prompt, hiddenContext), signal })
   if (outcome.blocked) {
     const message = `A hook held this message back: ${outcome.blocked}`
     conversationStore.setError(message)
@@ -532,7 +538,7 @@ export async function runPreparedTurn(
 
   let turn: ConversationTurnRecord | undefined
   try {
-    const hookContext = input.continuation ? '' : await runPromptHooks(runtime, input.prompt, options.signal)
+    const hookContext = input.continuation ? '' : await runPromptHooks(runtime, input.prompt, input.hiddenContext, options.signal)
 
     if (input.hiddenContext?.trim()) {
       // Hidden user-role message (not system): system messages are hoisted into

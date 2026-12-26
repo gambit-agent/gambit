@@ -122,11 +122,19 @@ Normal, `plan` for Plan, `acceptEdits` for Accept-edits and `bypassPermissions`
 for Auto-accept.
 
 Depending on the event there are also `tool_response`, `error`, `prompt`,
-`source`, `message` and `notification_type`, `last_assistant_message`,
-`stop_hook_active` and `background_tasks`, and for `TaskCompleted`
-`task_id`, `task_subject`, `task_description`, `teammate_name` and `team_name`. In an agent there are `agent_id` and
+`hidden_context`, `source`, `message` and `notification_type`,
+`last_assistant_message`, `stop_hook_active` and `background_tasks`, and for
+`TaskCompleted` `task_id`, `task_subject`, `task_description`,
+`teammate_name` and `team_name`. In an agent there are `agent_id` and
 `agent_type`. File tools have their path as `path` and as `file_path`.
 `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` are the project folder.
+
+With `UserPromptSubmit`, `hidden_context` is text sent to the model without
+being shown as the user's message: the instruction and mentioned files of
+`/team`, the skill content of `/skill`, or the note about agents a message
+mentions. It is absent when there is none. A message typed while Gambit works is
+checked as it will be sent, with mentioned files expanded and any hidden text
+in `hidden_context`.
 
 It answers with its exit code:
 

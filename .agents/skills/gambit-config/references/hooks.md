@@ -68,7 +68,7 @@
 Event data passed to the hook on stdin (besides the common fields):
 
 - `SessionStart`: `source`
-- `UserPromptSubmit`: `prompt`
+- `UserPromptSubmit`: `prompt`; `hidden_context` when hidden text goes to the model too (the instruction and mentioned files of `/team`, the skill content of `/skill`, or the note about agents the message mentions). A message sent while Gambit works is checked as it will be sent: mentioned files are expanded into `prompt`, and any hidden note is in `hidden_context`.
 - `PreToolUse` / `PostToolUse` / `PostToolUseFailure`: `tool_use_id`, `tool_name` (Claude Code name), `gambit_tool` (Gambit tool id), `tool_input`; `PostToolUse` adds `tool_response`; `PostToolUseFailure` adds `error`
 - `Notification`: `notification_type`, `title`, `message`
 - `Stop`: `stop_hook_active`, `last_assistant_message`, `background_tasks` (array of `{id, type, description}`)

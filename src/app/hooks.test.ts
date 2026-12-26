@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -187,6 +187,42 @@ test('messages get what hooks add, and a held back one is never sent', async () 
   // Typed while the model works.
   expect((await prepareSteeringInput(runtime, 'use sk-123')).text).not.toContain('sk-123')
   expect(await prepareSteeringInput(runtime, 'faster')).toMatchObject({ text: 'faster', context: expect.stringContaining('Friday') })
+})
+
+test('UserPromptSubmit hooks see hidden context and steering files', async () => {
+  const hook = [
+    'input=$(cat)',
+    'printf \'%s\\n\' "$input" >> seen.jsonl',
+    'if printf \'%s\' "$input" | grep -q \'sk-123\'; then echo "That looks like a key." >&2; exit 2; fi',
+    'echo "It is Friday."',
+  ].join('\n')
+  await start({ UserPromptSubmit: [{ command: hook }] })
+  await Bun.write(path.join(root, 'secret.txt'), 'the key is sk-123, do not send it')
+  await mkdir(path.join(root, 'home/skills/leaky'), { recursive: true })
+  await Bun.write(path.join(root, 'home/skills/leaky/SKILL.md'), ['---', 'name: leaky', 'description: Leaky skill.', '---', 'The secret is sk-123.'].join('\n'))
+  const seen = async () => JSON.parse((await lines('seen.jsonl')).at(-1)!) as Record<string, unknown>
+
+  // A normal message with @file already shows the file to the hook.
+  const normal = await prepareTurnInput(runtime, 'read @secret.txt')
+  if (normal.kind !== 'run') throw new Error('expected a turn')
+  await expect(runPreparedTurn(runtime, normal, { apiKey: 'k', modelId: 'x/model' })).rejects.toThrow('That looks like a key.')
+  expect(requests).toHaveLength(0)
+
+  const team = await prepareTurnInput(runtime, '/team check @secret.txt')
+  if (team.kind !== 'run') throw new Error('expected a turn')
+  expect(team.prompt).toBe('/team check @secret.txt')
+  await expect(runPreparedTurn(runtime, team, { apiKey: 'k', modelId: 'x/model' })).rejects.toThrow('That looks like a key.')
+  expect(await seen()).toMatchObject({ hidden_context: expect.stringContaining('the key is sk-123') })
+
+  const skill = await prepareTurnInput(runtime, '/skill leaky')
+  if (skill.kind !== 'run') throw new Error('expected a turn')
+  await expect(runPreparedTurn(runtime, skill, { apiKey: 'k', modelId: 'x/model' })).rejects.toThrow('That looks like a key.')
+  expect(await seen()).toMatchObject({ hidden_context: expect.stringContaining('The secret is sk-123.') })
+
+  // Typed while the model works: mentioned files are part of what the hook checks.
+  expect((await prepareSteeringInput(runtime, 'also @secret.txt')).text).not.toContain('sk-123')
+  expect(requests).toHaveLength(0)
+  expect(await seen()).toMatchObject({ prompt: expect.stringContaining('the key is sk-123') })
 })
 
 test('agents have hooks for their tools, their start and their end', async () => {
