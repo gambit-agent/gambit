@@ -376,6 +376,8 @@ function getToolActionVerb(toolName: string): string {
       return 'Explored'
     case 'glob':
     case 'grep':
+    case 'webFetch':
+    case 'webSearch':
       return 'Explored'
     case 'write':
     case 'edit':
@@ -426,6 +428,10 @@ function getExploredDetail(toolName: string, args: Record<string, unknown> | nul
       return `Matched ${asString(args?.pattern) ?? 'files'}`
     case 'grep':
       return `Searched ${asString(args?.pattern) ?? 'files'}`
+    case 'webFetch':
+      return `Read ${asString(args?.url) ?? 'web page'}`
+    case 'webSearch':
+      return `Searched the web for ${asString(args?.query) ?? 'something'}`
     case 'listTasks':
       return 'Listed tasks'
     case 'getTaskStatus':

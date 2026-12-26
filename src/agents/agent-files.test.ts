@@ -66,7 +66,7 @@ test('the name defaults to the file name, and everything else to what the caller
 
 test('a file never grants more than it says', () => {
   // Nothing recognised means no tools, not all of them.
-  expect(parse('tools: WebFetch').allowedToolIds).toEqual([])
+  expect(parse('tools: NotebookEdit').allowedToolIds).toEqual([])
   expect(parse('tools: []').allowedToolIds).toEqual([])
   // Limits Gambit cannot enforce drop the tool.
   expect(parse('tools: Read, Agent(worker)').allowedToolIds).toEqual(['read'])
@@ -89,9 +89,9 @@ test('command rules are kept, and background commands can be followed', () => {
 })
 
 test('settings without an effect are listed instead of being dropped silently', () => {
-  expect(parse('tools: Read, WebFetch\nmaxTurns: lots\nhooks:\n  Stop: []').notes).toEqual([
+  expect(parse('tools: Read, NotebookEdit\nmaxTurns: lots\nhooks:\n  Stop: []').notes).toEqual([
     '"hooks" is not supported and has no effect.',
-    'Tool "WebFetch" is not available to agents.',
+    'Tool "NotebookEdit" is not available to agents.',
     'maxTurns "lots" is not a positive whole number and was ignored.',
   ])
 })
@@ -145,8 +145,8 @@ test('the catalog stays within its budget and still names every agent', () => {
 })
 
 test('/agents shows limits and notes', () => {
-  const output = formatAgentList([parse('tools: Read, WebFetch\nmaxTurns: 3')])
+  const output = formatAgentList([parse('tools: Read, NotebookEdit\nmaxTurns: 3')])
   expect(output).toContain('- helper [project] - d')
   expect(output).toContain('tools: read | max turns: 3')
-  expect(output).toContain('Note: Tool "WebFetch" is not available to agents.')
+  expect(output).toContain('Note: Tool "NotebookEdit" is not available to agents.')
 })

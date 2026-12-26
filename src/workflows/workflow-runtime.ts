@@ -19,7 +19,7 @@ interface RuntimeState {
 }
 
 const WORKFLOW_TOOLS = new Set([
-  'read', 'glob', 'grep', 'edit', 'write', 'patchFile', 'bash',
+  'read', 'glob', 'grep', 'edit', 'write', 'patchFile', 'bash', 'webFetch', 'webSearch',
   'listTasks', 'getTaskStatus', 'readTaskOutput', 'waitForTasks',
 ])
 const MAX_TOOL_CALLS = 64

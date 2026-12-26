@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 
 import { reportWarning } from '../lib/diagnostics'
+import { getSite, matchesSite, parseSitePattern, parseWebUrl } from '../lib/web-url'
 import { getActiveWorkspaceRoot } from '../lib/workspace-scope'
 import { findProjectRoot, isSameProject } from '../memory/memory-paths'
 import { withFileLock } from '../session/file-lock'
@@ -64,9 +65,12 @@ export function explainInvalidRule(text: string): string | null {
   if (!text.trim() || (/[()]/.test(text) && argument === undefined)) return 'is not of the form Tool or Tool(limit)'
   if (argument === undefined || argument.trim() === '*') return null
   const { toolIds } = splitRule(text)
+  if (toolIds.includes('webFetch')) {
+    return parseSitePattern(argument) ? null : 'needs the name of a site in parentheses, such as docs.python.org or *.python.org'
+  }
   return toolIds.every((id) => id === 'bash' || FILE_TOOLS.has(id) || AGENT_TOOLS.has(id) || id === 'sendMessage')
     ? null
-    : 'has a limit in parentheses, which only commands, files and agents support'
+    : 'has a limit in parentheses, which only commands, files, agents and WebFetch support'
 }
 
 function splitRule(text: string): { toolIds: readonly string[]; argument?: string } {
@@ -95,6 +99,15 @@ function getCallPaths(toolId: string, input: Record<string, unknown>): string[] 
     return listPatchTargets(typeof input.patch === 'string' ? input.patch : '', typeof input.path === 'string' ? input.path : undefined)
   }
   return typeof input.path === 'string' && input.path.trim() ? [input.path.trim()] : ['.']
+}
+
+/** Null when the address is wrong, which keeps the call from loading anything. */
+function getCallUrl(input: Record<string, unknown>): URL | null {
+  try {
+    return parseWebUrl(String(input.url))
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -146,6 +159,10 @@ function matchesRule(text: string, action: RuleAction, toolId: string, input: Re
   }
   if (!ids.some((candidate) => toolRuleMatches({ toolIds }, candidate))) return false
   if (!argument) return true
+  if (id === 'webFetch') {
+    const url = getCallUrl(input)
+    return url !== null && matchesSite(argument, url, restricts)
+  }
   if (FILE_TOOLS.has(id)) {
     const paths = getCallPaths(id, input)
     const matches = (target: string) => matchesPath(argument, target)
@@ -200,6 +217,12 @@ export function suggestRule(toolId: string, input: unknown): string | null {
   }
   if (RULE_GROUPS.edit!.includes(id)) return 'Edit'
   if (AGENT_TOOLS.has(id)) return 'Agent'
+  if (id === 'webSearch') return 'WebSearch'
+  if (id === 'webFetch') {
+    const url = getCallUrl(args)
+    const site = url && getSite(url)
+    return site && parseSitePattern(site) ? `WebFetch(${site})` : null
+  }
   if (id === 'call-mcp-tool' && mcpId) return mcpId
   return id.startsWith('mcp__') || ['workflow', 'sendMessage', 'writeMemory'].includes(id) ? id : null
 }

@@ -131,6 +131,17 @@ export const workflowSchema = z.object({
     .describe('Optional rough token budget for workflow subagent outputs.'),
 })
 
+export const webFetchSchema = z.object({
+  url: z.string().trim().min(1).describe('Full address of the page, starting with https:// or http://.'),
+  offset: z.number().int().nonnegative().optional().describe('Character to start from, to read on in a long page.'),
+})
+
+export const webSearchSchema = z.object({
+  query: z.string().trim().min(1).max(400).describe('What to search for. Never include secrets or private data.'),
+  count: z.number().int().min(1).max(10).optional().describe('Number of results. Defaults to 5.'),
+  sites: z.array(z.string().trim().min(1)).max(10).optional().describe('Search only these sites, such as docs.python.org.'),
+})
+
 export const readTaskOutputSchema = z.object({
   taskId: z.string().describe('Task id to inspect.'),
   maxBytes: z

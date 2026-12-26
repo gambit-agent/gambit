@@ -65,7 +65,7 @@ export function promptBlocksToText(blocks: readonly ContentBlock[]): string {
 export function getToolKind(toolName: string): ToolKind {
   const toolId = canonicalToolId(toolName)
   if (toolId === 'read' || toolId === 'glob') return 'read'
-  if (toolId === 'grep') return 'search'
+  if (toolId === 'grep' || toolId === 'webSearch') return 'search'
   if (isFileMutationTool(toolId)) return 'edit'
   if (toolId === 'bash' || toolId === 'workflow') return 'execute'
   if (['spawnAgent', 'runAgents', 'sendMessage'].includes(toolName)) return 'think'

@@ -13,7 +13,7 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<BuiltInAgentName, AgentDefinition
   explorer: {
     id: 'explorer',
     role: 'explorer',
-    description: 'Read-only delegated agent for searching and summarizing workspace context.',
+    description: 'Read-only delegated agent for searching and summarizing the workspace and the web.',
     allowedToolIds: readOnlyAgentToolIds,
   },
   worker: {
@@ -27,6 +27,8 @@ export const DEFAULT_AGENT_DEFINITIONS: Record<BuiltInAgentName, AgentDefinition
       'edit',
       'write',
       'patchFile',
+      'webFetch',
+      'webSearch',
       'bash',
       'slashCommand',
       'readTaskOutput',
