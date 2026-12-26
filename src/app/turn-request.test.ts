@@ -1,0 +1,59 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
+import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
+import { clearProviderCredential, setProviderCredential } from '../lib/provider-credentials'
+import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
+import { bootstrapAppRuntime } from './bootstrap'
+import { prepareTurnInput, runPreparedTurn } from './turn-input'
+
+const originalRoot = workspaceRoot
+const originalFetch = globalThis.fetch
+let root = ''
+
+beforeEach(async () => {
+  root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'gambit-turn-request-')))
+  setUserGambitDirectoryForTesting(path.join(root, 'home'))
+})
+
+afterEach(async () => {
+  globalThis.fetch = originalFetch
+  clearProviderCredential('lmstudio')
+  setWorkspaceRootForTesting(originalRoot)
+  setUserGambitDirectoryForTesting(null)
+  await rm(root, { recursive: true, force: true })
+})
+
+test('a turn tells the model where it is and holds it to the command\'s allowed tools', async () => {
+  await mkdir(path.join(root, '.gambit', 'commands'), { recursive: true })
+  await writeFile(path.join(root, '.gambit', 'commands', 'look.md'), '---\ndescription: look\nallowed-tools: Read\n---\nLook around.')
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = []
+  globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)))
+    const choice = requests.length === 1
+      ? {
+          delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'write', arguments: '{"path":"x.txt","content":"x"}' } }] },
+          finish_reason: 'tool_calls',
+        }
+      : { delta: { content: 'ok' }, finish_reason: 'stop' }
+    const chunk = { id: 'x', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, ...choice }] }
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+  }) as unknown as typeof fetch
+
+  const runtime = await bootstrapAppRuntime({ rootPath: root })
+  runtime.permissionEngine.setMode('Auto-accept')
+  setProviderCredential('lmstudio', { apiKey: null, baseURL: 'http://localhost:1/v1' })
+  const input = await prepareTurnInput(runtime, '/look')
+  if (input.kind !== 'run') throw new Error('expected a turn')
+  await runPreparedTurn(runtime, input, { apiKey: '', modelId: 'lmstudio:m' })
+
+  const system = String(requests[0]?.messages[0]?.content)
+  expect(system).toContain(`Working directory: ${root}`)
+  expect(system).toContain("Today's date:")
+  expect(system).not.toContain('with_escalated_permissions')
+  expect(JSON.stringify(requests[1]?.messages.at(-1))).toContain('/look limits this turn to Read')
+  expect(await Bun.file(path.join(root, 'x.txt')).exists()).toBe(false)
+  expect(runtime.conversationStore.getSnapshot().contextOverheadTokens).toBeGreaterThan(5_000)
+})
