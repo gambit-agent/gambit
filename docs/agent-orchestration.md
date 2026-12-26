@@ -8,6 +8,8 @@ Explorers can read and search. The previous explorer policy included slash comma
 
 [Custom agents](../README.md#custom-agents) go through the same steps. Their files are parsed in [agent-files.ts](../src/agents/agent-files.ts), where a limit that cannot be enforced removes the tool rather than being ignored. Command rules such as `Bash(git diff:*)` also apply to anything the agent delegates. Model precedence is the workflow call's `model`, then the agent file, then the caller's model.
 
+With `--agent`, the [session agent](../src/agents/session-agent.ts) narrows the main conversation in the same way. The main conversation has tools that delegated agents never get, so an agent with a tool list does not receive them unless it names them. Delegated agents get the plain base prompt, not the session agent's instructions, and at most its tools.
+
 ## Running work concurrently
 
 | Mechanism | When to use it | How results arrive |

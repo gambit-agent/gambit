@@ -249,6 +249,7 @@ Flags:
 | `--append-system-prompt` | Append to the system prompt (repeatable). |
 | `--append-system-prompt-file` | Append the contents of a file (repeatable). |
 | `--permission-mode` | `Normal`, `Plan`, `Auto-accept` (default), or `acceptEdits`, which allows file edits and read-only commands. Calls that would ask are denied. |
+| `--agent` | Run as an [agent](#run-a-conversation-as-an-agent). Also works without `-p`. |
 | `--trust` | Load the project's plugins without having trusted the folder. |
 | `--mcp-config` | Path to an MCP config file. |
 | `-c` / `--continue` | Continue this project's last conversation. |
@@ -339,11 +340,22 @@ Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.ga
 | `skills` | Skills whose instructions it starts with. |
 | `isolation` | `worktree` gives it its own git worktree. |
 
+### Run a conversation as an agent
+
+`gambit --agent reviewer` runs the whole conversation as that agent, with its instructions, tools, model, effort, skills and turn limit. The footer shows its name. It works with `-p`, `-c` and `-r`, and with the built-in agents: `gambit --agent explorer` cannot change files or run commands.
+
+- Its limits also apply to agents it starts. Commands you type yourself with `!` are not limited.
+- An agent without a `tools` list gets every tool, including MCP ones. One with a list gets MCP tools only if the list names them, such as `mcp__github`.
+- `/model` still changes the model. `isolation` has no effect.
+- The choice is not saved with the conversation. Pass `--agent` again when you resume it.
+
+### Claude Code agents
+
 Claude Code's agent files work with these differences:
 
 - Its model names (`sonnet`, `claude-…`) use the current model.
 - `permissionMode: plan` gives the agent only read-only tools. Other modes have no effect.
-- `hooks`, `mcpServers`, `memory` and `background` have no effect, and MCP and web tools are not available to agents. `/agents` points these out.
+- `hooks`, `mcpServers`, `memory` and `background` have no effect. Web tools do not exist, and MCP tools are only available with `--agent`. `/agents` points these out.
 - Only `Bash` can be limited with parentheses. Another tool with a limit, such as `Read(src/**)`, is left out.
 
 ## Messaging agents
