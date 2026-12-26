@@ -174,9 +174,15 @@ export class Team {
     return completed
   }
 
-  /** Give a task back, for someone else to do. */
+  /** Give a task back, for someone else to do. Only its owner or the lead may. */
   release(id: string, by: string, reason: string): TeamTask {
-    const task = this.assertCanFinish(id, by)
+    const task = this.getTask(id)
+    if (task.status === 'completed') throw new Error(`Task ${task.id} is already completed.`)
+    if (by !== LEAD && task.owner !== by) {
+      throw new Error(task.owner
+        ? `"${task.owner}" is working on task ${task.id}, not you.`
+        : `Task ${task.id} is not yours to give back.`)
+    }
     const from = task.owner ?? by
     if (task.owner) this.refusals.set(task.id, new Set([...(this.refusals.get(task.id) ?? []), task.owner]))
     // Kept for the one who gave it back, nobody could ever do it.

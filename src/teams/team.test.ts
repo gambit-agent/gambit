@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { describeAssignment, describeTeam, Team } from './team'
+import { describeAssignment, describeTeam, LEAD, Team } from './team'
 
 const create = (...names: string[]) => new Team('t', names.map((name) => ({ name, role: 'worker', part: '' })))
 
@@ -55,6 +55,23 @@ test('a task given back goes to someone else, with the reason', () => {
   expect(describeTeam(team.getSnapshot())).toContain('Given back by b: it failed: no network')
   // The user or the lead can still insist.
   expect(team.claim('1', 'a').owner).toBe('a')
+})
+
+test('only the owner or the lead can give a task back', () => {
+  const team = create('a', 'b')
+  team.addTasks([{ title: 'Free' }, { title: 'Held', assignee: 'a' }])
+  // A free task is nobody's to give back.
+  expect(() => team.release('1', 'a', 'not mine')).toThrow('not yours to give back')
+  expect(team.getTask('1')).toMatchObject({ status: 'pending', notes: [] })
+  expect(team.getTask('1').owner).toBeUndefined()
+  // A claimed task belongs to its owner, not to another member.
+  team.claimNext('a')
+  expect(() => team.release('2', 'b', 'not mine')).toThrow('"a" is working on task 2, not you.')
+  team.release('2', 'a', 'needs a key')
+  expect(team.getTask('2').notes).toEqual(['a: needs a key'])
+  // The lead can always give one back.
+  team.release('1', LEAD, 'not needed')
+  expect(team.getTask('1').notes).toEqual(['lead: not needed'])
 })
 
 test('a member can complete a free task it could claim, but not one it could not', () => {
