@@ -1,9 +1,31 @@
 const hunkHeaderPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-/** Leftover apply_patch markers models put around a unified diff; nothing else is ignored. */
-const PATCH_MARKER_LINE = /^\s*\*\*\*\s+(?:Begin Patch|End Patch)\s*$/;
+/** Leftover apply_patch markers models put around a unified diff. */
+const PATCH_MARKER_LINE = /^\*\*\*\s+(?:Begin Patch|End Patch)\s*$/;
+const DIFF_HEADER_OR_HUNK = /^(?:diff --git |--- |\+\+\+ |@@ )/;
 
+/**
+ * Drop leftover apply_patch markers around a unified diff. Only lines that
+ * start with "***" in the first column and stand outside the diff count: before
+ * the first header or hunk, or after the last hunk. A context line reads
+ * " *** End Patch" and must stay.
+ */
 function withoutPatchMarkers(lines: string[]): string[] {
-  return lines.filter((line) => !PATCH_MARKER_LINE.test(line));
+  const firstDiff = lines.findIndex((line) => DIFF_HEADER_OR_HUNK.test(line));
+  if (firstDiff === -1) return lines;
+  const drop = new Set<number>();
+  for (let i = 0; i < firstDiff; i++) {
+    if (PATCH_MARKER_LINE.test(lines[i] ?? "")) drop.add(i);
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? "";
+    if (!line.trim()) continue;
+    if (PATCH_MARKER_LINE.test(line)) {
+      drop.add(i);
+      continue;
+    }
+    break;
+  }
+  return drop.size === 0 ? lines : lines.filter((_, index) => !drop.has(index));
 }
 
 /**

@@ -132,6 +132,50 @@ test("patch tool accepts leftover Begin/End Patch markers around a unified diff"
   expect(await Bun.file(absolutePath).text()).toBe("new\n");
 });
 
+test("patch tool keeps a context line that looks like a patch marker", async () => {
+  const relativePath = "marker-context.txt";
+  const absolutePath = path.join(workspaceDir, relativePath);
+  await writeFile(absolutePath, "intro\n*** End Patch\nold\n");
+
+  const diff = [
+    `diff --git a/${relativePath} b/${relativePath}`,
+    `--- a/${relativePath}`,
+    `+++ b/${relativePath}`,
+    "@@ -1,3 +1,3 @@",
+    " intro",
+    " *** End Patch",
+    "-old",
+    "+new",
+  ].join("\n");
+
+  const result = await patchTool({ path: relativePath, patch: diff });
+
+  expect(result).toContain(`Updated ${relativePath} via patch.`);
+  expect(await Bun.file(absolutePath).text()).toBe("intro\n*** End Patch\nnew\n");
+});
+
+test("a context line that looks like an apply_patch file operation is not refused", async () => {
+  const relativePath = "update-context.txt";
+  const absolutePath = path.join(workspaceDir, relativePath);
+  await writeFile(absolutePath, "intro\n*** Update File: x\nold\n");
+
+  const diff = [
+    `diff --git a/${relativePath} b/${relativePath}`,
+    `--- a/${relativePath}`,
+    `+++ b/${relativePath}`,
+    "@@ -1,3 +1,3 @@",
+    " intro",
+    " *** Update File: x",
+    "-old",
+    "+new",
+  ].join("\n");
+
+  const result = await patchTool({ path: relativePath, patch: diff });
+
+  expect(result).toContain(`Updated ${relativePath} via patch.`);
+  expect(await Bun.file(absolutePath).text()).toBe("intro\n*** Update File: x\nnew\n");
+});
+
 test("patch tool still refuses broken lines and real apply_patch file operations", async () => {
   const relativePath = "broken.txt";
   const absolutePath = path.join(workspaceDir, relativePath);
