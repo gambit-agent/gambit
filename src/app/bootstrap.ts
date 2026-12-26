@@ -12,6 +12,7 @@ import { AgentRunner } from '../agents/agent-runner'
 import { agentToolIds } from '../agents/agent-tool-policy'
 import { MemoryStore } from '../memory/memory-store'
 import { PermissionEngine, type PermissionRequestHandler } from '../permissions/permission-engine'
+import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace-trust'
 import { QuestionEngine } from '../questions/question-engine'
 import { HookManager } from '../hooks/plugin-hooks'
 import { loadSystemPrompt } from '../lib/prompt'
@@ -79,6 +80,8 @@ export interface AppRuntime
     ToolRuntimeServices,
     BackgroundTaskRuntimeServices {
   showThinking: boolean
+  /** Whether the user trusted this folder; see `workspace-trust.ts`. */
+  workspaceTrusted: boolean
 }
 
 export interface BootstrapAppRuntimeOptions {
@@ -86,6 +89,8 @@ export interface BootstrapAppRuntimeOptions {
   rootPath?: string
   permissionRequestHandler?: PermissionRequestHandler
   disabledToolIds?: readonly string[]
+  /** Trust the workspace for this run only, without remembering it. */
+  trustWorkspace?: boolean
 }
 
 function buildSystemMessage(content: string): ConversationMessage {
@@ -115,10 +120,15 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     setWorkspaceRoot(options.rootPath)
   }
   const runtimeRoot = workspaceRoot
-  try {
-    await migrateProjectGambitData(runtimeRoot)
-  } catch {
-    // Migration is best-effort; never block startup.
+  const workspaceTrusted = options.trustWorkspace === true || await isWorkspaceTrusted(runtimeRoot)
+  if (workspaceTrusted) {
+    // Migration moves project files (memories, plans) into the user directory,
+    // where they would apply to every project.
+    try {
+      await migrateProjectGambitData(runtimeRoot)
+    } catch {
+      // Migration is best-effort; never block startup.
+    }
   }
   const baseSystemPrompt = await loadSystemPrompt()
   const systemMessage = buildSystemMessage(baseSystemPrompt)
@@ -135,11 +145,20 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   const taskRuntime = new TaskRuntime()
   const hookManager = await HookManager.load({
     root: runtimeRoot,
+    includeProjectPlugins: workspaceTrusted,
     // A plugin may be the user's guard rail (e.g. blocking reads of .env), so
     // running without it must never be silent.
     onPluginError: ({ filePath, error }) =>
       reportWarning(`Plugin ${filePath} failed to load and its hooks are NOT active: ${error}`),
   })
+  if (!workspaceTrusted) {
+    const skipped = await listProjectPlugins(runtimeRoot)
+    if (skipped.length > 0) {
+      reportWarning(
+        `${skipped.length} project plugin(s) are NOT active because ${runtimeRoot} is not trusted. Open it in the interactive Gambit to trust it, or pass --trust with -p.`,
+      )
+    }
+  }
   const shellTaskRunner = new ShellTaskRunner(taskRuntime)
   const agentRunner = new AgentRunner()
 
@@ -225,6 +244,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
 
   return {
     showThinking: userConfig?.showThinking ?? false,
+    workspaceTrusted,
     baseSystemPrompt,
     systemMessage,
     conversationStore,

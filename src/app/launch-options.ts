@@ -18,6 +18,8 @@ export interface HeadlessLaunchOptions {
   permissionMode?: HeadlessPermissionMode
   mcpConfigPath?: string
   images?: string[]
+  /** Trust the folder for this run, so its plugins load. */
+  trustWorkspace?: boolean
 }
 
 export interface LaunchOptions {
@@ -77,6 +79,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
   let permissionMode: HeadlessPermissionMode | undefined
   let mcpConfigPath: string | undefined
   const images: string[] = []
+  let trustWorkspace = false
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -123,6 +126,11 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
         outputFormat = next.value as OutputFormat
         index += next.consumed
       }
+      continue
+    }
+
+    if (arg === '--trust') {
+      trustWorkspace = true
       continue
     }
 
@@ -220,6 +228,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
           permissionMode,
           mcpConfigPath,
           images: images.length > 0 ? images : undefined,
+          ...(trustWorkspace ? { trustWorkspace } : {}),
         }
       : undefined
 

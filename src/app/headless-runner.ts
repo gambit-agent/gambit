@@ -132,6 +132,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   const deferInit = options.sessionMode === 'continue' || options.sessionMode === 'resume-id'
   const runtime = await bootstrapAppRuntime({
     deferConversationInitialization: deferInit,
+    trustWorkspace: headless.trustWorkspace,
     // Nobody can answer a question here; the turn would wait forever.
     disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
   })
