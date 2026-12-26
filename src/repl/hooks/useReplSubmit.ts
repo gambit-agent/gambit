@@ -2,7 +2,7 @@ import { useCallback } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 
 import type { AppRuntime } from '../../app/bootstrap'
-import {
+import { AGENT_REPORT_TURN,
   prepareTurnInput,
   runPreparedTurn,
   type PreparedRunInput,
@@ -121,8 +121,16 @@ export function useReplSubmit({
   return useCallback(
     async (
       value: string,
-      { signal, attachments }: { signal: AbortSignal; attachments: ImageAttachment[] },
+      { signal, attachments, continuation }: {
+        signal: AbortSignal
+        attachments: ImageAttachment[]
+        continuation?: boolean
+      },
     ) => {
+      if (continuation) {
+        await runTurn(AGENT_REPORT_TURN, signal, [])
+        return
+      }
       const routed = routeInput(value)
 
       // Commands this screen owns; everything else is shared with the other

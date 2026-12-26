@@ -49,6 +49,7 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   skill: 'activateSkill',
   spawnagent: 'spawnAgent',
   runagents: 'runAgents',
+  sendmessage: 'sendMessage',
   waitfortasks: 'waitForTasks',
   workflow: 'workflow',
   slashcommand: 'slashCommand',

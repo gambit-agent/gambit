@@ -9,10 +9,16 @@ import type { PermissionMode } from '../permissions/permission-rules'
 import { readModelSelection } from '../session/model-selection'
 import { cleanupAllMCPClients } from '../tools/mcp'
 import { resolveToolName } from '../tools/tool-aliases'
-import { bootstrapAppRuntime } from './bootstrap'
+import { type AppRuntime, bootstrapAppRuntime } from './bootstrap'
 import type { HeadlessLaunchOptions, HeadlessPermissionMode, LaunchMode, OutputFormat } from './launch-options'
 import type { StreamEvent } from './stream-events'
-import { INTERACTIVE_ONLY_TOOL_IDS, prepareTurnInput, runPreparedTurn, type PreparedTurnInput } from './turn-input'
+import {
+  AGENT_REPORT_TURN,
+  INTERACTIVE_ONLY_TOOL_IDS,
+  prepareTurnInput,
+  runPreparedTurn,
+  type PreparedTurnInput,
+} from './turn-input'
 
 export function mapPermissionMode(mode: HeadlessPermissionMode): PermissionMode {
   if (mode === 'acceptEdits') return 'Accept-edits'
@@ -49,6 +55,25 @@ export function resolveHeadlessTurnOutcome(
     return { finalAssistant, errorMessage: 'interrupted', exitCode: 130 }
   }
   return { finalAssistant, exitCode: 0 }
+}
+
+/** Wait for the background agents of this conversation. True when the model has reports to read. */
+async function waitForAgentReports(
+  runtime: AppRuntime,
+  signal: AbortSignal,
+  notify: (message: string) => void,
+): Promise<boolean> {
+  const { agentTaskRunner, agentReports, conversationStore } = runtime
+  const sessionId = conversationStore.conversationId
+  const running = agentTaskRunner.countDetached(sessionId)
+  if (running > 0) {
+    notify(`\n[waiting for ${running} background agent${running === 1 ? '' : 's'}]\n`)
+    await Promise.race([
+      agentTaskRunner.waitForDetached(sessionId),
+      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true })),
+    ])
+  }
+  return !signal.aborted && agentReports.getSnapshot().pending.length > 0
 }
 
 export async function runHeadless(options: RunHeadlessOptions): Promise<number> {
@@ -142,6 +167,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   const providerSlug = selection?.providerSlug ?? null
 
   let exitCode = 0
+  let turns = 1
   let finalAssistant = ''
   let errorMessage: string | undefined
   let prepared: PreparedTurnInput
@@ -286,8 +312,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
 
   try {
     if (prepared.kind === 'run') {
-      const turn = await runPreparedTurn(runtime, prepared, {
-        attachments: imageAttachments,
+      const turnOptions = {
         apiKey,
         modelId: modelId!,
         reasoningEffort,
@@ -297,9 +322,17 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
         disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
         systemPromptOverride: headless.systemPromptOverride,
         appendSystemPrompt: appendSystemPrompt || undefined,
-      })
+      }
+      let turn = await runPreparedTurn(runtime, prepared, { ...turnOptions, attachments: imageAttachments })
+      // Exiting would end background agents, so let them finish and the model
+      // act on what they report.
+      while (!turn.interrupted && await waitForAgentReports(runtime, controller.signal, (message) => stderr.write(message))) {
+        if (format === 'text') stdout.write('\n')
+        turns += 1
+        turn = await runPreparedTurn(runtime, AGENT_REPORT_TURN, turnOptions)
+      }
 
-      const outcome = resolveHeadlessTurnOutcome(turn)
+      const outcome = resolveHeadlessTurnOutcome(controller.signal.aborted ? { ...turn, interrupted: true } : turn)
       finalAssistant = outcome.finalAssistant
       errorMessage = outcome.errorMessage
       exitCode = outcome.exitCode
@@ -340,7 +373,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
         is_error: Boolean(errorMessage),
         ...(errorMessage ? { error: errorMessage } : {}),
         duration_ms: durationMs,
-        num_turns: 1,
+        num_turns: turns,
         model: modelId ?? '',
       })
     } else if (format === 'json') {
@@ -351,7 +384,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
         is_error: Boolean(errorMessage),
         ...(errorMessage ? { error: errorMessage } : {}),
         duration_ms: durationMs,
-        num_turns: 1,
+        num_turns: turns,
         model: modelId ?? '',
       })
     } else if (errorMessage) {

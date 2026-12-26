@@ -1,5 +1,6 @@
 import type { ReasoningEffort } from '../lib/model'
 import type { AgentToolId } from './agent-tool-policy'
+import type { AgentWorktree } from './agent-worktree'
 
 export const BUILT_IN_AGENT_NAMES = ['default', 'explorer', 'worker'] as const
 
@@ -42,5 +43,10 @@ export interface AgentRunRecord {
   transcriptPath: string
   outputPath: string
   error?: string
+  /** Model it ran on. A resumed agent stays on it. */
+  modelId?: string
+  isolation?: 'worktree'
+  /** Kept worktree that still holds its changes. */
+  worktree?: AgentWorktree
   metadata?: Record<string, unknown>
 }

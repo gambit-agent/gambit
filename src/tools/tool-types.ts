@@ -43,6 +43,8 @@ export interface ToolExecutionContext {
     toolIds?: readonly string[]
     /** Set when the agent works outside the main workspace, in a git worktree. */
     workspaceRoot?: string
+    /** Task of the agent making the calls. Absent for the main conversation. */
+    agentTaskId?: string
     /** The delegating agent's restriction, which its children inherit. */
     toolRestriction?: ToolRestriction
   }

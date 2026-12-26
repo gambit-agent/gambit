@@ -68,7 +68,7 @@ export function getToolKind(toolName: string): ToolKind {
   if (toolId === 'grep') return 'search'
   if (isFileMutationTool(toolId)) return 'edit'
   if (toolId === 'bash' || toolId === 'workflow') return 'execute'
-  if (['spawnAgent', 'runAgents'].includes(toolName)) return 'think'
+  if (['spawnAgent', 'runAgents', 'sendMessage'].includes(toolName)) return 'think'
   if (toolName.toLowerCase().includes('fetch')) return 'fetch'
   if (toolName === 'enterPlanMode' || toolName === 'exitPlanMode') return 'switch_mode'
   return 'other'

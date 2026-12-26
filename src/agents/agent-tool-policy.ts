@@ -15,6 +15,7 @@ export const agentToolIds = [
   'cancelTask',
   'spawnAgent',
   'runAgents',
+  'sendMessage',
   'workflow',
   'writeMemory',
   'activateSkill',

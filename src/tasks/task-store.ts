@@ -271,6 +271,24 @@ export function updateTasks(
   })
 }
 
+/**
+ * Put a finished task back to work. Null when it is missing or not finished,
+ * so of two processes resuming the same task only one succeeds.
+ */
+export function reopenTask(id: string, patch: UpdateTaskInput): Promise<TaskRecord | null> {
+  const storePath = getTaskStorePath(workspaceRoot)
+  return mutateStore(storePath, async () => {
+    const tasks = await readTaskRecords(storePath)
+    const index = tasks.findIndex((task) => task.id === id)
+    const current = tasks[index]
+    if (!current || current.status === 'pending' || current.status === 'running') return null
+    const next = applyTaskPatch(current, { ...patch, status: 'running', finishedAt: null, error: null })
+    tasks[index] = next
+    await writeTaskRecords(tasks, storePath)
+    return next
+  })
+}
+
 function applyTaskPatch(current: TaskRecord, patch: UpdateTaskInput): TaskRecord {
   return {
     ...current,

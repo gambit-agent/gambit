@@ -1,0 +1,32 @@
+/**
+ * Messages for an agent that is still working. It reads them between steps.
+ *
+ * Closing is atomic with finding the mailbox empty: a message is either read
+ * by the agent or refused, never accepted and then lost because the agent was
+ * just finishing.
+ */
+export class AgentMailbox {
+  private messages: string[] = []
+  private open = true
+
+  /** False when the agent no longer reads messages. */
+  post(message: string): boolean {
+    if (this.open) this.messages.push(message)
+    return this.open
+  }
+
+  take(): string[] {
+    return this.messages.splice(0)
+  }
+
+  /** Take what is left, or close when there is nothing. */
+  takeOrClose(): string[] {
+    const messages = this.take()
+    if (messages.length === 0) this.open = false
+    return messages
+  }
+
+  close(): void {
+    this.open = false
+  }
+}

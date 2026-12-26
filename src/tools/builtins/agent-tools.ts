@@ -2,7 +2,7 @@ import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '..
 import { maxDelegationDepth as defaultMaxDelegationDepth } from '../../config'
 import { describeCustomAgents } from '../../agents/agent-definitions'
 import type { CustomAgentDefinition } from '../../agents/agent-files'
-import { createRunAgentsSchema, createSpawnAgentSchema } from './schemas'
+import { createRunAgentsSchema, createSpawnAgentSchema, sendMessageSchema } from './schemas'
 import {
   formatAgentBatchResult,
   summarizeBuiltInToolCompletion,
@@ -44,7 +44,7 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
     id: 'runAgents',
     displayName: 'Run Agents',
     description:
-      withCatalog('Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, collect task IDs using waitForTasks and readTaskOutput.'),
+      withCatalog('Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, their results are reported to you when they finish; use waitForTasks only when you cannot continue without them.'),
     inputSchema: runAgentsSchema,
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
@@ -75,7 +75,7 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
     id: 'spawnAgent',
     displayName: 'Spawn Agent',
     description:
-      withCatalog('Spawn one delegated agent task. Use for substantial independent work; background true returns a task_id, otherwise this waits and includes output. Prefer runAgents for several parallel agents and workflow for structured orchestration.'),
+      withCatalog('Spawn one delegated agent task. Use for substantial independent work; background true returns a task_id and reports the result to you when the agent finishes, otherwise this waits and includes output. Continue an agent later with sendMessage. Prefer runAgents for several parallel agents and workflow for structured orchestration.'),
     inputSchema: spawnAgentSchema,
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
@@ -93,7 +93,7 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
       })
 
       if (!result.output) {
-        return `Spawned ${role} agent task ${result.task.id}.`
+        return `Spawned ${role} agent task ${result.task.id}.${background ? ' Its result will be reported to you when it finishes.' : ''}`
       }
 
       return `Spawned ${role} agent task ${result.task.id}.\n\n${result.output}`
@@ -104,5 +104,36 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
     }),
   }
 
-  return [runAgentsTool, spawnAgentTool]
+  const sendMessageTool: ToolDefinition<typeof sendMessageSchema, string> = {
+    id: 'sendMessage',
+    displayName: 'Send Message',
+    description:
+      'Send a message to an agent you started. A working agent reads it before its next step, so use this to correct or add to its task. A finished, failed or cancelled agent continues with everything it already knows, which is cheaper than explaining the task to a new one.',
+    inputSchema: sendMessageSchema,
+    requiredCapabilities: ['agents'],
+    summarize: (result, context) =>
+      summarizeBuiltInToolCompletion('sendMessage', context.input, result, context.artifactPath),
+    execute: async ({ taskId, message, background }, context) => {
+      const { runner, shared } = delegationContext(context)
+      const result = await runner.message({
+        ...shared,
+        taskId,
+        message,
+        background: background ?? false,
+        signal: context.signal,
+      })
+      if (result.delivered) {
+        return `Message delivered to agent task ${taskId}, which is still working. Its result will take the message into account.`
+      }
+      return result.output
+        ? `Agent task ${taskId} replied:\n\n${result.output}`
+        : `Agent task ${taskId} is ${background ? 'working on it. Its result will be reported to you' : 'done, without a reply'}.`
+    },
+    getPermissionRequest: ({ taskId, message }) => ({
+      subject: `Message agent ${taskId.slice(0, 8)}: ${message.slice(0, 200)}`,
+      metadata: { taskId, message },
+    }),
+  }
+
+  return [runAgentsTool, spawnAgentTool, sendMessageTool]
 }

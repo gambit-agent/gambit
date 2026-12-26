@@ -23,7 +23,7 @@ export function getSessionRuns(messages: readonly ConversationMessage[], isRunni
     const { metadata } = message
     if (message.role === 'system') {
       // A runtime notice inside a run's slice means that run's turn failed.
-      if (current && metadata?.runtimeNotice) current.failed = true
+      if (current && metadata?.runtimeNotice && metadata.agentReport !== 'completed') current.failed = true
       continue
     }
     if (message.hidden || metadata?.memoryContext || metadata?.compactionSummary) {

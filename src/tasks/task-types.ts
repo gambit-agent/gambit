@@ -51,5 +51,6 @@ export interface UpdateTaskInput {
   outputPath?: string | null
   transcriptPath?: string | null
   error?: string | null
+  owner?: ProcessOwner
   metadata?: Record<string, unknown> | null
 }

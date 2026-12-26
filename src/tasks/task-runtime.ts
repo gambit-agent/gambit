@@ -3,7 +3,7 @@ import { createObservableStore } from '../lib/observable-store'
 import { currentProcessOwner } from '../lib/process-owner'
 
 import { getTaskStorePath } from '../session/session-paths'
-import { createTask, getTask, listTasks, reconcileInterruptedTasks, removeTask, updateTasks } from './task-store'
+import { createTask, getTask, listTasks, reconcileInterruptedTasks, removeTask, reopenTask, updateTasks } from './task-store'
 import type { CreateTaskInput, TaskRecord, TaskStatus, UpdateTaskInput } from './task-types'
 
 export interface TaskRuntimeSnapshot {
@@ -23,6 +23,8 @@ interface PendingUpdates {
 export class TaskRuntime {
   private readonly store = createObservableStore<TaskRuntimeSnapshot>({ tasks: [] })
   private readonly controllers = new Map<string, AbortController>()
+  /** How many callers are waiting for each task. */
+  private readonly waiters = new Map<string, number>()
   private pending: PendingUpdates | null = null
 
   async initialize(): Promise<void> {
@@ -50,6 +52,24 @@ export class TaskRuntime {
     const task = await createTask({ ...input, owner: currentProcessOwner })
     this.publish([task, ...this.getSnapshot().tasks.filter(item => item.id !== task.id)])
     return task
+  }
+
+  /** Resume a finished task in this process; see {@link reopenTask}. */
+  async reopenTask(id: string, patch: UpdateTaskInput): Promise<TaskRecord | null> {
+    const task = await reopenTask(id, { ...patch, owner: currentProcessOwner })
+    if (task) this.publish([task, ...this.getSnapshot().tasks.filter(item => item.id !== id)])
+    return task
+  }
+
+  /** Whether someone is waiting for this task and will see it finish. */
+  isAwaited(id: string): boolean {
+    return this.waiters.has(id)
+  }
+
+  private addWaiter(id: string, change: 1 | -1): void {
+    const count = (this.waiters.get(id) ?? 0) + change
+    if (count > 0) this.waiters.set(id, count)
+    else this.waiters.delete(id)
   }
 
   async updateTask(id: string, patch: UpdateTaskInput): Promise<TaskRecord | null> {
@@ -146,6 +166,7 @@ export class TaskRuntime {
       }, options.timeoutMs)
     }
 
+    for (const id of uniqueIds) this.addWaiter(id, 1)
     try {
       enqueueIfChanged()
       while (true) {
@@ -176,6 +197,7 @@ export class TaskRuntime {
         }
       }
     } finally {
+      for (const id of uniqueIds) this.addWaiter(id, -1)
       unsubscribe()
       options.signal?.removeEventListener('abort', abort)
       if (timeout) {

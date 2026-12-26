@@ -1,6 +1,6 @@
 import { buildSwarmBatch } from '../agents/swarm'
 import { generateId } from '../lib/id'
-import { toCoreMessages } from '../lib/messages'
+import { formatRuntimeNotice, toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
@@ -23,6 +23,7 @@ import {
   finalizeInFlightToolMessages as finalizeStoreInFlightToolMessages,
   persistExecutedToolMessages as persistStoreExecutedToolMessages,
 } from './turn-finalization'
+import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
 import { buildGoalSystemPrompt, isGoalMessage } from './goal'
@@ -63,6 +64,8 @@ export interface ConversationRunnerDependencies {
    * interactive REPL, which disables steering without changing the turn.
    */
   steering?: SteeringBridge
+  /** Results of background agents that arrive while a turn runs. */
+  agentReports?: AgentReports
 }
 
 export interface RunConversationTurnOptions {
@@ -333,6 +336,8 @@ export class ConversationRunner {
           ...call, result, status: 'completed', content: formatToolEvent({ ...call, status: 'completed', result }),
         })
       }
+      // Everything reported so far is in the history sent below.
+      this.dependencies.agentReports?.startTurn()
       const result = await streamRunner.run({
         streamId: turn.id,
         model: selectModel(options.modelId, modelSettings),
@@ -363,6 +368,7 @@ export class ConversationRunner {
           summarize: this.createSummarizer({ ...options, signal: options.signal }),
           describeState: this.dependencies.describeSessionState,
         }),
+        inbox: () => (this.dependencies.agentReports?.take() ?? []).map(formatRuntimeNotice),
         steering: this.dependencies.steering
           ? {
               pull: () => this.dependencies.steering!.pull(),
@@ -461,6 +467,7 @@ export class ConversationRunner {
         // success. In-flight tools are marked cancelled so replaying the
         // transcript produces honest tool results.
         turn.interrupted = true
+        this.dependencies.agentReports?.pause()
         this.cancelInFlightToolMessages(initialMessageCount)
       } else {
         const truncationNote = this.buildTruncationNote(result.finishReason, result.stepCount)
@@ -478,6 +485,7 @@ export class ConversationRunner {
       this.dependencies.store.setStatus('idle')
       return turn
     } catch (error) {
+      this.dependencies.agentReports?.pause()
       // Tools that already executed had real side effects: persist their
       // messages so the on-disk transcript matches what actually happened,
       // even though the assistant segments of the failed turn are dropped.
