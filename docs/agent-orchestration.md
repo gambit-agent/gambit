@@ -37,6 +37,10 @@ A background result goes to the agent that started the work if that agent is sti
 
 A turn reads new messages between steps, so a tool that waits for something would hold them up. Tools that can wait long (`bash`, `workflow`, `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`) take `onInterrupt` from the tool context, which comes from an [InterruptSource](../src/lib/interrupts.ts). When a message arrives, the wait ends and the work is detached: it no longer follows the turn's abort signal, and it is reported when it ends. A new tool that can wait long should do the same.
 
+A message also ends a step in which the model has only been thinking: the [stream runner](../src/lib/streaming/model-stream-runner.ts) drops it and starts again from the same context plus the message. Once text or a tool call has begun, the step is finished. A message the turn cannot take, such as a command, does not drop a thought.
+
+The user can write to an agent from its view. The message goes to its mailbox like any other, or resumes it with the prompt and limits a turn would give it. Its report quotes the user's messages, so that the conversation that started it understands the result.
+
 - In the main conversation the source is the [steering bridge](../src/conversation/steering.ts), told by the user's queued messages.
 - In an agent it is the agent's mailbox. Only `sendMessage` interrupts; reports from work the agent started wait until it looks.
 
