@@ -66,6 +66,8 @@ Gambit exposes three ACP session configuration options:
 - **Reasoning effort** (`category: thought_level`) — Default or a supported Gambit
   reasoning level.
 
+Project plugins load only in folders you have trusted in the interactive Gambit.
+
 The model catalog is returned immediately with known models, then refreshed after
 live provider discovery. `/model` reports the current model, and
 `/model <model-id>` changes it without sending the command to the language model.

@@ -126,7 +126,7 @@ bun run src/index.tsx       # dev UI with hot-reload
 
 ```bash
 gambit                       # new conversation
-gambit -c                    # continue the last conversation
+gambit -c                    # continue this project's last conversation
 gambit -r                    # pick a conversation to resume
 gambit -r <conversation-id>  # resume a specific conversation
 ```
@@ -142,6 +142,16 @@ Inside the REPL, built-in commands drive the shell itself:
 
 Slash commands (`/name [args]`) are loaded from markdown files in `~/.gambit/commands/` (user scope) and `./.gambit/commands/` (project scope). They support frontmatter for `description`, `allowed-tools`, `model`, and `disable-model-invocation`. Built-ins include `/model`, `/resume`, `/clear`, `/mcp`, `/goal <goal>`, and `/workflow <task>`; `/goal <goal>` starts a Codex-style autonomous run immediately, `/goal set <goal>` stores without running, `/goal run` resumes the stored goal, and `/goal clear` removes it. `/workflow <task>` asks Gambit to create and run a dynamic multi-agent workflow for the task. `/workflow edit <change>` revises and reruns the most recent workflow script, `/workflow clear` removes completed workflow result messages from the conversation, and `/workflow stop` shows the abort shortcut. Active workflows run inside the current generation; press `Ctrl+C` to stop the active workflow/model run.
 
+A command's `allowed-tools` limits the turn it starts to those tools, including anything it delegates. Gambit and Claude Code tool names both work, and `Bash(git add:*)` allows one command starting with `git add`, without pipes, redirects or chaining.
+
+### Trusted folders
+
+The first time you open a repository, Gambit asks whether you trust it. Until you do, its plugins are not loaded and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to load the plugins of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
+
+### Long conversations
+
+When a conversation nears the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
+
 ### Providers
 
 Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), or **Z.AI Coding Plan**. API-key providers ask for a key, LM Studio accepts a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-4`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-4o` or `chatgpt:gpt-5.5`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, or `LMSTUDIO_BASE_URL`.
@@ -150,7 +160,7 @@ Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **
 
 Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks, select a session row, and press **Enter** to open its full transcript. The Activity list includes goal runs, swarm runs, and every agent in the current session; reopening it from a zoomed view adds Main at the top, so **Ctrl+B** switches to another target and **Esc** returns to Main without interrupting anything.
 
-For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
+For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Set `isolation: "worktree"` on an agent to give it its own git worktree, created from the last commit, so parallel edits cannot collide; its result says how to review the changes and bring them over. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
 
 Workflow scripts can filter results and feed one tool into another without an intermediate model round trip. For example, the model can pass this script to `workflow`.
 
@@ -169,7 +179,7 @@ Dynamic workflows are useful for decomposable work such as fan-out research, adv
 
 Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.gambit/skills/` (and the cross-client `.agents/skills/` convention at both scopes). See [Agent Skills](#agent-skills) below.
 
-Plugins are loaded from `./.gambit/plugins/`, `./.opencode/plugins/`, and `~/.gambit/plugins/`. A plugin exports a function returning hooks such as `tool.execute.before`, `tool.execute.after`, `command.execute.before`, `command.execute.after`, and `event`.
+Plugins are loaded from `~/.gambit/plugins/` and, in a [trusted folder](#trusted-folders), from `./.gambit/plugins/` and `./.opencode/plugins/`. A plugin exports a function returning hooks such as `tool.execute.before`, `tool.execute.after`, `command.execute.before`, `command.execute.after`, and `event`.
 
 | Hook | Runs | Can change |
 |---|---|---|
@@ -238,9 +248,10 @@ Flags:
 | `--system-prompt` | Replace the system prompt. |
 | `--append-system-prompt` | Append to the system prompt (repeatable). |
 | `--append-system-prompt-file` | Append the contents of a file (repeatable). |
-| `--permission-mode` | `Normal`, `plan`, `Auto-accept`, `acceptEdits`. |
+| `--permission-mode` | `Normal`, `Plan`, `Auto-accept` (default), or `acceptEdits`, which allows file edits and read-only commands. Calls that would ask are denied. |
+| `--trust` | Load the project's plugins without having trusted the folder. |
 | `--mcp-config` | Path to an MCP config file. |
-| `-c` / `--continue` | Continue the last conversation. |
+| `-c` / `--continue` | Continue this project's last conversation. |
 | `-r` / `--resume [id]` | Resume a conversation by id, or open the picker. |
 
 ### Agent Client Protocol (ACP)
@@ -330,7 +341,7 @@ Use pdfplumber for text extraction. For scanned documents, fall back to pdf2imag
 See `references/pdf-spec-summary.md` and `scripts/extract.py`.
 ```
 
-Supported frontmatter fields: `name` (required, must match the directory), `description` (required, ≤1024 chars), `license`, `compatibility`, `allowed-tools`. Skills missing a description are skipped and a warning is logged.
+Supported frontmatter fields: `name` (required, must match the directory), `description` (required, ≤1024 chars), `license`, `compatibility`, `allowed-tools` (limits the rest of the turn to those tools). Skills missing a description are skipped and a warning is logged.
 
 ### Configuration
 

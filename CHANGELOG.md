@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Gambit asks whether you trust a repository the first time you open it. `--trust` does the same for one `-p` run.
+- Agents started with `isolation: "worktree"` get their own git worktree. In workflows the option existed but did nothing.
+- `/compact <focus>`, and `compactionModel` in `config.json` to choose the model that writes summaries.
+- The agent is told its working directory, platform, date and git state.
 - `/memory` lists saved memories and `/memory forget <name>` removes one; the agent can do the same with `deleteMemory`.
 - Background task overlay (`Ctrl+B`) redesigned as an "Activity" panel: framed popup, live status counters, `all/running/done/failed` filter tabs, `/` search, ruled group headers with counts, animated running spinners, and inline workflow progress bars.
 - Task actions from the overlay: `x` cancels the selected in-flight task, `c` copies its output path, `o` expands the output tail, and `←/→` moves focus between the list and detail panes.
@@ -31,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- Project plugins and legacy `.gambit` data are ignored until the folder is trusted, and untrusted folders start in Normal mode instead of Auto.
+- `--permission-mode acceptEdits` allows file edits and read-only commands only. It used to allow everything; use `Auto-accept` for that.
+- `allowed-tools` in skills and slash commands is enforced for the turn, including command rules such as `Bash(git add:*)`.
+- Compaction uses the model to write the summary, always gets below the limit, and also runs during long turns and in subagents.
+- The context meter includes the system prompt and tool definitions.
 - Saved memories are always part of the agent's instructions, in every session and for subagents. Before, a memory was only recalled when your message shared words with it, three at a time.
 - `project` and `reference` memories apply only in the repository they were saved in. Ones saved by earlier versions keep applying everywhere until they are saved again.
 - `GAMBIT_DATA_HOME` now also covers `config.json` and user skills, slash commands, prompt templates and plugins. If you set it, move those files from `~/.gambit` to the new directory.
@@ -53,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- Opening a second Gambit no longer cancels the first one's running tasks or shows its approval prompts.
+- `gambit -c` and the session picker no longer offer conversations from other projects. Older conversations, whose project is unknown, are still listed in the picker.
+- Reasoning effort is sent to directly connected Anthropic, Z.AI and LM Studio models.
+- The system prompt no longer describes a sandbox and escalation parameters that do not exist.
 - Memory files can be read by the agent, hand-written ones are recognised without frontmatter, names in any script work, and same-named memories from different projects no longer overwrite each other.
 - `gambit -p` no longer hangs when the model calls `askUserQuestion`; the tool is not offered in headless runs.
 - `edit` with `replaceAll`, slash-command arguments, and prompt-template arguments are inserted literally; `$&`, `$1` and similar were expanded.
