@@ -22,9 +22,6 @@ import {
   type PreparedTurnInput,
 } from './turn-input'
 
-export const NO_MODEL_SELECTED_ERROR =
-  'Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL or choose one in the TUI with /model <model-id>.\n'
-
 export function mapPermissionMode(mode: HeadlessPermissionMode): PermissionMode {
   if (mode === 'acceptEdits') return 'Accept-edits'
   return mode
