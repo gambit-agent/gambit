@@ -28,6 +28,7 @@ import { describeAgentMentions } from '../repl/agent-mentions'
 import { expandFileMentions } from '../repl/file-mentions'
 import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
+import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import {
   clearWorkflowMessages,
   findLatestWorkflowScript,
@@ -391,6 +392,10 @@ export async function runPreparedTurn(
         turnContext: await runtime.turnContext.describe(
           runtime.conversationStore.getSnapshot().conversationId,
           runtime.permissionEngine.getSnapshot().mode,
+          getRunningTasks(
+            runtime.taskRuntime.getSnapshot().tasks,
+            runtime.conversationStore.getSnapshot().conversationId,
+          ).map((task) => describeRunningTask(task)),
         ),
       },
     })

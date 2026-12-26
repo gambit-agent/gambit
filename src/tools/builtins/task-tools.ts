@@ -1,5 +1,6 @@
 import { readTaskOutputTailResult } from '../../tasks/task-output'
 import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
+import { USER_MESSAGE_NOTE } from './agent-tools'
 import {
   cancelTaskSchema,
   getTaskStatusSchema,
@@ -73,7 +74,10 @@ export function createTaskTools(): AnyToolDefinition[] {
     },
   }
 
-  const waitForTasksTool: ToolDefinition<typeof waitForTasksSchema, Record<string, unknown>[]> = {
+  const waitForTasksTool: ToolDefinition<
+    typeof waitForTasksSchema,
+    Record<string, unknown>[] | { note: string; tasks: Record<string, unknown>[] }
+  > = {
     id: 'waitForTasks',
     readOnly: true,
     displayName: 'Wait For Tasks',
@@ -90,12 +94,26 @@ export function createTaskTools(): AnyToolDefinition[] {
       for (const id of taskIds) {
         if (!inSession(context, id)) throw new Error(`Task not found: ${id}`)
       }
-      const tasks = await context.taskRuntime.waitForTasks(taskIds, {
-        mode,
-        signal: context.signal,
-        timeoutMs,
-      })
-      return tasks.map(summarizeTask)
+      const interrupted = new AbortController()
+      const stopListening = context.onUserInput?.(() => interrupted.abort())
+      try {
+        const tasks = await context.taskRuntime.waitForTasks(taskIds, {
+          mode,
+          signal: context.signal ? AbortSignal.any([context.signal, interrupted.signal]) : interrupted.signal,
+          timeoutMs,
+        })
+        return tasks.map(summarizeTask)
+      } catch (error) {
+        if (!interrupted.signal.aborted || context.signal?.aborted) throw error
+        await context.agentTaskRunner?.waitForFinishing(taskIds)
+        const tasks = context.taskRuntime.getSnapshot().tasks.filter(({ id }) => taskIds.includes(id))
+        return {
+          note: `${USER_MESSAGE_NOTE} Agents that are still working will be reported to you when they finish.`,
+          tasks: tasks.map(summarizeTask),
+        }
+      } finally {
+        stopListening?.()
+      }
     },
   }
 

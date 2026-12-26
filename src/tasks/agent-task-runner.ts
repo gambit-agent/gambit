@@ -45,6 +45,8 @@ export interface RunAgentTaskInput {
   agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions']
   extraTools?: ToolSet
   signal?: AbortSignal
+  /** Lets a caller that is waiting be interrupted by the user; the agent then goes on in the background. */
+  onUserInput?: ToolExecutionContext['onUserInput']
   /** Conversation/session this task was requested from (used to scope listings). */
   sessionId?: string
 }
@@ -55,6 +57,8 @@ export interface AgentTaskResult {
   summary: string
   /** Set when an isolated agent left changes to bring over. */
   worktree?: KeptWorktree
+  /** The user interrupted the wait. The agent keeps working and reports later. */
+  movedToBackground?: boolean
 }
 
 export interface MessageAgentInput
@@ -80,6 +84,8 @@ interface ResumedAgent {
 interface PreparedAgent {
   task: TaskRecord
   execute: () => Promise<AgentTaskResult>
+  /** Go on without the caller. False when the agent is already finishing. */
+  detach: () => boolean
 }
 
 export interface RunAgentBatchItemInput {
@@ -102,6 +108,8 @@ export interface AgentBatchTaskResult {
 
 export interface AgentBatchResult {
   tasks: AgentBatchTaskResult[]
+  /** Agents that went on in the background because the user interrupted the wait. */
+  movedToBackground?: TaskRecord[]
 }
 
 export type AgentBatchEvent =
@@ -112,9 +120,11 @@ export type AgentBatchEvent =
 export class AgentTaskRunner {
   private readonly mailboxes = new Map<string, AgentMailbox>()
   /** Runs in progress, including the moments after the agent's last step. */
-  private readonly runs = new Map<string, Promise<unknown>>()
+  private readonly runs = new Map<string, Promise<void>>()
+  private readonly detachers = new Map<string, () => boolean>()
   /** Runs nobody is awaiting, with the conversation they belong to. */
   private readonly detached = new Map<string, { sessionId?: string; done: Promise<void> }>()
+  private readonly finishing = new Set<string>()
   private readonly messageQueue = createSerialQueue()
 
   constructor(
@@ -137,6 +147,15 @@ export class AgentTaskRunner {
       if (running.length === 0) return
       await Promise.all(running.map((run) => run.done))
     }
+  }
+
+  /**
+   * Wait for agents that have decided how to hand over their result but have
+   * not saved it yet. A caller that stops waiting calls this first, or it could
+   * miss a result nobody will report.
+   */
+  async waitForFinishing(taskIds: readonly string[]): Promise<void> {
+    await Promise.all(taskIds.filter((id) => this.finishing.has(id)).map((id) => this.runs.get(id)))
   }
 
   countDetached(sessionId?: string): number {
@@ -251,15 +270,30 @@ export class AgentTaskRunner {
     if (background) return { tasks: launched }
 
     let latestTasks = startedTasks
-    for await (const tasks of this.taskRuntime.watchTasks(taskIds, {
-      signal: input.signal,
-    })) {
-      latestTasks = tasks
-      yield { type: 'progress', tasks }
+    let movedToBackground: TaskRecord[] = []
+    const interrupted = new AbortController()
+    const stopListening = input.onUserInput?.(() => interrupted.abort())
+    try {
+      for await (const tasks of this.taskRuntime.watchTasks(taskIds, {
+        signal: input.signal ? AbortSignal.any([input.signal, interrupted.signal]) : interrupted.signal,
+      })) {
+        latestTasks = tasks
+        yield { type: 'progress', tasks }
+      }
+    } catch (error) {
+      if (!interrupted.signal.aborted || input.signal?.aborted) throw error
+      const moved = new Set(taskIds.filter((id) => this.detachers.get(id)?.()))
+      await Promise.all(taskIds.filter((id) => !moved.has(id)).map((id) => this.runs.get(id)))
+      const { tasks } = this.taskRuntime.getSnapshot()
+      const current = startedTasks.map((task) => tasks.find(({ id }) => id === task.id) ?? task)
+      movedToBackground = current.filter(({ id }) => moved.has(id))
+      latestTasks = current.filter(({ id }) => !moved.has(id))
+    } finally {
+      stopListening?.()
     }
 
     const missing = taskIds.filter(
-      (id) => !latestTasks.some((task) => task.id === id),
+      (id) => ![...latestTasks, ...movedToBackground].some((task) => task.id === id),
     )
     if (missing.length > 0) {
       throw new Error(
@@ -289,7 +323,7 @@ export class AgentTaskRunner {
           : '',
       })),
     )
-    const result = { tasks }
+    const result = { tasks, ...(movedToBackground.length > 0 ? { movedToBackground } : {}) }
     yield { type: 'completed', tasks }
     return result
   }
@@ -318,11 +352,16 @@ export class AgentTaskRunner {
   }
 
   private async begin(
-    { task, execute }: PreparedAgent,
-    { background = true }: Pick<RunAgentTaskInput, 'background'>,
+    { task, execute, detach }: PreparedAgent,
+    { background = true, onUserInput }: Pick<RunAgentTaskInput, 'background' | 'onUserInput'>,
   ): Promise<AgentTaskResult> {
     const run = execute()
-    if (!background) return run
+    if (!background) {
+      const interrupted = await isInterrupted(run, onUserInput)
+      if (!interrupted || !detach()) return run
+      run.catch(() => undefined)
+      return { task, output: '', summary: 'Delegated agent moved to the background', movedToBackground: true }
+    }
     // Background errors are persisted through task state.
     run.catch(() => undefined)
     return { task, output: '', summary: 'Delegated agent running in background' }
@@ -333,7 +372,7 @@ export class AgentTaskRunner {
     options: { limit?: ReturnType<typeof createLimiter>; detached?: boolean; resumed?: ResumedAgent },
   ): Promise<PreparedAgent> {
     const { limit, resumed } = options
-    const detached = options.detached ?? input.background ?? true
+    let detached = options.detached ?? input.background ?? true
     // Work nobody awaits outlives the turn that started it.
     const signal = detached ? undefined : input.signal
     const definition = await resolveAgentDefinition(input.role)
@@ -462,9 +501,26 @@ export class AgentTaskRunner {
       })
     }
 
+    /** Decide now whether to report, before saving the result lets a waiting caller go. */
+    const startFinishing = (): boolean => {
+      this.finishing.add(createdTask.id)
+      return detached && !this.taskRuntime.isAwaited(createdTask.id)
+    }
+
+    const detach = (): boolean => {
+      if (this.finishing.has(createdTask.id) || controller.signal.aborted) return false
+      if (detached) return true
+      detached = true
+      signal?.removeEventListener('abort', onAbort)
+      const done = this.runs.get(createdTask.id)
+      if (done) this.detached.set(createdTask.id, { sessionId: input.sessionId, done })
+      void this.taskRuntime.updateTask(createdTask.id, { background: true })
+      return true
+    }
+
     /** Report to whoever started the agent, unless they are already waiting for it. */
-    const reportEnd = (task: TaskRecord, output: string, awaited: boolean): void => {
-      if (detached && !awaited) this.onDetachedEnd?.(task, output)
+    const reportEnd = (task: TaskRecord, output: string, wanted: boolean): void => {
+      if (wanted) this.onDetachedEnd?.(task, output)
     }
 
     const runToEnd = async (): Promise<AgentTaskResult> => {
@@ -476,7 +532,7 @@ export class AgentTaskRunner {
         await finishWorktree()
         const output = keptWorktree ? `${result.output}\n\n${keptWorktree.note}` : result.output
         await runHandle.complete(output, result.summary)
-        const awaited = this.taskRuntime.isAwaited(createdTask.id)
+        const report = startFinishing()
         const completedTask = await this.taskRuntime.updateTask(
           createdTask.id,
           {
@@ -487,7 +543,7 @@ export class AgentTaskRunner {
         )
 
         // Cancelled at the last moment: the store keeps that status.
-        if (completedTask?.status === 'completed') reportEnd(completedTask, output, awaited)
+        if (completedTask?.status === 'completed') reportEnd(completedTask, output, report)
         return {
           task: completedTask ?? createdTask,
           output,
@@ -500,7 +556,7 @@ export class AgentTaskRunner {
         const reason = error instanceof Error ? error.message : String(error)
         const message = keptWorktree ? `${reason}\n\n${keptWorktree.note}` : reason
         const cancelled = controller.signal.aborted
-        const awaited = this.taskRuntime.isAwaited(createdTask.id)
+        const report = startFinishing()
         const failedTask = await this.taskRuntime.updateTask(createdTask.id, {
           status: cancelled ? 'cancelled' : 'failed',
           finishedAt: new Date().toISOString(),
@@ -518,7 +574,7 @@ export class AgentTaskRunner {
             summary: 'Delegated agent cancelled',
           }
         }
-        reportEnd(failedTask ?? { ...createdTask, status: 'failed', error: message }, '', awaited)
+        reportEnd(failedTask ?? { ...createdTask, status: 'failed', error: message }, '', report)
         throw Object.assign(new Error(message), {
           task: failedTask ?? createdTask,
         })
@@ -534,13 +590,32 @@ export class AgentTaskRunner {
       const run = runToEnd()
       const done = run.then(() => undefined, () => undefined).then(() => {
         this.runs.delete(createdTask.id)
+        this.finishing.delete(createdTask.id)
+        this.detachers.delete(createdTask.id)
         this.detached.delete(createdTask.id)
       })
       this.runs.set(createdTask.id, done)
+      this.detachers.set(createdTask.id, detach)
       if (detached) this.detached.set(createdTask.id, { sessionId: input.sessionId, done })
       return run
     }
 
-    return { task: createdTask, execute }
+    return { task: createdTask, execute, detach }
   }
+}
+
+/** Wait for a run, or until the user sends something. True in the second case. */
+function isInterrupted(run: Promise<unknown>, onUserInput: RunAgentTaskInput['onUserInput']): Promise<boolean> {
+  if (!onUserInput) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const stopListening = onUserInput(() => {
+      stopListening()
+      resolve(true)
+    })
+    const finish = () => {
+      stopListening()
+      resolve(false)
+    }
+    run.then(finish, finish)
+  })
 }

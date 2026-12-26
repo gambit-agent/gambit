@@ -23,7 +23,8 @@ import { formatRuntimeNotice } from '../lib/messages'
 import { loadSystemPrompt } from '../lib/prompt'
 import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
-import { isTerminalTaskStatus, TaskRuntime } from '../tasks/task-runtime'
+import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
+import { TaskRuntime } from '../tasks/task-runtime'
 import { getPlanFilePath, readPlan } from '../plans/plan-store'
 import { createAiToolMap, createRuntimeToolSuite } from '../tools/index'
 import { ToolRestriction } from '../tools/tool-restriction'
@@ -126,13 +127,11 @@ function extractShellTaskId(output: string): string | null {
 /** What compaction must restate because the messages that said it are gone. */
 async function describeSessionState(taskRuntime: TaskRuntime, conversationId: string): Promise<string> {
   const plan = await readPlan(conversationId)
-  const running = taskRuntime.getSnapshot().tasks.filter(
-    (task) => task.sessionId === conversationId && task.background && !isTerminalTaskStatus(task.status),
-  )
+  const running = getRunningTasks(taskRuntime.getSnapshot().tasks, conversationId)
   return [
     running.length > 0 && [
-      'Background tasks still running (do not start them again; use waitForTasks and readTaskOutput):',
-      ...running.map((task) => `- ${task.id}: ${task.title}`),
+      'Background tasks still running (do not start them again; agents report to you when they finish):',
+      ...running.map((task) => describeRunningTask(task)),
     ].join('\n'),
     plan?.trim() && `Plan for this conversation (${getPlanFilePath(conversationId)}):\n${plan.trim()}`,
   ].filter(Boolean).join('\n\n')
@@ -251,9 +250,11 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   const conversationStore = createConversationStore({ rootPath: runtimeRoot })
   const agentReports = new AgentReports()
   const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, (task, output) => {
-    const report = formatAgentReport(task, output)
     // An agent started by another agent reports to it while it is working.
     const { startedBy } = task.metadata ?? {}
+    const others = startedBy ? [] : getRunningTasks(taskRuntime.getSnapshot().tasks, conversationStore.conversationId)
+      .filter(({ id, kind }) => kind !== 'shell' && id !== task.id)
+    const report = formatAgentReport(task, output, others)
     if (typeof startedBy === 'string' && agentTaskRunner.deliver(startedBy, formatRuntimeNotice(report))) return
     if (task.sessionId !== conversationStore.conversationId) return
     void appendRuntimeNotice(conversationStore, report, task.status === 'failed' ? 'failed' : 'completed')
@@ -279,6 +280,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     createToolContext: (options) => ({
       ...createToolContext(options),
       agentTaskRunner,
+      onUserInput: steering.onUserInput,
       sessionId: conversationStore.getSnapshot().conversationId,
     }),
     createToolSuite,

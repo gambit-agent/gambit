@@ -33,6 +33,10 @@ export function delegationContext(context: ToolExecutionContext) {
   }
 }
 
+/** Ends a result that is incomplete because the user interrupted the wait. */
+export const USER_MESSAGE_NOTE =
+  'The user sent a message, so you are not waiting any longer. Act on their message now. If you do not see one, finish your turn and it will reach you.'
+
 export function createAgentTools(customAgents: readonly CustomAgentDefinition[] = []): AnyToolDefinition[] {
   const names = customAgents.map((agent) => agent.id)
   const runAgentsSchema = createRunAgentsSchema(names)
@@ -52,7 +56,7 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
     execute: async ({ agents, background, concurrency }, context) => {
       const { runner, shared } = delegationContext(context)
       const result = await runner.runBatch({
-        ...shared, background, concurrency, signal: context.signal,
+        ...shared, background, concurrency, signal: context.signal, onUserInput: context.onUserInput,
         agents: agents.map((agent) => ({
           role: agent.role,
           prompt: agent.prompt,
@@ -63,7 +67,14 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
       if (background) {
         return JSON.stringify({ taskIds: result.tasks.map(({ task }) => task.id) })
       }
-      return formatAgentBatchResult(result)
+      if (!result.movedToBackground) return formatAgentBatchResult(result)
+      return [
+        result.tasks.length > 0 && `${formatAgentBatchResult(result)}\n`,
+        'Still working in the background; each result will be reported to you:',
+        ...result.movedToBackground.map((task) => `- "${task.title}" (task ${task.id})`),
+        '',
+        USER_MESSAGE_NOTE,
+      ].filter((line) => line !== false).join('\n')
     },
     getPermissionRequest: ({ agents, background, concurrency }) => ({
       subject: `Run ${agents.length} delegated agent${agents.length === 1 ? '' : 's'} concurrently`,
@@ -90,7 +101,12 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
         background: background ?? false,
         isolation,
         signal: context.signal,
+        onUserInput: context.onUserInput,
       })
+
+      if (result.movedToBackground) {
+        return `"${result.task.title}" (${role} agent task ${result.task.id}) keeps working in the background. Its result will be reported to you when it finishes.\n\n${USER_MESSAGE_NOTE}`
+      }
 
       if (!result.output) {
         return `Spawned ${role} agent task ${result.task.id}.${background ? ' Its result will be reported to you when it finishes.' : ''}`
@@ -121,9 +137,13 @@ export function createAgentTools(customAgents: readonly CustomAgentDefinition[] 
         message,
         background: background ?? false,
         signal: context.signal,
+        onUserInput: context.onUserInput,
       })
       if (result.delivered) {
         return `Message delivered to agent task ${taskId}, which is still working. Its result will take the message into account.`
+      }
+      if (result.movedToBackground) {
+        return `Agent task ${taskId} is working on it in the background. Its reply will be reported to you.\n\n${USER_MESSAGE_NOTE}`
       }
       return result.output
         ? `Agent task ${taskId} replied:\n\n${result.output}`

@@ -51,3 +51,29 @@ test('a throwing source never takes down the running turn', () => {
 
   expect(bridge.pull()).toEqual([])
 })
+
+test('a queued message interrupts once, whether it came before or during the wait', async () => {
+  const bridge = new SteeringBridge()
+  let heard = 0
+  const listen = () => bridge.onUserInput(() => { heard += 1 })
+
+  const stop = listen()
+  await Bun.sleep(0)
+  expect(heard).toBe(0)
+  bridge.notifyQueued()
+  expect(heard).toBe(1)
+  stop()
+
+  // Typed while the model was still writing its next call: every wait of that step hears it.
+  listen()()
+  const stops = [listen(), listen()]
+  await Bun.sleep(0)
+  expect(heard).toBe(3)
+  for (const stopOne of stops) stopOne()
+
+  // The turn has looked. A message it could not take must not end every later wait.
+  bridge.pull()
+  listen()
+  await Bun.sleep(0)
+  expect(heard).toBe(3)
+})

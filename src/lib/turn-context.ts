@@ -119,13 +119,20 @@ export class TurnContext {
     await withinTime(snapshot, this.waitMs)
   }
 
-  async describe(conversationId: string, mode: PermissionMode, now: Date = new Date()): Promise<string> {
+  async describe(
+    conversationId: string,
+    mode: PermissionMode,
+    /** One line per background task. */
+    running: readonly string[] = [],
+    now: Date = new Date(),
+  ): Promise<string> {
     // The first message needs no comparison: the system prompt has the state.
     const last = this.last?.conversationId === conversationId ? this.last : null
     const changes = last ? await withinTime(this.compare(last.snapshot), this.waitMs) ?? [] : []
     return [
       `Time: ${formatLocalTime(now)}`,
       `Permission mode: ${MODE_NAMES[mode]}`,
+      ...(running.length > 0 ? ['Working in the background:', ...running] : []),
       ...(changes.length > 0 ? ['Changed in the repository since your last turn ended:', ...changes] : []),
     ].join('\n')
   }
