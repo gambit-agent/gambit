@@ -80,6 +80,7 @@ function serializeMessageForTranscript(message: ConversationMessage): Conversati
         turnContext: metadata.turnContext,
         runtimeNotice: metadata.runtimeNotice,
         agentReport: metadata.agentReport,
+        reportTitle: metadata.reportTitle,
         sessionRun: metadata.sessionRun,
         toolPreamble: metadata.toolPreamble,
         toolPreambleSourceId: metadata.toolPreambleSourceId,

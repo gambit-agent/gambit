@@ -231,13 +231,14 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
         const result = await this.run(name, input, {
           ...context, signal: signal ?? context.signal, toolCallId: generateId(),
           // A script waits for its own calls; it cannot act on a message.
-          onUserInput: undefined,
+          onInterrupt: undefined,
         })
         return result.output
       },
       toolCallId,
       signal: context.signal,
-      onUserInput: context.onUserInput,
+      onInterrupt: context.onInterrupt,
+      endsWithTurn: context.endsWithTurn,
       cwd: context.cwd ?? context.workspaceRoot ?? this.workspaceRoot,
       outputDirectory: context.outputDirectory ?? this.outputDirectory,
       sessionId: context.sessionId,

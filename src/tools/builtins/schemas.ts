@@ -44,7 +44,7 @@ export const editFileSchema = z.object({
 
 export const executeShellSchema = z.object({
   command: z.string().describe('Command to execute using bash -lc from the workspace root.'),
-  background: z.boolean().optional().describe('Run as a background task and return a task_id. Defaults to false.'),
+  background: z.boolean().optional().describe('Return a task_id at once and let the command run on. Defaults to false.'),
   timeoutMs: z.number().int().positive().optional().describe('Optional timeout in milliseconds for foreground waits.'),
   workdir: z.string().optional().describe('Optional workspace-relative working directory. Defaults to the workspace root.'),
   cwd: z.string().optional().describe('Alias for workdir. Optional workspace-relative working directory.'),

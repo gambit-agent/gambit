@@ -24,7 +24,7 @@ export type InFlightToolStatus = 'cancelled' | 'failed'
 export async function appendRuntimeNotice(
   store: { pushMessage(message: ConversationMessage): Promise<void> },
   content: string,
-  agentReport?: 'completed' | 'failed',
+  report: Pick<NonNullable<ConversationMessage['metadata']>, 'agentReport' | 'reportTitle'> = {},
 ): Promise<void> {
   try {
     await store.pushMessage({
@@ -32,7 +32,7 @@ export async function appendRuntimeNotice(
       role: 'system',
       content,
       timestamp: new Date().toISOString(),
-      metadata: { runtimeNotice: true, agentReport },
+      metadata: { runtimeNotice: true, ...report },
     })
   } catch {
     // Failing to persist a notice must never mask the failure it reports.

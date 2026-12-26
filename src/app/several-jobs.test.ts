@@ -23,6 +23,9 @@ let queue: string[] = []
 let mainRequests: Message[][] = []
 /** Lets the agent whose prompt contains the key finish. */
 let jobs: Record<string, PromiseWithResolvers<void>> = {}
+/** When set, agents follow this script instead of waiting to be released. */
+let agentReplies: Reply[] | null = null
+let agentRequests: Message[][] = []
 
 const text = (message: Message | undefined) =>
   typeof message?.content === 'string' ? message.content : JSON.stringify(message?.content ?? '')
@@ -34,7 +37,10 @@ async function start(replies: Array<Reply | ((messages: Message[]) => Reply)>): 
     const messages = (JSON.parse(String(init?.body)) as { messages: Message[] }).messages.filter(({ role }) => role !== 'system')
     const prompt = text(messages[0])
     let answer: Reply
-    if (prompt.startsWith('AGENT')) {
+    if (agentReplies && prompt.startsWith('AGENT')) {
+      agentRequests.push(messages)
+      answer = agentReplies[agentRequests.length - 1] ?? 'agent done'
+    } else if (prompt.startsWith('AGENT')) {
       const name = prompt.split(' ')[1]!
       await Promise.race([
         (jobs[name] ??= Promise.withResolvers()).promise,
@@ -67,10 +73,13 @@ beforeEach(async () => {
   queue = []
   mainRequests = []
   jobs = {}
+  agentReplies = null
+  agentRequests = []
 })
 
 afterEach(async () => {
   for (const job of Object.values(jobs)) job.resolve()
+  await runtime.taskRuntime.stopAll()
   await runtime.agentTaskRunner.waitForDetached(runtime.conversationStore.conversationId)
   globalThis.fetch = originalFetch
   clearProviderCredential('lmstudio')
@@ -195,3 +204,85 @@ test('a result is never lost when it arrives as the user writes', async () => {
     queue = []
   }
 }, 30_000)
+
+/** Commands wait for this file, so that nothing depends on how fast a shell starts. */
+const release = (name: string) => Bun.write(path.join(root, name), '')
+const whenFile = (name: string, then: string) => `until [ -f ${name} ]; do sleep 0.05; done; ${then}`
+const running = (kind: string) => runtime.taskRuntime.getSnapshot().tasks.find((task) => task.kind === kind && task.status === 'running')
+const reported = () => runtime.agentReports.getSnapshot().pending
+
+test('a long command steps aside, and its result is reported', async () => {
+  await start([{ tool: 'bash', args: { command: whenFile('go', 'echo 12 tests passed') } }, 'Sure.'])
+  const first = turn('run the tests')
+  await until(() => Boolean(running('shell')))
+  send('what is 1+1?')
+  expect((await first).assistantOutput).toBe('Sure.')
+  expect(text(mainRequests[1]!.at(-2))).toContain('still running, moved to the background')
+  expect(text(mainRequests[1]!.at(-1))).toContain('what is 1+1?')
+  await release('go')
+  await until(() => reported().length > 0)
+  expect(reported()[0]).toMatch(/^Background command "until .+" finished[\s\S]+12 tests passed/)
+}, 20_000)
+
+test('a background command reports by itself, a failing one with the end of its output', async () => {
+  await start([{ tool: 'bash', args: { command: whenFile('go', "head -c 9000 /dev/zero | tr '\\0' x; echo; echo the real reason; exit 3"), background: true } }, 'Started.'])
+  await turn('run the build')
+  expect(text(mainRequests[1]!.at(-1))).toContain('reported to you when it ends')
+  await release('go')
+  await until(() => reported().length > 0)
+  expect(reported()[0]).toContain('failed: Shell exited with code 3')
+  expect(reported()[0]).toContain('the real reason')
+  expect(reported()[0]!.length).toBeLessThan(5_000)
+}, 20_000)
+
+test('a workflow steps aside and finishes in the background', async () => {
+  const command = whenFile('go', 'echo surveyed')
+  const script = `export const meta = { name: 'survey', description: 'd' }\nreturn await callTool('bash', { command: ${JSON.stringify(command)} })`
+  await start([{ tool: 'workflow', args: { script } }, 'Sure.'])
+  const controller = new AbortController()
+  const first = turn('survey the code', controller.signal)
+  await until(() => Boolean(running('shell')))
+  send('and?')
+  expect((await first).assistantOutput).toBe('Sure.')
+  expect(text(mainRequests[1]!.at(-2))).toContain('keeps running in the background')
+  // The turn it came from no longer matters to it.
+  controller.abort()
+  await release('go')
+  await until(() => reported().length > 0)
+  expect(reported()).toHaveLength(1)
+  expect(reported()[0]).toMatch(/^Background workflow "survey" finished[\s\S]+surveyed/)
+}, 20_000)
+
+test('an agent hears a correction while it waits for a command, and still gets the result', async () => {
+  agentReplies = [{ tool: 'bash', args: { command: whenFile('go', 'echo built') } }, { tool: 'read', args: { path: 'go' } }, 'agent done']
+  await start([spawn('one', { background: true }), 'Started.'])
+  await turn('build it')
+  await until(() => Boolean(running('shell')))
+  const [agent] = agents()
+  const shared = { ...model, baseSystemPrompt: '' }
+  await runtime.agentTaskRunner.message({ ...shared, taskId: agent!.id, message: 'use the release profile' })
+  await until(() => agentRequests.length > 1)
+  expect(text(agentRequests[1]!.at(-2))).toContain('Your job is not done while work you still need is running')
+  expect(text(agentRequests[1]!.at(-1))).toContain('use the release profile')
+  await release('go')
+}, 20_000)
+
+test('a command the user typed does not hold up the next message', async () => {
+  await start([])
+  const typed = runtime.runShellCommand(whenFile('go', 'echo typed'), { background: false })
+  await until(() => Boolean(running('shell')))
+  runtime.steering.notifyQueued()
+  expect((await typed).output).toBe('Still running in the background. You will see the result when it finishes.')
+  await release('go')
+  await until(() => reported().length > 0)
+  expect(reported()[0]).toContain('typed')
+}, 20_000)
+
+test('stopping a job is not reported as news', async () => {
+  await start([{ tool: 'bash', args: { command: 'sleep 60', background: true } }, 'Started.'])
+  await turn('start the server')
+  await until(() => Boolean(running('shell')))
+  await runtime.taskRuntime.cancelTask(running('shell')!.id)
+  await runtime.taskRuntime.stopAll()
+  expect(reported()).toEqual([])
+}, 20_000)

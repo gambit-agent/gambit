@@ -121,6 +121,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
     deferConversationInitialization: deferInit,
     trustWorkspace: headless.trustWorkspace,
     agent: options.agent,
+    endsWithTurn: true,
     // Nobody can answer a question here; the turn would wait forever.
     disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
   })

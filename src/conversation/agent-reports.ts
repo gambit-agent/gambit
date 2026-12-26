@@ -1,4 +1,5 @@
 import { createObservableStore } from '../lib/observable-store'
+import type { TaskKind, TaskRecord } from '../tasks/task-types'
 
 interface AgentReportState {
   /** Reports the model has not been shown yet, oldest first. */
@@ -8,7 +9,7 @@ interface AgentReportState {
 }
 
 /**
- * Results of background agents on their way to the main conversation. Each one
+ * Results of background jobs on their way to the main conversation. Each one
  * is also in the transcript; this tracks which of them the model still has to
  * see, and whether an idle conversation should continue because of them.
  */
@@ -42,22 +43,36 @@ export class AgentReports {
 
 const MAX_REPORT_CHARS = 4_000
 
-/** What the agent that started a background agent is told when it ends. */
-export function formatAgentReport(
-  task: { id: string; title: string; status: string; error?: string },
+const JOB_NAMES: Record<TaskKind, string> = { agent: 'agent', shell: 'command', workflow: 'workflow' }
+
+/** Name of a job without the kind, which the task title of a command starts with. */
+export function getJobTitle({ title }: Pick<TaskRecord, 'title'>): string {
+  const name = title.replace(/^(?:Shell · |Workflow - )/, '').replace(/\s+/g, ' ').trim()
+  return name.length > 100 ? `${name.slice(0, 100)}…` : name
+}
+
+/** What whoever started a background job is told when it ends. */
+export function formatJobReport(
+  task: Pick<TaskRecord, 'id' | 'kind' | 'title' | 'status' | 'error'>,
   output: string,
   /** Other work that is still going on, so the model can tell the user where things stand. */
-  stillRunning: readonly { id: string; title: string }[] = [],
+  stillRunning: readonly Pick<TaskRecord, 'id' | 'title'>[] = [],
 ): string {
-  const others = stillRunning.length > 0
-    ? `\n\nStill working: ${stillRunning.map(({ id, title }) => `"${title}" (task ${id})`).join(', ')}`
-    : ''
-  if (task.status === 'failed') {
-    return `Background agent "${task.title}" failed: ${task.error ?? 'unknown error'}\nIts work may be incomplete (task ${task.id}).${others}`
-  }
   const text = output.trim()
-  const shown = text.length > MAX_REPORT_CHARS
-    ? `${text.slice(0, MAX_REPORT_CHARS)}\n[shortened; readTaskOutput has all ${text.length} characters]`
-    : text || '(no output)'
-  return `Background agent "${task.title}" finished (task ${task.id}). Its result:\n\n${shown}${others}`
+  const isCommand = task.kind === 'shell'
+  // A command says what went wrong at the end, an agent what matters at the start.
+  const shown = text.length <= MAX_REPORT_CHARS
+    ? text
+    : isCommand
+      ? `[shortened; readTaskOutput has all ${text.length} characters]\n${text.slice(-MAX_REPORT_CHARS)}`
+      : `${text.slice(0, MAX_REPORT_CHARS)}\n[shortened; readTaskOutput has all ${text.length} characters]`
+  const name = `Background ${JOB_NAMES[task.kind]} "${getJobTitle(task)}"`
+  return [
+    task.error
+      ? `${name} failed: ${task.error}${isCommand ? ` (task ${task.id})` : `\nIts work may be incomplete (task ${task.id}).`}`
+      : `${name} finished (task ${task.id}).`,
+    task.error ? isCommand && shown && `Its output:\n\n${shown}` : `Its result:\n\n${shown || '(no output)'}`,
+    stillRunning.length > 0
+      && `Still working: ${stillRunning.map((other) => `"${getJobTitle(other)}" (task ${other.id})`).join(', ')}`,
+  ].filter(Boolean).join('\n\n')
 }

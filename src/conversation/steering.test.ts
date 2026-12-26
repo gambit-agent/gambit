@@ -55,7 +55,7 @@ test('a throwing source never takes down the running turn', () => {
 test('a queued message interrupts once, whether it came before or during the wait', async () => {
   const bridge = new SteeringBridge()
   let heard = 0
-  const listen = () => bridge.onUserInput(() => { heard += 1 })
+  const listen = () => bridge.onInterrupt(() => { heard += 1 })
 
   const stop = listen()
   await Bun.sleep(0)

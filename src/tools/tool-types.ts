@@ -7,6 +7,7 @@ import type { QuestionEngine } from '../questions/question-engine'
 import type { ShellTaskRunner } from '../tasks/shell-task-runner'
 import type { HookManager } from '../hooks/plugin-hooks'
 import type { TaskRuntime } from '../tasks/task-runtime'
+import type { OnInterrupt } from '../lib/interrupts'
 import type { ToolRestriction } from './tool-restriction'
 
 /**
@@ -19,11 +20,10 @@ export interface ToolExecutionContext {
   toolCallId: string
   callTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<unknown>
   signal?: AbortSignal
-  /**
-   * Tells a tool that waits for agents that the user wants attention. Only the
-   * main conversation has it. Returns a function that stops listening.
-   */
-  onUserInput?: (listener: () => void) => () => void
+  /** Lets a tool that waits for something hear that a message has arrived. */
+  onInterrupt?: OnInterrupt
+  /** Nothing is reported after the turn, because the process ends with it. */
+  endsWithTurn?: boolean
   cwd?: string
   outputDirectory?: string
   sessionId?: string

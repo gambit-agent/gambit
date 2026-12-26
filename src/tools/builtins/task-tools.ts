@@ -1,6 +1,6 @@
 import { readTaskOutputTailResult } from '../../tasks/task-output'
 import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
-import { USER_MESSAGE_NOTE } from './agent-tools'
+import { getInterruptNote } from './job-notes'
 import {
   cancelTaskSchema,
   getTaskStatusSchema,
@@ -95,7 +95,7 @@ export function createTaskTools(): AnyToolDefinition[] {
         if (!inSession(context, id)) throw new Error(`Task not found: ${id}`)
       }
       const interrupted = new AbortController()
-      const stopListening = context.onUserInput?.(() => interrupted.abort())
+      const stopListening = context.onInterrupt?.(() => interrupted.abort())
       try {
         const tasks = await context.taskRuntime.waitForTasks(taskIds, {
           mode,
@@ -105,10 +105,10 @@ export function createTaskTools(): AnyToolDefinition[] {
         return tasks.map(summarizeTask)
       } catch (error) {
         if (!interrupted.signal.aborted || context.signal?.aborted) throw error
-        await context.agentTaskRunner?.waitForFinishing(taskIds)
+        await context.taskRuntime.waitForFinishing(taskIds)
         const tasks = context.taskRuntime.getSnapshot().tasks.filter(({ id }) => taskIds.includes(id))
         return {
-          note: `${USER_MESSAGE_NOTE} Agents that are still working will be reported to you when they finish.`,
+          note: `${getInterruptNote(context)} What is still running is reported to you when it finishes.`,
           tasks: tasks.map(summarizeTask),
         }
       } finally {

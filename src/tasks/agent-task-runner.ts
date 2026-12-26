@@ -4,6 +4,7 @@ import type { ToolSet } from 'ai'
 
 import { createLimiter } from '../lib/concurrency'
 import { generateId } from '../lib/id'
+import { isInterrupted, type OnInterrupt } from '../lib/interrupts'
 import { createSerialQueue } from '../lib/serial-queue'
 import { AgentMailbox } from '../agents/agent-mailbox'
 import { type AgentRunHandle, createAgentRun, reopenAgentRun } from '../agents/agent-runtime'
@@ -46,7 +47,7 @@ export interface RunAgentTaskInput {
   extraTools?: ToolSet
   signal?: AbortSignal
   /** Lets a caller that is waiting be interrupted by the user; the agent then goes on in the background. */
-  onUserInput?: ToolExecutionContext['onUserInput']
+  onInterrupt?: OnInterrupt
   /** Conversation/session this task was requested from (used to scope listings). */
   sessionId?: string
 }
@@ -124,7 +125,6 @@ export class AgentTaskRunner {
   private readonly detachers = new Map<string, () => boolean>()
   /** Runs nobody is awaiting, with the conversation they belong to. */
   private readonly detached = new Map<string, { sessionId?: string; done: Promise<void> }>()
-  private readonly finishing = new Set<string>()
   private readonly messageQueue = createSerialQueue()
 
   constructor(
@@ -136,8 +136,8 @@ export class AgentTaskRunner {
   ) {}
 
   /** Leave a message for an agent that is working. False when it is not. */
-  deliver(taskId: string, message: string): boolean {
-    return this.mailboxes.get(taskId)?.post(message) ?? false
+  deliver(taskId: string, message: string, options?: { urgent?: boolean }): boolean {
+    return this.mailboxes.get(taskId)?.post(message, options) ?? false
   }
 
   /** Wait until every background agent of a conversation has ended and reported. */
@@ -147,15 +147,6 @@ export class AgentTaskRunner {
       if (running.length === 0) return
       await Promise.all(running.map((run) => run.done))
     }
-  }
-
-  /**
-   * Wait for agents that have decided how to hand over their result but have
-   * not saved it yet. A caller that stops waiting calls this first, or it could
-   * miss a result nobody will report.
-   */
-  async waitForFinishing(taskIds: readonly string[]): Promise<void> {
-    await Promise.all(taskIds.filter((id) => this.finishing.has(id)).map((id) => this.runs.get(id)))
   }
 
   countDetached(sessionId?: string): number {
@@ -168,7 +159,7 @@ export class AgentTaskRunner {
       input.signal?.throwIfAborted()
       const next = await this.messageQueue.run(async () => {
         const task = await this.findMessageTarget(taskId, input)
-        if (this.deliver(taskId, `[Message from the agent that started you. Take it into account now.]\n\n${message}`)) {
+        if (this.deliver(taskId, `[Message from the agent that started you. Take it into account now.]\n\n${message}`, { urgent: true })) {
           return { delivered: task }
         }
         const ending = this.runs.get(taskId)
@@ -272,7 +263,7 @@ export class AgentTaskRunner {
     let latestTasks = startedTasks
     let movedToBackground: TaskRecord[] = []
     const interrupted = new AbortController()
-    const stopListening = input.onUserInput?.(() => interrupted.abort())
+    const stopListening = input.onInterrupt?.(() => interrupted.abort())
     try {
       for await (const tasks of this.taskRuntime.watchTasks(taskIds, {
         signal: input.signal ? AbortSignal.any([input.signal, interrupted.signal]) : interrupted.signal,
@@ -353,11 +344,11 @@ export class AgentTaskRunner {
 
   private async begin(
     { task, execute, detach }: PreparedAgent,
-    { background = true, onUserInput }: Pick<RunAgentTaskInput, 'background' | 'onUserInput'>,
+    { background = true, onInterrupt }: Pick<RunAgentTaskInput, 'background' | 'onInterrupt'>,
   ): Promise<AgentTaskResult> {
     const run = execute()
     if (!background) {
-      const interrupted = await isInterrupted(run, onUserInput)
+      const interrupted = await isInterrupted(run, onInterrupt)
       if (!interrupted || !detach()) return run
       run.catch(() => undefined)
       return { task, output: '', summary: 'Delegated agent moved to the background', movedToBackground: true }
@@ -503,12 +494,12 @@ export class AgentTaskRunner {
 
     /** Decide now whether to report, before saving the result lets a waiting caller go. */
     const startFinishing = (): boolean => {
-      this.finishing.add(createdTask.id)
-      return detached && !this.taskRuntime.isAwaited(createdTask.id)
+      const { awaited } = this.taskRuntime.beginFinishing(createdTask.id)
+      return detached && !awaited
     }
 
     const detach = (): boolean => {
-      if (this.finishing.has(createdTask.id) || controller.signal.aborted) return false
+      if (this.taskRuntime.isFinishing(createdTask.id) || controller.signal.aborted) return false
       if (detached) return true
       detached = true
       signal?.removeEventListener('abort', onAbort)
@@ -590,7 +581,6 @@ export class AgentTaskRunner {
       const run = runToEnd()
       const done = run.then(() => undefined, () => undefined).then(() => {
         this.runs.delete(createdTask.id)
-        this.finishing.delete(createdTask.id)
         this.detachers.delete(createdTask.id)
         this.detached.delete(createdTask.id)
       })
@@ -602,20 +592,4 @@ export class AgentTaskRunner {
 
     return { task: createdTask, execute, detach }
   }
-}
-
-/** Wait for a run, or until the user sends something. True in the second case. */
-function isInterrupted(run: Promise<unknown>, onUserInput: RunAgentTaskInput['onUserInput']): Promise<boolean> {
-  if (!onUserInput) return Promise.resolve(false)
-  return new Promise((resolve) => {
-    const stopListening = onUserInput(() => {
-      stopListening()
-      resolve(true)
-    })
-    const finish = () => {
-      stopListening()
-      resolve(false)
-    }
-    run.then(finish, finish)
-  })
 }

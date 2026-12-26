@@ -7,7 +7,7 @@ import { TurnContext } from '../lib/turn-context'
 import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
 import type { ConversationMessage } from '../conversation/conversation-types'
-import { AgentReports, formatAgentReport } from '../conversation/agent-reports'
+import { AgentReports, formatJobReport, getJobTitle } from '../conversation/agent-reports'
 import { SteeringBridge } from '../conversation/steering'
 import { appendRuntimeNotice } from '../conversation/turn-finalization'
 import { resolveMaxDelegationDepth, setWorkspaceRoot, workspaceRoot } from '../config'
@@ -25,7 +25,9 @@ import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { TaskRuntime } from '../tasks/task-runtime'
+import type { TaskRecord } from '../tasks/task-types'
 import { getPlanFilePath, readPlan } from '../plans/plan-store'
+import { MOVED_TO_BACKGROUND } from '../tools/builtins/command-tools'
 import { createAiToolMap, createRuntimeToolSuite } from '../tools/index'
 import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -105,6 +107,8 @@ export interface BootstrapAppRuntimeOptions {
   disabledToolIds?: readonly string[]
   /** Trust the workspace for this run only, without remembering it. */
   trustWorkspace?: boolean
+  /** The process ends with the turn, so nothing can be reported after it. */
+  endsWithTurn?: boolean
   /** Run the conversation as this agent. Bootstrapping fails when it does not exist. */
   agent?: string
 }
@@ -195,6 +199,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   await permissionEngine.initialize()
   await taskRuntime.initialize()
 
+  const { endsWithTurn } = options
   const createToolContext = (
     options: {
       allowedToolIds?: readonly string[]
@@ -210,6 +215,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     memoryStore,
     hookManager,
     signal: options.signal,
+    endsWithTurn,
     agentExecutionOptions: options.agentExecutionOptions,
   })
 
@@ -231,6 +237,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
     sessionId?: string,
     signal?: AbortSignal,
+    onInterrupt?: ToolExecutionContext['onInterrupt'],
   ): Promise<ToolSet> => {
     const { registry, executor } = await createToolSuite({ includeSpawnAgent: true })
     const effectiveToolIds = (allowedToolIds ?? agentToolIds).filter(
@@ -238,6 +245,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     )
     return createAiToolMap(registry, executor, {
       ...createToolContext({ agentExecutionOptions, signal }),
+      onInterrupt,
       workspaceRoot: agentExecutionOptions?.workspaceRoot ?? runtimeRoot,
       toolRestriction: new ToolRestriction({ parent: agentExecutionOptions?.toolRestriction }),
       sessionId,
@@ -249,17 +257,25 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
 
   const conversationStore = createConversationStore({ rootPath: runtimeRoot })
   const agentReports = new AgentReports()
-  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, (task, output) => {
-    // An agent started by another agent reports to it while it is working.
+  const reportJob = (task: TaskRecord, output: string): void => {
+    // Work an agent started is reported to it while it is still there.
     const { startedBy } = task.metadata ?? {}
-    const others = startedBy ? [] : getRunningTasks(taskRuntime.getSnapshot().tasks, conversationStore.conversationId)
-      .filter(({ id, kind }) => kind !== 'shell' && id !== task.id)
-    const report = formatAgentReport(task, output, others)
-    if (typeof startedBy === 'string' && agentTaskRunner.deliver(startedBy, formatRuntimeNotice(report))) return
+    const others = getRunningTasks(taskRuntime.getSnapshot().tasks, conversationStore.conversationId)
+      .filter(({ id }) => id !== task.id)
+    if (
+      typeof startedBy === 'string'
+      && agentTaskRunner.deliver(startedBy, formatRuntimeNotice(formatJobReport(task, output)))
+    ) return
     if (task.sessionId !== conversationStore.conversationId) return
-    void appendRuntimeNotice(conversationStore, report, task.status === 'failed' ? 'failed' : 'completed')
+    const report = formatJobReport(task, output, others)
+    void appendRuntimeNotice(conversationStore, report, {
+      agentReport: task.error ? 'failed' : 'completed',
+      reportTitle: getJobTitle(task),
+    })
     agentReports.add(report)
-  })
+  }
+  taskRuntime.onJobEnd = reportJob
+  const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, reportJob)
   if (!options.deferConversationInitialization) {
     await conversationStore.initialize()
   }
@@ -280,7 +296,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     createToolContext: (options) => ({
       ...createToolContext(options),
       agentTaskRunner,
-      onUserInput: steering.onUserInput,
+      onInterrupt: steering.onInterrupt,
       sessionId: conversationStore.getSnapshot().conversationId,
     }),
     createToolSuite,
@@ -347,13 +363,16 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
         {
           ...createToolContext(),
           agentTaskRunner,
+          onInterrupt: steering.onInterrupt,
           sessionId: conversationStore.getSnapshot().conversationId,
         },
       )
       const output = typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2)
+      const moved = output.includes(`\nstatus: ${MOVED_TO_BACKGROUND}\n`)
       return {
         taskId: extractShellTaskId(output) ?? result.toolCallId,
-        output,
+        // The tool's own wording is addressed to the model.
+        output: moved ? 'Still running in the background. You will see the result when it finishes.' : output,
       }
     },
     saveMemoryEntry: async (content: string) => {

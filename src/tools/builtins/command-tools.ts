@@ -20,13 +20,17 @@ import {
   withLegacyAliases,
 } from './utils'
 import { relativeWorkspacePath, resolveWorkspacePath } from '../../lib/workspace'
+import { getBackgroundCommandNote, getInterruptNote } from './job-notes'
+
+/** Status of a command that goes on after a message interrupted the wait. */
+export const MOVED_TO_BACKGROUND = 'still running, moved to the background'
 
 export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolDefinition[] {
   const bashTool: ToolDefinition<typeof executeShellSchema, string> = {
     id: 'bash',
     displayName: 'Bash',
     description:
-      'Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations.',
+      'Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations. Use background: true for anything that takes long, such as a full test run, a build or a server.',
     inputSchema: executeShellSchema,
     execute: async ({ command, background, timeoutMs, workdir, cwd }, context) => {
       if (typeof command !== 'string') {
@@ -52,13 +56,17 @@ export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolD
           // Background tasks must outlive the turn: linking them to the turn's
           // cancellation signal would kill them on ESC or the next turn.
           signal: background ? undefined : context.signal,
+          onInterrupt: context.onInterrupt,
+          reportEnd: Boolean(context.agentExecutionOptions),
         })
-        if (background) {
+        if (background || result.movedToBackground) {
           return [
             `task_id: ${result.task.id}`,
-            'status: started',
+            `status: ${result.movedToBackground ? MOVED_TO_BACKGROUND : 'started'}`,
             `command: ${trimmedCommand}`,
             `cwd: ${relativeCwd}`,
+            '',
+            result.movedToBackground ? getInterruptNote(context) : getBackgroundCommandNote(context),
           ].join('\n')
         }
         return result.formattedOutput

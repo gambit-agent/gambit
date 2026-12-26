@@ -10,6 +10,7 @@ import {
 } from '../../workflows/workflow-display'
 import type { CustomAgentDefinition } from '../../agents/agent-files'
 import { delegationContext } from './agent-tools'
+import { isInterrupted } from '../../lib/interrupts'
 import { createSerialQueue } from '../../lib/serial-queue'
 import { writeTaskOutput } from '../../tasks/task-output'
 import type { TaskRecord, UpdateTaskInput } from '../../tasks/task-types'
@@ -17,6 +18,7 @@ import { parseWorkflowScript } from '../../workflows/workflow-parser'
 import { runWorkflow } from '../../workflows/workflow-runtime'
 import type { JsonSchema, WorkflowAgentRunOptions } from '../../workflows/workflow-types'
 import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
+import { getInterruptNote } from './job-notes'
 import { workflowSchema } from './schemas'
 import { summarizeBuiltInToolCompletion } from './utils'
 
@@ -154,7 +156,10 @@ async function executeWorkflowTool(
   }
 
   const controller = new AbortController()
-  const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal
+  const { signal } = controller
+  const onAbort = () => controller.abort()
+  if (context.signal?.aborted) onAbort()
+  else context.signal?.addEventListener('abort', onAbort, { once: true })
   const unregister = workflowTask && context.taskRuntime?.registerController(workflowTask.id, controller)
 
   const worktreeNotes: string[] = []
@@ -187,95 +192,115 @@ async function executeWorkflowTool(
     },
   }
 
-  try {
-    const result = await runWorkflow(script, {
-      cwd: context.cwd ?? context.workspaceRoot,
-      args: input.args,
-      agent,
-      customAgents,
-      signal,
-      callTool: context.callTool,
-      concurrency: input.concurrency,
-      tokenBudget: input.tokenBudget,
-      onLog(message) {
-        snapshot.logs.push(message)
-        update()
-      },
-      onPhase(title) {
-        snapshot.currentPhase = title
-        recordPhase(title)
-        update()
-      },
-      onAgentStart(event) {
-        recordPhase(event.phase)
-        snapshot.agents.push({
-          id: snapshot.agents.length + 1,
-          label: event.label,
-          phase: event.phase,
-          prompt: event.prompt,
-          status: 'running',
+  let movedToBackground = false
+  const execute = async (): Promise<string> => {
+    try {
+      const result = await runWorkflow(script, {
+        cwd: context.cwd ?? context.workspaceRoot,
+        args: input.args,
+        agent,
+        customAgents,
+        signal,
+        callTool: context.callTool,
+        concurrency: input.concurrency,
+        tokenBudget: input.tokenBudget,
+        onLog(message) {
+          snapshot.logs.push(message)
+          update()
+        },
+        onPhase(title) {
+          snapshot.currentPhase = title
+          recordPhase(title)
+          update()
+        },
+        onAgentStart(event) {
+          recordPhase(event.phase)
+          snapshot.agents.push({
+            id: snapshot.agents.length + 1,
+            label: event.label,
+            phase: event.phase,
+            prompt: event.prompt,
+            status: 'running',
+          })
+          update()
+        },
+        onAgentEnd(event) {
+          const agentSnapshot = [...snapshot.agents]
+            .reverse()
+            .find((item) => item.label === event.label && item.status === 'running')
+          if (agentSnapshot) {
+            agentSnapshot.status = event.result === null ? 'error' : 'done'
+            agentSnapshot.resultPreview = preview(event.result)
+          }
+          update()
+        },
+      })
+
+      if (result.agentCount === 0 && result.toolCount === 0) {
+        throw new Error('workflow scripts must call agent() or callTool() at least once')
+      }
+
+      snapshot.result = result.result
+      snapshot.durationMs = result.durationMs
+      snapshot = recomputeWorkflowSnapshot(snapshot)
+
+      const output = [
+        `Workflow ${result.meta.name} completed with ${result.agentCount} agent(s).`,
+        ...(result.toolCount ? [`Tool calls: ${result.toolCount}`] : []),
+        '',
+        renderWorkflowText(snapshot, true, { maxAgents: 12, maxLogs: 4, showResultPreviews: true }),
+        '',
+        'Result:',
+        JSON.stringify(result.result, null, 2),
+        ...worktreeNotes.map((note) => `\n${note}`),
+      ].join('\n')
+
+      await flushWorkflowTaskUpdates()
+      if (context.taskRuntime && workflowTask) {
+        await writeTaskOutput(workflowTask.id, output)
+        const { awaited } = context.taskRuntime.beginFinishing(workflowTask.id)
+        const ended = await context.taskRuntime.updateTask(workflowTask.id, {
+          status: 'completed',
+          finishedAt: new Date().toISOString(),
+          progressSummary: formatWorkflowProgressSummary(snapshot),
+          metadata: workflowMetadata(),
         })
-        update()
-      },
-      onAgentEnd(event) {
-        const agentSnapshot = [...snapshot.agents]
-          .reverse()
-          .find((item) => item.label === event.label && item.status === 'running')
-        if (agentSnapshot) {
-          agentSnapshot.status = event.result === null ? 'error' : 'done'
-          agentSnapshot.resultPreview = preview(event.result)
-        }
-        update()
-      },
-    })
+        if (movedToBackground && !awaited && ended?.status === 'completed') context.taskRuntime.onJobEnd?.(ended, output)
+      }
 
-    if (result.agentCount === 0 && result.toolCount === 0) {
-      throw new Error('workflow scripts must call agent() or callTool() at least once')
+      signal.throwIfAborted()
+      return output
+    } catch (error) {
+      await flushWorkflowTaskUpdates()
+      if (context.taskRuntime && workflowTask) {
+        const { awaited } = context.taskRuntime.beginFinishing(workflowTask.id)
+        const ended = await context.taskRuntime.updateTask(workflowTask.id, {
+          status: signal.aborted ? 'cancelled' : 'failed',
+          finishedAt: new Date().toISOString(),
+          progressSummary: signal.aborted ? 'Workflow cancelled' : 'Workflow failed',
+          error: signal.aborted ? null : error instanceof Error ? error.message : String(error),
+          metadata: workflowMetadata(),
+        })
+        if (movedToBackground && !awaited && ended?.status === 'failed') context.taskRuntime.onJobEnd?.(ended, '')
+      }
+      throw error
+    } finally {
+      context.signal?.removeEventListener('abort', onAbort)
+      unregister?.()
     }
-
-    snapshot.result = result.result
-    snapshot.durationMs = result.durationMs
-    snapshot = recomputeWorkflowSnapshot(snapshot)
-
-    const output = [
-      `Workflow ${result.meta.name} completed with ${result.agentCount} agent(s).`,
-      ...(result.toolCount ? [`Tool calls: ${result.toolCount}`] : []),
-      '',
-      renderWorkflowText(snapshot, true, { maxAgents: 12, maxLogs: 4, showResultPreviews: true }),
-      '',
-      'Result:',
-      JSON.stringify(result.result, null, 2),
-      ...worktreeNotes.map((note) => `\n${note}`),
-    ].join('\n')
-
-    await flushWorkflowTaskUpdates()
-    if (context.taskRuntime && workflowTask) {
-      await writeTaskOutput(workflowTask.id, output)
-      await context.taskRuntime.updateTask(workflowTask.id, {
-        status: 'completed',
-        finishedAt: new Date().toISOString(),
-        progressSummary: formatWorkflowProgressSummary(snapshot),
-        metadata: workflowMetadata(),
-      })
-    }
-
-    signal.throwIfAborted()
-    return output
-  } catch (error) {
-    await flushWorkflowTaskUpdates()
-    if (context.taskRuntime && workflowTask) {
-      await context.taskRuntime.updateTask(workflowTask.id, {
-        status: signal.aborted ? 'cancelled' : 'failed',
-        finishedAt: new Date().toISOString(),
-        progressSummary: signal.aborted ? 'Workflow cancelled' : 'Workflow failed',
-        error: signal.aborted ? null : error instanceof Error ? error.message : String(error),
-        metadata: workflowMetadata(),
-      })
-    }
-    throw error
-  } finally {
-    unregister?.()
   }
+
+  const run = execute()
+  if (!context.taskRuntime || !workflowTask) return run
+  const { id, title } = workflowTask
+  const interrupted = await isInterrupted(run, context.onInterrupt)
+  if (!interrupted || signal.aborted || context.taskRuntime.isFinishing(id)) return run
+  movedToBackground = true
+  context.signal?.removeEventListener('abort', onAbort)
+  await context.taskRuntime.updateTask(id, { background: true })
+  // Its errors reach the model as a report.
+  run.catch(() => undefined)
+  return `"${title}" (task ${id}) keeps running in the background. Its result will be reported to you when it finishes.\n\n${getInterruptNote(context)}`
 }
 
 function createStructuredOutputTools(schema: JsonSchema, capture: StructuredOutputCapture): ToolSet {

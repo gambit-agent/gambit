@@ -523,6 +523,18 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
     )
   }
 
+  const { agentReport, reportTitle } = message.metadata ?? {}
+  if (agentReport && reportTitle && !transcriptMode) {
+    // Gambit sums the result up in its reply; Ctrl+O shows it in full.
+    const failed = agentReport === 'failed'
+    return (
+      <box flexDirection="row" gap={1} paddingX={layout.messagePaddingX}>
+        <text fg={failed ? theme.errorFg : theme.successFg}>{failed ? '✗' : '✓'}</text>
+        <text selectable fg={theme.statusFg}>{`${reportTitle} ${failed ? 'failed' : 'finished'}`}</text>
+      </box>
+    )
+  }
+
   const reasoning = getAssistantReasoning(message)
   const response = reasoning?.response ?? message.content
   const renderTimestamp = shouldRenderMessageTimestamp(message, reasoning)
