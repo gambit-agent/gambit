@@ -2,10 +2,12 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { workspaceRoot } from '../config'
-import { describeError } from '../lib/diagnostics'
+import { describeError, reportWarning } from '../lib/diagnostics'
 import { collectFiles } from '../lib/file-scanner'
 import { getProjectPluginDirectories } from '../permissions/workspace-trust'
 import { getUserGambitDirectory } from '../session/user-data-paths'
+import { CommandHooks, type CommandHooksOptions, type HookCall, type HookOutcome } from './command-hooks'
+import { getHookConfigPaths, type HookEventName, loadHookConfigs } from './hook-config'
 
 export type GambitHookEvent = {
   type: string
@@ -73,6 +75,7 @@ export interface HookManagerOptions {
   includeProjectPlugins?: boolean
   importSuffix?: string
   onPluginError?: (failure: PluginLoadFailure) => void
+  describeSession?: CommandHooksOptions['describeSession']
 }
 
 const PLUGIN_EXTENSIONS = new Set(['.js', '.mjs', '.ts'])
@@ -81,13 +84,18 @@ export class HookManager {
   private readonly plugins: LoadedGambitPlugin[]
   private readonly failures: PluginLoadFailure[]
 
-  private constructor(plugins: LoadedGambitPlugin[], failures: PluginLoadFailure[] = []) {
+  private constructor(
+    plugins: LoadedGambitPlugin[],
+    failures: PluginLoadFailure[] = [],
+    /** Hooks that are commands, from `hooks.json`. */
+    readonly commands: CommandHooks = new CommandHooks([], { root: workspaceRoot }),
+  ) {
     this.plugins = plugins
     this.failures = failures
   }
 
-  static fromHooks(plugins: LoadedGambitPlugin[]): HookManager {
-    return new HookManager(plugins)
+  static fromHooks(plugins: LoadedGambitPlugin[], commands?: CommandHooks): HookManager {
+    return new HookManager(plugins, [], commands)
   }
 
   static async load(options: HookManagerOptions = {}): Promise<HookManager> {
@@ -129,7 +137,22 @@ export class HookManager {
       }
     }
 
-    return new HookManager(plugins, failures)
+    const paths = options.pluginDirectories
+      ? []
+      : getHookConfigPaths({ root, userDirectory, includeProject: options.includeProjectPlugins !== false })
+    const commands = await loadHookConfigs(paths, recordFailure)
+    return new HookManager(plugins, failures, new CommandHooks(commands, { root, describeSession: options.describeSession }))
+  }
+
+  /** For everything but tool calls: tells the plugins, and runs the commands from `hooks.json`. */
+  async announce(event: HookEventName, call: HookCall & { sessionID?: string } = {}): Promise<HookOutcome> {
+    const { sessionID, ...rest } = call
+    try {
+      await this.emit({ type: event, sessionID, data: { ...rest.data, subject: rest.subject, agent: rest.agent } })
+    } catch (error) {
+      reportWarning(`An event hook failed for ${event}:`, error)
+    }
+    return this.commands.run(event, rest)
   }
 
   list(): LoadedGambitPlugin[] {

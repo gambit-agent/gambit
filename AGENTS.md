@@ -11,7 +11,7 @@ Source lives in `src/` organized by feature:
 - `App.tsx` - Root component: parses launch options, bootstraps the runtime, renders `AppShell`
 - `config.ts` - Environment-driven configuration (paths, budgets, limits)
 - `conversation/` - Conversation state and runner
-- `hooks/` - Plugin hook loading and dispatch
+- `hooks/` - Hooks: commands from `hooks.json`, and plugins
 - `lib/` - Shared utilities
 - `memory/` - Typed memory persistence
 - `permissions/` - Permission system

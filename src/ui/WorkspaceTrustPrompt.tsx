@@ -8,7 +8,7 @@ export type WorkspaceTrustAnswer = 'trust' | 'restricted' | 'exit'
 
 export interface WorkspaceTrustPromptProps {
   root: string
-  /** Files that would be executed at startup if the folder is trusted. */
+  /** Files with code or commands that would run if the folder is trusted. */
   plugins: readonly string[]
   onAnswer: (answer: WorkspaceTrustAnswer) => void
 }
@@ -47,13 +47,13 @@ export function WorkspaceTrustPrompt({ root, plugins, onAnswer }: WorkspaceTrust
         <text fg={theme.userFg} content={root} />
         <text
           fg={theme.statusFg}
-          content="Trust it only if you know where its files came from. In a trusted folder Gambit edits files and runs commands without asking, and loads the project's plugins."
+          content="Trust it only if you know where its files came from. In a trusted folder Gambit edits files and runs commands without asking, and runs the project's plugins and hooks."
         />
         {plugins.length > 0 ? (
           <box flexDirection="column">
             <text
               fg={theme.warningFg}
-              content={`Plugins that will run at startup (${plugins.length}):`}
+              content={`Files whose code it will run (${plugins.length}):`}
             />
             {plugins.slice(0, MAX_LISTED_PLUGINS).map((plugin) => (
               <text key={plugin} fg={theme.statusFg} content={`  ${path.relative(root, plugin)}`} />
@@ -63,7 +63,7 @@ export function WorkspaceTrustPrompt({ root, plugins, onAnswer }: WorkspaceTrust
         ) : null}
         <box flexDirection="column">
           <text fg={theme.userFg} content="Y  Trust it and remember my choice" />
-          <text fg={theme.userFg} content="N  Continue without trusting: ask before acting, no project plugins" />
+          <text fg={theme.userFg} content="N  Continue without trusting: ask before acting, no project plugins or hooks" />
         </box>
       </box>
     </box>

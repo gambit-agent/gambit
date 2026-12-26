@@ -50,6 +50,8 @@ const USER_DECISIONS = new Set(['exitPlanMode', 'enterPlanMode', 'askUserQuestio
 
 /** Rules a repository shares, from its top folder. */
 export const PROJECT_RULES_FILE = '.gambit/permissions.json'
+/** Commands a repository runs at certain points. */
+export const PROJECT_HOOKS_FILE = '.gambit/hooks.json'
 
 export function getProjectRulesPath(root: string): string {
   return path.join(findProjectRoot(root), PROJECT_RULES_FILE)
@@ -81,7 +83,7 @@ function splitRule(text: string): { toolIds: readonly string[]; argument?: strin
 }
 
 /** The ids a call goes by. The generic MCP caller also counts as the tool it calls. */
-function getCallIds(toolId: string, input: Record<string, unknown>): string[] {
+export function getCallIds(toolId: string, input: Record<string, unknown>): string[] {
   const id = canonicalToolId(toolId)
   const { serverName, toolName } = input
   return typeof serverName === 'string' && !id.startsWith('mcp__')
@@ -176,15 +178,26 @@ function matchesRule(text: string, action: RuleAction, toolId: string, input: Re
   return false
 }
 
+/** Whether a rule's text is about a call, when in doubt yes. */
+export function mayConcernCall(rule: string, toolId: string, input: unknown): boolean {
+  return matchesRule(rule, 'deny', toolId, isRecord(input) ? input : {})
+}
+
+/** Questions to the user are for the user to answer. */
+export function isUserDecision(toolId: string): boolean {
+  return USER_DECISIONS.has(canonicalToolId(toolId))
+}
+
 /** What the rules say about a call: deny before ask before allow, or null when none applies. */
 export function evaluateRules(rules: readonly PermissionRule[], toolId: string, input: unknown): RuleDecision | null {
-  if (USER_DECISIONS.has(canonicalToolId(toolId))) return null
+  if (isUserDecision(toolId)) return null
   const args = isRecord(input) ? input : {}
   const id = canonicalToolId(toolId)
-  const changesRules = RULE_GROUPS.edit!.includes(id) && getCallPaths(id, args).some((target) => matchesPath(PROJECT_RULES_FILE, target))
+  const changesRules = RULE_GROUPS.edit!.includes(id) && getCallPaths(id, args).some((target) =>
+    [PROJECT_RULES_FILE, PROJECT_HOOKS_FILE].some((file) => matchesPath(file, target)))
   for (const action of RULE_ACTIONS) {
     // The agent must not quietly loosen its own rules.
-    if (action === 'ask' && changesRules) return { action, rule: 'changes to the permission rules' }
+    if (action === 'ask' && changesRules) return { action, rule: 'changes to permission rules and hooks' }
     const rule = rules.find((candidate) => candidate.action === action && matchesRule(candidate.text, action, toolId, args))
     if (rule) return { action, rule: rule.text }
   }

@@ -19,6 +19,7 @@ import type { AgentToolAccess } from '../agents/agent-access'
 import { loadSessionAgent, type SessionAgent } from '../agents/session-agent'
 import { MemoryStore } from '../memory/memory-store'
 import { PermissionEngine, type PermissionRequestHandler } from '../permissions/permission-engine'
+import type { PermissionMode } from '../permissions/permission-rules'
 import { PermissionRuleStore } from '../permissions/user-rules'
 import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace-trust'
 import { QuestionEngine } from '../questions/question-engine'
@@ -160,6 +161,34 @@ async function describeSessionState(taskRuntime: TaskRuntime, store: Conversatio
   ].filter(Boolean).join('\n\n')
 }
 
+/** Permission modes by their names in Claude Code, which hooks look for. */
+const HOOK_PERMISSION_MODES: Record<PermissionMode, string> = {
+  Normal: 'default', Plan: 'plan', 'Accept-edits': 'acceptEdits', 'Auto-accept': 'bypassPermissions',
+}
+
+/** Runs Notification hooks when Gambit starts waiting for the user. */
+function announcePrompts(hooks: HookManager, permissions: PermissionEngine, questions: QuestionEngine): void {
+  const follow = (kind: string, getActive: () => { id: string; message: string } | null) => {
+    let last: string | null = null
+    return () => {
+      const active = getActive()
+      if (!active || active.id === last) return
+      last = active.id
+      void hooks.announce('Notification', {
+        subject: kind, data: { notification_type: kind, title: 'Gambit', message: active.message },
+      }).catch(() => undefined)
+    }
+  }
+  permissions.subscribe(follow('permission_prompt', () => {
+    const { activeRequest } = permissions.getSnapshot()
+    return activeRequest && { id: activeRequest.id, message: `Gambit needs your permission: ${activeRequest.subject}` }
+  }))
+  questions.subscribe(follow('question', () => {
+    const { activeRequest } = questions.getSnapshot()
+    return activeRequest && { id: activeRequest.id, message: activeRequest.questions[0]?.question ?? 'Gambit has a question.' }
+  }))
+}
+
 /**
  * Wire together all subsystems (store, runner, tasks, permissions, hooks)
  * and return an `AppRuntime` ready for the TUI to consume.
@@ -205,19 +234,27 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     // A plugin may be the user's guard rail (e.g. blocking reads of .env), so
     // running without it must never be silent.
     onPluginError: ({ filePath, error }) =>
-      reportWarning(`Plugin ${filePath} failed to load and its hooks are NOT active: ${error}`),
+      reportWarning(filePath.endsWith('.json')
+        ? `Not every hook in ${filePath} is active: ${error}.`
+        : `Plugin ${filePath} failed to load and its hooks are NOT active: ${error}`),
+    // The conversation does not exist yet, but no hook runs before it does.
+    describeSession: () => ({
+      session_id: conversationStore.conversationId,
+      transcript_path: conversationStore.transcriptPath,
+      permission_mode: HOOK_PERMISSION_MODES[permissionEngine.getSnapshot().mode],
+    }),
   })
   if (!workspaceTrusted) {
     const skipped = await listProjectPlugins(runtimeRoot)
     if (skipped.length > 0) {
       reportWarning(
-        `${skipped.length} project plugin(s) are NOT active because ${runtimeRoot} is not trusted. Open it in the interactive Gambit to trust it, or pass --trust with -p.`,
+        `${skipped.length} project plugin or hook file(s) are NOT active because ${runtimeRoot} is not trusted. Open it in the interactive Gambit to trust it, or pass --trust with -p.`,
       )
     }
   }
   const shellTaskRunner = new ShellTaskRunner(taskRuntime)
   const usage = new UsageTracker(runtimeRoot, userConfig?.spendingLimit ?? null)
-  const agentRunner = new AgentRunner(usage)
+  const agentRunner = new AgentRunner(usage, hookManager)
 
   await permissionEngine.initialize()
   await taskRuntime.initialize()
@@ -299,6 +336,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     agentReports.add(report)
   }
   taskRuntime.onJobEnd = reportJob
+  announcePrompts(hookManager, permissionEngine, questionEngine)
   const agentTaskRunner = new AgentTaskRunner(taskRuntime, agentRunner, createChildTools, reportJob)
   if (!options.deferConversationInitialization) {
     await conversationStore.initialize()
@@ -310,7 +348,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     store: conversationStore,
     baseSystemPrompt,
     steering,
-    prepareSteering: (text) => prepareSteeringInput({ conversationStore, taskRuntime }, text),
+    prepareSteering: (text) => prepareSteeringInput({ conversationStore, taskRuntime, hookManager }, text),
     agentReports,
     usage,
     sessionAgent,

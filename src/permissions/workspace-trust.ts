@@ -6,6 +6,7 @@ import { findProjectRoot, isSameProject } from '../memory/memory-paths'
 import { withFileLock } from '../session/file-lock'
 import { isRecord } from '../session/jsonl'
 import { getUserGambitDirectory } from '../session/user-data-paths'
+import { PROJECT_HOOKS_FILE } from './user-rules'
 
 /**
  * Opening a folder must not be enough to run its code. Until the user trusts a
@@ -20,11 +21,13 @@ export function getProjectPluginDirectories(root: string): string[] {
 
 const PLUGIN_EXTENSIONS = new Set(['.js', '.mjs', '.ts'])
 
+/** Plugins, and the file with commands to run as hooks. */
 export async function listProjectPlugins(root: string): Promise<string[]> {
   const files = await Promise.all(
     getProjectPluginDirectories(root).map((directory) => collectFiles(directory, { extensions: PLUGIN_EXTENSIONS })),
   )
-  return files.flat()
+  const hooks = path.join(root, PROJECT_HOOKS_FILE)
+  return [...files.flat(), ...(await Bun.file(hooks).exists() ? [hooks] : [])]
 }
 
 function getTrustStorePath(): string {

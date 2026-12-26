@@ -18,6 +18,8 @@ import { type AgentToolAccess, getAgentToolAccess } from './agent-access'
 import { buildAgentInstructions } from './agent-instructions'
 import type { AgentMailbox } from './agent-mailbox'
 import type { AgentDefinition } from './agent-types'
+import { formatHookContext, getUnfinishedWork } from '../hooks/command-hooks'
+import type { HookManager } from '../hooks/plugin-hooks'
 import type { UsageMeter, UsageSource } from '../lib/usage-types'
 import type { UsageTracker } from '../session/usage-tracker'
 import type { ToolExecutionContext } from '../tools/tool-types'
@@ -80,7 +82,7 @@ interface AgentRound {
  * Streams reasoning and tool calls back to the caller via progress callbacks.
  */
 export class AgentRunner {
-  constructor(private readonly usage?: UsageTracker) {}
+  constructor(private readonly usage?: UsageTracker, private readonly hooks?: HookManager) {}
 
   async run(options: AgentRunnerOptions): Promise<AgentRunnerResult> {
     const { definition } = options
@@ -98,6 +100,7 @@ export class AgentRunner {
         maxDelegationDepth: options.agentExecutionOptions?.maxDelegationDepth,
         maxSteps: options.agentExecutionOptions?.maxSteps,
         agentTaskId: options.agentExecutionOptions?.agentTaskId,
+        agentRole: definition.id,
         toolRestriction: definition.toolRules
           ? new ToolRestriction({
               source: `agent "${definition.id}"`,
@@ -142,7 +145,16 @@ export class AgentRunner {
 
     const outputs: string[] = []
     let messages = options.history ?? []
-    let received = [options.prompt]
+    const about = {
+      subject: definition.id,
+      agent: { id: options.agentExecutionOptions?.agentTaskId, type: definition.id },
+      sessionID: options.sessionId,
+      cwd: options.agentExecutionOptions?.workspaceRoot,
+      signal: options.signal,
+    }
+    const started = options.history ? undefined : await this.hooks?.announce('SubagentStart', about)
+    let received = [[options.prompt, formatHookContext(started?.context ?? [])].filter(Boolean).join('\n\n')]
+    let sentBack = 0
     try {
       // A message can arrive after the agent's last step. It gets another round
       // instead of being dropped.
@@ -159,7 +171,17 @@ export class AgentRunner {
         outputs.push(round.output)
         if (round.aborted) break
         messages = round.messages
-        received = options.mailbox?.takeOrClose() ?? []
+        received = options.mailbox?.take() ?? []
+        if (received.length > 0) continue
+        // While the mailbox is still open, so that nothing is lost during the hooks.
+        const ending = await this.hooks?.announce('SubagentStop', {
+          ...about, data: { stop_hook_active: sentBack > 0, last_assistant_message: round.output },
+        })
+        const unfinished = getUnfinishedWork(ending, sentBack)
+        if (unfinished) {
+          sentBack += 1
+          received = [unfinished, ...(options.mailbox?.take() ?? [])]
+        } else received = options.mailbox?.takeOrClose() ?? []
       }
     } finally {
       options.mailbox?.close()

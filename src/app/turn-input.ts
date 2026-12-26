@@ -10,6 +10,9 @@ import {
   parseGoalCommand,
   setConversationGoal,
 } from '../conversation/goal'
+import { appendRuntimeNotice } from '../conversation/turn-finalization'
+import { formatHookContext, getUnfinishedWork } from '../hooks/command-hooks'
+import { formatHookList } from '../hooks/hook-list'
 import { describeError, reportWarning } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
 import type { ImageAttachment } from '../lib/image-attachments'
@@ -219,6 +222,8 @@ export async function prepareTurnInput(
 
   if (routed.name === 'cost') return { kind: 'local', ...await runCostCommand(runtime, routed.argument) }
 
+  if (routed.name === 'hooks') return { kind: 'local', output: formatHookList(runtime.hookManager) }
+
   if (routed.name === 'permissions') {
     return preparePermissionsInput(runtime, routed.argument)
   }
@@ -272,6 +277,19 @@ export async function prepareTurnInput(
 
 /** Prepare a message for a turn that is already running. */
 export async function prepareSteeringInput(
+  runtime: Pick<AppRuntime, 'conversationStore' | 'taskRuntime' | 'hookManager'>,
+  input: string,
+): Promise<{ text: string; context?: string }> {
+  const { blocked, context: notes } = await runtime.hookManager.announce('UserPromptSubmit', {
+    sessionID: runtime.conversationStore.conversationId, data: { prompt: input },
+  })
+  // The model hears that there was something, or it would wonder why it was interrupted.
+  if (blocked) return { text: `[A message of the user was held back by a hook: ${blocked}]` }
+  const prepared = await expandSteeringInput(runtime, input)
+  return { ...prepared, context: [prepared.context, formatHookContext(notes)].filter(Boolean).join('\n\n') || undefined }
+}
+
+async function expandSteeringInput(
   runtime: Pick<AppRuntime, 'conversationStore' | 'taskRuntime'>,
   input: string,
 ): Promise<{ text: string; context?: string }> {
@@ -451,6 +469,56 @@ async function pushConversationMessage(
   })
 }
 
+/** Conversations whose SessionStart hooks have run, by runtime. */
+const startedSessions = new WeakMap<AppRuntime, string>()
+
+/** Runs the hooks for a new message. Returns what they add to it, and throws when one holds it back. */
+async function runPromptHooks(runtime: AppRuntime, prompt: string, signal?: AbortSignal): Promise<string> {
+  const { hookManager, conversationStore } = runtime
+  const { conversationId, messages } = conversationStore.getSnapshot()
+  const context: string[] = []
+  const lastSession = startedSessions.get(runtime)
+  if (lastSession !== conversationId) {
+    startedSessions.set(runtime, conversationId)
+    const source = messages.some(({ role }) => role !== 'system') ? 'resume' : lastSession ? 'clear' : 'startup'
+    context.push(...(await hookManager.announce('SessionStart', { subject: source, sessionID: conversationId, data: { source }, signal })).context)
+  }
+  const outcome = await hookManager.announce('UserPromptSubmit', { sessionID: conversationId, data: { prompt }, signal })
+  if (outcome.blocked) {
+    const message = `A hook held this message back: ${outcome.blocked}`
+    conversationStore.setError(message)
+    throw new Error(message)
+  }
+  return formatHookContext([...context, ...outcome.context])
+}
+
+/** Runs the hooks for a finished turn. Returns what they still want done. */
+async function runStopHooks(runtime: AppRuntime, turn: ConversationTurnRecord, sentBack: number, signal?: AbortSignal): Promise<string | null> {
+  const { hookManager, conversationStore, taskRuntime } = runtime
+  const { conversationId } = conversationStore
+  // Checks such as test suites take a while; show that it is not over.
+  const isChecking = hookManager.commands.has('Stop')
+  if (isChecking) conversationStore.setStatus('running')
+  try {
+    const outcome = await hookManager.announce('Stop', {
+      sessionID: conversationId,
+      signal,
+      data: {
+        stop_hook_active: sentBack > 0,
+        last_assistant_message: turn.assistantOutput ?? '',
+        background_tasks: getRunningTasks(taskRuntime.getSnapshot().tasks, conversationId).map(({ id, kind, title }) => ({ id, type: kind, description: title })),
+      },
+    })
+    return getUnfinishedWork(outcome, sentBack)
+  } catch (error) {
+    // Interrupted: the reply is there, only the checks were cut short.
+    if (signal?.aborted) return null
+    throw error
+  } finally {
+    if (isChecking) conversationStore.setStatus('idle')
+  }
+}
+
 /** Record a prepared input in the conversation and run the model turn for it. */
 export async function runPreparedTurn(
   runtime: AppRuntime,
@@ -459,37 +527,45 @@ export async function runPreparedTurn(
 ): Promise<ConversationTurnRecord> {
   const { attachments, ...turnOptions } = options
 
-  if (input.hiddenContext?.trim()) {
-    // Hidden user-role message (not system): system messages are hoisted into
-    // the instructions, which busts the provider prompt cache.
-    await pushConversationMessage(runtime, 'user', input.hiddenContext, { hidden: true })
-  }
-
-  if (!input.continuation) {
-    await pushConversationMessage(runtime, 'user', input.prompt, {
-      metadata: {
-        attachments: attachments?.length ? attachments : undefined,
-        sessionRun: input.sessionRun,
-        turnContext: await runtime.turnContext.describe(
-          runtime.conversationStore.getSnapshot().conversationId,
-          runtime.permissionEngine.getSnapshot().mode,
-          getRunningTasks(
-            runtime.taskRuntime.getSnapshot().tasks,
-            runtime.conversationStore.getSnapshot().conversationId,
-          ).map((task) => describeRunningTask(task)),
-        ),
-      },
-    })
-  }
-
   let turn: ConversationTurnRecord | undefined
   try {
+    const hookContext = input.continuation ? '' : await runPromptHooks(runtime, input.prompt, options.signal)
+
+    if (input.hiddenContext?.trim()) {
+      // Hidden user-role message (not system): system messages are hoisted into
+      // the instructions, which busts the provider prompt cache.
+      await pushConversationMessage(runtime, 'user', input.hiddenContext, { hidden: true })
+    }
+
+    if (!input.continuation) {
+      await pushConversationMessage(runtime, 'user', input.prompt, {
+        metadata: {
+          attachments: attachments?.length ? attachments : undefined,
+          sessionRun: input.sessionRun,
+          turnContext: [await runtime.turnContext.describe(
+            runtime.conversationStore.getSnapshot().conversationId,
+            runtime.permissionEngine.getSnapshot().mode,
+            getRunningTasks(
+              runtime.taskRuntime.getSnapshot().tasks,
+              runtime.conversationStore.getSnapshot().conversationId,
+            ).map((task) => describeRunningTask(task)),
+          ), hookContext].filter(Boolean).join('\n\n'),
+        },
+      })
+    }
+
     turn = await runtime.conversationRunner.runTurn({
       ...turnOptions,
       userInput: input.prompt,
       swarm: input.swarm,
       toolLimit: input.toolLimit,
     })
+    for (let sentBack = 0; !turn.interrupted; sentBack += 1) {
+      const unfinished = await runStopHooks(runtime, turn, sentBack, options.signal)
+      if (!unfinished) break
+      await appendRuntimeNotice(runtime.conversationStore, unfinished)
+      turn = await runtime.conversationRunner.runTurn({ ...turnOptions, userInput: unfinished, toolLimit: input.toolLimit })
+    }
     return turn
   } finally {
     if (input.command) {
