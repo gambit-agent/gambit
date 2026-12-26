@@ -35,9 +35,14 @@ A background result goes to the agent that started the work if that agent is sti
 
 ## Staying available
 
-A turn reads new messages between steps, so a tool that waits for agents would hold them up. `spawnAgent`, `runAgents`, `sendMessage` and `waitForTasks` therefore listen for user input in the main conversation (`onUserInput` in the tool context, fed by the [steering bridge](../src/conversation/steering.ts)). When the user queues a message, the wait ends and the agents are detached: they no longer follow the turn's abort signal, and they report like any background agent.
+A turn reads new messages between steps, so a tool that waits for something would hold them up. Tools that can wait long (`bash`, `workflow`, `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`) take `onInterrupt` from the tool context, which comes from an [InterruptSource](../src/lib/interrupts.ts). When a message arrives, the wait ends and the work is detached: it no longer follows the turn's abort signal, and it is reported when it ends. A new tool that can wait long should do the same.
 
-An agent decides whether to report just before it saves its result. From then on it cannot be detached, and the caller waits the last moment for it. So a result is either returned or reported, never both or neither. A message that cannot be steered, such as one with an image, interrupts the current step only; otherwise the turn could never wait again.
+- In the main conversation the source is the [steering bridge](../src/conversation/steering.ts), told by the user's queued messages.
+- In an agent it is the agent's mailbox. Only `sendMessage` interrupts; reports from work the agent started wait until it looks.
+
+A job decides whether to report just before it saves its result (`beginFinishing` in the [task runtime](../src/tasks/task-runtime.ts)). From then on it cannot be detached, and the caller waits the last moment for it. So a result is either returned or reported, never both or neither. A message the turn could not take, such as one with an image, interrupts the current step only; otherwise the turn could never wait again.
+
+All kinds of jobs report through one function in `bootstrap.ts`: to the agent that started the job if it is still working, otherwise to the conversation. Cancelled jobs are not reported.
 
 ## Performance measurements
 

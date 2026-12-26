@@ -249,6 +249,21 @@ export async function prepareTurnInput(
   return { kind: 'run', prompt, command, toolLimit: buildToolLimit(execution.command, execution.allowedTools) }
 }
 
+/** Prepare a message for a turn that is already running. */
+export async function prepareSteeringInput(
+  runtime: Pick<AppRuntime, 'conversationStore' | 'taskRuntime'>,
+  input: string,
+): Promise<{ text: string; context?: string }> {
+  const routed = routeInput(input)
+  if (routed.kind === 'local' && routed.channel === 'template') {
+    const template = await executePromptTemplate(routed.name, routed.argument)
+    // Here `@name` was the template; only its arguments can mention agents.
+    if (template) return { text: template.content, context: await describeAgentMentions(runtime, routed.argument) }
+  }
+  const [{ content }, context] = await Promise.all([expandFileMentions(input.trim()), describeAgentMentions(runtime, input)])
+  return { text: content, context }
+}
+
 function buildToolLimit(source: string, allowedTools: readonly string[] | undefined): PreparedRunInput['toolLimit'] {
   return allowedTools?.length ? { source, allowedTools } : undefined
 }

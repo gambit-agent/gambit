@@ -360,11 +360,15 @@ Claude Code's agent files work with these differences:
 
 ## Several jobs at once
 
-You can send more work while Gambit is busy. If it is waiting for an agent when you write, the wait ends, the agent keeps working in the background, and Gambit reads your message right away. Independent work becomes its own job with its own agent, and a change to a running job is passed on to the agent doing it.
+You can send something at any time and get an answer right away, whatever is going on. If Gambit is waiting for an agent, a command or a workflow when you write, the wait ends, the work goes on in the background, and Gambit reads your message. Independent work becomes its own job, and a change to a running job is passed on to the agent doing it. That agent hears it right away as well, even while it waits for a command. The same goes for `/goal`, `/swarm`, workflows, and commands you type with `!`.
 
-With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going at any time. When a job finishes it tells you the result and what is still running. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
+A `/command`, `!command` or `# memory` you type meanwhile is not a message for the model. It runs as its own turn as soon as the current one ends, which is soon, because what the turn was waiting for moves to the background.
 
-If Gambit is running a workflow or a long shell command itself, that still has to finish first. In editors using ACP, a message has to wait until the turn ends.
+Long commands such as test runs, builds and servers can also start in the background. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
+
+With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
+
+While the model is thinking or writing, your message is read as soon as that step is done. MCP tools still have to finish first. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
 
 ## Messaging agents
 

@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { MAX_SHELL_OUTPUT, workspaceRoot } from '../config'
 import { bashExecutable } from '../lib/bash'
 import { getChildEnvObject } from '../lib/env'
+import { isInterrupted, type OnInterrupt } from '../lib/interrupts'
 import { appendTruncationNotice, collectBoundedText } from '../lib/process-output'
 import { formatShellResult } from '../lib/shell-output'
 import { appendTaskOutput, writeTaskOutput } from './task-output'
@@ -19,6 +20,8 @@ export interface ShellTaskResult {
   formattedOutput: string
   /** True when the command was killed because it exceeded its timeout (rather than user abort). */
   timedOut: boolean
+  /** A message interrupted the wait. The command goes on and is reported later. */
+  movedToBackground?: boolean
 }
 
 export interface ShellTaskRunOptions {
@@ -35,6 +38,10 @@ export interface ShellTaskRunOptions {
    * stopped through task management instead.
    */
   signal?: AbortSignal
+  /** Lets a message end the wait for a foreground command. */
+  onInterrupt?: OnInterrupt
+  /** Report how a background command ended. One that moved there always is. */
+  reportEnd?: boolean
 }
 
 /** Default timeout applied to foreground shell commands when none is provided. */
@@ -144,6 +151,27 @@ export class ShellTaskRunner {
         controller.abort()
       } else {
         externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
+
+    let movedToBackground = false
+    /** Go on without the caller. False when the command is ending anyway. */
+    const detach = (): boolean => {
+      if (this.taskRuntime.isFinishing(createdTask.id) || controller.signal.aborted) return false
+      movedToBackground = true
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+      // The default limit is for callers that wait. One that was asked for stays.
+      if (timeout && !options.timeoutMs) clearTimeout(timeout)
+      void this.taskRuntime.updateTask(createdTask.id, { background: true })
+      return true
+    }
+    /** Call before saving the result; reports it afterwards if nobody gets it otherwise. */
+    const prepareReport = () => {
+      const { awaited } = this.taskRuntime.beginFinishing(createdTask.id)
+      const wanted = !awaited && (movedToBackground || (options.background && options.reportEnd))
+      return (task: TaskRecord | null, output: string) => {
+        // Cancelled on request is no news; a timeout is.
+        if (wanted && task && (timedOut || task.status !== 'cancelled')) this.taskRuntime.onJobEnd?.(task, output)
       }
     }
 
@@ -284,6 +312,7 @@ export class ShellTaskRunner {
             ? `${baseOutput}\n\ncancelled: true`
             : baseOutput
         await writeTaskOutput(createdTask.id, formattedOutput)
+        const report = prepareReport()
 
         const updatedTask = await this.taskRuntime.updateTask(createdTask.id, {
           status: wasCancelled ? 'cancelled' : exitCode === 0 ? 'completed' : 'failed',
@@ -299,6 +328,7 @@ export class ShellTaskRunner {
                   : `Shell command failed with ${exitCode}`,
           error: timeoutNotice ?? (wasCancelled || exitCode === 0 ? null : failure),
         })
+        report(updatedTask, formattedOutput)
 
         return {
           task: updatedTask ?? createdTask,
@@ -323,7 +353,6 @@ export class ShellTaskRunner {
       .finally(() => {
         if (timeout) clearTimeout(timeout)
         externalSignal?.removeEventListener('abort', onExternalAbort)
-        unregister()
       })
       .catch(async (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error)
@@ -331,20 +360,23 @@ export class ShellTaskRunner {
         await appendTaskOutput(createdTask.id, `\n${message}`).catch(() => {
           // The task record also holds the error if the output file is unavailable.
         })
-        await this.taskRuntime.updateTask(createdTask.id, {
+        const report = prepareReport()
+        report(await this.taskRuntime.updateTask(createdTask.id, {
           status: cancelled ? 'cancelled' : 'failed',
           finishedAt: new Date().toISOString(),
           progressSummary: cancelled ? 'Shell command cancelled' : 'Shell command failed',
           error: message,
-        })
+        }), message)
         throw error
       })
+      .finally(unregister)
 
-    if (options.background) {
+    if (options.background || (await isInterrupted(execution, options.onInterrupt) && detach())) {
       // Background callers receive errors through the task record.
       void execution.catch(() => {})
 
       return {
+        movedToBackground,
         task: createdTask,
         stdout: '',
         stderr: '',

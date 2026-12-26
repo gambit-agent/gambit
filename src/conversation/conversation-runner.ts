@@ -2,7 +2,7 @@ import { buildSwarmBatch } from '../agents/swarm'
 import { generateId } from '../lib/id'
 import { formatRuntimeNotice, toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
-import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
+import { ModelStreamRunner, type SteeringText } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
 import { DEFAULT_MODEL_CONTEXT_LENGTH, maxAgentSteps, maxDelegationDepth } from '../config'
 import { reportWarning } from '../lib/diagnostics'
@@ -66,6 +66,8 @@ export interface ConversationRunnerDependencies {
    * interactive REPL, which disables steering without changing the turn.
    */
   steering?: SteeringBridge
+  /** Expands what the user typed mid-turn, as for a message of its own. */
+  prepareSteering?: (text: string) => Promise<SteeringText>
   /** Results of background agents that arrive while a turn runs. */
   agentReports?: AgentReports
   /** The agent this conversation runs as. */
@@ -407,6 +409,7 @@ export class ConversationRunner {
         steering: this.dependencies.steering
           ? {
               pull: () => this.dependencies.steering!.pull(),
+              prepare: this.dependencies.prepareSteering,
               onSteered: async (texts) => {
                 await this.recordSteeredMessages(texts)
               },

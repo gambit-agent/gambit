@@ -82,6 +82,7 @@ export function buildGoalRunPrompt(goal: string): string {
   return [
     `Goal: ${normalizedGoal}`,
     'Work autonomously until this goal is fully met. Keep going across tool calls and intermediate fixes instead of stopping at partial progress.',
+    'You may end your turn while background jobs for the goal are running; go on when they report. A question or request from the user in between does not end the goal: deal with it, then go on.',
     'Before finishing, verify the result when feasible. If the goal cannot be completed, stop only after clearly stating the blocker and the next action needed from the user.',
   ].join('\n\n')
 }

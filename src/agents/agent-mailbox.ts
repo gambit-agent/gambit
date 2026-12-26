@@ -1,3 +1,5 @@
+import { InterruptSource } from '../lib/interrupts'
+
 /**
  * Messages for an agent that is still working. It reads them between steps.
  *
@@ -8,14 +10,25 @@
 export class AgentMailbox {
   private messages: string[] = []
   private open = true
+  private readonly interrupts = new InterruptSource()
 
-  /** False when the agent no longer reads messages. */
-  post(message: string): boolean {
-    if (this.open) this.messages.push(message)
+  /** For the agent's tools, so that it hears a message while it waits for something. */
+  readonly onInterrupt = this.interrupts.on
+
+  /**
+   * False when the agent no longer reads messages. An `urgent` one ends what
+   * the agent is waiting for; others are read when it gets to them.
+   */
+  post(message: string, { urgent = false }: { urgent?: boolean } = {}): boolean {
+    if (this.open) {
+      this.messages.push(message)
+      if (urgent) this.interrupts.notify()
+    }
     return this.open
   }
 
   take(): string[] {
+    this.interrupts.clear()
     return this.messages.splice(0)
   }
 

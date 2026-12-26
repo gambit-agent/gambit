@@ -26,11 +26,16 @@ interface PendingUpdates {
 export class TaskRuntime {
   private readonly store = createObservableStore<TaskRuntimeSnapshot>({ tasks: [] })
   private readonly controllers = new Map<string, AbortController>()
-  /** Tasks this process is working on, until they have fully stopped. */
-  private readonly working = new Set<string>()
+  /** Tasks this process is working on. Each resolves once the task has fully stopped. */
+  private readonly working = new Map<string, PromiseWithResolvers<void>>()
+  /** Tasks that have decided how to hand over their result but not saved it yet. */
+  private readonly finishing = new Set<string>()
   /** How many callers are waiting for each task. */
   private readonly waiters = new Map<string, number>()
   private pending: PendingUpdates | null = null
+
+  /** Told about background work that ended without anyone waiting for it. */
+  onJobEnd?: (task: TaskRecord, output: string) => void
 
   async initialize(): Promise<void> {
     this.publish(await reconcileInterruptedTasks())
@@ -69,6 +74,25 @@ export class TaskRuntime {
   /** Whether someone is waiting for this task and will see it finish. */
   isAwaited(id: string): boolean {
     return this.waiters.has(id)
+  }
+
+  /**
+   * A task is about to save its result, which lets waiting callers go. Returns
+   * whether someone is waiting. From here on it cannot move to the background,
+   * so a result is either returned or reported, never both or neither.
+   */
+  beginFinishing(id: string): { awaited: boolean } {
+    this.finishing.add(id)
+    return { awaited: this.isAwaited(id) }
+  }
+
+  isFinishing(id: string): boolean {
+    return this.finishing.has(id)
+  }
+
+  /** A caller that stops waiting calls this first, or it could miss a result nobody will report. */
+  async waitForFinishing(ids: readonly string[]): Promise<void> {
+    await Promise.all(ids.filter((id) => this.finishing.has(id)).map((id) => this.working.get(id)?.promise))
   }
 
   private addWaiter(id: string, change: 1 | -1): void {
@@ -229,9 +253,14 @@ export class TaskRuntime {
 
   registerController(id: string, controller: AbortController): () => void {
     this.controllers.set(id, controller)
-    this.working.add(id)
+    const stopped = Promise.withResolvers<void>()
+    this.working.set(id, stopped)
     return () => {
-      this.working.delete(id)
+      stopped.resolve()
+      if (this.working.get(id) === stopped) {
+        this.working.delete(id)
+        this.finishing.delete(id)
+      }
       if (this.controllers.get(id) === controller) {
         this.controllers.delete(id)
       }

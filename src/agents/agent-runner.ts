@@ -4,6 +4,7 @@ import type { LanguageModel, ToolSet } from 'ai'
 import { reportWarning } from '../lib/diagnostics'
 import { describeModel } from '../lib/environment-context'
 import { generateId } from '../lib/id'
+import type { OnInterrupt } from '../lib/interrupts'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
@@ -38,6 +39,7 @@ export interface AgentRunnerOptions {
     agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions'],
     sessionId?: string,
     signal?: AbortSignal,
+    onInterrupt?: OnInterrupt,
   ) => Promise<ToolSet>
   extraTools?: ToolSet
   appendTranscript: (entry: unknown) => Promise<void>
@@ -102,6 +104,7 @@ export class AgentRunner {
       },
       options.sessionId,
       options.signal,
+      options.mailbox?.onInterrupt,
     )
     const mergedTools = {
       ...tools,

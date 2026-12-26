@@ -1,4 +1,6 @@
 import type { ImageAttachment } from '../lib/image-attachments'
+import { InterruptSource } from '../lib/interrupts'
+import { routeInput } from '../repl/input-router'
 
 /**
  * A pending composer entry that may be handed to an already-running turn
@@ -14,10 +16,15 @@ export interface SteerableEntry {
 /**
  * Entries carrying image attachments are not steerable: injection appends
  * plain text to the running message array, so steering one would silently drop
- * its images. Those entries stay queued and start their own turn instead.
+ * its images. Commands are not either: the model would get `/goal …` or
+ * `!npm test` as words instead of Gambit running it. Both stay queued and run
+ * as soon as the turn ends, which is soon, because queuing them ends its waits.
  */
 export function isSteerable(entry: SteerableEntry): boolean {
-  return entry.value.trim().length > 0 && !(entry.attachments && entry.attachments.length > 0)
+  if (!entry.value.trim() || (entry.attachments && entry.attachments.length > 0)) return false
+  const routed = routeInput(entry.value)
+  // `@name` may be a file, an agent or a template, all of which become text.
+  return routed.kind === 'prompt' || routed.channel === 'template'
 }
 
 /**
@@ -51,9 +58,7 @@ export type SteeringSource = () => string[]
  */
 export class SteeringBridge {
   private source: SteeringSource | null = null
-  /** Something was queued since the running turn last looked. */
-  private unread = false
-  private readonly listeners = new Set<() => void>()
+  private readonly interrupts = new InterruptSource()
 
   setSource(source: SteeringSource | null): void {
     this.source = source
@@ -63,27 +68,16 @@ export class SteeringBridge {
     return this.source !== null
   }
 
-  /** The user queued a message. Whatever the turn is waiting for should step aside. */
+  /** The user queued a message. Whatever the turn is waiting for steps aside. */
   notifyQueued(): void {
-    this.unread = true
-    for (const listener of [...this.listeners]) listener()
+    this.interrupts.notify()
   }
 
-  /**
-   * Call `listener` when the user queues a message, or right away when there is
-   * one the turn has not looked at yet. Returns a function that stops it.
-   *
-   * A message that cannot be steered stays queued, but counts as looked at
-   * after the next `pull`. Otherwise a turn could never wait for anything again.
-   */
-  onUserInput = (listener: () => void): (() => void) => {
-    this.listeners.add(listener)
-    if (this.unread) queueMicrotask(() => this.listeners.has(listener) && listener())
-    return () => this.listeners.delete(listener)
-  }
+  /** For tools of the main conversation; see {@link InterruptSource}. */
+  readonly onInterrupt = this.interrupts.on
 
   pull(): string[] {
-    this.unread = false
+    this.interrupts.clear()
     if (!this.source) {
       return []
     }

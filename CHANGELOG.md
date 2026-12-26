@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Messages no longer wait for commands or workflows either: they move to the background, also for agents and for commands typed with `!`.
+- Background commands report how they ended, and results are shown as one line (`Ctrl+O` for all of it).
 - Send more work while Gambit waits for an agent: the agent moves to the background and your message is read right away. The agent sees which jobs are running with each message and tells you what is left when one finishes.
 - The agent knows the local time, the permission mode and which model it runs on, and is told what changed in the repository since its last turn.
 - `gambit --agent <name>` runs the conversation as an agent, with its instructions, tools, model and limits.
@@ -72,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- `/commands`, `!commands` and `# memories` typed while Gambit works are run once the turn ends. They used to be sent to the model as text. Files mentioned with `@` in such messages are attached.
 - `Ctrl+C` once interrupts a turn or clears a draft again instead of closing Gambit.
 - Quitting ends right away and stops background jobs. It used to wait for them with the screen already closed.
 - Opening a second Gambit no longer cancels the first one's running tasks or shows its approval prompts.
