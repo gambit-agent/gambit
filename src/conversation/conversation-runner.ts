@@ -47,6 +47,8 @@ export interface ConversationRunnerDependencies {
     discoverMCPServerTools?: boolean
     workspaceRoot?: string
   }) => Promise<RuntimeToolSuite>
+  /** Machine and project facts appended to the system prompt. */
+  describeEnvironment?: (conversationId: string) => Promise<string>
   /** Override for the model stream runner (used by tests). */
   createModelStreamRunner?: () => Pick<ModelStreamRunner, 'run'>
   /**
@@ -76,8 +78,9 @@ export function buildDelegatedAgentBaseSystemPrompt(
   basePrompt: string,
   goalSystemPrompt: string | null,
   savedMemories = '',
+  environment = '',
 ): string {
-  return [basePrompt, goalSystemPrompt, savedMemories].filter(Boolean).join('\n\n')
+  return [basePrompt, goalSystemPrompt, savedMemories, environment].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -166,6 +169,7 @@ export class ConversationRunner {
     // once. The text only changes when the memories do, which keeps the system
     // prompt cacheable across turns.
     const savedMemories = await this.loadSavedMemories()
+    const environment = await this.dependencies.describeEnvironment?.(this.dependencies.store.conversationId) ?? ''
 
     const snapshot = this.dependencies.store.getSnapshot()
     const initialMessageCount = snapshot.messages.length
@@ -177,6 +181,7 @@ export class ConversationRunner {
       options.appendSystemPrompt,
       memoryPolicyPrompt,
       savedMemories,
+      environment,
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -188,7 +193,7 @@ export class ConversationRunner {
         modelId: options.modelId,
         reasoningEffort: options.reasoningEffort,
         providerSlug: options.providerSlug,
-        baseSystemPrompt: buildDelegatedAgentBaseSystemPrompt(basePrompt, goalSystemPrompt, savedMemories),
+        baseSystemPrompt: buildDelegatedAgentBaseSystemPrompt(basePrompt, goalSystemPrompt, savedMemories, environment),
         delegationDepth: 0,
         maxDelegationDepth: this.dependencies.maxDelegationDepth ?? maxDelegationDepth,
         maxSteps: maxAgentSteps,

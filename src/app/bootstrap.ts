@@ -1,6 +1,7 @@
 import type { ToolSet } from 'ai'
 
 import { reportWarning } from '../lib/diagnostics'
+import { createEnvironmentDescriber } from '../lib/environment-context'
 import { generateId } from '../lib/id'
 import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
@@ -234,6 +235,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     steering,
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
+    describeEnvironment: createEnvironmentDescriber(runtimeRoot),
     createToolContext: (options) => ({
       ...createToolContext(options),
       agentTaskRunner,
