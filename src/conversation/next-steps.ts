@@ -13,7 +13,7 @@ export const nextStepsPrompt = [
   '',
   'Take the steps from this conversation and from what you found: a problem you noticed, a missing test, the next part of a larger goal. Two to five lines are enough.',
   '- Never invent work to have something to offer. Leave the part out after small talk and quick facts, when nothing sensible follows, or when you end with a question anyway.',
-  '- Do not start a step before the user says so, unless they already asked for it. "Yes" or "go ahead" means the step you recommended.',
+  '- Offering a step is not permission to do it. Start it only when the user says so or already asked for it; "yes" or "go ahead" counts, but a turn caused by a background job reporting does not.',
   '- Do not offer a step again that the user has passed over, unless something about it has changed.',
   '- While work you were asked for is still going on, say what is running and what you will do with the result. Do not put a step for after it in quotes and bold: the message field offers that at once.',
 ].join('\n')
