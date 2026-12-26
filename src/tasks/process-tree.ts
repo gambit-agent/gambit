@@ -17,9 +17,11 @@ export function trackProcessTree(child: ChildProcess): { kill(force: boolean): v
       // Process already exited.
     }
   }
+  let isReleased = false
   const kill = (force: boolean): void => {
     const pid = child.pid
-    if (typeof pid !== 'number' || pid <= 0) return
+    // After the release its id and handle can belong to another command.
+    if (isReleased || typeof pid !== 'number' || pid <= 0) return
     if (isWindows) {
       if (job?.terminate()) return
       try {
@@ -37,5 +39,10 @@ export function trackProcessTree(child: ChildProcess): { kill(force: boolean): v
       killChild(signal)
     }
   }
-  return { kill, release: () => job?.close() }
+  const release = (): void => {
+    if (isReleased) return
+    isReleased = true
+    job?.close()
+  }
+  return { kill, release }
 }
