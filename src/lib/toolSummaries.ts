@@ -419,8 +419,8 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
       }
     case 'waitForTasks':
       return {
-        headline: 'Waiting for tasks',
-        detail: Array.isArray(args?.taskIds) ? `${args.taskIds.length} tasks` : undefined,
+        headline: 'Waiting for',
+        detail: Array.isArray(args?.taskIds) && args.taskIds.length !== 1 ? `${args.taskIds.length} tasks` : 'a background task',
       }
     case 'readTaskOutput':
       return { headline: 'Reading task output', detail: formatInlineText(args?.taskId, 40) ?? 'task' }

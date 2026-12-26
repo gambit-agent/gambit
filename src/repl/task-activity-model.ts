@@ -69,6 +69,8 @@ export type ActivityGroup = 'active' | 'recent'
 export interface ActivityRow {
   task: TaskRecord
   group: ActivityGroup
+  /** Started by the agent in a row above, and shown as part of it. */
+  nested?: boolean
 }
 
 function matchesQuery(task: TaskRecord, query: string): boolean {
@@ -87,6 +89,8 @@ function matchesQuery(task: TaskRecord, query: string): boolean {
  * renders, after applying the filter tab and the search query. The drawer and
  * the REPL selection state both derive from this so the highlighted index can
  * never point at a row that is filtered out.
+ *
+ * What an agent started follows it, when both are in the same group.
  */
 export function buildActivityRows(
   activeTasks: readonly TaskRecord[],
@@ -94,18 +98,30 @@ export function buildActivityRows(
   filter: ActivityFilter = 'all',
   query = '',
 ): ActivityRow[] {
-  const rows: ActivityRow[] = []
-  for (const task of activeTasks) {
-    if (matchesActivityFilter(task.status, filter) && matchesQuery(task, query)) {
-      rows.push({ task, group: 'active' })
+  const select = (tasks: readonly TaskRecord[], group: ActivityGroup) => nestRows(
+    tasks.filter((task) => matchesActivityFilter(task.status, filter) && matchesQuery(task, query)),
+    group,
+  )
+  return [...select(activeTasks, 'active'), ...select(recentTasks, 'recent')]
+}
+
+function nestRows(tasks: readonly TaskRecord[], group: ActivityGroup): ActivityRow[] {
+  const listed = new Set(tasks.map(({ id }) => id))
+  const children = new Map<string, TaskRecord[]>()
+  const top: TaskRecord[] = []
+  for (const task of tasks) {
+    const parent = task.metadata?.startedBy
+    if (typeof parent === 'string' && listed.has(parent)) {
+      children.set(parent, [...(children.get(parent) ?? []), task])
+    } else {
+      top.push(task)
     }
   }
-  for (const task of recentTasks) {
-    if (matchesActivityFilter(task.status, filter) && matchesQuery(task, query)) {
-      rows.push({ task, group: 'recent' })
-    }
-  }
-  return rows
+  const withChildren = (task: TaskRecord, nested: boolean): ActivityRow[] => [
+    { task, group, ...(nested ? { nested } : {}) },
+    ...(children.get(task.id) ?? []).flatMap((child) => withChildren(child, true)),
+  ]
+  return top.flatMap((task) => withChildren(task, false))
 }
 
 export interface ActivityCounts {
@@ -116,9 +132,12 @@ export interface ActivityCounts {
   cancelled: number
 }
 
+/** Count jobs: what an agent started belongs to it, unless that agent is no longer listed. */
 export function countActivity(tasks: readonly TaskRecord[]): ActivityCounts {
+  const listed = new Set(tasks.map(({ id }) => id))
   const counts: ActivityCounts = { running: 0, pending: 0, done: 0, failed: 0, cancelled: 0 }
   for (const task of tasks) {
+    if (typeof task.metadata?.startedBy === 'string' && listed.has(task.metadata.startedBy)) continue
     switch (task.status) {
       case 'running':
         counts.running += 1
