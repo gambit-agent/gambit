@@ -31,6 +31,7 @@ test('a Git Bash rewritten slash command is fixed when MSYSTEM is set and the co
 
   expect(fixGitBashPrompt('C:/Program Files/Git/review', { env, gitPath: fakeGit, cwd: root })).toBe('/review')
   expect(fixGitBashPrompt('C:/Program Files/Git/review fix src/a.ts', { env, gitPath: fakeGit, cwd: root })).toBe('/review fix src/a.ts')
+  expect(fixGitBashPrompt('C:/Program Files/Git/goal match \\d+ in src\\', { env, gitPath: fakeGit, cwd: root })).toBe('/goal match \\d+ in src\\')
   expect(fixGitBashPrompt('C:/Program Files/Git/help', { env, gitPath: fakeGit, cwd: root })).toBe('/help')
   expect(fixGitBashPrompt('C:/Program Files/Git/not-a-command', { env, gitPath: fakeGit, cwd: root })).toBe('C:/Program Files/Git/not-a-command')
   expect(fixGitBashPrompt('C:/Program Files/Git/help', { env: { ProgramFiles: 'C:\\Program Files' }, gitPath: fakeGit, cwd: root })).toBe('C:/Program Files/Git/help')

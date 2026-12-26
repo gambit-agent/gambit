@@ -15,6 +15,9 @@ export interface VerifyFixOptions {
   signal?: AbortSignal
 }
 
+/** Reviews whose check could not run. Trying again after every turn would not help. */
+const failedChecks = new Set<string>()
+
 /**
  * After a `/review fix` turn, have a fresh agent check each fixed finding. One
  * round only: a review whose fixes were already checked is skipped.
@@ -23,6 +26,8 @@ export async function verifyFixedReviewIfNeeded(
   runtime: AppRuntime,
   options: VerifyFixOptions,
 ): Promise<ReviewVerification | null> {
+  // A review that has just finished in the background has not been answered yet.
+  if (runtime.agentReports.getSnapshot().pending.length > 0) return null
   const messages = runtime.conversationStore.getSnapshot().messages
   const verified = new Set<string>()
   for (const message of messages) {
@@ -39,7 +44,7 @@ export async function verifyFixedReviewIfNeeded(
     const message = messages[index]!
     if (message.role !== 'tool' || message.metadata?.toolName !== 'review') continue
     const result = message.metadata.toolResult as ReviewResult | undefined
-    if (!result || result.kind !== 'review' || !result.fix || verified.has(message.id)) continue
+    if (!result || result.kind !== 'review' || !result.fix || verified.has(message.id) || failedChecks.has(message.id)) continue
     if (findingsToFix(result).length === 0) continue
     candidate = message
     reviewResult = result
@@ -68,6 +73,7 @@ export async function verifyFixedReviewIfNeeded(
     )
     return executed.output as ReviewVerification
   } catch (error) {
+    failedChecks.add(candidate.id)
     await appendRuntimeNotice(
       runtime.conversationStore,
       `The fixes for the code review of ${reviewResult.target.label} could not be checked: ${describeError(error)}`,

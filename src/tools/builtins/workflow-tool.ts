@@ -315,8 +315,15 @@ export async function runWorkflowInContext(
   }
 
   const run = execute()
-  if (options.allowBackground === false || !context.taskRuntime || !workflowTask) return run
+  if (!context.taskRuntime || !workflowTask) return run
   const { id, title } = workflowTask
+  if (options.allowBackground === false) {
+    // The caller goes on with its turn and reports the result itself; list it as background work meanwhile.
+    void isInterrupted(run, context.onInterrupt).then(async (interrupted) => {
+      if (interrupted && !signal.aborted && !context.taskRuntime?.isFinishing(id)) await context.taskRuntime?.updateTask(id, { background: true })
+    }).catch(() => undefined)
+    return run
+  }
   const interrupted = await isInterrupted(run, context.onInterrupt)
   if (!interrupted || signal.aborted || context.taskRuntime.isFinishing(id)) return run
   movedToBackground = true

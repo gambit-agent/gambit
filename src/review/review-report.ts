@@ -39,9 +39,9 @@ export function formatReviewReport(result: ReviewResult): string {
 
   if (result.findings.length === 0) {
     if (result.complete) {
-      lines.push(result.hidden.minor > 0 || result.hidden.existing > 0
-        ? 'No important findings or security problems were found.'
-        : 'No problems were found.')
+      const other = result.hidden.minor > 0 || result.hidden.existing > 0
+      if (result.alreadySeen.length > 0) lines.push('Nothing new was found.')
+      else lines.push(other ? 'No important findings or security problems were found.' : 'No problems were found.')
     }
   } else {
     lines.push('')
@@ -65,7 +65,9 @@ export function formatReviewReport(result: ReviewResult): string {
     notes.push(`Also found: ${parts.join(' and ')} (not shown; run /review all to see them).`)
   }
   if (result.omittedCount > 0) notes.push(`${plural(result.omittedCount, 'finding')} left out: the report shows at most 20.`)
-  if (result.alreadySeenCount > 0) notes.push(`${plural(result.alreadySeenCount, 'finding')} already reported earlier in this conversation and left out.`)
+  if (result.alreadySeen.length > 0) {
+    notes.push(`Still there since an earlier review: ${result.alreadySeen.map((finding) => `${finding.problem} (${where(finding)})`).join('; ')}`)
+  }
   if (result.unreadableCount > 0) notes.push(`${plural(result.unreadableCount, 'finding')} from the reviewers could not be read.`)
   if (result.refutedCount > 0) notes.push(`${plural(result.refutedCount, 'finding')} refuted by the check and dropped.`)
   if (result.skippedFiles.length > 0) {
@@ -104,11 +106,11 @@ export function buildReviewActionRules(plan: ReviewPlan): string[] {
     'Write the report in plain words, most serious first. For each finding: one line that says what goes wrong with its file and line; then one or two sentences saying for whom and when it happens; then the proof on one line. Do not use internal ids such as F1.',
     'Only important findings and security problems are listed. Of minor and existing findings, say only how many there are and that /review all shows them, unless they are security problems.',
     'Findings marked undecided could not be decided by the check: include them marked as undecided with the reason.',
-    'Say how many findings were refuted and dropped, how many were left out because the report shows at most 20, and how many were already reported earlier in this conversation.',
+    'Say how many findings were refuted and dropped, and how many were left out because the report shows at most 20. Name those in alreadySeen in one short line each: they are still there since an earlier review.',
     'Name the files left out (lock files, generated code, binary files). If files changed in the working tree while the review ran, say which, without guessing who changed them. If REVIEW.md is part of the change, say so.',
     'At the end, say what the review did not look at when notLookedAt is not empty.',
     ...shared,
-    'If complete is false, say plainly that the review is incomplete and why. Never say "no problems found" when the review is incomplete. Only when complete is true, findings is empty and no minor or existing findings were counted may you say no problems were found.',
+    'If complete is false, say plainly that the review is incomplete and why. Never say "no problems found" when the review is incomplete. Only when complete is true, findings and alreadySeen are empty and no minor or existing findings were counted may you say no problems were found.',
   ]
 }
 

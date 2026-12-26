@@ -96,8 +96,8 @@ export interface ReviewResult {
   refutedCount: number
   /** Findings the reviewers returned that could not be read. */
   unreadableCount: number
-  /** Findings already reported earlier in this conversation and left out. */
-  alreadySeenCount: number
+  /** Findings that are still there but were reported in full earlier in this conversation. */
+  alreadySeen: Array<Pick<ReviewFinding, 'file' | 'line' | 'problem'>>
   /** Findings left out because the report shows at most 20. */
   omittedCount: number
   /** Counts of kept findings by kind, before showing only important ones. */

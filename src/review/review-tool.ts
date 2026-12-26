@@ -459,7 +459,7 @@ function assembleReviewResult(
   let undecidedCount = 0
   let checkIncomplete = input.findings.length > 0 && (!check.ran || verdicts === null)
   const seen = new Set(plan.seenFindings ?? [])
-  let alreadySeenCount = 0
+  const alreadySeen: ReviewResult['alreadySeen'] = []
   const kept: ReviewFinding[] = []
 
   for (const finding of input.findings) {
@@ -499,7 +499,7 @@ function assembleReviewResult(
       reviewers: [...finding.reviewers],
     }
     if (!plan.fix && !plan.showAll && seen.has(findingKey(reviewed))) {
-      alreadySeenCount += 1
+      alreadySeen.push({ file: reviewed.file, line: reviewed.line, problem: reviewed.problem })
       continue
     }
     kept.push(reviewed)
@@ -562,7 +562,7 @@ function assembleReviewResult(
     findings,
     refutedCount,
     unreadableCount,
-    alreadySeenCount,
+    alreadySeen,
     omittedCount,
     counts,
     hidden,

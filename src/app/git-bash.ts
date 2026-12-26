@@ -52,7 +52,8 @@ export function fixGitBashPrompt(prompt: string, context: GitBashPromptContext =
   for (const root of candidateRoots(env, context.gitPath ?? Bun.which('git'))) {
     const prefix = `${root}/`.toLowerCase()
     if (!promptLower.startsWith(prefix)) continue
-    const rest = promptSlashes.slice(root.length + 1)
+    // From the original text: backslashes further on belong to the user.
+    const rest = prompt.slice(root.length + 1)
     const match = rest.match(/^([^\s]+)([\s\S]*)$/)
     if (!match) continue
     const name = match[1]!

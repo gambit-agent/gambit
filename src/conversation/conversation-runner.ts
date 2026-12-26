@@ -447,7 +447,9 @@ export class ConversationRunner {
     try {
       if (options.review) {
         const toolCallId = generateId()
-        const args = options.review
+        const plan = options.review
+        // The rules and the user's request are for the reviewers, not for this conversation.
+        const args = { target: plan.target, fix: plan.fix, deep: plan.deep, showAll: plan.showAll }
         const conversationId = this.dependencies.store.conversationId
         await this.upsertToolMessage(toolCallId, {
           toolName: 'review',
@@ -463,7 +465,7 @@ export class ConversationRunner {
         }
         if (toolContext.signal?.aborted) reviewController.abort()
         else toolContext.signal?.addEventListener('abort', onTurnAbort, { once: true })
-        const execution = executor.execute('review', args, {
+        const execution = executor.execute('review', plan, {
           ...toolContext,
           signal: reviewController.signal,
           toolCallId,
@@ -495,11 +497,11 @@ export class ConversationRunner {
           })
           void raced.then(async (outcome) => {
             if (!outcome.ok) {
-              await this.reportBackgroundReviewFailure(conversationId, args, outcome.error)
+              await this.reportBackgroundReviewFailure(conversationId, plan, outcome.error)
               return
             }
-            await this.finishBackgroundReview(conversationId, toolCallId, args, outcome.result.output as ReviewOutcome)
-          })
+            await this.finishBackgroundReview(conversationId, toolCallId, plan, outcome.result.output as ReviewOutcome)
+          }).catch((error) => reportWarning('Could not report a review:', error))
         } else {
           const outcome = await raced
           toolContext.signal?.removeEventListener('abort', onTurnAbort)
@@ -825,7 +827,7 @@ export class ConversationRunner {
       metadata: {
         toolCallId,
         toolName: 'review',
-        toolArgs: plan,
+        toolArgs: { target: plan.target, fix: plan.fix, deep: plan.deep, showAll: plan.showAll },
         toolResult: result,
         toolStatus: 'completed',
       },
