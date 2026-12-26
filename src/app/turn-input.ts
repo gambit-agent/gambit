@@ -171,6 +171,10 @@ export async function prepareTurnInput(
     }
   }
 
+  if (routed.name === 'redo') {
+    return { kind: 'local', output: await runtime.rewinder.redo() }
+  }
+
   if (routed.name === 'fork') {
     const result = await runtime.forkConversation(routed.argument || undefined)
     return {

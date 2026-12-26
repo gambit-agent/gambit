@@ -267,6 +267,15 @@ export class TaskRuntime {
     }
   }
 
+  /** Cancel tasks and wait until they have stopped. */
+  async stop(ids: readonly string[]): Promise<void> {
+    const stopped = ids.map((id) => this.working.get(id)?.promise)
+    await Promise.all(ids.map((id) => this.cancelTask(id)))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([Promise.all(stopped), new Promise((resolve) => { timer = setTimeout(resolve, STOP_TIMEOUT_MS) })])
+    clearTimeout(timer)
+  }
+
   /** Cancel everything this process runs and wait until it has stopped, so commands do not outlive Gambit. */
   async stopAll(timeoutMs = STOP_TIMEOUT_MS): Promise<void> {
     const deadline = Date.now() + timeoutMs

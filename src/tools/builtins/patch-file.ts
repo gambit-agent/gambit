@@ -1,10 +1,14 @@
-import { mkdir, stat, unlink } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import path from 'node:path'
 
 import { getActiveWorkspaceRoot } from '../../lib/workspace-scope'
 import { applyUnifiedDiff, sanitizePatchTargets, splitUnifiedDiffByFile, type ParsedFilePatch } from '../../lib/diff'
 import { describeError } from '../../lib/diagnostics'
 import { relativeWorkspacePath } from '../../lib/workspace'
+import { writeOrDelete } from '../../session/file-history'
+
+/** Writes a file, or deletes it when the content is null. */
+type ChangeFile = (filePath: string, content: string | null) => Promise<void>
 
 /** Every path a patch touches, as written in the patch (for approval prompts). */
 export function listPatchTargets(patch: string, explicitPath?: string): string[] {
@@ -47,7 +51,7 @@ class PatchPlan {
   }
 
   /** Apply the plan; if any file fails, put back the ones already changed. */
-  async commit(): Promise<void> {
+  async commit(changeFile: ChangeFile): Promise<void> {
     // Deletions first, so a case-only rename on a case-insensitive filesystem
     // does not delete the file it just wrote.
     const changes = [...this.staged].sort(([, left], [, right]) => Number(left !== null) - Number(right !== null))
@@ -61,7 +65,7 @@ class PatchPlan {
     try {
       for (const [filePath, content] of changes) {
         applied.push(filePath)
-        await writeOrDelete(filePath, content)
+        await changeFile(filePath, content)
       }
     } catch (error) {
       const unrestored: string[] = []
@@ -76,18 +80,6 @@ class PatchPlan {
       throw new Error(`Failed to apply patch: ${describeError(error)} ${outcome}`, { cause: error })
     }
   }
-}
-
-async function writeOrDelete(filePath: string, content: string | Uint8Array | null): Promise<void> {
-  if (content === null) {
-    await unlink(filePath).catch((error: NodeJS.ErrnoException) => {
-      // Already absent. POSIX reports ENOTDIR when a parent is a regular file.
-      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
-    })
-    return
-  }
-  await mkdir(path.dirname(filePath), { recursive: true })
-  await Bun.write(filePath, content)
 }
 
 async function isSameFile(left: string, right: string): Promise<boolean> {
@@ -106,6 +98,7 @@ export async function applyPatch(
   patch: string,
   explicitPath: string | undefined,
   resolveWritePath: (targetPath: string) => string,
+  changeFile: ChangeFile = writeOrDelete,
 ): Promise<string> {
   const requestedPath = explicitPath?.trim()
   const explicitTarget = requestedPath ? relativeWorkspacePath(resolveWritePath(requestedPath)) : null
@@ -123,7 +116,7 @@ export async function applyPatch(
     const target = resolveWritePath(explicitTarget)
     const current = await plan.read(target)
     plan.stage(target, applyUnifiedDiff(current ?? '', patch))
-    await plan.commit()
+    await plan.commit(changeFile)
     return `${current === null ? 'Created' : 'Updated'} ${explicitTarget} via patch.`
   }
 
@@ -131,7 +124,7 @@ export async function applyPatch(
   for (const filePatch of filePatches) {
     results.push(await stageFilePatch(plan, filePatch, explicitTarget, resolveWritePath))
   }
-  await plan.commit()
+  await plan.commit(changeFile)
   return results.join('\n')
 }
 

@@ -221,7 +221,7 @@ A plugin that fails to load is skipped with a visible warning, and its hooks are
 | `j` / `k` | Pickers | Navigate down / up (vim-style) |
 | `Ctrl+N` / `Ctrl+P` | Pickers | Navigate down / up |
 | `q` / `Escape` | Transcript | Exit transcript mode |
-| `Esc Esc` | Chat | Rewind to previous snapshot (double-press within 400ms) |
+| `Esc Esc` | Chat | [Undo](#undo) your last message and what came of it, files included (double-press within 400ms) |
 
 ### Headless
 
@@ -369,6 +369,14 @@ Long commands such as test runs, builds and servers can also start in the backgr
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
 If the model has only been thinking when you write, it starts over with your message, which costs the thinking tokens spent so far. Text and tool calls it has begun are finished first. MCP tools still have to finish first, too. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
+
+## Undo
+
+`Esc Esc` takes the conversation back to before your last message, along with the files Gambit changed because of it. Press it again to go back further, up to 50 messages in this session. `/redo` right afterwards brings everything back, files included.
+
+- Agents and commands started since that message are stopped, and what those agents edited is undone. A job you started earlier keeps running and keeps its edits. `/redo` does not restart stopped jobs.
+- A file is left as it is when it changed since by you, a command or another program, or when an earlier job changed it too. Gambit lists those files.
+- Only edits made with Gambit's own file tools are undone. What shell commands did, such as installing packages, moving files or committing, stays. So does the work of agents in their own worktree, which was never in your folder.
 
 ## Messaging agents
 

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Esc Esc` also takes back the files Gambit changed since that message, and `/redo` returns them. Files that changed since otherwise are left alone.
 - Type to an agent directly in its `Ctrl+B` view, while it works or to have it continue.
 - A message that arrives while the model is only thinking is taken in right away instead of after the thought.
 - Messages no longer wait for commands or workflows either: they move to the background, also for agents and for commands typed with `!`.
@@ -76,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- Rewinding keeps the results of earlier tool calls. The model used to lose them, and long conversations could not be rewound at all.
 - `/commands`, `!commands` and `# memories` typed while Gambit works are run once the turn ends. They used to be sent to the model as text. Files mentioned with `@` in such messages are attached.
 - `Ctrl+C` once interrupts a turn or clears a draft again instead of closing Gambit.
 - Quitting ends right away and stops background jobs. It used to wait for them with the screen already closed.

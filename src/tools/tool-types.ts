@@ -8,6 +8,7 @@ import type { ShellTaskRunner } from '../tasks/shell-task-runner'
 import type { HookManager } from '../hooks/plugin-hooks'
 import type { TaskRuntime } from '../tasks/task-runtime'
 import type { OnInterrupt } from '../lib/interrupts'
+import type { FileHistory } from '../session/file-history'
 import type { ToolRestriction } from './tool-restriction'
 
 /**
@@ -34,6 +35,8 @@ export interface ToolExecutionContext {
   memoryStore?: MemoryStore
   agentTaskRunner?: AgentTaskRunner
   hookManager?: HookManager
+  /** Remembers files as they were before a change, for rewinding. */
+  fileHistory?: FileHistory
   /** Limits from the `allowed-tools` of active skills and commands. */
   toolRestriction?: ToolRestriction
   agentExecutionOptions?: {

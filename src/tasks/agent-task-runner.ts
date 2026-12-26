@@ -45,6 +45,8 @@ export interface RunAgentTaskInput {
   baseSystemPrompt: string
   agentExecutionOptions?: ToolExecutionContext['agentExecutionOptions']
   extraTools?: ToolSet
+  /** Task of the workflow the agent works for. */
+  partOf?: string
   signal?: AbortSignal
   /** Lets a caller that is waiting be interrupted by the user; the agent then goes on in the background. */
   onInterrupt?: OnInterrupt
@@ -400,10 +402,12 @@ export class AgentTaskRunner {
       agentRunId: runHandle.record.id,
       agentRole: definition.role,
       startedBy: input.agentExecutionOptions?.agentTaskId,
+      partOf: input.partOf,
     }
     const createdTask = resumed
       ? await this.taskRuntime.reopenTask(resumed.task.id, {
           background: input.background ?? true,
+          startedAt: new Date().toISOString(),
           progressSummary: 'Continuing after a message',
           metadata,
         })

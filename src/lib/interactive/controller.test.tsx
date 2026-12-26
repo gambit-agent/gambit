@@ -8,7 +8,6 @@ import { act, useState } from 'react'
 
 import { setWorkspaceRootForTesting } from '../../config'
 import { setUserGambitDirectoryForTesting } from '../../session/user-data-paths'
-import type { UIMessage } from '../../types/chat'
 import { useInteractiveController, type UseInteractiveControllerResult } from './controller'
 import { InteractiveSession } from './session'
 import { loadUserHistoryEntries, resetSessionHistoryForTesting } from './sessionHistory'
@@ -67,8 +66,7 @@ function Composer({
   const controller = useInteractiveController({
     inputValue,
     setInputValue,
-    messages: [] as UIMessage[],
-    setMessages: () => {},
+    createRewindPoint: () => ({ conversationId: 'c', messages: [], time: 0 }),
     isRunning: false,
     performSubmit: async (value) => {
       performSubmit(value)
@@ -143,18 +141,14 @@ function lines(count: number): string {
   return Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n')
 }
 
-test('an opt-in session preserves the reasoning boundary when rewinding', () => {
-  const session = new InteractiveSession(true)
+test('rewind points come back newest first, and old ones are dropped', () => {
+  const session = new InteractiveSession<number>(true)
   expect(session.isThinkingEnabled).toBe(true)
-  const reasoningText = 'First paragraph.\n\nSecond paragraph.'
-  session.pushSnapshot([{
-    id: 'answer',
-    role: 'assistant',
-    content: `Reasoning:\n${reasoningText}\n\nAnswer.`,
-    timestamp: new Date(),
-    metadata: { reasoningText },
-  }])
-  expect(session.popSnapshot()?.[0]?.metadata?.reasoningText).toBe(reasoningText)
+  for (let point = 1; point <= 60; point += 1) session.pushRewindPoint(point)
+  expect([session.popRewindPoint(), session.popRewindPoint()]).toEqual([60, 59])
+  let last: number | undefined
+  for (let point = session.popRewindPoint(); point !== undefined; point = session.popRewindPoint()) last = point
+  expect(last).toBe(11)
 })
 
 test('Tab toggles thinking traces on and off from a hidden default', async () => {

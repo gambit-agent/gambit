@@ -1,13 +1,15 @@
-import { mkdir, readdir, stat } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 
-import { MAX_FILE_CHARS } from '../../config'
+import { MAX_FILE_CHARS, workspaceRoot } from '../../config'
 import { createUnifiedDiff } from '../../lib/change-diff'
 import { truncate } from '../../lib/text'
 import { relativeWorkspacePath, resolveReadablePath, resolveWorkspacePath } from '../../lib/workspace'
 import { getActiveWorkspaceRoot } from '../../lib/workspace-scope'
 import { isSessionPlanFile } from '../../plans/plan-store'
-import type { AnyToolDefinition, ToolDefinition } from '../tool-types'
+import { writeOrDelete } from '../../session/file-history'
+import { getJobStart } from '../../tasks/running-tasks'
+import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
 import {
   editFileSchema,
   globFilesSchema,
@@ -148,6 +150,21 @@ function replaceExact(content: string, oldString: string, newString: string, rep
   return `${content.slice(0, first)}${newString}${content.slice(first + oldString.length)}`
 }
 
+/** Change a file and, when a rewind could reach it, remember how it was. */
+async function changeFile(context: ToolExecutionContext, filePath: string, content: string | null): Promise<void> {
+  const { fileHistory, taskRuntime } = context
+  // An isolated agent works in its own checkout, which is brought over separately.
+  if (!fileHistory || context.workspaceRoot !== workspaceRoot || isSessionPlanFile(filePath)) {
+    return writeOrDelete(filePath, content)
+  }
+  const agentTaskId = context.agentExecutionOptions?.agentTaskId
+  await fileHistory.change(
+    filePath,
+    content,
+    agentTaskId && taskRuntime ? getJobStart(taskRuntime.getSnapshot().tasks, agentTaskId) : undefined,
+  )
+}
+
 function resolveWritePath(targetPath: string): string {
   const candidate = path.resolve(getActiveWorkspaceRoot(), targetPath)
   if (isSessionPlanFile(candidate)) {
@@ -193,7 +210,7 @@ export function createFileTools(): AnyToolDefinition[] {
     description:
       'Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes and patchFile for multi-file diffs.',
     inputSchema: writeFileSchema,
-    execute: async ({ path: targetPath, content }) => {
+    execute: async ({ path: targetPath, content }, context) => {
       const normalizedPath = ensureNonEmptyString(targetPath, 'path')
       if (typeof content !== 'string') {
         throw new Error('Parameter "content" must be a string.')
@@ -211,9 +228,8 @@ export function createFileTools(): AnyToolDefinition[] {
         newText: content,
       })
 
-      await mkdir(path.dirname(resolvedPath), { recursive: true })
-      const bytesWritten = await Bun.write(resolvedPath, content)
-      return formatFileChangeResult(`Wrote ${bytesWritten} bytes to ${relativePath}.`, diff)
+      await changeFile(context, resolvedPath, content)
+      return formatFileChangeResult(`Wrote ${Buffer.byteLength(content)} bytes to ${relativePath}.`, diff)
     },
     getPermissionRequest: ({ path: targetPath }) => ({
       subject: `Write file: ${targetPath}`,
@@ -230,7 +246,7 @@ export function createFileTools(): AnyToolDefinition[] {
     description:
       'Replace exact text in an existing workspace file using oldString and newString.',
     inputSchema: editFileSchema,
-    execute: async ({ path: targetPath, oldString, newString, replaceAll }) => {
+    execute: async ({ path: targetPath, oldString, newString, replaceAll }, context) => {
       const normalizedPath = ensureNonEmptyString(targetPath, 'path')
       if (typeof oldString !== 'string' || typeof newString !== 'string') {
         throw new Error('Parameters "oldString" and "newString" must be strings.')
@@ -255,7 +271,7 @@ export function createFileTools(): AnyToolDefinition[] {
         newText,
       })
 
-      await Bun.write(resolvedPath, newText)
+      await changeFile(context, resolvedPath, newText)
       return formatFileChangeResult(`Edited ${relativePath}.`, diff)
     },
     getPermissionRequest: ({ path: targetPath, replaceAll }) => ({
@@ -275,12 +291,12 @@ export function createFileTools(): AnyToolDefinition[] {
     inputSchema: patchFileSchema,
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('patchFile', context.input, result, context.artifactPath),
-    execute: async ({ path: targetPath, patch }) => {
+    execute: async ({ path: targetPath, patch }, context) => {
       const normalizedPatch = ensureNonEmptyString(patch, 'patch')
       if (normalizedPatch.includes('*** Begin Patch')) {
         throw new Error('apply_patch formatted patches are not supported.')
       }
-      return applyPatch(normalizedPatch, targetPath, resolveWritePath)
+      return applyPatch(normalizedPatch, targetPath, resolveWritePath, (filePath, content) => changeFile(context, filePath, content))
     },
     getPermissionRequest: ({ path: targetPath, patch }) => {
       const targets = listPatchTargets(patch, targetPath)
