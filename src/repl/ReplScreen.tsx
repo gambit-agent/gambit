@@ -261,7 +261,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     onCyclePermissionMode: () => {
       const newMode = runtime.permissionEngine.cycleMode()
       const activeRequest = runtime.permissionEngine.getSnapshot().activeRequest
-      if (newMode === 'Auto-accept' && activeRequest) {
+      if (newMode === 'Auto-accept' && activeRequest && !activeRequest.metadata?.askedBecause) {
         void runtime.permissionEngine.resolve(activeRequest.id, 'allow')
       }
     },

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `Esc Esc` also takes back the files Gambit changed since that message, and `/redo` returns them. Files that changed since otherwise are left alone.
+- Permission rules: allow, ask about or forbid commands, files, MCP tools and agents, in every mode. Press `A` at a prompt to always allow something, or use `/permissions`.
 - Type to an agent directly in its `Ctrl+B` view, while it works or to have it continue.
 - A message that arrives while the model is only thinking is taken in right away instead of after the thought.
 - Messages no longer wait for commands or workflows either: they move to the background, also for agents and for commands typed with `!`.

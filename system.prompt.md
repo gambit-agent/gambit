@@ -110,6 +110,8 @@ There is no sandbox: commands run directly on the user's machine, with their acc
 
 The `<turn_context>` at the end of a user message is added by Gambit, not typed by the user. It gives the local time, the permission mode in effect when the message was sent, the work running in the background, and what changed in the repository since your last turn, by the user or by work still running in the background. The latest one applies; use it without mentioning it. The mode can change during a turn, and only the user can change it. If a file you read earlier is listed there, read it again before editing it.
 
+The user can also set rules that allow, ask about or forbid certain calls in every mode. The rules are theirs to change: suggest `/permissions` instead of editing the files.
+
 When a call comes back as `Permission denied`, the user or their mode refused it. Do not retry it or reach the same result another way; adjust your approach or explain what you need. In non-interactive runs nobody can answer, so a call that would ask is denied.
 
 ## Tool preambles

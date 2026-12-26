@@ -308,7 +308,7 @@ export class GambitAcpAgent {
   private async requestPermission(
     session: AcpSession | null,
     input: PermissionEvaluationInput,
-  ): Promise<'allow' | 'deny'> {
+  ): Promise<'allow' | 'deny' | 'always'> {
     if (!session) return 'deny'
     await session.bridge?.flush()
     const toolCallId = typeof input.metadata?.toolCallId === 'string'
@@ -325,12 +325,15 @@ export class GambitAcpAgent {
       },
       options: [
         { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+        ...(typeof input.metadata?.suggestedRule === 'string'
+          ? [{ optionId: 'allow-always', name: `Always allow ${input.metadata.suggestedRule} here`, kind: 'allow_always' as const }]
+          : []),
         { optionId: 'reject-once', name: 'Reject once', kind: 'reject_once' },
       ],
     }, { cancellationSignal: session.controller?.signal })
-    return response.outcome.outcome === 'selected' && response.outcome.optionId === 'allow-once'
-      ? 'allow'
-      : 'deny'
+    if (response.outcome.outcome !== 'selected') return 'deny'
+    if (response.outcome.optionId === 'allow-always') return 'always'
+    return response.outcome.optionId === 'allow-once' ? 'allow' : 'deny'
   }
 
   private getSession(sessionId: string): AcpSession {

@@ -187,30 +187,40 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     if (restricted) {
       throw new Error(restricted)
     }
-    if (!context.permissionEngine || (definition.readOnly && !definition.getPermissionRequest)) {
+    const { permissionEngine } = context
+    if (!permissionEngine) {
       return
     }
 
-    const permissionRequest = definition.getPermissionRequest
-      ? await definition.getPermissionRequest(state.parsedInput)
-      : { subject: `Run ${definition.displayName}` }
-    if (!permissionRequest) {
+    const input = state.parsedInput
+    const needed = definition.getPermissionRequest
+      ? await definition.getPermissionRequest(input)
+      : definition.readOnly ? null : { subject: `Run ${definition.displayName}` }
+    const ruling = await permissionEngine.checkRules(state.toolId, {
+      ...(input as Record<string, unknown>),
+      shellDirectives: needed?.metadata?.shellDirectives,
+    })
+    if (ruling?.action === 'deny') {
+      throw new Error(`Permission denied for ${state.toolId} by the rule "${ruling.rule}". The user set it on purpose: do not reach the same result another way.`)
+    }
+    if (!needed && ruling?.action !== 'ask') {
       return
     }
 
+    const target = (input as { path?: unknown } | null)?.path
     const request = this.permissionPolicy.buildToolRequest(
       state.definition,
-      state.parsedInput,
-      permissionRequest,
+      input,
+      needed ?? { subject: `${definition.displayName}${typeof target === 'string' ? `: ${target}` : ''}` },
     )
-    const decision = await context.permissionEngine.request({
+    const decision = await permissionEngine.request({
       ...request,
       metadata: {
         ...request.metadata,
         toolCallId: state.toolCallId,
-        input: state.parsedInput,
+        input,
       },
-    })
+    }, ruling)
     if (decision === 'deny') {
       throw new Error(`Permission denied for ${state.toolId}.`)
     }

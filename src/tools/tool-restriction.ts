@@ -1,3 +1,4 @@
+import { isCommandCovered } from '../permissions/command-match'
 import { canonicalToolId, resolveToolName } from './tool-aliases'
 
 /**
@@ -45,27 +46,6 @@ export function parseToolRule(entry: string): ToolRule {
     command: toolId === 'bash' ? effective : undefined,
     ignoredArgument: toolId === 'bash' ? undefined : effective,
   }
-}
-
-/**
- * True when `command` is a single simple command. A rule for `git add` must not
- * admit `git add . && rm -rf /`, a redirect or a substitution.
- */
-function isSingleCommand(command: string): boolean {
-  // Escaped quotes would throw off the quote stripping below.
-  if (/\\['"]/.test(command)) return false
-  const withoutLiterals = command.replace(/'[^']*'/g, '')
-  if (/`|\$\(/.test(withoutLiterals)) return false
-  return !/[;&|<>\n'"]/.test(withoutLiterals.replace(/"[^"]*"/g, ''))
-}
-
-function matchesCommand(pattern: string, command: string): boolean {
-  if (!isSingleCommand(command)) return false
-  const prefix = /^(.*?)(?::\*|\s\*)$/.exec(pattern)?.[1]
-  const normalized = command.trim().replace(/\s+/g, ' ')
-  return prefix === undefined
-    ? normalized === pattern
-    : normalized === prefix || normalized.startsWith(`${prefix} `)
 }
 
 /** Whether a rule is about a tool, leaving aside any limit on its input. */
@@ -127,7 +107,7 @@ export class ToolRestriction {
     const command = (input as { command?: unknown } | null | undefined)?.command
     return layers.some((layer) => layer.rules.some((rule) =>
       toolRuleMatches(rule, toolId)
-      && (rule.command === undefined || (typeof command === 'string' && matchesCommand(rule.command, command)))))
+      && (rule.command === undefined || (typeof command === 'string' && isCommandCovered(rule.command, command)))))
   }
 
   private describe(layers: readonly Layer[], id: string): string {
