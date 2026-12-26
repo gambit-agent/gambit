@@ -56,6 +56,8 @@ export interface ToolExecutionContext {
     workspaceRoot?: string
     /** Task of the agent making the calls. Absent for the main conversation. */
     agentTaskId?: string
+    /** Name of that agent's definition. */
+    agentRole?: string
     /** The delegating agent's restriction, which its children inherit. */
     toolRestriction?: ToolRestriction
   }

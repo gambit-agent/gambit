@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { buildGoalRunPrompt, getConversationGoal } from '../conversation/goal'
+import { HookManager } from '../hooks/plugin-hooks'
 import type { AppRuntime } from './bootstrap'
 import { prepareTurnInput, runPreparedTurn } from './turn-input'
 
@@ -119,12 +120,15 @@ test('command.execute.after fires once the turn is over, even when it fails', as
       turnContext: { describe: async () => 'ctx' },
       taskRuntime: { getSnapshot: () => ({ tasks: [] }) },
       permissionEngine: { getSnapshot: () => ({ mode: 'Normal' }) },
-      hookManager: {
-        runCommandAfter: async (input: { command: string; content?: string }) => {
-          calls.push(`after:${input.command}:${input.content}`)
-          throw new Error('hook errors must not escape')
+      hookManager: HookManager.fromHooks([{
+        filePath: 'plugin.ts',
+        hooks: {
+          'command.execute.after': async ({ command }, { content }) => {
+            calls.push(`after:${command}:${content}`)
+            throw new Error('hook errors must not escape')
+          },
         },
-      },
+      }]),
     } as unknown as AppRuntime
 
     const turn = runPreparedTurn(

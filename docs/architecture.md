@@ -33,7 +33,7 @@ flowchart TD
     PERM["PermissionEngine"]
     QUES["QuestionEngine"]
     TASK["TaskRuntime"]
-    HOOK["HookManager<br/>.gambit/plugins"]
+    HOOK["HookManager<br/>hooks.json, plugins"]
   end
 
   subgraph Tools["Tool plane"]
@@ -220,7 +220,7 @@ flowchart LR
 | Commands | one command registry | `src/app/turn-input.ts` prepares and runs input for the TUI, headless mode and ACP; each front end keeps only the commands it owns |
 | Tasks | runtime separate from durable work items | `src/tasks/*` plus placeholder `src/workboard/*` |
 | Memory | typed markdown, always listed in the system prompt | implemented in `src/memory/*` |
-| Extensions | plugins contribute hooks, later tools/providers | hooks only (`src/hooks/plugin-hooks.ts`); plugin ecosystem is a non-goal for this phase |
+| Extensions | plugins contribute hooks, later tools/providers | hooks only (`src/hooks/plugin-hooks.ts`), and commands from `hooks.json` (`src/hooks/command-hooks.ts`); plugin ecosystem is a non-goal for this phase |
 | Frontends | shell + panels | `src/app/*` + `src/repl/*` + `src/ui/*`; ACP reuses bootstrap |
 
 ## Rules the code relies on

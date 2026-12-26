@@ -147,7 +147,7 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
 
 ### Trusted folders
 
-The first time you open a repository, Gambit asks whether you trust it. Until you do, its plugins are not loaded and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to load the plugins of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
+The first time you open a repository, Gambit asks whether you trust it. Until you do, its plugins and hooks do not run and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to run the plugins and hooks of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
 
 ### Permission rules
 
@@ -178,7 +178,7 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, or use a separate account.
 - Allow rules do not apply in Plan mode where it forbids something.
 
-Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
+Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file, or the project's hooks, always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
 
 ### Web
 
@@ -244,6 +244,24 @@ Dynamic workflows are useful for decomposable work such as fan-out research, adv
 
 Agent Skills are loaded from `SKILL.md` files under `~/.gambit/skills/` and `./.gambit/skills/` (and the cross-client `.agents/skills/` convention at both scopes). See [Agent Skills](#agent-skills) below.
 
+### Hooks
+
+Hooks are commands of yours that Gambit runs at certain points, such as before a commit, when an agent finishes, or when it needs you. They can stop something, add a note for the model, or send it back to work. Put them in `~/.gambit/hooks.json`, or in `.gambit/hooks.json` for one project:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "if": "Bash(git commit:*)", "command": "npm test >&2 || exit 2" }] }
+    ]
+  }
+}
+```
+
+The format is that of Claude Code's settings. `/hooks` lists what is active. See [Hooks](docs/hooks.md) for all events, with more examples.
+
+### Plugins
+
 Plugins are loaded from `~/.gambit/plugins/` and, in a [trusted folder](#trusted-folders), from `./.gambit/plugins/` and `./.opencode/plugins/`. A plugin exports a function returning hooks such as `tool.execute.before`, `tool.execute.after`, `command.execute.before`, `command.execute.after`, and `event`.
 
 | Hook | Runs | Can change |
@@ -252,7 +270,7 @@ Plugins are loaded from `~/.gambit/plugins/` and, in a [trusted folder](#trusted
 | `tool.execute.after` | Once per call. A failed call has `output.output` undefined and `output.metadata` set to `{ status: 'failed', error }` | `output.output`, `output.summary` (successful calls only) |
 | `command.execute.before` | After a custom slash command is expanded | `output.content` |
 | `command.execute.after` | Once the command's model turn has ended, including on failure or interruption | Nothing |
-| `event` | For `tool.execute.before`, `tool.execute.after` and `command.executed` | Nothing |
+| `event` | For `tool.execute.before`, `tool.execute.after`, `command.executed`, and the [hook events](docs/hooks.md#events) that are not about tools | Nothing |
 
 A plugin that fails to load is skipped with a visible warning, and its hooks are not active for that session.
 
@@ -571,7 +589,7 @@ src/
 ├── app/            # Launch options, bootstrap, help, headless runner, install
 ├── config.ts       # Environment-driven configuration (paths, budgets, limits)
 ├── conversation/   # Conversation state machine and runner
-├── hooks/          # Plugin hook loading and dispatch
+├── hooks/          # Hooks: commands from hooks.json, and plugins
 ├── lib/            # Shared utilities (diff, slash commands, shortcuts, MCP config, ...)
 ├── memory/         # Typed memory persistence
 ├── permissions/    # Permission engine and prompts

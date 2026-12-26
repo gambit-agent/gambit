@@ -7,10 +7,10 @@ import { getChildEnvObject } from '../lib/env'
 import { isInterrupted, type OnInterrupt } from '../lib/interrupts'
 import { appendTruncationNotice, collectBoundedText } from '../lib/process-output'
 import { formatShellResult } from '../lib/shell-output'
+import { trackProcessTree } from './process-tree'
 import { appendTaskOutput, writeTaskOutput } from './task-output'
 import type { TaskRecord } from './task-types'
 import { TaskRuntime } from './task-runtime'
-import { trackWindowsJob } from './windows-job'
 
 export interface ShellTaskResult {
   task: TaskRecord
@@ -194,46 +194,7 @@ export class ShellTaskRunner {
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 
-      const job = isWindows && child.pid ? trackWindowsJob(child.pid) : null
-      const killProcessTree = (force: boolean) => {
-        const pid = child.pid
-        if (typeof pid !== 'number' || pid <= 0) {
-          return
-        }
-        if (isWindows) {
-          if (job?.terminate()) return
-          try {
-            // /t includes descendants, /f forces termination.
-            spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
-              stdio: 'ignore',
-              windowsHide: true,
-            }).on('error', () => {
-              try {
-                child.kill()
-              } catch {
-                // Process already exited.
-              }
-            })
-          } catch {
-            try {
-              child.kill()
-            } catch {
-              // Process already exited.
-            }
-          }
-          return
-        }
-        const signal: NodeJS.Signals = force ? 'SIGKILL' : 'SIGTERM'
-        try {
-          process.kill(-pid, signal)
-        } catch {
-          try {
-            child.kill(signal)
-          } catch {
-            // Process already exited.
-          }
-        }
-      }
+      const { kill: killProcessTree, release: releaseProcessTree } = trackProcessTree(child)
 
       let escalation: ReturnType<typeof setTimeout> | null = null
       const onAbort = () => {
@@ -339,7 +300,7 @@ export class ShellTaskRunner {
           timedOut,
         }
       } finally {
-        job?.close()
+        releaseProcessTree()
         controller.signal.removeEventListener('abort', onAbort)
         if (escalation) {
           clearTimeout(escalation)

@@ -6,7 +6,9 @@ import { runInWorkspace } from '../lib/workspace-scope'
 import { describeError, reportWarning } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
 import { getUserGambitDirectory } from '../session/user-data-paths'
+import { formatHookContext, type HookCall, type HookOutcome } from '../hooks/command-hooks'
 import { PermissionPolicy } from '../permissions/permission-policy'
+import { isUserDecision } from '../permissions/user-rules'
 import type { AnyToolDefinition, ToolCapability, ToolEventRecord, ToolExecutionContext } from './tool-types'
 import type { ToolRegistry } from './tool-registry'
 
@@ -40,6 +42,10 @@ interface ExecutionState {
   rawInput: unknown
   parsedInput?: unknown
   afterHookRan?: boolean
+  /** What PreToolUse hooks said about the call. */
+  hooks?: HookOutcome
+  /** Everything that could still refuse the call has let it through. */
+  hasStarted?: boolean
 }
 
 const capabilityAccessors: Record<ToolCapability, (context: ToolExecutionContext) => boolean> = {
@@ -94,8 +100,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       })
       state.parsedInput = await this.parseInput(state, context)
     } catch (error) {
-      await this.fail(state, context, error)
-      throw error
+      throw await this.fail(state, context, error)
     }
 
     let result: ToolExecutionResult
@@ -106,6 +111,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       const executionContext = this.createExecutionContext(context, state.toolCallId)
       this.assertCapabilities(state.definition, executionContext)
 
+      state.hasStarted = true
       // Heterogeneous-registry boundary: the parsed input was validated by
       // the definition's own zod schema above, so the schema-typed execute
       // parameter is satisfied; `never` avoids an `any` cast at the call site.
@@ -118,10 +124,9 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
         context,
       )
       const hookedOutput = await this.runAfterHook(state, context, normalized)
-      result = this.complete(state, hookedOutput, normalized)
+      result = this.complete(state, await this.addHookContext(state, context, hookedOutput), normalized)
     } catch (error) {
-      await this.fail(state, context, error)
-      throw error
+      throw await this.fail(state, context, error)
     }
 
     // The tool has run: a failing observer must not turn success into an error.
@@ -175,7 +180,38 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
         })
       : state.rawInput
 
-    return state.definition.inputSchema.parse(hookedInput)
+    const parsed: unknown = state.definition.inputSchema.parse(hookedInput)
+    if (!context.hookManager) return parsed
+    state.hooks = await context.hookManager.commands.run('PreToolUse', this.describeCall(state, context, parsed))
+    if (state.hooks.blocked) throw new Error(`A hook of the user stopped this call: ${state.hooks.blocked}`)
+    return state.hooks.updatedInput ? state.definition.inputSchema.parse(state.hooks.updatedInput) : parsed
+  }
+
+  private describeCall(state: ExecutionState, context: Partial<ToolExecutionContext>, input: unknown): HookCall {
+    const { agentTaskId, agentRole } = context.agentExecutionOptions ?? {}
+    return {
+      tool: { id: state.toolId, input },
+      data: { tool_use_id: state.toolCallId },
+      agent: agentTaskId ? { id: agentTaskId, type: agentRole } : undefined,
+      cwd: context.workspaceRoot ?? this.workspaceRoot,
+      signal: context.signal,
+    }
+  }
+
+  /** Runs the hooks for what a call returned, and adds what they and those before it have to say. */
+  private async addHookContext<Result extends { output: unknown; summary?: string }>(
+    state: ExecutionState,
+    context: Partial<ToolExecutionContext>,
+    result: Result,
+  ): Promise<Result> {
+    if (!context.hookManager) return result
+    const call = this.describeCall(state, context, state.parsedInput)
+    const after = await context.hookManager.commands.run('PostToolUse', { ...call, data: { ...call.data, tool_response: result.output } })
+    const note = formatHookContext([...(state.hooks?.context ?? []), ...after.context])
+    if (!note) return result
+    const { output } = result
+    if (typeof output === 'string') return { ...result, output: `${output}\n\n${note}` }
+    return { ...result, output: output && typeof output === 'object' && !Array.isArray(output) ? { ...output, hookContext: note } : { output, hookContext: note } }
   }
 
   private async evaluatePermission(
@@ -196,13 +232,17 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     const needed = definition.getPermissionRequest
       ? await definition.getPermissionRequest(input)
       : definition.readOnly ? null : { subject: `Run ${definition.displayName}` }
-    const ruling = await permissionEngine.checkRules(state.toolId, {
+    let ruling = await permissionEngine.checkRules(state.toolId, {
       ...(input as Record<string, unknown>),
       shellDirectives: needed?.metadata?.shellDirectives,
     })
     if (ruling?.action === 'deny') {
       throw new Error(`Permission denied for ${state.toolId} by the rule "${ruling.rule}". The user set it on purpose: do not reach the same result another way.`)
     }
+    const { permission, permissionReason } = state.hooks ?? {}
+    if (permission === 'ask') ruling = { action: 'ask', rule: permissionReason ?? 'a hook' }
+    // The user's own rules and questions to the user come before a hook's yes.
+    else if (permission === 'allow' && !ruling && !isUserDecision(state.toolId)) ruling = { action: 'allow', rule: 'a hook' }
     if (!needed && ruling?.action !== 'ask') {
       return
     }
@@ -402,7 +442,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     state: ExecutionState,
     context: Partial<ToolExecutionContext>,
     error: unknown,
-  ): Promise<void> {
+  ): Promise<unknown> {
     const failedEvent: ToolEventRecord = {
       kind: 'tool',
       toolId: state.toolId,
@@ -422,6 +462,13 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       reportWarning(`A tool.execute.after hook failed for ${state.toolId}:`, hookError)
     }
     await this.emitAfterEvent(state, context, { status: 'failed', error: failedEvent.error })
+    if (!state.hasStarted || !context.hookManager || context.signal?.aborted) return error
+    const call = this.describeCall(state, context, state.parsedInput)
+    const { context: notes } = await context.hookManager.commands
+      .run('PostToolUseFailure', { ...call, data: { ...call.data, error: failedEvent.error } })
+      .catch(() => ({ context: [] }))
+    const note = formatHookContext([...(state.hooks?.context ?? []), ...notes])
+    return note ? new Error(`${failedEvent.error}\n\n${note}`, { cause: error }) : error
   }
 
   /** Notify plugins that observe tool calls through the generic `event` hook. */

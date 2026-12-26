@@ -3,6 +3,7 @@ import { testRender } from '@opentui/react/test-utils'
 import { act } from 'react'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
+import { HookManager } from '../../hooks/plugin-hooks'
 import { useReplSubmit } from './useReplSubmit'
 
 type Submit = ReturnType<typeof useReplSubmit>
@@ -22,7 +23,8 @@ async function mountSubmit(options: { modelId?: string | null; status?: 'idle' |
       setError: (error: string | null) => void errors.push(error),
     },
     turnContext: { describe: async () => 'ctx' },
-      taskRuntime: { getSnapshot: () => ({ tasks: [] }) },
+    taskRuntime: { getSnapshot: () => ({ tasks: [] }) },
+    hookManager: HookManager.fromHooks([]),
     permissionEngine: { getSnapshot: () => ({ mode: 'Normal' }) },
     conversationRunner: {
       runTurn: async (turn: Record<string, unknown>) => {
