@@ -1,7 +1,7 @@
 import vm from 'node:vm'
 
 import { createLimiter } from '../lib/concurrency'
-import type { AgentRole } from '../agents/agent-types'
+import { BUILT_IN_AGENT_NAMES, type AgentRole } from '../agents/agent-types'
 import { parseWorkflowScript } from './workflow-parser'
 import type {
   JsonSchema,
@@ -25,7 +25,6 @@ const WORKFLOW_TOOLS = new Set([
 const MAX_TOOL_CALLS = 64
 const MAX_WORKFLOW_CONCURRENCY = 16
 const DEFAULT_WORKFLOW_EXECUTION_TIMEOUT_MS = 1000
-const AGENT_ROLES: readonly AgentRole[] = ['default', 'explorer', 'worker']
 
 export async function runWorkflow<T = unknown>(
   script: string,
@@ -34,6 +33,7 @@ export async function runWorkflow<T = unknown>(
   const started = Date.now()
   const { meta, body } = parseWorkflowScript(script)
   const state: RuntimeState = { logs: [], phases: [], agentCount: 0, spent: 0 }
+  const roles = [...BUILT_IN_AGENT_NAMES, ...(options.customAgents ?? [])]
   const concurrency = normalizeConcurrency(options.concurrency)
   const limiter = createLimiter(concurrency)
   let toolCount = 0
@@ -103,7 +103,7 @@ export async function runWorkflow<T = unknown>(
     const normalizedOptions = normalizeAgentOptions(agentOptions)
     const assignedPhase = normalizedOptions.phase ?? state.currentPhase
     const requestedLabel = normalizedOptions.label?.trim()
-    const role = normalizeAgentRole(normalizedOptions)
+    const role = resolveAgentRole(normalizedOptions, roles)
 
     return schedule(async () => {
       state.agentCount++
@@ -118,7 +118,7 @@ export async function runWorkflow<T = unknown>(
           schema: normalizedOptions.schema,
           modelId: normalizedOptions.model,
           isolation: normalizedOptions.isolation,
-          instructions: buildAgentInstructions(assignedPhase, normalizedOptions),
+          instructions: buildAgentInstructions(assignedPhase, normalizedOptions, role),
           signal,
         })
         throwIfAborted()
@@ -351,7 +351,7 @@ function normalizeAgentOptions(value: unknown): WorkflowAgentOptions {
     model: optionalString(options.model, 'agent model'),
     isolation: options.isolation,
     agentType: optionalString(options.agentType, 'agent type'),
-    role: normalizeRoleValue(options.role),
+    role: optionalString(options.role, 'agent role'),
     schema,
   }
 }
@@ -367,12 +367,16 @@ function normalizeJsonSchema(schema: unknown): JsonSchema | undefined {
   return schema as JsonSchema
 }
 
-function normalizeRoleValue(role: unknown): AgentRole | undefined {
-  return typeof role === 'string' && AGENT_ROLES.includes(role as AgentRole) ? (role as AgentRole) : undefined
-}
-
-function normalizeAgentRole(options: WorkflowAgentOptions): AgentRole {
-  return options.role ?? normalizeRoleValue(options.agentType) ?? 'default'
+/**
+ * A role decides what the agent may do, so an unknown one is an error rather
+ * than a fall back to the broad default. `agentType` may also be free text,
+ * which is passed on as a persona.
+ */
+function resolveAgentRole(options: WorkflowAgentOptions, roles: readonly AgentRole[]): AgentRole {
+  if (options.role !== undefined && !roles.includes(options.role)) {
+    throw new TypeError(`unknown agent role "${options.role}"; use one of: ${roles.join(', ')}`)
+  }
+  return options.role ?? roles.find((role) => role === options.agentType) ?? 'default'
 }
 
 function assertStructuredCloneable(value: unknown, name: string): void {
@@ -390,12 +394,16 @@ function defaultAgentLabel(phase: string | undefined, index: number): string {
   return phase ? `${phase} agent ${index}` : `agent ${index}`
 }
 
-function buildAgentInstructions(phase: string | undefined, options: WorkflowAgentOptions): string | undefined {
+function buildAgentInstructions(
+  phase: string | undefined,
+  options: WorkflowAgentOptions,
+  role: AgentRole,
+): string | undefined {
   const lines = ['This is a Gambit dynamic workflow subagent. Stay focused on the delegated task and return the requested result.']
   if (phase) {
     lines.push(`Workflow phase: ${phase}`)
   }
-  if (options.agentType) {
+  if (options.agentType && options.agentType !== role) {
     lines.push(`Requested subagent type/persona: ${options.agentType}`)
   }
   if (options.model) {

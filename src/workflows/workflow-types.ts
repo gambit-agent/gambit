@@ -61,6 +61,8 @@ export interface WorkflowRunOptions {
   cwd?: string
   args?: unknown
   agent: WorkflowAgentRunner
+  /** Names usable as an agent's role besides the built-in ones. */
+  customAgents?: readonly string[]
   callTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<unknown>
   concurrency?: number
   tokenBudget?: number | null

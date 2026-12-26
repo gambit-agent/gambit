@@ -1,8 +1,12 @@
+import type { ReasoningEffort } from '../lib/model'
 import type { AgentToolId } from './agent-tool-policy'
 
-const AGENT_ROLES = ['default', 'explorer', 'worker'] as const
+export const BUILT_IN_AGENT_NAMES = ['default', 'explorer', 'worker'] as const
 
-export type AgentRole = (typeof AGENT_ROLES)[number]
+export type BuiltInAgentName = (typeof BUILT_IN_AGENT_NAMES)[number]
+
+/** A built-in agent name or the name of a custom agent. */
+export type AgentRole = string
 
 export interface AgentDefinition {
   id: string
@@ -10,6 +14,17 @@ export interface AgentDefinition {
   description: string
   systemPromptAddendum?: string
   allowedToolIds?: readonly AgentToolId[]
+  /** Limits within a tool, such as `Bash(git diff:*)`, in `allowed-tools` syntax. */
+  toolRules?: readonly string[]
+  /** Runs on this model instead of the one that delegated to it. */
+  modelId?: string
+  reasoningEffort?: ReasoningEffort
+  /** Model steps before the agent is stopped. */
+  maxTurns?: number
+  /** Skills whose instructions the agent starts with. */
+  skills?: readonly string[]
+  /** Used when the call does not ask for isolation itself. */
+  isolation?: 'worktree'
 }
 
 export type AgentRunStatus = 'pending' | 'running' | 'completed' | 'failed'

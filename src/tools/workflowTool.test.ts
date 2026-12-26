@@ -82,7 +82,7 @@ return value
   expect(captured).toHaveLength(1)
   expect(captured[0]?.role).toBe('explorer')
   expect(captured[0]?.background).toBe(false)
-  expect(captured[0]?.modelId).toBe('alternate-model')
+  expect(captured[0]?.model).toBe('alternate-model')
   expect(captured[0]?.baseSystemPrompt).toBe('base plus goal')
   expect(captured[0]?.agentExecutionOptions?.delegationDepth).toBe(1)
   expect(captured[0]?.agentExecutionOptions?.maxDelegationDepth).toBe(3)

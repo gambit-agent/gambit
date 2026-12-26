@@ -23,7 +23,8 @@ declare global {
     model?: string
     isolation?: 'worktree'
     agentType?: string
-    role?: 'default' | 'explorer' | 'worker'
+    /** 'default', 'explorer', 'worker' or a custom agent's name. */
+    role?: string
   }
 
   interface WorkflowBudget {

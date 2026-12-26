@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, rename } from 'node:fs/promises'
+import { mkdir, readdir, rename } from 'node:fs/promises'
 import path from 'node:path'
 
 import { getUserGambitDirectory } from './user-data-paths'
@@ -41,6 +41,11 @@ export async function migrateProjectGambitData(projectRoot: string): Promise<voi
     const source = path.join(projectGambitDir, entry)
     const target = path.join(userGambitDir, entry)
     if (!existsSync(source) || existsSync(target)) {
+      continue
+    }
+    // `agents` held agent runs, one directory each. It now holds the project's
+    // agent files, which belong to the repository.
+    if (entry === 'agents' && (await readdir(source)).some((name) => name.endsWith('.md'))) {
       continue
     }
     await mkdir(path.dirname(target), { recursive: true })

@@ -1,6 +1,8 @@
 import type { AnyToolDefinition, ToolDefinition, ToolExecutionContext } from '../tool-types'
 import { maxDelegationDepth as defaultMaxDelegationDepth } from '../../config'
-import { runAgentsSchema, spawnAgentSchema } from './schemas'
+import { describeCustomAgents } from '../../agents/agent-definitions'
+import type { CustomAgentDefinition } from '../../agents/agent-files'
+import { createRunAgentsSchema, createSpawnAgentSchema } from './schemas'
 import {
   formatAgentBatchResult,
   summarizeBuiltInToolCompletion,
@@ -31,12 +33,18 @@ export function delegationContext(context: ToolExecutionContext) {
   }
 }
 
-export function createAgentTools(): AnyToolDefinition[] {
+export function createAgentTools(customAgents: readonly CustomAgentDefinition[] = []): AnyToolDefinition[] {
+  const names = customAgents.map((agent) => agent.id)
+  const runAgentsSchema = createRunAgentsSchema(names)
+  const spawnAgentSchema = createSpawnAgentSchema(names)
+  const catalog = describeCustomAgents(customAgents)
+  const withCatalog = (description: string) => (catalog ? `${description}\n${catalog}` : description)
+
   const runAgentsTool: ToolDefinition<typeof runAgentsSchema, string> = {
     id: 'runAgents',
     displayName: 'Run Agents',
     description:
-      'Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, collect task IDs using waitForTasks and readTaskOutput.',
+      withCatalog('Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, collect task IDs using waitForTasks and readTaskOutput.'),
     inputSchema: runAgentsSchema,
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
@@ -67,7 +75,7 @@ export function createAgentTools(): AnyToolDefinition[] {
     id: 'spawnAgent',
     displayName: 'Spawn Agent',
     description:
-      'Spawn one delegated agent task. Use for substantial independent work; background true returns a task_id, otherwise this waits and includes output. Prefer runAgents for several parallel agents and workflow for structured orchestration.',
+      withCatalog('Spawn one delegated agent task. Use for substantial independent work; background true returns a task_id, otherwise this waits and includes output. Prefer runAgents for several parallel agents and workflow for structured orchestration.'),
     inputSchema: spawnAgentSchema,
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>

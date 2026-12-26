@@ -189,6 +189,7 @@ flowchart LR
   subgraph Workspace["&lt;workspace&gt;/.gambit (customization only)"]
     PLUG["plugins/*.ts"]
     CMDS["commands/*.md"]
+    AGENTS["agents/*.md"]
     SKILLS["skills/&lt;name&gt;/SKILL.md"]
     PROMPTS["prompts/*.md"]
   end
@@ -237,7 +238,9 @@ flowchart LR
   shared file inside `withFileLock` (`src/session/file-lock.ts`).
 - **User directory:** everything under `~/.gambit` resolves through
   `getUserGambitDirectory()`, so `GAMBIT_DATA_HOME` moves all of it.
-  `~/.agents/skills` is a cross-client convention and does not move.
+  `~/.agents/skills` and `~/.claude/agents` are shared with other clients and do
+  not move. `~/.gambit/agents/` holds agent files directly and each agent run in
+  a subdirectory.
 - **Permissions fail closed:** a tool declares `readOnly` or
   `getPermissionRequest`. With neither, the pipeline asks with a generic request.
 - **Diagnostics:** non-fatal problems go through `reportWarning`

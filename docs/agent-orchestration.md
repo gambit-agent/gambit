@@ -6,6 +6,8 @@ The interactive and headless paths share the same [command preparation](../src/a
 
 Explorers can read and search. The previous explorer policy included slash commands, which can expand embedded shell directives. That route is now closed. Each level of delegation intersects the role's tools with the caller's visible tools. With `--allowed-tools runAgents,read,grep,write`, the explorers receive only `read` and `grep`.
 
+[Custom agents](../README.md#custom-agents) go through the same steps. Their files are parsed in [agent-files.ts](../src/agents/agent-files.ts), where a limit that cannot be enforced removes the tool rather than being ignored. Command rules such as `Bash(git diff:*)` also apply to anything the agent delegates. Model precedence is the workflow call's `model`, then the agent file, then the caller's model.
+
 ## Running work concurrently
 
 | Mechanism | When to use it | How results arrive |

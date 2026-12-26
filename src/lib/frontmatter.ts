@@ -6,7 +6,11 @@ export interface ParsedFrontmatter {
 
 export function parseFrontmatter(
   content: string,
-  options: { trimBodyStart?: boolean } = {},
+  options: {
+    trimBodyStart?: boolean
+    /** Skip keys nested under another key instead of reading them as if they were not. */
+    topLevelOnly?: boolean
+  } = {},
 ): ParsedFrontmatter {
   if (!content.startsWith('---')) {
     return {
@@ -24,14 +28,18 @@ export function parseFrontmatter(
 
   const values: Record<string, string> = {}
   let listKey: string | null = null
-  for (const rawLine of lines.slice(1, closingIndex)) {
-    const line = rawLine.trim()
+  const header = lines.slice(1, closingIndex)
+  for (let index = 0; index < header.length; index++) {
+    const line = header[index]!.trim()
     if (!line || line.startsWith('#')) {
       continue
     }
     // A block list under a key is kept as one comma-separated value.
     if (listKey && line.startsWith('- ')) {
       values[listKey] = [values[listKey], stripFrontmatterQuotes(line.slice(2).trim())].filter(Boolean).join(', ')
+      continue
+    }
+    if (options.topLevelOnly && /^\s/.test(header[index]!)) {
       continue
     }
     const colonIndex = line.indexOf(':')
@@ -42,7 +50,16 @@ export function parseFrontmatter(
     if (!key) {
       continue
     }
-    values[key] = stripFrontmatterQuotes(line.slice(colonIndex + 1).trim())
+    const value = line.slice(colonIndex + 1).trim()
+    if (/^[|>][+-]?$/.test(value)) {
+      // Block text: every following line that is indented or blank.
+      const block: string[] = []
+      while (index + 1 < header.length && /^(\s|$)/.test(header[index + 1]!)) block.push(header[++index]!.trim())
+      values[key] = block.join(value.startsWith('|') ? '\n' : ' ').trim()
+      listKey = null
+      continue
+    }
+    values[key] = stripFrontmatterQuotes(value)
     listKey = values[key] ? null : key
   }
 
