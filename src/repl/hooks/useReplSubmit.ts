@@ -10,6 +10,7 @@ import { AGENT_REPORT_TURN,
 } from '../../app/turn-input'
 import { describeError } from '../../lib/diagnostics'
 import { generateId } from '../../lib/id'
+import type { ConversationMessage } from '../../conversation/conversation-types'
 import type { ImageAttachment } from '../../lib/image-attachments'
 import { modelNeedsOpenRouterApiKey, type ReasoningEffort } from '../../lib/model'
 import { buildPromptTemplateListDescription, loadPromptTemplates } from '../../lib/promptTemplates'
@@ -232,7 +233,7 @@ export function useReplSubmit({
       } else if (prepared.isError && prepared.delivery !== 'transcript') {
         runtime.conversationStore.setError(prepared.output)
       } else if (prepared.output && prepared.delivery !== 'recorded') {
-        await pushSystemMessage(runtime, prepared.output)
+        await pushSystemMessage(runtime, prepared.output, { contextBreakdown: prepared.contextBreakdown })
       }
     },
     [
@@ -261,12 +262,13 @@ export function useReplSubmit({
 async function pushSystemMessage(
   runtime: AppRuntime,
   content: string,
+  metadata: ConversationMessage['metadata'] = {},
 ): Promise<void> {
   await runtime.conversationStore.pushMessage({
     id: generateId(),
     role: 'system',
     content,
     timestamp: new Date().toISOString(),
-    metadata: { localOutput: true },
+    metadata: { ...metadata, localOutput: true },
   })
 }

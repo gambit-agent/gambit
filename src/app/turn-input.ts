@@ -38,7 +38,9 @@ import {
 } from '../workflows/workflow-command'
 import { buildWorkflowEditPrompt, buildWorkflowRunPrompt } from '../workflows/workflow-prompt'
 import type { AppRuntime } from './bootstrap'
+import { describeContext } from './context-report'
 import { runCostCommand } from './cost-report'
+import type { ContextBreakdown } from '../conversation/context-breakdown'
 
 /** Tools that wait for an answer only the interactive TUI can collect. */
 export const INTERACTIVE_ONLY_TOOL_IDS = ['askUserQuestion'] as const
@@ -70,6 +72,8 @@ export interface PreparedLocalInput {
    * - `transcript`: belongs in the transcript even though it is an error.
    */
   delivery?: 'recorded' | 'transcript'
+  /** For front ends that can draw more than text. */
+  contextBreakdown?: ContextBreakdown
 }
 
 export type PreparedTurnInput = PreparedRunInput | PreparedLocalInput
@@ -206,6 +210,11 @@ export async function prepareTurnInput(
 
   if (routed.name === 'agents') {
     return { kind: 'local', output: formatAgentList(await loadCustomAgents({ fresh: true })) }
+  }
+
+  if (routed.name === 'context') {
+    const { output, breakdown } = await describeContext(runtime, model)
+    return { kind: 'local', output, contextBreakdown: breakdown }
   }
 
   if (routed.name === 'cost') return { kind: 'local', ...await runCostCommand(runtime, routed.argument) }

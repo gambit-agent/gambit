@@ -56,6 +56,16 @@ export class ExactHistory {
     ]
   }
 
+  /** Characters of reasoning the next request brings along. */
+  countReasoning(conversation: readonly ConversationMessage[]): number {
+    const { kept } = this
+    if (!kept || !startsWith(conversation.filter(isExchanged), kept.conversation)) return 0
+    return kept.messages.reduce((sum, { role, content }) =>
+      sum + (role === 'assistant' && typeof content !== 'string'
+        ? content.reduce((part, entry) => part + (entry.type === 'reasoning' ? entry.text.length : 0), 0)
+        : 0), 0)
+  }
+
   keep(turn: {
     model: string
     before: readonly ConversationMessage[]

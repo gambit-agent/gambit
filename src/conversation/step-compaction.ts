@@ -126,11 +126,11 @@ const stepMessageAdapter: CompactionAdapter<StepMessage> = {
 
 const toolEstimates = new WeakMap<object, number>()
 
-/** Tokens the system prompt and tool definitions add to every request. */
-export async function estimatePromptOverhead(systemPrompt: string, tools: ToolSet): Promise<number> {
-  const sizes = await Promise.all(Object.entries(tools).map(async ([name, definition]) => {
+/** Tokens each tool definition adds to every request, by tool. */
+export async function measureTools(tools: ToolSet): Promise<Map<string, number>> {
+  return new Map(await Promise.all(Object.entries(tools).map(async ([name, definition]): Promise<[string, number]> => {
     const cached = toolEstimates.get(definition)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) return [name, cached]
     let schema = ''
     try {
       schema = JSON.stringify(await asSchema(definition.inputSchema).jsonSchema)
@@ -140,9 +140,13 @@ export async function estimatePromptOverhead(systemPrompt: string, tools: ToolSe
     const description = typeof definition.description === 'string' ? definition.description : ''
     const tokens = estimateTokens(`${name}${description}${schema}`)
     toolEstimates.set(definition, tokens)
-    return tokens
-  }))
-  return estimateTokens(systemPrompt) + sizes.reduce((sum, size) => sum + size, 0)
+    return [name, tokens]
+  })))
+}
+
+/** Tokens the system prompt and tool definitions add to every request. */
+export async function estimatePromptOverhead(systemPrompt: string, tools: ToolSet): Promise<number> {
+  return estimateTokens(systemPrompt) + [...(await measureTools(tools)).values()].reduce((sum, size) => sum + size, 0)
 }
 
 /** Compacting again this soon means the context refills as fast as it is emptied. */

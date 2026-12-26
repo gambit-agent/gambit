@@ -13,8 +13,11 @@ import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '
 import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
-import { compactConversation, type Summarizer } from './compaction'
-import { createStepCompactor, estimatePromptOverhead } from './step-compaction'
+import { listMCPServerConfigs } from '../lib/mcp-config'
+import { PROJECT_DOC_SEPARATOR } from '../lib/projectDocs'
+import { compactConversation, estimateTokens, type Summarizer } from './compaction'
+import { analyzeMessages, bySize, type ContextBreakdown } from './context-breakdown'
+import { createStepCompactor, estimatePromptOverhead, measureTools } from './step-compaction'
 import { createSummarizer, type CreateSummarizerOptions } from './summarizer'
 import {
   appendRuntimeNotice,
@@ -130,6 +133,8 @@ export function buildDelegatedAgentBaseSystemPrompt(
 export class ConversationRunner {
   private activeTurn: Promise<void> = Promise.resolve()
   private readonly history = new ExactHistory()
+  /** Tool definitions of the last request. */
+  private lastTools: Map<string, number> | null = null
 
   constructor(private readonly dependencies: ConversationRunnerDependencies) {}
 
@@ -262,6 +267,70 @@ export class ConversationRunner {
     if (store.getSnapshot().contextOverheadTokens === 0) store.setContextOverhead(tokens)
   }
 
+  /** The system prompt, and the pieces of it that agents get as well. */
+  private async buildPrompt(options: Pick<RunConversationTurnOptions, 'systemPromptOverride' | 'appendSystemPrompt'> & { modelId?: string }) {
+    const { store, describeEnvironment, baseSystemPrompt, sessionAgent } = this.dependencies
+    // Read every turn so a memory saved, edited or forgotten anywhere applies at
+    // once. The text only changes when the memories do, which keeps the system
+    // prompt cacheable across turns.
+    const savedMemories = await this.loadSavedMemories()
+    const environment = await describeEnvironment?.(store.conversationId) ?? ''
+    const basePrompt = options.systemPromptOverride ?? baseSystemPrompt
+    const goalSystemPrompt = buildGoalSystemPrompt(store.getSnapshot().messages)
+    const sections = [
+      basePrompt,
+      sessionAgent?.instructions,
+      goalSystemPrompt,
+      options.appendSystemPrompt,
+      memoryPolicyPrompt,
+      savedMemories,
+      environment,
+      options.modelId && describeModel(options.modelId),
+    ]
+    return { basePrompt, goalSystemPrompt, savedMemories, environment, sections }
+  }
+
+  /** What the next request would be made of. */
+  async measureContext({ modelId, apiKey = '' }: { modelId?: string; apiKey?: string } = {}): Promise<ContextBreakdown> {
+    const { store, usage } = this.dependencies
+    const { messages, conversationId } = store.getSnapshot()
+    const [{ sections, basePrompt, savedMemories }, max] = await Promise.all([
+      this.buildPrompt({ modelId }),
+      modelId ? getModelContextLength(modelId, apiKey) : DEFAULT_MODEL_CONTEXT_LENGTH,
+    ])
+    let tools = this.lastTools
+    if (!tools) {
+      // Without connecting to MCP servers, which waits until they are needed.
+      const { registry, executor } = await this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: false })
+      tools = await measureTools(createAiToolMap(registry, executor, { isToolAllowed: this.isToolAllowed }))
+    }
+    const sumTools = (isWanted: (id: string) => boolean) => [...tools].reduce((sum, [id, tokens]) => sum + (isWanted(id) ? tokens : 0), 0)
+    const docs = estimateTokens(basePrompt.split(PROJECT_DOC_SEPARATOR).slice(1).join(PROJECT_DOC_SEPARATOR))
+    const memory = estimateTokens(savedMemories)
+    const analyzed = analyzeMessages(messages)
+    const parts: ContextBreakdown['parts'] = {
+      ...analyzed.parts,
+      instructions: estimateTokens(sections.filter(Boolean).join('\n\n')) - docs - memory + analyzed.parts.instructions,
+      docs,
+      memory,
+      tools: sumTools((id) => !id.startsWith('mcp__')),
+      mcp: sumTools((id) => id.startsWith('mcp__')),
+      reasoning: Math.ceil(this.history.countReasoning(messages) / 4),
+    }
+    const lastRequest = usage?.getEntries(conversationId).findLast(({ source, input }) => source === 'conversation' && input > 0)
+    return {
+      parts,
+      tools: bySize(tools),
+      results: analyzed.results,
+      items: analyzed.items,
+      used: Object.values(parts).reduce((sum, tokens) => sum + tokens, 0),
+      max,
+      compactAt: getCompactionThreshold(max),
+      measured: lastRequest ? lastRequest.input + lastRequest.output : null,
+      hasUnknownMcpTools: !this.lastTools && listMCPServerConfigs({ enabledOnly: true }).length > 0,
+    }
+  }
+
   /**
    * Run one full turn: build system prompt, stream the model response,
    * execute any requested tools, and commit everything to the store.
@@ -287,28 +356,10 @@ export class ConversationRunner {
     })
     void toolSuitePromise.catch(() => undefined)
 
-    // Read every turn so a memory saved, edited or forgotten anywhere applies at
-    // once. The text only changes when the memories do, which keeps the system
-    // prompt cacheable across turns.
-    const savedMemories = await this.loadSavedMemories()
-    const environment = await this.dependencies.describeEnvironment?.(this.dependencies.store.conversationId) ?? ''
-
-    const basePrompt = options.systemPromptOverride ?? this.dependencies.baseSystemPrompt
+    const { basePrompt, goalSystemPrompt, savedMemories, environment, sections } = await this.buildPrompt(options)
     const { sessionAgent } = this.dependencies
     const maxSteps = Math.min(maxAgentSteps, sessionAgent?.definition.maxTurns ?? Infinity)
-    const goalSystemPrompt = buildGoalSystemPrompt(this.dependencies.store.getSnapshot().messages)
-    const systemPrompt = [
-      basePrompt,
-      sessionAgent?.instructions,
-      goalSystemPrompt,
-      options.appendSystemPrompt,
-      memoryPolicyPrompt,
-      savedMemories,
-      environment,
-      describeModel(options.modelId),
-    ]
-      .filter(Boolean)
-      .join('\n\n')
+    const systemPrompt = sections.filter(Boolean).join('\n\n')
 
     const baseToolContext = this.dependencies.createToolContext({
       signal: options.signal,
@@ -338,6 +389,7 @@ export class ConversationRunner {
       isToolAllowed: this.isToolAllowed,
     })
 
+    this.lastTools = await measureTools(tools)
     const overheadTokens = await estimatePromptOverhead(systemPrompt, tools)
     this.dependencies.store.setContextOverhead(overheadTokens)
     await this.compact({

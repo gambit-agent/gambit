@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `/context` shows what fills the context window, the largest items in it, and how to free up room.
 - Cost tracking: the footer and sidebar show what a conversation has cost, agents and web searches included. `/cost` breaks it down.
 - `/cost limit <amount>` sets a spending limit. When it is reached, everything waits, background agents included, until you decide. `gambit -p --max-cost <usd>` limits one run, and its JSON output says what it cost.
 - A todo list for longer work, shown in a new sidebar with the changed files and running jobs. `Alt+S` or `/sidebar` toggles it. Narrow terminals show the current step above the message field.
