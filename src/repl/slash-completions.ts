@@ -51,6 +51,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'agents', description: 'List the agents available for delegation, with their limits.' },
   { name: 'permissions', argumentHint: '[allow|ask|deny|remove <rule>]', description: 'List or change what may run without asking, and what never may.' },
+  { name: 'context', description: 'Show what fills the context window, and how to free it up.' },
   { name: 'cost', argumentHint: '[limit <amount>|off]', description: 'Show what this conversation has cost, or set a spending limit.' },
   { name: 'diff', description: 'Look through what changed, in this conversation or since the last commit.' },
   { name: 'sidebar', description: 'Show or hide the sidebar with todos, changes and running work.' },

@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 
-import { foldMessage, formatTimestamp, groupConversationRenderItems, parseAssistantReasoning, splitAttachedFiles } from './ConversationPanel'
+import { foldMessage, formatTimestamp, groupConversationRenderItems, parseAssistantReasoning } from './ConversationPanel'
+import { splitAttachedFiles } from '../../lib/attached-files'
 import { shouldRenderMessageTimestamp } from './ConversationPanel'
 import type { ConversationMessage } from '../../conversation/conversation-types'
 

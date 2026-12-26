@@ -9,6 +9,8 @@ import type { ImageAttachment } from '../../lib/image-attachments'
 import { DiffPreview } from '../components/DiffView'
 import { HoverClipboardBox } from '../components/HoverClipboardBox'
 import { describeImage, ImagePreview } from '../components/ImagePreview'
+import { splitAttachedFiles } from '../../lib/attached-files'
+import { ContextPanel } from './ContextPanel'
 import { TodoList } from './TodoList'
 import {
   formatToolMessagePresentation,
@@ -77,13 +79,6 @@ export function foldMessage(content: string): { shown: string; hiddenLines: numb
   if (lines.length <= FOLD_ABOVE_LINES && content.length <= FOLD_ABOVE_CHARS) return null
   const shown = lines.slice(0, FOLDED_LINES).join('\n').slice(0, FOLD_ABOVE_CHARS / 2)
   return { shown, hiddenLines: Math.max(1, lines.length - shown.split('\n').length) }
-}
-
-/** Files a message mentioned are sent as part of it, but only their names are worth showing. */
-export function splitAttachedFiles(content: string): { text: string; files: string[] } {
-  const start = content.lastIndexOf('\n\nFile context from @ mentions:\n\n<file_context>\n')
-  if (start === -1) return { text: content, files: [] }
-  return { text: content.slice(0, start), files: [...content.slice(start).matchAll(/^<file path="([^"]+)">$/gm)].map(([, name]) => name!) }
 }
 
 function UserText({ content: message, transcriptMode }: { content: string; transcriptMode: boolean }) {
@@ -511,6 +506,14 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
       <box flexDirection="row" gap={1} paddingX={layout.messagePaddingX}>
         <text fg={failed ? theme.errorFg : theme.successFg}>{failed ? '✗' : '✓'}</text>
         <text selectable fg={theme.statusFg}>{`${reportTitle} ${failed ? 'failed' : 'finished'}`}</text>
+      </box>
+    )
+  }
+
+  if (message.metadata?.contextBreakdown) {
+    return (
+      <box paddingX={layout.messagePaddingX}>
+        <ContextPanel breakdown={message.metadata.contextBreakdown} />
       </box>
     )
   }

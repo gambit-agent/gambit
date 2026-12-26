@@ -1,6 +1,7 @@
 import type { AtifSubagentTrajectoryRef } from '../trajectory/atif-types'
 import type { ImageAttachment } from '../lib/image-attachments'
 import type { TodoItem } from '../lib/todos'
+import type { ContextBreakdown } from './context-breakdown'
 
 export type ConversationRole = 'system' | 'user' | 'assistant' | 'tool'
 
@@ -35,6 +36,8 @@ export interface ConversationMessage {
     memoryContext?: boolean
     /** Marks a hidden message produced by context compaction. */
     compactionSummary?: boolean
+    /** What /context found, to draw it. */
+    contextBreakdown?: ContextBreakdown
     /** Output of a command such as /help, shown to the user only. */
     localOutput?: boolean
     /** The todo list as it was when older messages were summarized. */

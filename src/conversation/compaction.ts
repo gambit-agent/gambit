@@ -28,7 +28,7 @@ function toText(value: unknown): string {
   }
 }
 
-function estimateMessageTokens(message: ConversationMessage): number {
+export function estimateMessageTokens(message: ConversationMessage): number {
   const cached = messageTokenEstimates.get(message)
   if (cached !== undefined) {
     return cached
