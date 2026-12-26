@@ -131,3 +131,52 @@ test('createModelSelector builds an LM Studio model via the OpenAI-compatible cl
 
   clearProviderCredential('lmstudio')
 })
+
+async function captureDirectRequest(
+  provider: 'anthropic' | 'lmstudio' | 'zai',
+  modelId: string,
+  reasoningEffort: string | null,
+): Promise<Record<string, unknown>> {
+  setProviderCredential(provider, { apiKey: 'test', baseURL: provider === 'lmstudio' ? 'http://localhost:1234/v1' : null })
+  let body: Record<string, unknown> = {}
+  globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    return new Response(JSON.stringify({ error: { message: 'stop' } }), { status: 400 })
+  }) as unknown as typeof fetch
+  try {
+    const model = createModelSelector('')(`${provider}:${modelId}`, buildModelRuntimeSettings({ reasoningEffort }))
+    await Promise.resolve(
+      (model as unknown as { doStream(options: unknown): PromiseLike<unknown> }).doStream({
+        prompt: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+      }),
+    ).catch(() => undefined)
+  } finally {
+    clearProviderCredential(provider)
+  }
+  return body
+}
+
+test('direct Anthropic requests carry the effort in the form each model accepts', async () => {
+  expect(await captureDirectRequest('anthropic', 'claude-opus-4-8', 'max')).toMatchObject({
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'max' },
+  })
+  // xhigh does not exist here, so the next lower level is sent.
+  expect(await captureDirectRequest('anthropic', 'claude-sonnet-4-6', 'xhigh')).toMatchObject({
+    output_config: { effort: 'high' },
+  })
+  expect(await captureDirectRequest('anthropic', 'claude-sonnet-4-5-20250929', 'medium')).toMatchObject({
+    thinking: { type: 'enabled' },
+  })
+  const untouched = await captureDirectRequest('anthropic', 'claude-sonnet-4-5', null)
+  expect(untouched.thinking).toBeUndefined()
+})
+
+test('Z.AI and LM Studio requests carry the effort', async () => {
+  expect(await captureDirectRequest('zai', 'glm-5.3', 'medium')).toMatchObject({ reasoning_effort: 'high' })
+  const off = await captureDirectRequest('zai', 'glm-4.6', 'none')
+  expect(off).toMatchObject({ thinking: { type: 'disabled' } })
+  expect(off.reasoning_effort).toBeUndefined()
+  expect(await captureDirectRequest('zai', 'glm-4.6', 'low')).toMatchObject({ thinking: { type: 'enabled' } })
+  expect(await captureDirectRequest('lmstudio', 'openai/gpt-oss-20b', 'max')).toMatchObject({ reasoning_effort: 'high' })
+})

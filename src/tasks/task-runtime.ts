@@ -1,5 +1,6 @@
 import { generateId } from '../lib/id'
 import { createObservableStore } from '../lib/observable-store'
+import { currentProcessOwner } from '../lib/process-owner'
 
 import { getTaskStorePath } from '../session/session-paths'
 import { createTask, getTask, listTasks, reconcileInterruptedTasks, removeTask, updateTasks } from './task-store'
@@ -46,7 +47,7 @@ export class TaskRuntime {
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskRecord> {
-    const task = await createTask(input)
+    const task = await createTask({ ...input, owner: currentProcessOwner })
     this.publish([task, ...this.getSnapshot().tasks.filter(item => item.id !== task.id)])
     return task
   }

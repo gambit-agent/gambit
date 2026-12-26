@@ -7,6 +7,7 @@ import type { QuestionEngine } from '../questions/question-engine'
 import type { ShellTaskRunner } from '../tasks/shell-task-runner'
 import type { HookManager } from '../hooks/plugin-hooks'
 import type { TaskRuntime } from '../tasks/task-runtime'
+import type { ToolRestriction } from './tool-restriction'
 
 /**
  * Context object passed to every tool execution. It carries references to the
@@ -28,6 +29,8 @@ export interface ToolExecutionContext {
   memoryStore?: MemoryStore
   agentTaskRunner?: AgentTaskRunner
   hookManager?: HookManager
+  /** Limits from the `allowed-tools` of active skills and commands. */
+  toolRestriction?: ToolRestriction
   agentExecutionOptions?: {
     apiKey: string
     modelId: string
@@ -38,6 +41,10 @@ export interface ToolExecutionContext {
     maxDelegationDepth?: number
     maxSteps?: number
     toolIds?: readonly string[]
+    /** Set when the agent works outside the main workspace, in a git worktree. */
+    workspaceRoot?: string
+    /** The delegating agent's restriction, which its children inherit. */
+    toolRestriction?: ToolRestriction
   }
 }
 

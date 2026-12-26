@@ -20,7 +20,12 @@ export function delegationContext(context: ToolExecutionContext) {
       reasoningEffort: options.reasoningEffort,
       providerSlug: options.providerSlug,
       baseSystemPrompt: options.baseSystemPrompt,
-      agentExecutionOptions: { ...options, delegationDepth: depth + 1, maxDelegationDepth: maxDepth },
+      agentExecutionOptions: {
+        ...options,
+        delegationDepth: depth + 1,
+        maxDelegationDepth: maxDepth,
+        toolRestriction: context.toolRestriction,
+      },
       sessionId: context.sessionId,
     },
   }
@@ -44,6 +49,7 @@ export function createAgentTools(): AnyToolDefinition[] {
           role: agent.role,
           prompt: agent.prompt,
           title: agent.description ?? `Delegated ${agent.role} agent`,
+          isolation: agent.isolation,
         })),
       })
       if (background) {
@@ -66,7 +72,7 @@ export function createAgentTools(): AnyToolDefinition[] {
     requiredCapabilities: ['agents'],
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('spawnAgent', context.input, result, context.artifactPath),
-    execute: async ({ role, prompt, description, background }, context) => {
+    execute: async ({ role, prompt, description, background, isolation }, context) => {
       const { runner, shared } = delegationContext(context)
       const result = await runner.run({
         ...shared,
@@ -74,6 +80,7 @@ export function createAgentTools(): AnyToolDefinition[] {
         prompt,
         title: description ?? `Delegated ${role} agent`,
         background: background ?? false,
+        isolation,
         signal: context.signal,
       })
 

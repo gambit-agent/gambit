@@ -56,7 +56,7 @@ test('core tool descriptions document behavior-shaping constraints', () => {
   expect(description(tools, 'executeShell')).toContain('Compatibility alias')
   expect(description(tools, 'spawnAgent')).toContain('task_id')
   expect(description(tools, 'runAgents')).toContain('concurrently')
-  expect(description(tools, 'workflow')).toContain("isolation: 'worktree' is advisory")
+  expect(description(tools, 'workflow')).toContain("isolation: 'worktree' runs the subagent in its own git worktree")
   expect(description(tools, 'writeMemory')).toContain('non-derivable')
   expect(description(tools, 'askUserQuestion')).toContain('Ask only when')
   expect(description(tools, 'enterPlanMode')).toContain('read-only shell')

@@ -3,8 +3,10 @@ import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 
 import { workspaceRoot } from '../config'
+import { reportWarning } from '../lib/diagnostics'
 import { createObservableStore, type ObservableStore } from '../lib/observable-store'
 import { appendJsonlEntries, appendJsonlEntry, readRawJsonlEntries, writeJsonlEntries } from '../session/jsonl'
+import { recordConversationProject } from '../session/conversation-meta'
 import { getConversationDirectory } from '../session/conversation-paths'
 import type { ConversationMessage } from './conversation-types'
 
@@ -21,6 +23,8 @@ export interface ConversationStoreSnapshot {
   status: 'idle' | 'running'
   error: string | null
   initialized: boolean
+  /** Tokens the system prompt and tool definitions add to every request. */
+  contextOverheadTokens: number
 }
 
 /** Maximum size of a persisted tool result, so transcripts stay bounded. */
@@ -98,6 +102,9 @@ export class ConversationStore {
   private status: 'idle' | 'running' = 'idle'
   private error: string | null = null
   private initialized = false
+  private contextOverheadTokens = 0
+  /** Conversation whose project is already on disk, so it is written once. */
+  private projectRecordedFor: string | null = null
   private readonly store: ObservableStore<ConversationStoreSnapshot>
 
   constructor(options: ConversationStoreOptions = {}) {
@@ -166,6 +173,12 @@ export class ConversationStore {
     this.refreshSnapshot()
   }
 
+  setContextOverhead(tokens: number): void {
+    if (tokens === this.contextOverheadTokens) return
+    this.contextOverheadTokens = tokens
+    this.refreshSnapshot()
+  }
+
   setError(error: string | null): void {
     this.error = error
     this.refreshSnapshot()
@@ -178,6 +191,7 @@ export class ConversationStore {
 
     if (options.persist !== false) {
       await this.ensureReady()
+      await this.recordProject()
       await appendJsonlEntry(this.currentTranscriptPath, serializeMessageForTranscript(message))
     }
   }
@@ -203,6 +217,7 @@ export class ConversationStore {
     }
 
     await this.ensureReady()
+    await this.recordProject()
     await appendJsonlEntries(
       this.currentTranscriptPath,
       messages.map(serializeMessageForTranscript),
@@ -255,6 +270,20 @@ export class ConversationStore {
       status: this.status,
       error: this.error,
       initialized: this.initialized,
+      contextOverheadTokens: this.contextOverheadTokens,
+    }
+  }
+
+  private async recordProject(): Promise<void> {
+    const conversationId = this.currentConversationId
+    if (this.projectRecordedFor === conversationId) return
+    this.projectRecordedFor = conversationId
+    try {
+      await recordConversationProject(conversationId, this.rootPath)
+    } catch (error) {
+      // The transcript matters more than which project it is listed under.
+      this.projectRecordedFor = null
+      reportWarning('Could not record the project of this conversation:', error)
     }
   }
 
@@ -266,6 +295,7 @@ export class ConversationStore {
 
   private async persistMessageSnapshot(messages: ConversationMessage[]): Promise<void> {
     await this.ensureReady()
+    await this.recordProject()
     await writeJsonlEntries(
       this.currentTranscriptPath,
       messages.map(serializeMessageForTranscript),

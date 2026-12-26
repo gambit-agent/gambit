@@ -2,7 +2,6 @@ import {
   dequeuePermissionRequest,
   enqueuePermissionRequest,
   listPermissionRequests,
-  listQueuedPermissionRequests,
   resolvePermissionRequest,
 } from './permission-store'
 import type { PermissionDecision, PermissionRequestRecord } from './permission-types'
@@ -12,6 +11,7 @@ import {
   type PermissionEvaluationInput,
   type PermissionMode,
 } from './permission-rules'
+import { generateId } from '../lib/id'
 import { createObservableStore } from '../lib/observable-store'
 
 export interface PermissionEngineSnapshot {
@@ -26,6 +26,11 @@ export type PermissionRequestHandler = (
 ) => Promise<Exclude<PermissionDecision, 'ask'>>
 
 export class PermissionEngine {
+  /**
+   * The request store is shared by every Gambit process and keeps records from
+   * past runs. Only requests raised here may be shown or answered here.
+   */
+  private readonly ownerId = generateId()
   private mode: PermissionMode = 'Normal'
   private prePlanMode: PermissionMode | null = null
   private requests: PermissionRequestRecord[] = []
@@ -76,7 +81,7 @@ export class PermissionEngine {
   }
 
   async refresh(): Promise<void> {
-    const requests = await listPermissionRequests()
+    const requests = (await listPermissionRequests()).filter((request) => request.ownerId === this.ownerId)
     requests.sort((left, right) => left.createdAt.localeCompare(right.createdAt))
     this.requests = requests
     this.activeRequest = requests.find((request) => request.state === 'dequeued') ?? null
@@ -96,13 +101,14 @@ export class PermissionEngine {
     const record = await enqueuePermissionRequest({
       subject: input.subject,
       decision: 'ask',
+      ownerId: this.ownerId,
       metadata: {
         toolId: input.toolId,
         ...input.metadata,
       },
     })
 
-    await dequeuePermissionRequest()
+    await dequeuePermissionRequest(this.ownerId)
     await this.refresh()
 
     // Key by this caller's own request id so decisions map 1:1 to waiters,
@@ -123,10 +129,7 @@ export class PermissionEngine {
       resolver(decision)
     }
 
-    const queuedRequests = await listQueuedPermissionRequests()
-    if (queuedRequests.length > 0) {
-      await dequeuePermissionRequest()
-    }
+    await dequeuePermissionRequest(this.ownerId)
 
     await this.refresh()
     return resolved

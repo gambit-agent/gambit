@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url'
 import { workspaceRoot } from '../config'
 import { describeError } from '../lib/diagnostics'
 import { collectFiles } from '../lib/file-scanner'
+import { getProjectPluginDirectories } from '../permissions/workspace-trust'
 import { getUserGambitDirectory } from '../session/user-data-paths'
 
 export type GambitHookEvent = {
@@ -68,6 +69,8 @@ export interface HookManagerOptions {
   /** User-level Gambit directory holding `plugins/`. */
   userDirectory?: string
   pluginDirectories?: string[]
+  /** Set to false for a folder the user has not trusted. Defaults to true. */
+  includeProjectPlugins?: boolean
   importSuffix?: string
   onPluginError?: (failure: PluginLoadFailure) => void
 }
@@ -91,8 +94,7 @@ export class HookManager {
     const root = options.root ?? workspaceRoot
     const userDirectory = options.userDirectory ?? getUserGambitDirectory()
     const directories = options.pluginDirectories ?? [
-      path.join(root, '.gambit', 'plugins'),
-      path.join(root, '.opencode', 'plugins'),
+      ...(options.includeProjectPlugins === false ? [] : getProjectPluginDirectories(root)),
       path.join(userDirectory, 'plugins'),
     ]
 

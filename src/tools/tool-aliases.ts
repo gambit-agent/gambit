@@ -23,3 +23,49 @@ const FILE_MUTATION_TOOLS = new Set(['write', 'edit', 'patchFile'])
 export function isFileMutationTool(toolId: string): boolean {
   return FILE_MUTATION_TOOLS.has(canonicalToolId(toolId))
 }
+
+const TOOL_NAME_ALIASES: Record<string, string> = {
+  read: 'read',
+  readfile: 'readFile',
+  glob: 'glob',
+  globfiles: 'globFiles',
+  grep: 'grep',
+  grepfiles: 'grepFiles',
+  search: 'grep',
+  searchfiles: 'searchFiles',
+  write: 'write',
+  writefile: 'writeFile',
+  edit: 'edit',
+  editfile: 'editFile',
+  patch: 'patchFile',
+  patchfile: 'patchFile',
+  bash: 'bash',
+  shell: 'bash',
+  exec: 'bash',
+  executeshell: 'executeShell',
+  multiedit: 'edit',
+  task: 'spawnAgent',
+  agent: 'spawnAgent',
+  skill: 'activateSkill',
+  spawnagent: 'spawnAgent',
+  runagents: 'runAgents',
+  waitfortasks: 'waitForTasks',
+  workflow: 'workflow',
+  slashcommand: 'slashCommand',
+  readtaskoutput: 'readTaskOutput',
+  listtasks: 'listTasks',
+  taskstatus: 'getTaskStatus',
+  gettaskstatus: 'getTaskStatus',
+  canceltask: 'cancelTask',
+  writememory: 'writeMemory',
+  deletememory: 'deleteMemory',
+}
+
+/** Resolve a tool name written by a person, including Claude Code's names, to a tool id. */
+export function resolveToolName(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return trimmed
+  if (trimmed.startsWith('mcp__')) return trimmed
+  const mapped = TOOL_NAME_ALIASES[trimmed.toLowerCase()]
+  return mapped ?? trimmed
+}

@@ -1,3 +1,5 @@
+import type { ProcessOwner } from '../lib/process-owner'
+
 export type TaskKind = 'shell' | 'agent' | 'workflow'
 
 export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
@@ -17,6 +19,8 @@ export interface TaskRecord {
   error?: string
   /** Conversation/session that created this task, if any. */
   sessionId?: string
+  /** Process running the task. Absent on records written by older versions. */
+  owner?: ProcessOwner
   metadata?: Record<string, unknown>
 }
 
@@ -32,6 +36,7 @@ export interface CreateTaskInput {
   transcriptPath?: string
   error?: string
   sessionId?: string
+  owner?: ProcessOwner
   metadata?: Record<string, unknown>
 }
 

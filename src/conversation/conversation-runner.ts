@@ -4,14 +4,17 @@ import { toCoreMessages } from '../lib/messages'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
 import { formatToolEvent } from '../lib/toolSummaries'
-import { maxAgentSteps, maxDelegationDepth } from '../config'
+import { DEFAULT_MODEL_CONTEXT_LENGTH, maxAgentSteps, maxDelegationDepth } from '../config'
 import { reportWarning } from '../lib/diagnostics'
 import { formatSavedMemories, memoryPolicyPrompt } from '../memory/memory-prompt'
 import { MemoryStore } from '../memory/memory-store'
 import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '../tools/index'
+import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
-import { compactMessages } from './compaction'
+import { compactConversation, type Summarizer } from './compaction'
+import { createStepCompactor, estimatePromptOverhead } from './step-compaction'
+import { createSummarizer, type CreateSummarizerOptions } from './summarizer'
 import {
   appendRuntimeNotice,
   appendTurnNote as appendTurnNoteToStore,
@@ -47,6 +50,12 @@ export interface ConversationRunnerDependencies {
     discoverMCPServerTools?: boolean
     workspaceRoot?: string
   }) => Promise<RuntimeToolSuite>
+  /** Machine and project facts appended to the system prompt. */
+  describeEnvironment?: (conversationId: string) => Promise<string>
+  /** Plan and running tasks, restated after compaction. */
+  describeSessionState?: () => Promise<string>
+  /** Override for the summary writer (used by tests). */
+  createSummarizer?: (options: CreateSummarizerOptions) => Summarizer
   /** Override for the model stream runner (used by tests). */
   createModelStreamRunner?: () => Pick<ModelStreamRunner, 'run'>
   /**
@@ -67,8 +76,21 @@ export interface RunConversationTurnOptions {
   signal?: AbortSignal
   allowedToolIds?: readonly string[]
   disabledToolIds?: readonly string[]
+  /** `allowed-tools` of the command or skill the user started this turn with. */
+  toolLimit?: { source: string; allowedTools: readonly string[] }
   systemPromptOverride?: string
   appendSystemPrompt?: string
+}
+
+export interface CompactConversationOptions {
+  apiKey?: string
+  modelId?: string
+  providerSlug?: string | null
+  signal?: AbortSignal
+  /** Compact even though the context is not full. */
+  force?: boolean
+  /** What the summary should concentrate on. */
+  focus?: string
 }
 
 /** Subagents follow the same goal and saved memories as the agent that starts them. */
@@ -76,8 +98,9 @@ export function buildDelegatedAgentBaseSystemPrompt(
   basePrompt: string,
   goalSystemPrompt: string | null,
   savedMemories = '',
+  environment = '',
 ): string {
-  return [basePrompt, goalSystemPrompt, savedMemories].filter(Boolean).join('\n\n')
+  return [basePrompt, goalSystemPrompt, savedMemories, environment].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -128,23 +151,80 @@ export class ConversationRunner {
   }
 
   /**
-   * Compact older messages into a summary if the conversation exceeds the
-   * model's context window. Returns whether compaction actually occurred.
+   * Replace older messages with a summary once the conversation nears the
+   * model's context window, or right away with `force`.
    */
-  async compact(options?: { apiKey?: string; modelId?: string }): Promise<{ compacted: boolean; summarizedCount: number }> {
-    const snapshot = this.dependencies.store.getSnapshot()
-    let maxTokens: number | undefined
-    if (options?.modelId) {
-      // Direct providers have no OpenRouter key; the lookup then uses the static
-      // family table rather than the generic default threshold.
-      const contextLength = await getModelContextLength(options.modelId, options.apiKey ?? '')
-      maxTokens = getCompactionThreshold(contextLength)
+  async compact(options: CompactConversationOptions = {}): Promise<{
+    compacted: boolean
+    summarizedCount: number
+    originalTokens: number
+    compactedTokens: number
+  }> {
+    const { store } = this.dependencies
+    const { messages, status, contextOverheadTokens } = store.getSnapshot()
+    // Direct providers have no OpenRouter key; the lookup then uses the static
+    // family table rather than the generic default.
+    const contextLength = options.modelId
+      ? await getModelContextLength(options.modelId, options.apiKey ?? '')
+      : DEFAULT_MODEL_CONTEXT_LENGTH
+    const maxTokens = getCompactionThreshold(contextLength)
+    // Writing the summary takes a while; show that something is happening.
+    const summarize = options.modelId ? this.createSummarizer({ ...options, modelId: options.modelId }) : undefined
+    const result = await compactConversation(messages, {
+      limitTokens: Math.max(maxTokens * 0.25, maxTokens - contextOverheadTokens),
+      force: options.force,
+      focus: options.focus,
+      summarize: summarize && ((request) => {
+        store.setStatus('running')
+        return summarize(request)
+      }),
+      describeState: this.dependencies.describeSessionState,
+      onSummaryError: (error) => {
+        if (!options.signal?.aborted) {
+          reportWarning('Could not summarize the conversation with the model; used a shorter automatic summary:', error)
+        }
+      },
+    }).finally(() => store.setStatus(status))
+    // Interrupted while summarizing: keep the conversation as it was rather
+    // than trading it for the mechanical fallback.
+    const compacted = result.compacted && !options.signal?.aborted
+    if (compacted) {
+      await store.replaceMessages(result.messages)
+      store.setStatus(status)
     }
-    const result = compactMessages(snapshot.messages, { maxTokens })
-    if (result.compacted) {
-      await this.dependencies.store.replaceMessages(result.messages)
+    return {
+      compacted,
+      summarizedCount: result.summarizedCount,
+      originalTokens: result.originalTokens,
+      compactedTokens: result.compactedTokens,
     }
-    return { compacted: result.compacted, summarizedCount: result.summarizedCount }
+  }
+
+  private createSummarizer(options: CompactConversationOptions & { modelId: string }): Summarizer {
+    return (this.dependencies.createSummarizer ?? createSummarizer)({
+      apiKey: options.apiKey ?? '',
+      modelId: options.modelId,
+      providerSlug: options.providerSlug,
+      signal: options.signal,
+    })
+  }
+
+  /**
+   * Size of the prompt around the messages before the first turn has measured
+   * it. MCP tools are left out: connecting to servers waits until they are needed.
+   */
+  async measureContextOverhead(): Promise<void> {
+    const { store, baseSystemPrompt } = this.dependencies
+    if (store.getSnapshot().contextOverheadTokens > 0) return
+    const [{ registry, executor }, savedMemories] = await Promise.all([
+      this.createToolSuite({ includeSpawnAgent: true, discoverMCPServerTools: false }),
+      this.loadSavedMemories(),
+    ])
+    const tokens = await estimatePromptOverhead(
+      [baseSystemPrompt, memoryPolicyPrompt, savedMemories].join('\n\n'),
+      createAiToolMap(registry, executor),
+    )
+    if (store.getSnapshot().contextOverheadTokens === 0) store.setContextOverhead(tokens)
   }
 
   /**
@@ -160,46 +240,56 @@ export class ConversationRunner {
     })
     void toolSuitePromise.catch(() => undefined)
 
-    await this.compact({ apiKey: options.apiKey, modelId: options.modelId })
-
     // Read every turn so a memory saved, edited or forgotten anywhere applies at
     // once. The text only changes when the memories do, which keeps the system
     // prompt cacheable across turns.
     const savedMemories = await this.loadSavedMemories()
+    const environment = await this.dependencies.describeEnvironment?.(this.dependencies.store.conversationId) ?? ''
 
-    const snapshot = this.dependencies.store.getSnapshot()
-    const initialMessageCount = snapshot.messages.length
     const basePrompt = options.systemPromptOverride ?? this.dependencies.baseSystemPrompt
-    const goalSystemPrompt = buildGoalSystemPrompt(snapshot.messages)
+    const goalSystemPrompt = buildGoalSystemPrompt(this.dependencies.store.getSnapshot().messages)
     const systemPrompt = [
       basePrompt,
       goalSystemPrompt,
       options.appendSystemPrompt,
       memoryPolicyPrompt,
       savedMemories,
+      environment,
     ]
       .filter(Boolean)
       .join('\n\n')
 
-    const toolContext = this.dependencies.createToolContext({
+    const baseToolContext = this.dependencies.createToolContext({
       signal: options.signal,
       agentExecutionOptions: {
         apiKey: options.apiKey,
         modelId: options.modelId,
         reasoningEffort: options.reasoningEffort,
         providerSlug: options.providerSlug,
-        baseSystemPrompt: buildDelegatedAgentBaseSystemPrompt(basePrompt, goalSystemPrompt, savedMemories),
+        baseSystemPrompt: buildDelegatedAgentBaseSystemPrompt(basePrompt, goalSystemPrompt, savedMemories, environment),
         delegationDepth: 0,
         maxDelegationDepth: this.dependencies.maxDelegationDepth ?? maxDelegationDepth,
         maxSteps: maxAgentSteps,
       },
     })
+    const toolContext = { ...baseToolContext, toolRestriction: new ToolRestriction(options.toolLimit) }
     const { registry, executor } = await toolSuitePromise
     const tools = createAiToolMap(registry, executor, {
       ...toolContext,
       allowedToolIds: options.allowedToolIds,
       disabledToolIds: options.disabledToolIds,
     })
+
+    const overheadTokens = await estimatePromptOverhead(systemPrompt, tools)
+    this.dependencies.store.setContextOverhead(overheadTokens)
+    await this.compact({
+      apiKey: options.apiKey,
+      modelId: options.modelId,
+      providerSlug: options.providerSlug,
+      signal: options.signal,
+    })
+    const snapshot = this.dependencies.store.getSnapshot()
+    const initialMessageCount = snapshot.messages.length
 
     const selectModel = createModelSelector(options.apiKey)
     const modelSettings = buildModelRuntimeSettings({
@@ -267,6 +357,12 @@ export class ConversationRunner {
         maxSteps: maxAgentSteps,
         signal: options.signal,
         promptCacheKey: this.dependencies.store.conversationId,
+        compact: createStepCompactor({
+          getMaxTokens: async () => getCompactionThreshold(await getModelContextLength(options.modelId, options.apiKey)),
+          overheadTokens,
+          summarize: this.createSummarizer({ ...options, signal: options.signal }),
+          describeState: this.dependencies.describeSessionState,
+        }),
         steering: this.dependencies.steering
           ? {
               pull: () => this.dependencies.steering!.pull(),

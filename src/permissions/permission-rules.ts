@@ -2,7 +2,7 @@ import { canonicalToolId, isFileMutationTool } from '../tools/tool-aliases'
 import type { PermissionDecision } from './permission-types'
 import { isReadOnlyShellCommand } from './shell-command-policy'
 
-export type PermissionMode = 'Normal' | 'Plan' | 'Auto-accept'
+export type PermissionMode = 'Normal' | 'Plan' | 'Auto-accept' | 'Accept-edits'
 
 export const DEFAULT_INTERACTIVE_PERMISSION_MODE: PermissionMode = 'Auto-accept'
 
@@ -16,6 +16,8 @@ const nextPermissionMode: Record<PermissionMode, PermissionMode> = {
   'Auto-accept': 'Normal',
   Normal: 'Plan',
   Plan: 'Auto-accept',
+  // Reached through --permission-mode acceptEdits, not by cycling.
+  'Accept-edits': 'Normal',
 }
 
 export function cyclePermissionMode(mode: PermissionMode): PermissionMode {
@@ -35,9 +37,9 @@ const READ_ONLY_TOOLS = new Set([
 ])
 
 /**
- * Delegation tools Plan mode runs without prompting. Explorer subagents are the
- * main way a plan gets researched, and every tool the child calls goes through
- * this same gate, so allowing the spawn itself grants no extra reach.
+ * Delegation tools Plan and Accept-edits run without prompting. Explorer
+ * subagents are the main way a plan gets researched, and every tool the child
+ * calls goes through this same gate, so allowing the spawn grants no extra reach.
  */
 const DELEGATION_TOOLS = new Set(['spawnAgent', 'runAgents', 'workflow'])
 
@@ -93,6 +95,17 @@ export function evaluatePermissionMode(
     }
 
     // Unknown tools still ask so the user can decide.
+    return 'ask'
+  }
+
+  if (mode === 'Accept-edits') {
+    if (isFileMutationTool(toolId) || DELEGATION_TOOLS.has(toolId)) {
+      return 'allow'
+    }
+    if (toolId === 'bash') {
+      const command = typeof input.metadata?.command === 'string' ? input.metadata.command : ''
+      return command && isReadOnlyShellCommand(command) ? 'allow' : 'ask'
+    }
     return 'ask'
   }
 

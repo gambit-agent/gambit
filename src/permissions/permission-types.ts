@@ -10,12 +10,15 @@ export interface PermissionRequestRecord {
   createdAt: string
   dequeuedAt?: string
   resolvedAt?: string
+  /** Permission engine waiting on the answer; other engines must ignore it. */
+  ownerId?: string
   metadata?: Record<string, unknown>
 }
 
 export interface EnqueuePermissionRequestInput {
   subject: string
   decision?: PermissionDecision
+  ownerId?: string
   metadata?: Record<string, unknown>
 }
 

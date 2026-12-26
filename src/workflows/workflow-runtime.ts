@@ -117,6 +117,7 @@ export async function runWorkflow<T = unknown>(
           role,
           schema: normalizedOptions.schema,
           modelId: normalizedOptions.model,
+          isolation: normalizedOptions.isolation,
           instructions: buildAgentInstructions(assignedPhase, normalizedOptions),
           signal,
         })
@@ -339,6 +340,9 @@ function normalizeAgentOptions(value: unknown): WorkflowAgentOptions {
     throw new TypeError('agent options must be an object')
   }
   const options = value as WorkflowAgentOptions
+  if (options.isolation !== undefined && options.isolation !== 'worktree') {
+    throw new TypeError("agent isolation must be 'worktree'")
+  }
   const schema = normalizeJsonSchema(options.schema)
   return {
     ...options,
@@ -393,9 +397,6 @@ function buildAgentInstructions(phase: string | undefined, options: WorkflowAgen
   }
   if (options.agentType) {
     lines.push(`Requested subagent type/persona: ${options.agentType}`)
-  }
-  if (options.isolation) {
-    lines.push(`Requested isolation: ${options.isolation}`)
   }
   if (options.model) {
     lines.push(`Requested model: ${options.model}`)

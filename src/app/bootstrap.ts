@@ -1,6 +1,7 @@
 import type { ToolSet } from 'ai'
 
 import { reportWarning } from '../lib/diagnostics'
+import { createEnvironmentDescriber } from '../lib/environment-context'
 import { generateId } from '../lib/id'
 import { ConversationRunner } from '../conversation/conversation-runner'
 import { createConversationStore, type ConversationStore } from '../conversation/conversation-store'
@@ -12,18 +13,21 @@ import { AgentRunner } from '../agents/agent-runner'
 import { agentToolIds } from '../agents/agent-tool-policy'
 import { MemoryStore } from '../memory/memory-store'
 import { PermissionEngine, type PermissionRequestHandler } from '../permissions/permission-engine'
+import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace-trust'
 import { QuestionEngine } from '../questions/question-engine'
 import { HookManager } from '../hooks/plugin-hooks'
 import { loadSystemPrompt } from '../lib/prompt'
 import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
-import { TaskRuntime } from '../tasks/task-runtime'
+import { isTerminalTaskStatus, TaskRuntime } from '../tasks/task-runtime'
+import { getPlanFilePath, readPlan } from '../plans/plan-store'
 import { createAiToolMap, createRuntimeToolSuite } from '../tools/index'
+import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import {
   getConversationSessionSummary,
   getLatestConversationSession,
-  listConversationSessions,
+  listProjectSessions,
   type ConversationSessionSummary,
 } from '../session/conversation-sessions'
 import { forkConversation as forkConversationImpl, buildConversationTree, type ForkResult } from '../session/conversation-fork'
@@ -79,6 +83,8 @@ export interface AppRuntime
     ToolRuntimeServices,
     BackgroundTaskRuntimeServices {
   showThinking: boolean
+  /** Whether the user trusted this folder; see `workspace-trust.ts`. */
+  workspaceTrusted: boolean
 }
 
 export interface BootstrapAppRuntimeOptions {
@@ -86,6 +92,8 @@ export interface BootstrapAppRuntimeOptions {
   rootPath?: string
   permissionRequestHandler?: PermissionRequestHandler
   disabledToolIds?: readonly string[]
+  /** Trust the workspace for this run only, without remembering it. */
+  trustWorkspace?: boolean
 }
 
 function buildSystemMessage(content: string): ConversationMessage {
@@ -103,6 +111,21 @@ function extractShellTaskId(output: string): string | null {
   return match?.[1] ?? null
 }
 
+/** What compaction must restate because the messages that said it are gone. */
+async function describeSessionState(taskRuntime: TaskRuntime, conversationId: string): Promise<string> {
+  const plan = await readPlan(conversationId)
+  const running = taskRuntime.getSnapshot().tasks.filter(
+    (task) => task.sessionId === conversationId && task.background && !isTerminalTaskStatus(task.status),
+  )
+  return [
+    running.length > 0 && [
+      'Background tasks still running (do not start them again; use waitForTasks and readTaskOutput):',
+      ...running.map((task) => `- ${task.id}: ${task.title}`),
+    ].join('\n'),
+    plan?.trim() && `Plan for this conversation (${getPlanFilePath(conversationId)}):\n${plan.trim()}`,
+  ].filter(Boolean).join('\n\n')
+}
+
 /**
  * Wire together all subsystems (store, runner, tasks, permissions, hooks)
  * and return an `AppRuntime` ready for the TUI to consume.
@@ -115,10 +138,15 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     setWorkspaceRoot(options.rootPath)
   }
   const runtimeRoot = workspaceRoot
-  try {
-    await migrateProjectGambitData(runtimeRoot)
-  } catch {
-    // Migration is best-effort; never block startup.
+  const workspaceTrusted = options.trustWorkspace === true || await isWorkspaceTrusted(runtimeRoot)
+  if (workspaceTrusted) {
+    // Migration moves project files (memories, plans) into the user directory,
+    // where they would apply to every project.
+    try {
+      await migrateProjectGambitData(runtimeRoot)
+    } catch {
+      // Migration is best-effort; never block startup.
+    }
   }
   const baseSystemPrompt = await loadSystemPrompt()
   const systemMessage = buildSystemMessage(baseSystemPrompt)
@@ -135,11 +163,20 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   const taskRuntime = new TaskRuntime()
   const hookManager = await HookManager.load({
     root: runtimeRoot,
+    includeProjectPlugins: workspaceTrusted,
     // A plugin may be the user's guard rail (e.g. blocking reads of .env), so
     // running without it must never be silent.
     onPluginError: ({ filePath, error }) =>
       reportWarning(`Plugin ${filePath} failed to load and its hooks are NOT active: ${error}`),
   })
+  if (!workspaceTrusted) {
+    const skipped = await listProjectPlugins(runtimeRoot)
+    if (skipped.length > 0) {
+      reportWarning(
+        `${skipped.length} project plugin(s) are NOT active because ${runtimeRoot} is not trusted. Open it in the interactive Gambit to trust it, or pass --trust with -p.`,
+      )
+    }
+  }
   const shellTaskRunner = new ShellTaskRunner(taskRuntime)
   const agentRunner = new AgentRunner()
 
@@ -189,6 +226,8 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     )
     return createAiToolMap(registry, executor, {
       ...createToolContext({ agentExecutionOptions, signal }),
+      workspaceRoot: agentExecutionOptions?.workspaceRoot ?? runtimeRoot,
+      toolRestriction: new ToolRestriction({ parent: agentExecutionOptions?.toolRestriction }),
       sessionId,
       agentTaskRunner,
       allowedToolIds: effectiveToolIds,
@@ -215,6 +254,8 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     steering,
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
+    describeSessionState: () => describeSessionState(taskRuntime, conversationStore.conversationId),
+    describeEnvironment: createEnvironmentDescriber(runtimeRoot),
     createToolContext: (options) => ({
       ...createToolContext(options),
       agentTaskRunner,
@@ -225,6 +266,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
 
   return {
     showThinking: userConfig?.showThinking ?? false,
+    workspaceTrusted,
     baseSystemPrompt,
     systemMessage,
     conversationStore,
@@ -257,7 +299,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       return summary
     },
     listConversationSessions: async () => {
-      return listConversationSessions(runtimeRoot)
+      return listProjectSessions(runtimeRoot, { includeUnassigned: true })
     },
     forkConversation: async (atMessageId?: string) => {
       const sourceId = conversationStore.getSnapshot().conversationId

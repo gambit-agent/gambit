@@ -3,6 +3,7 @@ import { output, type OutputWriter } from './output'
 import { installRuntimeWarningGuard } from './runtime-warnings'
 import { appVersion } from './version'
 import { cleanupAllMCPClients } from '../tools/mcp'
+import type { WorkspaceTrustAnswer } from '../ui/WorkspaceTrustPrompt'
 
 export interface RunCliOptions {
   destroyRendererOnShutdown?: boolean
@@ -74,7 +75,6 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
 
   const { createCliRenderer } = await import('@opentui/core')
   const { createRoot } = await import('@opentui/react')
-  const { App } = await import('../App')
 
   let renderer: Awaited<ReturnType<typeof createCliRenderer>> | null = null
   let shutdownRequested = false
@@ -115,11 +115,50 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
   }
 
   try {
+    // Importing App bootstraps the runtime, which runs project plugins, so the
+    // folder has to be trusted (or not) first.
+    const { config, trust, WorkspaceTrustPrompt } = await loadTrustModules()
+    const root = config.workspaceRoot
+    if (await trust.isWorkspaceTrusted(root)) {
+      const { App } = await import('../App')
+      renderer = await createCliRenderer()
+      createRoot(renderer).render(<App />)
+      return
+    }
+
+    const plugins = await trust.listProjectPlugins(root)
     renderer = await createCliRenderer()
-    createRoot(renderer).render(<App />)
+    const reactRoot = createRoot(renderer)
+    const answer = await new Promise<WorkspaceTrustAnswer>((resolve) => {
+      reactRoot.render(<WorkspaceTrustPrompt root={root} plugins={plugins} onAnswer={resolve} />)
+    })
+    if (answer === 'exit') {
+      // Restore the terminal even where shutdown leaves the renderer alone.
+      renderer.destroy()
+      await shutdown('SIGINT')
+      return
+    }
+    if (answer === 'trust') await trust.trustWorkspace(root)
+    const { App } = await import('../App')
+    reactRoot.render(<App />)
   } catch (error) {
+    try {
+      renderer?.destroy()
+    } catch {
+      // The startup error below is the one worth reporting.
+    }
     out.error('Failed to start Gambit:', error)
     disposeRuntimeWarnings()
     process.exitCode = 1
   }
+}
+
+/** Loaded on demand so `gambit --version` and `-p` do not pay for the UI. */
+async function loadTrustModules() {
+  const [config, trust, { WorkspaceTrustPrompt }] = await Promise.all([
+    import('../config'),
+    import('../permissions/workspace-trust'),
+    import('../ui/WorkspaceTrustPrompt'),
+  ])
+  return { config, trust, WorkspaceTrustPrompt }
 }

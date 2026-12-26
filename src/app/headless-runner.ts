@@ -8,55 +8,14 @@ import { getDirectProviderDefinition, parseDirectProviderModelId } from '../lib/
 import type { PermissionMode } from '../permissions/permission-rules'
 import { readModelSelection } from '../session/model-selection'
 import { cleanupAllMCPClients } from '../tools/mcp'
+import { resolveToolName } from '../tools/tool-aliases'
 import { bootstrapAppRuntime } from './bootstrap'
 import type { HeadlessLaunchOptions, HeadlessPermissionMode, LaunchMode, OutputFormat } from './launch-options'
 import type { StreamEvent } from './stream-events'
 import { INTERACTIVE_ONLY_TOOL_IDS, prepareTurnInput, runPreparedTurn, type PreparedTurnInput } from './turn-input'
 
-const TOOL_NAME_ALIASES: Record<string, string> = {
-  read: 'read',
-  readfile: 'readFile',
-  glob: 'glob',
-  globfiles: 'globFiles',
-  grep: 'grep',
-  grepfiles: 'grepFiles',
-  search: 'grep',
-  searchfiles: 'searchFiles',
-  write: 'write',
-  writefile: 'writeFile',
-  edit: 'edit',
-  editfile: 'editFile',
-  patch: 'patchFile',
-  patchfile: 'patchFile',
-  bash: 'bash',
-  shell: 'bash',
-  exec: 'bash',
-  executeshell: 'executeShell',
-  task: 'spawnAgent',
-  spawnagent: 'spawnAgent',
-  runagents: 'runAgents',
-  waitfortasks: 'waitForTasks',
-  workflow: 'workflow',
-  slashcommand: 'slashCommand',
-  readtaskoutput: 'readTaskOutput',
-  listtasks: 'listTasks',
-  taskstatus: 'getTaskStatus',
-  gettaskstatus: 'getTaskStatus',
-  canceltask: 'cancelTask',
-  writememory: 'writeMemory',
-  deletememory: 'deleteMemory',
-}
-
-function normalizeToolName(name: string): string {
-  const trimmed = name.trim()
-  if (!trimmed) return trimmed
-  if (trimmed.startsWith('mcp__')) return trimmed
-  const mapped = TOOL_NAME_ALIASES[trimmed.toLowerCase()]
-  return mapped ?? trimmed
-}
-
-function mapPermissionMode(mode: HeadlessPermissionMode): PermissionMode {
-  if (mode === 'acceptEdits') return 'Auto-accept'
+export function mapPermissionMode(mode: HeadlessPermissionMode): PermissionMode {
+  if (mode === 'acceptEdits') return 'Accept-edits'
   return mode
 }
 
@@ -132,6 +91,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
   const deferInit = options.sessionMode === 'continue' || options.sessionMode === 'resume-id'
   const runtime = await bootstrapAppRuntime({
     deferConversationInitialization: deferInit,
+    trustWorkspace: headless.trustWorkspace,
     // Nobody can answer a question here; the turn would wait forever.
     disabledToolIds: INTERACTIVE_ONLY_TOOL_IDS,
   })
@@ -151,7 +111,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<number> 
     void runtime.permissionEngine.resolve(activeRequest.id, 'deny')
   })
 
-  const allowedToolIds = headless.allowedTools?.map(normalizeToolName)
+  const allowedToolIds = headless.allowedTools?.map(resolveToolName)
 
   let sessionId: string
   if (options.sessionMode === 'continue') {

@@ -12,7 +12,7 @@ USAGE
   gambit --version | -V                     Print the version
 
 SESSION
-  -c, --continue                            Continue the most recent conversation
+  -c, --continue                            Continue this project's most recent conversation
   -r, --resume [id|query]                   Resume by conversation id, or open the session picker
                                               (optional query pre-filters the list)
 
@@ -28,6 +28,7 @@ HEADLESS
   --append-system-prompt <text>             Append text to the system prompt (repeatable)
   --append-system-prompt-file <path>        Append the contents of a file (repeatable)
   --permission-mode <mode>                  One of: Normal, Plan, Auto-accept, acceptEdits
+  --trust                                   Load the project's plugins without having trusted the folder
   --mcp-config <path>                       Path to an MCP server config JSON
 
 ENVIRONMENT

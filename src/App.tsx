@@ -7,7 +7,7 @@ const launchOptions = parseLaunchOptions(Bun.argv.slice(2))
 const runtime = await bootstrapAppRuntime({
   deferConversationInitialization: launchOptions.mode !== 'new',
 })
-runtime.permissionEngine.setMode(DEFAULT_INTERACTIVE_PERMISSION_MODE)
+runtime.permissionEngine.setMode(runtime.workspaceTrusted ? DEFAULT_INTERACTIVE_PERMISSION_MODE : 'Normal')
 
 export function App() {
   return <AppShell runtime={runtime} launchOptions={launchOptions} />

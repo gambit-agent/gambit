@@ -106,7 +106,8 @@ sequenceDiagram
 ```
 
 Key files: `src/conversation/conversation-runner.ts`,
-`src/conversation/turn-finalization.ts`, `src/conversation/compaction.ts`,
+`src/conversation/turn-finalization.ts`, `src/conversation/compaction.ts`
+(shared by `/compact`, turns and, through `step-compaction.ts`, running steps),
 `src/conversation/steering.ts` (mid-turn input).
 
 ## Tool execution pipeline
@@ -226,6 +227,14 @@ flowchart LR
 - **Workspace root:** `config.workspaceRoot` is the single source of truth, one
   per process. `bootstrapAppRuntime` binds it; `rootPath` arguments exist for
   storage helpers and tests.
+- **Worktree scope:** tools resolve paths with `getActiveWorkspaceRoot()`
+  (`src/lib/workspace-scope.ts`), which the pipeline sets from the call's
+  `workspaceRoot`. Reading `config.workspaceRoot` in a tool would send an
+  isolated agent's edits to the main checkout.
+- **Trust before code:** nothing from the project runs or is imported before
+  `isWorkspaceTrusted()` (`src/permissions/workspace-trust.ts`) says so.
+- **Shared stores:** several Gambit processes use `~/.gambit` at once. Rewrite a
+  shared file inside `withFileLock` (`src/session/file-lock.ts`).
 - **User directory:** everything under `~/.gambit` resolves through
   `getUserGambitDirectory()`, so `GAMBIT_DATA_HOME` moves all of it.
   `~/.agents/skills` is a cross-client convention and does not move.

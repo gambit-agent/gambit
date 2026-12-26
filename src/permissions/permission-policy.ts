@@ -1,6 +1,6 @@
 import path from 'node:path'
 
-import { workspaceRoot } from '../config'
+import { getActiveWorkspaceRoot } from '../lib/workspace-scope'
 import { isSessionPlanFile } from '../plans/plan-store'
 import type { AnyToolDefinition, ToolPermissionRequest } from '../tools/tool-types'
 
@@ -23,7 +23,7 @@ export class PermissionPolicy {
       // Plan files live in the user-level Gambit data directory, which is
       // usually outside the workspace, so resolve without the workspace
       // containment check before classifying the path.
-      const resolved = path.resolve(workspaceRoot, planFilePath)
+      const resolved = path.resolve(getActiveWorkspaceRoot(), planFilePath)
       if (isSessionPlanFile(resolved)) {
         metadata.isPlanFileWrite = true
       }

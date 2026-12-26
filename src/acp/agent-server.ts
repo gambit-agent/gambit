@@ -30,7 +30,7 @@ import type { PermissionEvaluationInput, PermissionMode } from '../permissions/p
 import { loadSlashCommands } from '../lib/slashCommands'
 import { builtInSlashCommands } from '../repl/slash-completions'
 import { readModelSelection, writeModelSelection } from '../session/model-selection'
-import { listConversationSessions } from '../session/conversation-sessions'
+import { listProjectSessions } from '../session/conversation-sessions'
 import { cleanupAllMCPClients } from '../tools/mcp'
 import { buildSessionConfigOptions, getToolKind, mapStopReason, promptBlocksToInput } from './protocol-mapper'
 import { AcpTurnBridge } from './turn-bridge'
@@ -99,7 +99,7 @@ export class GambitAcpAgent {
           throw acp.RequestError.invalidParams(params.cursor, 'Gambit does not paginate ACP sessions.')
         }
         const cwd = await this.bindWorkspace(params.cwd ?? this.workspaceRoot ?? process.cwd())
-        const persistedSessions = await listConversationSessions(cwd)
+        const persistedSessions = await listProjectSessions(cwd)
         const sessions = new Map(persistedSessions.map((session) => [session.conversationId, {
           sessionId: session.conversationId,
           cwd,

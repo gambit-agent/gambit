@@ -76,6 +76,10 @@ const delegationSchema = z.object({
     .describe('Delegated agent role: explorer is read-only, worker can edit/run shell, default has the broad default tool set.'),
   prompt: z.string().trim().min(1).describe('Clear prompt for the delegated agent, including objective, relevant files, and constraints.'),
   description: z.string().trim().min(1).max(160).optional().describe('Task title shown in the drawer.'),
+  isolation: z
+    .enum(['worktree'])
+    .optional()
+    .describe('Give the agent its own git worktree, created from the last commit, so parallel edits cannot collide. Its result says how to bring the changes over.'),
 })
 
 const background = z.boolean().optional().describe('Return task IDs immediately. Defaults to waiting for results.')

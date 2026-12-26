@@ -91,3 +91,15 @@ test('normal mode still asks before running shell commands and file edits', () =
   ).toBe('ask')
   expect(evaluatePermissionMode('Normal', { toolId: 'write', subject: 'Write file' })).toBe('ask')
 })
+
+test('accept-edits runs edits and read-only commands but not other commands', () => {
+  const bash = (command: string) =>
+    evaluatePermissionMode('Accept-edits', { toolId: 'bash', subject: command, metadata: { command } })
+  for (const toolId of ['edit', 'write', 'patchFile', 'editFile', 'read', 'spawnAgent']) {
+    expect(evaluatePermissionMode('Accept-edits', { toolId, subject: toolId })).toBe('allow')
+  }
+  expect(bash('git status')).toBe('allow')
+  expect(bash('rm -rf build')).toBe('ask')
+  expect(bash('npm publish')).toBe('ask')
+  expect(evaluatePermissionMode('Accept-edits', { toolId: 'mcp__db__drop', subject: 'drop' })).toBe('ask')
+})

@@ -1,10 +1,11 @@
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 
-import { MAX_FILE_CHARS, workspaceRoot } from '../../config'
+import { MAX_FILE_CHARS } from '../../config'
 import { createUnifiedDiff } from '../../lib/change-diff'
 import { truncate } from '../../lib/text'
 import { relativeWorkspacePath, resolveReadablePath, resolveWorkspacePath } from '../../lib/workspace'
+import { getActiveWorkspaceRoot } from '../../lib/workspace-scope'
 import { isSessionPlanFile } from '../../plans/plan-store'
 import type { AnyToolDefinition, ToolDefinition } from '../tool-types'
 import {
@@ -148,7 +149,7 @@ function replaceExact(content: string, oldString: string, newString: string, rep
 }
 
 function resolveWritePath(targetPath: string): string {
-  const candidate = path.resolve(workspaceRoot, targetPath)
+  const candidate = path.resolve(getActiveWorkspaceRoot(), targetPath)
   if (isSessionPlanFile(candidate)) {
     return candidate
   }

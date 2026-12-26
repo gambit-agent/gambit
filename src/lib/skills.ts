@@ -7,7 +7,7 @@ import { skillCatalogCharBudget, workspaceRoot } from "../config";
 import { getUserGambitDirectory } from "../session/user-data-paths";
 import { createCatalogCache } from "./catalog-cache";
 import { reportWarning } from "./diagnostics";
-import { parseFrontmatter, parseFrontmatterList } from "./frontmatter";
+import { parseFrontmatter, parseAllowedTools } from "./frontmatter";
 import { truncate } from "./text";
 
 export type SkillScope = "project" | "user";
@@ -35,6 +35,8 @@ export interface SkillActivation {
   directoryPath: string;
   body: string;
   resources: string[];
+  /** Tools the skill limits the turn to; undefined when it does not. */
+  allowedTools?: string[];
   /** Rendered tool-result payload (what is returned to the model). */
   content: string;
 }
@@ -154,6 +156,7 @@ export async function activateSkill(name: string): Promise<SkillActivation> {
     directoryPath: skill.directoryPath,
     body: skill.body,
     resources,
+    allowedTools: skill.allowedTools,
     content,
   };
 }
@@ -312,7 +315,7 @@ function extractFrontmatter(content: string): { frontmatter: Frontmatter; body: 
         frontmatter.compatibility = value;
         break;
       case "allowed-tools":
-        frontmatter.allowedTools = parseFrontmatterList(value);
+        frontmatter.allowedTools = parseAllowedTools(value);
         break;
       default:
         break;
@@ -390,6 +393,10 @@ function renderSkillContent(skill: SkillDefinition, resources: string[]): string
   parts.push(`<skill_content name="${escapeAttribute(skill.name)}" scope="${skill.scope}">`);
   if (skill.compatibility) {
     parts.push(`Compatibility: ${skill.compatibility}`);
+    parts.push("");
+  }
+  if (skill.allowedTools?.length) {
+    parts.push(`Allowed tools for the rest of this turn: ${skill.allowedTools.join(", ")}`);
     parts.push("");
   }
   parts.push(skill.body || "(empty skill body)");

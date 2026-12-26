@@ -73,6 +73,37 @@ describe('task runtime', () => {
     expect(runtime.getSnapshot().tasks).toHaveLength(3)
   })
 
+  test('starting another Gambit leaves this one\'s running tasks alone', async () => {
+    const first = new TaskRuntime()
+    await first.initialize()
+    const task = await first.createTask({ kind: 'agent', title: 'Long job', background: true, status: 'running' })
+
+    // Same process (an editor hosting several sessions)...
+    await new TaskRuntime().initialize()
+    await expect(getTask(task.id)).resolves.toMatchObject({ status: 'running' })
+
+    // ...and a separate one working in a different folder.
+    const script = path.join(root, 'second-window.ts')
+    await Bun.write(script, `
+      import { TaskRuntime } from ${JSON.stringify(path.join(import.meta.dir, 'task-runtime.ts'))}
+      const runtime = new TaskRuntime()
+      await runtime.initialize()
+      await runtime.createTask({ kind: 'agent', title: 'Orphan', background: true, status: 'running' })
+    `)
+    const child = Bun.spawnSync([process.execPath, 'run', script], {
+      cwd: os.tmpdir(),
+      env: { ...process.env, GAMBIT_DATA_HOME: root, WORKSPACE_ROOT: os.tmpdir() },
+    })
+    expect(child.stderr.toString()).toBe('')
+    await expect(getTask(task.id)).resolves.toMatchObject({ status: 'running' })
+
+    // The child is gone, so the task it left running is cleaned up.
+    const later = new TaskRuntime()
+    await later.initialize()
+    expect(later.getSnapshot().tasks.find((entry) => entry.title === 'Orphan')?.status).toBe('cancelled')
+    expect(later.getSnapshot().tasks.find((entry) => entry.id === task.id)?.status).toBe('running')
+  })
+
   test('cancelTask aborts a registered running task', async () => {
     const runtime = new TaskRuntime()
     await runtime.initialize()

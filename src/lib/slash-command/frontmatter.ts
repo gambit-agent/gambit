@@ -1,5 +1,5 @@
 import type { SlashCommandFrontmatter } from './types'
-import { parseFrontmatter, parseFrontmatterList } from '../frontmatter'
+import { parseFrontmatter, parseAllowedTools } from '../frontmatter'
 
 export function extractFrontmatter(content: string): { frontmatter: SlashCommandFrontmatter; body: string } {
   const { values, body } = parseFrontmatter(content)
@@ -14,7 +14,7 @@ export function extractFrontmatter(content: string): { frontmatter: SlashCommand
         frontmatter.argumentHint = value
         break
       case 'allowed-tools':
-        frontmatter.allowedTools = parseFrontmatterList(value, /[,\n]/)
+        frontmatter.allowedTools = parseAllowedTools(value)
         break
       case 'model':
         frontmatter.model = value

@@ -84,11 +84,15 @@ export function createCommandTools(commands: SlashCommandDefinition[]): AnyToolD
     displayName: 'Slash Command',
     description: buildSlashCommandToolDescription(commands),
     inputSchema: slashCommandSchema,
-    execute: async (input) => {
+    execute: async (input, context) => {
       const approved = approvedPreviews.get(input)
       // Without a captured preview (no permission engine in this context) the
       // command is resolved from disk.
-      return approved ? executeSlashCommandFromPreview(approved) : executeSlashCommand(input.name, input.arguments)
+      const execution = await (approved
+        ? executeSlashCommandFromPreview(approved)
+        : executeSlashCommand(input.name, input.arguments))
+      context.toolRestriction?.activate(execution.command, execution.allowedTools)
+      return execution
     },
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('slashCommand', context.input, result, context.artifactPath),

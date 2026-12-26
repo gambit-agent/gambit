@@ -1,7 +1,7 @@
 import { mkdir, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
-import { workspaceRoot } from '../../config'
+import { getActiveWorkspaceRoot } from '../../lib/workspace-scope'
 import { applyUnifiedDiff, sanitizePatchTargets, splitUnifiedDiffByFile, type ParsedFilePatch } from '../../lib/diff'
 import { describeError } from '../../lib/diagnostics'
 import { relativeWorkspacePath } from '../../lib/workspace'
@@ -24,7 +24,7 @@ export function getSolePatchTarget(patch: string, explicitPath?: string): string
   const resolved = new Set(
     candidates
       .filter((target): target is string => Boolean(target))
-      .map((target) => path.resolve(workspaceRoot, target)),
+      .map((target) => path.resolve(getActiveWorkspaceRoot(), target)),
   )
   return resolved.size === 1 ? [...resolved][0]! : null
 }

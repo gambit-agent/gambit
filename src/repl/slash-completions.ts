@@ -48,7 +48,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'memory', argumentHint: '[forget <name>]', description: 'Show saved memories, or forget one.' },
   { name: 'reset', description: 'Start a fresh conversation.' },
   { name: 'mcp', description: 'Open MCP server management.' },
-  { name: 'compact', description: 'Compact the current conversation.' },
+  { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'themes', description: 'Open the color theme picker.' },
   { name: 'fork', argumentHint: '[title]', description: 'Fork the current conversation.' },
   { name: 'tree', description: 'Show the conversation tree.' },

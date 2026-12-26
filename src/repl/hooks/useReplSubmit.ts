@@ -199,6 +199,8 @@ export function useReplSubmit({
         prepared = await prepareTurnInput(runtime, value, {
           modelId: modelId?.trim() || undefined,
           apiKey: apiKey.trim(),
+          providerSlug,
+          signal,
         })
       } catch (error) {
         runtime.conversationStore.setError(describeError(error))
@@ -228,6 +230,7 @@ export function useReplSubmit({
       setMcpOverlayOpen,
       openThemesPicker,
       openConnectPicker,
+      providerSlug,
       startFreshConversation,
     ],
   )

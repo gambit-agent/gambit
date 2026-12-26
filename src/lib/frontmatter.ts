@@ -23,9 +23,15 @@ export function parseFrontmatter(
   }
 
   const values: Record<string, string> = {}
+  let listKey: string | null = null
   for (const rawLine of lines.slice(1, closingIndex)) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#')) {
+      continue
+    }
+    // A block list under a key is kept as one comma-separated value.
+    if (listKey && line.startsWith('- ')) {
+      values[listKey] = [values[listKey], stripFrontmatterQuotes(line.slice(2).trim())].filter(Boolean).join(', ')
       continue
     }
     const colonIndex = line.indexOf(':')
@@ -37,6 +43,7 @@ export function parseFrontmatter(
       continue
     }
     values[key] = stripFrontmatterQuotes(line.slice(colonIndex + 1).trim())
+    listKey = values[key] ? null : key
   }
 
   const body = lines.slice(closingIndex + 1).join('\n')
@@ -47,13 +54,11 @@ export function parseFrontmatter(
   }
 }
 
-export function parseFrontmatterList(value: string, separator: RegExp = /[,\s]+/): string[] {
-  if (!value) {
-    return []
-  }
-  return value
-    .split(separator)
-    .map((entry) => stripFrontmatterQuotes(entry.trim()))
+/** Split an `allowed-tools` value on commas and spaces, keeping `Bash(git add:*)` whole. */
+export function parseAllowedTools(value: string): string[] {
+  const list = value.trim().replace(/^\[([\s\S]*)\]$/, '$1')
+  return (list.match(/[^\s,(]+(?:\([^)]*\))?["']?/g) ?? [])
+    .map((entry) => entry.replace(/^["']|["']$/g, ''))
     .filter(Boolean)
 }
 

@@ -112,7 +112,9 @@ test('/compact needs an idle conversation and a model, and passes the model on',
 
   const idle = await mountSubmit()
   await idle.send('/compact')
-  expect(idle.compactions).toEqual([{ modelId: 'codex/gpt-5.5', apiKey: '' }])
+  expect(idle.compactions).toEqual([
+    expect.objectContaining({ modelId: 'codex/gpt-5.5', apiKey: '', force: true, signal: expect.any(AbortSignal) }),
+  ])
   idle.setup.renderer.destroy()
 })
 

@@ -37,7 +37,7 @@ const workflowDescription = [
   'parallel() takes functions, not promises: await parallel(items.map(item => () => agent(...))).',
   'Every agent() call should include a unique short label option.',
   "agent options support label, phase, role ('default' | 'explorer' | 'worker'), agentType, model, isolation, and schema.",
-  "isolation: 'worktree' is advisory for the subagent prompt; this tool does not create a separate git worktree.",
+  "isolation: 'worktree' runs the subagent in its own git worktree, created from the last commit. Its changes stay there; the result says how to bring them over.",
   'When opts.schema is a JSON Schema object, the subagent must call structured_output and agent() returns that object.',
   'Return a compact JSON-serializable workflow result with the important outputs and verdict.',
 ].join(' ')
@@ -149,6 +149,7 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
   const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal
   const unregister = workflowTask && context.taskRuntime?.registerController(workflowTask.id, controller)
 
+  const worktreeNotes: string[] = []
   const agent = {
     run: async (prompt: string, options: WorkflowAgentRunOptions) => {
       const capture: StructuredOutputCapture = { called: false, value: undefined }
@@ -159,12 +160,15 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
         prompt: buildWorkflowAgentPrompt(prompt, options, Boolean(options.schema)),
         title: options.label,
         background: false,
+        isolation: options.isolation,
         modelId: options.modelId ?? shared.modelId,
         extraTools,
         signal: options.signal,
       })
 
       if (options.schema) {
+        // The structured result has no room for where the changes are.
+        if (result.worktree) worktreeNotes.push(`${options.label}: ${result.worktree.note}`)
         if (!capture.called) {
           throw new Error('Workflow subagent finished without calling structured_output')
         }
@@ -232,6 +236,7 @@ async function executeWorkflowTool(input: WorkflowInput, context: ToolExecutionC
       '',
       'Result:',
       JSON.stringify(result.result, null, 2),
+      ...worktreeNotes.map((note) => `\n${note}`),
     ].join('\n')
 
     await flushWorkflowTaskUpdates()

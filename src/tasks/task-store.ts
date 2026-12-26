@@ -1,9 +1,11 @@
 import { generateId } from '../lib/id'
+import { isOwnerAlive, parseProcessOwner } from '../lib/process-owner'
 import { createSerialQueue } from '../lib/serial-queue'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 
 import { workspaceRoot } from '../config'
+import { withFileLock } from '../session/file-lock'
 import {
   appendJsonlEntry,
   isRecord,
@@ -54,6 +56,7 @@ function parseTaskRecord(value: unknown): TaskRecord | null {
     transcriptPath,
     error,
     sessionId,
+    owner,
     metadata,
   } = value
 
@@ -114,6 +117,7 @@ function parseTaskRecord(value: unknown): TaskRecord | null {
     transcriptPath,
     error,
     sessionId,
+    owner: parseProcessOwner(owner),
     metadata: metadata as Record<string, unknown> | undefined,
   }
 }
@@ -131,6 +135,11 @@ async function readTaskRecords(
  * rewrites silently drop each other's updates.
  */
 const storeMutationQueue = createSerialQueue()
+
+/** Order mutations within this process, then exclude other Gambit processes. */
+function mutateStore<T>(storePath: string, mutation: () => Promise<T>): Promise<T> {
+  return storeMutationQueue.run(() => withFileLock(storePath, mutation))
+}
 
 async function writeTaskRecords(
   records: readonly TaskRecord[],
@@ -153,16 +162,23 @@ export async function listTasks(): Promise<TaskRecord[]> {
   return readTaskRecords()
 }
 
+/**
+ * Cancel tasks left unfinished by a process that is gone. Tasks owned by
+ * another running Gambit (a second terminal, an editor session) are left alone.
+ */
 export async function reconcileInterruptedTasks(
   cancelledAt: string = new Date().toISOString(),
 ): Promise<TaskRecord[]> {
   const storePath = getTaskStorePath(workspaceRoot)
-  return storeMutationQueue.run(async () => {
+  return mutateStore(storePath, async () => {
     const tasks = await readTaskRecords(storePath)
     let changed = false
 
     const nextTasks = tasks.map((task) => {
       if (task.status !== 'pending' && task.status !== 'running') {
+        return task
+      }
+      if (isOwnerAlive(task.owner)) {
         return task
       }
 
@@ -214,13 +230,14 @@ export async function createTask(input: CreateTaskInput): Promise<TaskRecord> {
     transcriptPath,
     error: input.error,
     sessionId: input.sessionId,
+    owner: input.owner,
     metadata: input.metadata,
   }
 
   await ensureTaskDirectories(taskDirectory, outputPath, transcriptPath)
   // The append itself goes through the queue so it cannot land between another
   // mutation's read and rewrite phases (which would drop the new record).
-  await storeMutationQueue.run(() => appendJsonlEntry(storePath, record))
+  await mutateStore(storePath, () => appendJsonlEntry(storePath, record))
   return record
 }
 
@@ -234,7 +251,7 @@ export function updateTasks(
   changes: readonly { id: string; patch: UpdateTaskInput }[],
   storePath = getTaskStorePath(workspaceRoot),
 ): Promise<{ tasks: TaskRecord[]; results: (TaskRecord | null)[] }> {
-  return storeMutationQueue.run(async () => {
+  return mutateStore(storePath, async () => {
     const tasks = await readTaskRecords(storePath)
     const indices = new Map(tasks.map((task, index) => [task.id, index]))
     let changed = false
@@ -286,7 +303,7 @@ function applyTaskPatch(current: TaskRecord, patch: UpdateTaskInput): TaskRecord
 
 export async function removeTask(id: string): Promise<TaskRecord | null> {
   const storePath = getTaskStorePath(workspaceRoot)
-  return storeMutationQueue.run(async () => {
+  return mutateStore(storePath, async () => {
     const tasks = await readTaskRecords(storePath)
     const index = tasks.findIndex((task) => task.id === id)
     if (index === -1) {

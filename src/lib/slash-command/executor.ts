@@ -1,5 +1,6 @@
-import { MAX_SHELL_OUTPUT, workspaceRoot } from '../../config'
+import { MAX_SHELL_OUTPUT } from '../../config'
 import { getChildEnvObject } from '../env'
+import { getActiveWorkspaceRoot } from '../workspace-scope'
 import { bashExecutable } from '../bash'
 import { appendTruncationNotice, collectBoundedText } from '../process-output'
 import { loadSlashCommands } from './loader'
@@ -227,7 +228,7 @@ async function formatCommandOutput(command: string): Promise<string> {
   }
 
   const process = Bun.spawn([bashExecutable(), '-lc', command], {
-    cwd: workspaceRoot,
+    cwd: getActiveWorkspaceRoot(),
     stdout: 'pipe',
     stderr: 'pipe',
     env: getChildEnvObject(),

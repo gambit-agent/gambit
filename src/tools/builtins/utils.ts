@@ -3,7 +3,8 @@ import path from 'node:path'
 import { Glob } from 'bun'
 import type { ZodTypeAny } from 'zod'
 
-import { MAX_AGENT_BATCH_INLINE_OUTPUT_CHARS, MAX_SHELL_OUTPUT, workspaceRoot } from '../../config'
+import { MAX_AGENT_BATCH_INLINE_OUTPUT_CHARS, MAX_SHELL_OUTPUT } from '../../config'
+import { getActiveWorkspaceRoot } from '../../lib/workspace-scope'
 import { getChildEnvObject } from '../../lib/env'
 import { bashExecutable } from '../../lib/bash'
 import { appendTruncationNotice, collectBoundedText } from '../../lib/process-output'
@@ -165,7 +166,7 @@ function matchesFallbackGlob(relativePath: string, searchPath: string, glob: Glo
 }
 
 async function collectFallbackSearchFiles(searchPath: string): Promise<string[]> {
-  const absoluteSearchPath = path.resolve(workspaceRoot, searchPath)
+  const absoluteSearchPath = path.resolve(getActiveWorkspaceRoot(), searchPath)
   const searchStats = await stat(absoluteSearchPath).catch(() => null)
   if (!searchStats) {
     return []
@@ -217,7 +218,7 @@ async function runFallbackSearch(input: { pattern: string; searchPath: string; g
       continue
     }
 
-    const absolutePath = path.resolve(workspaceRoot, filePath)
+    const absolutePath = path.resolve(getActiveWorkspaceRoot(), filePath)
     const file = Bun.file(absolutePath)
     if (file.size > FALLBACK_SEARCH_MAX_FILE_BYTES) {
       continue
@@ -248,7 +249,7 @@ async function runFallbackGlob(input: { pattern: string; searchPath: string }): 
 }
 
 export async function runShell(command: string): Promise<ProcessResult> {
-  return runProcess(command, workspaceRoot)
+  return runProcess(command, getActiveWorkspaceRoot())
 }
 
 export async function runShellInDirectory(
@@ -271,7 +272,7 @@ export async function runRipgrepSearch(input: { pattern: string; path?: string; 
     return runFallbackSearch({ pattern, searchPath, glob: input.glob })
   }
 
-  const result = await runExecutable('rg', args, workspaceRoot)
+  const result = await runExecutable('rg', args, getActiveWorkspaceRoot())
   if (result === null) {
     return runFallbackSearch({ pattern, searchPath, glob: input.glob })
   }
@@ -293,7 +294,7 @@ export async function runRipgrepGlob(input: { pattern: string; path?: string }):
     return runFallbackGlob({ pattern, searchPath })
   }
 
-  const result = await runExecutable('rg', args, workspaceRoot)
+  const result = await runExecutable('rg', args, getActiveWorkspaceRoot())
   if (result === null) {
     return runFallbackGlob({ pattern, searchPath })
   }

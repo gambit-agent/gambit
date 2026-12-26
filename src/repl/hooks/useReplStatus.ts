@@ -143,7 +143,7 @@ export function useReplStatus({
   const footerSegments: FooterSegment[] = [
     {
       key: 'mode',
-      content: permissionMode === 'Auto-accept' ? 'Auto' : permissionMode,
+      content: permissionMode === 'Auto-accept' ? 'Auto' : permissionMode === 'Accept-edits' ? 'Accept edits' : permissionMode,
       fg: permissionModeColor,
     },
     {

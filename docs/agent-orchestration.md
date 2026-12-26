@@ -34,10 +34,10 @@ The final median is about 7 times faster for this workload. The test suite check
 ## Verification and limits
 
 - `bun run release:check` runs the type check, lint, tests, compilation and smoke checks. The compiled CLI talks to a loopback provider fixture. The fixture checks tool visibility, three explorer responses, a programmatic read and final synthesis. It does not assess live model quality.
-- Workers share the checkout. Assign disjoint paths and have the coordinator review and test the integrated changes. The workflow worktree option remains advisory.
+- Workers share the checkout unless they are started with `isolation: 'worktree'`. Without it, assign disjoint paths. An isolated agent works in `~/.gambit/worktrees/<repo>-<id>` on its own branch, created from the last commit; uncommitted changes and ignored files are not there. An unchanged worktree is removed. Otherwise it stays, and the agent's result lists the changed files and the commands to review, apply and remove it. The coordinator still has to integrate and test the changes.
 - Concurrency is bounded per batch or workflow. Nested batches do not share a global cost budget. Workflow token accounting estimates returned text, excluding provider input and reasoning costs.
 - The JavaScript VM runs in the CLI process. Treat scripts as trusted code. Per-call permissions and the direct call limit do not provide OS isolation.
-- Task persistence uses JSONL with an in-process mutation queue. Separate CLI processes using the same data directory can still race during writes or startup reconciliation. Use one coordinator for a swarm. Background jobs do not resume execution after process exit.
+- Task persistence uses JSONL with an in-process mutation queue and a lock file shared between Gambit processes. Each task records the process running it, so starting another Gambit only cancels tasks whose process is gone. Background jobs do not resume after process exit.
 
 ## Design references
 

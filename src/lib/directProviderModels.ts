@@ -11,6 +11,12 @@ import { resolveChatGptAuthToken } from './chatgpt-oauth'
 import { isReasoningEffort, type ReasoningEffort } from './model'
 import { fetchOpenRouterModels } from './openrouterModels'
 import { setProviderCredential, type ProviderCredential } from './provider-credentials'
+import {
+  getAnthropicReasoningSupport,
+  getLmStudioReasoningSupport,
+  getZaiReasoningSupport,
+  type ReasoningSupport,
+} from './reasoning-support'
 import { type DirectProviderId, type ProviderId, getProviderDefinition } from './providers'
 
 const MODELS_TIMEOUT_MS = 8_000
@@ -97,6 +103,10 @@ function buildModel(
   }
 }
 
+function reasoningOptions(support: ReasoningSupport | null) {
+  return support ? { reasoningEfforts: support.efforts, defaultReasoningEffort: support.defaultEffort } : {}
+}
+
 async function fetchOpenAIModels(baseURL: string, apiKey: string): Promise<DirectProviderModel[]> {
   const response = await fetch(`${baseURL.replace(/\/$/, '')}/models`, {
     headers: { Authorization: `Bearer ${apiKey}` },
@@ -132,10 +142,10 @@ async function fetchAnthropicModels(baseURL: string, apiKey: string): Promise<Di
   const payload = (await response.json()) as AnthropicModelsResponse
   return (payload.data ?? [])
     .filter((entry): entry is { id: string; display_name?: string } => typeof entry.id === 'string' && entry.id.length > 0)
-    .map((entry) => buildModel(entry.id, entry.display_name ?? entry.id))
+    .map((entry) => buildModel(entry.id, entry.display_name ?? entry.id, reasoningOptions(getAnthropicReasoningSupport(entry.id))))
 }
 
-async function fetchOpenAICompatibleModels(baseURL: string, apiKey: string | null): Promise<DirectProviderModel[]> {
+async function fetchLmStudioModels(baseURL: string, apiKey: string | null): Promise<DirectProviderModel[]> {
   const headers: Record<string, string> = {}
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`
@@ -150,7 +160,7 @@ async function fetchOpenAICompatibleModels(baseURL: string, apiKey: string | nul
   const payload = (await response.json()) as OpenAIModelsResponse
   return (payload.data ?? [])
     .filter((entry): entry is { id: string } => typeof entry.id === 'string' && entry.id.length > 0)
-    .map((entry) => buildModel(entry.id))
+    .map((entry) => buildModel(entry.id, entry.id, reasoningOptions(getLmStudioReasoningSupport(entry.id))))
 }
 
 async function fetchChatGptModels(token: CodexAuthToken): Promise<DirectProviderModel[]> {
@@ -218,6 +228,8 @@ function fallbackModels(providerId: DirectProviderId): DirectProviderModel[] {
         defaultReasoningEffort: getOpenAIDefaultReasoningEffort(id, reasoningEfforts),
       })
     }
+    if (providerId === 'anthropic') return buildModel(id, id, reasoningOptions(getAnthropicReasoningSupport(id)))
+    if (providerId === 'zai') return buildModel(id, id, reasoningOptions(getZaiReasoningSupport(id)))
     return buildModel(id)
   })
 }
@@ -250,7 +262,7 @@ async function fetchLiveModels(providerId: ProviderId, credential: ProviderCrede
       return fetchAnthropicModels(baseURL ?? 'https://api.anthropic.com/v1', credential.apiKey)
     case 'lmstudio':
       if (!baseURL) throw new Error('LM Studio requires a base URL.')
-      return fetchOpenAICompatibleModels(baseURL, credential.apiKey)
+      return fetchLmStudioModels(baseURL, credential.apiKey)
     case 'zai':
       // The coding-plan endpoint does not expose a reliable listing route.
       throw new Error('Z.AI Coding Plan has no model-listing endpoint.')
