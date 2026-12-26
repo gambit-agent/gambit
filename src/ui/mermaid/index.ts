@@ -1,5 +1,5 @@
 import { parseFlowchart } from './flowchart-parse'
-import { renderFlowchart } from './flowchart-render'
+import { type DiagramLine, renderFlowchart } from './flowchart-render'
 import { parseSequenceDiagram } from './sequence-parse'
 import { renderSequenceDiagram } from './sequence-render'
 
@@ -12,24 +12,7 @@ import { renderSequenceDiagram } from './sequence-render'
  * wrote is ever lost to a rendering limit.
  */
 
-/**
- * Progressively tighter layouts, tried in order. Shrinking only the labels is
- * not enough on a narrow terminal — the gaps between nodes dominate the width
- * of a wide diagram — so each step tightens spacing as well.
- */
-const FLOWCHART_ATTEMPTS: ReadonlyArray<{
-  maxLabelWidth?: number
-  rankGap: number
-  nodeGap: number
-  labelPadding: number
-}> = [
-  { maxLabelWidth: undefined, rankGap: 6, nodeGap: 3, labelPadding: 1 },
-  { maxLabelWidth: 24, rankGap: 5, nodeGap: 3, labelPadding: 1 },
-  { maxLabelWidth: 18, rankGap: 4, nodeGap: 2, labelPadding: 1 },
-  { maxLabelWidth: 12, rankGap: 3, nodeGap: 2, labelPadding: 0 },
-  { maxLabelWidth: 8, rankGap: 2, nodeGap: 1, labelPadding: 0 },
-]
-
+/** Progressively tighter layouts, tried in order. */
 const SEQUENCE_ATTEMPTS: ReadonlyArray<{ maxLabelWidth?: number; laneGap: number }> = [
   { maxLabelWidth: undefined, laneGap: 4 },
   { maxLabelWidth: 24, laneGap: 3 },
@@ -65,43 +48,45 @@ export function detectDiagramKind(source: string): MermaidDiagramKind {
   return 'unsupported'
 }
 
-export function renderMermaid(source: string, maxWidth: number): string[] | null {
-  if (!Number.isFinite(maxWidth) || maxWidth < MIN_DIAGRAM_WIDTH) {
-    return null
-  }
+/** Drawing is done again on every resize and theme change, and routing links takes a moment. */
+const MAX_CACHED = 40
+const cache = new Map<string, DiagramLine[] | null>()
 
-  const kind = detectDiagramKind(source)
-
-  if (kind === 'flowchart') {
-    const chart = parseFlowchart(source)
-    if (!chart) {
-      return null
-    }
-    for (const attempt of FLOWCHART_ATTEMPTS) {
-      const lines = renderFlowchart(chart, { maxWidth, ...attempt })
-      if (lines && lines.length > 0) {
-        return lines
-      }
-    }
-    return null
-  }
-
-  if (kind === 'sequence') {
-    const diagram = parseSequenceDiagram(source)
-    if (!diagram) {
-      return null
-    }
-    for (const attempt of SEQUENCE_ATTEMPTS) {
-      const lines = renderSequenceDiagram(diagram, { maxWidth, ...attempt })
-      if (lines && lines.length > 0) {
-        return lines
-      }
-    }
-    return null
-  }
-
-  return null
+export function renderMermaid(source: string, maxWidth: number): DiagramLine[] | null {
+  if (!Number.isFinite(maxWidth) || maxWidth < MIN_DIAGRAM_WIDTH) return null
+  const key = `${maxWidth}\n${source}`
+  const known = cache.get(key)
+  if (known !== undefined) return known
+  const lines = draw(source, maxWidth)
+  if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value!)
+  cache.set(key, lines)
+  return lines
 }
 
+function draw(source: string, maxWidth: number): DiagramLine[] | null {
+  switch (detectDiagramKind(source)) {
+    case 'flowchart': {
+      const chart = parseFlowchart(source)
+      return chart && renderFlowchart(chart, maxWidth)
+    }
+    case 'sequence': {
+      const diagram = parseSequenceDiagram(source)
+      if (!diagram) return null
+      for (const attempt of SEQUENCE_ATTEMPTS) {
+        const lines = renderSequenceDiagram(diagram, { maxWidth, ...attempt })
+        if (lines && lines.length > 0) return lines.map((text) => [{ text, part: 'text' }])
+      }
+      return null
+    }
+    default:
+      return null
+  }
+}
+
+export function toPlainText(lines: readonly DiagramLine[]): string[] {
+  return lines.map((line) => line.map(({ text }) => text).join(''))
+}
+
+export type { DiagramLine, DiagramSpan } from './flowchart-render'
 export { parseFlowchart } from './flowchart-parse'
 export { parseSequenceDiagram } from './sequence-parse'

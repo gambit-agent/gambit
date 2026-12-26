@@ -96,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pasted text went to the end of the message instead of to the cursor.
 - `@` and `/` completion and image labels landed in the wrong place after emoji and other wide characters.
 - Tables lost their alignment with wide characters.
+- Flowcharts ignored `subgraph`, cut labels to a few letters and drew links over each other. Groups are now framed, labels wrap, and every link finds its own way around the boxes, in a colour per source.
 - Edits showed only the first of several changes.
 - Checkboxes in task lists were drawn twice.
 - Interruptions and warnings were labelled as errors.

@@ -47,6 +47,11 @@ test('a mermaid sequence block is drawn as a diagram', async () => {
   expect(frame).not.toContain('sequenceDiagram')
 })
 
+test('a diagram is drawn once its block is complete', async () => {
+  const frame = await renderMarkdown(FLOWCHART_BLOCK.replace(/\n```$/, ''), 60)
+  expect(frame).toContain('flowchart LR')
+})
+
 test('an unsupported diagram type falls back to its source', async () => {
   const frame = await renderMarkdown(
     ['```mermaid', 'pie title Tools', '  "Read" : 40', '```'].join('\n'),
@@ -59,7 +64,7 @@ test('an unsupported diagram type falls back to its source', async () => {
 })
 
 test('a diagram too wide to scale falls back to its source', async () => {
-  const frame = await renderMarkdown(FLOWCHART_BLOCK, 16)
+  const frame = await renderMarkdown(FLOWCHART_BLOCK, 12)
 
   expect(frame).toContain('flowchart')
 })

@@ -42,7 +42,7 @@ test('long conversations share resize handling, reflow diagrams and release list
     expect(view.captureCharFrame()).toContain('▶')
 
     await act(async () => {
-      view.resize(23, 22)
+      view.resize(18, 22)
     })
     await act(async () => {
       await view.renderOnce()

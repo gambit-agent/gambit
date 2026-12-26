@@ -79,18 +79,41 @@ test('a label given in a later statement is adopted', () => {
   expect(chart!.nodes.find((node) => node.id === 'A')?.label).toBe('Composer')
 })
 
-test('subgraph and styling directives are skipped without losing nodes', () => {
+test('groups keep their nodes, and links can point at a group', () => {
   const chart = parseFlowchart(`flowchart TD
-    subgraph group one
-      A[Inside] --> B[Also inside]
+    A --> Tools
+    subgraph Tools["Tool plane"]
+      direction LR
+      B[Inside] --> C[Also inside]
+      subgraph inner one
+        D
+      end
     end
-    B --> C[Outside]
+    subgraph Empty
+    end
+    C --> E[Outside]
     style A fill:#f9f
     classDef big font-size:20px
-    click A "https://example.com"`)
+    click A "https://example.com"`)!
 
-  expect(chart!.nodes.map((node) => node.id)).toEqual(['A', 'B', 'C'])
-  expect(chart!.edges).toHaveLength(2)
+  expect(chart.nodes.map(({ id, group }) => [id, group])).toEqual([['A', undefined], ['B', 'Tools'], ['C', 'Tools'], ['D', 'inner one'], ['E', undefined]])
+  expect(chart.groups).toEqual([
+    { id: 'Tools', title: 'Tool plane', direction: 'LR', parent: undefined },
+    { id: 'inner one', title: 'inner one', parent: 'Tools' },
+  ])
+  expect(chart.edges.map(({ from, to }) => `${from}->${to}`)).toEqual(['A->Tools', 'B->C', 'C->E'])
+})
+
+test('reads lists of nodes, longer links, classes and brackets in quotes', () => {
+  const chart = parseFlowchart(`graph LR
+    A & B ---> C["list[0]; &lt;x&gt;"]:::big
+    C -. maybe .-> D
+    D == sure ==> my-node
+    my-node --x F`)!
+  expect(chart.edges.map(({ from, to, style, label }) => [from, to, style, label])).toEqual([
+    ['A', 'C', 'solid', undefined], ['B', 'C', 'solid', undefined], ['C', 'D', 'dashed', 'maybe'], ['D', 'my-node', 'thick', 'sure'], ['my-node', 'F', 'solid', undefined],
+  ])
+  expect(chart.nodes.find(({ id }) => id === 'C')?.label).toBe('list[0]; <x>')
 })
 
 test('comments, semicolons and quoted labels are handled', () => {
@@ -98,6 +121,6 @@ test('comments, semicolons and quoted labels are handled', () => {
     %% a whole-line comment
     A["Quoted <br/> label"] --> B; B --> C`)
 
-  expect(chart!.nodes.find((node) => node.id === 'A')?.label).toBe('Quoted label')
+  expect(chart!.nodes.find((node) => node.id === 'A')?.label).toBe('Quoted\nlabel')
   expect(chart!.edges.map((edge) => `${edge.from}->${edge.to}`)).toEqual(['A->B', 'B->C'])
 })

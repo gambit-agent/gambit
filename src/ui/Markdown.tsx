@@ -7,7 +7,7 @@ import { marked, type Token, type Tokens } from 'marked'
 import { copyTextWithRendererClipboard } from '../lib/clipboard'
 import './components/TextTable'
 import { type CellRun, chooseTableForm, type RunStyle, type TableCell, toChunks } from './markdown-table'
-import { isMermaidLanguage, renderMermaid } from './mermaid'
+import { type DiagramLine, type DiagramSpan, isMermaidLanguage, renderMermaid } from './mermaid'
 import { getSyntaxColor, splitTokenLines, type SyntaxToken, tokenizeCode } from './syntax'
 import { layout, theme } from './theme'
 
@@ -268,6 +268,29 @@ function getDiffLineColor(line: string): string | undefined {
   return line.startsWith('+') ? theme.diffAddedFg : line.startsWith('-') ? theme.diffRemovedFg : undefined
 }
 
+function getDiagramColor({ part, hue = 0 }: DiagramSpan): string {
+  switch (part) {
+    case 'box': return theme.mutedFg
+    case 'frame': return theme.statusFg
+    case 'title': return theme.headerAccent
+    case 'link':
+    case 'label': return [theme.linkFg, theme.successFg, theme.warningFg, theme.toolFg, theme.responseStrongFg][hue] ?? theme.linkFg
+    default: return theme.assistantFg
+  }
+}
+
+function Diagram({ lines }: { lines: readonly DiagramLine[] }) {
+  return (
+    <box flexDirection="column">
+      {lines.map((line, index) => (
+        <text selectable wrapMode="none" key={index}>
+          {line.length > 0 ? line.map((span, at) => <span key={at} fg={getDiagramColor(span)}>{span.text}</span>) : ' '}
+        </text>
+      ))}
+    </box>
+  )
+}
+
 function CodeBlock({ code, language }: { code: string; language: string }) {
   const renderer = useRenderer()
   const [copied, setCopied] = useState(false)
@@ -385,34 +408,14 @@ function renderBlocks(
         break
       }
       case 'code': {
-        // Mermaid blocks are drawn as diagrams when they fit; anything we
-        // cannot draw falls through to the normal code block below, so the
-        // source is always still readable.
-        if (isMermaidLanguage(token.lang)) {
+        // Whatever cannot be drawn falls through to the code block below, so
+        // the source is always still readable.
+        // While the block is still being written, every new line would move
+        // the drawing around.
+        if (isMermaidLanguage(token.lang) && /(?:`{3,}|~{3,})\s*$/.test(token.raw)) {
           const diagram = renderMermaid(token.text, options.availableWidth)
           if (diagram) {
-            elements.push(
-              <box
-                key={key}
-                flexDirection="column"
-                gap={0}
-                style={{
-                  border: ['left'],
-                  borderColor: theme.codeBlockBorder,
-                  paddingLeft: 1,
-                  paddingRight: 1,
-                }}
-              >
-                {diagram.map((line: string, lineIndex: number) => (
-                  <text
-                    selectable
-                    key={`${key}-diagram-${lineIndex}`}
-                    content={line.length > 0 ? line : ' '}
-                    fg={theme.tableFg}
-                  />
-                ))}
-              </box>,
-            )
+            elements.push(<Diagram key={key} lines={diagram} />)
             break
           }
         }

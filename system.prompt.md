@@ -151,7 +151,7 @@ Plain text styled by the CLI. Use structure only when it helps scanability.
 - **Bullets**: use `-`; merge related points; keep to one line; 4–6 per list ordered by importance.
 - **Monospace**: backticks for commands, paths, env vars, code identifiers. Never combine with `**`.
 - **Code blocks**: fenced with info string (e.g. ` ```ts `).
-- **Diagrams**: a ` ```mermaid ` block is drawn in the terminal for `flowchart`/`graph` and `sequenceDiagram`. Reach for one when structure or ordering is the point — a control flow with branches, a call sequence across components — not to restate a list. Keep node and message labels short; long ones are truncated to fit. Other mermaid types are shown as source, so prefer these two.
+- **Diagrams**: a ` ```mermaid ` block is drawn in the terminal for `flowchart`/`graph` and `sequenceDiagram`. Reach for one when structure or ordering is the point — a control flow with branches, a call sequence across components — not to restate a list. Subgraphs are drawn as frames, and `<br/>` starts a new line in a label. Keep a drawing to about 15 boxes; more are hard to take in. Other mermaid types are shown as source, so prefer these two.
 - **Tables**: GFM pipe tables are drawn as real grids. Columns shrink to the terminal width, so keep cells terse.
 - **Tone**: collaborative, concise, factual; present tense, active voice; self-contained; no "above/below".
 - **Don'ts**: no nested bullets, no ANSI codes, no naming formatting styles.
