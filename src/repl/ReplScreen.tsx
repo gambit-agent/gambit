@@ -49,7 +49,7 @@ import { useAgentReportTurn } from './hooks/useAgentReportTurn'
 import { useFollowUpDrain } from './hooks/useFollowUpDrain'
 import { useConnectProvider } from './hooks/useConnectProvider'
 import { useMentionCompletion } from './hooks/useMentionCompletion'
-import { useNextPromptSuggestion } from './hooks/useNextPromptSuggestion'
+import { hasRunningBackgroundWork, useNextPromptSuggestion } from './hooks/useNextPromptSuggestion'
 import { usePermissionDiff } from './hooks/usePermissionDiff'
 import { usePlanApprovalPreview } from './hooks/usePlanApprovalPreview'
 import { useReplComposer } from './hooks/useReplComposer'
@@ -163,8 +163,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     runtime.teamRunner.subscribe,
     () => runtime.teamRunner.getTeam(conversation.conversationId)?.getSnapshot() ?? null,
   )
-  const hasRunningBackgroundWork =
-    team !== null || sessionTasks.some(({ status }) => status === 'running' || status === 'pending')
+  const runningBackgroundWork = hasRunningBackgroundWork(sessionTasks, team !== null)
 
   const taskDrawer = useTaskDrawer({ sessionTasks, conversation, runtime, renderer })
   const zoomed = taskDrawer.zoom !== null
@@ -183,7 +182,7 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     providerSlug,
     inputValue,
     setInputValue,
-    hasRunningBackgroundWork,
+    hasRunningBackgroundWork: runningBackgroundWork,
     meter: suggestionMeter,
   })
 
