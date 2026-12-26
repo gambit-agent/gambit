@@ -57,6 +57,20 @@ test('a task given back goes to someone else, with the reason', () => {
   expect(team.claim('1', 'a').owner).toBe('a')
 })
 
+test('a member can complete a free task it could claim, but not one it could not', () => {
+  const team = create('a', 'b')
+  team.addTasks([{ title: 'mine', assignee: 'a' }, { title: 'theirs', assignee: 'b' }, { title: 'later', dependsOn: ['2'] }])
+
+  // Free and meant for a, not claimed by it.
+  expect(team.complete('1', 'a', 'done')).toMatchObject({ status: 'completed', owner: 'a', result: 'done' })
+  expect(() => team.complete('2', 'a')).toThrow('meant for "b"')
+  expect(() => team.complete('3', 'b')).toThrow('has to wait for task 2')
+
+  team.claim('2', 'b')
+  expect(() => team.complete('2', 'a')).toThrow('"b" is working on task 2, not you.')
+  expect(() => team.complete('1', 'a')).toThrow('already completed')
+})
+
 test('rejects what cannot work', () => {
   expect(() => create('a', 'a')).toThrow('Two members')
   expect(() => create('lead')).toThrow('is you')
@@ -68,7 +82,8 @@ test('rejects what cannot work', () => {
   team.addTasks([{ title: 'x' }, { title: 'y', dependsOn: ['1'], assignee: 'b' }])
   expect(() => team.claim('2', 'b')).toThrow('has to wait for task 1')
   expect(() => team.claim('2', 'a')).toThrow('meant for "b"')
-  expect(() => team.complete('1', 'a')).toThrow('Claim task 1')
+  expect(team.complete('1', 'a')).toMatchObject({ status: 'completed', owner: 'a' })
+  expect(() => team.complete('2', 'a')).toThrow('meant for "b"')
   expect(() => team.addTasks(Array.from({ length: 60 }, () => ({ title: 'x' })))).toThrow('60 tasks at most')
 })
 
