@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { RESPONSE_SPINNER_INTERVAL_MS, responseSpinnerFrames } from '../../config'
 import type { ReasoningEffort } from '../../lib/model'
+import { withoutNestedWork } from '../../tasks/running-tasks'
 import type { TaskRecord } from '../../tasks/task-types'
 import { theme } from '../../ui/theme'
 import type { FooterSegment } from '../components/ReplFooter'
@@ -112,7 +113,9 @@ export function useReplStatus({
     }
   }, [conversation.status])
 
-  const { activeTasks, recentTasks } = splitTaskLists(tasks)
+  const { activeTasks: allActiveTasks, recentTasks } = splitTaskLists(tasks)
+  // An agent and the command it is running are one job.
+  const activeTasks = withoutNestedWork(allActiveTasks)
   // The task panel occupies the right side of the footer when tasks are active;
   // reserve its width so the left-side labels collapse instead of wrapping.
   const taskPanelReserve = activeTasks.length > 0 ? 36 : 0

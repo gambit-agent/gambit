@@ -4,15 +4,19 @@ import type { TaskRecord } from './task-types'
 
 const MAX_PROGRESS_CHARS = 120
 
-/** Background work the conversation started itself, oldest first. */
+/**
+ * Leave out what a working agent started: its commands and agents are part of
+ * its job. Once that agent has ended, anything it left running stands alone.
+ */
+export function withoutNestedWork(tasks: readonly TaskRecord[]): TaskRecord[] {
+  const active = new Set(tasks.filter(({ status }) => !isTerminalTaskStatus(status)).map(({ id }) => id))
+  return tasks.filter(({ metadata }) => typeof metadata?.startedBy !== 'string' || !active.has(metadata.startedBy))
+}
+
+/** Background jobs of a conversation, oldest first. */
 export function getRunningTasks(tasks: readonly TaskRecord[], conversationId: string): TaskRecord[] {
-  return tasks
-    .filter((task) =>
-      task.sessionId === conversationId
-      && task.background
-      && !isTerminalTaskStatus(task.status)
-      // Agents of agents are their starter's business.
-      && !task.metadata?.startedBy)
+  return withoutNestedWork(tasks)
+    .filter((task) => task.sessionId === conversationId && task.background && !isTerminalTaskStatus(task.status))
     .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
 }
 

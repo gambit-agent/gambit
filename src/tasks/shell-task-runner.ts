@@ -27,6 +27,8 @@ export interface ShellTaskRunOptions {
   cwd?: string
   /** Conversation/session this task was requested from (used to scope listings). */
   sessionId?: string
+  /** Task of the agent running the command, if one does. */
+  startedBy?: string
   /**
    * External cancellation signal (e.g. turn cancellation) that aborts the
    * command. Ignored for background tasks, which must outlive the turn and are
@@ -109,7 +111,7 @@ export class ShellTaskRunner {
       startedAt: new Date().toISOString(),
       progressSummary: 'Running shell command',
       sessionId: options.sessionId,
-      metadata: { command: trimmedCommand, cwd: options.cwd ?? workspaceRoot },
+      metadata: { command: trimmedCommand, cwd: options.cwd ?? workspaceRoot, startedBy: options.startedBy },
     })
 
     const controller = new AbortController()
