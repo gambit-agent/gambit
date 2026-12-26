@@ -18,6 +18,7 @@ Source lives in `src/` organized by feature:
 - `plans/` - Plan mode storage
 - `questions/` - AskUserQuestion engine
 - `repl/` - Interactive REPL
+- `review/` - `/review` orchestration, git targets, reviewer prompts and check pipeline
 - `session/` - Session transcripts and model selection
 - `tasks/` - Background tasks
 - `teams/` - Agent teams: shared task list, member messaging, team runner

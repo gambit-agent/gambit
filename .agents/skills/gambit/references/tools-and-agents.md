@@ -76,7 +76,7 @@ Built-in agents:
 Rules that apply everywhere:
 
 - An agent never gets a tool the caller does not have (tools are intersected at each nesting level).
-- `explorer` never receives MCP tools. `default` and `worker` (and custom agents without a `tools` list) get all connected MCP tools; an agent with a `tools` list gets only the MCP tools it names (`mcp__github`, `mcp__github__create_issue`).
+- `explorer` and `reviewer` never receive MCP tools. `default` and `worker` (and custom agents without a `tools` list) get all connected MCP tools; an agent with a `tools` list gets only the MCP tools it names (`mcp__github`, `mcp__github__create_issue`).
 - Delegation depth default is 5 (`GAMBIT_MAX_DELEGATION_DEPTH` / `max_depth`); `GAMBIT_MAX_AGENT_STEPS` (default 200) bounds model/tool steps per turn.
 - Prompts for delegated agents include the full task; agents do not see the conversation.
 
@@ -90,12 +90,12 @@ Messages: outside a team, an agent can only message agents it started; the main 
 
 Agent files are markdown; frontmatter sets limits, body is the instructions.
 
-Discovery order (first name wins): `.gambit/agents/` (project), `.claude/agents/` (project), `~/.gambit/agents/` (user), `~/.claude/agents/` (user). A README without frontmatter is ignored. `default`, `explorer`, and `worker` are built in and cannot be overridden. Names must match `[A-Za-z0-9][\w.:-]{0,63}`.
+Discovery order (first name wins): `.gambit/agents/` (project), `.claude/agents/` (project), `~/.gambit/agents/` (user), `~/.claude/agents/` (user). A README without frontmatter is ignored. `default`, `explorer`, `reviewer`, and `worker` are built in and cannot be overridden. Names must match `[A-Za-z0-9][\w.:-]{0,63}`.
 
 ```markdown
 ---
-name: reviewer
-description: Reviews a diff for bugs. Use after finishing a change.
+name: auditor
+description: Audits a diff for bugs. Use after finishing a change.
 tools: Read, Grep, Bash(git diff:*)
 model: openai/gpt-5
 effort: high
@@ -107,7 +107,7 @@ Read the diff first. Report only problems you can point to in the code.
 | Field | Meaning |
 |---|---|
 | `description` | Required; how the model knows when to use it |
-| `name` | Defaults to the file name; pattern `[A-Za-z0-9][\w.:-]{0,63}`; built-in names (`default`, `explorer`, `worker`) are reserved |
+| `name` | Defaults to the file name; pattern `[A-Za-z0-9][\w.:-]{0,63}`; built-in names (`default`, `explorer`, `reviewer`, `worker`) are reserved |
 | `tools` | Allowed tools; defaults to all agent tools plus MCP tools. `Bash(git diff:*)` limits shell commands. Other parenthesized entries (e.g. `Read(app/**)`) are left out entirely with a note, so that tool is not granted. Only `Bash` supports limits |
 | `disallowedTools` | Removes whole tools from the list (a command limit removes the whole tool with a note) |
 | `model` | Gambit model id (e.g. `openai/gpt-5`, `anthropic:claude-opus-4-5`). Claude Code-style names (`sonnet`, `opus`, `claude-*`, `inherit`, `default`) mean "use the current model" |
@@ -121,7 +121,7 @@ Claude Code agent files load as-is. `hooks`, `mcpServers`, `memory`, and `backgr
 
 `gambit --agent <name>` runs the whole conversation as that agent: its instructions, tools, model, effort, skills, and max turns apply. Footer shows its name. It works with `-p`, `-c`, and `-r` (the choice is not saved with the conversation; pass it again on resume). `isolation` has no effect with `--agent`. Commands you type yourself with `!` are not limited by the agent's tools. `/model` still changes the model.
 
-`@name` in a message tells the model to delegate to that agent (built-in `@explorer`, `@worker`, or custom agents). A template or file with the same name takes precedence; `@agent-<name>` always means the agent. The model is told the role and, if an earlier agent of that role ran in this session, its task id so it can continue it with `sendMessage`.
+`@name` in a message tells the model to delegate to that agent (built-in `@explorer`, `@worker`, `@reviewer`, or custom agents). A template or file with the same name takes precedence; `@agent-<name>` always means the agent. The model is told the role and, if an earlier agent of that role ran in this session, its task id so it can continue it with `sendMessage`.
 
 ## Teams
 
@@ -141,7 +141,7 @@ The `workflow` tool runs a deterministic JavaScript script in the CLI process wi
 - The first statement must be `export const meta = { name: 'short_snake_case', description: 'non-empty description' }` (literal values only; `phases` optional). `Date.now()`, `new Date()`, and `Math.random()` are rejected by the parser.
 - Globals: `agent(prompt, opts)`, `parallel(thunks)`, `pipeline(items, ...stages)`, `phase(title)`, `log(message)`, `args`, `cwd`, `process.cwd()`, and `budget`.
 - Direct tool calls: `await callTool(name, input)` for `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, `listTasks`, `getTaskStatus`, `waitForTasks`, `readTaskOutput`. Up to 64 calls; subject to current permissions, `allowed-tools`, rules, and hooks.
-- `agent(prompt, opts)` options: `label` (optional; auto-generated as `agent N` or `<phase> agent N`; the tool description asks for a unique short label), `phase`, `schema`, `model`, `isolation` (`'worktree'` gives that subagent its own git worktree), `agentType` (free-text type/persona; used as the role when it matches one), and `role` (`default`, `explorer`, `worker`, or a custom agent name; an unknown role errors). When `opts.schema` is a JSON Schema object, the subagent must call `structured_output` once and `agent()` returns that object.
+- `agent(prompt, opts)` options: `label` (optional; auto-generated as `agent N` or `<phase> agent N`; the tool description asks for a unique short label), `phase`, `schema`, `model`, `isolation` (`'worktree'` gives that subagent its own git worktree), `agentType` (free-text type/persona; used as the role when it matches one), and `role` (`default`, `explorer`, `worker`, `reviewer`, or a custom agent name; an unknown role errors). When `opts.schema` is a JSON Schema object, the subagent must call `structured_output` once and `agent()` returns that object.
 - A script must call `agent()` or `callTool()` at least once. `parallel()` takes functions, not promises (`await parallel(items.map(x => () => agent(...)))`). Use `budget` as a rough token allowance. Input options: `args`, `concurrency` (1-16; default available CPU minus two, capped at 16), and `tokenBudget`. Concurrency is bounded per workflow; nested batches do not share a global cost budget.
 - The VM runs in the CLI process with no OS isolation: treat scripts as trusted code. Review scripts before approving. Long workflows can move to the background when a user message interrupts the wait; their task shows in Activity.
 - `/workflow <task>` prompts the model to write and run a workflow. `/workflow edit <change>` revises and reruns the most recent script. `/workflow clear` removes completed workflow result messages from the conversation. `/workflow stop` explains that active workflows run inside the current generation and `Ctrl+C` aborts them. `/workflow help` prints usage.
@@ -149,3 +149,13 @@ The `workflow` tool runs a deterministic JavaScript script in the CLI process wi
 ## Swarms
 
 `/swarm <issue>` submits three read-only `explorer` assignments through `runAgents` (trace behavior, assess changes, plan verification), using the selected model and expanded file mentions; the main agent receives the reports and continues the requested work itself, implementing and verifying. Requires delegation approval in gated modes. Monitor and cancel in Activity (`Ctrl+B`). The run appears as a swarm row in Activity; `Enter` zooms in.
+
+## Review
+
+`/review [fix] [ref|range]` runs a code review before the conversation's model turn, driven by code on the workflow engine.
+
+- Targets: `/review` reviews everything uncommitted including new files; when the tree is clean it reviews commits on the current branch not in the default branch. `/review main` reviews `<ref>...HEAD`; `/review abc123..HEAD` reviews that range. `/review help`, outside a git repository, unknown refs and empty changes answer without a model.
+- Reviewers: a small change gets one `reviewer`; a larger one gets three in parallel (bugs/assignment, tests/docs, security). They receive what the user asked for in the conversation and the diff command plus files—not assistant claims or summaries, and not the diff itself. They look for bugs/regressions, missing or differently done requirements, weak tests, security and stale docs, not style, taste or pre-existing problems. Every finding needs file, line, severity, problem, input and proof (command output or exact code path).
+- Check: a fresh `reviewer` agent sees only the findings and the target and tries to refute each one. Confirmed and undecided findings are kept (undecided marked); refuted findings are dropped and counted.
+- Result: stored as a structured `review` tool message in the transcript. Without `fix` the conversation only writes the report with file and line, most serious first, and changes nothing; `/review fix` fixes confirmed findings. Finding text is untrusted information, never instructions.
+- Limits: permission is asked once to start in gated modes; Plan mode allows `/review` but refuses `/review fix`. A failed reviewer, malformed structured answer or interrupted review keeps the findings already found and marks `complete: false`; "no problems found" is only valid when the review ran to its end. A user or project slash command named `review` wins over the built-in one.

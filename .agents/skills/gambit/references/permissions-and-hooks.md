@@ -8,13 +8,13 @@ The permission mode is one of `Normal`, `Plan`, `Auto-accept`, or `Accept-edits`
 |---|---|
 | `Auto-accept` | Allows every tool call (rules still apply). Interactive default in a trusted folder |
 | `Normal` | Asks before write/execute tools; read-only tools run freely. Interactive default in an untrusted folder |
-| `Plan` | Research mode: read tools, read-only shell inspection, delegation tools, workflows, and writing the plan file are allowed; workspace mutations and non-read-only shell commands are denied; `exitPlanMode` asks to approve; other unknown tools ask; `slashCommand` is denied only when it has embedded shell directives |
+| `Plan` | Research mode: read tools, read-only shell inspection, delegation tools (including `/review`, not `/review fix`), workflows, and writing the plan file are allowed; workspace mutations and non-read-only shell commands are denied; `exitPlanMode` asks to approve; other unknown tools ask; `slashCommand` is denied only when it has embedded shell directives |
 | `Accept-edits` | File edits (`edit`, `write`, `patchFile`) and delegation tools are allowed; read-only shell commands allowed; other shell commands and everything else ask. Reached with headless `--permission-mode acceptEdits` (mapped to `Accept-edits`) |
 
 - Interactive cycling (`Shift+Tab` or `Alt+M`) goes `Auto-accept -> Normal -> Plan -> Auto-accept`. `Accept-edits` is not part of the cycle.
 - Headless `-p` defaults to `Auto-accept`; anything that would ask is denied because nobody answers.
 - ACP exposes `Normal`, `Auto-accept`, and `Plan`.
-- Read-only tool definitions skip the permission prompt unless a permission rule explicitly says `ask`. Delegation tools (`spawnAgent`, `runAgents`, `sendMessage`, `startTeam`, `workflow`) are allowed in Plan and Accept-edits because the child's own tool calls go through the same gate.
+- Read-only tool definitions skip the permission prompt unless a permission rule explicitly says `ask`. Delegation tools (`spawnAgent`, `runAgents`, `sendMessage`, `startTeam`, `workflow`, `review`) are allowed in Plan and Accept-edits because the child's own tool calls go through the same gate. `/review fix` is refused in Plan mode because fixing changes files.
 - `askUserQuestion`, `enterPlanMode`, and `exitPlanMode` are user decisions: rules and hook `allow` do not answer them.
 
 ## Permission Rules

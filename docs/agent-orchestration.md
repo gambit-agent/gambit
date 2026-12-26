@@ -15,6 +15,7 @@ With `--agent`, the [session agent](../src/agents/session-agent.ts) narrows the 
 | Mechanism | When to use it | How results arrive |
 | --- | --- | --- |
 | `/swarm <issue>` | A user requests parallel investigation | The coordinator receives the three reports before its first model step |
+| `/review [fix] [ref\|range]` | A user wants a change checked, proved and optionally fixed | Structured findings arrive as a `review` tool message before the conversation's turn |
 | `spawnAgent` | One independent assignment | Foreground output or a background task ID |
 | `runAgents` | Several independent assignments | Ordered reports or an ordered list of background IDs |
 | `startTeam` | Parts that depend on each other or need discussion | One report when the team is done, and messages of members in between |
@@ -35,6 +36,14 @@ Use `Ctrl+B` to inspect activity. Task tools in a conversation filter on its ses
 - **Limits.** One team per conversation, two to eight members, 60 tasks, and 30 messages per member so that two agents cannot talk forever. Agents cannot start teams. Teams end with the process and are not resumed.
 
 Unlike other agents, members can write to agents they did not start. The conversation put them together, and a message says who it is from and that it allows nothing. Still, a read-only member can ask a more capable one to do something, so do not mix members you would not let talk.
+
+## Reviewing changes
+
+`/review` runs a fixed pipeline on the [workflow engine](../src/workflows/workflow-runtime.ts) before the conversation's model turn, the way `/swarm` runs its explorers. [review-command.ts](../src/review/review-command.ts) parses the target and answers `/review help`, outside a repository, unknown refs and empty changes locally without asking a model. [review-git.ts](../src/review/review-git.ts) chooses what to look at: everything uncommitted including untracked files, or the commits of the current branch not in the default branch when the tree is clean, or a given ref (compared as `<ref>...HEAD`) or range. A small change gets one `reviewer`; a larger one gets three in parallel with different focuses (bugs and assignment, tests and docs, security). Prompts carry only what the user asked for in the conversation, not assistant claims or summaries, and name the command that shows the diff plus the files instead of pasting it.
+
+[review-tool.ts](../src/review/review-tool.ts) is a hidden built-in tool the conversation executes through the normal pipeline, so it asks permission once to start like other delegation and shows task progress. Reviewers use the built-in `reviewer` role: they can read and run commands to prove a finding but have no file-editing tools and are told to keep temporary files outside the repository. Each finding requires file, line, severity, what goes wrong, the triggering input, and proof. After the reviewers, a fresh `reviewer` agent sees only the findings (and the target) and tries to refute each one: confirmed findings pass on, undecided ones are marked, refuted ones are dropped and counted. The structured `ReviewResult` is written as a `review` tool message and persisted in the transcript; the conversation model then writes the report or, with `fix`, changes the confirmed findings. Finding text is labelled untrusted information in every prompt and in the final instruction.
+
+The workflow runner reports every finished agent through `onAgentEnd`, so a failed agent, an answer without the expected structured output, or an interruption keeps the findings already returned. The result sets `complete: false` with a reason in any of those cases, and the conversation is told never to say there were no problems when it is incomplete. Plan mode allows the review tool because it changes nothing; `/review fix` is refused before running. A user or project slash command named `review` takes precedence in input preparation, help, completions and ACP command advertisement.
 
 ## Messages and reports
 
