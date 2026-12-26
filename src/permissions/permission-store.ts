@@ -2,6 +2,7 @@ import { generateId } from '../lib/id'
 import { createSerialQueue } from '../lib/serial-queue'
 
 import { workspaceRoot } from '../config'
+import { withFileLock } from '../session/file-lock'
 import { isRecord, readJsonlEntries, writeJsonlEntries } from '../session/jsonl'
 import { getPermissionStorePath } from '../session/session-paths'
 import type {
@@ -25,7 +26,7 @@ function parsePermissionRequestRecord(value: unknown): PermissionRequestRecord |
     return null
   }
 
-  const { id, subject, decision, state, createdAt, dequeuedAt, resolvedAt, metadata } = value
+  const { id, subject, decision, state, createdAt, dequeuedAt, resolvedAt, ownerId, metadata } = value
 
   if (typeof id !== 'string' || !id.trim()) {
     return null
@@ -48,6 +49,9 @@ function parsePermissionRequestRecord(value: unknown): PermissionRequestRecord |
   if (resolvedAt !== undefined && typeof resolvedAt !== 'string') {
     return null
   }
+  if (ownerId !== undefined && typeof ownerId !== 'string') {
+    return null
+  }
   if (metadata !== undefined && !isRecord(metadata)) {
     return null
   }
@@ -60,6 +64,7 @@ function parsePermissionRequestRecord(value: unknown): PermissionRequestRecord |
     createdAt,
     dequeuedAt,
     resolvedAt,
+    ownerId,
     metadata: metadata as Record<string, unknown> | undefined,
   }
 }
@@ -77,7 +82,7 @@ async function readPermissionRecords(): Promise<PermissionRequestRecord[]> {
 const storeMutationQueue = createSerialQueue()
 
 function withStoreMutationLock<T>(mutation: () => Promise<T>): Promise<T> {
-  return storeMutationQueue.run(mutation)
+  return storeMutationQueue.run(() => withFileLock(getPermissionStorePath(workspaceRoot), mutation))
 }
 
 async function writePermissionRecords(records: readonly PermissionRequestRecord[]): Promise<void> {
@@ -102,6 +107,7 @@ export async function enqueuePermissionRequest(
     decision: input.decision ?? 'ask',
     state: 'queued',
     createdAt: new Date().toISOString(),
+    ownerId: input.ownerId,
     metadata: input.metadata,
   }
 
@@ -113,10 +119,12 @@ export async function enqueuePermissionRequest(
   })
 }
 
-export async function dequeuePermissionRequest(): Promise<PermissionRequestRecord | null> {
+/** Activate the oldest queued request, limited to `ownerId`'s when given. */
+export async function dequeuePermissionRequest(ownerId?: string): Promise<PermissionRequestRecord | null> {
   return withStoreMutationLock(async () => {
     const records = await readPermissionRecords()
-    const index = records.findIndex((request) => request.state === 'queued')
+    const index = records.findIndex((request) =>
+      request.state === 'queued' && (ownerId === undefined || request.ownerId === ownerId))
     if (index === -1) {
       return null
     }
@@ -163,9 +171,4 @@ export async function resolvePermissionRequest(
     await writePermissionRecords(records)
     return nextRequest
   })
-}
-
-export async function listQueuedPermissionRequests(): Promise<PermissionRequestRecord[]> {
-  const records = await readPermissionRecords()
-  return records.filter((request) => request.state === 'queued')
 }
