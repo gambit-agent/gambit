@@ -10,6 +10,7 @@ const base: NextPromptTriggerInput = {
   previousConversationId: 'conversation-1',
   inputValue: '',
   hasContext: true,
+  hasRunningBackgroundWork: false,
 }
 
 describe('shouldRequestNextPromptSuggestion', () => {
