@@ -24,7 +24,7 @@ export class AssistantMessageBuilder {
   private segmentAdded = false
   private lastFlushedContent = ''
   private lastFlushAt = 0
-  private readonly turnAssistantIds = new Set<string>()
+  readonly messageIds = new Set<string>()
 
   constructor(
     private readonly store: ConversationStore,
@@ -108,9 +108,9 @@ export class AssistantMessageBuilder {
       await this.flushCurrentAssistantMessage({ force: true })
     }
 
-    if (this.turnAssistantIds.size === 0 && finalContent) {
+    if (this.messageIds.size === 0 && finalContent) {
       const assistantId = generateId()
-      this.turnAssistantIds.add(assistantId)
+      this.messageIds.add(assistantId)
       await this.store.pushMessage(
         {
           id: assistantId,
@@ -127,7 +127,7 @@ export class AssistantMessageBuilder {
   }
 
   removeTurnMessages(): void {
-    for (const assistantId of this.turnAssistantIds) {
+    for (const assistantId of this.messageIds) {
       this.store.removeMessage(assistantId)
     }
   }
@@ -200,7 +200,7 @@ export class AssistantMessageBuilder {
 
     if (!this.segmentAdded) {
       this.segmentAdded = true
-      this.turnAssistantIds.add(this.currentAssistantId)
+      this.messageIds.add(this.currentAssistantId)
       await this.store.pushMessage(
         {
           id: this.currentAssistantId,
