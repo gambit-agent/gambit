@@ -3,8 +3,10 @@ import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 
 import { workspaceRoot } from '../config'
+import { reportWarning } from '../lib/diagnostics'
 import { createObservableStore, type ObservableStore } from '../lib/observable-store'
 import { appendJsonlEntries, appendJsonlEntry, readRawJsonlEntries, writeJsonlEntries } from '../session/jsonl'
+import { recordConversationProject } from '../session/conversation-meta'
 import { getConversationDirectory } from '../session/conversation-paths'
 import type { ConversationMessage } from './conversation-types'
 
@@ -98,6 +100,8 @@ export class ConversationStore {
   private status: 'idle' | 'running' = 'idle'
   private error: string | null = null
   private initialized = false
+  /** Conversation whose project is already on disk, so it is written once. */
+  private projectRecordedFor: string | null = null
   private readonly store: ObservableStore<ConversationStoreSnapshot>
 
   constructor(options: ConversationStoreOptions = {}) {
@@ -178,6 +182,7 @@ export class ConversationStore {
 
     if (options.persist !== false) {
       await this.ensureReady()
+      await this.recordProject()
       await appendJsonlEntry(this.currentTranscriptPath, serializeMessageForTranscript(message))
     }
   }
@@ -203,6 +208,7 @@ export class ConversationStore {
     }
 
     await this.ensureReady()
+    await this.recordProject()
     await appendJsonlEntries(
       this.currentTranscriptPath,
       messages.map(serializeMessageForTranscript),
@@ -258,6 +264,19 @@ export class ConversationStore {
     }
   }
 
+  private async recordProject(): Promise<void> {
+    const conversationId = this.currentConversationId
+    if (this.projectRecordedFor === conversationId) return
+    this.projectRecordedFor = conversationId
+    try {
+      await recordConversationProject(conversationId, this.rootPath)
+    } catch (error) {
+      // The transcript matters more than which project it is listed under.
+      this.projectRecordedFor = null
+      reportWarning('Could not record the project of this conversation:', error)
+    }
+  }
+
   private assignConversationPaths(conversationId: string): void {
     this.currentConversationId = conversationId
     this.currentDirectory = getConversationDirectory(conversationId, this.rootPath)
@@ -266,6 +285,7 @@ export class ConversationStore {
 
   private async persistMessageSnapshot(messages: ConversationMessage[]): Promise<void> {
     await this.ensureReady()
+    await this.recordProject()
     await writeJsonlEntries(
       this.currentTranscriptPath,
       messages.map(serializeMessageForTranscript),

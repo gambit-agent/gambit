@@ -33,7 +33,7 @@ export function useReplSessionLaunch({
           const latest = await runtime.resumeLatestConversation()
           if (!latest) {
             await runtime.resetConversation()
-            runtime.conversationStore.setError('No saved conversations found. Started a new conversation instead.')
+            runtime.conversationStore.setError('No saved conversations found for this project. Started a new one; use /resume to look through older conversations.')
           }
           return
         }

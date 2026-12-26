@@ -23,7 +23,7 @@ import type { ToolExecutionContext } from '../tools/tool-types'
 import {
   getConversationSessionSummary,
   getLatestConversationSession,
-  listConversationSessions,
+  listProjectSessions,
   type ConversationSessionSummary,
 } from '../session/conversation-sessions'
 import { forkConversation as forkConversationImpl, buildConversationTree, type ForkResult } from '../session/conversation-fork'
@@ -257,7 +257,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       return summary
     },
     listConversationSessions: async () => {
-      return listConversationSessions(runtimeRoot)
+      return listProjectSessions(runtimeRoot, { includeUnassigned: true })
     },
     forkConversation: async (atMessageId?: string) => {
       const sourceId = conversationStore.getSnapshot().conversationId

@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { workspaceRoot } from '../config'
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { generateId } from '../lib/id'
+import { findProjectRoot } from '../memory/memory-paths'
 import { type ConversationMeta, readConversationMeta, writeConversationMeta } from './conversation-meta'
 import { getConversationDirectory, getConversationTranscriptPath } from './conversation-paths'
 import { readRawJsonlEntries, writeJsonlEntries } from './jsonl'
@@ -53,7 +54,9 @@ export async function forkConversation(
     forkedMessages.map((m) => ({ kind: 'message', ...m })),
   )
 
+  const sourceMeta = await readConversationMeta(sourceConversationId, root)
   await writeConversationMeta(newConversationId, {
+    project: sourceMeta?.project ?? findProjectRoot(root),
     forkedFrom: sourceConversationId,
     forkPointMessageId: forkPointId,
     createdAt: new Date().toISOString(),
@@ -71,8 +74,8 @@ export async function forkConversation(
 export async function buildConversationTree(
   root: string = workspaceRoot,
 ): Promise<string> {
-  const { listConversationSessions } = await import('./conversation-sessions')
-  const sessions = await listConversationSessions(root)
+  const { listProjectSessions } = await import('./conversation-sessions')
+  const sessions = await listProjectSessions(root, { includeUnassigned: true })
 
   if (sessions.length === 0) {
     return 'No conversations found.'

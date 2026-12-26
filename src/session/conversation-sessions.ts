@@ -3,6 +3,7 @@ import { Glob } from 'bun'
 
 import type { ConversationMessage } from '../conversation/conversation-types'
 import { workspaceRoot } from '../config'
+import { findProjectRoot, isSameProject } from '../memory/memory-paths'
 import { readConversationMeta } from './conversation-meta'
 import { getConversationsDirectory, getConversationTranscriptPath } from './conversation-paths'
 import { readRawJsonlEntries } from './jsonl'
@@ -21,6 +22,8 @@ export interface ConversationSessionSummary {
   updatedAt: string | null
   messageCount: number
   forkedFrom?: string
+  /** Project the conversation belongs to; undefined on older conversations. */
+  project?: string
 }
 
 function normalizeSnippet(value: string, maxLength: number): string {
@@ -89,10 +92,14 @@ async function readSessionSummary(
   if (meta?.forkedFrom) {
     summary.forkedFrom = meta.forkedFrom
   }
+  if (meta?.project) {
+    summary.project = meta.project
+  }
 
   return summary
 }
 
+/** Every saved conversation, whichever project it belongs to. */
 export async function listConversationSessions(root: string = workspaceRoot): Promise<ConversationSessionSummary[]> {
   const transcriptPaths: string[] = []
   const conversationsDirectory = getConversationsDirectory(root)
@@ -135,9 +142,22 @@ export async function getConversationSessionSummary(
   return readSessionSummary(conversationId, root)
 }
 
+/**
+ * Conversations of the project `root` is in. `includeUnassigned` adds ones saved
+ * before the project was recorded, for callers where the user picks one.
+ */
+export async function listProjectSessions(
+  root: string = workspaceRoot,
+  options: { includeUnassigned?: boolean } = {},
+): Promise<ConversationSessionSummary[]> {
+  const project = findProjectRoot(root)
+  return (await listConversationSessions(root)).filter((session) =>
+    session.project ? isSameProject(session.project, project) : Boolean(options.includeUnassigned))
+}
+
 export async function getLatestConversationSession(
   root: string = workspaceRoot,
 ): Promise<ConversationSessionSummary | null> {
-  const sessions = await listConversationSessions(root)
+  const sessions = await listProjectSessions(root)
   return sessions[0] ?? null
 }
