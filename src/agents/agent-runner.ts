@@ -2,6 +2,7 @@ import type { ModelMessage } from '@ai-sdk/provider-utils'
 import type { LanguageModel, ToolSet } from 'ai'
 
 import { reportWarning } from '../lib/diagnostics'
+import { describeModel } from '../lib/environment-context'
 import { generateId } from '../lib/id'
 import { buildModelRuntimeSettings, createModelSelector, type ReasoningEffort } from '../lib/model'
 import { ModelStreamRunner } from '../lib/streaming/model-stream-runner'
@@ -116,6 +117,7 @@ export class AgentRunner {
     const systemPrompt = [
       options.baseSystemPrompt,
       await buildAgentInstructions(definition),
+      describeModel(options.modelId),
     ]
       .filter(Boolean)
       .join('\n\n')

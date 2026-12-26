@@ -232,6 +232,9 @@ flowchart LR
   (`src/lib/workspace-scope.ts`), which the pipeline sets from the call's
   `workspaceRoot`. Reading `config.workspaceRoot` in a tool would send an
   isolated agent's edits to the main checkout.
+- **Stable prompt prefix:** providers cache a request from its start. Put what
+  changes between turns in the message's `turnContext`
+  (`src/lib/turn-context.ts`), which is saved with it, not in the system prompt.
 - **Trust before code:** nothing from the project runs or is imported before
   `isWorkspaceTrusted()` (`src/permissions/workspace-trust.ts`) says so.
 - **Shared stores:** several Gambit processes use `~/.gambit` at once. Rewrite a

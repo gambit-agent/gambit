@@ -20,7 +20,7 @@ afterEach(async () => {
   clearProviderCredential('lmstudio')
   setUserGambitDirectoryForTesting(null)
   setWorkspaceRootForTesting(originalWorkspaceRoot)
-  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })))
 })
 
 describe('Gambit ACP agent', () => {

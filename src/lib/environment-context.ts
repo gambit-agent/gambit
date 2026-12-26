@@ -1,5 +1,6 @@
 import os from 'node:os'
 
+import { appVersion } from '../app/version'
 import { getChildEnvObject } from './env'
 
 const GIT_TIMEOUT_MS = 3_000
@@ -12,7 +13,7 @@ const PLATFORM_NAMES: Partial<Record<NodeJS.Platform, string>> = {
   linux: 'Linux',
 }
 
-async function runGit(cwd: string, args: string[]): Promise<string | null> {
+export async function runGit(cwd: string, args: string[]): Promise<string | null> {
   try {
     const child = Bun.spawn(
       // The folder may not be trusted: never start a repository-configured
@@ -64,6 +65,11 @@ export async function describeEnvironment(cwd: string, now: Date = new Date()): 
     '',
     'The git details are a snapshot and do not update while you work.',
   ].join('\n')
+}
+
+/** Said separately from the environment, because an agent can run on another model. */
+export function describeModel(modelId: string): string {
+  return `You are Gambit ${appVersion}, running on the model \`${modelId}\`. If asked, say so; there is no need to look it up.`
 }
 
 /**

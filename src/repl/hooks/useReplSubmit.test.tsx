@@ -21,6 +21,8 @@ async function mountSubmit(options: { modelId?: string | null; status?: 'idle' |
       pushMessage: async (message: ConversationMessage) => void messages.push(message),
       setError: (error: string | null) => void errors.push(error),
     },
+    turnContext: { describe: async () => 'ctx' },
+    permissionEngine: { getSnapshot: () => ({ mode: 'Normal' }) },
     conversationRunner: {
       runTurn: async (turn: Record<string, unknown>) => {
         turns.push(turn)

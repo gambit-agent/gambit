@@ -125,12 +125,14 @@ function stripDisplayReasoning(content: string, reasoningText: string | undefine
 
 function toUserContent(message: UIMessage): UserContent {
   const attachments = message.metadata?.attachments ?? [];
+  const context = message.metadata?.turnContext;
+  const text = [message.content, context && `<turn_context>\n${context}\n</turn_context>`].filter(Boolean).join("\n\n");
   if (attachments.length === 0) {
-    return message.content;
+    return text;
   }
 
   return [
-    ...(message.content ? [{ type: "text" as const, text: message.content }] : []),
+    ...(text ? [{ type: "text" as const, text }] : []),
     ...attachments.map((attachment) => ({
       type: "file" as const,
       data: { type: "data" as const, data: attachment.data },
