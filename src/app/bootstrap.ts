@@ -18,6 +18,7 @@ import { agentToolIds } from '../agents/agent-tool-policy'
 import { loadSessionAgent, type SessionAgent } from '../agents/session-agent'
 import { MemoryStore } from '../memory/memory-store'
 import { PermissionEngine, type PermissionRequestHandler } from '../permissions/permission-engine'
+import { PermissionRuleStore } from '../permissions/user-rules'
 import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace-trust'
 import { QuestionEngine } from '../questions/question-engine'
 import { HookManager } from '../hooks/plugin-hooks'
@@ -179,7 +180,10 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   const runtimeMaxDelegationDepth = resolveMaxDelegationDepth(userConfig?.maxDepth)
 
   const memoryStore = new MemoryStore(runtimeRoot)
-  const permissionEngine = new PermissionEngine(options.permissionRequestHandler)
+  const permissionEngine = new PermissionEngine(
+    options.permissionRequestHandler,
+    new PermissionRuleStore(runtimeRoot, workspaceTrusted),
+  )
   const questionEngine = new QuestionEngine()
   const taskRuntime = new TaskRuntime()
   const hookManager = await HookManager.load({

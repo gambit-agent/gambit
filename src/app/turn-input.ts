@@ -25,6 +25,7 @@ import { activateSkill } from '../lib/skills'
 import { getMemoryDirectory } from '../memory/memory-paths'
 import { formatMemoryLine } from '../memory/memory-prompt'
 import { describeAgentMentions } from '../repl/agent-mentions'
+import { PROJECT_RULES_FILE, RULE_ACTIONS, type RuleAction, type RuleSource } from '../permissions/user-rules'
 import { expandFileMentions } from '../repl/file-mentions'
 import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
@@ -206,6 +207,10 @@ export async function prepareTurnInput(
     return { kind: 'local', output: formatAgentList(await loadCustomAgents({ fresh: true })) }
   }
 
+  if (routed.name === 'permissions') {
+    return preparePermissionsInput(runtime, routed.argument)
+  }
+
   if (routed.name === 'skill') {
     const [skillName = '', ...taskParts] = routed.argument.split(/\s+/)
     const task = taskParts.join(' ').trim()
@@ -270,6 +275,51 @@ export async function prepareSteeringInput(
 
 function buildToolLimit(source: string, allowedTools: readonly string[] | undefined): PreparedRunInput['toolLimit'] {
   return allowedTools?.length ? { source, allowedTools } : undefined
+}
+
+const PERMISSIONS_USAGE = 'Usage: /permissions, /permissions allow|ask|deny <rule> [everywhere], or /permissions remove <rule>. Examples: deny Bash(git push:*), allow Edit(docs/**), deny Read(.env*).'
+
+async function preparePermissionsInput(runtime: AppRuntime, argument: string): Promise<PreparedTurnInput> {
+  const { rules } = runtime.permissionEngine
+  const [, action = '', rest = ''] = argument.trim().match(/^(\S+)\s*([\s\S]*)$/) ?? []
+  if (!rules) return { kind: 'local', output: 'Permission rules are not available here.', isError: true }
+
+  if (!action || action === 'list') {
+    const all = await rules.load()
+    const describe = (source: RuleSource, title: string): string[] => {
+      const lines = all.filter((rule) => rule.source === source).map(({ action: does, text }) => `- ${does}: ${text}`)
+      return lines.length > 0 ? ['', title, ...lines] : []
+    }
+    return {
+      kind: 'local',
+      output: [
+        'Rules decide before the permission mode does: deny first, then ask, then allow.',
+        ...describe('everywhere', 'Yours, in every project:'),
+        ...describe('here', 'Yours, in this project:'),
+        ...describe('project', `From this repository (${PROJECT_RULES_FILE}):`),
+        ...(all.length === 0 ? ['', 'No rules yet.'] : []),
+        ...(runtime.workspaceTrusted ? [] : ['', 'This folder is not trusted, so allow rules from the repository do not count.']),
+        '',
+        PERMISSIONS_USAGE,
+      ].join('\n'),
+    }
+  }
+
+  const everywhere = /\s+everywhere$/.test(rest)
+  const rule = rest.replace(/\s+everywhere$/, '').trim()
+  if (!rule) return { kind: 'local', output: PERMISSIONS_USAGE, isError: true }
+  if (action === 'remove') {
+    return await rules.remove(rule)
+      ? { kind: 'local', output: `Removed the rule ${rule}.` }
+      : { kind: 'local', output: `None of your rules is "${rule}". /permissions lists them; rules from the repository are in ${PROJECT_RULES_FILE}.`, isError: true }
+  }
+  if (!(RULE_ACTIONS as readonly string[]).includes(action)) return { kind: 'local', output: PERMISSIONS_USAGE, isError: true }
+  try {
+    await rules.add(action as RuleAction, rule, everywhere ? 'everywhere' : 'here')
+  } catch (error) {
+    return { kind: 'local', output: describeError(error), isError: true }
+  }
+  return { kind: 'local', output: `Added: ${action} ${rule} ${everywhere ? 'in every project' : 'in this project'}.` }
 }
 
 async function prepareMemoryInput(runtime: AppRuntime, argument: string): Promise<PreparedTurnInput> {

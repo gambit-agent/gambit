@@ -165,6 +165,17 @@ async function changeFile(context: ToolExecutionContext, filePath: string, conte
   )
 }
 
+/** Drop lines about files that a permission rule keeps from being read. */
+async function leaveOutDenied(output: string, context: ToolExecutionContext, file: RegExp, empty: string): Promise<string> {
+  const isReadable = await context.permissionEngine?.getReadFilter()
+  if (!isReadable) return output
+  const lines = output.split('\n').filter((line) => {
+    const name = file.exec(line)?.[1]
+    return !name || isReadable(name)
+  })
+  return lines.join('\n').trim() ? lines.join('\n') : empty
+}
+
 function resolveWritePath(targetPath: string): string {
   const candidate = path.resolve(getActiveWorkspaceRoot(), targetPath)
   if (isSessionPlanFile(candidate)) {
@@ -191,7 +202,7 @@ export function createFileTools(): AnyToolDefinition[] {
     description:
       'Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names.',
     inputSchema: searchFilesSchema,
-    execute: async (input) => runRipgrepSearch(input),
+    execute: async (input, context) => leaveOutDenied(await runRipgrepSearch(input), context, /^(.+?):\d+:/, 'No matches found.'),
   }
 
   const globTool: ToolDefinition<typeof globFilesSchema, string> = {
@@ -201,7 +212,7 @@ export function createFileTools(): AnyToolDefinition[] {
     description:
       'Find files by glob pattern, optionally scoped to a workspace-relative path.',
     inputSchema: globFilesSchema,
-    execute: async (input) => runRipgrepGlob(input),
+    execute: async (input, context) => leaveOutDenied(await runRipgrepGlob(input), context, /^(.+)$/, 'No files found.'),
   }
 
   const writeTool: ToolDefinition<typeof writeFileSchema, string> = {

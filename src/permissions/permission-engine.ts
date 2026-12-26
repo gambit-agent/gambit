@@ -11,6 +11,8 @@ import {
   type PermissionEvaluationInput,
   type PermissionMode,
 } from './permission-rules'
+import { createReadFilter, evaluateRules, type PermissionRuleStore, type RuleDecision, suggestRule } from './user-rules'
+import { describeError } from '../lib/diagnostics'
 import { generateId } from '../lib/id'
 import { createObservableStore } from '../lib/observable-store'
 
@@ -23,7 +25,7 @@ export interface PermissionEngineSnapshot {
 
 export type PermissionRequestHandler = (
   input: PermissionEvaluationInput,
-) => Promise<Exclude<PermissionDecision, 'ask'>>
+) => Promise<Exclude<PermissionDecision, 'ask'> | 'always'>
 
 export class PermissionEngine {
   /**
@@ -43,7 +45,10 @@ export class PermissionEngine {
   })
   private readonly pendingResolvers = new Map<string, (decision: Exclude<PermissionDecision, 'ask'>) => void>()
 
-  constructor(private readonly requestHandler?: PermissionRequestHandler) {}
+  constructor(
+    private readonly requestHandler?: PermissionRequestHandler,
+    readonly rules?: PermissionRuleStore,
+  ) {}
 
   async initialize(): Promise<void> {
     if (this.requestHandler) {
@@ -88,14 +93,46 @@ export class PermissionEngine {
     this.refreshSnapshot()
   }
 
-  async request(input: PermissionEvaluationInput): Promise<PermissionDecision> {
-    const evaluated = evaluatePermissionMode(this.mode, input)
-    if (evaluated !== 'ask') {
-      return evaluated
+  /** What the user's and the project's rules say about a call. Null when they say nothing. */
+  async checkRules(toolId: string, input: unknown): Promise<RuleDecision | null> {
+    if (!this.rules) return null
+    try {
+      return evaluateRules(await this.rules.load(), toolId, input)
+    } catch (error) {
+      // Whatever the rules forbid must not happen because they cannot be read.
+      return { action: 'ask', rule: describeError(error) }
+    }
+  }
+
+  /** For searches: which files a rule keeps from being read. Null when there is none. */
+  async getReadFilter(): Promise<((target: string) => boolean) | null> {
+    return this.rules ? createReadFilter(await this.rules.load()) : null
+  }
+
+  async request(call: PermissionEvaluationInput, ruling: RuleDecision | null = null): Promise<PermissionDecision> {
+    const evaluated = evaluatePermissionMode(this.mode, call)
+    // Rules never widen what Plan mode allows.
+    if (evaluated === 'deny') return 'deny'
+    if (ruling?.action !== 'ask') {
+      if (evaluated === 'allow' || ruling?.action === 'allow') return 'allow'
+    }
+
+    // "Always allow" would not stop a rule that asks from asking.
+    const suggestedRule = this.rules && !ruling ? suggestRule(call.toolId, call.metadata?.input) : null
+    const input = {
+      ...call,
+      metadata: {
+        ...call.metadata,
+        ...(suggestedRule ? { suggestedRule } : {}),
+        ...(ruling ? { askedBecause: ruling.rule } : {}),
+      },
     }
 
     if (this.requestHandler) {
-      return this.requestHandler(input)
+      const answer = await this.requestHandler(input)
+      if (answer !== 'always') return answer
+      if (suggestedRule) await this.rules?.add('allow', suggestedRule)
+      return 'allow'
     }
 
     const record = await enqueuePermissionRequest({
@@ -116,6 +153,20 @@ export class PermissionEngine {
     return new Promise<Exclude<PermissionDecision, 'ask'>>((resolve) => {
       this.pendingResolvers.set(record.id, resolve)
     })
+  }
+
+  /** Allow a request and everything like it in this project from now on. */
+  async resolveAlways(id: string): Promise<void> {
+    const rule = this.requests.find((request) => request.id === id)?.metadata?.suggestedRule
+    if (typeof rule !== 'string' || !this.rules) return
+    await this.rules.add('allow', rule)
+    await this.resolve(id, 'allow')
+    // Others may be waiting for the same answer.
+    for (const request of [...this.requests]) {
+      if (request.state === 'resolved' || !this.pendingResolvers.has(request.id) || request.metadata?.askedBecause) continue
+      const ruling = await this.checkRules(String(request.metadata?.toolId), request.metadata?.input)
+      if (ruling?.action === 'allow') await this.resolve(request.id, 'allow')
+    }
   }
 
   async resolve(

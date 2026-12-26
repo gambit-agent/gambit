@@ -283,6 +283,11 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
             await options.runtime.permissionEngine.resolve(options.permissionSnapshot.activeRequest.id, 'allow')
             return
           }
+          if (key.name === 'a' && !key.ctrl && !key.meta) {
+            // Does nothing when no rule was offered.
+            await options.runtime.permissionEngine.resolveAlways(options.permissionSnapshot.activeRequest.id)
+            return
+          }
           if (key.name === 'n' || key.name === 'escape') {
             await options.runtime.permissionEngine.resolve(options.permissionSnapshot.activeRequest.id, 'deny')
             return
@@ -290,7 +295,8 @@ export function useReplKeyboard(options: ReplKeyboardOptions): void {
           const permShortcut = matchShortcut(key)
           if (permShortcut?.action === 'cycle-permission') {
             const newMode = options.runtime.permissionEngine.cycleMode()
-            if (newMode === 'Auto-accept' && options.permissionSnapshot.activeRequest) {
+            // A rule that asks does so in Auto as well.
+            if (newMode === 'Auto-accept' && !options.permissionSnapshot.activeRequest.metadata?.askedBecause) {
               await options.runtime.permissionEngine.resolve(options.permissionSnapshot.activeRequest.id, 'allow')
             }
             return
