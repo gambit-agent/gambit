@@ -3,6 +3,7 @@ import { TextAttributes } from '@opentui/core'
 import type { RefObject } from 'react'
 
 import { theme } from '../../ui/theme'
+import type { MentionMatch } from '../agent-mentions'
 import { FileMentionOverlay } from '../../ui/overlays/FileMentionOverlay'
 import { SlashCompletionOverlay } from '../../ui/overlays/SlashCompletionOverlay'
 import type { SlashCompletionMatch, SlashCompletionMode } from '../slash-completions'
@@ -45,7 +46,7 @@ export function ReplComposer({
     isOpen: boolean
     query: string
     selectedIndex: number
-    results: string[]
+    results: MentionMatch[]
   }
   slashCompletion?: {
     isOpen: boolean

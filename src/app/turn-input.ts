@@ -24,6 +24,7 @@ import {
 import { activateSkill } from '../lib/skills'
 import { getMemoryDirectory } from '../memory/memory-paths'
 import { formatMemoryLine } from '../memory/memory-prompt'
+import { describeAgentMentions } from '../repl/agent-mentions'
 import { expandFileMentions } from '../repl/file-mentions'
 import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
@@ -82,16 +83,21 @@ export async function prepareTurnInput(
 ): Promise<PreparedTurnInput> {
   const routed = routeInput(input)
 
+  let agentContext: string | undefined
   if (routed.kind === 'prompt' || ('channel' in routed && routed.channel === 'template')) {
-    const expansion = await expandFileMentions(input)
+    const [expansion, mentions] = await Promise.all([
+      expandFileMentions(input),
+      describeAgentMentions(runtime, input),
+    ])
+    agentContext = mentions
     if (expansion.files.length > 0) {
-      return { kind: 'run', prompt: expansion.content }
+      return { kind: 'run', prompt: expansion.content, hiddenContext: agentContext }
     }
   }
 
   if (routed.kind === 'prompt') {
     return routed.value
-      ? { kind: 'run', prompt: routed.value }
+      ? { kind: 'run', prompt: routed.value, hiddenContext: agentContext }
       : { kind: 'local', output: '' }
   }
 
@@ -125,10 +131,20 @@ export async function prepareTurnInput(
 
   if (routed.channel === 'template') {
     const execution = await executePromptTemplate(routed.name, routed.argument)
-    if (!execution) {
-      return { kind: 'local', output: `Unknown prompt template: @${routed.name}`, isError: true }
+    if (execution) {
+      // Here `@name` was the template; only its arguments can mention agents.
+      return {
+        kind: 'run',
+        prompt: execution.content,
+        hiddenContext: agentContext && await describeAgentMentions(runtime, routed.argument),
+      }
     }
-    return { kind: 'run', prompt: execution.content }
+    if (agentContext) return { kind: 'run', prompt: input.trim(), hiddenContext: agentContext }
+    return {
+      kind: 'local',
+      output: `No prompt template or agent is named @${routed.name}. /agents lists the agents.`,
+      isError: true,
+    }
   }
 
   if (routed.channel !== 'slash') {

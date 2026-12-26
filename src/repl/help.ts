@@ -6,6 +6,7 @@ const composerShortcuts = [
   ['!<command>', 'Run a shell command.'],
   ['# <memory entry>', 'Save a memory entry.'],
   ['@template [args]', 'Run a prompt template.'],
+  ['@agent <task>', 'Delegate to an agent by name, anywhere in a message. /agents lists them.'],
 ] as const
 
 function formatCustomCommand(command: SlashCommandDefinition): string {

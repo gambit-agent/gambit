@@ -28,6 +28,7 @@ import { isReasoningEffort, type ReasoningEffort } from '../lib/model'
 import type { ModelListItem } from '../lib/openrouterModels'
 import type { PermissionEvaluationInput, PermissionMode } from '../permissions/permission-rules'
 import { loadSlashCommands } from '../lib/slashCommands'
+import { describeAgentMentions } from '../repl/agent-mentions'
 import { builtInSlashCommands } from '../repl/slash-completions'
 import { readModelSelection, writeModelSelection } from '../session/model-selection'
 import { listProjectSessions } from '../session/conversation-sessions'
@@ -212,6 +213,11 @@ export class GambitAcpAgent {
         bridge.start()
 
         try {
+          if (!slashCommand) {
+            // Only what the user typed: attached files may contain any `@name`.
+            const typed = params.prompt.flatMap((block) => block.type === 'text' ? [block.text] : []).join('\n')
+            runInput = { ...runInput, hiddenContext: await describeAgentMentions(session.runtime, typed) }
+          }
           const turn = await runPreparedTurn(session.runtime, runInput, {
             attachments,
             apiKey: getProviderCredential('openrouter')?.apiKey ?? '',
