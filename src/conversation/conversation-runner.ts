@@ -37,6 +37,7 @@ import type { AgentReports } from './agent-reports'
 import type { SteeringBridge } from './steering'
 import { extractToolPreamble, type ToolPreamble } from './tool-preamble'
 import { buildGoalSystemPrompt } from './goal'
+import { nextStepsPrompt } from './next-steps'
 import { getModelContextLength, getCompactionThreshold } from '../lib/model-info'
 import { usesEarlierReasoning } from '../lib/reasoning-support'
 import { AssistantMessageBuilder } from './assistant-message-builder'
@@ -84,6 +85,8 @@ export interface ConversationRunnerDependencies {
   agentReports?: AgentReports
   /** The agent this conversation runs as. */
   sessionAgent?: SessionAgent | null
+  /** End replies with what the user can do next. */
+  offersNextSteps?: boolean
   /** Runs when a turn is over, before the conversation counts as idle. */
   onTurnEnd?: () => Promise<void>
 }
@@ -269,7 +272,7 @@ export class ConversationRunner {
 
   /** The system prompt, and the pieces of it that agents get as well. */
   private async buildPrompt(options: Pick<RunConversationTurnOptions, 'systemPromptOverride' | 'appendSystemPrompt'> & { modelId?: string }) {
-    const { store, describeEnvironment, baseSystemPrompt, sessionAgent } = this.dependencies
+    const { store, describeEnvironment, baseSystemPrompt, sessionAgent, offersNextSteps } = this.dependencies
     // Read every turn so a memory saved, edited or forgotten anywhere applies at
     // once. The text only changes when the memories do, which keeps the system
     // prompt cacheable across turns.
@@ -281,6 +284,8 @@ export class ConversationRunner {
       basePrompt,
       sessionAgent?.instructions,
       goalSystemPrompt,
+      // Whoever replaces the instructions decides about replies as well.
+      offersNextSteps && options.systemPromptOverride === undefined && nextStepsPrompt,
       options.appendSystemPrompt,
       memoryPolicyPrompt,
       savedMemories,

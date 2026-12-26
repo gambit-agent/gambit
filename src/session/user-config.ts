@@ -24,6 +24,8 @@ export interface UserConfig {
   sidebar: boolean
   /** Whether the picture behind the start screen moves. */
   animations: boolean
+  /** Whether replies end with what to do next. */
+  nextSteps: boolean
   /** US dollars a conversation may cost before Gambit asks; null for no limit. */
   spendingLimit: number | null
   /** Model that writes compaction summaries; the conversation's own when null. */
@@ -36,7 +38,7 @@ export function getUserConfigPath(): string {
 }
 
 function emptyUserConfig(): UserConfig {
-  return { maxDepth: null, theme: null, showThinking: false, sidebar: true, animations: true, spendingLimit: null, compactionModel: null, providers: {} }
+  return { maxDepth: null, theme: null, showThinking: false, sidebar: true, animations: true, nextSteps: true, spendingLimit: null, compactionModel: null, providers: {} }
 }
 
 function parseProviderCredential(value: unknown): UserConfigProviderCredential | null {
@@ -96,6 +98,7 @@ function parseUserConfig(value: unknown): UserConfig {
     showThinking: (value.showThinking ?? value.show_thinking) === true,
     sidebar: value.sidebar !== false,
     animations: value.animations !== false,
+    nextSteps: value.nextSteps !== false,
     spendingLimit: typeof value.spendingLimit === 'number' && value.spendingLimit > 0 ? value.spendingLimit : null,
     compactionModel: typeof value.compactionModel === 'string' && value.compactionModel.trim()
       ? value.compactionModel.trim()

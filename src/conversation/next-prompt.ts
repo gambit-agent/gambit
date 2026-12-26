@@ -3,6 +3,7 @@ import { generateText, type LanguageModel } from 'ai'
 import { buildModelRuntimeSettings, createModelSelector } from '../lib/model'
 import type { UsageMeter } from '../lib/usage-types'
 import type { ConversationMessage } from './conversation-types'
+import { findOfferedMessage } from './next-steps'
 
 /** Hard cap so a stray long completion cannot take over the composer. */
 export const MAX_NEXT_PROMPT_CHARS = 160
@@ -156,6 +157,11 @@ export async function generateNextPromptSuggestion({
   if (!entries || !trimmedModelId) {
     return null
   }
+
+  // The reply already says what could come next. That is a better guess than a second model's, and free.
+  const reply = messages.findLast(({ hidden, role }) => !hidden && role === 'assistant')
+  const offered = findOfferedMessage(reply?.content ?? '')
+  if (offered) return offered
 
   try {
     const selectModel = createModelSelector(apiKey, meter)

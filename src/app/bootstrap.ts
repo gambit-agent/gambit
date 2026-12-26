@@ -370,6 +370,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     onTurnEnd: () => turnContext.remember(conversationStore.conversationId),
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
+    offersNextSteps: !endsWithTurn && (userConfig?.nextSteps ?? true),
     describeSessionState: () => describeSessionState(taskRuntime, teamRunner, conversationStore),
     describeEnvironment: createEnvironmentDescriber(runtimeRoot),
     createToolContext: (options) => ({
