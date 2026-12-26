@@ -124,8 +124,11 @@ test('asks at the limit and goes on with the answer', async () => {
     await act(async () => {
       await view.renderOnce()
     })
+    // The app may start another frame by itself; the screen cannot be read while one is drawn.
+    while (view.renderer.getSchedulerState().isRendering) await Bun.sleep(1)
   }
   const until = async (text: string) => {
+    await settle()
     for (let attempt = 0; attempt < 100 && !view.captureCharFrame().includes(text); attempt += 1) await settle()
     expect(view.captureCharFrame()).toContain(text)
   }
