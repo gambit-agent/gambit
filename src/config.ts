@@ -4,6 +4,7 @@ const DEFAULT_PROJECT_DOC_MAX_BYTES = 64_000;
 const DEFAULT_SLASH_COMMAND_CHAR_BUDGET = 15_000;
 const DEFAULT_SKILL_CATALOG_CHAR_BUDGET = 8_000;
 const DEFAULT_MAX_AGENT_STEPS = 200;
+const DEFAULT_MAX_DIRECT_MCP_TOKENS = 2_000;
 export const DEFAULT_MAX_DELEGATION_DEPTH = 5;
 const maxDelegationDepthEnv =
   Bun.env.GAMBIT_MAX_DELEGATION_DEPTH?.trim()
@@ -70,6 +71,13 @@ export const slashCommandCharBudget = parseEnvInteger(
 export const skillCatalogCharBudget = parseEnvInteger(
   Bun.env.SKILL_CATALOG_CHAR_BUDGET,
   DEFAULT_SKILL_CATALOG_CHAR_BUDGET,
+  0,
+);
+
+/** Definitions of MCP tools larger than this together are only loaded when needed. */
+export const maxDirectMcpTokens = parseEnvInteger(
+  Bun.env.GAMBIT_MAX_DIRECT_MCP_TOKENS,
+  DEFAULT_MAX_DIRECT_MCP_TOKENS,
   0,
 );
 

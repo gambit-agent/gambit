@@ -359,7 +359,8 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 - `sendMessage` — steer a working agent, or have a finished one continue.
 - `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.
 - `EnterPlanMode` / `ExitPlanMode` — structured plan-then-execute workflow. The agent explores the codebase, writes a plan, gets user approval, then implements.
-- MCP management: `list-mcp-servers`, `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server`, `list-mcp-tools`, `call-mcp-tool`, `list-mcp-resources`, `read-mcp-resource`, `list-mcp-resource-templates`, `list-mcp-prompts`, `get-mcp-prompt`. Tools exposed by connected servers are also registered as top-level `mcp__<server>__<tool>` tools.
+- MCP management: `list-mcp-servers`, `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server`, `list-mcp-tools`, `call-mcp-tool`, `list-mcp-resources`, `read-mcp-resource`, `list-mcp-resource-templates`, `list-mcp-prompts`, `get-mcp-prompt`. Tools of connected servers are called `mcp__<server>__<tool>`.
+- Loading tools on demand: `findTools`, `useTool`. See [Tools on demand](docs/mcp.md#tools-on-demand).
 
 ## MCP support
 
@@ -505,6 +506,7 @@ Supported frontmatter fields: `name` (required, must match the directory), `desc
 - `max_depth` in `~/.gambit/config.json` — maximum nested delegated-agent launch depth (default `5`).
 - `GAMBIT_MAX_DELEGATION_DEPTH` — environment override for nested delegated-agent launch depth (default `5`).
 - `SKILL_CATALOG_CHAR_BUDGET` — truncation budget for the catalog embedded in the tool description (default `8000`). Long catalogs are summarized with a `… (N more skills)` note.
+- `GAMBIT_MAX_DIRECT_MCP_TOKENS` — MCP tools that take more than this together are loaded only when needed (default `2000`; `0` for always).
 - `GAMBIT_MAX_AGENT_STEPS` — maximum model/tool loop steps per main or delegated agent turn (default `200`).
 
 When no skills are installed, the `activateSkill` tool is **not** registered, so there's zero overhead for users who don't use skills.

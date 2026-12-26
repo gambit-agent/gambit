@@ -219,6 +219,12 @@ function summarizeWeb(toolId: 'webFetch' | 'webSearch', input: unknown, output: 
   }
 }
 
+/** What `findTools` was asked for. */
+export function describeToolLookup(args: Record<string, unknown> | null): string | undefined {
+  const names = Array.isArray(args?.names) ? args.names.filter((name) => typeof name === 'string') : []
+  return formatInlineText([...names, asString(args?.query)].filter(Boolean).join(', ')) ?? undefined
+}
+
 function summarizeWriteFile(input: unknown): ToolSummaryParts {
   const args = asRecord(input)
   const filePath = formatPath(args?.path) ?? 'file'
@@ -404,6 +410,8 @@ function summarizeStarted(toolName: string, input: unknown): ToolSummaryParts {
       return summarizeSearch(input, 'Searching files')
     case 'updateTodos':
       return { headline: 'Updating todos', detail: summarizeTodos(parseTodos(args?.todos)) }
+    case 'findTools':
+      return { headline: 'Looking up tools', detail: describeToolLookup(args) }
     case 'webFetch':
       return { headline: 'Loading web page', detail: formatInlineText(args?.url) ?? undefined }
     case 'webSearch':
@@ -505,6 +513,10 @@ export function summarizeToolCompletion(
 
   if (toolId === TODO_TOOL_ID) {
     return { headline: 'Updated todos', detail: summarizeTodos(parseTodos(asRecord(input)?.todos)) }
+  }
+
+  if (toolId === 'findTools') {
+    return { headline: 'Looked up tools', detail: describeToolLookup(asRecord(input)) }
   }
 
   if (toolId === 'webFetch' || toolId === 'webSearch') {

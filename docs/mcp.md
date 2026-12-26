@@ -105,14 +105,32 @@ Eleven built-in tools manage servers and browse their surface:
 | `list-mcp-prompts` | List prompts exposed by a server. | no |
 | `get-mcp-prompt` | Fetch one prompt with arguments. | yes |
 
-Discovered tools are also registered directly as top-level tools named
-`mcp__<server>__<tool>`. Those entries are the preferred way to call a server
-tool once discovery has run; `call-mcp-tool` remains available for one-off
-calls, servers that changed tools mid-session, and cases where the model wants
-to bind arguments explicitly.
+Discovered tools are named `mcp__<server>__<tool>`. That is the preferred way to
+call a server tool; `call-mcp-tool` remains for servers that were added or
+changed their tools during a turn.
 
 Permission subjects read like `Call MCP tool <server>:<tool>`. A permission
 prompt is never skipped because of server-supplied metadata.
+
+## Tools on demand
+
+The definition of a tool is sent with every request, and a large server can add
+tens of thousands of tokens that way. So the model gets some tools only by name:
+
+- the management tools above, always;
+- all `mcp__` tools, when their definitions take more than 2,000 tokens together.
+  `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that limit. With `0` they are always
+  loaded on demand, and with a very high number never.
+
+Two tools stand in for them. `findTools` lists the names and returns the
+description and parameters of the ones asked for, or of those that match a
+search. `useTool` calls one. What was loaded stays in the conversation, so the
+list of tools never changes and the prompt cache stays intact.
+
+A call made this way is the same as a direct one everywhere else: permission
+prompts, rules such as `mcp__github__create_issue`, `allowed-tools`, hooks and
+the transcript all see the real tool and its arguments. Tools that are not
+allowed are not named. `/context` shows how much is left out.
 
 ## Tasks extension
 

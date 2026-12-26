@@ -1,7 +1,7 @@
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { createUnifiedDiff } from '../../lib/change-diff'
 import { type DiffFile, parseUnifiedDiff } from '../../lib/diff-model'
-import { summarizeToolEvent } from '../../lib/toolSummaries'
+import { describeToolLookup, summarizeToolEvent } from '../../lib/toolSummaries'
 import { canonicalToolId, isFileMutationTool } from '../../tools/tool-aliases'
 
 /** Spinner characters shown while a tool call is in the "started" state. */
@@ -127,6 +127,7 @@ function getToolActionVerb(toolName: string): string {
     case 'remove-mcp-server':
     case 'toggle-mcp-server':
       return 'Edited'
+    case 'findTools':
     case 'listTasks':
     case 'getTaskStatus':
     case 'waitForTasks':
@@ -171,6 +172,8 @@ function getExploredDetail(toolName: string, args: Record<string, unknown> | nul
       return `Read ${asString(args?.url) ?? 'web page'}`
     case 'webSearch':
       return `Searched the web for ${asString(args?.query) ?? 'something'}`
+    case 'findTools':
+      return `Looked up tools ${describeToolLookup(args) ?? ''}`.trim()
     case 'listTasks':
       return 'Listed tasks'
     case 'getTaskStatus':

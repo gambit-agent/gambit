@@ -659,7 +659,7 @@ export const mcpManagementTools: AnyToolDefinition[] = [
   addMCPServerTool,
   removeMCPServerTool,
   toggleMCPServerTool,
-]
+].map((definition: AnyToolDefinition) => ({ ...definition, onDemand: true }))
 
 // --- Auto-discovered MCP tools ---
 

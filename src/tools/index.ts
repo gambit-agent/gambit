@@ -4,6 +4,7 @@ import { workspaceRoot } from '../config'
 import { agentToolIds, type AgentToolId } from '../agents/agent-tool-policy'
 import { generateId } from '../lib/id'
 import { createBuiltInToolDefinitions } from './builtins'
+import { createOnDemandTools, splitTools } from './on-demand-tools'
 import { ToolExecutor, createToolExecutor } from './tool-executor'
 import { createToolRegistry, ToolRegistry } from './tool-registry'
 import type { AnyToolDefinition, ToolEventRecord, ToolExecutionContext } from './tool-types'
@@ -17,6 +18,8 @@ export interface RuntimeToolOptions extends Partial<ToolExecutionContext> {
   disabledToolIds?: readonly string[]
   /** Further narrows the tools, by id. */
   isToolAllowed?: (toolId: string) => boolean
+  /** Only name the tools that are rarely needed or many, for the model to load. */
+  loadOnDemand?: boolean
   onEvent?: (event: ToolEventRecord) => void
 }
 
@@ -98,16 +101,8 @@ export async function createRuntimeToolSuite(
   return { registry, executor }
 }
 
-/**
- * Create an AI SDK-compatible tool map from a registry + executor pair.
- * Filters by `allowedToolIds` if provided.
- */
-export function createAiToolMap(
-  registry: ToolRegistry,
-  executor: ToolExecutor,
-  options: RuntimeToolOptions = {},
-): ToolSet {
-  const definitions = registry
+function selectTools(registry: ToolRegistry, options: RuntimeToolOptions): AnyToolDefinition[] {
+  return registry
     .list()
     .filter((definition) => {
       if (options.allowedToolIds && !options.allowedToolIds.includes(definition.id)) {
@@ -124,33 +119,50 @@ export function createAiToolMap(
       }
       return true
     })
+}
 
+/** The tools that `createAiToolMap` only names when it is told to `loadOnDemand`. */
+export function listOnDemandTools(registry: ToolRegistry, options: RuntimeToolOptions = {}): AnyToolDefinition[] {
+  return splitTools(selectTools(registry, options)).onDemand
+}
+
+/**
+ * Create an AI SDK-compatible tool map from a registry + executor pair.
+ * Filters by `allowedToolIds` if provided.
+ */
+export function createAiToolMap(
+  registry: ToolRegistry,
+  executor: ToolExecutor,
+  options: RuntimeToolOptions = {},
+): ToolSet {
+  const definitions = selectTools(registry, options)
+  const { direct, onDemand } = options.loadOnDemand ? splitTools(definitions) : { direct: definitions, onDemand: [] }
   const toolIds = definitions.map(definition => definition.id)
-  return Object.fromEntries(
-    definitions.map((definition) => [
-      definition.id,
-      toAiTool(definition, executor, {
-        workspaceRoot: options.workspaceRoot ?? workspaceRoot,
-        cwd: options.cwd,
-        outputDirectory: options.outputDirectory,
-        sessionId: options.sessionId,
-        signal: options.signal,
-        onInterrupt: options.onInterrupt,
-        endsWithTurn: options.endsWithTurn,
-        taskRuntime: options.taskRuntime,
-        permissionEngine: options.permissionEngine,
-        questionEngine: options.questionEngine,
-        shellTaskRunner: options.shellTaskRunner,
-        memoryStore: options.memoryStore,
-        agentTaskRunner: options.agentTaskRunner,
-        hookManager: options.hookManager,
-        fileHistory: options.fileHistory,
-        usage: options.usage,
-        toolRestriction: options.toolRestriction,
-        agentExecutionOptions: options.agentExecutionOptions && { ...options.agentExecutionOptions, toolIds },
-      }),
-    ]),
-  )
+  const context: Partial<ToolExecutionContext> = {
+    workspaceRoot: options.workspaceRoot ?? workspaceRoot,
+    cwd: options.cwd,
+    outputDirectory: options.outputDirectory,
+    sessionId: options.sessionId,
+    signal: options.signal,
+    onInterrupt: options.onInterrupt,
+    endsWithTurn: options.endsWithTurn,
+    taskRuntime: options.taskRuntime,
+    permissionEngine: options.permissionEngine,
+    questionEngine: options.questionEngine,
+    shellTaskRunner: options.shellTaskRunner,
+    memoryStore: options.memoryStore,
+    agentTaskRunner: options.agentTaskRunner,
+    hookManager: options.hookManager,
+    fileHistory: options.fileHistory,
+    usage: options.usage,
+    toolRestriction: options.toolRestriction,
+    agentExecutionOptions: options.agentExecutionOptions && { ...options.agentExecutionOptions, toolIds },
+  }
+  return {
+    ...Object.fromEntries(direct.map((definition) => [definition.id, toAiTool(definition, executor, context)])),
+    ...(onDemand.length > 0 && createOnDemandTools(onDemand, async (toolId, input, toolCallId) =>
+      (await executor.execute(toolId, input, { ...context, toolCallId })).output)),
+  }
 }
 
 export interface AgentTool<Output = unknown> {

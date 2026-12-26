@@ -20,6 +20,8 @@ export interface ContextBreakdown {
   parts: Record<ContextPart, number>
   /** Definitions of the tools, sent with every request. */
   tools: ContextItem[]
+  /** Tools that are only named in it, and what sending them would have taken. */
+  onDemand?: { count: number; tokens: number }
   /** Output of tools, by tool. */
   results: ContextItem[]
   /** Single messages and tool calls. */
@@ -39,7 +41,7 @@ const MAX_NAME_CHARS = 70
 const RESULT_NAMES: Readonly<Record<string, string>> = {
   read: 'File reads', grep: 'Searches', glob: 'Searches', bash: 'Commands', edit: 'Edits', write: 'Edits', patchFile: 'Edits',
   webFetch: 'Web', webSearch: 'Web', spawnAgent: 'Agents', runAgents: 'Agents', workflow: 'Agents', readTaskOutput: 'Agents', waitForTasks: 'Agents',
-  activateSkill: 'Skills',
+  activateSkill: 'Skills', findTools: 'Loaded tools',
 }
 
 function isMcpTool(toolId: string): boolean {
