@@ -45,6 +45,7 @@ export interface PreparedRunInput {
   sessionRun?: SessionRunTag
   /** Set when the prompt came from a custom slash command. */
   command?: { command: string; arguments: string }
+  toolLimit?: RunConversationTurnOptions['toolLimit']
 }
 
 export interface PreparedLocalInput {
@@ -181,7 +182,12 @@ export async function prepareTurnInput(
       '',
       task ? `User task: ${task}` : 'Acknowledge that the skill is ready to use.',
     ].join('\n')
-    return { kind: 'run', prompt, hiddenContext: activation.content }
+    return {
+      kind: 'run',
+      prompt,
+      hiddenContext: activation.content,
+      toolLimit: buildToolLimit(`skill "${activation.name}"`, activation.allowedTools),
+    }
   }
 
   let execution: SlashCommandExecution
@@ -208,7 +214,11 @@ export async function prepareTurnInput(
     content: formatSlashCommandMessage(execution),
   })
   await runtime.hookManager.emit({ type: 'command.executed', sessionID, data: command })
-  return { kind: 'run', prompt, command }
+  return { kind: 'run', prompt, command, toolLimit: buildToolLimit(execution.command, execution.allowedTools) }
+}
+
+function buildToolLimit(source: string, allowedTools: readonly string[] | undefined): PreparedRunInput['toolLimit'] {
+  return allowedTools?.length ? { source, allowedTools } : undefined
 }
 
 async function prepareMemoryInput(runtime: AppRuntime, argument: string): Promise<PreparedTurnInput> {
@@ -332,7 +342,7 @@ async function pushConversationMessage(
 export async function runPreparedTurn(
   runtime: AppRuntime,
   input: PreparedRunInput,
-  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm'> & { attachments?: ImageAttachment[] },
+  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm' | 'toolLimit'> & { attachments?: ImageAttachment[] },
 ): Promise<ConversationTurnRecord> {
   const { attachments, ...turnOptions } = options
 
@@ -354,6 +364,7 @@ export async function runPreparedTurn(
       ...turnOptions,
       userInput: input.prompt,
       swarm: input.swarm,
+      toolLimit: input.toolLimit,
     })
     return turn
   } finally {

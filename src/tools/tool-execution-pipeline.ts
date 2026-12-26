@@ -173,6 +173,10 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
     context: Partial<ToolExecutionContext>,
   ): Promise<void> {
     const { definition } = state
+    const restricted = context.toolRestriction?.explainDenial(state.toolId, state.parsedInput)
+    if (restricted) {
+      throw new Error(restricted)
+    }
     if (!context.permissionEngine || (definition.readOnly && !definition.getPermissionRequest)) {
       return
     }
@@ -231,6 +235,7 @@ export class DefaultToolExecutionPipeline implements ToolExecutionPipeline {
       memoryStore: context.memoryStore,
       agentTaskRunner: context.agentTaskRunner,
       hookManager: context.hookManager,
+      toolRestriction: context.toolRestriction,
       agentExecutionOptions: context.agentExecutionOptions,
     }
   }

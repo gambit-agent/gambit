@@ -9,6 +9,7 @@ import { reportWarning } from '../lib/diagnostics'
 import { formatSavedMemories, memoryPolicyPrompt } from '../memory/memory-prompt'
 import { MemoryStore } from '../memory/memory-store'
 import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '../tools/index'
+import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import type { ToolExecutionResult } from '../tools/tool-executor'
 import { compactMessages } from './compaction'
@@ -69,6 +70,8 @@ export interface RunConversationTurnOptions {
   signal?: AbortSignal
   allowedToolIds?: readonly string[]
   disabledToolIds?: readonly string[]
+  /** `allowed-tools` of the command or skill the user started this turn with. */
+  toolLimit?: { source: string; allowedTools: readonly string[] }
   systemPromptOverride?: string
   appendSystemPrompt?: string
 }
@@ -186,7 +189,7 @@ export class ConversationRunner {
       .filter(Boolean)
       .join('\n\n')
 
-    const toolContext = this.dependencies.createToolContext({
+    const baseToolContext = this.dependencies.createToolContext({
       signal: options.signal,
       agentExecutionOptions: {
         apiKey: options.apiKey,
@@ -199,6 +202,7 @@ export class ConversationRunner {
         maxSteps: maxAgentSteps,
       },
     })
+    const toolContext = { ...baseToolContext, toolRestriction: new ToolRestriction(options.toolLimit) }
     const { registry, executor } = await toolSuitePromise
     const tools = createAiToolMap(registry, executor, {
       ...toolContext,

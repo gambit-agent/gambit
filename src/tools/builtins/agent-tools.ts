@@ -20,7 +20,12 @@ export function delegationContext(context: ToolExecutionContext) {
       reasoningEffort: options.reasoningEffort,
       providerSlug: options.providerSlug,
       baseSystemPrompt: options.baseSystemPrompt,
-      agentExecutionOptions: { ...options, delegationDepth: depth + 1, maxDelegationDepth: maxDepth },
+      agentExecutionOptions: {
+        ...options,
+        delegationDepth: depth + 1,
+        maxDelegationDepth: maxDepth,
+        toolRestriction: context.toolRestriction,
+      },
       sessionId: context.sessionId,
     },
   }

@@ -65,6 +65,7 @@ export class AgentRunner {
         delegationDepth: options.agentExecutionOptions?.delegationDepth ?? 1,
         maxDelegationDepth: options.agentExecutionOptions?.maxDelegationDepth,
         maxSteps: options.agentExecutionOptions?.maxSteps,
+        toolRestriction: options.agentExecutionOptions?.toolRestriction,
       },
       options.sessionId,
       options.signal,

@@ -18,8 +18,9 @@ export function createActivateSkillTool(skills: readonly SkillDefinition[]): Any
     displayName: 'Activate Skill',
     description: buildActivateSkillToolDescription([...skills]),
     inputSchema: activateSkillSchema,
-    execute: async ({ name }) => {
+    execute: async ({ name }, context) => {
       const activation = await activateSkill(name)
+      context.toolRestriction?.activate(`skill "${activation.name}"`, activation.allowedTools)
       return activation.content
     },
     summarize: (result, context) =>

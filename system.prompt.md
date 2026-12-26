@@ -26,7 +26,7 @@ Agent Skills use progressive disclosure to keep context lean:
 2. When you activate a skill, its full `SKILL.md` body is returned along with a list of bundled resource files (scripts, references, assets).
 3. Read bundled resources on demand using `read` with the absolute path shown in the activation output — don't load them all upfront.
 
-Skills are discovered from `.gambit/skills/` and `.agents/skills/` at both project and user scope (project takes priority on name conflicts). Each skill directory contains a `SKILL.md` with YAML frontmatter (`name`, `description`, `allowed-tools`, `license`, `compatibility`) and a markdown body with full instructions. Skills may also restrict which tools you can use via `allowed-tools`.
+Skills are discovered from `.gambit/skills/` and `.agents/skills/` at both project and user scope (project takes priority on name conflicts). Each skill directory contains a `SKILL.md` with YAML frontmatter (`name`, `description`, `allowed-tools`, `license`, `compatibility`) and a markdown body with full instructions. A skill or command with `allowed-tools` limits you to those tools until the turn ends; `Bash(git add:*)` allows only commands starting with `git add`.
 
 **Delegation**
 - `runAgents` — Delegate independent tasks in one batch. Give each agent a clear objective and separate file ownership. Workers share the workspace. Use explorers for parallel investigation. Set `background: true` when you have independent work to continue, then join the returned task IDs before finishing.

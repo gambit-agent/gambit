@@ -21,6 +21,7 @@ import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
 import { TaskRuntime } from '../tasks/task-runtime'
 import { createAiToolMap, createRuntimeToolSuite } from '../tools/index'
+import { ToolRestriction } from '../tools/tool-restriction'
 import type { ToolExecutionContext } from '../tools/tool-types'
 import {
   getConversationSessionSummary,
@@ -209,6 +210,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     )
     return createAiToolMap(registry, executor, {
       ...createToolContext({ agentExecutionOptions, signal }),
+      toolRestriction: new ToolRestriction({ parent: agentExecutionOptions?.toolRestriction }),
       sessionId,
       agentTaskRunner,
       allowedToolIds: effectiveToolIds,
