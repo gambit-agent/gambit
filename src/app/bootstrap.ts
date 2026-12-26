@@ -23,6 +23,7 @@ import { isWorkspaceTrusted, listProjectPlugins } from '../permissions/workspace
 import { QuestionEngine } from '../questions/question-engine'
 import { HookManager } from '../hooks/plugin-hooks'
 import { formatRuntimeNotice } from '../lib/messages'
+import { formatTodos, getTodos } from '../lib/todos'
 import { loadSystemPrompt } from '../lib/prompt'
 import { AgentTaskRunner } from '../tasks/agent-task-runner'
 import { ShellTaskRunner } from '../tasks/shell-task-runner'
@@ -62,6 +63,8 @@ export interface ConversationRuntimeServices {
   agentReports: AgentReports
   /** What the model is told with each message; see `turn-context.ts`. */
   turnContext: TurnContext
+  /** What Gambit's own tools changed in this session. */
+  fileHistory: FileHistory
   /** Takes the conversation and the files Gambit changed back to an earlier message. */
   rewinder: Rewinder
   memoryStore: MemoryStore
@@ -100,6 +103,8 @@ export interface AppRuntime
     ToolRuntimeServices,
     BackgroundTaskRuntimeServices {
   showThinking: boolean
+  /** Whether the user wants the sidebar. */
+  showSidebar: boolean
   /** Whether the user trusted this folder; see `workspace-trust.ts`. */
   workspaceTrusted: boolean
   /** The agent the conversation runs as, from `--agent`. */
@@ -135,7 +140,9 @@ function extractShellTaskId(output: string): string | null {
 }
 
 /** What compaction must restate because the messages that said it are gone. */
-async function describeSessionState(taskRuntime: TaskRuntime, conversationId: string): Promise<string> {
+async function describeSessionState(taskRuntime: TaskRuntime, store: ConversationStore): Promise<string> {
+  const { conversationId, messages } = store.getSnapshot()
+  const todos = getTodos(messages)
   const plan = await readPlan(conversationId)
   const running = getRunningTasks(taskRuntime.getSnapshot().tasks, conversationId)
   return [
@@ -143,6 +150,7 @@ async function describeSessionState(taskRuntime: TaskRuntime, conversationId: st
       'Background tasks still running (do not start them again; agents report to you when they finish):',
       ...running.map((task) => describeRunningTask(task)),
     ].join('\n'),
+    todos.length > 0 && `Todo list, as last set with updateTodos:\n${formatTodos(todos)}`,
     plan?.trim() && `Plan for this conversation (${getPlanFilePath(conversationId)}):\n${plan.trim()}`,
   ].filter(Boolean).join('\n\n')
 }
@@ -303,7 +311,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     onTurnEnd: () => turnContext.remember(conversationStore.conversationId),
     maxDelegationDepth: runtimeMaxDelegationDepth,
     memoryStore,
-    describeSessionState: () => describeSessionState(taskRuntime, conversationStore.conversationId),
+    describeSessionState: () => describeSessionState(taskRuntime, conversationStore),
     describeEnvironment: createEnvironmentDescriber(runtimeRoot),
     createToolContext: (options) => ({
       ...createToolContext(options),
@@ -316,6 +324,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
 
   return {
     showThinking: userConfig?.showThinking ?? false,
+    showSidebar: userConfig?.sidebar ?? true,
     workspaceTrusted,
     sessionAgent,
     baseSystemPrompt,
@@ -325,6 +334,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     steering,
     agentReports,
     turnContext,
+    fileHistory,
     rewinder: new Rewinder({
       store: conversationStore,
       runner: conversationRunner,

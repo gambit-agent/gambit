@@ -232,15 +232,12 @@ export function createFileTools(): AnyToolDefinition[] {
       const file = Bun.file(resolvedPath)
       const exists = await file.exists()
       const oldText = exists ? await file.text() : ''
-      const diff = createUnifiedDiff({
-        oldPath: exists ? relativePath : null,
-        newPath: relativePath,
-        oldText,
-        newText: content,
-      })
+      const diff = exists ? createUnifiedDiff({ oldPath: relativePath, newPath: relativePath, oldText, newText: content }) : ''
 
       await changeFile(context, resolvedPath, content)
-      return formatFileChangeResult(`Wrote ${Buffer.byteLength(content)} bytes to ${relativePath}.`, diff)
+      const written = `Wrote ${Buffer.byteLength(content)} bytes to`
+      // The model has just written every line of a new file; no need to repeat them.
+      return exists ? formatFileChangeResult(`${written} ${relativePath}.`, diff) : `${written} new file ${relativePath}.`
     },
     getPermissionRequest: ({ path: targetPath }) => ({
       subject: `Write file: ${targetPath}`,

@@ -7,17 +7,30 @@
  * is more useful than falling back to raw source over one exotic line.
  */
 
+import { decodeEntities } from '../../lib/html-to-text'
+
 export type FlowDirection = 'TD' | 'BT' | 'LR' | 'RL'
 
 export type FlowNodeShape = 'rect' | 'round' | 'stadium' | 'diamond' | 'circle' | 'subroutine' | 'database'
 
 export interface FlowNode {
   id: string
+  /** Lines are separated by `\n`. */
   label: string
   shape: FlowNodeShape
+  /** The subgraph it belongs to. */
+  group?: string
+}
+
+export interface FlowGroup {
+  id: string
+  title: string
+  direction?: FlowDirection
+  parent?: string
 }
 
 export interface FlowEdge {
+  /** A node or a group. */
   from: string
   to: string
   label?: string
@@ -29,55 +42,38 @@ export interface FlowEdge {
 export interface Flowchart {
   direction: FlowDirection
   nodes: FlowNode[]
+  groups: FlowGroup[]
   edges: FlowEdge[]
 }
 
-const HEADER = /^(?:flowchart|graph)(?:\s+(TD|TB|BT|LR|RL))?\s*$/i
+const HEADER = /^(?:flowchart|graph)(?:\s+(TD|TB|BT|LR|RL))?\s*;?\s*$/i
 
-/**
- * Node shapes, longest delimiters first so `[[x]]` is not mistaken for `[x]`
- * with stray brackets.
- */
+/** Longest delimiters first, so `[[x]]` is not mistaken for `[x]` with stray brackets. */
 const SHAPE_PATTERNS: ReadonlyArray<{ open: string; close: string; shape: FlowNodeShape }> = [
+  { open: '(((', close: ')))', shape: 'circle' },
   { open: '([', close: '])', shape: 'stadium' },
   { open: '[[', close: ']]', shape: 'subroutine' },
   { open: '[(', close: ')]', shape: 'database' },
   { open: '((', close: '))', shape: 'circle' },
   { open: '{{', close: '}}', shape: 'diamond' },
+  { open: '[/', close: '/]', shape: 'rect' },
+  { open: '[\\', close: '\\]', shape: 'rect' },
   { open: '[', close: ']', shape: 'rect' },
   { open: '(', close: ')', shape: 'round' },
   { open: '{', close: '}', shape: 'diamond' },
+  { open: '>', close: ']', shape: 'rect' },
 ]
 
-/**
- * Link operators, longest first. `--` prefixed forms must be tested before the
- * bare `-` forms or `-->` would match as `-` + `->`.
- */
-const LINK_PATTERNS: ReadonlyArray<{ token: string; style: FlowEdge['style']; arrow: boolean }> = [
-  { token: '==>', style: 'thick', arrow: true },
-  { token: '===', style: 'thick', arrow: false },
-  { token: '-.->', style: 'dashed', arrow: true },
-  { token: '-.-', style: 'dashed', arrow: false },
-  { token: '-->', style: 'solid', arrow: true },
-  { token: '---', style: 'solid', arrow: false },
-  { token: '->', style: 'solid', arrow: true },
-  { token: '--', style: 'solid', arrow: false },
-]
+/** `-->`, `---`, `-.->`, `==>` and their longer forms, also with `x`, `o` or `<` at an end. */
+const LINK = /^<?(?:(-\.+-)|(==+)|(--+)|(-(?=>)))(>|[xo](?=[\s|]))?/u
+/** The rest of `-- text -->` after its first part. */
+const INLINE_LABEL = /^\s*([^|]*?)\s*(\.+-|==+|--+)(>|[xo](?=\s))?(?=[\s\w"([{]|$)/u
 
-function stripQuotes(value: string): string {
-  const trimmed = value.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).trim()
-  }
-  return trimmed
-}
-
-/** Strip mermaid's inline `<br/>` markers, which have no meaning on one line. */
 function normalizeLabel(value: string): string {
-  return stripQuotes(value)
-    .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim()
+  const trimmed = value.trim()
+  const unquoted = /^"[\s\S]*"$/.test(trimmed) && trimmed.length > 1 ? trimmed.slice(1, -1) : trimmed
+  const lines = unquoted.replace(/<br\s*\/?>|\\n/gi, '\n').replace(/<\/?(?:b|i|u|em|strong|small|sub|sup|span|code)\b[^>]*>/gi, '').replaceAll('`', '').split('\n')
+  return lines.map((line) => decodeEntities(line).replace(/\s+/gu, ' ').trim()).filter(Boolean).join('\n')
 }
 
 interface ParsedNodeRef {
@@ -86,41 +82,52 @@ interface ParsedNodeRef {
   end: number
 }
 
+function skipSpace(segment: string, start: number): number {
+  let index = start
+  while (index < segment.length && /\s/u.test(segment[index]!)) index += 1
+  return index
+}
+
 /**
- * Read a node reference — an id optionally followed by a shape and label — at
+ * Read a node reference, an id optionally followed by a shape and label, at
  * `start`. Returns null when there is no identifier there.
  */
 function readNodeRef(segment: string, start: number): ParsedNodeRef | null {
-  let index = start
-  while (index < segment.length && /\s/u.test(segment[index]!)) {
-    index += 1
-  }
-
-  const idStart = index
-  while (index < segment.length && /[\w.-]/u.test(segment[index]!)) {
-    index += 1
-  }
-  const id = segment.slice(idStart, index)
-  if (!id) {
-    return null
-  }
-
+  const idStart = skipSpace(segment, start)
+  // A dash belongs to the id only within a word, or it would swallow the link.
+  const id = /^[\p{L}\p{N}_](?:[\p{L}\p{N}_.]|-(?=[\p{L}\p{N}_]))*/u.exec(segment.slice(idStart))?.[0]
+  if (!id) return null
+  let end = idStart + id.length
+  let node: FlowNode = { id, label: id, shape: 'rect' }
   for (const { open, close, shape } of SHAPE_PATTERNS) {
-    if (!segment.startsWith(open, index)) {
-      continue
-    }
-    const closeIndex = segment.indexOf(close, index + open.length)
-    if (closeIndex === -1) {
-      continue
-    }
-    const label = normalizeLabel(segment.slice(index + open.length, closeIndex))
-    return {
-      node: { id, label: label || id, shape },
-      end: closeIndex + close.length,
-    }
+    if (!segment.startsWith(open, end)) continue
+    const textStart = end + open.length
+    // Brackets within quotes belong to the label.
+    const isQuoted = segment[skipSpace(segment, textStart)] === '"'
+    const quoteEnd = isQuoted ? segment.indexOf('"', skipSpace(segment, textStart) + 1) : -1
+    const closeIndex = segment.indexOf(close, quoteEnd === -1 ? textStart : quoteEnd + 1)
+    if (closeIndex === -1) continue
+    node = { id, label: normalizeLabel(segment.slice(textStart, closeIndex)) || id, shape }
+    end = closeIndex + close.length
+    break
   }
+  // A style class.
+  end += /^:::[\w-]+/u.exec(segment.slice(end))?.[0].length ?? 0
+  return { node, end }
+}
 
-  return { node: { id, label: id, shape: 'rect' }, end: index }
+/** One or more nodes joined by `&`. */
+function readNodeRefs(segment: string, start: number): { nodes: FlowNode[]; end: number } | null {
+  const nodes: FlowNode[] = []
+  let cursor = start
+  for (;;) {
+    const ref = readNodeRef(segment, cursor)
+    if (!ref) return nodes.length > 0 ? { nodes, end: cursor } : null
+    nodes.push(ref.node)
+    const next = skipSpace(segment, ref.end)
+    if (segment[next] !== '&') return { nodes, end: ref.end }
+    cursor = next + 1
+  }
 }
 
 interface ParsedLink {
@@ -130,154 +137,128 @@ interface ParsedLink {
   end: number
 }
 
-/**
- * Read a link operator at `start`, including both label spellings mermaid
- * allows: `-- text -->` and `-->|text|`.
- */
+/** Read a link at `start`, with its label written as `-- text -->` or `-->|text|`. */
 function readLink(segment: string, start: number): ParsedLink | null {
-  let index = start
-  while (index < segment.length && /\s/u.test(segment[index]!)) {
-    index += 1
+  const index = skipSpace(segment, start)
+  const rest = segment.slice(index)
+  // The first part of `-. text .->`.
+  const dotted = /^<?-\.+(?=\s)/u.exec(rest)
+  const link = dotted ? null : LINK.exec(rest)
+  if (!dotted && !link) return null
+  const style: FlowEdge['style'] = dotted || link![1] ? 'dashed' : link![2] ? 'thick' : 'solid'
+  let end = index + (dotted ?? link)![0].length
+  let arrow = Boolean(link?.[5])
+
+  if (segment[end] === '|') {
+    const closeIndex = segment.indexOf('|', end + 1)
+    if (closeIndex !== -1) return { style, arrow, label: normalizeLabel(segment.slice(end + 1, closeIndex)), end: closeIndex + 1 }
   }
-
-  for (const { token, style, arrow } of LINK_PATTERNS) {
-    if (!segment.startsWith(token, index)) {
-      continue
+  if (!arrow) {
+    const inline = INLINE_LABEL.exec(segment.slice(end))
+    if (inline?.[1]) {
+      end += inline[0].length
+      arrow = Boolean(inline[3])
+      return { style, arrow, label: normalizeLabel(inline[1]), end }
     }
-    let end = index + token.length
-
-    // `-->|label|`
-    if (segment[end] === '|') {
-      const closeIndex = segment.indexOf('|', end + 1)
-      if (closeIndex !== -1) {
-        return { style, arrow, label: normalizeLabel(segment.slice(end + 1, closeIndex)), end: closeIndex + 1 }
-      }
-    }
-
-    // `-- label -->`: an unarrowed operator, text, then a closing operator.
-    if (!arrow) {
-      const rest = segment.slice(end)
-      const closing = rest.match(/^([^-=>|]*?)\s*(-\.->|-->|==>|->)/u)
-      if (closing && closing[1] !== undefined && closing[1].trim()) {
-        const closingToken = closing[2]!
-        const closingStyle: FlowEdge['style'] = closingToken.startsWith('-.')
-          ? 'dashed'
-          : closingToken.startsWith('==')
-            ? 'thick'
-            : 'solid'
-        return {
-          style: style === 'solid' ? closingStyle : style,
-          arrow: true,
-          label: normalizeLabel(closing[1]),
-          end: end + closing[0]!.length,
-        }
-      }
-    }
-
-    return { style, arrow, end }
   }
-
-  return null
+  return { style, arrow, end }
 }
 
-/** Split a line on `;`, which mermaid allows as a statement separator. */
+/** Split a line on `;`, which mermaid allows as a statement separator, except within quotes. */
 function splitStatements(line: string): string[] {
-  return line
-    .split(';')
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
+  return (line.match(/(?:"[^"]*"|[^;"]|"(?=[^"]*$))+/gu) ?? []).map((part) => part.trim()).filter(Boolean)
+}
+
+function toDirection(value: string | undefined): FlowDirection | undefined {
+  const direction = value?.toUpperCase()
+  return direction === 'TB' ? 'TD' : (direction as FlowDirection | undefined)
 }
 
 export function parseFlowchart(source: string): Flowchart | null {
-  const rawLines = source.split(/\r?\n/u)
   let direction: FlowDirection | null = null
-  let headerSeen = false
-
   const nodes = new Map<string, FlowNode>()
+  const groups = new Map<string, FlowGroup>()
   const edges: FlowEdge[] = []
+  const open: FlowGroup[] = []
 
   const recordNode = (node: FlowNode): void => {
+    const group = open.at(-1)?.id
     const existing = nodes.get(node.id)
     if (!existing) {
-      nodes.set(node.id, node)
+      nodes.set(node.id, { ...node, group })
       return
     }
     // A later reference carrying a real shape or label wins: mermaid lets a
     // node be introduced bare in one statement and described in another.
-    if (existing.label === existing.id && node.label !== node.id) {
-      existing.label = node.label
-    }
-    if (existing.shape === 'rect' && node.shape !== 'rect') {
-      existing.shape = node.shape
-    }
+    if (existing.label === existing.id && node.label !== node.id) existing.label = node.label
+    if (existing.shape === 'rect' && node.shape !== 'rect') existing.shape = node.shape
+    existing.group ??= group
   }
 
-  for (const rawLine of rawLines) {
-    const withoutComment = rawLine.replace(/%%.*$/u, '')
-    const line = withoutComment.trim()
-    if (!line) {
+  for (const rawLine of source.split(/\r?\n/u)) {
+    const line = rawLine.replace(/%%.*$/u, '').trim()
+    if (!line) continue
+    if (!direction) {
+      const header = HEADER.exec(line)
+      if (header) direction = toDirection(header[1]) ?? 'TD'
       continue
     }
 
-    if (!headerSeen) {
-      const header = line.match(HEADER)
-      if (header) {
-        headerSeen = true
-        const value = header[1]?.toUpperCase()
-        direction = value === 'TB' ? 'TD' : ((value as FlowDirection | undefined) ?? 'TD')
+    for (const statement of splitStatements(line)) {
+      const subgraph = /^subgraph\b\s*(.*)$/iu.exec(statement)
+      if (subgraph) {
+        const text = subgraph[1]!.trim()
+        const ref = readNodeRef(text, 0)
+        // `subgraph id [Title]`, `subgraph id`, or a title of several words.
+        const spaced = /^([\p{L}\p{N}_.-]+)\s*\[([\s\S]*)\]$/u.exec(text)
+        const id = spaced?.[1] ?? (ref && ref.end === text.length ? ref.node.id : normalizeLabel(text)) ?? ''
+        const title = spaced ? normalizeLabel(spaced[2]!) : ref && ref.end === text.length ? ref.node.label : normalizeLabel(text)
+        const group: FlowGroup = { id: id || `group-${groups.size + 1}`, title: title.replaceAll('\n', ' '), parent: open.at(-1)?.id }
+        groups.set(group.id, group)
+        open.push(group)
         continue
       }
-    }
-
-    for (const statement of splitStatements(line)) {
-      // Subgraphs are flattened: their nodes still render, which beats
-      // dropping the diagram over a grouping construct we do not draw.
-      if (/^subgraph\b/iu.test(statement) || /^end$/iu.test(statement)) {
+      if (/^end$/iu.test(statement)) {
+        open.pop()
+        continue
+      }
+      const ownDirection = /^direction\s+(TD|TB|BT|LR|RL)$/iu.exec(statement)
+      if (ownDirection) {
+        const group = open.at(-1)
+        if (group) group.direction = toDirection(ownDirection[1])
         continue
       }
       // Styling directives carry no structure worth drawing.
-      if (/^(?:style|classDef|class|linkStyle|click|direction)\b/iu.test(statement)) {
-        continue
-      }
+      if (/^(?:style|classDef|class|linkStyle|click|direction)\b/iu.test(statement)) continue
 
-      let cursor = 0
-      let previous = readNodeRef(statement, cursor)
-      if (!previous) {
-        continue
-      }
-      recordNode(previous.node)
-      cursor = previous.end
-
-      while (cursor < statement.length) {
-        const link = readLink(statement, cursor)
-        if (!link) {
-          break
+      let previous = readNodeRefs(statement, 0)
+      if (!previous) continue
+      previous.nodes.forEach(recordNode)
+      while (previous.end < statement.length) {
+        const link = readLink(statement, previous.end)
+        const target = link && readNodeRefs(statement, link.end)
+        if (!link || !target) break
+        target.nodes.forEach(recordNode)
+        for (const from of previous.nodes) {
+          for (const to of target.nodes) edges.push({ from: from.id, to: to.id, label: link.label || undefined, style: link.style, arrow: link.arrow })
         }
-        const target = readNodeRef(statement, link.end)
-        if (!target) {
-          break
-        }
-        recordNode(target.node)
-        edges.push({
-          from: previous.node.id,
-          to: target.node.id,
-          label: link.label,
-          style: link.style,
-          arrow: link.arrow,
-        })
         previous = target
-        cursor = target.end
       }
     }
   }
 
-  if (!headerSeen || nodes.size === 0) {
-    return null
+  // A link can name a group, also before it is declared.
+  for (const id of groups.keys()) nodes.delete(id)
+  if (!direction || nodes.size === 0) return null
+  const used = new Set<string>()
+  for (const { group } of nodes.values()) {
+    for (let id = group; id && !used.has(id); id = groups.get(id)?.parent) used.add(id)
   }
-
   return {
-    direction: direction ?? 'TD',
+    direction,
     nodes: [...nodes.values()],
-    edges,
+    // An empty group has nothing to frame.
+    groups: [...groups.values()].filter(({ id }) => used.has(id)),
+    edges: edges.filter(({ from, to }) => [from, to].every((id) => nodes.has(id) || used.has(id))),
   }
 }

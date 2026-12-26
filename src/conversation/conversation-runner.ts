@@ -6,6 +6,7 @@ import { type ModelStreamRunOptions, ModelStreamRunner, type SteeringText } from
 import { formatToolEvent } from '../lib/toolSummaries'
 import { DEFAULT_MODEL_CONTEXT_LENGTH, maxAgentSteps, maxDelegationDepth } from '../config'
 import { reportWarning } from '../lib/diagnostics'
+import { getTodos } from '../lib/todos'
 import { formatSavedMemories, memoryPolicyPrompt } from '../memory/memory-prompt'
 import { MemoryStore } from '../memory/memory-store'
 import { createAiToolMap, createRuntimeToolSuite, type RuntimeToolSuite } from '../tools/index'
@@ -207,7 +208,9 @@ export class ConversationRunner {
     // than trading it for the mechanical fallback.
     const compacted = result.compacted && !options.signal?.aborted
     if (compacted) {
-      await store.replaceMessages(result.messages)
+      const todos = getTodos(messages)
+      await store.replaceMessages(result.messages.map((message) =>
+        message.metadata?.compactionSummary && todos.length > 0 ? { ...message, metadata: { ...message.metadata, todos } } : message))
       store.setStatus(status)
     }
     return {

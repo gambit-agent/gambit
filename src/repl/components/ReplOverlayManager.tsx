@@ -20,6 +20,7 @@ import {
 import { ThemePickerOverlay } from '../../ui/overlays/ThemePickerOverlay'
 import { ConnectProviderOverlay } from '../../ui/overlays/ConnectProviderOverlay'
 import { ModelPickerOverlay } from '../../ui/model-picker/ModelPickerOverlay'
+import type { DiffFile } from '../../lib/diff-model'
 import { listMCPServerConfigs } from '../../lib/mcp-config'
 import type { SessionPickerState } from '../hooks/useSessionPicker'
 import { TaskDrawer } from './TaskDrawer'
@@ -43,6 +44,7 @@ export interface ReplOverlayManagerProps {
   connectPickerState: ConnectProviderState
   permissionRequest: PermissionRequestRecord | null
   permissionExplainOpen: boolean
+  permissionFiles: readonly DiffFile[]
   activePlanContent: string | null
   planScrollboxRef: RefObject<ScrollBoxRenderable | null>
   questionOpen: boolean
@@ -141,6 +143,7 @@ export function ReplOverlayManager({
   connectPickerState,
   permissionRequest,
   permissionExplainOpen,
+  permissionFiles,
   activePlanContent,
   planScrollboxRef,
   questionOpen,
@@ -260,7 +263,7 @@ export function ReplOverlayManager({
             scrollboxRef={planScrollboxRef}
           />
         ) : (
-          <PermissionOverlay request={permissionRequest} showExplanation={permissionExplainOpen} />
+          <PermissionOverlay request={permissionRequest} files={permissionFiles} showExplanation={permissionExplainOpen} />
         )
       ) : null}
 

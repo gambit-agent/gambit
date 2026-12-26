@@ -3,7 +3,9 @@ import path from 'node:path'
 import type { PasteEvent } from '@opentui/core'
 import { useCallback, useEffect, useRef, type MutableRefObject, type SetStateAction } from 'react'
 
-import { detectImageMediaType, normalizePastedImagePath } from '../image-attachments'
+import { workspaceRoot } from '../../config'
+import { detectImageMediaType, imageMediaTypeFromPath, normalizePastedImagePath } from '../image-attachments'
+import { formatPastedPath, readPastedPaths } from '../pasted-paths'
 import type { InteractiveHistory } from './history'
 import { PastedTextDraft } from './pasted-text'
 
@@ -28,6 +30,7 @@ export function usePasteDetection({
   historyRef,
   suppressNextInputRef,
   onImagePaste,
+  insertText,
   enabled = true,
 }: {
   renderer: PasteRenderer | null | undefined
@@ -35,6 +38,8 @@ export function usePasteDetection({
   historyRef: MutableRefObject<InteractiveHistory | null>
   suppressNextInputRef: MutableRefObject<boolean>
   onImagePaste?: (image: { bytes?: Uint8Array; mediaType?: string; path?: string }) => void
+  /** Inserts at the cursor. Without it, pasted text goes to the end. */
+  insertText?: (text: string) => void
   enabled?: boolean
 }) {
   const pastedTextDraftRef = useRef<PastedTextDraft | null>(null)
@@ -46,6 +51,18 @@ export function usePasteDetection({
   useEffect(() => {
     enabledRef.current = enabled
   }, [enabled])
+
+  /** Put text where the cursor is, a long one as its label. */
+  const insertPastedText = useCallback((text: string) => {
+    historyRef.current?.clearCursor()
+    const displayText = pastedTextDraftRef.current!.collapse(text)
+    if (insertText) {
+      insertText(displayText)
+      return
+    }
+    suppressNextInputRef.current = true
+    setInputValueWithRef((previous) => `${previous}${displayText}`)
+  }, [historyRef, insertText, setInputValueWithRef, suppressNextInputRef])
 
   useEffect(() => {
     const keyInput = renderer?.keyInput
@@ -86,17 +103,22 @@ export function usePasteDetection({
       }
 
       event.preventDefault()
-      historyRef.current?.clearCursor()
-      suppressNextInputRef.current = true
-      const displayText = pastedTextDraftRef.current!.collapse(cleaned)
-      setInputValueWithRef((previous) => `${previous}${displayText}`)
+      const paths = readPastedPaths(cleaned)
+      if (paths) {
+        const isImage = (filePath: string) => Boolean(onImagePaste && imageMediaTypeFromPath(filePath))
+        for (const filePath of paths.filter(isImage)) onImagePaste?.({ path: filePath })
+        const others = paths.filter((filePath) => !isImage(filePath))
+        if (others.length > 0) insertPastedText(`${others.map((filePath) => formatPastedPath(filePath, workspaceRoot)).join(' ')} `)
+        return
+      }
+      insertPastedText(cleaned)
     }
 
     keyInput.on('paste', handlePaste)
     return () => {
       keyInput.off('paste', handlePaste)
     }
-  }, [historyRef, onImagePaste, renderer, setInputValueWithRef, suppressNextInputRef])
+  }, [insertPastedText, onImagePaste, renderer])
 
   /**
    * Collapses a paste that arrived as a plain content change rather than a
@@ -157,7 +179,14 @@ export function usePasteDetection({
     pastedTextDraftRef.current!.reset()
   }, [])
 
+  const listPastedTexts = useCallback(
+    (displayValue: string) => pastedTextDraftRef.current!.list(displayValue),
+    [],
+  )
+
   return {
+    insertPastedText,
+    listPastedTexts,
     compactInferredPaste,
     materializePastedText,
     collapsePastedText,

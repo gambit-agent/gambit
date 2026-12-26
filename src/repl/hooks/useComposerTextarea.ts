@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, type RefObject } from 'react'
-import type { TextareaRenderable } from '@opentui/core'
+import { SyntaxStyle, type TextareaRenderable } from '@opentui/core'
+import { useRenderer } from '@opentui/react'
 
 import { theme } from '../../ui/theme'
+import { getCursorIndex, setTextAndCursor } from '../composer-cursor'
 
 /**
  * Where the cursor lands after `onInput` rewrote what the user typed — the
@@ -40,10 +42,13 @@ export function shouldApplyExternalValue(
   return plainText !== inputValue
 }
 
+const CHIP_STYLE = 'chip'
+
 export function useComposerTextarea({
   inputValue,
   textareaRef,
   activeThemeId,
+  chips,
   enabled,
   onInput,
   onSubmit,
@@ -51,6 +56,11 @@ export function useComposerTextarea({
   inputValue: string
   textareaRef: RefObject<TextareaRenderable | null>
   activeThemeId: string
+  /**
+   * Labels standing for something attached. They are highlighted, the cursor
+   * passes them in one step, and Backspace removes them whole.
+   */
+  chips: readonly string[]
   enabled: boolean
   /** Returns the value actually stored, which may collapse what was typed. */
   onInput: (value: string) => string
@@ -67,9 +77,31 @@ export function useComposerTextarea({
       return
     }
     lastTextareaValueRef.current = inputValue
-    textarea.setText(inputValue)
-    textarea.cursorOffset = inputValue.length
+    setTextAndCursor(textarea, inputValue)
   }, [inputValue, textareaRef])
+
+  const renderer = useRenderer()
+  const chipStyleRef = useRef<{ style: SyntaxStyle; themeId: string } | null>(null)
+  // After the text above is in place, which removes the marks with the old text.
+  useEffect(() => {
+    const textarea = textareaRef.current
+    if (!textarea || (chips.length === 0 && !chipStyleRef.current)) return
+    if (chipStyleRef.current?.themeId !== activeThemeId) {
+      const style = SyntaxStyle.create(renderer.nativeScene)
+      style.registerStyle(CHIP_STYLE, { fg: theme.selectedFg, bg: theme.codeInlineBg })
+      textarea.syntaxStyle = style
+      chipStyleRef.current?.style.destroy()
+      chipStyleRef.current = { style, themeId: activeThemeId }
+    }
+    const styleId = chipStyleRef.current.style.getStyleId(CHIP_STYLE) ?? undefined
+    textarea.extmarks.clear()
+    for (const chip of chips) {
+      const start = inputValue.indexOf(chip)
+      if (start === -1 || textarea.plainText !== inputValue) continue
+      const toCell = (index: number) => textarea.editBuffer.stringIndexToCellOffset(index)
+      textarea.extmarks.create({ start: toCell(start), end: toCell(start + chip.length), virtual: true, styleId })
+    }
+  }, [activeThemeId, chips, inputValue, renderer, textareaRef])
 
   useEffect(() => {
     const textarea = textareaRef.current
@@ -91,12 +123,11 @@ export function useComposerTextarea({
       return
     }
     const value = textarea.plainText
-    const cursorOffset = textarea.cursorOffset
+    const cursorOffset = getCursorIndex(textarea, value)
     const displayValue = onInput(value)
     lastTextareaValueRef.current = displayValue
     if (displayValue !== value) {
-      textarea.setText(displayValue)
-      textarea.cursorOffset = resolveRewrittenCursorOffset(cursorOffset, value, displayValue)
+      setTextAndCursor(textarea, displayValue, resolveRewrittenCursorOffset(cursorOffset, value, displayValue))
     }
   }, [enabled, onInput, textareaRef])
 

@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test'
 
-import { detectDiagramKind, isMermaidLanguage, renderMermaid } from './index'
+import { detectDiagramKind, isMermaidLanguage, renderMermaid as renderSpans, toPlainText } from './index'
+
+const renderMermaid = (source: string, maxWidth: number) => {
+  const lines = renderSpans(source, maxWidth)
+  return lines && toPlainText(lines)
+}
 
 const FLOWCHART = `flowchart LR
   A[Composer] --> B{Run active?}
@@ -79,13 +84,13 @@ test('a diagram is scaled down to fit before it is given up on', () => {
 })
 
 test('a diagram that cannot be scaled to fit returns null for source fallback', () => {
-  expect(renderMermaid(FLOWCHART, 20)).toBeNull()
+  expect(renderMermaid(FLOWCHART, 14)).toBeNull()
   expect(renderMermaid(SEQUENCE, 8)).toBeNull()
   expect(renderMermaid(FLOWCHART, 0)).toBeNull()
 })
 
 test('rendered output never exceeds the width it was given', () => {
-  for (const maxWidth of [30, 40, 60, 80, 120]) {
+  for (const maxWidth of [20, 30, 40, 60, 80, 120]) {
     for (const source of [FLOWCHART, SEQUENCE]) {
       const lines = renderMermaid(source, maxWidth)
       if (lines) {

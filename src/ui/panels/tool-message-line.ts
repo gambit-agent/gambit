@@ -1,5 +1,6 @@
 import type { ConversationMessage } from '../../conversation/conversation-types'
-import { inferFiletype } from '../../lib/change-diff'
+import { createUnifiedDiff } from '../../lib/change-diff'
+import { type DiffFile, parseUnifiedDiff } from '../../lib/diff-model'
 import { summarizeToolEvent } from '../../lib/toolSummaries'
 import { canonicalToolId, isFileMutationTool } from '../../tools/tool-aliases'
 
@@ -9,51 +10,16 @@ export const toolMessageRunningFrames = ['-', '\\', '|', '/'] as const
 /** Interval (ms) between spinner frame updates. */
 export const toolMessageRunningIntervalMs = 120
 
-type ToolMessageLineKind = 'normal' | 'context' | 'added' | 'removed'
-
-interface DiffPreviewRow {
-  lineNumber: number
-  kind: Extract<ToolMessageLineKind, 'context' | 'added' | 'removed'>
-  content: string
-}
-
-interface DiffFilePreview {
-  path: string
-  additions: number
-  removals: number
-  rows: DiffPreviewRow[]
-}
-
-export type DiffPreviewTokenKind = 'string' | 'comment' | 'number'
-
-export interface DiffPreviewSegment {
-  text: string
-  /**
-   * Syntax token kind for a code span. Absent means the span inherits the
-   * line's diff color (prefix/marker tint or plain diff fg). The renderer
-   * maps this to a theme foreground at render time so theme switches apply
-   * without rebuilding the presentation model.
-   */
-  tokenKind?: DiffPreviewTokenKind
-}
-
 export interface ToolMessagePresentationLine {
   text: string
-  kind: ToolMessageLineKind
-  /**
-   * Optional structured rendering of `text`: prefix (line number + marker)
-   * stays in diff fg while code spans carry per-token syntax colors.
-   * `text` remains the plain-text fallback for grouping, tests, clipboard.
-   */
-  segments?: DiffPreviewSegment[]
-  /** OpenTUI filetype used to tokenize this row, if any. */
-  filetype?: string
 }
 
 export interface ToolMessagePresentation {
   indicator: string | null
   heading: string
   detailLines: ToolMessagePresentationLine[]
+  /** What a finished edit changed. */
+  files?: DiffFile[]
 }
 
 function formatToolStatus(value?: 'started' | 'completed' | 'failed' | 'cancelled'): string | null {
@@ -103,268 +69,41 @@ export function parseEmbeddedDiff(value: unknown): { message: string; diff: stri
   return { message: match[1] ?? '', diff: match[2] ?? '' }
 }
 
-function normalizeDiffPath(value: string): string | null {
-  const trimmed = value.trim()
-  if (!trimmed || trimmed === '/dev/null') {
-    return null
-  }
-  return trimmed.replace(/^[ab]\//, '').replace(/\\/g, '/')
+const fileCache = new WeakMap<ConversationMessage, DiffFile[]>()
+
+/** The changes a finished edit made. Empty for everything else. */
+export function getChangedFiles(message: ConversationMessage): DiffFile[] {
+  const cached = fileCache.get(message)
+  if (cached) return cached
+  const files = parseChangedFiles(message)
+  fileCache.set(message, files)
+  return files
 }
 
-function parseHunkHeader(line: string): { oldLine: number; newLine: number } | null {
-  const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/)
-  if (!match) {
-    return null
+function parseChangedFiles({ metadata }: ConversationMessage): DiffFile[] {
+  const { toolName, toolResult, toolStatus } = metadata ?? {}
+  if (!toolName || !isFileMutationTool(toolName) || (toolStatus && toolStatus !== 'completed')) return []
+  const args = asRecord(metadata?.toolArgs)
+  const path = formatPath(args?.path)
+  if (canonicalToolId(toolName) === 'patchFile') {
+    return typeof args?.patch === 'string' ? parseUnifiedDiff(args.patch, path ?? undefined) : []
   }
-
-  return {
-    oldLine: Number.parseInt(match[1] ?? '1', 10),
-    newLine: Number.parseInt(match[2] ?? '1', 10),
+  // The result does not repeat the content of a new file.
+  if (path && typeof args?.content === 'string' && typeof toolResult === 'string' && /^Wrote \d+ bytes to new file /.test(toolResult)) {
+    return parseUnifiedDiff(createUnifiedDiff({ oldPath: null, newPath: path, oldText: '', newText: args.content }), path)
   }
+  const result = asRecord(toolResult)
+  const diff = parseEmbeddedDiff(toolResult)?.diff ?? (typeof result?.diff === 'string' ? result.diff : null)
+  return diff ? parseUnifiedDiff(diff, path ?? undefined) : []
 }
 
-function parseDiffPreviewFiles(diff: string, fallbackPath: string | null): DiffFilePreview[] {
-  const files: DiffFilePreview[] = []
-  let current: DiffFilePreview | null = null
-  let oldLine: number | null = null
-  let newLine: number | null = null
-
-  const ensureCurrent = () => {
-    if (!current) {
-      current = { path: fallbackPath ?? 'file', additions: 0, removals: 0, rows: [] }
-      files.push(current)
-    }
-    return current
-  }
-
-  for (const line of diff.split(/\r?\n/)) {
-    const gitHeader = line.match(/^diff --git\s+a\/(.+?)\s+b\/(.+)$/)
-    if (gitHeader) {
-      current = {
-        path: normalizeDiffPath(gitHeader[2] ?? '') ?? normalizeDiffPath(gitHeader[1] ?? '') ?? fallbackPath ?? 'file',
-        additions: 0,
-        removals: 0,
-        rows: [],
-      }
-      files.push(current)
-      oldLine = null
-      newLine = null
-      continue
-    }
-
-    if (line.startsWith('+++ ')) {
-      const parsedPath = normalizeDiffPath(line.slice(4))
-      if (parsedPath) {
-        ensureCurrent().path = parsedPath
-      }
-      continue
-    }
-
-    const hunk = parseHunkHeader(line)
-    if (hunk) {
-      ensureCurrent()
-      oldLine = hunk.oldLine
-      newLine = hunk.newLine
-      continue
-    }
-
-    if (!current || oldLine === null || newLine === null || line.startsWith('\\')) {
-      continue
-    }
-
-    if (line.startsWith('+')) {
-      current.additions += 1
-      current.rows.push({ lineNumber: newLine, kind: 'added', content: line.slice(1) })
-      newLine += 1
-      continue
-    }
-
-    if (line.startsWith('-')) {
-      current.removals += 1
-      current.rows.push({ lineNumber: oldLine, kind: 'removed', content: line.slice(1) })
-      oldLine += 1
-      continue
-    }
-
-    if (line.startsWith(' ')) {
-      current.rows.push({ lineNumber: newLine, kind: 'context', content: line.slice(1) })
-      oldLine += 1
-      newLine += 1
-    }
-  }
-
-  return files.filter((file) => file.additions > 0 || file.removals > 0)
-}
-
-function selectPreviewRows(rows: readonly DiffPreviewRow[]): DiffPreviewRow[] {
-  const firstChangeIndex = rows.findIndex((row) => row.kind !== 'context')
-  if (firstChangeIndex < 0) {
-    return []
-  }
-
-  let lastChangeIndex = firstChangeIndex
-  while (lastChangeIndex + 1 < rows.length && rows[lastChangeIndex + 1]?.kind !== 'context') {
-    lastChangeIndex += 1
-  }
-
-  const start = Math.max(0, firstChangeIndex - 1)
-  const end = Math.min(rows.length, lastChangeIndex + 2)
-  return rows.slice(start, end)
-}
-
-/**
- * Lightweight token splitting for the compact preview. This is intentionally
- * regex-based rather than tree-sitter: preview rows are single lines rendered
- * as plain <text> spans, so full async highlighting would be overkill. The
- * renderer splits each row's code content into string/comment/number runs and
- * leaves the rest to the diff fg — an approximation of the full <diff>
- * tree-sitter tint, not a replacement for it.
- */
-interface PreviewToken {
-  text: string
-  kind: DiffPreviewTokenKind | 'plain'
-}
-
-/**
- * Comment syntax is not universal, so the rule is chosen per filetype rather
- * than unioned. One pattern carrying both `//` and `#` greys out CSS hex
- * colours and JS `#private` fields as comments, and greys the tail of any
- * shell line containing a `https://` URL.
- */
-const SLASH_COMMENT_TOKEN_PATTERN =
-  /('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\\n]|\\.)*`|\/\/[^\n]*|\/\*[\s\S]*?\*\/|\b\d[\d_]*(?:\.\d+)?\b)/g
-
-const HASH_COMMENT_TOKEN_PATTERN =
-  /('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\\n]|\\.)*`|#[^\n]*|\b\d[\d_]*(?:\.\d+)?\b)/g
-
-/** Filetypes whose line comments start with `#` instead of `//`. */
-const HASH_COMMENT_FILETYPES = new Set(['bash', 'python', 'yaml', 'toml'])
-
-export function splitPreviewCodeTokens(content: string, filetype?: string): PreviewToken[] {
-  const previewTokenPattern =
-    filetype && HASH_COMMENT_FILETYPES.has(filetype)
-      ? HASH_COMMENT_TOKEN_PATTERN
-      : SLASH_COMMENT_TOKEN_PATTERN
-  const tokens: PreviewToken[] = []
-  let cursor = 0
-  previewTokenPattern.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = previewTokenPattern.exec(content)) !== null) {
-    const start = match.index
-    if (start > cursor) {
-      tokens.push({ text: content.slice(cursor, start), kind: 'plain' })
-    }
-    const text = match[0] ?? ''
-    const kind: PreviewToken['kind'] =
-      text.startsWith('//') || text.startsWith('#') || text.startsWith('/*')
-        ? 'comment'
-        : /^['"`]/.test(text)
-          ? 'string'
-          : /^\d/.test(text)
-            ? 'number'
-            : 'plain'
-    tokens.push({ text, kind })
-    cursor = start + text.length
-  }
-  if (cursor < content.length) {
-    tokens.push({ text: content.slice(cursor), kind: 'plain' })
-  }
-  return tokens.filter((token) => token.text.length > 0)
-}
-
-/** Map a preview token kind to a theme foreground, mirroring code-block tints. */
-export function previewTokenFg(
-  kind: DiffPreviewTokenKind | 'plain',
-  resolvedTheme: { codeBlockAccent: string; codeBlockFg: string; statusFg: string },
-): string | undefined {
-  switch (kind) {
-    case 'string':
-      return resolvedTheme.codeBlockAccent
-    case 'comment':
-      return resolvedTheme.statusFg
-    case 'number':
-      return resolvedTheme.codeBlockFg
-    default:
-      return undefined
-  }
-}
-
-function buildLineSegments(prefix: string, content: string, filetype: string | undefined): DiffPreviewSegment[] {
-  const segments: DiffPreviewSegment[] = [{ text: prefix }]
-  if (!filetype) {
-    if (content.length > 0) {
-      segments.push({ text: content })
-    }
-    return segments
-  }
-  for (const token of splitPreviewCodeTokens(content, filetype)) {
-    segments.push(
-      token.kind === 'plain' ? { text: token.text } : { text: token.text, tokenKind: token.kind },
-    )
-  }
-  return segments
-}
-
-function formatDiffRows(
-  rows: readonly DiffPreviewRow[],
-  filetype: string | undefined,
-): ToolMessagePresentationLine[] {
-  if (rows.length === 0) {
-    return []
-  }
-
-  const lineNumberWidth = Math.max(2, ...rows.map((row) => String(row.lineNumber).length))
-  return rows.map((row) => {
-    const marker = row.kind === 'added' ? '+' : row.kind === 'removed' ? '-' : ' '
-    const prefix = `    ${String(row.lineNumber).padStart(lineNumberWidth, ' ')} ${marker}`
-    return {
-      kind: row.kind,
-      text: `${prefix}${row.content}`,
-      segments: buildLineSegments(prefix, row.content, filetype),
-      ...(filetype ? { filetype } : {}),
-    }
-  })
-}
-
-function extractChangePreview(message: ConversationMessage): {
-  heading: string
-  lines: ToolMessagePresentationLine[]
-} | null {
-  const toolName = message.metadata?.toolName
-  if (!toolName || !isFileMutationTool(toolName)) {
-    return null
-  }
-
-  const args = asRecord(message.metadata?.toolArgs)
-  const result = asRecord(message.metadata?.toolResult)
-  const embeddedDiff = parseEmbeddedDiff(message.metadata?.toolResult)
-  const fallbackPath = formatPath(args?.path)
-  const diff =
-    toolName === 'patchFile' && typeof args?.patch === 'string'
-      ? args.patch
-      : embeddedDiff?.diff ?? (typeof result?.diff === 'string' ? result.diff : null)
-
-  if (!diff?.trim()) {
-    return null
-  }
-
-  const files = parseDiffPreviewFiles(diff, fallbackPath)
+/** Sum of the changes, for a heading. */
+function describeChangedFiles(files: readonly DiffFile[]): string {
   const additions = files.reduce((total, file) => total + file.additions, 0)
   const removals = files.reduce((total, file) => total + file.removals, 0)
-  const firstFile = files[0]
-
-  if (!firstFile) {
-    return null
-  }
-
-  const target = files.length === 1 ? firstFile.path : `${files.length} files`
-  const previewRows = selectPreviewRows(firstFile.rows)
-  const filetype = inferFiletype(firstFile.path)
-
-  return {
-    heading: `Edited ${target} (+${additions} -${removals})`,
-    lines: formatDiffRows(previewRows, filetype),
-  }
+  const [first] = files
+  const verb = files.length > 1 || !first ? 'Edited' : { added: 'Created', deleted: 'Deleted', renamed: 'Renamed', modified: 'Edited' }[first.status]
+  return `${verb} ${files.length === 1 ? first!.path : `${files.length} files`} (+${additions} -${removals})`
 }
 
 function getToolActionVerb(toolName: string): string {
@@ -483,7 +222,7 @@ function withPreamble(
   }
   return {
     ...presentation,
-    detailLines: [{ text: `  └ ${text}`, kind: 'normal' }, ...presentation.detailLines],
+    detailLines: [{ text: `  └ ${text}` }, ...presentation.detailLines],
   }
 }
 
@@ -497,16 +236,9 @@ export function formatToolMessagePresentation(
   const args = asRecord(message.metadata?.toolArgs)
 
   if (toolStatus === 'done') {
-    const changePreview = extractChangePreview(message)
-    if (changePreview) {
-      return withPreamble(
-        {
-          indicator: null,
-          heading: changePreview.heading,
-          detailLines: changePreview.lines,
-        },
-        preamble,
-      )
+    const files = getChangedFiles(message)
+    if (files.length > 0) {
+      return withPreamble({ indicator: null, heading: describeChangedFiles(files), detailLines: [], files }, preamble)
     }
   }
 
@@ -527,7 +259,7 @@ export function formatToolMessagePresentation(
       {
         indicator: toolStatus === 'running' ? getRunningIndicator(animationFrame) : null,
         heading: summary.headline,
-        detailLines: skillDirectory ? [{ text: `  └ ${skillDirectory}`, kind: 'normal' }] : [],
+        detailLines: skillDirectory ? [{ text: `  └ ${skillDirectory}` }] : [],
       },
       preamble,
     )
@@ -538,7 +270,7 @@ export function formatToolMessagePresentation(
       {
         indicator: null,
         heading: summary.detail ? `${summary.headline} ${summary.detail}` : summary.headline,
-        detailLines: summary.note ? [{ text: `  └ ${summary.note}`, kind: 'normal' }] : [],
+        detailLines: summary.note ? [{ text: `  └ ${summary.note}` }] : [],
       },
       preamble,
     )
@@ -551,7 +283,7 @@ export function formatToolMessagePresentation(
       {
         indicator: null,
         heading: `${action === 'Explored' ? 'Explored' : `${action} ${detail}`} (cancelled)`,
-        detailLines: exploredDetail ? [{ text: `  └ ${exploredDetail}`, kind: 'normal' }] : [],
+        detailLines: exploredDetail ? [{ text: `  └ ${exploredDetail}` }] : [],
       },
       preamble,
     )
@@ -561,7 +293,7 @@ export function formatToolMessagePresentation(
     {
       indicator: toolStatus === 'running' ? getRunningIndicator(animationFrame) : null,
       heading: action === 'Explored' ? 'Explored' : `${action} ${detail}`,
-      detailLines: exploredDetail ? [{ text: `  └ ${exploredDetail}`, kind: 'normal' }] : [],
+      detailLines: exploredDetail ? [{ text: `  └ ${exploredDetail}` }] : [],
     },
     preamble,
   )

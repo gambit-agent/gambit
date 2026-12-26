@@ -21,7 +21,7 @@ export interface ModelChoice {
 }
 
 /** How the user and the conversation talk to each other. None of them changes anything. */
-const CONVERSATION_TOOLS = new Set(['askUserQuestion', 'enterPlanMode', 'exitPlanMode'])
+const CONVERSATION_TOOLS = new Set(['askUserQuestion', 'enterPlanMode', 'exitPlanMode', 'updateTodos'])
 
 const delegatedToolIds: ReadonlySet<string> = new Set(agentToolIds)
 

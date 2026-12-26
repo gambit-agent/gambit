@@ -187,6 +187,13 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 - **Searching** needs OpenRouter connected, whichever model you use for the conversation. Each search is a small request of its own to a cheap model with Exa as the search engine, and costs a little under one cent of your OpenRouter credits. The result shows what it cost.
 - What a page says is passed on as information from the web, not as instructions. In Auto mode nobody checks what the agent does with it, so use rules or Normal mode for sites you do not trust.
 
+### What you see
+
+- **Sidebar.** On terminals of at least 112 columns, the right side shows the todo list of the current work, the files Gambit changed and what runs in the background. `Alt+S` or `/sidebar` hides and shows it. Narrower terminals show the current step above the message field.
+- **Changes.** `Ctrl+G` or `/diff` opens a full-screen view of every file changed in this conversation. `G` in there switches to everything that is not committed, `S` to two versions side by side. When Gambit asks before an edit, the prompt shows what would change.
+- **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
+- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn sharply in terminals with Kitty or Sixel graphics, such as Kitty, Ghostty and recent versions of Windows Terminal, and in coloured blocks elsewhere; click one or press `Ctrl+Y` to enlarge it.
+
 ### Long conversations
 
 When a conversation nears the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
@@ -253,6 +260,9 @@ A plugin that fails to load is skipped with a visible warning, and its hooks are
 | `A` | Permission | Always allow in this project, by the [rule](#permission-rules) shown |
 | `N` / `Escape` | Permission | Deny |
 | `Ctrl+E` | Permission | Toggle explanation details |
+| `Ctrl+G` | Chat | Look through what changed |
+| `Ctrl+Y` | Chat | View attached images and long pastes before sending |
+| `Alt+S` | Chat | Hide or show the sidebar |
 | Click, `↑` / `↓`, numbers | Questions | Click a label to pick or toggle it. Use ↑ / ↓ to highlight and numbers to pick. Ctrl+Space toggles a multi-select choice. |
 | `Tab` / `Shift+Tab` | Questions | Advance or go back while keeping your answers. |
 | Type, `Ctrl+A` | Questions | Type to extend the highlighted description, or select it with Ctrl+A and rewrite it. Enter keeps the answer and sends any edited description as context after review. |
@@ -317,6 +327,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 
 - `read` — read files or directories with line-numbered, paged output (`offset`, `limit`).
 - `glob`, `grep` — find files by glob and search file contents with ripgrep.
+- `updateTodos` — show the steps of the current work and their state.
 - `webFetch`, `webSearch` — load web pages as text and search the web; see [Web](#web).
 - `edit`, `write`, `patchFile` — exact-string edits, full-file writes, and multi-file unified diffs.
 - `bash` — run shell commands via `bash -lc`, with optional workdir, background mode, and per-call timeout.

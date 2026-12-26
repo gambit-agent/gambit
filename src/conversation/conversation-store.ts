@@ -75,6 +75,7 @@ function serializeMessageForTranscript(message: ConversationMessage): Conversati
         reasoningText: metadata.reasoningText,
         memoryContext: metadata.memoryContext,
         compactionSummary: metadata.compactionSummary,
+        todos: metadata.todos,
         attachments: metadata.attachments,
         steering: metadata.steering,
         turnContext: metadata.turnContext,

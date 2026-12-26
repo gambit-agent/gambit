@@ -1,6 +1,12 @@
 export const LARGE_PASTE_MIN_LINES = 10
 export const LARGE_PASTE_MIN_CHARACTERS = 1_000
 
+export interface PastedText {
+  /** What stands for it in the composer. */
+  label: string
+  text: string
+}
+
 export interface PastedTextStats {
   characterCount: number
   lineCount: number
@@ -64,6 +70,15 @@ export class PastedTextDraft {
     // another label must be left alone rather than expanded again.
     const labels = [...this.entries.keys()].map(escapeRegExp).join('|')
     return displayValue.replace(new RegExp(labels, 'g'), (label) => this.entries.get(label) ?? label)
+  }
+
+  /** The pastes behind the labels in the composer, in their order there. */
+  list(displayValue: string): PastedText[] {
+    return [...this.entries]
+      .map(([label, text]) => ({ label, text, position: displayValue.indexOf(label) }))
+      .filter(({ position }) => position !== -1)
+      .sort((left, right) => left.position - right.position)
+      .map(({ label, text }) => ({ label, text }))
   }
 
   /** Drops entries whose label no longer appears verbatim in the composer. */

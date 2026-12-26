@@ -25,6 +25,7 @@ import { useFollowUpQueue } from "./follow-up-queue"
 import { isSteerable } from "../../conversation/steering"
 import type { InteractiveHistory } from "./history"
 import { usePasteDetection } from "./paste-detection"
+import type { PastedText } from "./pasted-text"
 import { InteractiveSession, type PermissionMode } from "./session"
 import { matchShortcut } from "./shortcuts"
 import { useExitShortcuts } from "./useExitShortcuts"
@@ -77,6 +78,8 @@ export interface UseInteractiveControllerOptions {
   attachments?: ImageAttachment[]
   setAttachments?: Dispatch<SetStateAction<ImageAttachment[]>>
   onImagePaste?: (image: { bytes?: Uint8Array; mediaType?: string; path?: string }) => void
+  /** Inserts at the cursor of the composer. Without it, pasted text goes to the end. */
+  insertText?: (text: string) => void
   /** Marks the moment before a message is sent. */
   createRewindPoint?: () => RewindPoint
   isRunning: boolean
@@ -120,6 +123,10 @@ export interface UseInteractiveControllerResult {
   handleSubmit: (value: string, options?: HandleSubmitOptions) => Promise<SubmitOutcome>
   handleInput: (value: string) => string
   exitHistorySearch: () => void
+  /** Long pastes the composer shows as labels. */
+  pastedTexts: PastedText[]
+  /** Put a long paste into the composer as text, to edit it. */
+  expandPastedText: (label: string) => void
   drainFollowUp: () => QueuedPrompt | undefined
   submitFollowUp: (prompt: QueuedPrompt, options?: HandleSubmitOptions) => Promise<SubmitOutcome>
   /**
@@ -144,6 +151,7 @@ export function useInteractiveController({
   attachments = [],
   setAttachments,
   onImagePaste,
+  insertText,
   createRewindPoint,
   isRunning,
   permissionMode: externalPermissionMode,
@@ -222,6 +230,8 @@ export function useInteractiveController({
   )
 
   const {
+    insertPastedText,
+    listPastedTexts,
     compactInferredPaste,
     materializePastedText,
     collapsePastedText,
@@ -233,6 +243,7 @@ export function useInteractiveController({
     historyRef,
     suppressNextInputRef,
     onImagePaste,
+    insertText,
     enabled: keyboardEnabled,
   })
 
@@ -620,12 +631,7 @@ export function useInteractiveController({
             // and this never fires. Where it does reach us, a text clipboard
             // still has to paste rather than do nothing.
             const text = await readClipboardText()
-            if (text) {
-              historyRef.current?.clearCursor()
-              suppressNextInputRef.current = true
-              const displayText = collapsePastedText(text)
-              setInputValueWithRef((previous) => `${previous}${displayText}`)
-            }
+            if (text) insertPastedText(text)
           })()
           return match.preventDefault ?? false
         }
@@ -697,6 +703,7 @@ export function useInteractiveController({
       getFollowUpQueueSize,
       handleHistoryNavigation,
       historySearch,
+      insertPastedText,
       handleAbortRun,
       handleExitSession,
       historyNavigationEnabled,
@@ -731,6 +738,14 @@ export function useInteractiveController({
     }
   }, [isRunning])
 
+  const pastedTexts = useMemo(() => listPastedTexts(inputValue), [inputValue, listPastedTexts])
+  const expandPastedText = useCallback((label: string) => {
+    const pasted = listPastedTexts(inputValueRef.current).find((entry) => entry.label === label)
+    if (!pasted) return
+    suppressNextInputRef.current = true
+    setInputValueWithRef((previous) => previous.replace(label, () => pasted.text))
+  }, [listPastedTexts, setInputValueWithRef])
+
   const isRunActive = useCallback(() => sessionRef.current.isRunActive, [])
   const submitFollowUp = useCallback(
     (prompt: QueuedPrompt, options?: HandleSubmitOptions) => handleSubmit(prompt.value, {
@@ -760,7 +775,9 @@ export function useInteractiveController({
       drainSteerable,
       continueConversation,
       isRunActive,
+      pastedTexts,
+      expandPastedText,
     }),
-    [continueConversation, drainFollowUp, drainSteerable, exitHistorySearch, exitPending, followUpQueue, handleInput, handleSubmit, historySearch, isRunActive, permissionMode, submitFollowUp, thinkingEnabled],
+    [continueConversation, drainFollowUp, drainSteerable, exitHistorySearch, exitPending, expandPastedText, followUpQueue, handleInput, handleSubmit, historySearch, isRunActive, pastedTexts, permissionMode, submitFollowUp, thinkingEnabled],
   )
 }

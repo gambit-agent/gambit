@@ -56,6 +56,8 @@ async function mountSubmit(options: { modelId?: string | null; status?: 'idle' |
       setMcpOverlayOpen: () => {},
       openThemesPicker: () => {},
       openConnectPicker: () => {},
+      openChanges: () => void opened.push('changes'),
+      toggleSidebar: () => void opened.push('sidebar'),
     })
     return <text>submit harness</text>
   }

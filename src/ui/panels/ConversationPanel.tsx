@@ -2,20 +2,20 @@ import { MouseButton, TextAttributes, type ScrollBoxRenderable } from '@opentui/
 import { memo, useEffect, useMemo, useState, type RefObject } from 'react'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
-import { inferFiletype } from '../../lib/change-diff'
-import { isRecord } from '../../session/jsonl'
 import { Markdown } from '../Markdown'
 import { getRolePresentation, layout, theme } from '../theme'
+import { isTodoUpdate, parseTodos } from '../../lib/todos'
+import type { ImageAttachment } from '../../lib/image-attachments'
+import { DiffPreview } from '../components/DiffView'
 import { HoverClipboardBox } from '../components/HoverClipboardBox'
+import { describeImage, ImagePreview } from '../components/ImagePreview'
+import { TodoList } from './TodoList'
 import {
   formatToolMessagePresentation,
-  parseEmbeddedDiff,
-  previewTokenFg,
+  getChangedFiles,
   toolMessageRunningFrames,
   toolMessageRunningIntervalMs,
   type ToolMessagePresentation,
-  type ToolMessagePresentationLine,
-  type DiffPreviewSegment,
 } from './tool-message-line'
 import { formatActivitySummary, formatToolTranscript, shellExitCode } from './tool-transcript'
 
@@ -53,19 +53,80 @@ export interface ConversationPanelProps {
   transcriptMode?: boolean
   showThinking?: boolean
   onClipboardError?: (error: Error) => void
+  /** Show images of a message in full size. */
+  onOpenImages?: (images: readonly ImageAttachment[], index: number) => void
 }
 
-const timestampFormatter = new Intl.DateTimeFormat(undefined, {
-  year: 'numeric',
-  month: 'short',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-})
+const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+const dayFormatter = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
 
-function formatTimestamp(value: string): string {
-  return timestampFormatter.format(new Date(value))
+export function formatTimestamp(value: string, now = new Date()): string {
+  const date = new Date(value)
+  const time = timeFormatter.format(date)
+  return date.toDateString() === now.toDateString() ? time : `${dayFormatter.format(date)}, ${time}`
+}
+
+/** Longer messages of the user are folded, so that a pasted log does not fill the screen. */
+const FOLD_ABOVE_LINES = 14
+const FOLD_ABOVE_CHARS = 1_600
+const FOLDED_LINES = 8
+
+/** The start of a long message, and how much of it is left out. */
+export function foldMessage(content: string): { shown: string; hiddenLines: number } | null {
+  const lines = content.split('\n')
+  if (lines.length <= FOLD_ABOVE_LINES && content.length <= FOLD_ABOVE_CHARS) return null
+  const shown = lines.slice(0, FOLDED_LINES).join('\n').slice(0, FOLD_ABOVE_CHARS / 2)
+  return { shown, hiddenLines: Math.max(1, lines.length - shown.split('\n').length) }
+}
+
+/** Files a message mentioned are sent as part of it, but only their names are worth showing. */
+export function splitAttachedFiles(content: string): { text: string; files: string[] } {
+  const start = content.lastIndexOf('\n\nFile context from @ mentions:\n\n<file_context>\n')
+  if (start === -1) return { text: content, files: [] }
+  return { text: content.slice(0, start), files: [...content.slice(start).matchAll(/^<file path="([^"]+)">$/gm)].map(([, name]) => name!) }
+}
+
+function UserText({ content: message, transcriptMode }: { content: string; transcriptMode: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const { text: content, files } = useMemo(() => (transcriptMode ? { text: message, files: [] } : splitAttachedFiles(message)), [message, transcriptMode])
+  const folded = useMemo(() => (transcriptMode ? null : foldMessage(content)), [content, transcriptMode])
+  // Shown as typed: a log or code would be mangled when read as Markdown.
+  return (
+    <box flexDirection="column">
+      <text selectable fg={theme.userFg} content={folded && !expanded ? folded.shown : content} />
+      {folded ? (
+        <box
+          onMouseDown={(event) => {
+            if (event.button !== MouseButton.LEFT) return
+            event.preventDefault()
+            setExpanded((current) => !current)
+          }}
+        >
+          <text selectable={false} fg={theme.mutedFg} content={expanded ? '▴ show less' : `▾ ${folded.hiddenLines} more line${folded.hiddenLines === 1 ? '' : 's'}`} />
+        </box>
+      ) : null}
+      {files.length > 0 ? <text fg={theme.mutedFg} content={`+ ${files.join(', ')}`} /> : null}
+    </box>
+  )
+}
+
+const IMAGE_WIDTH = 44
+const IMAGE_HEIGHT = 11
+
+function MessageImages({ images, onOpen }: { images: readonly ImageAttachment[]; onOpen?: ConversationPanelProps['onOpenImages'] }) {
+  return (
+    <box flexDirection="row" flexWrap="wrap" gap={2} marginTop={1}>
+      {images.map((image, index) => (
+        <box key={image.id} flexDirection="column">
+          <ImagePreview image={image} maxWidth={IMAGE_WIDTH} maxHeight={IMAGE_HEIGHT} onPress={onOpen && (() => onOpen(images, index))} />
+          <text wrapMode="none">
+            <span fg={theme.headerAccent}>{image.marker ?? image.name}</span>
+            <span fg={theme.mutedFg}>{` ${describeImage(image)}${onOpen ? ' · click to enlarge' : ''}`}</span>
+          </text>
+        </box>
+      ))}
+    </box>
+  )
 }
 
 export interface ParsedAssistantReasoning {
@@ -111,46 +172,10 @@ export function shouldRenderMessageTimestamp(message: ConversationMessage, reaso
   return message.role !== 'user' && reasoning === null
 }
 
-function getToolDiff(message: ConversationMessage): { diff: string; filetype?: string } | null {
-  const toolName = message.metadata?.toolName
-  const args = isRecord(message.metadata?.toolArgs) ? message.metadata.toolArgs : null
-  const result = isRecord(message.metadata?.toolResult) ? message.metadata.toolResult : null
-  const embeddedDiff = parseEmbeddedDiff(message.metadata?.toolResult)
-  const diff =
-    toolName === 'patchFile' && typeof args?.patch === 'string'
-      ? args.patch
-      : embeddedDiff?.diff ?? (typeof result?.diff === 'string' ? result.diff : null)
-
-  if (!diff?.trim()) {
-    return null
-  }
-
-  const path = typeof args?.path === 'string' ? args.path : undefined
-  return { diff, filetype: inferFiletype(path) }
-}
-
-function ToolDiffView({ diff, filetype }: { diff: string; filetype?: string }) {
-  const height = Math.min(18, Math.max(6, diff.split(/\r?\n/).length + 1))
-
-  return (
-    <box marginTop={1} width="100%" height={height}>
-      <diff
-        diff={diff}
-        view="unified"
-        filetype={filetype}
-        showLineNumbers
-        wrapMode="none"
-        addedBg={theme.successBg}
-        removedBg={theme.errorBg}
-        addedSignColor={theme.diffAddedFg}
-        removedSignColor={theme.diffRemovedFg}
-        lineNumberFg={theme.diffLineNumberFg}
-        width="100%"
-        height="100%"
-      />
-    </box>
-  )
-}
+/** Changed lines shown for an edit; Ctrl+O and the diff viewer have the rest. */
+const PREVIEW_ROWS = 14
+const TRANSCRIPT_ROWS = 80
+const MORE_CHANGES_HINT = 'Ctrl+G shows all changes'
 
 function ReasoningSummary({ content, tokens, hasResponse }: { content: string; tokens?: number; hasResponse: boolean }) {
   const [expanded, setExpanded] = useState(false)
@@ -273,72 +298,6 @@ function ToolNormalDetailLine({ text }: { text: string }) {
   )
 }
 
-/**
- * Resolve a segment's foreground: syntax tokens map through the theme at
- * render time, everything else inherits the line's diff color. Kept outside
- * the component so snapshot tests can assert the split without rendering.
- */
-export function resolvePreviewSegmentFg(
-  segment: DiffPreviewSegment,
-  lineFg: string,
-): string | undefined {
-  if (!segment.tokenKind) {
-    return undefined
-  }
-  return previewTokenFg(segment.tokenKind, theme) ?? lineFg
-}
-
-function ToolDetailLine({ line }: { line: ToolMessagePresentationLine }) {
-  if (line.kind === 'normal') {
-    return (
-      <box width="100%">
-        <ToolNormalDetailLine text={line.text} />
-      </box>
-    )
-  }
-
-  const isAdded = line.kind === 'added'
-  const isRemoved = line.kind === 'removed'
-  const backgroundColor = isAdded ? theme.successBg : isRemoved ? theme.errorBg : undefined
-  const color = isAdded ? theme.diffAddedFg : isRemoved ? theme.diffRemovedFg : theme.statusFg
-
-  // Segmented rows render the line-number/marker prefix in diff fg and tint
-  // only code tokens; marker-only tint (no segments) keeps today's look.
-  const segments = line.segments
-  if (!segments || segments.length === 0) {
-    return (
-      <box width="100%" backgroundColor={backgroundColor}>
-        <text
-          selectable
-          fg={color}
-          attributes={line.kind === 'context' ? TextAttributes.DIM : undefined}
-        >
-          {line.text}
-        </text>
-      </box>
-    )
-  }
-
-  return (
-    <box width="100%" backgroundColor={backgroundColor}>
-      <text
-        selectable
-        fg={color}
-        attributes={line.kind === 'context' ? TextAttributes.DIM : undefined}
-      >
-        {segments.map((segment, index) => {
-          const fg = resolvePreviewSegmentFg(segment, color)
-          return fg ? (
-            <span key={index} fg={fg}>{segment.text}</span>
-          ) : (
-            <span key={index}>{segment.text}</span>
-          )
-        })}
-      </text>
-    </box>
-  )
-}
-
 interface ConversationMessageItemProps {
   message: ConversationMessage
   isLightTheme: boolean
@@ -346,7 +305,10 @@ interface ConversationMessageItemProps {
   transcriptMode: boolean
   showThinking: boolean
   toolMessageAnimationFrame: number
+  /** Whether the answer ends here, and with it the time is shown. */
+  isLastOfTurn: boolean
   onClipboardError?: (error: Error) => void
+  onOpenImages?: ConversationPanelProps['onOpenImages']
 }
 
 type ConversationRenderItem =
@@ -358,7 +320,7 @@ function canGroupTool(message: ConversationMessage): boolean {
     return false
   }
   // Keep inline change previews visible.
-  return getToolMessagePresentation(message).detailLines.every((line) => line.kind === 'normal')
+  return !getToolMessagePresentation(message).files
 }
 
 /**
@@ -388,6 +350,8 @@ export function groupConversationRenderItems(
   let pendingThoughts = 0
 
   for (const message of messages) {
+    // The list itself is always in view, next to or below the conversation.
+    if (!transcriptMode && isTodoUpdate(message) && message.metadata?.toolStatus !== 'failed') continue
     if (message.role === 'assistant') {
       if (absorbed?.has(message.id)) continue
       const reasoning = !showThinking && getAssistantReasoning(message)
@@ -414,12 +378,18 @@ export function groupConversationRenderItems(
   return items
 }
 
+/** Whether an answer is over because nothing more of it follows. */
+function endsTurn(next: ConversationRenderItem | undefined): boolean {
+  return !next || (next.type === 'message' && next.message.role === 'user')
+}
+
 function ExpandedTool({ message, indicator }: { message: ConversationMessage; indicator?: string | null }) {
   const { heading, output } = formatToolTranscript(message)
   const status = message.metadata?.toolStatus
   const artifactPath = message.metadata?.toolArtifactPath
-  const diff = status === 'completed' ? getToolDiff(message) : null
+  const files = getChangedFiles(message)
   const exitCode = shellExitCode(message)
+  const todos = isTodoUpdate(message) ? parseTodos((message.metadata?.toolArgs as { todos?: unknown } | undefined)?.todos) : []
   const problem = exitCode ? `Exit ${exitCode}` : status === 'failed' ? 'Failed' : status === 'cancelled' ? 'Cancelled' : null
 
   return (
@@ -442,7 +412,12 @@ function ExpandedTool({ message, indicator }: { message: ConversationMessage; in
           {artifactPath ? <text selectable fg={theme.mutedFg}>{`Full output · ${artifactPath}`}</text> : null}
         </box>
       ) : null}
-      {diff ? <ToolDiffView diff={diff.diff} filetype={diff.filetype} /> : null}
+      {todos.length > 0 ? <TodoList todos={todos} maxRows={Infinity} /> : null}
+      {files.length > 0 ? (
+        <box marginTop={1} width="100%">
+          <DiffPreview files={files} maxRows={TRANSCRIPT_ROWS} context={3} hint={MORE_CHANGES_HINT} />
+        </box>
+      ) : null}
     </box>
   )
 }
@@ -486,7 +461,9 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
   transcriptMode,
   showThinking,
   toolMessageAnimationFrame,
+  isLastOfTurn,
   onClipboardError,
+  onOpenImages,
 }: ConversationMessageItemProps) {
   const isToolMessage = message.role === 'tool'
   const presentation = getRolePresentation(message.role, theme)
@@ -517,8 +494,11 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
           />
         </box>
         {toolPresentation.detailLines.map((line, index) => (
-          <ToolDetailLine key={`${line.kind}-${index}-${line.text}`} line={line} />
+          <ToolNormalDetailLine key={`${index}-${line.text}`} text={line.text} />
         ))}
+        {toolPresentation.files ? (
+          <DiffPreview files={toolPresentation.files} maxRows={PREVIEW_ROWS} hint={MORE_CHANGES_HINT} />
+        ) : null}
       </box>
     )
   }
@@ -537,7 +517,7 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
 
   const reasoning = getAssistantReasoning(message)
   const response = reasoning?.response ?? message.content
-  const renderTimestamp = shouldRenderMessageTimestamp(message, reasoning)
+  const renderTimestamp = isLastOfTurn && shouldRenderMessageTimestamp(message, reasoning)
   const attachments = message.metadata?.attachments ?? []
   const content = showThinking ? message.content : response
   const clipboardContent = attachments.length > 0
@@ -557,11 +537,6 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
       paddingY={isUser ? layout.messagePaddingY : 0}
     >
       <box flexDirection="column" gap={0}>
-        {attachments.map((attachment) => (
-          <text key={attachment.id} selectable fg={theme.headerAccent} attributes={TextAttributes.DIM}>
-            {`▧ ${attachment.name}`}
-          </text>
-        ))}
         {showThinking && reasoning ? (
           <ReasoningSummary
             content={reasoning.reasoning}
@@ -569,21 +544,17 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
             hasResponse={Boolean(response.trim())}
           />
         ) : null}
-        {response ? (
+        {isUser && response ? <UserText content={response} transcriptMode={transcriptMode} /> : null}
+        {!isUser && response ? (
           <Markdown
             content={response}
             textColor={presentation.textColor}
             strongColor={message.role === 'assistant' ? theme.responseStrongFg : presentation.textColor}
           />
         ) : null}
+        {attachments.length > 0 ? <MessageImages images={attachments} onOpen={onOpenImages} /> : null}
       </box>
-      {renderTimestamp ? (
-        <box marginTop={1}>
-          <text selectable fg={theme.statusFg} attributes={TextAttributes.DIM}>
-            {formatTimestamp(message.timestamp)}
-          </text>
-        </box>
-      ) : null}
+      {renderTimestamp ? <text selectable={false} fg={theme.statusFg} content={formatTimestamp(message.timestamp)} /> : null}
     </HoverClipboardBox>
   )
 }, areConversationMessageItemPropsEqual)
@@ -598,7 +569,9 @@ function areConversationMessageItemPropsEqual(
     previous.activeThemeId !== next.activeThemeId ||
     previous.transcriptMode !== next.transcriptMode ||
     previous.showThinking !== next.showThinking ||
-    previous.onClipboardError !== next.onClipboardError
+    previous.isLastOfTurn !== next.isLastOfTurn ||
+    previous.onClipboardError !== next.onClipboardError ||
+    previous.onOpenImages !== next.onOpenImages
   ) {
     return false
   }
@@ -618,6 +591,7 @@ export function ConversationPanel({
   transcriptMode = false,
   showThinking = false,
   onClipboardError,
+  onOpenImages,
 }: ConversationPanelProps) {
   const [toolMessageAnimationFrame, setToolMessageAnimationFrame] = useState(0)
   const visibleMessages = useMemo(() => messages.filter((message) => !message.hidden), [messages])
@@ -651,6 +625,7 @@ export function ConversationPanel({
       scrollY
       stickyScroll
       stickyStart="bottom"
+      scrollbarOptions={{ trackOptions: { foregroundColor: theme.statusFg, backgroundColor: theme.panel } }}
       style={{
         rootOptions: {
           flexGrow: 1,
@@ -666,7 +641,7 @@ export function ConversationPanel({
         },
       }}
     >
-      {renderItems.map((item) => {
+      {renderItems.map((item, index) => {
         if (item.type === 'tool-group' && item.messages.length > 1) {
           return (
             <ToolMessageGroup
@@ -687,7 +662,9 @@ export function ConversationPanel({
             transcriptMode={transcriptMode}
             showThinking={showThinking}
             toolMessageAnimationFrame={toolMessageAnimationFrame}
+            isLastOfTurn={endsTurn(renderItems[index + 1])}
             onClipboardError={onClipboardError}
+            onOpenImages={onOpenImages}
           />
         )
       })}

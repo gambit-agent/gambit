@@ -5,7 +5,7 @@ import { testRender } from '@opentui/react/test-utils'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { ConversationPanel } from '../../ui/panels/ConversationPanel'
-import { ReplNotices, type ReplNoticesProps } from './ReplNotices'
+import { describeNotice, ReplNotices, type ReplNoticesProps } from './ReplNotices'
 
 async function renderBelowConversation(messageCount: number, notices: Partial<ReplNoticesProps>): Promise<string> {
   const messages = Array.from({ length: messageCount }, (_, index): ConversationMessage => ({
@@ -52,6 +52,12 @@ test.each([1, 60])('errors stay readable below %i message(s)', async (messageCou
   expect(frame).toContain('Error: ChatGPT usage limit reached.')
   expect(frame).toContain('Press Esc to dismiss')
   expect(frame).toContain('composer')
+})
+
+test('not everything reported is an error', () => {
+  expect(describeNotice('Boom')).toEqual({ level: 'error', text: 'Boom' })
+  expect(describeNotice('GambitWarning: Skipping x')).toEqual({ level: 'warning', text: 'Skipping x' })
+  expect(describeNotice('Generation cancelled.').level).toBe('info')
 })
 
 test('one-line notices stay readable below a long conversation', async () => {

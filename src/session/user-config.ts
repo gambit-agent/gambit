@@ -20,6 +20,8 @@ export interface UserConfig {
   maxDepth: number | null
   theme: string | null
   showThinking: boolean
+  /** Whether the sidebar shows when there is room for it. */
+  sidebar: boolean
   /** Model that writes compaction summaries; the conversation's own when null. */
   compactionModel: string | null
   providers: Record<string, UserConfigProviderCredential>
@@ -30,7 +32,7 @@ export function getUserConfigPath(): string {
 }
 
 function emptyUserConfig(): UserConfig {
-  return { maxDepth: null, theme: null, showThinking: false, compactionModel: null, providers: {} }
+  return { maxDepth: null, theme: null, showThinking: false, sidebar: true, compactionModel: null, providers: {} }
 }
 
 function parseProviderCredential(value: unknown): UserConfigProviderCredential | null {
@@ -88,6 +90,7 @@ function parseUserConfig(value: unknown): UserConfig {
       ? value.theme.trim()
       : null,
     showThinking: (value.showThinking ?? value.show_thinking) === true,
+    sidebar: value.sidebar !== false,
     compactionModel: typeof value.compactionModel === 'string' && value.compactionModel.trim()
       ? value.compactionModel.trim()
       : null,
@@ -178,6 +181,12 @@ export async function writeThemePreference(
     }
 
     await writeUserConfigRecord(configPath, next)
+  })
+}
+
+export async function writeSidebarPreference(sidebar: boolean, configPath: string = getUserConfigPath()): Promise<void> {
+  return enqueueConfigUpdate(async () => {
+    await writeUserConfigRecord(configPath, { ...await readUserConfigRecord(configPath), sidebar })
   })
 }
 
