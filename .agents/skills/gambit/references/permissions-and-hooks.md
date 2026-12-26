@@ -14,7 +14,7 @@ The permission mode is one of `Normal`, `Plan`, `Auto-accept`, or `Accept-edits`
 - Interactive cycling (`Shift+Tab` or `Alt+M`) goes `Auto-accept -> Normal -> Plan -> Auto-accept`. `Accept-edits` is not part of the cycle.
 - Headless `-p` defaults to `Auto-accept`; anything that would ask is denied because nobody answers.
 - ACP exposes `Normal`, `Auto-accept`, and `Plan`.
-- Read-only tool definitions skip the permission prompt unless a permission rule explicitly says `ask`. Delegation tools (`spawnAgent`, `runAgents`, `sendMessage`, `startTeam`, `workflow`, `review`) are allowed in Plan and Accept-edits because the child's own tool calls go through the same gate. `/review fix` is refused in Plan mode because fixing changes files.
+- Read-only tool definitions skip the permission prompt unless a permission rule explicitly says `ask`. Delegation tools (`spawnAgent`, `runAgents`, `sendMessage`, `startTeam`, `workflow`, `review`, and the internal `reviewVerify` fix check) are allowed in Plan and Accept-edits because the child's own tool calls go through the same gate. `/review fix` is refused in Plan mode because fixing changes files.
 - `askUserQuestion`, `enterPlanMode`, and `exitPlanMode` are user decisions: rules and hook `allow` do not answer them.
 
 ## Permission Rules
