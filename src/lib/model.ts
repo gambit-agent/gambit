@@ -15,6 +15,12 @@ import {
   parseDirectProviderModelId,
   type DirectProviderId,
 } from './providers'
+import {
+  buildZaiReasoningOptions,
+  clampReasoningEffort,
+  getAnthropicReasoningSupport,
+  LM_STUDIO_EFFORTS,
+} from './reasoning-support'
 import { writeProviderCredential } from '../session/user-config'
 
 export const reasoningEfforts = ['ultra', 'max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'] as const
@@ -134,7 +140,11 @@ function buildDirectProviderModel(
   switch (providerId) {
     case 'openai': {
       const openai = createOpenAI({ apiKey: credential.apiKey ?? undefined, baseURL: credential.baseURL ?? undefined })
-      return withOpenAIReasoning(openai.responses(rawModelId), reasoningEffort)
+      return withProviderOptions(
+        openai.responses(rawModelId),
+        'openai',
+        reasoningEffort ? { forceReasoning: true, reasoningEffort } : null,
+      )
     }
     case 'chatgpt':
       return createCodexLanguageModel({
@@ -150,7 +160,7 @@ function buildDirectProviderModel(
       })
     case 'anthropic': {
       const anthropic = createAnthropic({ apiKey: credential.apiKey ?? undefined, baseURL: credential.baseURL ?? undefined })
-      return anthropic(rawModelId)
+      return withAnthropicReasoning(anthropic(rawModelId), rawModelId, reasoningEffort)
     }
     case 'lmstudio':
     case 'zai': {
@@ -163,37 +173,60 @@ function buildDirectProviderModel(
         baseURL,
         apiKey: credential.apiKey ?? 'placeholder',
       })
-      return compatible(rawModelId)
+      if (!reasoningEffort) return compatible(rawModelId)
+      const reasoningOptions = providerId === 'zai'
+        ? buildZaiReasoningOptions(rawModelId, reasoningEffort)
+        : { reasoningEffort: clampReasoningEffort(reasoningEffort, LM_STUDIO_EFFORTS) ?? undefined }
+      return withProviderOptions(compatible(rawModelId), providerId, reasoningOptions)
     }
     default:
       throw new Error(`Unsupported provider: ${providerId}`)
   }
 }
 
-function withOpenAIReasoning(model: LanguageModel, reasoningEffort: ReasoningEffort | null): LanguageModel {
-  if (!reasoningEffort) {
-    return model
-  }
+type ModelCallOptions = { reasoning?: string; providerOptions?: Record<string, Record<string, unknown>> }
 
+/** Adjust the options of every request a model makes. */
+function withCallOptions(
+  model: LanguageModel,
+  adjust: (options: ModelCallOptions) => ModelCallOptions,
+): LanguageModel {
   return new Proxy(model as object, {
     get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver)
       if ((property !== 'doGenerate' && property !== 'doStream') || typeof value !== 'function') {
         return value
       }
-      return (options: { providerOptions?: Record<string, Record<string, unknown>> }) => value.call(target, {
-        ...options,
-        providerOptions: {
-          ...options.providerOptions,
-          openai: {
-            ...options.providerOptions?.openai,
-            forceReasoning: true,
-            reasoningEffort,
-          },
-        },
-      })
+      return (options: ModelCallOptions) => value.call(target, adjust(options))
     },
   }) as LanguageModel
+}
+
+function withProviderOptions(
+  model: LanguageModel,
+  provider: string,
+  extra: Record<string, unknown> | null,
+): LanguageModel {
+  if (!extra) return model
+  return withCallOptions(model, (options) => ({
+    ...options,
+    providerOptions: {
+      ...options.providerOptions,
+      [provider]: { ...options.providerOptions?.[provider], ...extra },
+    },
+  }))
+}
+
+function withAnthropicReasoning(
+  model: LanguageModel,
+  modelId: string,
+  reasoningEffort: ReasoningEffort | null,
+): LanguageModel {
+  const support = reasoningEffort ? getAnthropicReasoningSupport(modelId) : null
+  const effort = support && reasoningEffort && clampReasoningEffort(reasoningEffort, support.efforts)
+  // `reasoning` rather than `effort`: the SDK turns it into adaptive thinking or
+  // a thinking budget, whichever this model understands.
+  return effort ? withCallOptions(model, (options) => ({ ...options, reasoning: effort })) : model
 }
 
 export function createModelSelector(apiKey: string): ModelProvider['getModel'] {
