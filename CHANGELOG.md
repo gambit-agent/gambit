@@ -104,10 +104,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A team member can complete a free task meant for it without claiming it first; everything that forbids claiming still forbids completing.
+- A team member can only give back a task it holds, and the lead can give back any. Before, a member could give back a free task it never claimed.
+- Completing a free team task claims it before the `TaskCompleted` hook runs, so another member cannot take it meanwhile; if the hook refuses, the member keeps the task.
+- `UserPromptSubmit` hooks get the hidden text sent with a message as `hidden_context`: `/team`'s instruction and mentioned files, a `/skill`'s content, and the note about agents a message mentions. A message typed while Gambit works is checked as it will be sent.
 - `gambit -p` without a model tells you to choose one with `/model`, not `:model`.
 - `patchFile` accepts a unified diff wrapped in leftover `*** Begin Patch` and `*** End Patch` markers, while still refusing broken lines and apply_patch file operations.
 - The sidebar shows just the member name for a running team job, since the team name is already above it.
 - Next-step suggestions stay off while background agents, teams or workflows run, and a shell command left running all day no longer turns them off.
+- The next-steps prompt no longer says the message field offers a step at once while agents, teams or workflows run.
 - Replies no longer start a step just because they offered it, also on a turn that starts because a background job reported.
 - `/team <goal>` shows what you typed while the model gets the team instruction.
 - `startTeam` asks the lead to put what it already found out into the goal, so members do not look for the same things again.
