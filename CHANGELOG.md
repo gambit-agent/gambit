@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- A GitHub Actions workflow that reviews pull requests with `/review` and keeps one comment up to date. Other repositories can call it, see [docs/pull-request-reviews.md](docs/pull-request-reviews.md).
 - Built-in skills shipped with Gambit: `gambit` answers questions about Gambit itself, and `gambit-config` inspects and safely changes Gambit's own settings. They work from source and in the compiled binary without files next to it, in every folder. Listings mark them as `(builtin)`; a project or user skill with the same name wins over the built-in one. Their reference files are written under `$GAMBIT_DATA_HOME/builtin-skills/<version>/` (default `~/.gambit`) so `read` can open the paths `activateSkill` prints, and copies from older versions are deleted.
 - Replies end with what is waiting for you and the step Gambit recommends next, with the words that start it. `Tab` puts them in the message field. `"nextSteps": false` in `~/.gambit/config.json` turns this off.
 - Agent teams: agents that share a list of tasks, get the next one by themselves and write to each other, for work whose parts depend on each other. Ask for a team or use `/team <goal>`. The sidebar shows the tasks and who does them, and one report comes at the end. A `TaskCompleted` hook can decide when a task counts as done.
