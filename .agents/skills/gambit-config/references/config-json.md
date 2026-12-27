@@ -99,7 +99,7 @@ How it is used:
 
 - The TUI writes it when the user picks a model in `/model` or changes reasoning effort. It loads the persisted selection at mount; an `--agent` session agent's own model wins until the user picks another.
 - Headless `-p` and ACP read it at session start. If there is no selection, `GAMBIT_MODEL` (fallback `OPENROUTER_MODEL`) supplies the default model; if neither exists, headless exits with "no model selected".
-- The supported TUI command is `/model` (opens the picker, or filters with `/model <query>`). ACP accepts `/model <model-id>`. A headless error message still mentions `:model <model-id>`, but `:model` is not routed as a command; use `/model` in the TUI or edit `model-selection.json`.
+- The supported TUI command is `/model` (opens the picker, or filters with `/model <query>`). ACP accepts `/model <model-id>`. A headless error tells you to set `GAMBIT_MODEL`/`OPENROUTER_MODEL` or choose a model in the TUI with `/model <model-id>`; you can also edit `model-selection.json`.
 - Manual edits to `model-selection.json` apply at the next launch/session. Do not edit it while Gambit is running unless necessary.
 
 ## Environment variables (startup)

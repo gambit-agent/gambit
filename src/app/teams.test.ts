@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,6 +10,7 @@ import { primeProviderCredentials } from '../lib/provider-credentials'
 import { writeModelSelection } from '../session/model-selection'
 import { writeProviderCredential } from '../session/user-config'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
+import type { TeamTask } from '../teams/team'
 import { type AppRuntime, bootstrapAppRuntime } from './bootstrap'
 import { runHeadless } from './headless-runner'
 import { AGENT_REPORT_TURN, prepareTurnInput, runPreparedTurn } from './turn-input'
@@ -228,6 +230,57 @@ test('a TaskCompleted hook decides whether a task is done', async () => {
   expect(JSON.stringify(requests.api![1]!.messages.at(-1))).toContain('is not finished: Run the tests.')
   expect(reports()[0]).toContain('1 of 1 tasks completed')
   expect(await Bun.file(path.join(root, 'seen.json')).json()).toMatchObject({ hook_event_name: 'TaskCompleted', task_id: '1', task_subject: 'Fix it', teammate_name: 'api', team_name: 'shop', agent_type: 'worker' })
+}, 20_000)
+
+test('completing a free task claims it before the TaskCompleted hook runs', async () => {
+  const hook = [
+    'if [ ! -f hook-ran ]; then',
+    '  touch hook-ran hook-started',
+    '  i=0',
+    '  while [ ! -f claim-done ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done',
+    '  echo "Run the tests." >&2',
+    '  exit 2',
+    'fi',
+    'exit 0',
+  ].join('\n')
+  await Bun.write(path.join(root, 'home/hooks.json'), JSON.stringify({ hooks: { TaskCompleted: [{ hooks: [{ type: 'command', command: hook }] }] } }))
+  await start()
+  let afterRefusal: TeamTask | undefined
+  scripts = {
+    lead: [
+      startTeam({ tasks: [{ title: 'Held', assignee: 'api' }, { title: 'Other', assignee: 'ui' }] }),
+      { tool: 'teamTasks', args: { action: 'add', tasks: [{ title: 'Free' }] } },
+      'ok',
+    ],
+    ui: [
+      async () => {
+        await until(() => existsSync(path.join(root, 'hook-started')))
+        return { tool: 'teamTasks', args: { action: 'claim', id: '3' } }
+      },
+      async () => {
+        await Bun.write(path.join(root, 'claim-done'), 'done')
+        return 'Waiting.'
+      },
+      'Waiting.',
+    ],
+    api: [
+      async () => {
+        await until(() => team()?.getSnapshot().tasks.length === 3)
+        return complete('3', 'done')
+      },
+      () => {
+        afterRefusal = team()!.getTask('3')
+        return complete('3', 'done')
+      },
+      'Waiting.',
+    ],
+  }
+  await run()
+  await until(() => team()?.getTask('3').status === 'completed')
+  expect(afterRefusal).toMatchObject({ status: 'in_progress', owner: 'api' })
+  expect(JSON.stringify(requests.ui![1]!.messages)).toContain('is working on task 3.')
+  expect(team()?.getTask('3')).toMatchObject({ status: 'completed', owner: 'api', result: 'done' })
+  await runtime.teamRunner.stop(runtime.conversationStore.conversationId)
 }, 20_000)
 
 test('a team stays within the rules, and only the conversation can start one', async () => {

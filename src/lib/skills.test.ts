@@ -373,3 +373,12 @@ test("built-in skill texts never point at src/ or claim a fixed version", async 
   expect(gambitSkill).toContain("/help");
   expect(gambitSkill).toMatch(/not covered|not in the reference files/i);
 });
+
+test("the gambit-config reference matches the headless missing-model error", async () => {
+  const reference = await Bun.file(
+    path.join(import.meta.dir, "../../.agents/skills/gambit-config/references/config-json.md"),
+  ).text();
+  const line = reference.split("\n").find((entry) => entry.includes("headless error"));
+  expect(line).toContain("/model <model-id>");
+  expect(line).not.toContain(":model");
+});

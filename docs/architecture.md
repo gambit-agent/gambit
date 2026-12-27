@@ -132,7 +132,9 @@ short `**Next**` block of suggested user messages. When the composer is idle,
 `findOfferedMessage()` reads the first offered message from the reply, and
 `src/conversation/next-prompt.ts` (through `useNextPromptSuggestion`) asks the
 model for a suggestion only when the reply offers none. The suggestion is put
-in the composer with one key press.
+in the composer with one key press. Offered steps are not suggested while
+agents, teams or workflows run (a shell command left running, such as a dev
+server, does not hold them back), or while the composer already has text.
 
 ## Tool execution pipeline
 
