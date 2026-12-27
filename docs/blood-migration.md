@@ -179,6 +179,19 @@ Findings that shape phase 2:
   `std.NotFound` explicitly.
 - `blood test --parallel` (from the Bun test vocabulary) is not a Blood flag.
 
-Next in phase 1: more tools (`glob`, `grep`, `patchFile`), tool preambles,
-`--output-format json`, `--permission-mode` scaffolding, and a `-p` parity
-check against the Bun binary on the same prompts.
+### Phase 1 update (2026-12-27, later)
+
+Tools `glob` and `grep` (ripgrep-backed, same `rg` flags and empty-result text
+as `src/tools/builtins/utils.ts`) and `patchFile` landed. `blood/agent/patch.blood`
+ports `src/lib/diff.ts`: multi-file split (with or without `diff --git`),
+apply_patch marker stripping, +/-15 line hunk search with trailing-whitespace
+tolerance, path sanitization, and staged all-or-nothing commit with rollback.
+A live run used glob, grep and patchFile in one 4-step turn and edited the file
+correctly. 32 tests pass; `blood check` and `blood lint` are clean; the
+compiled binary is 1.85 MB.
+
+Gap: when `rg` is missing, `glob`/`grep` report it instead of walking the tree
+with the TypeScript fallback.
+
+Next in phase 1: tool preambles, `--output-format json`, `--permission-mode`
+scaffolding, and a `-p` parity check against the Bun binary on the same prompts.
