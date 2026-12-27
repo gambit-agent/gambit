@@ -1,0 +1,171 @@
+/// Lightweight Markdown rendering for assistant replies.
+///
+/// Blocks: ATX headings, fenced code, bullet and numbered lists, block quotes
+/// and paragraphs. Inline: `code`, **bold**, *italic*, __bold__, ~~strike~~
+/// and `[label](url)` links (shown as `label (url)`). Text wraps to the
+/// requested column width. A structured `pkg/md` renderer can replace this
+/// file later without touching the transcript model.
+namespace gambit.tui
+
+/// Removes inline Markdown markers, keeping the visible text.
+pub fn strip_inline(line: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if c == 96u8 {
+            i += 1u64
+            continue
+        }
+        if c == 42u8 {
+            if i + 1u64 < n && line.byte(i + 1u64) == 42u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if c == 126u8 && i + 1u64 < n && line.byte(i + 1u64) == 126u8 {
+            i += 2u64
+            continue
+        }
+        if c == 95u8 && i + 1u64 < n && line.byte(i + 1u64) == 95u8 {
+            i += 2u64
+            continue
+        }
+        if c == 91u8 {
+            let close = try { line.find_from("]", i)? } catch { std.NotFound { .. } => n }
+            if close + 1u64 < n && line.byte(close + 1u64) == 40u8 {
+                let end = try { line.find_from(")", close + 2u64)? } catch { std.NotFound { .. } => n }
+                if end < n {
+                    let label = line[i + 1u64..close].clone()
+                    let url = line[close + 2u64..end].clone()
+                    if url.is_empty() {
+                        out.push(label)
+                    } else {
+                        out.push("${label} (${url})")
+                    }
+                    i = end + 1u64
+                    continue
+                }
+            }
+        }
+        if c < 128u8 {
+            out.push(line[i..i + 1u64].clone())
+            i += 1u64
+        } else {
+            let len: u64 = if c >= 240u8 { 4u64 } else if c >= 224u8 { 3u64 } else { 2u64 }
+            let e = if i + len < n { i + len } else { n }
+            out.push(line[i..e].clone())
+            i = e
+        }
+    }
+    out
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn push_wrapped(mut out: Vec<RenderedLine>, text: str, style: LineStyle, cols: u64) {
+    let wrapped = wrap_lines(text, cols)
+    for l in wrapped {
+        out.push(RenderedLine { text: l.clone(), style })
+    }
+}
+
+/// Renders Markdown text into styled, wrapped transcript lines.
+pub fn markdown_lines(text: str, cols: u64) -> Vec<RenderedLine> {
+    let out: Vec<RenderedLine> = []
+    if cols == 0u64 {
+        return out
+    }
+    let lines = text.split("\n")
+    let in_code = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let trimmed = raw.trim_start().clone()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            i += 1u64
+            continue
+        }
+        if in_code {
+            let wrapped = wrap_lines("  ${raw}", cols)
+            for l in wrapped {
+                out.push(RenderedLine { text: l.clone(), style: .CodeBlock })
+            }
+            i += 1u64
+            continue
+        }
+        if trimmed.is_empty() {
+            out.push(RenderedLine { text: "", style: .AssistantText })
+            i += 1u64
+            continue
+        }
+        // ATX heading: 1-6 '#' then whitespace.
+        if trimmed.starts_with("#") {
+            let hashes: u64 = 0u64
+            while hashes < trimmed.len() && hashes < 6u64 && trimmed.byte(hashes) == 35u8 {
+                hashes += 1u64
+            }
+            if hashes > 0u64 && hashes < trimmed.len() && (trimmed.byte(hashes) == 32u8 || trimmed.byte(hashes) == 9u8) {
+                let content = strip_inline(trimmed[hashes..].trim())
+                push_wrapped(mut out, content, .Heading, cols)
+                i += 1u64
+                continue
+            }
+        }
+        // Block quote.
+        if trimmed == ">" || trimmed.starts_with("> ") {
+            let content = if trimmed.len() > 2u64 { trimmed[2..].clone() } else { "" }
+            push_wrapped(mut out, "│ ${strip_inline(content)}", .Quote, cols)
+            i += 1u64
+            continue
+        }
+        // Bullet list.
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            let content = strip_inline(trimmed[2..].clone())
+            let width = if cols > 2u64 { cols - 2u64 } else { 1u64 }
+            let wrapped = wrap_lines(content, width)
+            let k: u64 = 0u64
+            while k < wrapped.len() {
+                let prefix = if k == 0u64 { "• " } else { "  " }
+                out.push(RenderedLine { text: "${prefix}${wrapped[k]}", style: .Bullet })
+                k += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        // Numbered list: digits then '.' or ')' then whitespace.
+        let digits: u64 = 0u64
+        while digits < trimmed.len() && digits < 9u64 && is_digit(trimmed.byte(digits)) {
+            digits += 1u64
+        }
+        if digits > 0u64 && digits + 1u64 < trimmed.len() {
+            let marker = trimmed.byte(digits)
+            if (marker == 46u8 || marker == 41u8) && (trimmed.byte(digits + 1u64) == 32u8 || trimmed.byte(digits + 1u64) == 9u8) {
+                let prefix = trimmed[0..digits + 2u64].clone()
+                let content = strip_inline(trimmed[digits + 2u64..].clone())
+                let width = if cols > prefix.len() { cols - prefix.len() } else { 1u64 }
+                let wrapped = wrap_lines(content, width)
+                let k: u64 = 0u64
+                while k < wrapped.len() {
+                    if k == 0u64 {
+                        out.push(RenderedLine { text: "${prefix}${wrapped[k]}", style: .Bullet })
+                    } else {
+                        out.push(RenderedLine { text: "  ${wrapped[k]}", style: .Bullet })
+                    }
+                    k += 1u64
+                }
+                i += 1u64
+                continue
+            }
+        }
+        push_wrapped(mut out, strip_inline(raw), .AssistantText, cols)
+        i += 1u64
+    }
+    out
+}

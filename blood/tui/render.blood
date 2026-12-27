@@ -17,6 +17,10 @@ pub enum LineStyle {
     UserText,
     AssistantLabel,
     AssistantText,
+    Heading,
+    Bullet,
+    CodeBlock,
+    Quote,
     Reasoning,
     ToolLabel,
     ToolDetail,
@@ -109,7 +113,10 @@ pub fn build_lines(s: AppState, cols: u64) -> Vec<RenderedLine> {
             }
             .Assistant => {
                 push_heading(mut out, "Gambit", .AssistantLabel, cols)
-                push_body(mut out, text, .AssistantText, cols, 0u64)
+                let md = markdown_lines(text, cols)
+                for line in md {
+                    out.push(RenderedLine { text: line.text.clone(), style: line.style })
+                }
             }
             .Reasoning => {
                 let heading = if streaming { "Thinking..." } else { "Thinking" }
@@ -141,12 +148,18 @@ pub fn build_lines(s: AppState, cols: u64) -> Vec<RenderedLine> {
     out
 }
 
-/// Draws the whole screen from `s`: transcript, input row and status bar.
+/// Draws the whole screen from `s`: header, transcript, command menu,
+/// composer box and status bar.
 pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
     let th = v.theme()
     let height = v.height().to_u64()
     let width = v.width().to_u64()
-    let reserved: u64 = 2u64
+    let input_text = s.input.text().clone()
+    let menu_shown = menu_open(input_text)
+    let items = if menu_shown { menu_items(input_text) } else { Vec.new<SlashCommand>() }
+    let menu_rows = items.len()
+    // Rows reserved for header (1), composer box (3), status (1) and the menu.
+    let reserved: u64 = 5u64 + menu_rows
     let viewport: u64 = if height > reserved { height - reserved } else { 1u64 }
     let cols: u64 = if width > 2u64 { width - 2u64 } else { 1u64 }
     let lines = build_lines(s, cols)
@@ -163,6 +176,11 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
     let end = if start + viewport < total { start + viewport } else { total }
 
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), background: th.raised, gap: 1 }) { mut v =>
+            v.text("◆ Gambit", tui.TextOptions { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true, background: th.raised })
+            v.spacer(.Fill, .fixed(1))
+            v.text("Blood TUI", tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes, background: th.raised })
+        }
         v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1) }) { mut v =>
             let k: u64 = start
             while k < end {
@@ -173,6 +191,10 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
                     .UserText => v.text_untrusted(text, tui.TextOptions { foreground: th.text.foreground, attributes: th.text.attributes }),
                     .AssistantLabel => v.text_untrusted(text, tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes, bold: true }),
                     .AssistantText => v.text_untrusted(text, tui.TextOptions { foreground: th.text.foreground, attributes: th.text.attributes }),
+                    .Heading => v.text_untrusted(text, tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes, bold: true }),
+                    .Bullet => v.text_untrusted(text, tui.TextOptions { foreground: th.text.foreground, attributes: th.text.attributes }),
+                    .CodeBlock => v.text_untrusted(text, tui.TextOptions { foreground: th.text.foreground, attributes: th.text.attributes, background: th.sunken }),
+                    .Quote => v.text_untrusted(text, tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes }),
                     .Reasoning => v.text_untrusted(text, tui.TextOptions { foreground: th.faint.foreground, attributes: th.faint.attributes }),
                     .ToolLabel => v.text_untrusted(text, tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes }),
                     .ToolDetail => v.text_untrusted(text, tui.TextOptions { foreground: th.faint.foreground, attributes: th.faint.attributes }),
@@ -182,9 +204,24 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
                 k += 1
             }
         }
-        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), gap: 1 }) { mut v =>
-            v.text(">", tui.TextOptions { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true })
-            tui.text_input_themed(mut v, "prompt", mut s.input, "Message Gambit (Enter to send)", tui.TextInputOptions { width: .Fill, height: .fixed(1) })
+        if menu_shown && items.len() > 0u64 {
+            let selected = s.menu_index % items.len()
+            let m: u64 = 0u64
+            while m < items.len() {
+                let row_text = "  ${items[m].name}  ${items[m].description}"
+                if m == selected {
+                    v.text_untrusted(row_text, tui.TextOptions { width: .Fill, foreground: th.text.foreground, background: th.selected, bold: true })
+                } else {
+                    v.text_untrusted(row_text, tui.TextOptions { width: .Fill, foreground: th.quiet.foreground, background: th.raised })
+                }
+                m += 1u64
+            }
+        }
+        v.box(tui.Box { width: .Fill, height: .Hug, border: .Rounded, border_color: th.border, padding: .xy(1, 0) }) { mut v =>
+            v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1 }) { mut v =>
+                v.text(">", tui.TextOptions { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true })
+                tui.text_input_themed(mut v, "prompt", mut s.input, "Message Gambit (Enter sends, / commands)", tui.TextInputOptions { width: .Fill, height: .fixed(1) })
+            }
         }
         let spinner = tui.kit.spinner_glyph(v.now() / 100_000_000u64)
         let left = if s.busy { "${spinner} working" } else { "gambit" }

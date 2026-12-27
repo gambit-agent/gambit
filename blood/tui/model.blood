@@ -76,6 +76,41 @@ pub enum SubmitResult {
     Send { request: TurnRequest },
 }
 
+/// One entry of the slash-command menu.
+@derive(std.Eq, std.Show)
+pub struct SlashCommand {
+    pub name: str,
+    pub description: str,
+}
+
+/// Every slash command the composer offers.
+pub fn slash_commands() -> Vec<SlashCommand> {
+    let out: Vec<SlashCommand> = []
+    out.push(SlashCommand { name: "/help", description: "show commands" })
+    out.push(SlashCommand { name: "/model", description: "show the current model" })
+    out.push(SlashCommand { name: "/clear", description: "clear the transcript and history" })
+    out.push(SlashCommand { name: "/quit", description: "exit gambit" })
+    out
+}
+
+/// True while the input is a slash-command name being typed (no space yet).
+pub fn menu_open(text: str) -> bool {
+    let t = text.trim_start()
+    t.starts_with("/") && !t.contains(" ")
+}
+
+/// Commands whose name starts with the typed prefix.
+pub fn menu_items(text: str) -> Vec<SlashCommand> {
+    let prefix = text.trim_start().clone()
+    let out: Vec<SlashCommand> = []
+    for cmd in slash_commands() {
+        if cmd.name.starts_with(prefix) {
+            out.push(SlashCommand { name: cmd.name.clone(), description: cmd.description.clone() })
+        }
+    }
+    out
+}
+
 /// Full UI state owned by `tui.run`.
 pub struct AppState {
     pub blocks: Vec<Block>,
@@ -97,6 +132,8 @@ pub struct AppState {
     pub open_text: Option<u64>,
     pub open_reasoning: Option<u64>,
     pub open_tool: Option<u64>,
+    /// Selected row of the slash-command menu.
+    pub menu_index: u64,
 }
 
 pub const HELP_TEXT: str = "/help  show commands\n/model show the current model\n/clear clear the transcript and history\n/quit  exit gambit"
@@ -126,6 +163,7 @@ pub fn new_state(move model: str) -> AppState {
         open_text: Option.None,
         open_reasoning: Option.None,
         open_tool: Option.None,
+        menu_index: 0u64,
     }
 }
 
@@ -299,11 +337,40 @@ pub fn handle_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
         s.follow = next >= max_scroll
         return .Scroll
     }
+    let text = s.input.text().clone()
+    if menu_open(text) {
+        let items = menu_items(text)
+        if items.len() > 0u64 {
+            let len = items.len()
+            if ev.code == terminal.KEY_UP {
+                s.menu_index = if s.menu_index % len > 0u64 { (s.menu_index % len) - 1u64 } else { len - 1u64 }
+                return .Redraw
+            }
+            if ev.code == terminal.KEY_DOWN {
+                s.menu_index = (s.menu_index % len + 1u64) % len
+                return .Redraw
+            }
+            if ev.code == terminal.KEY_TAB {
+                let name = items[s.menu_index % len].name.clone()
+                s.input.set_text(name)
+                return .Redraw
+            }
+            if ev.code == terminal.KEY_ENTER {
+                let name = items[s.menu_index % len].name.clone()
+                s.input.set_text(name)
+                return .Submit
+            }
+        }
+    }
     match s.input.handle_key(ev) {
-        tui.InputAction.Changed => .Redraw,
+        tui.InputAction.Changed => {
+            s.menu_index = 0u64
+            .Redraw
+        }
         tui.InputAction.Submit => .Submit,
         tui.InputAction.Cancel => {
             s.input.clear()
+            s.menu_index = 0u64
             .Redraw
         }
         tui.InputAction.None => .Ignore,
@@ -358,6 +425,7 @@ pub fn prepare_submit(mut s: AppState) -> SubmitResult {
     }
     if text.starts_with("/") {
         s.input.clear()
+        s.menu_index = 0u64
         return handle_slash(mut s, text)
     }
     if s.busy {
@@ -365,6 +433,7 @@ pub fn prepare_submit(mut s: AppState) -> SubmitResult {
         return SubmitResult.Handled
     }
     s.input.clear()
+    s.menu_index = 0u64
     close_open(mut s)
     let _ = push_block(mut s, Block {
         kind: .User,

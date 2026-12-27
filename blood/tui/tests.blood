@@ -196,3 +196,90 @@ test "wrapped lines fit the requested width" {
         assert std.text.str_width(line) <= 10u64
     }
 }
+
+test "strip_inline removes markers and keeps link text and url" {
+    assert strip_inline("**bold** and `code` and *it*") == "bold and code and it"
+    assert strip_inline("see [docs](https://example.test) and ~~old~~") == "see docs (https://example.test) and old"
+    assert strip_inline("keep snake_case names") == "keep snake_case names"
+    assert strip_inline("`**literal**`") == "literal"
+}
+
+test "markdown_lines renders headings, lists, code, quotes and paragraphs" {
+    let src = "# Title\n\n- one\n- two\n\n```sh\necho hi\n```\n\n> quoted\n1. first\n2. second\n\n**bold** text"
+    let lines = markdown_lines(src, 40u64)
+    let kinds: Vec<LineStyle> = []
+    let texts: Vec<str> = []
+    for l in lines {
+        kinds.push(l.style)
+        texts.push(l.text.clone())
+    }
+    let _ = dbg(texts.clone())
+    assert kinds[0] == .Heading
+    assert texts[0] == "Title"
+    assert texts[2] == "• one"
+    assert kinds[2] == .Bullet
+    assert texts[3] == "• two"
+    assert kinds[5] == .CodeBlock
+    assert texts[5] == "  echo hi"
+    assert kinds[7] == .Quote
+    assert texts[7] == "│ quoted"
+    assert texts[8] == "1. first"
+    assert texts[9] == "2. second"
+    assert texts[11] == "bold text"
+    assert kinds[11] == .AssistantText
+}
+
+test "assistant replies render markdown through the transcript" {
+    let state = new_state("m")
+    let reply = "# Summary\n\n- did **one** thing\n\n```sh\necho ok\n```"
+    apply_msg(mut state, Msg.TextDelta { text: reply })
+    let app = tui.TestApp.new<Msg>(60u16, 16u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    let text = app.text()
+    let _ = dbg(text.clone())
+    assert text.contains("Summary")
+    assert !text.contains("# Summary")
+    assert text.contains("• did one thing")
+    assert !text.contains("**")
+    assert text.contains("echo ok")
+}
+
+test "slash menu opens on a slash, filters, and completes with Tab" {
+    assert !menu_open("hello /help")
+    assert menu_open("/")
+    assert menu_open("/he")
+    assert !menu_open("/model x")
+    let state = new_state("m")
+    state.input.insert("/")
+    assert menu_items(state.input.text()).len() == 4u64
+    let app = tui.TestApp.new<Msg>(60u16, 16u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    let screen = app.text()
+    assert screen.contains("/help")
+    assert screen.contains("/quit")
+    assert screen.contains("exit gambit")
+    // Down selects /model, then Tab completes it.
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN }) == KeyOutcome.Redraw
+    assert state.menu_index == 1u64
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB }) == KeyOutcome.Redraw
+    assert state.input.text() == "/model"
+    // Typing narrows the menu to the configured command; Enter runs it.
+    state.input.set_text("/")
+    assert handle_key(mut state, tui.KeyEvent { code: 'h' }) == KeyOutcome.Redraw
+    assert menu_items(state.input.text()).len() == 1u64
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER }) == KeyOutcome.Submit
+    assert state.input.text() == "/help"
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    let last = state.blocks.len() - 1u64
+    assert state.blocks[last].text.contains("/quit")
+    assert state.menu_index == 0u64
+}
+
+test "Enter on an exact command name runs it directly" {
+    let state = new_state("m")
+    state.input.insert("/model")
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER }) == KeyOutcome.Submit
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    let last = state.blocks.len() - 1u64
+    assert state.blocks[last].text == "model: m"
+}

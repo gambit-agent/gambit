@@ -278,9 +278,32 @@ tool line with output, streamed reply, token/cost update in the status bar,
 clean exit on Ctrl+C. 62 workspace tests pass; `blood check` and `blood lint`
 are clean.
 
-Next TUI slices: markdown rendering (`pkg/md`), slash-command menu and input
-history, model/session pickers, permission and question overlays, sidebar and
-task drawer, session persistence.
+### TUI update (2026-12-27): markdown, command menu and chrome
+
+- `blood/tui/markdown.blood`: Markdown rendering for assistant replies
+  (ATX headings, fenced code blocks, bullet and numbered lists, block quotes,
+  paragraphs; inline `code`, bold, italic, strike and `[label](url)` links
+  stripped to visible text and `label (url)`). Uses the `wrap_lines` breaker.
+  A structured renderer over `pkg/md`'s `EventStream`/`Inline` events can
+  replace this file later; `pkg/md`'s `to_ansi` output is not usable inside
+  the TUI rasterizer, which needs styled cells, not escape sequences.
+- Slash-command menu: typing `/` opens a filtered list (`/help`, `/model`,
+  `/clear`, `/quit` with descriptions) above the composer; Up/Down moves the
+  selection, Tab completes, Enter runs the selected command. A space closes
+  the menu so `/model foo` is ordinary input.
+- Chrome: header bar (`◆ Gambit` ... `Blood TUI`, raised background), rounded
+  composer box around `> ` + input, styled code blocks on `sunken`, headings
+  bold title ink, bullets, quotes, and the existing status bar.
+- 5 new tests (inline stripping, markdown blocks, markdown through the
+  transcript via `tui.TestApp`, menu filtering/Tab/Enter). 67 workspace tests
+  pass; `blood check` and `blood lint` clean.
+
+Verified live in a pty with the rebuilt `out/gambit-tui`: `/` menu, Tab
+completion, `/help` output, a markdown bullet-list reply rendered with `•`
+bullets and no `**` markers, reasoning dim block, status bar, Ctrl+C exit 0.
+
+Next TUI slices: input history, model/session pickers, permission and question
+overlays, sidebar and task drawer, session persistence, diff views.
 
 Next in phase 1: `--permission-mode` scaffolding and a `-p` parity check
 against the Bun binary on the same prompts.
