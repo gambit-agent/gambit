@@ -10,11 +10,11 @@ const MENU_ROWS: u64 = 12
 
 const LOGO: [str; 2] = ["█▀▀ ▄▀█ █▀▄▀█ █▄▄ █ ▀█▀", "█▄█ █▀█ █ ▀ █ █▄█ █  █ "]
 const TIPS: [(str, str); 6] = [
+    ("@", "attach a file"),
     ("/", "commands, such as /resume, /model and /themes"),
+    ("!", "run a command yourself"),
     ("Shift+Tab", "how much Gambit may do without asking"),
     ("Ctrl+O", "show what tools did"),
-    ("Ctrl+J", "start a new line in your message"),
-    ("↑", "bring back an earlier message"),
     ("Esc", "stop what Gambit is doing"),
 ]
 const TIP_KEY_COLUMNS: u64 = 11
@@ -117,8 +117,35 @@ fn draw_welcome(mut s: AppState, mut v: tui.View<Msg>, cols: u64, rows: u64) {
     s.scene = .Some(scene)
 }
 
-/// Rows of the command menu, inside the composer.
+/// Heading of a menu inside the composer.
+fn menu_title(typed: str, counted: str) -> Row {
+    Row { ground: .Some(.Panel), pieces: [
+        Piece { text: " ${typed}", ink: .Accent, dim: true }, Piece { text: " — ${counted}", ink: .Status, dim: true },
+    ] }
+}
+
+/// Suggested files, scrolled so that the selected one is in view.
+fn mention_rows(s: AppState, query: str) -> Vec<Row> {
+    let count = s.mention_items.len()
+    let selected = s.menu_index % count
+    let position = if count > MENU_ROWS { " · ${selected + 1}/${count}" } else { "" }
+    let out: Vec<Row> = [menu_title("@${query}", "${count} ${if count == 1 { "file" } else { "files" }}${position}")]
+    let from = if selected >= MENU_ROWS { selected + 1 - MENU_ROWS } else { 0 }
+    for i in from..std.num.min(count, from + MENU_ROWS) {
+        out.push(if i == selected {
+            Row { ground: .Some(.Accent), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Background, bold: true }] }
+        } else {
+            Row { ground: .Some(.Panel), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Body }] }
+        })
+    }
+    out
+}
+
+/// Rows of the menu inside the composer: suggested files or commands.
 fn menu_rows(s: AppState) -> Vec<Row> {
+    if s.mention is .Some(typing) && !s.mention_items.is_empty() && s.picker.is_none() {
+        return mention_rows(s, typing.query)
+    }
     let typed = s.input.text().clone()
     if !menu_open(typed) || s.picker.is_some() {
         return []
@@ -128,9 +155,7 @@ fn menu_rows(s: AppState) -> Vec<Row> {
         return []
     }
     let count = if items.len() == 1 { "1 command" } else { "${items.len()} commands" }
-    let out: Vec<Row> = [Row { ground: .Some(.Panel), pieces: [
-        Piece { text: " ${typed}", ink: .Accent, dim: true }, Piece { text: " — ${count}", ink: .Status, dim: true },
-    ] }]
+    let out: Vec<Row> = [menu_title(typed, count)]
     let selected = s.menu_index % items.len()
     for i in 0..std.num.min(items.len(), MENU_ROWS) {
         out.push(if i == selected {
@@ -154,7 +179,7 @@ fn draw_composer(mut s: AppState, mut v: tui.View<Msg>, menu: Vec<Row>, lines: u
         }
         v.row(tui.Box { width: .Fill, height: .fixed(lines.to_u16()), padding: .x(1) }) { mut v =>
             draw_pieces(mut v, theme, [Piece { text: "› ", ink: .Accent, bold: true }])
-            tui.text_input_themed(mut v, "prompt", mut s.input, "Ask anything", tui.TextInputOptions {
+            tui.text_input_themed(mut v, "prompt", mut s.input, "Ask anything or @ tag files", tui.TextInputOptions {
                 width: .Fill,
                 height: .fixed(lines.to_u16()),
                 foreground: color(theme, .User),
@@ -262,6 +287,7 @@ fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
     s.now = v.now()
     let frame = s.now / 100_000_000
 
+    refresh_mention(mut s)
     let menu = menu_rows(s)
     let lines = std.num.min(s.input.line_count(), COMPOSER_ROWS)
     let leaving = exit_pending(s)

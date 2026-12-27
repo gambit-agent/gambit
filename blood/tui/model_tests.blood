@@ -187,6 +187,51 @@ test "the command menu filters, completes and runs" {
     assert last(s).text.starts_with("Unknown command /bogus")
 }
 
+test "mentions suggest files and complete them" {
+    let s = state()
+    apply_msg(mut s, .Files(["README.md", "src/app.ts", "src/repl/Screen.tsx"]))
+    type_text(mut s, "look at @")
+    assert screen(mut s, 90, 30).contains("@ — 3 files")
+    type_text(mut s, "scr")
+    let shown = screen(mut s, 90, 30)
+    assert shown.contains("@scr — 1 file") && shown.contains("src/repl/Screen.tsx") && !shown.contains("README.md")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.input.text() == "look at @src/repl/Screen.tsx " && s.jobs.is_empty()
+    type_text(mut s, "and @")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_TAB)
+    assert s.input.text() == "look at @src/repl/Screen.tsx and @src/app.ts "
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs == [Job.Run("look at @src/repl/Screen.tsx and @src/app.ts")]
+    apply_msg(mut s, .Attached(["src/repl/Screen.tsx", "src/app.ts"]))
+    assert screen(mut s, 90, 30).contains("+ src/repl/Screen.tsx, src/app.ts")
+    apply_msg(mut s, done(false))
+    // Escape closes the suggestions until the next mention, and does not touch the text.
+    type_text(mut s, "@R")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    type_text(mut s, "E")
+    assert s.input.text() == "@RE" && !screen(mut s, 90, 30).contains("README.md")
+    // A path typed in full is sent.
+    s.input.set_text("")
+    type_text(mut s, "@README.md")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs.len() == 2
+}
+
+test "a command of the user shows its output" {
+    let s = state()
+    let _ = enter(mut s, "! git status")
+    assert s.jobs == [Job.Shell("git status")] && s.busy
+    apply_msg(mut s, .ToolStart(Call { name: "bash", arguments: "{\"command\":\"git status\"}", own: true }))
+    apply_msg(mut s, .ToolEnd { output: "exit_code: 0\n\nstdout:\nall clean\n\nstderr: <empty>", status: .Completed })
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+    assert !s.busy && s.context == 1_100
+    let text = screen(mut s, 60, 20)
+    assert text.contains("$ git status") && text.contains("all clean") && !text.contains("exit_code")
+    let _ = enter(mut s, "!")
+    assert last(s).text == "Usage: !<command>"
+}
+
 test "notes, memories and skills" {
     let s = state()
     let _ = enter(mut s, "# always use tabs")
@@ -198,7 +243,7 @@ test "notes, memories and skills" {
     let _ = enter(mut s, "/memory forget Commit language")
     assert s.jobs == [Job.ListMemories, Job.Forget("Commit language")]
     let _ = enter(mut s, "/memory lose x")
-    assert s.jobs.len() == 2 && last(s).text == MEMORY_USAGE
+    assert s.jobs.len() == 2 && last(s).text == gambit.launch.MEMORY_USAGE
     s.jobs = []
     let _ = enter(mut s, "/skill")
     assert s.jobs.is_empty() && last(s).text.starts_with("Usage: /skill")

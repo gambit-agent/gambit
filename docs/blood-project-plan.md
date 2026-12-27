@@ -27,10 +27,11 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.skills` | Installed skills and their instructions | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
+| `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services | |
 | `gambit.session` | Saved conversations | `std.Uuid` |
-| `gambit.launch` | Startup shared by both front ends | |
+| `gambit.launch` | Startup and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI, in the design of the TypeScript version | `tui`, `fuzzy`, `diff`, `git` |
@@ -80,7 +81,8 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Welcome screen with the turning chess piece
 - [x] Highlighted code, Markdown with tables
 - [x] Multi-line composer and pasting. Partly: long pastes are not folded into `[Pasted text]`
-- [ ] `@file` mentions, `!` commands, Ctrl+R search, Ctrl+S stash. Add their tips to the welcome screen with them
+- [x] `@file` mentions with suggestions, `!` commands. Partly: no `@agent`, no prompt templates
+- [ ] Ctrl+R search, Ctrl+S stash
 - [ ] Mouse: clicking folded lines, selecting and copying text
 - [ ] Sidebar, activity panel, task drawer, change viewer (Ctrl+G)
 - [ ] Diagrams (`mermaid`), side-by-side changes
@@ -101,8 +103,7 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Order
 
-1. `@file` mentions and `!` commands, then compaction: without it long work is worse than in the
-   TypeScript version.
+1. Compaction: without it long work is worse than in the TypeScript version.
 2. Plan mode, questions and todos; hooks.
 3. Background tasks, then agents; teams, loops, `/review` and goals build on them.
 4. Providers, MCP, web tools.
@@ -126,6 +127,9 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Known differences from the TypeScript version
 
+- `@` suggests what git would track instead of skipping a fixed list of folders. Names with spaces or
+  brackets work too: `@"my notes.txt"`, `@app/[id]/page.tsx`.
+- A command after `!` is not checked against the permission mode: the user typed it.
 - Unknown options and misspelled values are errors instead of being ignored: a misspelled
   `--permission-mode` used to fall back to allowing everything.
 - Plan mode and Accept-edits count fewer commands as harmless: settings in front of a command

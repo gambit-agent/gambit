@@ -374,3 +374,10 @@ Where the notes above disagree with it, it is right.
   the terminal UI. The `allowed-tools` of a skill limits the rest of the turn.
 - **Checked** with the compiled programs on Windows 11 against OpenRouter: project instructions
   followed, a skill's limit enforced, a memory saved in one run and used in the next. 145 tests pass.
+
+### Mentions and commands (2026-12-27)
+
+- **New package:** `gambit.mentions`. `@path` attaches a file, with suggestions while typing.
+- `!command` runs a command of the user; the model sees its output from the next turn on.
+- `gambit -p` understands `!`, `#`, `/memory`, `/permissions` and `/skill` as the terminal UI does.
+- **Checked** in the compiled programs on Windows 11. 151 tests pass.

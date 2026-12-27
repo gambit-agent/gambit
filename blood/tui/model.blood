@@ -22,6 +22,8 @@ pub struct Block {
     pub text: str = "",
     /// The tool call this block is, for `.Tool`.
     pub call: Option<Call> = .None,
+    /// Files attached to a message of the user.
+    pub files: Vec<str> = [],
     /// When an answer ended, shown below it.
     pub time: str = "",
     /// True while deltas still append to this block.
@@ -34,6 +36,8 @@ pub enum Job {
     Run { prompt: str },
     /// Run a prompt with the instructions of a skill.
     RunSkill { name: str, task: str },
+    /// Run a command of the user.
+    Shell { command: str },
     /// Save a note as a memory.
     Remember { note: str },
     ListMemories,
@@ -85,6 +89,7 @@ pub enum Msg {
     ReasoningDelta { text: str },
     ToolStart { call: Call },
     ToolEnd { output: str, status: gambit.agent.ToolStatus },
+    /// `context` is 0 when the model was not asked.
     TurnDone { context: u64, cost: f64, error: Option<str>, interrupted: bool },
     Ask { question: Question },
     /// What the provider offers.
@@ -96,6 +101,10 @@ pub enum Msg {
     Branch { name: str },
     /// Tokens that the system prompt and the tools take in every request.
     Overhead { tokens: u64 },
+    /// Files of the workspace, to suggest for mentions.
+    Files { files: Vec<str> },
+    /// Files attached to the prompt just sent.
+    Attached { files: Vec<str> },
     Note { text: str },
     Fault { text: str },
 }
@@ -170,6 +179,12 @@ pub struct AppState {
 
     /// Selected row of the slash-command menu.
     pub menu_index: u64 = 0,
+    pub files: Vec<str> = [],
+    /// The mention being typed, and the files that fit it.
+    pub mention: Option<gambit.mentions.Typing> = .None,
+    pub mention_items: Vec<str> = [],
+    /// Start of a mention whose suggestions the user closed.
+    pub mention_closed: Option<u64> = .None,
     /// Prompts submitted in this session, oldest first.
     pub input_history: Vec<str> = [],
     /// Row of `input_history` in the composer, or `.None` for the draft.
@@ -280,7 +295,9 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.busy = false
             s.stopping = false
             s.question = .None
-            s.context = std.num.max(context, s.overhead)
+            if context > 0 {
+                s.context = std.num.max(context, s.overhead)
+            }
             s.cost += cost
             if interrupted {
                 notice(mut s, "Interrupted. Tell Gambit what to do instead.")
@@ -323,6 +340,19 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         .Overhead(tokens) => {
             s.overhead = tokens
             s.context = std.num.max(s.context, tokens)
+        }
+        .Files(files) => {
+            s.files = files.clone()
+            s.mention = .None
+        }
+        .Attached(files) => {
+            for i in 0..s.blocks.len() {
+                let at = s.blocks.len() - 1 - i
+                if s.blocks[at].kind == BlockKind.User {
+                    s.blocks[at].files = files.clone()
+                    break
+                }
+            }
         }
         .Note(text) => notice(mut s, text),
         .Fault(text) => fault(mut s, text),
@@ -367,8 +397,12 @@ pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
         if text.trim().is_empty() {
             continue
         }
+        if record.role == "user" {
+            let sent = gambit.mentions.split_attached(text)
+            out.push(Block { kind: .User, text: sent.content, files: sent.files })
+            continue
+        }
         let kind: BlockKind = match record.role {
-            "user" => .User,
             "assistant" => .Assistant,
             _ => .Notice,
         }

@@ -1,0 +1,54 @@
+namespace gambit.mentions
+
+test "mentioned files are attached" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/src/[id]")?
+        std.sys.write_text("/w/src/app.ts", "export const value = 1\n")?
+        std.sys.write_text("/w/src/[id]/page.tsx", "page")?
+        std.sys.write_text("/w/my notes.txt", "notes")?
+        std.sys.write_text("/w/logo.png", "a\0b")?
+        std.sys.write_text("/secret", "no")?
+        let one = expand("/w", "review @src/app.ts, please")
+        assert one.files == ["src/app.ts"]
+        assert one.content == "review @src/app.ts, please\n\nFile context from @ mentions:\n\n<file_context>\n<file path=\"src/app.ts\">\nexport const value = 1\n\n\n</file>\n</file_context>"
+        assert split_attached(one.content) == Expansion { content: "review @src/app.ts, please", files: ["src/app.ts"] }
+        assert expand("/w", "(@src/[id]/page.tsx) @./src/app.ts @src/app.ts @\"my notes.txt\"").files == ["src/[id]/page.tsx", "src/app.ts", "my notes.txt"]
+        // Nothing to attach leaves the message alone.
+        for text in ["@template arg", "mail a@src/app.ts", "@src", "@../secret", "@/secret", "@", "@logo.png", "plain"] {
+            assert expand("/w", text) == Expansion { content: text.clone() }
+        }
+        let mixed = expand("/w", "@logo.png @src/app.ts")
+        assert mixed.files == ["src/app.ts"] && mixed.content.contains("<omitted>\nlogo.png\n</omitted>")
+        assert split_attached("plain") == Expansion { content: "plain" }
+    }
+}
+
+test "long files are cut, and only so many are attached" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/long.txt", "x".repeat(MAX_FILE_BYTES + 5))?
+        let long = expand("/w", "@long.txt")
+        assert long.content.contains("x\n\n[truncated]\n</file>") && long.content.len() < MAX_FILE_BYTES + 200
+        let text = ""
+        for i in 0..10u64 {
+            std.sys.write_text("/w/${i}.txt", "x")?
+            text.push("@${i}.txt ")
+        }
+        let many = expand("/w", text)
+        assert many.files.len() == MAX_FILES && many.content.contains("<omitted>\n8.txt\n9.txt\n</omitted>")
+    }
+}
+
+test "a mention is completed where the cursor is" {
+    assert typing_at("review @src/re now", 14) == .Some(Typing { start: 7, end: 14, query: "src/re" })
+    assert typing_at("review @src/re now", 9) == .Some(Typing { start: 7, end: 14, query: "s" })
+    assert typing_at("@", 1) == .Some(Typing { start: 0, end: 1, query: "" })
+    for text in ["a@b.test", "@src now", "plain", ""] {
+        assert typing_at(text, text.len()).is_none()
+    }
+    let files: Vec<str> = ["README.md", "src/app.ts", "src/repl/Screen.tsx"]
+    assert suggest(files, "", 2) == ["README.md", "src/app.ts"]
+    assert suggest(files, "./src/repl", 5) == ["src/repl/Screen.tsx"] && suggest(files, "screen", 5) == ["src/repl/Screen.tsx"]
+    assert suggest(files, "zzz", 5).is_empty()
+    assert mention_of("a b.txt") == "@\"a b.txt\"" && mention_of("a.txt") == "@a.txt"
+}

@@ -28,7 +28,7 @@ fn execute(options: Options) -> u8 needs {
     std.sys.Random,
     http.Tls,
     http.HostLookup,
-} fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError } {
+} fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError } {
     let format = options.format()?
     let prompt = options.text()?
     let ready = gambit.launch.prepare(options.model, options.verbose)?
@@ -48,7 +48,6 @@ fn execute(options: Options) -> u8 needs {
         allowed: options.allowed_tools.clone(),
     }
     let (session, records) = gambit.launch.open_session(ready, options.start())?
-    session.add_user(prompt)?
     if format is .Stream {
         print_line(InitEvent {
             session_id: session.id.clone(),
@@ -60,8 +59,24 @@ fn execute(options: Options) -> u8 needs {
         print_line(UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
     }
     let started = std.sys.Clock.now()
-    let outcome = provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
-        gambit.agent.run_prompt(ready.agent, gambit.session.to_messages(records), prompt)
+    let outcome = match read_input(ready, session, prompt)? {
+        .Answered { text, ok } => {
+            if format is .Text && ok {
+                std.sys.Stdio.write_out(text) ?? ()
+            }
+            gambit.agent.RunOutcome {
+                text: if ok { text.clone() } else { "" }, usage: gambit.providers.Usage {}, context_tokens: 0, steps: 0,
+                error: if ok { .None } else { .Some(text.clone()) }, interrupted: false, messages: [],
+            }
+        }
+        .Turn(start) => {
+            let history = gambit.session.to_messages(records)
+            history.append_move(gambit.launch.save_start(session, start)?)
+            ready.agent.active = start.active.clone()
+            provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
+                gambit.agent.run_prompt(ready.agent, history, start.prompt.clone())
+            }
+        }
     }
     report(settings, session.id, ready.agent.model, outcome, (std.sys.Clock.now() - started) / 1_000_000)
     if outcome.error.is_some() { 1 } else { 0 }
@@ -108,6 +123,8 @@ pub fn main() -> u8 {
             BadOption { message } => complain(message),
             gambit.launch.LaunchError { message } => complain(message),
             gambit.session.SessionError { message } => complain(message),
+            gambit.memory.MemoryError { message } => complain(message),
+            gambit.tools.ToolError { message } => complain(message),
             usage => cli.report(usage),
         }
     }

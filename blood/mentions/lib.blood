@@ -1,0 +1,147 @@
+/// Finding the mentions in a message and attaching what they name.
+namespace gambit.mentions
+
+const MAX_FILES: u64 = 8
+const MAX_FILE_BYTES: u64 = 24_000
+const MAX_TOTAL_BYTES: u64 = 96_000
+/// How the attached files start. Saved conversations of both versions have it.
+const CONTEXT_START: str = "\n\nFile context from @ mentions:\n\n<file_context>\n"
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Whether an `@` at `at` starts a mention, unlike the one in an address.
+fn opens_mention(text: str, at: u64) -> bool {
+    if at == 0 {
+        return true
+    }
+    let before = text.byte(at - 1)
+    is_blank(before) || before == '(' || before == '[' || before == '{' || before == ',' || before == ';'
+}
+
+/// What each mention in `text` says, as typed. One with spaces in it is written `@"a b.txt"`.
+fn named(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '@' || !opens_mention(text, at) {
+            at += 1
+            continue
+        }
+        let start = at + 1
+        let quoted = start < text.len() && text.byte(start) == '"'
+        let from = if quoted { start + 1 } else { start }
+        let end = from
+        while end < text.len() && (if quoted { text.byte(end) != '"' } else { !is_blank(text.byte(end)) }) {
+            end += 1
+        }
+        if end > from {
+            out.push(text[from..end].clone())
+        }
+        at = std.num.max(end, at + 1)
+    }
+    out
+}
+
+/// A file of the workspace.
+struct Found {
+    /// From the workspace, with `/`.
+    name: str,
+    path: str,
+    size: u64,
+}
+
+fn file_at(root: str, name: str) -> Option<Found> needs { std.sys.Fs } {
+    let path = gambit.paths.resolve(root, name)
+    if !gambit.paths.contains(root, path) {
+        return .None
+    }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    if stat.kind is .File { .Some(Found { name: gambit.paths.display(root, path), path, size: stat.len }) } else { .None }
+}
+
+/// The file a mention names. Punctuation after it belongs to the sentence, unless the file has it.
+fn find_named(root: str, mention: str) -> Option<Found> needs { std.sys.Fs } {
+    let name = mention.clone()
+    while !name.is_empty() {
+        let found = file_at(root, name)
+        if found.is_some() {
+            return found
+        }
+        let last = name.byte(name.len() - 1)
+        let is_punctuation = last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == ')' || last == '}' || last == ']'
+        if !is_punctuation {
+            break
+        }
+        name = name[0..name.len() - 1].clone()
+    }
+    .None
+}
+
+/// The start of a file, or `.None` when it cannot be read or is not text.
+fn preview(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, most, mut bytes)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0u8) < bytes.len() {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// A message with what it mentions.
+@derive(std.Eq, std.Show)
+pub struct Expansion {
+    /// The text to send.
+    pub content: str,
+    /// Attached files, from the workspace.
+    pub files: Vec<str> = [],
+}
+
+/// Attaches the files that `text` mentions. A mention that names no file stays a word.
+pub fn expand(root: str, text: str) -> Expansion needs { std.sys.Fs } {
+    let found: Vec<Found> = []
+    for mention in named(text) {
+        if find_named(root, mention) is .Some(file) && !found.any({ other => other.name == file.name }) {
+            found.push(file)
+        }
+    }
+    let files: Vec<str> = []
+    let omitted: Vec<str> = []
+    let left = MAX_TOTAL_BYTES
+    let body = ""
+    for file in found {
+        let most = std.num.min(MAX_FILE_BYTES, left)
+        let read: Option<str> = if files.len() < MAX_FILES && most > 0 { preview(file.path, most) } else { .None }
+        let .Some(content) = read else {
+            omitted.push(file.name.clone())
+            continue
+        }
+        left -= std.num.min(file.size, most)
+        files.push(file.name.clone())
+        body.push("<file path=\"${file.name}\">\n${content}\n${if file.size > most { "\n[truncated]" } else { "" }}\n</file>\n")
+    }
+    if files.is_empty() {
+        return Expansion { content: text.clone() }
+    }
+    if !omitted.is_empty() {
+        body.push("<omitted>\n${std.text.join(omitted, "\n")}\n</omitted>\n")
+    }
+    Expansion { content: "${text.trim_end()}${CONTEXT_START}${body}</file_context>", files }
+}
+
+/// Tells what the user typed from the files attached to it.
+pub fn split_attached(content: str) -> Expansion {
+    let at = content.rfind(CONTEXT_START) ?? return Expansion { content: content.clone() }
+    let files: Vec<str> = []
+    for line in content[at..].lines() {
+        if line.starts_with("<file path=\"") && line.ends_with("\">") {
+            files.push(line[12..line.len() - 2].clone())
+        }
+    }
+    Expansion { content: content[0..at].clone(), files }
+}

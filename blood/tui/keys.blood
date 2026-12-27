@@ -3,6 +3,8 @@ namespace gambit.tui
 
 /// A second Ctrl+C within this time quits.
 const QUIT_WINDOW_NS: u64 = 800_000_000
+/// Most files suggested for a mention.
+const MAX_SUGGESTIONS: u64 = 20
 
 @derive(std.Eq, std.Show)
 pub struct SlashCommand {
@@ -28,10 +30,9 @@ Enter  send                      Ctrl+J  new line
 Up / Down  earlier prompts       PageUp / PageDown  scroll
 Esc  stop                        Ctrl+C  stop, twice to exit
 Shift+Tab  permission mode       Ctrl+O  show what tools did
-# note  save a memory
+# note  save a memory           ! command  run it yourself
+@ path  attach a file
 """
-
-pub const MEMORY_USAGE: str = "Usage: /memory, or /memory forget <name>. Start a message with # to save one."
 
 /// True while the input is a slash-command name being typed.
 pub fn menu_open(text: str) -> bool { text.starts_with("/") && !text.contains(" ") }
@@ -122,6 +123,10 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         s.scroll = 0
         return .Redraw
     }
+    refresh_mention(mut s)
+    if !s.mention_items.is_empty() && mention_key(mut s, ev) {
+        return .Redraw
+    }
     if ev.code == terminal.KEY_ESCAPE && s.busy {
         stop_turn(mut s)
         return .Redraw
@@ -151,6 +156,48 @@ fn scroll_page(mut s: AppState, down: bool) {
     let next = if down { std.num.min(at + page, last) } else if at > page { at - page } else { 0 }
     s.scroll = next.to_u32()
     s.follow = down && next == last
+}
+
+/// Looks for the mention the cursor is in, and for files that fit it when that changed.
+pub fn refresh_mention(mut s: AppState) {
+    let text = s.input.text().clone()
+    let typing: Option<gambit.mentions.Typing> = if menu_open(text) { .None } else { gambit.mentions.typing_at(text, s.input.caret()) }
+    if typing == s.mention {
+        return
+    }
+    s.mention = typing.clone()
+    s.mention_items = []
+    s.menu_index = 0
+    let .Some(now) = typing else {
+        s.mention_closed = .None
+        return
+    }
+    if s.mention_closed != .Some(now.start) {
+        s.mention_items = gambit.mentions.suggest(s.files, now.query, MAX_SUGGESTIONS)
+    }
+}
+
+/// A key while files are suggested. False when it is none of the menu's.
+fn mention_key(mut s: AppState, ev: tui.KeyEvent) -> bool {
+    let .Some(typing) = s.mention.clone() else { return false }
+    let picked = s.mention_items[s.menu_index % s.mention_items.len()].clone()
+    if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
+        s.menu_index = moved(s.menu_index, s.mention_items.len(), ev.code == terminal.KEY_DOWN)
+        return true
+    }
+    if ev.code == terminal.KEY_ESCAPE {
+        s.mention_closed = .Some(typing.start)
+        s.mention_items = []
+        return true
+    }
+    // What is typed in full is sent, not completed again.
+    if ev.code == terminal.KEY_TAB || (ev.code == terminal.KEY_ENTER && ev.mods == 0 && picked != typing.query) {
+        let text = s.input.text().clone()
+        let gap = if typing.end < text.len() && std.text.is_ascii_space(text.byte(typing.end)) { "" } else { " " }
+        let _ = s.input.replace_range(typing.start, typing.end, "${gambit.mentions.mention_of(picked)}${gap}")
+        return true
+    }
+    false
 }
 
 fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
@@ -243,6 +290,15 @@ pub fn submit(mut s: AppState) -> tui.Action {
         }
         return .Redraw
     }
+    if text.starts_with("!") {
+        let command = text[1..].trim().clone()
+        if command.is_empty() {
+            fault(mut s, "Usage: !<command>")
+        } else {
+            begin_turn(mut s, .Shell(command))
+        }
+        return .Redraw
+    }
     begin_turn(mut s, .Run(text))
     .Redraw
 }
@@ -283,7 +339,7 @@ fn manage_memories(mut s: AppState, argument: str) {
     } else if argument.starts_with("forget ") {
         s.jobs.push(.Forget(argument[7..].trim().clone()))
     } else {
-        notice(mut s, MEMORY_USAGE)
+        notice(mut s, gambit.launch.MEMORY_USAGE)
     }
 }
 

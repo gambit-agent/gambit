@@ -1,0 +1,84 @@
+/// Commands in the prompt of a run without a user interface: `/memory`, `/skill`, `!` and `#`.
+namespace gambit.cli
+
+/// What the prompt asks for.
+enum Asked {
+    /// A turn of the model.
+    Turn { start: gambit.launch.TurnStart },
+    /// Something Gambit answered itself.
+    Answered { text: str, ok: bool },
+}
+
+/// Whether `text` starts with a command's name and not with a path such as `/etc/hosts`.
+fn is_command(word: str) -> bool {
+    if word.len() < 2 || !word.starts_with("/") {
+        return false
+    }
+    for c in word[1..].chars() {
+        if !std.text.is_alphanumeric(c) && c != '-' && c != '_' {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits off the first word.
+fn split_word(text: str) -> (str, str) {
+    let at = text.find(" ") ?? text.len()
+    (text[0..at].clone(), text[at..].trim().clone())
+}
+
+fn answer_memory(ready: gambit.launch.Ready, argument: str) -> Asked needs { std.sys.Fs } fails { gambit.memory.MemoryError } {
+    let (action, name) = split_word(argument)
+    match action {
+        "" | "list" => .Answered { text: gambit.launch.describe_memories(ready), ok: true },
+        "forget" => if name.is_empty() {
+            .Answered { text: gambit.launch.MEMORY_USAGE.clone(), ok: false }
+        } else {
+            .Answered { text: gambit.launch.forget(ready, name)?, ok: true }
+        },
+        _ => .Answered { text: gambit.launch.MEMORY_USAGE.clone(), ok: false },
+    }
+}
+
+/// Reads the prompt as the terminal UI would.
+fn read_input(ready: gambit.launch.Ready, session: gambit.session.Session, prompt: str) -> Asked needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError } {
+    let text = prompt.trim()
+    if text.starts_with("!") {
+        let command = text[1..].trim().clone()
+        if command.is_empty() {
+            return .Answered { text: "Usage: !<command>", ok: false }
+        }
+        let result = gambit.launch.run_command(ready, session, command, { => false })?
+        return .Answered { text: result.text.clone(), ok: result.ok }
+    }
+    if text.starts_with("#") {
+        let note = text[1..].trim().clone()
+        if note.is_empty() {
+            return .Answered { text: "Usage: # <memory entry>", ok: false }
+        }
+        return .Answered { text: gambit.launch.remember(ready, session, note)?, ok: true }
+    }
+    let (word, argument) = split_word(text)
+    if !is_command(word) {
+        return .Turn(gambit.launch.start_prompt(ready, prompt))
+    }
+    match word {
+        "/memory" => answer_memory(ready, argument)?,
+        "/permissions" => .Answered { text: gambit.launch.describe_rules(ready), ok: true },
+        "/skill" => {
+            let (name, task) = split_word(argument)
+            if name.is_empty() {
+                .Answered { text: "Usage: /skill <name> [task]", ok: false }
+            } else {
+                .Turn(gambit.launch.start_skill(ready, name, task)?)
+            }
+        }
+        _ => .Answered { text: "Unknown command ${word}. In a run without a user interface there are /memory, /permissions and /skill.", ok: false },
+    }
+}

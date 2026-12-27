@@ -135,77 +135,20 @@ fn tell_models(line: Line, ready: gambit.launch.Ready) needs {
     }
 }
 
-/// Loads the model list once at the start, beside the worker, so that no prompt waits for it.
-pub fn load_models(inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
+/// Loads the lists of files and models once at the start, beside the worker, so that no prompt
+/// waits for them.
+pub fn load_lists(inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
     terminal.TermWakeSys,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
-} {
-    tell_models(Line { inbox, waker }, ready)
-}
-
-fn describe_rules(ready: gambit.launch.Ready) -> str needs { std.sys.Fs } {
-    match try ready.judge.store.load() {
-        .Err(error) => error.message.clone(),
-        .Ok(loaded) => {
-            let lines: Vec<str> = loaded.problems.clone()
-            for rule in loaded.rules {
-                let from = match rule.source {
-                    .Everywhere => "everywhere",
-                    .Here => "this project",
-                    .Project => ".gambit/permissions.json",
-                }
-                lines.push("${rule.action.key()}  ${rule.text}  (${from})")
-            }
-            if lines.is_empty() { "No permission rules apply here." } else { std.text.join(lines, "\n") }
-        }
-    }
-}
-
-fn describe_memories(store: gambit.memory.Store) -> str needs { std.sys.Fs } {
-    let memories = store.list()
-    if memories.is_empty() {
-        return "No memories saved yet. ${MEMORY_USAGE}"
-    }
-    let lines: Vec<str> = memories.map { memory => memory.line().replace("**", "") }
-    "Saved memories (${store.dir}):\n\n${std.text.join(lines, "\n")}\n\n${MEMORY_USAGE}"
-}
-
-/// Saves a note the user typed after `#`, and what was answered, in the conversation.
-fn remember(line: Line, store: gambit.memory.Store, session: gambit.session.Session, note: str) needs {
-    terminal.TermWakeSys,
     std.sys.Fs,
-    std.sys.Clock,
-    std.sys.Random,
 } {
-    try {
-        session.add_user("# ${note}")?
-        let memory = store.add_note(note)?
-        let said = "Saved memory: ${memory.name} (applies in every project; /memory lists what is saved)"
-        tell(line, Msg.Note { text: said.clone() })
-        session.add_notice(said)?
-    } catch {
-        gambit.memory.MemoryError { message } => tell(line, Msg.Fault { text: message.clone() }),
-        gambit.session.SessionError { message } => tell(line, Msg.Fault { text: message.clone() }),
-    }
-}
-
-/// What a turn starts with.
-struct Start {
-    prompt: str,
-    /// Instructions the user does not see.
-    hidden: Option<str> = .None,
-    active: Option<gambit.tools.Active> = .None,
-}
-
-/// Reads the skill the user asked for.
-fn skill_start(ready: gambit.launch.Ready, name: str, task: str) -> Start needs { std.sys.Fs } fails { gambit.tools.ToolError } {
-    let (text, active) = gambit.tools.activate(ready.agent.workspace, name)?
-    let rest = if task.is_empty() { "Acknowledge that the skill is ready to use." } else { "User task: ${task}" }
-    Start { prompt: "Use the installed skill \"${active.skill}\" for this task.\n\n${rest}", hidden: .Some(text), active: .Some(active) }
+    let line = Line { inbox, waker }
+    tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
+    tell_models(line, ready)
 }
 
 /// Runs one turn and tells the UI how it ended. Answers with the conversation after it.
@@ -216,7 +159,7 @@ fn run_turn(
     mut ready: gambit.launch.Ready,
     session: gambit.session.Session,
     move messages: Vec<gambit.providers.Message>,
-    start: Start,
+    start: gambit.launch.TurnStart,
 ) -> Vec<gambit.providers.Message> needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -228,15 +171,13 @@ fn run_turn(
     std.sys.Fs,
     std.sys.Process,
 } {
+    if !start.files.is_empty() {
+        tell(line, Msg.Attached { files: start.files.clone() })
+    }
     let history = messages
-    try {
-        if start.hidden is .Some(text) {
-            session.add_hidden(text)?
-            history.push(gambit.providers.user_message(text.clone()))
-        }
-        session.add_user(start.prompt)?
-    } catch {
-        gambit.session.SessionError { message } => tell(line, Msg.Fault { text: message.clone() })
+    match try gambit.launch.save_start(session, start) {
+        .Ok(before) => history.append_move(before),
+        .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
     }
     ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
     ready.agent.active = start.active.clone()
@@ -250,9 +191,39 @@ fn run_turn(
         error: outcome.error.clone(),
         interrupted: outcome.interrupted,
     })
-    // The turn may have changed it.
-    tell(line, Msg.Branch { name: branch_of(ready.agent.workspace.root) })
+    look_around(line, ready.agent.workspace.root)
     outcome.messages.clone()
+}
+
+/// Tells the UI what a turn or a command may have changed.
+fn look_around(line: Line, root: str) needs { terminal.TermWakeSys, std.sys.Fs } {
+    tell(line, Msg.Branch { name: branch_of(root) })
+    tell(line, Msg.Files { files: gambit.mentions.workspace_files(root) })
+}
+
+/// Runs a command the user typed and shows it like one of the model's.
+fn run_own_command(line: Line, controls: Controls, ready: gambit.launch.Ready, session: gambit.session.Session, command: str) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let arguments = std.json.encode(gambit.tools.BashArgs { command: command.clone() })
+    tell(line, Msg.ToolStart { call: Call { name: "bash", arguments, own: true } })
+    match try gambit.launch.run_command(ready, session, command, { => is_stopping(controls) }) {
+        .Ok(result) => {
+            let status: gambit.agent.ToolStatus = if result.ok { .Completed } else if is_stopping(controls) { .Cancelled } else { .Failed }
+            tell(line, Msg.ToolEnd { output: result.text.clone(), status })
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: is_stopping(controls) })
+            look_around(line, ready.agent.workspace.root)
+            [gambit.providers.user_message("!${command}"), gambit.providers.assistant_message(.Some(result.text.clone()), [])]
+        }
+        .Err(error) => {
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false })
+            []
+        }
+    }
 }
 
 /// Takes jobs until the UI closes the channel. Owns the open conversation.
@@ -289,22 +260,23 @@ pub fn work(
         }
         match job {
             .Run(prompt) => {
-                messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), Start { prompt: prompt.clone() })
+                messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), gambit.launch.start_prompt(ready, prompt))
             }
-            .RunSkill { name, task } => match try skill_start(ready, name, task) {
+            .RunSkill { name, task } => match try gambit.launch.start_skill(ready, name, task) {
                 .Ok(start) => messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), start),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
+            .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
-                remember(line, ready.briefing.memory, session, note)
+                try { tell(line, Msg.Note { text: gambit.launch.remember(ready, session, note)? }) } catch {
+                    gambit.memory.MemoryError { message } => tell(line, Msg.Fault { text: message.clone() }),
+                    gambit.session.SessionError { message } => tell(line, Msg.Fault { text: message.clone() }),
+                }
             }
-            .ListMemories => tell(line, Msg.Note { text: describe_memories(ready.briefing.memory) }),
-            .Forget(name) => match try ready.briefing.memory.remove(name) {
-                .Ok(gone) => match gone {
-                    .Some(memory) => tell(line, Msg.Note { text: "Forgot memory: ${memory.name}" }),
-                    .None => tell(line, Msg.Fault { text: "No saved memory is named \"${name}\". Use /memory to list them." }),
-                },
+            .ListMemories => tell(line, Msg.Note { text: gambit.launch.describe_memories(ready) }),
+            .Forget(name) => match try gambit.launch.forget(ready, name) {
+                .Ok(said) => tell(line, Msg.Note { text: said }),
                 .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
             },
             .SetModel { id, effort } => {
@@ -347,7 +319,7 @@ pub fn work(
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
             }
-            .ListRules => tell(line, Msg.Note { text: describe_rules(ready) }),
+            .ListRules => tell(line, Msg.Note { text: gambit.launch.describe_rules(ready) }),
         }
     }
 }
