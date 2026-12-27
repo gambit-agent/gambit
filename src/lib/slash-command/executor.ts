@@ -69,7 +69,7 @@ function buildPreview(command: SlashCommandDefinition, args: string | undefined)
 export async function executeSlashCommand(
   identifier: string,
   args: string | undefined,
-  options: { allowDisabledModelInvocation?: boolean } = {},
+  options: { allowDisabledModelInvocation?: boolean; allowShellDirectives?: boolean } = {},
 ): Promise<SlashCommandExecution> {
   const trimmed = identifier.replace(/^\//, '').trim()
   if (!trimmed) {
@@ -82,7 +82,11 @@ export async function executeSlashCommand(
     throw new SlashCommandNotFoundError(trimmed)
   }
 
-  return executeSlashCommandFromPreview(buildPreview(command, args), options)
+  const preview = buildPreview(command, args)
+  if (options.allowShellDirectives === false && preview.shellDirectives.length > 0) {
+    throw new Error('It has shell commands inside, which only the user can start.')
+  }
+  return executeSlashCommandFromPreview(preview, options)
 }
 
 /**

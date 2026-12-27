@@ -1,5 +1,7 @@
+import type { HookManager } from '../hooks/plugin-hooks'
 import { runHookProcess } from '../hooks/run-hook'
 import { describeError, reportWarning } from '../lib/diagnostics'
+import { generateId } from '../lib/id'
 import { createObservableStore } from '../lib/observable-store'
 import type { PermissionEngine } from '../permissions/permission-engine'
 import { evaluatePermissionMode } from '../permissions/permission-rules'
@@ -32,6 +34,8 @@ export interface LoopState {
   everyMs?: number
   /** A command that says whether there is something to do: the model only runs when its output changed. */
   check?: string
+  /** The check as the user agreed to it when asked. The same one does not ask again. */
+  agreedCheck?: string
   nextRunAt: string
   /** When the loop, or the first in a chain of single runs, was started. */
   since: string
@@ -82,6 +86,7 @@ interface ActiveLoop {
 export interface LoopRunnerDependencies {
   tasks: TaskRuntime
   permissions: PermissionEngine
+  hooks: HookManager
   workspaceRoot: string
   /** Leaves a note in the conversation without starting a turn. */
   tell: (sessionId: string, title: string, text: string) => void
@@ -163,7 +168,7 @@ export class LoopRunner {
     return [...this.loops.values()].map(({ id, title, state }) => ({ id, title, state }))
   }
 
-  /** The check has to be allowed by whoever calls this. */
+  /** Asks the user about the check when a `bash` call would. */
   async create(input: NewLoop): Promise<{ id: string; title: string; state: LoopState }> {
     const { sessionId } = this
     if (!sessionId) throw new Error('Loops need an interactive Gambit that stays open.')
@@ -184,7 +189,7 @@ export class LoopRunner {
     if (this.isTooOld(state)) throw new Error('This has gone on for 7 days. Ask the user whether to go on; they can start it again with /loop.')
     let news: string | undefined
     if (input.check) {
-      const first = await this.runCommand(input.check)
+      const first = await this.runCommand((await this.authorize(input.check, state, true))!)
       if (first.error) throw new Error(`The check does not work: ${first.error}`)
       state.lastOutput = shorten(first.output)
       state.lastHash = hash(first.output)
@@ -303,7 +308,7 @@ export class LoopRunner {
     const { state } = loop
     state.nextRunAt = new Date(getNextTime(Date.parse(state.nextRunAt), state.everyMs!, this.now())).toISOString()
     this.arm(loop)
-    this.save(loop, { status: 'pending', progressSummary: this.describe(state) })
+    this.save(loop, { status: 'pending', startedAt: null, progressSummary: this.describe(state) })
   }
 
   private arm(loop: ActiveLoop): void {
@@ -331,17 +336,17 @@ export class LoopRunner {
 
   /** Run the check. True when the model should have a look. */
   private async hasNews(loop: ActiveLoop, command: string): Promise<boolean> {
-    const { permissions } = this.dependencies
-    // Rules and the mode can have changed since the user agreed to it.
-    const rule = await permissions.checkRules('bash', { command })
-    if (rule?.action === 'deny') {
-      this.finish(loop, 'failed', 'Its check is not allowed', `Its check is forbidden by the rule "${rule.rule}", so it does not run again.`)
+    let allowed: string | null
+    try {
+      allowed = await this.authorize(command, loop.state, false, loop.controller.signal)
+    } catch (error) {
+      if (loop.controller.signal.aborted) return false
+      this.finish(loop, 'failed', 'Its check is not allowed', `${describeError(error)} It does not run again.`)
       return false
     }
-    const call = { toolId: 'bash', subject: command, metadata: { command } }
-    if (evaluatePermissionMode(permissions.getSnapshot().mode, call) === 'deny') return false
+    if (allowed === null || loop.controller.signal.aborted) return false
 
-    const { output, error } = await this.runCommand(command, loop.controller.signal)
+    const { output, error } = await this.runCommand(allowed, loop.controller.signal)
     if (loop.controller.signal.aborted) return false
     const { state } = loop
     state.checks += 1
@@ -358,6 +363,34 @@ export class LoopRunner {
     state.lastOutput = shorten(output)
     state.lastHash = hash(output)
     return true
+  }
+
+  /**
+   * What the tool pipeline does before a `bash` call: hooks, rules and mode.
+   * The user agrees to all repetitions of a check at once. A later one only
+   * asks when a hook or rule wants that for a command they did not agree to.
+   * Returns the command to run, which a hook can change, or null to leave it
+   * out this time. Throws when it is forbidden.
+   */
+  private async authorize(command: string, state: LoopState, isNew: boolean, signal?: AbortSignal): Promise<string | null> {
+    const { hooks, permissions, workspaceRoot } = this.dependencies
+    const input = await hooks.runToolBefore({ tool: 'bash', sessionID: this.sessionId ?? undefined, callID: generateId(), args: { command } })
+    const outcome = await hooks.commands.run('PreToolUse', { tool: { id: 'bash', input }, cwd: workspaceRoot, signal })
+    if (outcome.blocked) throw new Error(`A hook stopped its check: ${outcome.blocked}`)
+    const allowed = ((outcome.updatedInput ?? input) as { command?: unknown }).command
+    if (typeof allowed !== 'string' || !allowed.trim()) throw new Error('A hook left nothing of its check.')
+
+    let ruling = await permissions.checkRules('bash', { command: allowed })
+    if (ruling?.action === 'deny') throw new Error(`Its check is forbidden by the rule "${ruling.rule}".`)
+    const call = { toolId: 'bash', subject: `Check regularly: ${allowed}`, metadata: { command: allowed, input: { command: allowed } } }
+    const verdict = evaluatePermissionMode(permissions.getSnapshot().mode, call)
+    if (!isNew && verdict === 'deny') return null
+    if (outcome.permission === 'ask') ruling = { action: 'ask', rule: outcome.permissionReason ?? 'a hook' }
+    else if (outcome.permission === 'allow' && !ruling) ruling = { action: 'allow', rule: 'a hook' }
+    if (!isNew && (ruling?.action !== 'ask' || state.agreedCheck === allowed)) return allowed
+    if (await permissions.request(call, ruling) === 'deny') throw new Error('Permission denied for the check.')
+    if (ruling?.action === 'ask' || (verdict === 'ask' && !ruling)) state.agreedCheck = allowed
+    return allowed
   }
 
   private async runCommand(command: string, signal?: AbortSignal): Promise<{ output: string; error?: string }> {

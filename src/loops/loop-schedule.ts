@@ -37,13 +37,13 @@ export function parseTime(text: string, now: Date): Date | null {
   return Number.isNaN(time.getTime()) ? null : time
 }
 
-/** Splits `5m look at the build` and `look at the build every 5 minutes`. */
+/** An interval of nothing, such as `0m`, is 0. Splits `5m look at the build` and `look at the build every 5 minutes`. */
 export function splitInterval(text: string): { everyMs?: number; rest: string } {
   const value = text.trim()
   const leading = value.match(new RegExp(String.raw`^(?:(${COMPACT})|every\s+(${COMPACT}|${SPELLED}))(?=\s|$)\s*([\s\S]*)$`, 'i'))
-  if (leading) return { everyMs: parseDuration(leading[1] ?? leading[2]!) ?? undefined, rest: leading[3]! }
+  if (leading) return { everyMs: parseDuration(leading[1] ?? leading[2]!) ?? 0, rest: leading[3]! }
   const trailing = value.match(new RegExp(String.raw`^([\s\S]*\S)\s+every\s+(${COMPACT}|${SPELLED})$`, 'i'))
-  if (trailing) return { everyMs: parseDuration(trailing[2]!) ?? undefined, rest: trailing[1]! }
+  if (trailing) return { everyMs: parseDuration(trailing[2]!) ?? 0, rest: trailing[1]! }
   return { rest: value }
 }
 

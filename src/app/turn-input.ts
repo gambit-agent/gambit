@@ -34,7 +34,7 @@ import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { describeTeam } from '../teams/team'
-import { prepareLoopInput } from '../loops/loop-command'
+import { explainForbiddenCommand, prepareLoopInput } from '../loops/loop-command'
 import type { LoopRun } from '../loops/loop-runner'
 import { prepareTeamInput } from '../teams/team-command'
 import { prepareReviewInput } from '../review/review-command'
@@ -100,7 +100,7 @@ export type PreparedTurnInput = PreparedRunInput | PreparedLocalInput
 export async function prepareTurnInput(
   runtime: AppRuntime,
   input: string,
-  model: { modelId?: string; apiKey?: string; providerSlug?: string | null; signal?: AbortSignal } = {},
+  model: { modelId?: string; apiKey?: string; providerSlug?: string | null; signal?: AbortSignal; isFromAgent?: boolean } = {},
 ): Promise<PreparedTurnInput> {
   const routed = routeInput(input)
 
@@ -272,7 +272,9 @@ export async function prepareTurnInput(
   let execution: SlashCommandExecution
   try {
     execution = await executeSlashCommand(routed.name, routed.argument, {
-      allowDisabledModelInvocation: true,
+      // Checked on the text that runs: the file can change at any time.
+      allowDisabledModelInvocation: !model.isFromAgent,
+      allowShellDirectives: !model.isFromAgent,
     })
   } catch (error) {
     return {
@@ -303,7 +305,12 @@ export async function prepareLoopRun(
   model: Parameters<typeof prepareTurnInput>[2],
 ): Promise<PreparedTurnInput> {
   const isTyped = run.author === 'user' || run.prompt.startsWith('/')
-  const prepared: PreparedTurnInput = isTyped ? await prepareTurnInput(runtime, run.prompt, model) : { kind: 'run', prompt: run.prompt }
+  // The command can have changed since the model scheduled it.
+  const forbidden = run.author === 'agent' && isTyped ? await explainForbiddenCommand(run.prompt) : null
+  if (forbidden) return { kind: 'local', output: forbidden, isError: true, delivery: 'transcript' }
+  const prepared: PreparedTurnInput = isTyped
+    ? await prepareTurnInput(runtime, run.prompt, { ...model, isFromAgent: run.author === 'agent' })
+    : { kind: 'run', prompt: run.prompt }
   if (prepared.kind === 'local') return prepared
   return { ...prepared, sentBy: run.label, hiddenContext: [run.context, prepared.hiddenContext].filter(Boolean).join('\n\n') }
 }

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `schedule` no longer runs shell commands inside a custom command, or a built-in command such as `/permissions` that a custom one is named after, without permission. It asks before it schedules anything, as other tools that start work do.
+- Hooks see the command of a loop's check each time, not only the first. When one asks for permission later, the user is asked.
+
 ### Added
 - `/loop 10m <prompt>` repeats a prompt or command while Gambit is open, and `/loop <prompt>` leaves the timing to the model. With a command in backquotes, such as `gh pr list`, the model only starts when its output changed, so waiting costs nothing. You can also just ask: "remind me at 15:00", "look at the build every 10 minutes". Loops are listed in the sidebar and `Ctrl+B`, and go on when you open their conversation again.
 - Built-in skills shipped with Gambit: `gambit` answers questions about Gambit itself, and `gambit-config` inspects and safely changes Gambit's own settings. They work from source and in the compiled binary without files next to it, in every folder. Listings mark them as `(builtin)`; a project or user skill with the same name wins over the built-in one. Their reference files are written under `$GAMBIT_DATA_HOME/builtin-skills/<version>/` (default `~/.gambit`) so `read` can open the paths `activateSkill` prints, and copies from older versions are deleted.

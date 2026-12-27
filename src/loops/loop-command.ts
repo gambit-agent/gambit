@@ -1,11 +1,15 @@
 import type { AppRuntime } from '../app/bootstrap'
 import type { PreparedTurnInput } from '../app/turn-input'
-import { loadSlashCommands } from '../lib/slashCommands'
+import { loadSlashCommands, previewSlashCommand } from '../lib/slashCommands'
+import { expandFileMentions } from '../repl/file-mentions'
+import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
+import { builtInSlashCommands } from '../repl/slash-completions'
 import { MAX_LOOP_AGE_MS, type LoopRunner } from './loop-runner'
 import { formatInterval, MIN_INTERVAL_MS, splitInterval } from './loop-schedule'
 
 const DEFAULT_COMMAND_INTERVAL_MS = 10 * 60_000
+const DEFAULT_CHECK_PROMPT = 'Say what changed.'
 
 const USAGE = [
   'Usage: /loop <interval> <prompt>, for example "/loop 10m look at the build and fix what broke". The prompt can be a command such as /review.',
@@ -38,9 +42,17 @@ export async function explainForbiddenCommand(prompt: string): Promise<string | 
   if (routed.channel !== 'slash') return 'Write the prompt as plain text; it cannot start with "!", "#" or "@".'
   // The user's own mention of a file counts as permission to read it, the model's does not.
   if (routed.argument.includes('@')) return 'Name files without "@" in a scheduled command.'
-  const custom = (await loadSlashCommands()).find(({ id }) => id === routed.name)
-  if (custom ? !custom.disableModelInvocation : WORK_COMMANDS.has(routed.name)) return null
-  return `Only the user can repeat /${routed.name}, with /loop.`
+  const refusal = `Only the user can repeat /${routed.name}, with /loop.`
+  const commands = await loadSlashCommands({ fresh: true })
+  const custom = commands.find(({ id }) => id === routed.name)
+  // A custom command does not replace a built-in one of the same name, except /review.
+  const isBuiltIn = builtInSlashCommands.some(({ name }) => name === routed.name) && !(custom && routed.name === 'review')
+  if (isBuiltIn) return WORK_COMMANDS.has(routed.name) ? null : refusal
+  if (!commands.some(({ id, name }) => id === routed.name || name === routed.name)) return formatUnknownSlashCommandMessage(routed.name, commands)
+  if (!custom || custom.disableModelInvocation) return refusal
+  // Shell commands inside it would run without the permission that the model needs for them.
+  const preview = await previewSlashCommand(routed.name, routed.argument).catch(() => null)
+  return preview?.shellDirectives.length === 0 ? null : refusal
 }
 
 function describeLoops(runner: LoopRunner): string {
@@ -59,7 +71,7 @@ async function stopLoops(runner: LoopRunner, which: string): Promise<PreparedTur
 }
 
 export async function prepareLoopInput(
-  runtime: Pick<AppRuntime, 'loopRunner' | 'runShellCommand'>,
+  runtime: Pick<AppRuntime, 'loopRunner'>,
   argument: string,
   raw: string,
 ): Promise<PreparedTurnInput> {
@@ -73,11 +85,13 @@ export async function prepareLoopInput(
   if (stop) return stopLoops(loopRunner, (stop[1] ?? '').toLowerCase())
 
   const { everyMs, rest } = splitInterval(text)
-  const [, check, prompt = rest] = rest.match(/^`([^`]+)`\s*([\s\S]*)$/) ?? []
+  const [, check, afterCheck = rest] = rest.match(/^`([^`]+)`\s*([\s\S]*)$/) ?? []
+  const prompt = afterCheck || (check ? DEFAULT_CHECK_PROMPT : '')
   const unfit = explainUnfitPrompt(prompt)
   if (unfit) return { kind: 'local', output: `${unfit}\n\n${USAGE}`, isError: true, delivery: 'transcript' }
 
   if (everyMs === undefined && !check && !prompt.startsWith('/')) {
+    const { content, files } = await expandFileMentions(prompt)
     return {
       kind: 'run',
       prompt: raw,
@@ -89,6 +103,7 @@ export async function prepareLoopInput(
         '- a background command when you only wait for one thing that ends by itself, such as a build: you are told when it does;',
         '- nothing when it is already done.',
         'Close by saying in one line when it goes on and when it ends.',
+        ...(files.length > 0 ? ['', `What the user wants, with the files they mentioned:\n\n${content}`] : []),
       ].join('\n'),
     }
   }
@@ -97,8 +112,6 @@ export async function prepareLoopInput(
   if (interval < MIN_INTERVAL_MS || interval > MAX_LOOP_AGE_MS) {
     return { kind: 'local', output: 'The interval has to be between 1 minute and 7 days.', isError: true, delivery: 'transcript' }
   }
-  // Goes through the user's rules, hooks and permission mode, like any command.
-  if (check) await runtime.runShellCommand(check, { background: false })
   await loopRunner.create({ prompt, author: 'user', everyMs: interval, firstRunAt: new Date(), check })
   return {
     kind: 'local',
