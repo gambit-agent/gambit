@@ -88,6 +88,7 @@ test('tasks go to whoever is free in the order they need, and one report comes a
     ] }), 'They are at it.'],
     api: [async () => {
       // Nobody asks a model while there is nothing to do.
+      await isWaiting('ui')
       await Bun.sleep(300)
       expect(requests.ui).toHaveLength(1)
       return complete('1', 'GET /items returns a list')
@@ -98,7 +99,9 @@ test('tasks go to whoever is free in the order they need, and one report comes a
     const isDone = new RegExp(`Task #${id} is completed`).test(JSON.stringify(request.messages))
     return id && !isDone ? complete(id) : 'Waiting.'
   }
-  scripts.api!.push(...Array.from({ length: 8 }, () => byTask))
+  // On a busy machine one member could do all the rest before the other one starts.
+  const afterUi = async (request: SentRequest): Promise<Reply> => { await until(() => requests.ui!.length > 1); return byTask(request) }
+  scripts.api!.push(...Array.from({ length: 8 }, () => afterUi))
   scripts.ui = Array.from({ length: 8 }, () => byTask)
 
   await run()
