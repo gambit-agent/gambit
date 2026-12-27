@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- Long sessions stay fast and small. Only the messages near the part in view are built, so memory, opening a conversation, typing, answers and `Ctrl+O` no longer depend on how long the conversation is. Finished parts of an answer are not drawn again while it goes on.
+- The list of tasks no longer grows forever, which slowed down every command and agent. Old finished tasks move to `~/.gambit/tasks/archive.jsonl` and are still found by id.
+- Remembered versions of edited files are compressed, and an edit only compares the file it changed.
 - Edits report only the changed lines with a little around them, to you and to the model. Before, every edit repeated the whole file: about 25,000 tokens for one line in a file of 3,000.
 - Tables use OpenTUI's own table, keep bold, code and links in cells, and become a list when they have too many columns for the width.
 - Long messages of yours are folded, and attached files show as their names.

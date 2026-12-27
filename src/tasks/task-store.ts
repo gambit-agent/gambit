@@ -7,12 +7,14 @@ import path from 'node:path'
 import { workspaceRoot } from '../config'
 import { withFileLock } from '../session/file-lock'
 import {
+  appendJsonlEntries,
   appendJsonlEntry,
   isRecord,
   readJsonlEntries,
   writeJsonlEntries,
 } from '../session/jsonl'
 import {
+  getTaskArchivePath,
   getTaskDirectory,
   getTaskOutputPath,
   getTaskStorePath,
@@ -158,6 +160,37 @@ async function ensureTaskDirectories(
   await mkdir(path.dirname(transcriptPath), { recursive: true })
 }
 
+/**
+ * Every change reads and writes the whole list, and every window holds it in
+ * memory, so it must not grow with everything that ever ran.
+ */
+const MAX_LISTED_FINISHED = 200
+/** Only tidied up now and then. */
+const ARCHIVE_ABOVE = 300
+
+/** Move the oldest finished tasks to the archive, where they can still be found by id. */
+async function archiveOldTasks(tasks: TaskRecord[], storePath: string): Promise<TaskRecord[]> {
+  // A loop goes on when its conversation is opened again, so it stays listed.
+  const finished = Map.groupBy(
+    tasks.filter(({ kind, status }) => kind !== 'loop' && status !== 'pending' && status !== 'running'),
+    ({ kind }) => kind,
+  )
+  // By when they finished: someone may be waiting for a server that was started long ago and stopped just now.
+  const endedAt = ({ finishedAt, createdAt }: TaskRecord) => finishedAt ?? createdAt
+  const old = new Set([...finished.values()].flatMap((list) =>
+    list.length > ARCHIVE_ABOVE
+      ? list.toSorted((left, right) => (endedAt(left) < endedAt(right) ? -1 : 1)).slice(0, -MAX_LISTED_FINISHED)
+      : []))
+  if (old.size === 0) return tasks
+  // First the copy: when this is interrupted, a task is in both files rather than in none.
+  await appendJsonlEntries(path.join(path.dirname(storePath), path.basename(getTaskArchivePath())), [...old])
+  return tasks.filter((task) => !old.has(task))
+}
+
+async function findArchivedTask(id: string): Promise<TaskRecord | null> {
+  return (await readTaskRecords(getTaskArchivePath(workspaceRoot))).findLast((task) => task.id === id) ?? null
+}
+
 export async function listTasks(): Promise<TaskRecord[]> {
   return readTaskRecords()
 }
@@ -174,7 +207,7 @@ export async function reconcileInterruptedTasks(
     const tasks = await readTaskRecords(storePath)
     let changed = false
 
-    const nextTasks = tasks.map((task) => {
+    const reconciled = tasks.map((task) => {
       if (task.status !== 'pending' && task.status !== 'running') {
         return task
       }
@@ -191,7 +224,8 @@ export async function reconcileInterruptedTasks(
       }
     })
 
-    if (changed) {
+    const nextTasks = await archiveOldTasks(reconciled, storePath)
+    if (changed || nextTasks !== reconciled) {
       await writeTaskRecords(nextTasks, storePath)
     }
 
@@ -201,7 +235,7 @@ export async function reconcileInterruptedTasks(
 
 export async function getTask(id: string): Promise<TaskRecord | null> {
   const tasks = await readTaskRecords()
-  return tasks.find((task) => task.id === id) ?? null
+  return tasks.find((task) => task.id === id) ?? await findArchivedTask(id)
 }
 
 export async function createTask(input: CreateTaskInput): Promise<TaskRecord> {
@@ -266,8 +300,10 @@ export function updateTasks(
       tasks[index] = next
       return next
     })
-    if (changed) await writeTaskRecords(tasks, storePath)
-    return { results, tasks }
+    if (!changed) return { results, tasks }
+    const listed = await archiveOldTasks(tasks, storePath)
+    await writeTaskRecords(listed, storePath)
+    return { results, tasks: listed }
   })
 }
 
@@ -279,7 +315,12 @@ export function reopenTask(id: string, patch: UpdateTaskInput): Promise<TaskReco
   const storePath = getTaskStorePath(workspaceRoot)
   return mutateStore(storePath, async () => {
     const tasks = await readTaskRecords(storePath)
-    const index = tasks.findIndex((task) => task.id === id)
+    let index = tasks.findIndex((task) => task.id === id)
+    if (index === -1) {
+      const archived = await findArchivedTask(id)
+      if (!archived) return null
+      index = tasks.push(archived) - 1
+    }
     const current = tasks[index]
     if (!current || current.status === 'pending' || current.status === 'running') return null
     const next = applyTaskPatch(current, { ...patch, status: 'running', finishedAt: null, error: null })
@@ -322,14 +363,15 @@ function applyTaskPatch(current: TaskRecord, patch: UpdateTaskInput): TaskRecord
 export async function removeTask(id: string): Promise<TaskRecord | null> {
   const storePath = getTaskStorePath(workspaceRoot)
   return mutateStore(storePath, async () => {
-    const tasks = await readTaskRecords(storePath)
-    const index = tasks.findIndex((task) => task.id === id)
-    if (index === -1) {
-      return null
+    // It is in both files after it was archived and resumed.
+    let removed: TaskRecord | null = null
+    for (const filePath of [getTaskArchivePath(workspaceRoot), storePath]) {
+      const tasks = await readTaskRecords(filePath)
+      const kept = tasks.filter((task) => task.id !== id)
+      if (kept.length === tasks.length) continue
+      removed = tasks.findLast((task) => task.id === id) ?? null
+      await writeTaskRecords(kept, filePath)
     }
-
-    const [removed] = tasks.splice(index, 1)
-    await writeTaskRecords(tasks, storePath)
-    return removed ?? null
+    return removed
   })
 }

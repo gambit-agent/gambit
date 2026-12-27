@@ -4,8 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
-import { getTaskOutputPath, getTaskStorePath, getTaskTranscriptPath } from '../session/session-paths'
-import { createTask, getTask, listTasks, removeTask, updateTask } from './task-store'
+import { getTaskArchivePath, getTaskOutputPath, getTaskStorePath, getTaskTranscriptPath } from '../session/session-paths'
+import { readJsonlEntries, writeJsonlEntries } from '../session/jsonl'
+import { createTask, getTask, listTasks, reconcileInterruptedTasks, removeTask, reopenTask, updateTask } from './task-store'
+import { TaskRuntime } from './task-runtime'
+import type { TaskKind } from './task-types'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 
 describe('task store', () => {
@@ -45,6 +48,74 @@ describe('task store', () => {
     expect(removed?.id).toBe(created.id)
     expect(await getTask(created.id)).toBeNull()
     expect(await listTasks()).toEqual([])
+  })
+
+  const seedFinished = async (counts: Partial<Record<TaskKind, number>>) => {
+    const records = Object.entries(counts).flatMap(([kind, count]) => Array.from({ length: count }, (_, index) => ({
+      id: `${kind}-${index}`,
+      kind,
+      title: `${kind} ${index}`,
+      status: 'completed',
+      background: false,
+      createdAt: new Date(1_700_000_000_000 + index * 1_000).toISOString(),
+      sessionId: 'old',
+    })))
+    await writeJsonlEntries(getTaskStorePath(root), records)
+  }
+  const readArchive = () => readJsonlEntries(getTaskArchivePath(root), (value) => value as { id: string })
+
+  test('old finished tasks leave the list, and are still found by id', async () => {
+    await seedFinished({ shell: 1_000, agent: 120, loop: 400 })
+    const listed = await reconcileInterruptedTasks()
+    expect(Object.fromEntries([...Map.groupBy(listed, ({ kind }) => kind)].map(([kind, list]) => [kind, list.length])))
+      .toEqual({ shell: 200, agent: 120, loop: 400 })
+    expect(await listTasks()).toEqual(listed)
+    expect(listed.some(({ id }) => id === 'shell-999')).toBe(true)
+    expect(await readArchive()).toHaveLength(800)
+    expect((await getTask('shell-3'))?.title).toBe('shell 3')
+    expect(await getTask('missing')).toBeNull()
+    // Nothing more to do the next time.
+    expect(await reconcileInterruptedTasks()).toEqual(listed)
+    expect(await readArchive()).toHaveLength(800)
+  })
+
+  test('tidies up during a long session, but never what still runs', async () => {
+    const running = await createTask({ kind: 'shell', title: 'dev server', background: true, status: 'running' })
+    await seedFinished({ shell: 350 })
+    await writeJsonlEntries(getTaskStorePath(root), [running, ...await listTasks()])
+    await updateTask(running.id, { progressSummary: 'listening' })
+    const listed = await listTasks()
+    expect(listed).toHaveLength(201)
+    expect(listed[0]).toMatchObject({ id: running.id, status: 'running', progressSummary: 'listening' })
+  })
+
+  test('whoever waits for the oldest task sees it finish, also when the list is tidied up then', async () => {
+    const runtime = new TaskRuntime()
+    const server = await runtime.createTask({ kind: 'shell', title: 'dev server', background: true, status: 'running' })
+    const finished = Array.from({ length: 300 }, (_, index) => ({
+      ...server, id: `later-${index}`, status: 'completed' as const, finishedAt: server.createdAt,
+    }))
+    await writeJsonlEntries(getTaskStorePath(root), [server, ...finished])
+    await runtime.refresh()
+    const waiting = runtime.waitForTasks([server.id])
+    await runtime.updateTask(server.id, { status: 'completed', finishedAt: new Date(Date.now() + 1_000).toISOString() })
+    expect((await waiting).map(({ id, status }) => [id, status])).toEqual([[server.id, 'completed']])
+    expect(runtime.getSnapshot().tasks).toHaveLength(200)
+  })
+
+  test('an archived agent can be resumed, waited for and removed', async () => {
+    await seedFinished({ agent: 400 })
+    const runtime = new TaskRuntime()
+    await runtime.initialize()
+    expect(runtime.getSnapshot().tasks.some(({ id }) => id === 'agent-5')).toBe(false)
+    expect((await runtime.waitForTasks(['agent-5'])).map(({ status }) => status)).toEqual(['completed'])
+    await expect(runtime.waitForTasks(['missing'])).rejects.toThrow('Task not found: missing')
+
+    expect((await reopenTask('agent-5', {}))?.status).toBe('running')
+    expect((await getTask('agent-5'))?.status).toBe('running')
+    expect(await reopenTask('agent-5', {})).toBeNull()
+    expect((await removeTask('agent-5'))?.status).toBe('running')
+    expect(await getTask('agent-5')).toBeNull()
   })
 
   test('concurrent updateTask calls do not lose updates', async () => {

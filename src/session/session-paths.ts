@@ -19,6 +19,11 @@ export function getTaskStorePath(root: string = workspaceRoot): string {
   return path.join(getTasksDirectory(root), 'tasks.jsonl')
 }
 
+/** Finished tasks that are no longer listed. */
+export function getTaskArchivePath(root: string = workspaceRoot): string {
+  return path.join(getTasksDirectory(root), 'archive.jsonl')
+}
+
 export function getTaskDirectory(taskId: string, root: string = workspaceRoot): string {
   return path.join(getTasksDirectory(root), taskId)
 }

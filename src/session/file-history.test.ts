@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { randomBytes } from 'node:crypto'
 import { chmod, mkdtemp, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -71,14 +72,36 @@ test('a file that is already back is no problem', async () => {
   expect(await history.undoSince(10)).toMatchObject({ restored: [], skipped: [] })
 })
 
+test('lists changes, also those someone else makes to the same files', async () => {
+  const history = new FileHistory()
+  const list = async () => (await history.listChanges(0, root)).map(({ path: file, status, additions, removals }) => [file, status, additions, removals])
+  await Bun.write(at('a.txt'), 'one\ntwo\n')
+  await history.change(at('a.txt'), 'one\n2\n', 1)
+  await history.change(at('new.txt'), 'new\n', 1)
+  const added = ['new.txt', 'added', 1, 0]
+  expect(await list()).toEqual([['a.txt', 'modified', 1, 1], added])
+  expect(await list()).toEqual([['a.txt', 'modified', 1, 1], added])
+  // As long as before, by Gambit and right away.
+  await history.change(at('a.txt'), 'uno\n2\n', 1)
+  expect(await list()).toEqual([['a.txt', 'modified', 2, 2], added])
+  await Bun.write(at('a.txt'), 'one\ntwo\nthree\n')
+  await rm(at('new.txt'))
+  expect(await list()).toEqual([['a.txt', 'modified', 1, 0]])
+  await history.undoSince(0)
+  expect(await list()).toEqual([['a.txt', 'modified', 1, 0]])
+})
+
 test('says so when it had to forget', async () => {
   const history = new FileHistory(1_000)
-  await Bun.write(at('big.txt'), 'x'.repeat(900))
-  await history.change(at('big.txt'), 'y'.repeat(900), 1)
+  // Random, because what is remembered is compressed.
+  const noise = () => randomBytes(675).toString('base64')
+  const second = noise()
+  await Bun.write(at('big.txt'), noise())
+  await history.change(at('big.txt'), second, 1)
   await history.change(at('big.txt'), 'z', 2)
   expect((await history.undoSince(2)).incomplete).toBe(false)
   expect((await history.undoSince(1)).incomplete).toBe(true)
-  expect(await read('big.txt')).toBe('y'.repeat(900))
+  expect(await read('big.txt')).toBe(second)
 })
 
 test.skipIf(process.platform === 'win32')('a restored script can still be run', async () => {

@@ -139,6 +139,14 @@ export class TaskRuntime {
       return
     }
 
+    // Finished so long ago that they are not listed any more.
+    const listed = new Set(this.getSnapshot().tasks.map(({ id }) => id))
+    const archived = new Map<string, TaskRecord>()
+    for (const id of uniqueIds) {
+      const task = listed.has(id) ? null : await getTask(id)
+      if (task && isTerminalTaskStatus(task.status)) archived.set(id, task)
+    }
+
     let timeout: ReturnType<typeof setTimeout> | null = null
     let timedOut = false
     let pendingResolve: (() => void) | null = null
@@ -153,7 +161,7 @@ export class TaskRuntime {
 
     const enqueueIfChanged = (): void => {
       const found = uniqueIds
-        .map((id) => this.getSnapshot().tasks.find((task) => task.id === id))
+        .map((id) => this.getSnapshot().tasks.find((task) => task.id === id) ?? archived.get(id))
         .filter((task): task is TaskRecord => Boolean(task))
       const foundIds = new Set(found.map((task) => task.id))
       const missing = uniqueIds.filter((id) => !foundIds.has(id))

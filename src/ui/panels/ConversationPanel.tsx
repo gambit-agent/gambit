@@ -1,5 +1,5 @@
 import { MouseButton, TextAttributes, type ScrollBoxRenderable } from '@opentui/core'
-import { memo, useEffect, useMemo, useState, type RefObject } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 
 import type { ConversationMessage } from '../../conversation/conversation-types'
 import { Markdown } from '../Markdown'
@@ -9,6 +9,7 @@ import type { ImageAttachment } from '../../lib/image-attachments'
 import { DiffPreview } from '../components/DiffView'
 import { HoverClipboardBox } from '../components/HoverClipboardBox'
 import { describeImage, ImagePreview } from '../components/ImagePreview'
+import { useVisibleItems } from '../components/useVisibleItems'
 import { splitAttachedFiles } from '../../lib/attached-files'
 import { ContextPanel } from './ContextPanel'
 import { TodoList } from './TodoList'
@@ -81,8 +82,22 @@ export function foldMessage(content: string): { shown: string; hiddenLines: numb
   return { shown, hiddenLines: Math.max(1, lines.length - shown.split('\n').length) }
 }
 
-function UserText({ content: message, transcriptMode }: { content: string; transcriptMode: boolean }) {
-  const [expanded, setExpanded] = useState(false)
+/** What the user has opened, by key. An item can go out of view and come back. */
+const ExpandedContext = createContext<Set<string>>(new Set())
+
+function useExpanded(key: string): [boolean, () => void] {
+  const opened = useContext(ExpandedContext)
+  const [expanded, setExpanded] = useState(() => opened.has(key))
+  const toggle = () => {
+    if (expanded) opened.delete(key)
+    else opened.add(key)
+    setExpanded(!expanded)
+  }
+  return [expanded, toggle]
+}
+
+function UserText({ id, content: message, transcriptMode }: { id: string; content: string; transcriptMode: boolean }) {
+  const [expanded, toggle] = useExpanded(`text-${id}`)
   const { text: content, files } = useMemo(() => (transcriptMode ? { text: message, files: [] } : splitAttachedFiles(message)), [message, transcriptMode])
   const folded = useMemo(() => (transcriptMode ? null : foldMessage(content)), [content, transcriptMode])
   // Shown as typed: a log or code would be mangled when read as Markdown.
@@ -94,7 +109,7 @@ function UserText({ content: message, transcriptMode }: { content: string; trans
           onMouseDown={(event) => {
             if (event.button !== MouseButton.LEFT) return
             event.preventDefault()
-            setExpanded((current) => !current)
+            toggle()
           }}
         >
           <text selectable={false} fg={theme.mutedFg} content={expanded ? '▴ show less' : `▾ ${folded.hiddenLines} more line${folded.hiddenLines === 1 ? '' : 's'}`} />
@@ -172,8 +187,8 @@ const PREVIEW_ROWS = 14
 const TRANSCRIPT_ROWS = 80
 const MORE_CHANGES_HINT = 'Ctrl+G shows all changes'
 
-function ReasoningSummary({ content, tokens, hasResponse }: { content: string; tokens?: number; hasResponse: boolean }) {
-  const [expanded, setExpanded] = useState(false)
+function ReasoningSummary({ id, content, tokens, hasResponse }: { id: string; content: string; tokens?: number; hasResponse: boolean }) {
+  const [expanded, toggle] = useExpanded(`reasoning-${id}`)
   // Codex often sends just a bold heading. Show short summaries in full
   // without requiring a click or reserving a second row for a heading.
   const firstLine = content.split('\n', 1)[0]!.trim()
@@ -198,7 +213,7 @@ function ReasoningSummary({ content, tokens, hasResponse }: { content: string; t
         onMouseDown={(event) => {
           if (event.button !== MouseButton.LEFT) return
           event.preventDefault()
-          setExpanded((current) => !current)
+          toggle()
         }}
       >
         <text selectable={false} fg={theme.mutedFg} wrapMode="none" truncate>
@@ -424,7 +439,7 @@ interface ToolMessageGroupProps {
 }
 
 const ToolMessageGroup = memo(function ToolMessageGroup({ messages, thoughts }: ToolMessageGroupProps) {
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, toggle] = useExpanded(`group-${messages[0]!.id}`)
   return (
     <box flexDirection="column" gap={layout.sectionGap}>
       <box
@@ -432,7 +447,7 @@ const ToolMessageGroup = memo(function ToolMessageGroup({ messages, thoughts }: 
         onMouseDown={(event) => {
           if (event.button !== MouseButton.LEFT) return
           event.preventDefault()
-          setExpanded((current) => !current)
+          toggle()
         }}
       >
         <text selectable={false} fg={theme.mutedFg}>
@@ -552,13 +567,14 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
       <box flexDirection="column" gap={0}>
         {showThinking && reasoning ? (
           <ReasoningSummary
+            id={message.id}
             content={reasoning.reasoning}
             tokens={message.metadata?.reasoningTokens}
             hasResponse={Boolean(response.trim())}
           />
         ) : null}
         {isUser && message.metadata?.sentBy ? <text selectable={false} fg={theme.infoFg}>{message.metadata.sentBy}</text> : null}
-        {isUser && response ? <UserText content={response} transcriptMode={transcriptMode} /> : null}
+        {isUser && response ? <UserText id={message.id} content={response} transcriptMode={transcriptMode} /> : null}
         {!isUser && response ? (
           <Markdown
             content={response}
@@ -597,7 +613,30 @@ function areConversationMessageItemPropsEqual(
   )
 }
 
-export function ConversationPanel({
+function getItemKey(item: ConversationRenderItem): string {
+  if (item.type === 'message') return item.message.id
+  return item.messages.length > 1 ? `tool-group-${item.messages[0]!.id}` : item.messages[0]!.id
+}
+
+const estimatedLines = new WeakMap<ConversationMessage, { columns: number; rows: number }>()
+
+/** Only a guess, until the message has been on screen. */
+function estimateItemRows(item: ConversationRenderItem, columns: number): number {
+  if (item.type === 'tool-group') return 1
+  const { message } = item
+  const cached = estimatedLines.get(message)
+  if (cached?.columns === columns) return cached.rows
+  const width = Math.max(20, columns - 2 * layout.messagePaddingX)
+  let rows = 0
+  for (const line of message.content.split('\n')) rows += Math.max(1, Math.ceil(line.length / width))
+  if (message.role === 'user') rows = Math.min(rows, FOLD_ABOVE_LINES) + 2 * layout.messagePaddingY
+  // An edit, which shows its changes.
+  if (message.role === 'tool' && !canGroupTool(message) && message.metadata?.toolStatus === 'completed') rows += PREVIEW_ROWS
+  estimatedLines.set(message, { columns, rows })
+  return rows
+}
+
+export const ConversationPanel = memo(function ConversationPanel({
   messages,
   scrollboxRef,
   isLightTheme = false,
@@ -633,55 +672,65 @@ export function ConversationPanel({
     }
   }, [hasRunningToolMessage])
 
+  const visible = useVisibleItems({
+    scrollboxRef,
+    items: renderItems,
+    getKey: getItemKey,
+    estimateRows: estimateItemRows,
+    gap: layout.sectionGap,
+    layoutKey: `${transcriptMode} ${showThinking}`,
+  })
+  const opened = useRef(new Set<string>())
+
   return (
-    <scrollbox
-      ref={scrollboxRef}
-      scrollY
-      stickyScroll
-      stickyStart="bottom"
-      scrollbarOptions={{ trackOptions: { foregroundColor: theme.statusFg, backgroundColor: theme.panel } }}
-      style={{
-        rootOptions: {
-          flexGrow: 1,
-          flexShrink: 1,
-          minHeight: 0,
-          backgroundColor: theme.background,
-        },
-        contentOptions: {
-          flexDirection: 'column',
-          gap: layout.sectionGap,
-          paddingY: layout.messagePaddingY,
-          backgroundColor: theme.background,
-        },
-      }}
-    >
-      {renderItems.map((item, index) => {
-        if (item.type === 'tool-group' && item.messages.length > 1) {
+    <ExpandedContext.Provider value={opened.current}>
+      <scrollbox
+        ref={scrollboxRef}
+        scrollY
+        stickyScroll
+        stickyStart="bottom"
+        scrollbarOptions={{ trackOptions: { foregroundColor: theme.statusFg, backgroundColor: theme.panel } }}
+        style={{
+          rootOptions: {
+            flexGrow: 1,
+            flexShrink: 1,
+            minHeight: 0,
+            backgroundColor: theme.background,
+          },
+          contentOptions: {
+            flexDirection: 'column',
+            gap: layout.sectionGap,
+            paddingY: layout.messagePaddingY,
+            backgroundColor: theme.background,
+          },
+        }}
+      >
+        {visible.rowsAbove > 0 ? <box key="above" height={visible.rowsAbove} flexShrink={0} /> : null}
+        {renderItems.slice(visible.start, visible.end).map((item, offset) => {
+          const key = getItemKey(item)
+          const message = item.type === 'message' ? item.message : item.messages[0]!
           return (
-            <ToolMessageGroup
-              key={`tool-group-${item.messages[0]!.id}`}
-              messages={item.messages}
-              thoughts={item.thoughts}
-              activeThemeId={activeThemeId}
-            />
+            <box key={key} ref={(node) => visible.setNode(key, node)} flexDirection="column" flexShrink={0}>
+              {item.type === 'tool-group' && item.messages.length > 1 ? (
+                <ToolMessageGroup messages={item.messages} thoughts={item.thoughts} activeThemeId={activeThemeId} />
+              ) : (
+                <ConversationMessageItem
+                  message={message}
+                  isLightTheme={isLightTheme}
+                  activeThemeId={activeThemeId}
+                  transcriptMode={transcriptMode}
+                  showThinking={showThinking}
+                  toolMessageAnimationFrame={toolMessageAnimationFrame}
+                  isLastOfTurn={endsTurn(renderItems[visible.start + offset + 1])}
+                  onClipboardError={onClipboardError}
+                  onOpenImages={onOpenImages}
+                />
+              )}
+            </box>
           )
-        }
-        const message = item.type === 'message' ? item.message : item.messages[0]!
-        return (
-          <ConversationMessageItem
-            key={message.id}
-            message={message}
-            isLightTheme={isLightTheme}
-            activeThemeId={activeThemeId}
-            transcriptMode={transcriptMode}
-            showThinking={showThinking}
-            toolMessageAnimationFrame={toolMessageAnimationFrame}
-            isLastOfTurn={endsTurn(renderItems[index + 1])}
-            onClipboardError={onClipboardError}
-            onOpenImages={onOpenImages}
-          />
-        )
-      })}
-    </scrollbox>
+        })}
+        {visible.rowsBelow > 0 ? <box key="below" height={visible.rowsBelow} flexShrink={0} /> : null}
+      </scrollbox>
+    </ExpandedContext.Provider>
   )
-}
+})

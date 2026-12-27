@@ -244,7 +244,7 @@ flowchart TD
 flowchart LR
   subgraph UserData["~/.gambit (GAMBIT_DATA_HOME)"]
     CONV["conversations/&lt;id&gt;/<br/>transcript.jsonl + usage.jsonl"]
-    TASKS["tasks/tasks.jsonl<br/>tasks/&lt;id&gt;/output/output.txt + transcript.jsonl"]
+    TASKS["tasks/tasks.jsonl + archive.jsonl<br/>tasks/&lt;id&gt;/output/output.txt + transcript.jsonl"]
     AGENTS["agents/&lt;runId&gt;/<br/>agent.json, transcript.jsonl, output.md, messages.json"]
     MEMORY["memory/*.md + MEMORY.md"]
     PLANS["plans/*.md"]
@@ -323,6 +323,10 @@ flowchart LR
   (`src/lib/turn-context.ts`), which is saved with it, not in the system prompt.
 - **Trust before code:** nothing from the project runs or is imported before
   `isWorkspaceTrusted()` (`src/permissions/workspace-trust.ts`) says so.
+- **Long conversations:** `ConversationPanel` builds only the messages near the
+  part in view (`src/ui/components/useVisibleItems.ts`) and leaves the rows of
+  the others empty. A message is unmounted when it scrolls away, so what has to
+  survive that, such as whether it is expanded, goes through `useExpanded`.
 - **Shared stores:** several Gambit processes use `~/.gambit` at once. Rewrite a
   shared file inside `withFileLock` (`src/session/file-lock.ts`).
 - **User directory:** everything under `~/.gambit` resolves through

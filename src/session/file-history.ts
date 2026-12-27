@@ -14,10 +14,16 @@ import { createObservableStore } from '../lib/observable-store'
 
 type Bytes = Uint8Array<ArrayBuffer>
 
+/** Content of a file as it was, kept small. */
+interface SavedContent {
+  fingerprint: string
+  /** Null when the file did not exist. */
+  packed: Bytes | null
+}
+
 interface FileChange {
   path: string
-  /** Null when the file did not exist. */
-  before: Bytes | null
+  before: SavedContent
   /** Permissions of the file before, to restore a deleted one fully. */
   mode?: number
   after: string
@@ -54,6 +60,14 @@ function fingerprint(content: Bytes | null): string {
   return content === null ? ABSENT : new Bun.CryptoHasher('sha256').update(content).digest('hex')
 }
 
+async function save(content: Bytes | null): Promise<SavedContent> {
+  return { fingerprint: fingerprint(content), packed: content && await Bun.zstdCompress(content) as Bytes }
+}
+
+async function unpack({ packed }: SavedContent): Promise<Bytes | null> {
+  return packed && await Bun.zstdDecompress(packed) as Bytes
+}
+
 export async function readFileBytes(filePath: string): Promise<Bytes | null> {
   const file = Bun.file(filePath)
   return (await file.exists()) ? await file.bytes() as Bytes : null
@@ -84,6 +98,9 @@ export class FileHistory {
   /** Work that began up to here may be missing changes. */
   private forgottenUntil = -Infinity
 
+  /** What was found out about a file, for as long as neither it nor its first version is another. */
+  private readonly diffs = new Map<string, { before: SavedContent; name: string; stamp: string; file: DiffFile | null }>()
+
   /** Counts up with every change, for whoever shows them. */
   private readonly version = createObservableStore(0)
 
@@ -99,27 +116,41 @@ export class FileHistory {
       const key = toKey(change.path)
       if (change.since >= time && !first.has(key)) first.set(key, change)
     }
-    const files = await Promise.all([...first.values()].map(async ({ path: filePath, before }): Promise<DiffFile | null> => {
-      const after = await readFileBytes(filePath).catch(() => null)
-      if (fingerprint(before) === fingerprint(after)) return null
-      const name = path.relative(root, filePath).replaceAll('\\', '/')
-      const status = before === null ? 'added' : after === null ? 'deleted' : 'modified'
-      const unseen: DiffFile = { path: name, status, additions: 0, removals: 0, hunks: [] }
-      if ([before, after].some((content) => content !== null && (content.byteLength > MAX_DIFF_BYTES || content.subarray(0, 8_192).includes(0)))) return unseen
-      const text = (content: Bytes | null) => (content === null ? '' : new TextDecoder().decode(content))
-      const diff = createUnifiedDiff({ oldPath: before && name, newPath: after && name, oldText: text(before), newText: text(after) })
-      return parseUnifiedDiff(diff, name)[0] ?? unseen
-    }))
+    const files = await Promise.all([...first].map(([key, { path: filePath, before }]) =>
+      this.compare(key, filePath, before, path.relative(root, filePath).replaceAll('\\', '/'))))
     return files.filter((file) => file !== null).sort((left, right) => left.path.localeCompare(right.path))
+  }
+
+  private async compare(key: string, filePath: string, before: SavedContent, name: string): Promise<DiffFile | null> {
+    const info = await stat(filePath).catch(() => null)
+    const stamp = info ? `${info.mtimeMs} ${info.size}` : ABSENT
+    const known = this.diffs.get(key)
+    if (known?.before === before && known.name === name && known.stamp === stamp) return known.file
+    const file = await this.createDiff(filePath, before, name)
+    this.diffs.set(key, { before, name, stamp, file })
+    return file
+  }
+
+  private async createDiff(filePath: string, saved: SavedContent, name: string): Promise<DiffFile | null> {
+    const after = await readFileBytes(filePath).catch(() => null)
+    if (saved.fingerprint === fingerprint(after)) return null
+    const before = await unpack(saved)
+    const status = before === null ? 'added' : after === null ? 'deleted' : 'modified'
+    const unseen: DiffFile = { path: name, status, additions: 0, removals: 0, hunks: [] }
+    if ([before, after].some((content) => content !== null && (content.byteLength > MAX_DIFF_BYTES || content.subarray(0, 8_192).includes(0)))) return unseen
+    const text = (content: Bytes | null) => (content === null ? '' : new TextDecoder().decode(content))
+    const diff = createUnifiedDiff({ oldPath: before && name, newPath: after && name, oldText: text(before), newText: text(after) })
+    return parseUnifiedDiff(diff, name)[0] ?? unseen
   }
 
   /** Change a file and remember how it was. */
   async change(filePath: string, content: string | null, since: number = Date.now()): Promise<void> {
     const [before, info] = await Promise.all([readFileBytes(filePath), stat(filePath).catch(() => null)])
+    const saved = await save(before)
     await writeOrDelete(filePath, content)
     this.remember({
       path: filePath,
-      before,
+      before: saved,
       mode: info?.mode,
       after: fingerprint(content === null ? null : new TextEncoder().encode(content)),
       since,
@@ -128,11 +159,13 @@ export class FileHistory {
 
   private remember(change: FileChange): void {
     this.changes.push(change)
-    this.rememberedBytes += change.before?.byteLength ?? 0
+    // Two writes within the same millisecond can leave the same size and time.
+    this.diffs.delete(toKey(change.path))
+    this.rememberedBytes += change.before.packed?.byteLength ?? 0
     while (this.rememberedBytes > this.maxBytes) {
       const dropped = this.changes.shift()
       if (!dropped) break
-      this.rememberedBytes -= dropped.before?.byteLength ?? 0
+      this.rememberedBytes -= dropped.before.packed?.byteLength ?? 0
       this.forgottenUntil = Math.max(this.forgottenUntil, dropped.since)
     }
     this.version.setState((count) => count + 1)
@@ -162,14 +195,14 @@ export class FileHistory {
       }
       try {
         const current = await readFileBytes(filePath)
-        const target = fingerprint(before)
+        const target = before.fingerprint
         // Nothing to do when it is already back, for example after a patch that failed halfway.
         if (fingerprint(current) !== target) {
           if (fingerprint(current) !== affected.at(-1)!.after) {
             result.skipped.push({ path: filePath, reason: 'changed-since' })
             continue
           }
-          await writeOrDelete(filePath, before)
+          await writeOrDelete(filePath, await unpack(before))
           if (current === null && mode !== undefined) await chmod(filePath, mode).catch(() => undefined)
           result.restored.push(filePath)
           result.redo.push({ path: filePath, content: current, undone: target })
@@ -180,7 +213,8 @@ export class FileHistory {
       }
     }
     this.changes = this.changes.filter((change) => !undone.has(change))
-    this.rememberedBytes = this.changes.reduce((sum, { before }) => sum + (before?.byteLength ?? 0), 0)
+    this.rememberedBytes = this.changes.reduce((sum, { before }) => sum + (before.packed?.byteLength ?? 0), 0)
+    this.diffs.clear()
     this.version.setState((count) => count + 1)
     return result
   }
@@ -196,8 +230,9 @@ export class FileHistory {
           continue
         }
         const mode = (await stat(filePath).catch(() => null))?.mode
+        const saved = await save(before)
         await writeOrDelete(filePath, content)
-        this.remember({ path: filePath, before, mode, after: fingerprint(content), since: Date.now() })
+        this.remember({ path: filePath, before: saved, mode, after: fingerprint(content), since: Date.now() })
         result.restored.push(filePath)
       } catch {
         result.skipped.push({ path: filePath, reason: 'failed' })
