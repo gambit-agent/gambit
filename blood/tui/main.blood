@@ -1,0 +1,240 @@
+/// `gambit` terminal UI (Blood rewrite).
+///
+/// A full-screen `pkg/tui` app: streaming transcript, tool lines with their
+/// preamble reason, input box, status bar, and a background agent worker that
+/// streams over a channel and wakes the loop through `terminal.WakeChannel`.
+namespace gambit.tui
+
+const VERSION: str = "0.26.0-blood.1"
+
+const USAGE: str = """
+gambit - terminal coding agent (Blood TUI)
+
+usage:
+  gambit [--model MODEL]
+  gambit --help
+  gambit --version
+
+keys:
+  Enter       send the prompt
+  PageUp      scroll the transcript up
+  PageDown    scroll the transcript down
+  Ctrl+C      quit
+  /help       commands (/model, /clear, /quit)
+
+config:
+  reads .env in the working directory, ~/.gambit/config.json and
+  ~/.gambit/model-selection.json (same sources and precedence as the CLI).
+"""
+
+fn parse_model_flag(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--model" && i + 1 < args.len() {
+            return Option.Some(args[i + 1].trim().clone())
+        }
+        if arg.starts_with("--model=") {
+            let value = arg[8..].trim()
+            if !value.is_empty() {
+                return Option.Some(value.clone())
+            }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn has_flag(args: Vec<str>, want: str) -> bool {
+    for arg in args {
+        if arg == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Background task: takes prompts from `requests`, runs the agent turn, and
+/// streams `Msg`s to the UI through `inbox`, waking the loop after each one.
+fn agent_worker(
+    requests: std.sync.Channel<TurnRequest>,
+    inbox: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    cfg: gambit.agent.AgentConfig,
+) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    loop {
+        let req: Option<TurnRequest> = try {
+            Option.Some(requests.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option.None
+        }
+        let .Some(request) = req else { break }
+        let outcome = gambit.agent.run_prompt(cfg, request.seed, request.prompt, |ev| {
+            let msg: Msg = match ev {
+                gambit.agent.Event.Text { text } => Msg.TextDelta { text: text.clone() },
+                gambit.agent.Event.Reasoning { text } => Msg.ReasoningDelta { text: text.clone() },
+                gambit.agent.Event.ToolStart { name, preamble, .. } => Msg.ToolStart { name: name.clone(), preamble: preamble.clone() },
+                gambit.agent.Event.ToolEnd { name, output, .. } => Msg.ToolEnd { name: name.clone(), output: output.clone() },
+            }
+            let _ = inbox.try_send(move msg)
+            let _ = waker.wake()
+        })
+        let done = Msg.TurnDone {
+            text: outcome.text.clone(),
+            messages: outcome.messages.clone(),
+            tokens: outcome.usage.total_tokens,
+            cost: outcome.usage.cost,
+            steps: outcome.steps,
+            error: outcome.error.clone(),
+        }
+        let _ = inbox.try_send(move done)
+        let _ = waker.wake()
+    }
+}
+
+/// Routes one terminal event: keys go to scrolling, the input box or a submit.
+pub fn on_event(
+    mut s: AppState,
+    ev: terminal.Event,
+    req_sink: std.sync.Sink<TurnRequest>,
+    waker: terminal.Waker,
+) -> tui.Action needs { terminal.TermWakeSys } {
+    if ev is .Key { code, mods, kind, .. } {
+        let key = tui.KeyEvent { code, mods, kind }
+        match handle_key(mut s, key) {
+            .Scroll => tui.Action.Redraw,
+            .Redraw => tui.Action.Redraw,
+            .Ignore => tui.Action.None,
+            .Submit => match prepare_submit(mut s) {
+                .Quit => tui.Action.Quit,
+                .Nothing => tui.Action.Redraw,
+                .Handled => tui.Action.Redraw,
+                .Send { request } => {
+                    match req_sink.try_send(move request) {
+                        .Ok(_) => {
+                            let _ = waker.wake()
+                        }
+                        .Err(_) => worker_lost(mut s)
+                    }
+                    tui.Action.Redraw
+                }
+            },
+        }
+    } else {
+        tui.Action.None
+    }
+}
+
+fn run_tui() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let args = std.os.args()
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0u8
+    }
+    if has_flag(args, "--version") {
+        std.sys.Stdio.write_out("gambit ${VERSION}\n") ?? ()
+        return 0u8
+    }
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let model_flag = parse_model_flag(args)
+    let cli_cfg = match try gambit.cli.load_config(cwd, model_flag, false) {
+        .Ok(cfg) => cfg,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("Error: failed to load configuration: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    let api_key = cli_cfg.api_key ?? ""
+    if api_key.trim().is_empty() {
+        std.sys.Stdio.eprintln("Error: an OpenRouter API key is required. Set OPENROUTER_API_KEY, add it to .env, or connect openrouter in ~/.gambit/config.json.")
+        return 1u8
+    }
+    let model = cli_cfg.model ?? ""
+    if model.trim().is_empty() {
+        std.sys.Stdio.eprintln("Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL, add it to .env, or pass --model.")
+        return 1u8
+    }
+    let model_name = model.trim().clone()
+    let cfg = gambit.agent.AgentConfig {
+        workspace_root: cli_cfg.workspace_root.clone(),
+        model: model_name.clone(),
+        api_key: api_key.trim().clone(),
+        base_url: cli_cfg.base_url.clone(),
+        show_reasoning: cli_cfg.show_reasoning,
+        reasoning_effort: cli_cfg.reasoning_effort.clone(),
+    }
+    let run_config = tui.RunConfig { title: "Gambit", tick_ms: 100u64 }
+    let rt = tui.Runtime.new<Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(0u64)
+    let inbox_sink = inbox.sink()
+    let requests = std.sync.Channel.new<TurnRequest>(0u64)
+    let req_sink = requests.sink()
+    let state = new_state(model_name)
+    let rc: i32 = 0i32
+    scope {
+        let waker = wake.waker()
+        let worker_waker = wake.waker()
+        let worker = fork {
+            agent_worker(requests, inbox_sink, worker_waker, cfg)
+        }
+        rc = tui.run(mut rt, mut state, run_config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg => {
+                apply_msg(mut s, move msg)
+                tui.Action.Redraw
+            } },
+            { mut s, ev, _ => on_event(mut s, ev, req_sink, waker) },
+        )
+        std.sync.Channel.close(requests)
+        let _ = std.tasks.Task.join(move worker)
+    }
+    std.sync.Channel.close(inbox)
+    let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+    let _ = std.sync.Channel.into_vec<TurnRequest>(move requests)
+    std.sync.Sink.release<Msg>(move inbox_sink)
+    std.sync.Sink.release<TurnRequest>(move req_sink)
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+    } {
+        run_tui()
+    }
+}

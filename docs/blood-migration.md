@@ -250,5 +250,37 @@ use `MemFs` + `std.sys.Env.Fixed`).
 
 Not ported yet: `--output-format stream-json` / `--events`.
 
+### Phase 4 start (2026-12-27): Blood TUI slice 1, REPL core
+
+`blood/tui` (`gambit.tui`, `ffi: Ffi {}`, deps `tui` + `gambit.cli` config) is a
+full-screen `pkg/tui` app:
+
+- `model.blood`: transcript blocks (`User`, `Assistant`, `Reasoning`, `Tool`,
+  `Notice`, `Failure`), `TurnRequest`/`Msg`, pure `apply_msg`, `handle_key`,
+  `handle_slash` (`/help`, `/model`, `/clear`, `/quit`) and `prepare_submit`.
+- `render.blood`: `wrap_lines` via `ui.tokens.wrap_break`, `build_lines` (styled
+  wrapped lines: labels, tool lines `[name] preamble` + `└ first output line`,
+  reasoning capped at 24 lines, bodies clipped at 20k chars) and `draw`
+  (transcript viewport, `> ` input row with `tui.text_input_themed`, status bar
+  with spinner, model, tokens and `$` cost).
+- `main.blood`: `tui.run` host loop; an `agent_worker` task reads prompts from a
+  channel, runs `gambit.agent.run_prompt` and streams `Msg`s to the loop through
+  a sink + `terminal.WakeChannel` waker; PageUp/PageDown scroll (follow-tail
+  until scrolled up); config comes from the same `gambit.cli.load_config` (`.env`,
+  `~/.gambit/config.json`, `model-selection.json`, `--model`, `--help`,
+  `--version`).
+- 10 new tests in `blood/tui/tests.blood` (pure transitions, slash commands,
+  key/Enter submit, paging, `tui.TestApp` draws).
+
+Verified live in a pty with the compiled `out/gambit-tui` binary (2.6 MB) and no
+env exports: welcome screen, prompt submitted, spinner while working, `[bash]`
+tool line with output, streamed reply, token/cost update in the status bar,
+clean exit on Ctrl+C. 62 workspace tests pass; `blood check` and `blood lint`
+are clean.
+
+Next TUI slices: markdown rendering (`pkg/md`), slash-command menu and input
+history, model/session pickers, permission and question overlays, sidebar and
+task drawer, session persistence.
+
 Next in phase 1: `--permission-mode` scaffolding and a `-p` parity check
 against the Bun binary on the same prompts.

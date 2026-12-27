@@ -1,0 +1,393 @@
+/// Transcript model, messages and pure state transitions for the Gambit TUI.
+///
+/// Everything in this file is free of terminal I/O so it can be tested with
+/// `tui.TestApp` and plain unit tests.
+namespace gambit.tui
+
+/// What a transcript block is; it picks the label and colours of the block.
+@derive(std.Eq, std.Show, Copy)
+pub enum BlockKind {
+    User,
+    Assistant,
+    Reasoning,
+    Tool,
+    Notice,
+    Failure,
+}
+
+/// One block in the conversation view.
+@derive(std.Eq, std.Show)
+pub struct Block {
+    pub kind: BlockKind,
+    /// Heading shown above the body (`You`, `Gambit`, a tool name, ...).
+    pub label: str,
+    /// Body text; streaming blocks grow as deltas arrive.
+    pub text: str,
+    /// One-line reason for a tool call (its preamble), or a short note.
+    pub detail: str,
+    /// True while deltas still append to this block.
+    pub streaming: bool,
+}
+
+/// One prompt handed from the UI thread to the agent worker task.
+@derive(std.Eq, std.Show)
+pub struct TurnRequest {
+    pub prompt: str,
+    /// Conversation transcript so far, so a session continues across turns.
+    pub seed: Vec<gambit.providers.Message>,
+}
+
+/// Messages delivered to the TUI loop by the agent worker task.
+@derive(std.Eq, std.Show)
+pub enum Msg {
+    TextDelta { text: str },
+    ReasoningDelta { text: str },
+    ToolStart { name: str, preamble: Option<str> },
+    ToolEnd { name: str, output: str },
+    TurnDone {
+        text: str,
+        messages: Vec<gambit.providers.Message>,
+        tokens: u64,
+        cost: f64,
+        steps: u64,
+        error: Option<str>,
+    },
+}
+
+/// Outcome of a key press that reached the app (not handled by a widget).
+@derive(std.Eq, std.Show, Copy)
+pub enum KeyOutcome {
+    Ignore,
+    Redraw,
+    Scroll,
+    Submit,
+}
+
+/// What to do after the user pressed Enter in the input box.
+@derive(std.Eq, std.Show)
+pub enum SubmitResult {
+    /// Nothing was submitted (empty input).
+    Nothing,
+    /// A slash command asked the app to exit.
+    Quit,
+    /// A slash command was handled locally.
+    Handled,
+    /// The prompt is ready to send to the agent worker.
+    Send { request: TurnRequest },
+}
+
+/// Full UI state owned by `tui.run`.
+pub struct AppState {
+    pub blocks: Vec<Block>,
+    pub input: tui.TextInputState,
+    pub history: Vec<gambit.providers.Message>,
+    pub busy: bool,
+    pub model: str,
+    pub tokens: u64,
+    pub cost: f64,
+    pub turns: u64,
+    /// Top visible wrapped line of the transcript.
+    pub scroll: u32,
+    /// Follow the tail while new content arrives.
+    pub follow: bool,
+    /// Measured by the last draw; used for scrolling.
+    pub total_lines: u64,
+    pub viewport: u64,
+    /// Streaming block indices.
+    pub open_text: Option<u64>,
+    pub open_reasoning: Option<u64>,
+    pub open_tool: Option<u64>,
+}
+
+pub const HELP_TEXT: str = "/help  show commands\n/model show the current model\n/clear clear the transcript and history\n/quit  exit gambit"
+
+pub fn new_state(move model: str) -> AppState {
+    let blocks: Vec<Block> = []
+    blocks.push(Block {
+        kind: .Notice,
+        label: "Gambit",
+        text: "Type a prompt and press Enter. /help lists commands.",
+        detail: "",
+        streaming: false,
+    })
+    AppState {
+        blocks,
+        input: tui.TextInputState.single_line(),
+        history: [],
+        busy: false,
+        model,
+        tokens: 0u64,
+        cost: 0.0,
+        turns: 0u64,
+        scroll: 0u32,
+        follow: true,
+        total_lines: 0u64,
+        viewport: 24u64,
+        open_text: Option.None,
+        open_reasoning: Option.None,
+        open_tool: Option.None,
+    }
+}
+
+fn push_block(mut s: AppState, move block: Block) -> u64 {
+    let idx = s.blocks.len()
+    s.blocks.push(move block)
+    idx
+}
+
+fn close_open(mut s: AppState) {
+    let i: u64 = 0
+    while i < s.blocks.len() {
+        if s.blocks[i].streaming {
+            s.blocks[i].streaming = false
+        }
+        i += 1
+    }
+    s.open_text = Option.None
+    s.open_reasoning = Option.None
+    s.open_tool = Option.None
+}
+
+fn notice(mut s: AppState, move text: str) {
+    let _ = push_block(mut s, Block { kind: .Notice, label: "Gambit", text, detail: "", streaming: false })
+}
+
+/// First line of a tool result, clipped for the one-line tool detail.
+pub fn summarize_tool_output(output: str) -> str {
+    let text = output.trim()
+    if text.is_empty() {
+        return "done"
+    }
+    let lines = text.split("\n")
+    let first = lines[0].clone()
+    let trimmed = first.trim().clone()
+    if trimmed.is_empty() {
+        "done"
+    } else if trimmed.len() > 120u64 {
+        let cut = trimmed.floor_char_boundary(120u64)
+        "${trimmed[0..cut]}..."
+    } else {
+        trimmed
+    }
+}
+
+/// Applies one worker or UI message to the state.
+pub fn apply_msg(mut s: AppState, move msg: Msg) {
+    match move msg {
+        Msg.TextDelta { text } => {
+            if text.is_empty() {
+                return
+            }
+            let idx: u64 = match s.open_text {
+                .Some(i) => i,
+                .None => {
+                    if s.open_reasoning.is_some() || s.open_tool.is_some() {
+                        close_open(mut s)
+                    }
+                    let i = push_block(mut s, Block {
+                        kind: .Assistant,
+                        label: "Gambit",
+                        text: "",
+                        detail: "",
+                        streaming: true,
+                    })
+                    s.open_text = Option.Some(i)
+                    i
+                }
+            }
+            s.blocks[idx].text.push(text)
+        }
+        Msg.ReasoningDelta { text } => {
+            if text.is_empty() {
+                return
+            }
+            let idx: u64 = match s.open_reasoning {
+                .Some(i) => i,
+                .None => {
+                    if s.open_text.is_some() || s.open_tool.is_some() {
+                        close_open(mut s)
+                    }
+                    let i = push_block(mut s, Block {
+                        kind: .Reasoning,
+                        label: "Thinking",
+                        text: "",
+                        detail: "",
+                        streaming: true,
+                    })
+                    s.open_reasoning = Option.Some(i)
+                    i
+                }
+            }
+            s.blocks[idx].text.push(text)
+        }
+        Msg.ToolStart { name, preamble } => {
+            close_open(mut s)
+            let detail = match preamble {
+                .Some(p) => p,
+                .None => ""
+            }
+            let i = push_block(mut s, Block {
+                kind: .Tool,
+                label: name,
+                text: "",
+                detail,
+                streaming: true,
+            })
+            s.open_tool = Option.Some(i)
+        }
+        Msg.ToolEnd { name, output } => {
+            let _ = name
+            let summary = summarize_tool_output(output)
+            match s.open_tool {
+                .Some(i) => {
+                    s.blocks[i].text = summary
+                    s.blocks[i].streaming = false
+                }
+                .None => {
+                    let _ = push_block(mut s, Block {
+                        kind: .Tool,
+                        label: "tool",
+                        text: summary,
+                        detail: "",
+                        streaming: false,
+                    })
+                }
+            }
+            s.open_tool = Option.None
+        }
+        Msg.TurnDone { text, messages, tokens, cost, steps, error } => {
+            let _ = text
+            let _ = steps
+            close_open(mut s)
+            s.busy = false
+            s.history = messages
+            s.tokens += tokens
+            s.cost += cost
+            s.turns += 1u64
+            match error {
+                .Some(message) => {
+                    let _ = push_block(mut s, Block {
+                        kind: .Failure,
+                        label: "Error",
+                        text: message,
+                        detail: "",
+                        streaming: false,
+                    })
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+/// Handles a key that no widget claimed: PageUp/PageDown scroll the transcript,
+/// everything else goes to the input box.
+pub fn handle_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
+    if ev.code == terminal.KEY_PAGE_UP {
+        s.follow = false
+        let page = if s.viewport > 0u64 { s.viewport } else { 1u64 }
+        let cur = s.scroll.to_u64()
+        s.scroll = (if cur > page { cur - page } else { 0u64 }).to_u32()
+        return .Scroll
+    }
+    if ev.code == terminal.KEY_PAGE_DOWN {
+        let page = if s.viewport > 0u64 { s.viewport } else { 1u64 }
+        let cur = s.scroll.to_u64() + page
+        let max_scroll = if s.total_lines > s.viewport { s.total_lines - s.viewport } else { 0u64 }
+        let next = if cur > max_scroll { max_scroll } else { cur }
+        s.scroll = next.to_u32()
+        s.follow = next >= max_scroll
+        return .Scroll
+    }
+    match s.input.handle_key(ev) {
+        tui.InputAction.Changed => .Redraw,
+        tui.InputAction.Submit => .Submit,
+        tui.InputAction.Cancel => {
+            s.input.clear()
+            .Redraw
+        }
+        tui.InputAction.None => .Ignore,
+    }
+}
+
+/// First whitespace-separated word of `text`.
+fn first_word(text: str) -> str {
+    let parts = text.trim().split(" ")
+    parts[0].clone()
+}
+
+/// Runs a slash command against the state.
+pub fn handle_slash(mut s: AppState, command: str) -> SubmitResult {
+    let name = first_word(command)
+    if name == "/quit" || name == "/exit" {
+        return SubmitResult.Quit
+    }
+    if name == "/clear" {
+        s.blocks.clear()
+        s.history.clear()
+        s.busy = false
+        s.tokens = 0u64
+        s.cost = 0.0
+        s.turns = 0u64
+        s.open_text = Option.None
+        s.open_reasoning = Option.None
+        s.open_tool = Option.None
+        s.scroll = 0u32
+        s.follow = true
+        notice(mut s, "Cleared.")
+        return SubmitResult.Handled
+    }
+    if name == "/help" {
+        notice(mut s, HELP_TEXT.clone())
+        return SubmitResult.Handled
+    }
+    if name == "/model" {
+        notice(mut s, "model: ${s.model}")
+        return SubmitResult.Handled
+    }
+    notice(mut s, "unknown command ${name}. Try /help.")
+    SubmitResult.Handled
+}
+
+/// Turns the current input into a transcript block and a request for the
+/// worker, or handles it as a slash command.
+pub fn prepare_submit(mut s: AppState) -> SubmitResult {
+    let text = s.input.text().trim().clone()
+    if text.is_empty() {
+        return SubmitResult.Nothing
+    }
+    if text.starts_with("/") {
+        s.input.clear()
+        return handle_slash(mut s, text)
+    }
+    if s.busy {
+        notice(mut s, "A turn is already running; wait for it to finish.")
+        return SubmitResult.Handled
+    }
+    s.input.clear()
+    close_open(mut s)
+    let _ = push_block(mut s, Block {
+        kind: .User,
+        label: "You",
+        text: text.clone(),
+        detail: "",
+        streaming: false,
+    })
+    s.busy = true
+    s.open_text = Option.None
+    s.follow = true
+    let request = TurnRequest { prompt: text, seed: s.history.clone() }
+    SubmitResult.Send { request }
+}
+
+/// Marks the turn failed when the agent worker could not accept a request.
+pub fn worker_lost(mut s: AppState) {
+    s.busy = false
+    let _ = push_block(mut s, Block {
+        kind: .Failure,
+        label: "Error",
+        text: "The agent worker stopped; restart gambit.",
+        detail: "",
+        streaming: false,
+    })
+}

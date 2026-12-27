@@ -1,0 +1,198 @@
+namespace gambit.tui
+
+test "welcome screen shows the input box and status bar" {
+    let state = new_state("qwen/qwen3.6-plus")
+    let app = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    let text = app.text()
+    let _ = dbg(text.clone())
+    assert text.contains("Type a prompt and press Enter")
+    assert text.contains("Message Gambit")
+    assert text.contains("qwen/qwen3.6-plus")
+    assert text.contains("gambit")
+}
+
+test "text deltas stream into one assistant block" {
+    let state = new_state("m")
+    apply_msg(mut state, Msg.TextDelta { text: "Hello " })
+    apply_msg(mut state, Msg.TextDelta { text: "world" })
+    assert state.blocks.len() == 2u64
+    assert state.blocks[1].kind == .Assistant
+    assert state.blocks[1].text == "Hello world"
+    let app = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    assert app.contains("Gambit")
+    assert app.contains("Hello world")
+    apply_msg(mut state, Msg.TurnDone {
+        text: "Hello world",
+        messages: [],
+        tokens: 42u64,
+        cost: 0.00125,
+        steps: 1u64,
+        error: Option.None,
+    })
+    assert !state.busy
+    assert state.tokens == 42u64
+    assert state.turns == 1u64
+    assert !state.blocks[1].streaming
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    assert app.contains("42 tok")
+    assert app.contains("$0.0013")
+}
+
+test "a tool call shows its preamble and first output line" {
+    let state = new_state("m")
+    apply_msg(mut state, Msg.TextDelta { text: "Let me check the tests" })
+    apply_msg(mut state, Msg.ToolStart { name: "bash", preamble: Option.Some("Run the test suite") })
+    apply_msg(mut state, Msg.ToolEnd { name: "bash", output: "exit_code: 0\n\nstdout:\nall green\n\nstderr: <empty>" })
+    let app = tui.TestApp.new<Msg>(70u16, 14u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    let text = app.text()
+    let _ = dbg(text.clone())
+    assert text.contains("Let me check the tests")
+    assert text.contains("[bash] Run the test suite")
+    assert text.contains("exit_code: 0")
+    assert !text.contains("all green")
+}
+
+test "reasoning streams dim and closes when text arrives" {
+    let state = new_state("m")
+    apply_msg(mut state, Msg.ReasoningDelta { text: "weighing options " })
+    apply_msg(mut state, Msg.ReasoningDelta { text: "carefully" })
+    assert state.blocks[1].kind == .Reasoning
+    assert state.blocks[1].text == "weighing options carefully"
+    apply_msg(mut state, Msg.TextDelta { text: "Answer" })
+    assert state.blocks.len() == 3u64
+    assert state.blocks[2].kind == .Assistant
+    assert !state.blocks[1].streaming
+}
+
+test "slash commands handle help, model, clear and quit" {
+    let state = new_state("m")
+    let help = prepare_submit(mut state)
+    let _ = help
+    // prepare_submit on empty input does nothing.
+    assert help == SubmitResult.Nothing
+    state.input.insert("/help")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.blocks[1].text.contains("/quit")
+    state.input.insert("/model")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.blocks[2].text == "model: m"
+    state.input.insert("/bogus")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.blocks[3].text.starts_with("unknown command /bogus")
+    state.history.push(gambit.providers.user_message("old"))
+    state.input.insert("/clear")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.history.len() == 0u64
+    assert state.blocks.len() == 1u64
+    assert state.blocks[0].text == "Cleared."
+    state.input.insert("/quit")
+    assert prepare_submit(mut state) == SubmitResult.Quit
+}
+
+test "typing and Enter prepares a turn request" {
+    let state = new_state("m")
+    let events = [
+        tui.KeyEvent { code: 'h' },
+        tui.KeyEvent { code: 'i' },
+    ]
+    for ev in events {
+        assert handle_key(mut state, ev) == KeyOutcome.Redraw
+    }
+    assert state.input.text() == "hi"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER }) == KeyOutcome.Submit
+    match prepare_submit(mut state) {
+        .Send { request } => {
+            assert request.prompt == "hi"
+            assert request.seed.len() == 0u64
+        }
+        _ => assert false
+    }
+    assert state.busy
+    assert state.input.is_empty()
+    assert state.blocks.len() == 2u64
+    assert state.blocks[1].kind == .User
+    assert state.blocks[1].text == "hi"
+    // A second prompt while busy is refused with a notice.
+    state.input.insert("again")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.blocks.len() == 3u64
+    assert state.blocks[2].text.contains("already running")
+    assert state.input.text() == "again"
+}
+
+test "PageUp and PageDown scroll the transcript" {
+    let state = new_state("m")
+    let i: u64 = 0
+    while i < 30u64 {
+        state.blocks.push(Block {
+            kind: .Notice,
+            label: "",
+            text: "line ${std.text.show(i)}",
+            detail: "",
+            streaming: false,
+        })
+        i += 1u64
+    }
+    let app = tui.TestApp.new<Msg>(40u16, 10u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    assert state.follow
+    assert state.total_lines > state.viewport
+    let bottom = state.scroll
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_PAGE_UP }) == KeyOutcome.Scroll
+    assert !state.follow
+    assert state.scroll < bottom
+    let after_up = state.scroll
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_PAGE_DOWN }) == KeyOutcome.Scroll
+    assert state.scroll >= after_up
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_PAGE_DOWN }) == KeyOutcome.Scroll
+    assert state.follow
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    assert state.scroll == bottom
+}
+
+test "a failed turn adds an Error block" {
+    let state = new_state("m")
+    state.busy = true
+    apply_msg(mut state, Msg.TurnDone {
+        text: "",
+        messages: [],
+        tokens: 5u64,
+        cost: 0.0001,
+        steps: 1u64,
+        error: Option.Some("provider answered 401"),
+    })
+    assert !state.busy
+    let last = state.blocks.len() - 1u64
+    assert state.blocks[last].kind == .Failure
+    assert state.blocks[last].text == "provider answered 401"
+    let app = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    assert app.contains("provider answered 401")
+}
+
+test "summarize_tool_output takes the first line and clips" {
+    assert summarize_tool_output("") == "done"
+    assert summarize_tool_output("\n\n  \n") == "done"
+    assert summarize_tool_output("exit_code: 0\nstdout: ok") == "exit_code: 0"
+    let long = "x"
+    let big = ""
+    let i: u64 = 0
+    while i < 200u64 {
+        big.push(long)
+        i += 1u64
+    }
+    let clipped = summarize_tool_output(big)
+    assert clipped.len() == 123u64
+    assert clipped.ends_with("...")
+}
+
+test "wrapped lines fit the requested width" {
+    let lines = wrap_lines("alpha beta gamma delta epsilon zeta eta theta", 10u64)
+    assert lines.len() > 1u64
+    for line in lines {
+        assert std.text.str_width(line) <= 10u64
+    }
+}
