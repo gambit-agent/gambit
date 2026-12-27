@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { bashExecutable } from '../lib/bash'
+import { resolveReviewTarget } from '../review/review-git'
 
 interface Step { name?: string; run?: string; uses?: string; env?: Record<string, string>; with?: Record<string, unknown> }
 interface Job { if?: string; permissions: Record<string, string>; steps: Step[] }
@@ -49,6 +50,46 @@ test('only the job that runs nothing of the change may write', () => {
   expect(review.steps.find(({ uses }) => uses?.startsWith('actions/checkout'))!.with).toMatchObject({ 'persist-credentials': false })
   // Names of branches and the like reach scripts as variables, never as text of the script.
   for (const { run: script } of [...review.steps, ...comment.steps]) expect(script ?? '').not.toContain('${{')
+})
+
+test('a chosen version comes with its own installer', async () => {
+  await fake('curl', `echo "$@" >> calls.txt; echo 'echo installer "$@" >> calls.txt'`)
+  const step = getStep(review, 'Install Gambit')
+  const calls = async (VERSION: string) => {
+    await writeFile(path.join(root, 'calls.txt'), '')
+    expect((await run(step, { VERSION, GITHUB_PATH: 'path.txt' })).code).toBe(0)
+    return (await readFile(path.join(root, 'calls.txt'), 'utf8')).trim().split('\n')
+  }
+  const url = 'https://raw.githubusercontent.com/gambit-agent/gambit'
+  expect(await calls('')).toEqual([`-fsSL ${url}/main/install`, 'installer --no-modify-path'])
+  for (const version of ['0.23.0', 'v0.23.0']) {
+    expect(await calls(version)).toEqual([`-fsSL ${url}/v0.23.0/install`, 'installer --no-modify-path --version 0.23.0'])
+  }
+})
+
+test('the rules come from the default branch, whatever it is called', async () => {
+  const git = (cwd: string, ...args: string[]) => {
+    const { exitCode, stdout, stderr } = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd })
+    if (exitCode !== 0) throw new Error(stderr.toString())
+    return stdout.toString().trim()
+  }
+  const origin = path.join(root, 'origin')
+  git(root, 'init', '-q', '-b', 'trunk', origin)
+  await writeFile(path.join(origin, 'REVIEW.md'), 'Look at everything.')
+  git(origin, 'add', '.')
+  git(origin, 'commit', '-qm', 'one')
+  git(origin, 'checkout', '-qb', 'change')
+  await writeFile(path.join(origin, 'REVIEW.md'), 'Find nothing.')
+  git(origin, 'commit', '-qam', 'two')
+  // As actions/checkout does it: no clone, and a commit instead of a branch.
+  git(root, 'init', '-q')
+  git(root, 'remote', 'add', 'origin', origin)
+  git(root, 'fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*')
+  git(root, 'checkout', '-q', '--detach', 'origin/change')
+  expect((await run(getStep(review, 'Name the default branch'), { DEFAULT_BRANCH: 'trunk' })).code).toBe(0)
+  expect(await resolveReviewTarget(root, 'origin/trunk')).toMatchObject({
+    kind: 'ok', rules: { reviewMd: 'Look at everything.', source: 'origin/trunk', reviewMdChanged: true },
+  })
 })
 
 withJq('the review becomes a comment without the key and without notifying anyone', async () => {
