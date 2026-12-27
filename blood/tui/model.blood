@@ -60,6 +60,7 @@ pub enum Job {
     NewSession,
     ListRules,
     ListRoles,
+    ListHooks,
     /// Summarize older messages.
     Compact { focus: str },
 }
@@ -71,13 +72,15 @@ pub enum Chore {
     Copy { text: str },
 }
 
-/// The user's answer to a permission question.
-@derive(std.Eq, std.Show, Copy)
+/// The user's answer to what was asked.
+@derive(std.Eq, std.Show)
 pub enum Reply {
     Allow,
     /// Allow, and add the suggested rule.
     Always,
+    /// Also when a question was closed without an answer.
     Deny,
+    Answers { answers: Vec<gambit.tools.Answer> },
 }
 
 /// One entry of a picker.
@@ -113,6 +116,14 @@ pub enum Msg {
     /// `context` is 0 when the model was not asked.
     TurnDone { context: u64, cost: f64, error: Option<str>, interrupted: bool },
     Ask { question: Question },
+    /// Questions of the model, or of the agent `who`.
+    AskAll { who: str, questions: Vec<gambit.tools.Question> },
+    ReviewPlan { plan: str },
+    /// Plan mode began or ended.
+    ModeSet { mode: gambit.permissions.Mode },
+    Click { hit: Hit },
+    /// Something the user should know, but that stops nothing.
+    Warn { text: str },
     /// What the provider offers.
     Models { models: Vec<gambit.providers.ModelInfo> },
     NoModels { reason: str },
@@ -192,7 +203,14 @@ pub struct AppState {
     /// Work not yet handed to the worker, oldest first.
     pub jobs: Vec<Job> = [],
     pub question: Option<Question> = .None,
-    /// Answer to `question`, for the host loop to pass on.
+    pub form: Option<Form> = .None,
+    pub form_input: tui.TextInputState,
+    /// Rows of the form or the plan in view, as last drawn.
+    pub form_rows: u64 = 0,
+    pub plan: Option<PlanReview> = .None,
+    /// The user chose another mode, which the worker does not know yet.
+    pub mode_changed: bool = false,
+    /// Answer to what was asked, for the host loop to pass on.
     pub reply: Option<Reply> = .None,
     /// When Ctrl+C was last pressed; a second press soon after quits.
     pub ctrl_c_at: Option<u64> = .None,
@@ -274,10 +292,14 @@ pub struct AppState {
     pub focused: bool = true,
 }
 
+/// Whether something waits for the user's answer.
+pub fn is_asked(s: AppState) -> bool { s.question.is_some() || s.form.is_some() || s.plan.is_some() }
+
 pub fn new_state(move setup: Setup) -> AppState {
     AppState {
         input: tui.TextInputState.multiline(),
         picker_query: tui.TextInputState.single_line(),
+        form_input: tui.TextInputState.multiline(),
         model: setup.model.clone(),
         effort: setup.effort.clone(),
         mode: setup.mode,
@@ -386,6 +408,14 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             }
         }
         .Ask(question) => s.question = .Some(question.clone()),
+        .AskAll { who, questions } => show_form(mut s, Form.new(who, questions)),
+        .ReviewPlan(plan) => s.plan = .Some(PlanReview { text: plan.clone() }),
+        .ModeSet(mode) => {
+            s.mode = mode
+            s.mode_changed = false
+        }
+        .Click(hit) => apply_click(mut s, hit),
+        .Warn(text) => notice(mut s, "Warning: ${text}"),
         .Models(models) => {
             s.models = models.clone()
             if s.picker == .Some(PickerKind.Model) {

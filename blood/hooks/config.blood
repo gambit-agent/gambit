@@ -1,0 +1,285 @@
+/// Reading `hooks.json`. The format is that of Claude Code's settings, so that hooks can be shared.
+namespace gambit.hooks
+
+pub const EVENTS: [str; 10] = [
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Notification", "Stop", "SubagentStart",
+    "SubagentStop", "TaskCompleted",
+]
+const DEFAULT_LIMIT_NS: u64 = 600_000_000_000
+/// The user waits for these before anything happens.
+const SHORT_LIMIT_NS: u64 = 30_000_000_000
+
+@derive(std.Eq, std.Show)
+pub struct Hook {
+    pub event: str,
+    /// Which tools, agents or kinds of event it is for. Empty for all.
+    pub matcher: str = "",
+    /// A permission rule that a call has to fit, such as `Bash(git commit:*)`. Empty for any.
+    pub condition: str = "",
+    pub command: str,
+    /// Starts the command directly instead of through a shell.
+    pub args: Option<Vec<str>> = .None,
+    pub powershell: bool = false,
+    pub limit_ns: u64,
+    /// Nobody waits for it, so it cannot change anything.
+    pub in_background: bool = false,
+    /// A failure counts as a no instead of being passed over.
+    pub strict: bool = false,
+    /// The file it comes from.
+    pub source: str,
+}
+
+fn is_tool_event(event: str) -> bool { event == "PreToolUse" || event == "PostToolUse" || event == "PostToolUseFailure" }
+
+/// Words and lists of them are names; anything else is a regular expression.
+fn is_name_list(matcher: str) -> bool {
+    for i in 0..matcher.len() {
+        let c = matcher.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != ' ' && c != ',' && c != '|' {
+            return false
+        }
+    }
+    true
+}
+
+fn names_in(matcher: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in matcher.replace("|", ",").split(",") {
+        if !part.trim().is_empty() {
+            out.push(part.trim().clone())
+        }
+    }
+    out
+}
+
+fn compile(pattern: str) -> Option<regex.Matcher> {
+    match try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) {
+        .Ok(matcher) => .Some(matcher),
+        .Err(_) => .None,
+    }
+}
+
+fn field(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    match value.get_view(name) {
+        .Some(found) => if found.is_null() { .None } else { .Some(found.to_owned()) },
+        .None => .None,
+    }
+}
+
+fn text_field(value: std.json.Value, name: str) -> str {
+    if field(value, name) is .Some(found) { (found.as_str() ?? "").clone() } else { "" }
+}
+
+/// Reads one hook, or tells what is wrong with it.
+fn read_hook(value: std.json.Value, event: str, matcher: str, source: str) -> Result<Hook, str> {
+    if !value.is_object() {
+        return .Err("is not an object")
+    }
+    if field(value, "type") is .Some(kind) && kind.as_str() != .Some("command") {
+        return .Err("has the type ${kind.encode()}; only \"command\" is supported")
+    }
+    let command = text_field(value, "command")
+    if command.trim().is_empty() {
+        return .Err("has no command")
+    }
+    let args: Option<Vec<str>> = .None
+    if field(value, "args") is .Some(list) {
+        let texts: Vec<str> = []
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) && item.as_str() is .Some(text) {
+                texts.push(text.clone())
+            }
+        }
+        if !list.is_array() || texts.len() != list.len() {
+            return .Err("has \"args\" that are not a list of texts")
+        }
+        args = .Some(texts)
+    }
+    let is_short = event == "SessionStart" || event == "UserPromptSubmit" || event == "Notification"
+    let limit = if is_short { SHORT_LIMIT_NS } else { DEFAULT_LIMIT_NS }
+    if field(value, "timeout") is .Some(given) {
+        let seconds = given.as_f64() ?? 0.0
+        if seconds <= 0.0 || seconds > 1_000_000.0 {
+            return .Err("has a \"timeout\" that is not a number of seconds")
+        }
+        limit = (seconds * 1_000_000_000.0).to_u64()
+    }
+    let shell = text_field(value, "shell")
+    if field(value, "shell").is_some() && shell != "bash" && shell != "powershell" {
+        return .Err("has a \"shell\" that is neither \"bash\" nor \"powershell\"")
+    }
+    let condition = text_field(value, "if")
+    if field(value, "if").is_some() {
+        if condition.is_empty() {
+            return .Err("has an \"if\" that is not a text")
+        }
+        if !is_tool_event(event) {
+            return .Err("has an \"if\", which only tool events support")
+        }
+        if gambit.permissions.explain_invalid(condition) is .Some(problem) {
+            return .Err("has an \"if\" that ${problem}")
+        }
+    }
+    .Ok(Hook {
+        event: event.clone(),
+        matcher: if matcher == "*" { "" } else { matcher.clone() },
+        condition,
+        command,
+        args,
+        powershell: shell == "powershell",
+        limit_ns: limit,
+        in_background: if field(value, "async") is .Some(flag) { flag.as_bool() ?? false } else { false },
+        strict: text_field(value, "onFailure") == "block",
+        source: source.clone(),
+    })
+}
+
+fn known_events() -> str {
+    let names: Vec<str> = []
+    for event in EVENTS {
+        names.push(event.clone())
+    }
+    std.text.join(names, ", ")
+}
+
+/// Reads what can be used and reports the rest: a guard that is not active must not go unnoticed.
+pub fn parse(text: str, source: str, mut problems: Vec<str>) -> Vec<Hook> {
+    let out: Vec<Hook> = []
+    let value = std.json.Value.parse(text) catch {
+        bad => {
+            problems.push("${source}: it is not valid JSON: ${bad.format()}")
+            return out
+        }
+    }
+    if field(value, "disableAllHooks") is .Some(flag) && flag.as_bool() == .Some(true) {
+        return out
+    }
+    let events = field(value, "hooks") ?? std.json.Value.Null
+    let .Object { keys, values } = events else {
+        problems.push("${source}: it has no \"hooks\" object")
+        return out
+    }
+    for i in 0..keys.len() {
+        let event = keys.get(i).clone()
+        let groups = values.get(i).clone()
+        let is_known = false
+        for known in EVENTS {
+            is_known = is_known || known == event
+        }
+        if !is_known {
+            problems.push("${source}: there is no event \"${event}\". Events: ${known_events()}")
+            continue
+        }
+        if !groups.is_array() {
+            problems.push("${source}: \"${event}\" is not a list")
+            continue
+        }
+        for g in 0..groups.len() {
+            let .Some(group) = groups.at_view(g) else { continue }
+            let handlers = field(group, "hooks") ?? std.json.Value.Null
+            let given = field(group, "matcher")
+            let matcher = text_field(group, "matcher")
+            if !handlers.is_array() || (given is .Some(found) && !found.is_str()) {
+                problems.push("${source}: an entry of \"${event}\" needs a list of \"hooks\", and its \"matcher\" has to be a text")
+                continue
+            }
+            if matcher != "*" && !is_name_list(matcher) && compile(matcher).is_none() {
+                problems.push("${source}: the matcher \"${matcher}\" of \"${event}\" is not a valid regular expression")
+                continue
+            }
+            for h in 0..handlers.len() {
+                let .Some(handler) = handlers.at_view(h) else { continue }
+                match read_hook(handler, event, matcher, source) {
+                    .Ok(hook) => out.push(hook),
+                    .Err(problem) => problems.push("${source}: a hook for \"${event}\" ${problem}"),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The hooks that apply here, and what is wrong with those that cannot.
+@derive(std.Eq, std.Show)
+pub struct Hooks {
+    pub list: Vec<Hook> = [],
+    pub problems: Vec<str> = [],
+    /// Folder of the project.
+    pub root: str = "",
+    pub bash: str = "bash",
+    /// `~/.gambit`.
+    pub data_dir: str = "",
+    /// `NAME=value`, for hooks that run without a shell.
+    env: Vec<str> = [],
+    /// Facts every hook is told.
+    pub session: str = "",
+    pub transcript: str = "",
+    pub mode: str = "default",
+}
+
+/// Reads the user's hooks, then the project's when it is trusted. The same hook in both runs once.
+pub fn load(data_dir: str, root: str, bash: str, trusted: bool) -> Hooks needs { std.sys.Fs, std.sys.Env } {
+    let hooks = Hooks { root: root.clone(), bash: bash.clone(), data_dir: data_dir.clone() }
+    let files: Vec<str> = [gambit.paths.join(data_dir, "hooks.json")]
+    let shared = gambit.paths.resolve(gambit.paths.project_root(root), gambit.permissions.PROJECT_HOOKS)
+    if trusted {
+        files.push(shared)
+    } else if gambit.files.exists(shared) {
+        hooks.problems.push("${shared}: not active, because this folder is not trusted")
+    }
+    for file in files {
+        let .Some(text) = gambit.files.read(file) else { continue }
+        for hook in parse(text, file, mut hooks.problems) {
+            if !hooks.list.any({ other => Hook { source: "", ..other.clone() } == Hook { source: "", ..hook.clone() } }) {
+                hooks.list.push(hook.clone())
+            }
+        }
+    }
+    for (name, value) in std.sys.Env.vars() {
+        hooks.env.push("${name}=${value}")
+    }
+    for name in ["GAMBIT_PROJECT_DIR", "CLAUDE_PROJECT_DIR"] {
+        hooks.env.push("${name}=${root}")
+    }
+    hooks
+}
+
+pub fn Hooks.has(hooks: Hooks, event: str) -> bool { hooks.list.any { hook => hook.event == event } }
+
+/// Answers `/hooks`.
+pub fn Hooks.describe(hooks: Hooks) -> str {
+    let lines: Vec<str> = []
+    for event in EVENTS {
+        if !hooks.has(event) {
+            continue
+        }
+        lines.push("${event}:")
+        for hook in hooks.list {
+            if hook.event != event {
+                continue
+            }
+            let limits: Vec<str> = []
+            if !hook.matcher.is_empty() {
+                limits.push("for ${hook.matcher}")
+            }
+            if !hook.condition.is_empty() {
+                limits.push("if ${hook.condition}")
+            }
+            if hook.in_background {
+                limits.push("in the background")
+            }
+            let args: Vec<str> = hook.args ?? []
+            let shown = if args.is_empty() { hook.command.clone() } else { "${hook.command} ${std.text.join(args, " ")}" }
+            lines.push("- ${shown}${if limits.is_empty() { "" } else { " (${std.text.join(limits, ", ")})" }} | ${hook.source}")
+        }
+        lines.push("")
+    }
+    for problem in hooks.problems {
+        lines.push("Not active, ${problem}")
+    }
+    if hooks.list.is_empty() {
+        lines.push("No hooks are set up.")
+    }
+    lines.push("Add commands in ~/.gambit/hooks.json, or in .gambit/hooks.json for a project. Changes apply after a restart.")
+    std.text.join(lines, "\n")
+}

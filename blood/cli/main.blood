@@ -132,11 +132,17 @@ fn execute(options: Options) -> u8 needs {
     std.sys.Random,
     http.Tls,
     http.HostLookup,
-} fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError } {
+} fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError, gambit.launch.HeldBack } {
     let format = options.format()?
     let prompt = options.text()?
     let ready = gambit.launch.prepare(options.model, options.verbose)?
-    ready.judge.store.trusted = ready.judge.store.trusted || options.trust
+    if options.trust {
+        ready.trust()
+    }
+    gambit.hooks.tidy(ready.data_dir)
+    for problem in ready.agent.hooks.problems {
+        std.sys.Stdio.eprintln("Warning: hooks: ${problem}")
+    }
     apply_prompt_options(options, mut ready.briefing)?
     ready.agent.max_steps = options.max_steps ?? gambit.agent.DEFAULT_MAX_STEPS
     ready.agent.max_cost = options.spending_limit()?
@@ -149,9 +155,10 @@ fn execute(options: Options) -> u8 needs {
         partial: options.include_partial_messages,
         mode: options.mode()?,
         allowed: options.allowed_tools.clone(),
+        workspace: ready.agent.workspace.clone(),
     }
     let (session, records) = gambit.launch.open_session(ready, options.start())?
-    ready.brief(session.id)
+    ready.brief(session, settings.mode)
     ready.agent.ends_with_turn = true
     if format is .Stream {
         print_line(InitEvent {
@@ -168,15 +175,20 @@ fn execute(options: Options) -> u8 needs {
         .Answered { text, ok } => answered(format, text, ok, gambit.providers.Usage {}),
         .Compact(focus) => {
             let done = provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
-                gambit.agent.compact_now(ready.agent, gambit.session.to_messages(records), focus)
+                gambit.agent.compact_now(ready.agent, .None, gambit.session.to_messages(records), focus)
             }
             answered(format, if done.done { "Compacted the conversation." } else { gambit.launch.NOTHING_TO_COMPACT.clone() }, true, done.usage)
         }
         .Turn(start) => {
             let history = gambit.session.to_messages(records)
-            history.append_move(gambit.launch.save_start(session, start)?)
+            let source = if history.is_empty() { "startup" } else { "resume" }
+            let begun = gambit.launch.begin_turn(ready, session, start, gambit.launch.Moment { mode: settings.mode, source }, { => false })?
+            for text in begun.warnings {
+                std.sys.Stdio.eprintln("Warning: ${text}")
+            }
+            history.append_move(begun.before.clone())
             ready.agent.active = start.active.clone()
-            run_with_agents(ready, settings, session, history, start.prompt)
+            run_with_agents(ready, settings, session, history, begun.prompt)
         }
     }
     report(settings, session.id, ready.agent.model, outcome, (std.sys.Clock.now() - started) / 1_000_000)
@@ -237,6 +249,7 @@ pub fn main() -> u8 {
             gambit.session.SessionError { message } => complain(message),
             gambit.memory.MemoryError { message } => complain(message),
             gambit.tools.ToolError { message } => complain(message),
+            gambit.launch.HeldBack { message } => complain(message),
             usage => cli.report(usage),
         }
     }

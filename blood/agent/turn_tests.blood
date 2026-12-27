@@ -35,9 +35,10 @@ layer Frontend.Print: Frontend needs { std.sys.Stdio } {
         }
         std.sys.Stdio.write_out("${line}\n") ?? ()
     }
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict {
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
         if call.function.name == "bash" { .Deny("no commands") } else { .Allow }
     }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { false }
 }
@@ -79,7 +80,8 @@ layer Frontend.Room: Frontend needs { std.sys.Stdio } {
             std.sys.Stdio.write_out("${saving.text()}\n") ?? ()
         }
     }
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict { .Allow }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { false }
 }
@@ -110,7 +112,7 @@ layer Model.Skilled: Model {
 /// Refuses every call and prints the limits it was asked with.
 layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
     fn show(event: Event) {}
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict {
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
         let names: Vec<str> = []
         for list in limits {
             for limit in list {
@@ -120,6 +122,7 @@ layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
         std.sys.Stdio.write_out("${call.function.name} [${std.text.join(names, ",")}]\n") ?? ()
         if call.function.name == "bash" { .Deny("no") } else { .Allow }
     }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { false }
 }
@@ -127,7 +130,8 @@ layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
 /// A user who stopped the turn before it began.
 layer Frontend.Impatient: Frontend {
     fn show(event: Event) {}
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict { .Allow }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { true }
 }
@@ -203,8 +207,72 @@ test "a long turn stays inside the model's window and keeps its task" {
             short.push(gambit.providers.user_message("question ${i} ${"q".repeat(400)}"))
             short.push(gambit.providers.assistant_message(.Some("answer ${"a".repeat(400)}"), []))
         }
-        let asked = compact_now(cfg, short, "tests")
+        let asked = compact_now(cfg, .None, short, "tests")
         assert asked.done && asked.messages.len() < 10 && asked.usage.cost == 1.0
-        assert !compact_now(cfg, [], "").done
+        assert !compact_now(cfg, .None, [], "").done
+    }
+}
+
+/// Asks a question, then stops.
+layer Model.Curious(steps: view std.sync.Atomic<u64>): Model {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let calls: Vec<gambit.providers.ToolCall> = []
+        let last = request.messages[request.messages.len() - 1]
+        if bump(steps) == 0 {
+            calls.push(gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "askUserQuestion", arguments: "{}" } })
+        }
+        let offered = request.tools.filter({ tool => gambit.tools.is_asking(tool.function.name) }).len()
+        let text = "${offered}: ${last.content ?? ""}"
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
+}
+
+test "questions go to the front end, when someone is there" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        let steps = std.sync.Atomic.new(0u64)
+        provide { Model.Curious(steps) } {
+            assert run_prompt(AgentConfig { can_ask: true, ..config("m") }, .None, [], "go").text == "3: blue"
+        }
+        let again = std.sync.Atomic.new(0u64)
+        provide { Model.Curious(again) } {
+            assert run_prompt(config("m"), .None, [], "go").text == "0: Nobody can answer in this run."
+        }
+    }
+}
+
+test "hooks change calls, add notes and keep the model at work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-turn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        gambit.files.save(gambit.paths.join(root, "a.txt"), "hello")?
+        gambit.files.save(gambit.paths.join(root, "b.txt"), "changed")?
+        gambit.files.save(gambit.paths.join(root, "hooks.json"), """
+{"hooks": {
+  "PreToolUse": [
+    {"matcher": "Read", "hooks": [{"command": "echo '{\\\"hookSpecificOutput\\\":{\\\"updatedInput\\\":{\\\"path\\\":\\\"b.txt\\\"},\\\"additionalContext\\\":\\\"before\\\"}}'"}]},
+    {"matcher": "Bash", "hooks": [{"command": "echo no-commands >&2; exit 2"}]}
+  ],
+  "PostToolUse": [{"hooks": [{"command": "echo after >&2; exit 2"}]}],
+  "Stop": [{"hooks": [{"command": "if [ -e done ]; then exit 0; fi; touch done; echo run-the-tests >&2; exit 2"}]}]
+}}
+""")?
+        let hooks = gambit.hooks.load(root, root, gambit.paths.bash_program(), false)
+        assert hooks.problems.is_empty() && hooks.list.len() == 4
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", api_key: "k", max_steps: 9, hooks }
+        provide { std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+            let outcome = run_prompt(cfg, .None, [], "look")
+            assert outcome.error.is_none()
+            let read = outcome.messages[2].content ?? ""
+            assert read.contains("1: changed") && read.ends_with("<hook_context>\nbefore\n\nafter\n</hook_context>")
+            assert outcome.messages[3].content == .Some("A hook of the user stopped this call: no-commands")
+            assert (outcome.messages[5].content ?? "") == "A hook of the user says that this is not finished:\n\nrun-the-tests"
+        }
     }
 }

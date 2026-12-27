@@ -113,3 +113,21 @@ test "long results are shortened where they matter least" {
     let running = Task { status: .Running, ..task("b", "", true) }
     assert report_of(task("a", "", true), "ok", [running]).ends_with("Still working: \"job b\" (task b)")
 }
+
+test "an agent's call waits for its answer" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        let _ = board.begin(1, 1)
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
+        let ask = Ask { ticket: 0, who: "job a", call, limits: [], advice: gambit.permissions.Advice {}, is_question: false }
+        // Tickets count on from the work on the board.
+        board.answer(4, Response.Judged { verdict: .Deny("not for you") })
+        board.answer(3, Response.Judged { verdict: .Allow })
+        assert board.ask(1, ask.clone()) == .Some(Response.Judged { verdict: .Allow })
+        let seen = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        assert seen.ticket == 3 && seen.who == "job a"
+        board.stop("a")
+        assert board.ask(1, ask).is_none()
+    })
+    assert ran
+}

@@ -41,14 +41,14 @@ test "it always ends well below the limit, whatever the size of the messages" {
     let cases: Vec<(u64, u64)> = [(60, 40_000), (400, 1_000), (3, 400_000), (1, 900_000)]
     for (steps, letters) in cases {
         let messages = session(steps, letters)
-        let .Some(done) = compact(messages, 80_000, false, "", { _ => .Some("S".repeat(500_000)) }) else { assert false; return }
+        let .Some(done) = compact(messages, 80_000, false, "", "", { _ => .Some("S".repeat(500_000)) }) else { assert false; return }
         assert count_tokens(done.messages) < 60_000 && is_paired(done.messages)
         assert all_text(done.messages).contains("CONSTRAINT: never touch schema.sql")
     }
     // Large arguments are cut too, and stay JSON.
     let writes: Vec<gambit.providers.Message> = [asked("go")]
     used(mut writes, "write", "{\"path\":\"a\",\"content\":\"${"x".repeat(600_000)}\"}", "ok")
-    let .Some(done) = compact(writes, 80_000, false, "", { _ => .None }) else { assert false; return }
+    let .Some(done) = compact(writes, 80_000, false, "", "", { _ => .None }) else { assert false; return }
     assert count_tokens(done.messages) < 40_000 && done.summarized == 0 && done.summary == ""
     assert std.json.Value.parse(done.messages[1].tool_calls[0].function.arguments)?.get("truncated")?.as_str().is_some()
 }
@@ -57,7 +57,7 @@ test "the user's words stay without a model to write the note" {
     let messages = session(40, 12_000)
     messages.push(asked("Also run the linter"))
     messages.push(said("ok"))
-    let .Some(done) = compact(messages, 80_000, false, "", { _ => .None }) else { assert false; return }
+    let .Some(done) = compact(messages, 80_000, false, "", "", { _ => .None }) else { assert false; return }
     let text = all_text(done.messages)
     assert text.contains("CONSTRAINT: never touch schema.sql") && text.contains("Also run the linter")
     assert done.summary.contains("Tools used: read x") && done.summary.starts_with(PREFIX) && done.summary.ends_with(SUFFIX)
@@ -67,7 +67,7 @@ test "the model gets the transcript and what to concentrate on" {
     let messages = session(40, 12_000)
     messages.insert(21, said("ROOT CAUSE is off-by-one in foo.ts:42"))?
     let seen = ""
-    let .Some(done) = compact(messages, 80_000, false, "the parser", { request =>
+    let .Some(done) = compact(messages, 80_000, false, "the parser", "", { request =>
         seen = note_prompt(request, 128_000)
         .Some("Root cause: foo.ts:42")
     }) else { assert false; return }
@@ -86,13 +86,13 @@ test "skills and changed files are carried through a second compaction" {
     for i in 1..middle.len() {
         messages.insert(i, middle[i].clone())?
     }
-    let .Some(first) = compact(messages, 80_000, false, "", { _ => .Some("note one") }) else { assert false; return }
+    let .Some(first) = compact(messages, 80_000, false, "", "", { _ => .Some("note one") }) else { assert false; return }
     let again = first.messages.clone()
     used(mut again, "write", "{\"path\":\"src/c.ts\"}", "ok")
     used(mut again, "edit", "{\"path\":\"src/a.ts\"}", "ok")
     again.append_move(session(30, 12_000).slice(1, 61))
     let previous = ""
-    let .Some(second) = compact(again, 80_000, false, "", { request =>
+    let .Some(second) = compact(again, 80_000, false, "", "", { request =>
         previous = request.previous.clone()
         .Some("note two")
     }) else { assert false; return }
@@ -108,7 +108,7 @@ test "a summary of an older version is understood" {
     let messages = session(40, 12_000)
     messages[0] = asked("${PREFIX}User: asked about widgets${SUFFIX}")
     let previous = ""
-    let .Some(_) = compact(messages, 80_000, false, "", { request =>
+    let .Some(_) = compact(messages, 80_000, false, "", "", { request =>
         previous = request.previous.clone()
         .None
     }) else { assert false; return }
@@ -121,18 +121,18 @@ test "a short conversation is only compacted when asked, and a single exchange n
         messages.push(asked("question ${i} ${"q".repeat(400)}"))
         messages.push(said("answer ${i} ${"a".repeat(400)}"))
     }
-    assert compact(messages, 80_000, false, "", { _ => .None }).is_none()
-    let .Some(done) = compact(messages, 80_000, true, "", { _ => .Some("n") }) else { assert false; return }
+    assert compact(messages, 80_000, false, "", "", { _ => .None }).is_none()
+    let .Some(done) = compact(messages, 80_000, true, "", "", { _ => .Some("n") }) else { assert false; return }
     assert done.summarized == 40 - done.kept && done.kept < 12
-    assert compact([asked("hi"), said("hello")], 80_000, true, "", { _ => .Some("n") }).is_none()
+    assert compact([asked("hi"), said("hello")], 80_000, true, "", "", { _ => .Some("n") }).is_none()
     // A summary longer than what it replaces is no use.
-    assert compact(messages, 80_000, true, "", { _ => .Some("n".repeat(30_000)) }).is_none()
-    assert compact([], 80_000, true, "", { _ => .None }).is_none()
+    assert compact(messages, 80_000, true, "", "", { _ => .Some("n".repeat(30_000)) }).is_none()
+    assert compact([], 80_000, true, "", "", { _ => .None }).is_none()
 }
 
 test "a saved compaction gives the same conversation again" {
     let messages = session(40, 12_000)
-    let .Some(done) = compact(messages, 80_000, false, "", { _ => .Some("n") }) else { assert false; return }
+    let .Some(done) = compact(messages, 80_000, false, "", "", { _ => .Some("n") }) else { assert false; return }
     assert restore(messages, done.summary, done.kept) == done.messages
     // A count that points at a result goes back to its call.
     assert is_paired(restore(messages, "s", 1)) && restore(messages, "s", 999).len() == messages.len() + 1

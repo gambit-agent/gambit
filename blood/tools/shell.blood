@@ -59,11 +59,16 @@ fn after_read(mut stream: Stream, read: Result<u64, std.sys.IoError>) -> bool {
 
 /// Runs a command to its end, its time limit, or until `stopped` says so. Stopping it stops what
 /// it started, too.
-fn run_watched(cmd: std.sys.Command, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> ()) -> ShellOutput needs {
+fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> ()) -> ShellOutput needs {
     std.sys.Process,
 } fails { std.sys.IoError, ToolError } {
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
+    let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(cmd, options)?
+    if !input.is_empty() {
+        // A program need not read what it gets.
+        child.write_all(std.bytes.of_str(input)) ?? ()
+        child.close_stdin()
+    }
     let stdout = Stream { kept: std.bytes.Bytes.new() }
     let stderr = Stream { kept: std.bytes.Bytes.new() }
     let started = std.perf.now_ns()
@@ -148,7 +153,7 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
     std.sys.arg(mut cmd, command.text)
     std.sys.in_dir(mut cmd, command.folder)
     let limit: Option<u64> = if command.timeout_ms is .Some(ms) { .Some(ms * 1_000_000) } else { .None }
-    let out = run_watched(cmd, limit, stopped, heard) catch {
+    let out = run_watched(cmd, "", limit, stopped, heard) catch {
         std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },
         _ => ?
     }
@@ -160,4 +165,42 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
 
 fn run_bash(ws: Workspace, args: BashArgs, stopped: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
     run_command(ws, command_of(ws, args)?, stopped, { _ => () })?.0
+}
+
+/// What a program printed and how it ended.
+@derive(std.Eq, std.Show)
+pub struct Printed {
+    pub code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+/// Runs a program with `input` on its standard input.
+pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process } fails { ToolError } {
+    let out = run_watched(cmd, input, .Some(limit_ns), stopped, { _ => () }) catch {
+        std.sys.IoError { kind, .. } => fail ToolError { message: "${cmd.program}: ${std.text.show(kind)}" },
+        _ => ?
+    }
+    Printed { code: out.code, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr), timed_out: out.timed_out }
+}
+
+/// Starts a program and does not wait for it.
+pub fn run_detached(cmd: std.sys.Command, input: str) needs { std.sys.Process } fails { ToolError } {
+    let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Null, stderr: .Null, own_group: true, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => fail ToolError { message: "${cmd.program}: ${std.text.show(kind)}" }
+    }
+    if !input.is_empty() {
+        child.write_all(std.bytes.of_str(input)) ?? ()
+        child.close_stdin()
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child, error } = refused
+            std.sys.IoChild.abort(move child)
+            fail ToolError { message: "${cmd.program}: ${std.text.show(error.kind)}" }
+        }
+    }
 }

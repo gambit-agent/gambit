@@ -408,3 +408,24 @@ Where the notes above disagree with it, it is right.
 - **Checked** in the compiled programs on Windows 11 against OpenRouter: agents in a batch, in the
   background and in a worktree, a question of an agent in Normal mode, going on with a finished
   agent, a message during `sleep 25`, quitting while a command runs. 184 tests pass.
+
+### Plan mode, questions and hooks (2026-12-27)
+
+- **New package:** `gambit.hooks`. It reads the same `hooks.json` as before, in the format of Claude
+  Code's settings. Hooks can stop or change a call, ask or allow in place of the mode, add notes for
+  the model, hold back a prompt and send the model back to work. `/hooks` lists them. The user's deny
+  rules and the limits of a skill still count when a hook allows a call.
+- **Questions.** `askUserQuestion` opens a form as in the TypeScript version: options, previews,
+  notes, a review before sending. Agents can ask too. In `-p` runs the tools for questions and plans
+  are neither offered nor described.
+- **Plan mode.** The plan is a file in `~/.gambit/plans/`, the only one that may be written meanwhile.
+  Approving it goes back to the mode from before.
+- **Turn context.** The time, mode and running work are saved with each prompt instead of being in
+  the system prompt, where they would cost the provider's cache.
+- **Trust.** The terminal UI asks once per repository. Without trust it starts in Normal mode and
+  runs no hooks of the project.
+- Dialogs, pickers, menus and the activity drawer can be clicked.
+- **Checked** in the compiled programs on Windows 11 against OpenRouter: two questions with previews
+  and notes, a plan rejected, changed, approved and carried out, hooks that add context, stop a
+  command and note a question, trusting and not trusting a folder by key and by mouse. 206 tests pass.
+  Not run on Linux or macOS.

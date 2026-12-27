@@ -75,6 +75,8 @@ pub enum Letter {
     Starter { text: str },
     /// What came out of work in the background.
     Report { title: str, text: str, ok: bool },
+    /// What a hook of the user still wants done.
+    Hook { text: str },
 }
 
 /// An agent's assignment.
@@ -120,7 +122,7 @@ pub struct BoardState {
     /// The conversation that is open. Reports for others are not kept.
     session: str = "",
     /// Answers to calls that nobody has taken yet.
-    answers: Vec<(u64, Verdict)> = [],
+    answers: Vec<(u64, Response)> = [],
 }
 
 pub fn BoardState.new() -> BoardState { BoardState {} }
@@ -154,6 +156,16 @@ pub struct Ask {
     pub who: str,
     pub call: gambit.providers.ToolCall,
     pub limits: Vec<Vec<gambit.tools.Active>>,
+    pub advice: gambit.permissions.Advice,
+    /// It is a question to the user: `Consulted` answers it.
+    pub is_question: bool,
+}
+
+/// The answer to an `Ask`.
+@derive(std.Eq, std.Show)
+pub enum Response {
+    Judged { verdict: Verdict },
+    Consulted { result: gambit.tools.ToolResult },
 }
 
 fn find_entry(state: BoardState, id: str) -> Option<u64> {
@@ -475,37 +487,39 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
 }
 
 /// Answers an agent that asked.
-pub fn Board.answer(board: Board, ticket: u64, verdict: Verdict) {
-    board.state.with { mut state => state.answers.push((ticket, verdict.clone())) }
+pub fn Board.answer(board: Board, ticket: u64, response: Response) {
+    board.state.with { mut state => state.answers.push((ticket, response.clone())) }
     board.changed.notify_all()
 }
 
-/// Asks the front end whether an agent may make a call.
-fn Board.ask(board: Board, number: u64, who: str, call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict {
+/// Asks the front end about a call of an agent. `.None` when the agent was stopped meanwhile, or
+/// nobody can answer any more.
+fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
     let ticket = board.state.with { mut state =>
         state.next += 1
         state.next
     }
-    if board.asks.try_send(Ask { ticket, who: who.clone(), call: call.clone(), limits: limits.clone() }).is_err() {
-        return .Deny("Nobody can answer any more.")
+    ask.ticket = ticket
+    if board.asks.try_send(move ask).is_err() {
+        return .None
     }
     while !board.is_stopped(number) {
-        let found: Option<Verdict> = board.state.with { mut state =>
+        let found: Option<Response> = board.state.with { mut state =>
             for i in 0..state.answers.len() {
                 if state.answers[i].0 == ticket {
-                    let verdict = state.answers[i].1.clone()
+                    let response = state.answers[i].1.clone()
                     state.answers.retain { answer => answer.0 != ticket }
-                    return .Some(verdict)
+                    return .Some(response)
                 }
             }
             .None
         }
-        if found is .Some(verdict) {
-            return verdict.clone()
+        if found is .Some(response) {
+            return .Some(response.clone())
         }
         board.pause()
     }
-    .Deny(CANCELLED_RESULT.clone())
+    .None
 }
 
 fn Board.is_stopped(board: Board, number: u64) -> bool {
@@ -565,7 +579,7 @@ fn Board.remember(board: Board, number: u64, work: AgentWork) {
 /// A letter as the model reads it.
 pub fn letter_text(letter: Letter) -> str {
     match letter {
-        .User(text) => text.clone(),
+        .User(text) | .Hook(text) => text.clone(),
         .Starter(text) => "[Message from the agent that started you. Take it into account now.]\n\n${text}",
         .Report { text, .. } => "[Gambit status notice, not written by the user]\n${text}",
     }

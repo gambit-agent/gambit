@@ -42,6 +42,8 @@ pub enum Event {
     Heard { letter: Letter }
     /// What a step cost. `context` is how full the model's window is.
     Spent { usage: gambit.providers.Usage, context: u64 }
+    /// Something the user should know, such as a hook that failed.
+    Warning { text: str }
 }
 
 /// Whether a tool call may run.
@@ -57,7 +59,10 @@ pub service Frontend {
     fn show(event: Event);
     /// Decides about one call. May wait for the user. Each of `limits` leaves only some tools: a call
     /// has to fit one entry of every one of them.
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict;
+    /// `advice` is what the user's hooks think of it.
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict;
+    /// Runs a call that is a question to the user, or about Plan mode; see `gambit.tools.is_asking`.
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult;
     /// Whether searches may show a file, given its path from the workspace root.
     fn may_read(path: str) -> bool;
     /// Whether the user asked to stop.
@@ -153,6 +158,12 @@ pub struct AgentConfig {
     /// What agents are told first, and what reviewers are.
     pub agent_prompt: str = "",
     pub review_prompt: str = "",
+    /// Someone is there to answer questions.
+    pub can_ask: bool = false,
+    /// Role of the agent that runs, or empty.
+    pub role: str = "",
+    /// Commands of the user that run at certain points.
+    pub hooks: gambit.hooks.Hooks = gambit.hooks.Hooks {},
     /// Nobody goes on after this turn, so results have to be waited for.
     pub ends_with_turn: bool = false,
 }
@@ -189,8 +200,23 @@ fn SkillLimits.add(mut limits: SkillLimits, active: gambit.tools.Active) {
     }
 }
 
-/// Runs one call the model asked for, if it may run.
-fn run_call(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.ToolCall, mut limits: SkillLimits) -> (str, ToolStatus) needs {
+/// Runs the hooks for something in this conversation or agent, and passes on their warnings.
+fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hooks.Outcome needs { Frontend, std.sys.Fs, std.sys.Process } {
+    if !cfg.hooks.has(about.event) {
+        return gambit.hooks.Outcome {}
+    }
+    about.agent = cfg.me.clone()
+    about.role = cfg.role.clone()
+    about.folder = cfg.workspace.root.clone()
+    let outcome = cfg.hooks.run(cfg.judge, about, { => Frontend.stopped() })
+    for text in outcome.warnings {
+        Frontend.show(Event.Warning { text: text.clone() })
+    }
+    outcome
+}
+
+/// Runs one call the model asked for, if it may run, between the hooks for it.
+fn run_call(cfg: AgentConfig, board: Option<Board>, asked: gambit.providers.ToolCall, mut limits: SkillLimits) -> (str, ToolStatus) needs {
     Frontend,
     std.sys.Fs,
     std.sys.Process,
@@ -200,32 +226,105 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.ToolC
     if Frontend.stopped() {
         return (CANCELLED_RESULT, .Cancelled)
     }
+    let call = asked.clone()
+    let about = gambit.hooks.Occasion {
+        event: "PreToolUse", tool: call.function.name.clone(), arguments: call.function.arguments.clone(), data: [("tool_use_id", gambit.hooks.text_value(call.id))],
+    }
+    let before = run_hooks(cfg, about.clone())
+    if before.blocked is .Some(why) {
+        return ("A hook of the user stopped this call: ${why}", .Failed)
+    }
+    if before.arguments is .Some(changed) {
+        call.function.arguments = changed.clone()
+        about.arguments = changed.clone()
+    }
     let active: Vec<gambit.tools.Active> = if limits.lifted { [] } else { limits.active.clone() }
     let bounds = cfg.bounds.clone()
     if !active.is_empty() {
         bounds.push(active.clone())
     }
-    if Frontend.authorize(call, bounds) is .Deny(reason) {
+    let advice = gambit.permissions.Advice { asks: before.asks, allows: before.allows, reason: before.reason.clone() }
+    if Frontend.authorize(call, bounds, advice) is .Deny(reason) {
         return (reason.clone(), .Failed)
     }
     // The user may have stopped the turn instead of answering.
     if Frontend.stopped() {
         return (CANCELLED_RESULT, .Cancelled)
     }
-    if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments) is .Some(done) {
-        return (done.text.clone(), if done.ok { .Completed } else if Frontend.stopped() { .Cancelled } else { .Failed })
+    let result = do_call(cfg, board, active, call)
+    if result.active is .Some(skill) {
+        limits.add(skill)
     }
-    let result = gambit.tools.execute(
+    if !result.ok && Frontend.stopped() {
+        return (result.text.clone(), .Cancelled)
+    }
+    about.event = if result.ok { "PostToolUse" } else { "PostToolUseFailure" }
+    about.data.push((if result.ok { "tool_response" } else { "error" }, gambit.hooks.text_value(result.text)))
+    let after = run_hooks(cfg, about)
+    let notes = before.context.clone()
+    notes.append_move(after.context.clone())
+    let output = if notes.is_empty() { result.text.clone() } else { "${result.text}\n\n${gambit.hooks.context_text(notes)}" }
+    (output, if result.ok { .Completed } else { .Failed })
+}
+
+fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if gambit.tools.is_asking(call.function.name) {
+        return if cfg.can_ask { Frontend.consult(call) } else { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
+    }
+    if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments) is .Some(done) {
+        return done.clone()
+    }
+    gambit.tools.execute(
         cfg.workspace,
         call.function.name,
         call.function.arguments,
         { path => Frontend.may_read(path) },
         { => Frontend.stopped() },
     )
-    if result.active is .Some(active) {
-        limits.add(active)
+}
+
+/// What the hooks for the end of the work still want done.
+fn left_to_do(cfg: AgentConfig, board: Option<Board>, said: str, sent_back: u64) -> Option<str> needs { Frontend, std.sys.Fs, std.sys.Process } {
+    let event = if cfg.me.is_empty() { "Stop" } else { "SubagentStop" }
+    if !cfg.hooks.has(event) {
+        return .None
     }
-    (result.text.clone(), if result.ok { .Completed } else { .Failed })
+    let running: Vec<str> = []
+    if board is .Some(shared) {
+        for task in shared.tasks(cfg.session) {
+            if !task.status.is_over() && task.started_by == cfg.me {
+                running.push(std.json.encode(HookTask { id: task.id.clone(), type: name_of(task.kind), description: task.title.clone() }))
+            }
+        }
+    }
+    let outcome = run_hooks(cfg, gambit.hooks.Occasion {
+        event,
+        subject: cfg.role.clone(),
+        data: [
+            ("stop_hook_active", std.json.Value.Bool { value: sent_back > 0 }),
+            ("last_assistant_message", gambit.hooks.text_value(said)),
+            ("background_tasks", std.json.Value.parse("[${std.text.join(running, ",")}]") ?? std.json.Value.Null),
+        ],
+    })
+    let wanted = outcome.unfinished()
+    if wanted.is_some() && sent_back >= gambit.hooks.MAX_SENT_BACK {
+        Frontend.show(Event.Warning { text: "A hook wanted more work ${gambit.hooks.MAX_SENT_BACK} times in a row. Stopped anyway." })
+        return .None
+    }
+    wanted
+}
+
+@derive(std.Json)
+struct HookTask {
+    id: str,
+    type: str,
+    description: str,
 }
 
 /// The letters that wait for this turn, as messages.
@@ -266,9 +365,13 @@ pub fn run_prompt(
     let answers: Vec<str> = []
     let error: Option<str> = .None
     let cut_off = false
+    let sent_back: u64 = 0
     let tools = gambit.tools.tool_defs(cfg.workspace)
     if board.is_some() {
         tools.append_move(delegation_defs(cfg))
+    }
+    if cfg.can_ask {
+        tools.append_move(gambit.tools.asking_defs(cfg.me.is_empty()))
     }
     if cfg.tools is .Some(offered) {
         tools.retain { tool => offered.contains(tool.function.name) }
@@ -291,7 +394,7 @@ pub fn run_prompt(
         }
         steps += 1
         let _ = read_mail(cfg, board, mut messages)
-        messages = room.fit(cfg, std.mem.take(mut messages), steps, context_tokens, mut usage)
+        messages = room.fit(cfg, board, std.mem.take(mut messages), steps, context_tokens, mut usage)
         if Frontend.stopped() {
             break
         }
@@ -327,12 +430,25 @@ pub fn run_prompt(
         }
         if calls.is_empty() {
             if !said.is_empty() {
-                answers.push(said)
+                answers.push(said.clone())
             }
-            if Frontend.stopped() || may_leave(cfg, board) {
+            if Frontend.stopped() {
                 break
             }
             // Something arrived during the last step.
+            if board is .Some(shared) && shared.has_mail(cfg.me) {
+                continue
+            }
+            if left_to_do(cfg, board, said, sent_back) is .Some(wanted) {
+                sent_back += 1
+                let letter = Letter.Hook { text: wanted.clone() }
+                Frontend.show(Event.Heard { letter: letter.clone() })
+                messages.push(gambit.providers.user_message(letter_text(letter)))
+                continue
+            }
+            if may_leave(cfg, board) {
+                break
+            }
             continue
         }
         let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()

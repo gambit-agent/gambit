@@ -1,0 +1,299 @@
+/// Drawing the form for questions.
+namespace gambit.tui
+
+/// From here on an option's preview is shown beside the options.
+const WIDE_FORM: u64 = 100
+
+/// A row of the form, with what a click on it does.
+struct FormRow {
+    row: Row,
+    hit: Option<Hit> = .None,
+}
+
+const FORM_HELP: [str; 8] = [
+    "↑↓ move · Number keys pick or toggle · Ctrl+Space toggles a choice",
+    "Click an option to pick or toggle it. Click a reviewed answer to edit it.",
+    "Enter or Tab advances · Shift+Tab goes back · ← → move the cursor",
+    "Other lets you type a custom answer. Use Shift+Tab to go back while typing.",
+    "Type to extend a description or press Ctrl+A to rewrite it. Only changed text is sent as context.",
+    "On review, use a question number or E to edit and Enter to send.",
+    "Esc undoes an edit, goes back from review or cancels from the original questions.",
+    "PgUp / PgDn scroll long questions and previews.",
+]
+
+/// Text in one colour, wrapped and indented.
+fn text_rows(text: str, ink: Ink, indent: u64, cols: u64, bold: bool = false) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in gambit.markdown.wrap_text(text, if cols > indent + 1 { cols - indent } else { 1 }) {
+        out.push(Row { pieces: [Piece { text: "${blanks(indent)}${line}", ink, bold }] })
+    }
+    out
+}
+
+/// The text being written, with a mark where the cursor is.
+fn field_rows(mut s: AppState, form: Form, indent: u64, cols: u64) -> Vec<Row> {
+    let text = s.form_input.text().clone()
+    if text.is_empty() {
+        let is_other = form.draft().focus >= form.question().options.len()
+        return [Row { pieces: [Piece { text: "${blanks(indent)}▏", ink: .Accent }, Piece { text: if is_other { "Type your answer…" } else { "" }, ink: .Muted }] }]
+    }
+    if form.marked {
+        return text_rows(text, .Background, indent, cols).map { row => Row { pieces: row.pieces.map { piece => Piece { ground: .Some(.Accent), ..piece.clone() } } } }
+    }
+    let at = s.form_input.caret()
+    text_rows("${text[0..at]}▏${text[at..]}", .Body, indent, cols)
+}
+
+/// The options of a question, and the rows of the one the user is on.
+fn option_rows(mut s: AppState, form: Form, cols: u64) -> (Vec<FormRow>, u64, u64) {
+    let (question, draft) = (form.question(), form.draft())
+    let several = allows_several(question)
+    let indent: u64 = if several { 9 } else { 5 }
+    let out: Vec<FormRow> = []
+    let (from, to): (u64, u64) = (0, 0)
+    for i in 0..question.options.len() + 1 {
+        let here = draft.focus == i
+        let is_other = i == question.options.len()
+        let label = if is_other { "Other" } else { question.options[i].label.clone() }
+        let ticked = if is_other { !draft.other.trim().is_empty() } else { draft.selected.contains(i) }
+        let check = if !several { "" } else if ticked { "[✓] " } else { "[ ] " }
+        let ground: Option<Ink> = if here { .Some(.SelectedGround) } else { .None }
+        if here {
+            from = out.len()
+        }
+        let first = true
+        for line in gambit.markdown.wrap_text(label, if cols > indent + 1 { cols - indent } else { 1 }) {
+            let mark = if first { "${if here { "›" } else { " " }} ${i + 1}. ${check}" } else { blanks(indent) }
+            out.push(FormRow { row: Row { ground, pieces: [
+                Piece { text: mark, ink: if here { .Accent } else { .Muted } }, Piece { text: line.clone(), ink: if here { .Selected } else { .User }, bold: here },
+            ] }, hit: .Some(.Option(i)) })
+            first = false
+        }
+        let below: Vec<Row> = if here {
+            field_rows(mut s, form, indent, cols)
+        } else if is_other {
+            text_rows(draft.other, .Info, indent, cols)
+        } else {
+            text_rows(draft.note(i) ?? question.options[i].description, if draft.note(i).is_some() { .Info } else { .Muted }, indent, cols)
+        }
+        for row in below {
+            out.push(FormRow { row: Row { ground, ..row.clone() }, hit: .Some(.Note(i)) })
+        }
+        if here {
+            to = out.len()
+        }
+    }
+    (out, from, to)
+}
+
+fn review_rows(form: Form, cols: u64) -> (Vec<FormRow>, u64, u64) {
+    let out: Vec<FormRow> = []
+    let (from, to): (u64, u64) = (0, 0)
+    let answers = form.answers()
+    for i in 0..form.questions.len() {
+        let here = form.index == i
+        if here {
+            from = out.len()
+        }
+        let rows = text_rows("${if here { "›" } else { " " }} ${i + 1}. ${form.questions[i].question}", if here { .Accent } else { .Body }, 0, cols)
+        rows.append_move(text_rows(answers[i].value, .User, 5, cols, true))
+        if !answers[i].notes.is_empty() {
+            rows.append_move(text_rows("Note · ${answers[i].notes}", .Info, 5, cols))
+        }
+        for row in rows {
+            out.push(FormRow { row: Row { ground: if here { .Some(.SelectedGround) } else { .None }, ..row.clone() }, hit: .Some(.Answer(i)) })
+        }
+        if here {
+            to = out.len()
+        }
+    }
+    (out, from, to)
+}
+
+fn form_hint(form: Form, compact: bool) -> str {
+    if form.help {
+        return "Press any key to return"
+    }
+    if form.page is .Review {
+        return "${if form.questions.len() > 1 { "↑↓ move · 1–${form.questions.len()}" } else { "E" }} edit · Esc back"
+    }
+    let draft = form.draft()
+    let options = form.question().options.len()
+    let is_other = draft.focus >= options
+    let escape = if form.page is .Edit {
+        "Esc undo edit"
+    } else if !is_other && draft.note(draft.focus).is_some() {
+        "Esc reset"
+    } else if is_other && !draft.other.is_empty() {
+        "Esc clear"
+    } else {
+        "Esc cancel"
+    }
+    if form.is_typing() {
+        return "${if form.index > 0 { "Shift+Tab back · " } else { "" }}↑↓ move · ${escape}"
+    }
+    let parts: Vec<str> = []
+    if !compact {
+        parts.push("↑↓ move")
+    }
+    parts.push("1–${options + 1} ${if allows_several(form.question()) { "toggle" } else { "pick" }}")
+    if !compact {
+        parts.push("Ctrl+A rewrite")
+    }
+    if form.index > 0 {
+        parts.push("Shift+Tab back")
+    }
+    parts.push(escape)
+    parts.push("? help")
+    std.text.join(parts, " · ")
+}
+
+fn draw_form_row(mut v: tui.View<Msg>, theme: u64, row: FormRow) {
+    draw_row(mut v, theme, row.row)
+    if row.hit is .Some(hit) {
+        v.on_click(Msg.Click { hit: hit.clone() })
+    }
+}
+
+/// The preview of the option the user is on.
+fn preview_rows(form: Form, cols: u64) -> Vec<Row> {
+    let (question, draft) = (form.question(), form.draft())
+    if allows_several(question) || draft.focus >= question.options.len() {
+        return []
+    }
+    let .Some(preview) = question.options[draft.focus].preview else { return [] }
+    let out: Vec<Row> = [Row { pieces: [Piece { text: " Preview", ink: .Accent }], ground: .Some(.CodeGround) }]
+    let shown: Vec<Row> = []
+    if preview.contains("```") {
+        shown = markdown_rows(preview, if cols > 3 { cols - 2 } else { 1 })
+    } else {
+        // Code and drawings as they are: Markdown would take their spaces and lines apart.
+        for line in preview.lines() {
+            shown.push(Row { pieces: [Piece { text: line.replace("\t", "    "), ink: .Code }] })
+        }
+    }
+    for row in shown {
+        let pieces: Vec<Piece> = [Piece { text: " " }]
+        for piece in fit(row.pieces, if cols > 3 { cols - 2 } else { 1 }) {
+            pieces.push(piece.clone())
+        }
+        out.push(Row { pieces, ground: .Some(.CodeGround) })
+    }
+    out
+}
+
+fn draw_form(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let .Some(form) = s.form.clone() else { return }
+    let theme = s.theme
+    let question = form.question()
+    let reviewing = form.page is .Review
+    let asking = !reviewing && !form.help
+    let compact = width < 74
+    let has_previews = !allows_several(question) && question.options.any({ option => option.preview.is_some() })
+    let beside = asking && has_previews && width >= WIDE_FORM
+    let popup = std.num.min(if beside { 112 } else { 80 }, if width > 2 { width - 2 } else { width })
+    let edge: u64 = if compact { 1 } else { 2 }
+    let cols = if popup > 2 * edge + 2 { popup - 2 * edge - 1 } else { 1 }
+    let left = if beside { cols * 45 / 100 } else { cols }
+
+    // Everything there is to see, and the part the user is on.
+    let rows: Vec<FormRow> = []
+    let (from, to): (u64, u64) = (0, 0)
+    let side: Vec<Row> = []
+    let side_at: u64 = 0
+    if form.help {
+        for line in FORM_HELP {
+            for row in text_rows(line, .Body, 0, cols) {
+                rows.push(FormRow { row: row.clone() })
+            }
+        }
+    } else if reviewing {
+        let (all, first, last) = review_rows(form, cols)
+        rows = all
+        from = first
+        to = last
+    } else {
+        for row in text_rows(question.question, .Heading, 0, cols, true) {
+            rows.push(FormRow { row: row.clone() })
+        }
+        if height > 14 {
+            rows.push(FormRow { row: Row {} })
+        }
+        side_at = rows.len()
+        let (options, first, last) = option_rows(mut s, form, left)
+        from = if first == 0 { 0 } else { side_at + first }
+        to = side_at + last
+        rows.append_move(options)
+        side = preview_rows(form, if beside { cols - left - 2 } else { cols })
+        if !beside && !side.is_empty() {
+            rows.push(FormRow { row: Row {} })
+            for row in side {
+                rows.push(FormRow { row: row.clone() })
+            }
+            side = []
+        }
+        while rows.len() < side_at + side.len() {
+            rows.push(FormRow { row: Row {} })
+        }
+    }
+    let chrome: u64 = (if compact { 7 } else { 6 }) + (if form.error.is_empty() { 0 } else { 1 })
+    let room = std.num.min(rows.len(), if height > chrome + 3 { height - chrome } else { 3 })
+    let last_top = rows.len() - room
+    if form.reveal {
+        form.scroll = if from < form.scroll { from } else if to > form.scroll + room { to - room } else { form.scroll }
+        form.reveal = false
+    }
+    form.scroll = std.num.min(form.scroll, last_top)
+    s.form_rows = room
+    let top = form.scroll
+
+    let chip = if form.help { "Shortcuts" } else if reviewing { "Review answers" } else { question.header.clone() }
+    let count = form.questions.len()
+    let place = if form.help { "" } else if reviewing { "${count} of ${count} answered" } else { "${form.index + 1} of ${count} · ${if allows_several(question) { "Choose any" } else { "Choose one" }}" }
+    let next = if reviewing { "send" } else if form.page is .Edit || form.index + 1 == count { "review" } else { "next" }
+    v.overlay("form", tui.Overlay {
+        width: .fixed(popup.to_u16()),
+        background: color(theme, .Header),
+        border: .LeftThick,
+        border_color: color(theme, .Accent),
+        padding: .xy(edge.to_u8(), 1),
+    }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            draw_pieces(mut v, theme, [Piece { text: " ${chip} ", ink: .Tool, ground: .Some(.SelectedGround), bold: true }])
+            if !form.who.is_empty() {
+                draw_pieces(mut v, theme, fit([Piece { text: " ${form.who}", ink: .Status }], cols / 3))
+            }
+            v.spacer(.Fill, .fixed(1))
+            draw_pieces(mut v, theme, [Piece { text: place }])
+        }
+        draw_row(mut v, theme, Row {})
+        for i in top..top + room {
+            if side.is_empty() || i < side_at {
+                draw_form_row(mut v, theme, rows[i])
+                continue
+            }
+            v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
+                v.col(tui.Box { width: .fixed(left.to_u16()), height: .fixed(1) }) { mut v => draw_form_row(mut v, theme, rows[i]) }
+                v.col(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                    draw_row(mut v, theme, if i - side_at < side.len() { side[i - side_at].clone() } else { Row {} })
+                }
+            }
+        }
+        if !form.error.is_empty() {
+            draw_row(mut v, theme, Row { pieces: [Piece { text: form.error.clone(), ink: .Error }] })
+        }
+        if height > 14 {
+            draw_row(mut v, theme, Row {})
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            let button = " Enter ${next} "
+            draw_pieces(mut v, theme, fit([Piece { text: form_hint(form, compact) }], if cols > button.len() + 1 { cols - button.len() - 1 } else { 1 }))
+            v.spacer(.Fill, .fixed(1))
+            if !form.help {
+                draw_pieces(mut v, theme, [Piece { text: button, ink: .Tool, ground: .Some(.SelectedGround), bold: true }])
+                v.on_click(Msg.Click { hit: .Next })
+            }
+        }
+    }
+    s.form = .Some(form)
+}

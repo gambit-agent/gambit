@@ -11,12 +11,18 @@ fn pass_on(
     chores: std.sync.Sink<Chore>,
     board: gambit.agent.Board,
 ) {
-    controls.mode.store(mode_number(s.mode), .Release)
+    // Plan mode is also begun and ended by the worker, whose news may still be on its way.
+    if s.mode_changed {
+        if s.mode is .Plan {
+            keep_mode(controls)
+        }
+        controls.mode.store(mode_number(s.mode), .Release)
+        s.mode_changed = false
+    }
     controls.stop.store(s.stopping, .Release)
     controls.window.store(window_size(s), .Release)
-    if s.reply is .Some(reply) {
+    if std.mem.take(mut s.reply) is .Some(reply) {
         let _ = answers.try_send(reply)
-        s.reply = .None
     }
     for (id, text) in std.mem.take(mut s.letters) {
         if id.is_empty() {
@@ -60,6 +66,7 @@ fn place_text(root: str) -> str needs { std.sys.Env } {
 }
 
 fn run_tui(options: Options) -> u8 needs {
+    std.sys.Stdio,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Process,
@@ -76,10 +83,25 @@ fn run_tui(options: Options) -> u8 needs {
     std.os.Libc,
     std.os.ExitCleanup,
 } fails { gambit.launch.LaunchError, gambit.session.SessionError } {
-    let .Some(mode) = gambit.permissions.Mode.parse(options.permission_mode) else {
+    let .Some(wished) = gambit.permissions.Mode.parse(options.permission_mode ?? "Auto-accept") else {
         fail gambit.launch.LaunchError { message: "--permission-mode must be Normal, Plan, Auto-accept or acceptEdits." }
     }
     let ready = gambit.launch.prepare(options.model, false)?
+    let mode = wished
+    if !ready.judge.store.trusted {
+        match ask_trust(theme_index(ready.theme ?? ""), ready.agent.workspace.root, gambit.launch.untrusted_files(ready)) {
+            .Leave => return 0,
+            .Trust => {
+                gambit.permissions.trust(ready.data_dir, ready.agent.workspace.root) catch {
+                    error => std.sys.Stdio.eprintln("Could not remember that this folder is trusted: ${error.message}")
+                }
+                ready.trust()
+            }
+            .Restrict => if options.permission_mode.is_none() {
+                mode = .Normal
+            },
+        }
+    }
     let wanted = options.resume ?? ""
     let start: gambit.launch.Start = if options.latest { .Latest } else if wanted.is_empty() { .New } else { .Id(wanted.clone()) }
     let (session, records) = gambit.launch.open_session(ready, start)?

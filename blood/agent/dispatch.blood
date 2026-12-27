@@ -14,7 +14,14 @@ layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: vie
         }
         tell_news(board, task.id, event)
     }
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict { board.ask(number, task.title, call, limits) }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
+        let ask = Ask { ticket: 0, who: task.title.clone(), call: call.clone(), limits: limits.clone(), advice: advice.clone(), is_question: false }
+        if board.ask(number, ask) is .Some(response) && response is .Judged(verdict) { verdict.clone() } else { .Deny(CANCELLED_RESULT.clone()) }
+    }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult {
+        let ask = Ask { ticket: 0, who: task.title.clone(), call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: true }
+        if board.ask(number, ask) is .Some(response) && response is .Consulted(result) { result.clone() } else { gambit.tools.ToolResult { text: CANCELLED_RESULT.clone(), ok: false } }
+    }
     fn may_read(path: str) -> bool { if judge is .Some(known) { known.may_read(path) } else { true } }
     fn stopped() -> bool { board.is_stopped(number) }
 }
@@ -81,6 +88,12 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork) needs {
         cfg.workspace.root = tree.root.clone()
     }
     let outcome = provide { Model.Live, Frontend.Agent(board, number, task, cfg.judge) } {
+        if work.history.is_empty() {
+            let started = run_hooks(cfg, gambit.hooks.Occasion { event: "SubagentStart", subject: work.role.name.clone() })
+            if !started.context.is_empty() {
+                prompt = "${prompt}\n\n${gambit.hooks.context_text(started.context)}"
+            }
+        }
         run_prompt(cfg, .Some(board), work.history.clone(), prompt)
     }
     let output = outcome.text.trim().clone()

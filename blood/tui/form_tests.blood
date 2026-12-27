@@ -1,0 +1,203 @@
+namespace gambit.tui
+
+priv fn asked(questions: Vec<gambit.tools.Question>) -> AppState {
+    let s = new_state(Setup { model: "m", mode: .Normal, session: "0fa4a5c1", place: "~/x" })
+    apply_msg(mut s, .AskAll { who: "", questions: questions.clone() })
+    s
+}
+
+priv fn choice(label: str, description: str, preview: str = "") -> gambit.tools.Choice {
+    gambit.tools.Choice { label: label.clone(), description: description.clone(), preview: if preview.is_empty() { .None } else { .Some(preview.clone()) } }
+}
+
+priv fn store_question() -> gambit.tools.Question {
+    gambit.tools.Question { question: "Which store?", header: "Store", options: [choice("SQLite", "One file", "```sql\nselect 1\n```"), choice("Files", "Plain text")] }
+}
+
+priv fn parts_question() -> gambit.tools.Question {
+    gambit.tools.Question { question: "Which parts?", header: "Parts", options: [choice("API", "Server"), choice("CLI", "Terminal"), choice("Web", "Browser")], multiSelect: .Some(true) }
+}
+
+priv fn hit_key(mut s: AppState, code: u32, mods: u8 = 0) { let _ = handle_key(mut s, tui.KeyEvent { code, mods }) }
+
+priv fn write(mut s: AppState, text: str) {
+    for key in text.chars() {
+        hit_key(mut s, key)
+    }
+}
+
+priv fn view_of(mut s: AppState, cols: u16 = 90, rows: u16 = 34) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+/// Presses the button of the mouse where `text` is.
+priv fn click_on(mut s: AppState, text: str) fails { std.NotFound } {
+    let app = tui.TestApp.new<Msg>(90, 34)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    let (col, row) = place_of(app.text(), text)?
+    let index = app.click(col.to_u16(), row.to_u16()) ?? fail std.NotFound {}
+    let msg = app.rt.msg_at(index) ?? fail std.NotFound {}
+    apply_msg(mut s, msg)
+}
+
+priv fn given(s: AppState) -> Vec<gambit.tools.Answer> { if s.reply is .Some(.Answers(answers)) { answers.clone() } else { [] } }
+
+test "a question shows its options, and a number answers it" {
+    let s = asked([store_question()])
+    let text = view_of(mut s)
+    assert text.contains(" Store ") && text.contains("1 of 1 · Choose one") && text.contains("Which store?")
+    assert text.contains("› 1. SQLite") && text.contains("One file") && text.contains("  2. Files") && text.contains("3. Other")
+    assert text.contains("↑↓ move · 1–3 pick · Ctrl+A rewrite · Esc cancel · ? help") && text.contains("Enter review")
+    // The preview is below the options, or beside them where there is room.
+    assert text.contains("Preview") && text.contains("select 1")
+    assert view_of(mut s, 140, 34).lines().any({ line => line.contains("1. SQLite") && line.contains("Preview") })
+    hit_key(mut s, '2')
+    assert view_of(mut s).contains("Review answers") && s.reply.is_none()
+    hit_key(mut s, terminal.KEY_ENTER)
+    assert s.form.is_none() && given(s) == [gambit.tools.Answer { value: "Files" }]
+}
+
+test "a preview without a code block is shown as it is" {
+    let question = gambit.tools.Question { question: "Which?", header: "Q", options: [choice("A", "", "a.py\n----\ndef f():\n    return 1"), choice("B", "")] }
+    let s = asked([question])
+    let text = view_of(mut s)
+    assert text.contains(" a.py") && text.contains("----") && text.contains("     return 1")
+}
+
+test "a description can be extended or rewritten, and another answer typed" {
+    let s = asked([store_question(), store_question()])
+    write(mut s, " with WAL 2")
+    assert view_of(mut s).contains("One file with WAL 2▏") && view_of(mut s).contains("Esc reset")
+    hit_key(mut s, terminal.KEY_ENTER)
+    assert view_of(mut s).contains("2 of 2")
+    hit_key(mut s, 'a', terminal.MOD_CTRL)
+    write(mut s, "In memory")
+    hit_key(mut s, terminal.KEY_ENTER)
+    assert view_of(mut s).contains("Note · In memory")
+    // Back to the first one, and Esc takes the change back.
+    hit_key(mut s, '1')
+    hit_key(mut s, terminal.KEY_DOWN)
+    hit_key(mut s, terminal.KEY_DOWN)
+    assert view_of(mut s).contains("Type your answer…")
+    write(mut s, "Redis")
+    hit_key(mut s, terminal.KEY_ESCAPE)
+    assert view_of(mut s).contains("Note · One file with WAL 2")
+    hit_key(mut s, '2')
+    hit_key(mut s, terminal.KEY_DOWN)
+    hit_key(mut s, terminal.KEY_DOWN)
+    paste(mut s, "Redis")
+    hit_key(mut s, terminal.KEY_ENTER)
+    hit_key(mut s, terminal.KEY_ENTER)
+    let answers = given(s)
+    assert answers.len() == 2 && answers[0].notes == "One file with WAL 2" && answers[0].preview.contains("select 1")
+    assert answers[1] == gambit.tools.Answer { value: "Redis" }
+}
+
+test "several answers are ticked, and none is refused" {
+    let s = asked([parts_question()])
+    hit_key(mut s, terminal.KEY_ENTER)
+    assert view_of(mut s).contains("Choose at least one answer.")
+    hit_key(mut s, '1')
+    hit_key(mut s, '3')
+    hit_key(mut s, ' ', terminal.MOD_CTRL)
+    hit_key(mut s, '3')
+    assert view_of(mut s).contains("[✓] API") && view_of(mut s).contains("› 3. [✓] Web") && view_of(mut s).contains("[ ] CLI")
+    hit_key(mut s, terminal.KEY_UP)
+    write(mut s, "!")
+    hit_key(mut s, terminal.KEY_ENTER)
+    hit_key(mut s, terminal.KEY_ENTER)
+    assert given(s) == [gambit.tools.Answer { value: "API, CLI, Web", notes: "CLI — Terminal!" }]
+}
+
+test "questions can be cancelled, scrolled and explained" {
+    let s = asked([store_question()])
+    hit_key(mut s, '?')
+    assert view_of(mut s).contains("Shortcuts") && view_of(mut s).contains("Press any key to return")
+    hit_key(mut s, 'x')
+    assert view_of(mut s).contains("Which store?")
+    // On a small screen the option the user is on stays in view.
+    hit_key(mut s, terminal.KEY_DOWN)
+    hit_key(mut s, terminal.KEY_DOWN)
+    assert view_of(mut s, 60, 11).contains("› 3. Other") && !view_of(mut s, 60, 11).contains("Which store?")
+    hit_key(mut s, terminal.KEY_PAGE_UP)
+    hit_key(mut s, terminal.KEY_PAGE_UP)
+    assert view_of(mut s, 60, 11).contains("Which store?")
+    let _ = view_of(mut s, 12, 6)
+    hit_key(mut s, terminal.KEY_ESCAPE)
+    assert s.form.is_none() && s.reply == .Some(Reply.Deny)
+}
+
+test "everything in a dialog can be clicked" {
+    let s = asked([store_question()])
+    click_on(mut s, "Plain text")?
+    write(mut s, " 2")
+    assert view_of(mut s).contains("Plain text 2▏")
+    click_on(mut s, "Enter review")?
+    click_on(mut s, "Which store?")?
+    click_on(mut s, "1. SQLite")?
+    click_on(mut s, "Enter send")?
+    assert given(s)[0].value == "SQLite"
+
+    s.reply = .None
+    apply_msg(mut s, .Ask(Question { subject: "Execute shell command: ls", always: .Some("Bash(ls:*)") }))
+    click_on(mut s, "always allow in this project")?
+    assert s.question.is_none() && s.reply == .Some(Reply.Always)
+
+    s.input.set_text("/")
+    click_on(mut s, "/hooks")?
+    assert s.jobs == [Job.ListHooks]
+    open_picker(mut s, .Theme)
+    click_on(mut s, THEMES[2].name)?
+    assert s.picker.is_none() && s.theme == 2
+}
+
+test "a plan is read and approved" {
+    let s = asked([store_question()])
+    hit_key(mut s, terminal.KEY_ESCAPE)
+    s.reply = .None
+    apply_msg(mut s, .ModeSet(gambit.permissions.Mode.Plan))
+    assert s.mode is .Plan && !s.mode_changed
+    let text = "# The plan\n\n"
+    for i in 0..60u64 {
+        text.push("- step ${i}\n")
+    }
+    apply_msg(mut s, .ReviewPlan(text.clone()))
+    assert view_of(mut s).contains("Plan Review") && view_of(mut s).contains("step 3") && !view_of(mut s).contains("step 59")
+    assert view_of(mut s).contains("Y approve and start coding")
+    hit_key(mut s, terminal.KEY_END)
+    assert view_of(mut s).contains("step 59")
+    let _ = handle_mouse(mut s, terminal.MOUSE_SCROLL_UP, 0, 10, 10)
+    assert !view_of(mut s).contains("step 59")
+    hit_key(mut s, terminal.KEY_HOME)
+    assert view_of(mut s).contains("step 3")
+    click_on(mut s, "N reject")?
+    assert s.plan.is_none() && s.reply == .Some(Reply.Deny)
+    apply_msg(mut s, .ReviewPlan(text))
+    hit_key(mut s, 'y')
+    assert s.reply == .Some(Reply.Allow)
+}
+
+test "stopping a turn closes what it asks, but not what an agent asks" {
+    let s = asked([store_question()])
+    s.busy = true
+    hit_key(mut s, 'c', terminal.MOD_CTRL)
+    assert s.form.is_none() && s.reply == .Some(Reply.Deny) && s.stopping
+    s.reply = .None
+    s.ctrl_c_at = .None
+    apply_msg(mut s, .AskAll { who: "Scout", questions: [store_question()] })
+    hit_key(mut s, 'c', terminal.MOD_CTRL)
+    assert s.form.is_some() && s.reply.is_none() && view_of(mut s).contains("Scout")
+}
+
+test "a folder is trusted only on purpose" {
+    let s = TrustState { theme: 0, root: "~/dev/x", files: [".gambit/hooks.json"] }
+    let app = tui.TestApp.new<TrustAnswer>(100, 24)
+    let _ = app.draw({ mut v => draw_trust(s, mut v) })
+    assert app.contains("Do you trust this folder?") && app.contains("~/dev/x") && app.contains("  .gambit/hooks.json") && app.contains("Y  Trust it")
+    assert trust_key(mut s, tui.KeyEvent { code: terminal.KEY_ENTER }) is .None
+    assert trust_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }) is .Quit && s.answer is .Leave
+    assert trust_key(mut s, tui.KeyEvent { code: 'n' }) is .Quit && s.answer is .Restrict
+    assert trust_key(mut s, tui.KeyEvent { code: 'y' }) is .Quit && s.answer is .Trust
+}

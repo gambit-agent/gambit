@@ -31,9 +31,10 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.compaction` | Summarizing older messages | |
 | `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
+| `gambit.hooks` | Commands from `hooks.json` that run at certain points, and what their answers mean | `regex` |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
-| `gambit.launch` | Startup and commands shared by both front ends | |
+| `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI, in the design of the TypeScript version | `tui`, `fuzzy`, `diff`, `git` |
@@ -47,7 +48,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`, confined to the workspace
 - [x] `bash`: time limit, stops when the user stops, `background`
 - [x] `updateTodos`
-- [ ] `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
+- [x] `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
 - [ ] `webFetch`, `webSearch` (`http`, `html`)
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
 - [ ] `slashCommand` and commands from `.gambit/commands`
@@ -58,16 +59,18 @@ Done means it works and is tested. Partly says what is missing.
 ### Conversation
 
 - [x] Saving, `--continue`, `--resume`, conversations of either version
-- [x] Permission modes, rules of the user and the project, `--allowed-tools`, trusted folders (read only)
+- [x] Permission modes, rules of the user and the project, `--allowed-tools`, trusted folders
 - [x] Step limit, `--max-cost`
 - [x] System prompt: `system.prompt.md` of the workspace, `AGENTS.md`, memories, skills, environment
 - [ ] Built-in skills `gambit` and `gambit-config`. They describe the TypeScript version, so they move with the cutover
-- [ ] Turn context, next steps, goals
-- [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. Add the plan, todos and running tasks to the summary once they exist
+- [x] Turn context: time, mode, plan file, running work. Partly: not what changed in the repository since the last turn
+- [ ] Next steps, goals
+- [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
 - [ ] Undo and redo of file changes, fork, tree
 - [ ] Usage records, `/cost`, `/context`, spending limits per conversation
 - [ ] Images
-- [ ] Hooks and plugins. Plugins are JavaScript; needs a decision
+- [x] Hooks from `hooks.json`, all events but `TaskCompleted`, which comes with teams. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
+- [ ] Plugins. They are JavaScript; needs a decision
 
 ### Providers
 
@@ -86,15 +89,15 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Multi-line composer and pasting. Partly: long pastes are not folded into `[Pasted text]`
 - [x] `@file` mentions with suggestions, `!` commands. Partly: no `@agent`, no prompt templates
 - [ ] Ctrl+R search, Ctrl+S stash
-- [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Partly: no clicks in dialogs, and copying over SSH needs OSC 52
+- [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
 - [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B); the conversation of an agent
 - [ ] Change viewer (Ctrl+G), goal and team in the sidebar, search in the drawer
 - [ ] Diagrams (`mermaid`), side-by-side changes
-- [ ] Trust question
+- [x] Trust question, form for questions, plan review
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
-- [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, and `# note` to save a memory
-- [ ] Commands: `/connect /context /cost /diff /hooks /mcp /team /goal /swarm /review /workflow /loop /fork /tree /redo`
+- [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
+- [ ] Commands: `/connect /context /cost /diff /mcp /team /goal /swarm /review /workflow /loop /fork /tree /redo`
 
 ### Around it
 
@@ -108,11 +111,10 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Order
 
-1. Plan mode and questions; hooks.
-2. Keeping agents over a restart; teams, loops, `/review` and goals.
-3. Providers, MCP, web tools.
-4. The rest of the UI.
-5. ACP, trajectories, installers, cutover.
+1. Keeping agents over a restart; teams, loops, `/review` and goals.
+2. Providers, MCP, web tools.
+3. The rest of the UI.
+4. ACP, trajectories, installers, cutover.
 
 ## Decisions on packages
 

@@ -1,0 +1,131 @@
+/// The start of a turn: what the hooks say to a prompt, and what the model is told with it.
+namespace gambit.launch
+
+/// A hook kept a message back.
+@derive(std.Eq, std.Show)
+pub struct HeldBack {
+    pub message: str,
+}
+
+/// How things are when a prompt is sent.
+@derive(std.Eq, std.Show)
+pub struct Moment {
+    pub mode: gambit.permissions.Mode,
+    /// Work in the background, a line each.
+    pub running: Vec<str> = [],
+    /// `startup`, `resume` or `clear` for the first prompt since the conversation was opened.
+    pub source: str = "",
+}
+
+/// A turn that can begin.
+@derive(std.Eq, std.Show)
+pub struct Begun {
+    /// Goes into the conversation before the prompt.
+    pub before: Vec<gambit.providers.Message>,
+    /// The prompt as the model gets it.
+    pub prompt: str,
+    /// What hooks want the user to know.
+    pub warnings: Vec<str>,
+}
+
+/// Modes by their names in Claude Code, which hooks look for.
+fn hook_mode(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "default",
+        .Plan => "plan",
+        .AcceptEdits => "acceptEdits",
+        .AutoAccept => "bypassPermissions",
+    }
+}
+
+fn mode_name(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "Normal",
+        .Plan => "Plan",
+        .AcceptEdits => "Accept edits",
+        .AutoAccept => "Auto",
+    }
+}
+
+fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// The time where the user is, as in `2026-12-26 08:55 (UTC-06:00)`.
+fn time_text() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let local = std.time.utc(std.time.Timestamp { ns: now.ns + offset * 1_000_000_000 })
+    let minutes = (if offset < 0 { -offset } else { offset }) / 60
+    "${std.time.format_civil(local, "%Y-%m-%d %H:%M")} (UTC${if offset < 0 { "-" } else { "+" }}${two(minutes / 60)}:${two(minutes % 60)})"
+}
+
+/// What the model is told with a prompt. It is saved with the prompt instead of being in the system
+/// prompt, where a clock would cost the provider's cache with every request.
+fn moment_text(ready: Ready, moment: Moment) -> str needs { std.sys.Clock } {
+    let lines: Vec<str> = ["Time: ${time_text()}", "Permission mode: ${mode_name(moment.mode)}"]
+    if moment.mode is .Plan {
+        lines.push("Plan file: ${ready.agent.workspace.plan}")
+    }
+    if !moment.running.is_empty() {
+        lines.push("Working in the background:")
+        for line in moment.running {
+            lines.push(line.clone())
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Runs the hooks for a new prompt, saves it, and answers with how the turn begins.
+pub fn begin_turn(ready: Ready, session: gambit.session.Session, start: TurnStart, moment: Moment, stopped: || -> bool) -> Begun needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.session.SessionError, HeldBack } {
+    let hooks = ready.agent.hooks.clone()
+    hooks.mode = hook_mode(moment.mode)
+    let judge: Option<gambit.permissions.Judge> = .Some(ready.judge.clone())
+    let context: Vec<str> = []
+    let warnings: Vec<str> = []
+    if !moment.source.is_empty() {
+        let opened = hooks.run(judge, gambit.hooks.Occasion {
+            event: "SessionStart", subject: moment.source.clone(), data: [("source", gambit.hooks.text_value(moment.source))],
+        }, stopped)
+        context.append_move(opened.context.clone())
+        warnings.append_move(opened.warnings.clone())
+    }
+    let told: Vec<(str, std.json.Value)> = [("prompt", gambit.hooks.text_value(start.prompt))]
+    if start.hidden is .Some(text) {
+        told.push(("hidden_context", gambit.hooks.text_value(text)))
+    }
+    let said = hooks.run(judge, gambit.hooks.Occasion { event: "UserPromptSubmit", data: told }, stopped)
+    if said.blocked is .Some(why) {
+        fail HeldBack { message: "A hook held this message back: ${why}" }
+    }
+    context.append_move(said.context.clone())
+    warnings.append_move(said.warnings.clone())
+
+    let before: Vec<gambit.providers.Message> = []
+    if start.hidden is .Some(text) {
+        session.add_hidden(text)?
+        before.push(gambit.providers.user_message(text.clone()))
+    }
+    let notes = moment_text(ready, moment)
+    if !context.is_empty() {
+        notes = "${notes}\n\n${gambit.hooks.context_text(context)}"
+    }
+    session.add_prompt(start.prompt, notes)?
+    Begun { before, prompt: gambit.session.with_context(start.prompt, notes), warnings }
+}
+
+/// Has the project's own hooks and rules count from now on.
+pub fn Ready.trust(mut ready: Ready) needs { std.sys.Fs, std.sys.Env } {
+    ready.judge.store.trusted = true
+    ready.agent.judge = .Some(ready.judge.clone())
+    ready.agent.hooks = gambit.hooks.load(ready.data_dir, ready.agent.workspace.root, ready.agent.workspace.bash, true)
+}
+
+/// Files with commands that would run if the folder were trusted.
+pub fn untrusted_files(ready: Ready) -> Vec<str> needs { std.sys.Fs } {
+    let file = gambit.paths.resolve(ready.judge.store.project, gambit.permissions.PROJECT_HOOKS)
+    if gambit.files.exists(file) { [gambit.permissions.PROJECT_HOOKS.clone()] } else { [] }
+}

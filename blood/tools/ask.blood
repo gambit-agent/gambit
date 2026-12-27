@@ -1,0 +1,137 @@
+/// Questions the model asks the user: what they look like, and how the answers are told.
+namespace gambit.tools
+
+const MAX_HEADER: u64 = 12
+
+const ASK_DESCRIPTION: str = """
+Ask the user 1-4 multiple-choice questions to resolve blocking ambiguity, preferences, or implementation decisions. Use this tool when you need to ask the user questions during execution. This allows you to:
+1. Gather user preferences or requirements
+2. Clarify ambiguous instructions
+3. Get decisions on implementation choices as you work
+4. Offer choices to the user about what direction to take.
+
+Usage notes:
+- Ask only when the answer is not discoverable from the workspace or available tools and a reasonable assumption would be risky.
+- Users will always be able to select "Other" to provide custom text input.
+- Users can add context to a choice. Read annotations[question].notes alongside the selected answer when present.
+- Use multiSelect: true to allow multiple answers to be selected for a question.
+- If you recommend a specific option, make that the first option in the list and add "(Recommended)" at the end of the label.
+- Optional `preview` on options renders a markdown box next to the options; use it only for concrete artifacts the user needs to visually compare (ASCII mockups, code snippets, diagram variations, configuration examples). Previews are ignored for multiSelect questions.
+"""
+
+const ENTER_PLAN_DESCRIPTION: str = "Enter Plan mode for complex tasks requiring exploration and design. Use this proactively when a task has multiple valid approaches, requires architectural decisions, or involves multi-file changes. Plan mode keeps the read tools, read-only shell inspection, and delegated explorer subagents available for research, while blocking workspace-mutating edits and commands. Write your Plan to the Plan file and call exitPlanMode to request user approval before you start changing code."
+
+const EXIT_PLAN_DESCRIPTION: str = "Exit Plan mode and present your Plan for user approval. Call this only after writing your Plan to the Plan file. The user will review the Plan and approve or reject it. If approved, you can proceed with implementation. If rejected, you will remain in Plan mode to refine your Plan."
+
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct Choice {
+    /// Display text for this option. Concise (1-5 words), clearly describes the choice.
+    pub label: str,
+    /// Explanation of what the option means or what happens if chosen. Include trade-offs.
+    pub description: str = "",
+    /// Optional markdown preview shown when this option is focused. Use for mockups or snippets.
+    pub preview: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json, std.JsonSchema)
+pub struct Question {
+    /// The complete question to ask. Clear, specific, ends with a question mark.
+    pub question: str,
+    /// Short label shown as a chip (max 12 chars). Examples: "Auth", "Library".
+    pub header: str,
+    /// The available choices. Must have 2-4 options. Do not include an "Other" option; the UI adds one.
+    pub options: Vec<Choice>,
+    /// When true, the user may select multiple options. Defaults to false.
+    pub multiSelect: Option<bool> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct AskArgs {
+    /// Questions to ask the user (1-4 questions).
+    pub questions: Vec<Question>,
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct PlanArgs {}
+
+/// What the user chose for one question.
+@derive(std.Eq, std.Show)
+pub struct Answer {
+    /// Labels, or the user's own words.
+    pub value: str,
+    /// What the user added to the choice.
+    pub notes: str = "",
+    pub preview: str = "",
+}
+
+/// Definitions of the tools that need someone to answer. `plans` adds those for Plan mode.
+pub fn asking_defs(plans: bool) -> Vec<gambit.providers.ToolDef> {
+    let out: Vec<gambit.providers.ToolDef> = [def<AskArgs>("askUserQuestion", ASK_DESCRIPTION.trim())]
+    if plans {
+        out.push(def<PlanArgs>("enterPlanMode", ENTER_PLAN_DESCRIPTION))
+        out.push(def<PlanArgs>("exitPlanMode", EXIT_PLAN_DESCRIPTION))
+    }
+    out
+}
+
+/// Whether a tool is one of those.
+pub fn is_asking(tool: str) -> bool { tool == "askUserQuestion" || tool == "enterPlanMode" || tool == "exitPlanMode" }
+
+/// Reads the questions of a call, checked.
+pub fn read_questions(arguments: str) -> Vec<Question> fails { ToolError } {
+    let args = parse_args<AskArgs>(arguments)?
+    if args.questions.is_empty() || args.questions.len() > 4 {
+        fail ToolError { message: "Ask 1 to 4 questions." }
+    }
+    for i in 0..args.questions.len() {
+        let question = args.questions[i]
+        if question.question.trim().is_empty() {
+            fail ToolError { message: "A question must not be empty." }
+        }
+        if question.options.len() < 2 || question.options.len() > 4 {
+            fail ToolError { message: "\"${question.question}\" needs 2 to 4 options." }
+        }
+        for k in 0..args.questions.len() {
+            if k != i && args.questions[k].question == question.question {
+                fail ToolError { message: "Question texts must be unique." }
+            }
+        }
+        for a in 0..question.options.len() {
+            for b in 0..a {
+                if question.options[a].label == question.options[b].label || question.options[a].label.trim().is_empty() {
+                    fail ToolError { message: "Option labels must be unique within question \"${question.question}\"." }
+                }
+            }
+        }
+    }
+    args.questions.map { question => Question { header: question.header[0..question.header.floor_char_boundary(std.num.min(MAX_HEADER, question.header.len()))].clone(), ..question.clone() } }
+}
+
+/// The answers as the model reads them.
+pub fn answers_text(questions: Vec<Question>, answers: Vec<Answer>) -> str {
+    let values = std.json.object()
+    let notes = std.json.object()
+    let has_notes = false
+    for i in 0..std.num.min(questions.len(), answers.len()) {
+        let answer = answers[i]
+        values.push(questions[i].question, std.json.Value.Str { value: answer.value.clone() })
+        if answer.notes.is_empty() && answer.preview.is_empty() {
+            continue
+        }
+        let note = std.json.object()
+        if !answer.preview.is_empty() {
+            note.push("preview", std.json.Value.Str { value: answer.preview.clone() })
+        }
+        if !answer.notes.is_empty() {
+            note.push("notes", std.json.Value.Str { value: answer.notes.clone() })
+        }
+        notes.push(questions[i].question, note.finish())
+        has_notes = true
+    }
+    let out = std.json.object()
+    out.push("answers", values.finish())
+    if has_notes {
+        out.push("annotations", notes.finish())
+    }
+    out.finish().encode()
+}

@@ -1,0 +1,111 @@
+/// The question whether to trust a folder, before anything of the project runs.
+namespace gambit.tui
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TrustAnswer {
+    /// Nothing was answered yet, or Gambit should not start.
+    Leave,
+    Trust,
+    /// Go on, but ask before doing things and run nothing of the project's.
+    Restrict,
+}
+
+pub struct TrustState {
+    pub theme: u64,
+    pub root: str,
+    /// Files with commands that would run.
+    pub files: Vec<str>,
+    pub answer: TrustAnswer = .Leave,
+}
+
+/// There is no default for Enter: trusting a folder should be a deliberate choice.
+pub fn trust_key(mut s: TrustState, ev: tui.KeyEvent) -> tui.Action {
+    if ev.kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    if is_ctrl(ev, 'c') || is_ctrl(ev, 'd') {
+        s.answer = .Leave
+        return .Quit
+    }
+    if (ev.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 {
+        return .None
+    }
+    if ev.code == 'y' || ev.code == 'Y' {
+        s.answer = .Trust
+    } else if ev.code == 'n' || ev.code == 'N' || ev.code == terminal.KEY_ESCAPE {
+        s.answer = .Restrict
+    } else {
+        return .None
+    }
+    .Quit
+}
+
+fn trust_line(mut v: tui.View<TrustAnswer>, theme: u64, cols: u64, text: str, ink: Ink, bold: bool) {
+    for row in gambit.markdown.wrap_text(text, cols) {
+        v.text(safe(row), tui.TextOptions { foreground: color(theme, ink), bold })
+    }
+}
+
+pub fn draw_trust(s: TrustState, mut v: tui.View<TrustAnswer>) {
+    let theme = s.theme
+    let width = v.width().to_u64()
+    let popup = std.num.min(84, if width > 4 { width - 4 } else { width })
+    let cols = if popup > 6 { popup - 6 } else { 1 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: color(theme, .Background), align: .Center, justify: .Center }) { mut v =>
+        v.col(tui.Box {
+            width: .fixed(popup.to_u16()), height: .Hug, background: color(theme, .Header), border: .LeftThick, border_color: color(theme, .InputBorder),
+            padding: .xy(2, 1), gap: 1,
+        }) { mut v =>
+            trust_line(mut v, theme, cols, "Do you trust this folder?", .Accent, true)
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v => trust_line(mut v, theme, cols, s.root, .User, false) }
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                trust_line(mut v, theme, cols, "Trust it only if you know where its files came from. In a trusted folder Gambit edits files and runs commands without asking, and runs the project's hooks.", .Status, false)
+            }
+            if !s.files.is_empty() {
+                v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                    trust_line(mut v, theme, cols, "Files whose commands it will run:", .Warning, false)
+                    for file in s.files {
+                        trust_line(mut v, theme, cols, "  ${file}", .Status, false)
+                    }
+                }
+            }
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                v.col(tui.Box { width: .Fill, height: .Hug }) { mut v => trust_line(mut v, theme, cols, "Y  Trust it and remember my choice", .User, false) }
+                v.on_click(TrustAnswer.Trust)
+                v.col(tui.Box { width: .Fill, height: .Hug }) { mut v => trust_line(mut v, theme, cols, "N  Continue without trusting: ask before acting, no project hooks", .User, false) }
+                v.on_click(TrustAnswer.Restrict)
+            }
+        }
+    }
+}
+
+/// Asks on a screen of its own.
+fn ask_trust(theme: u64, root: str, files: Vec<str>) -> TrustAnswer needs {
+    std.sys.Env,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let state = TrustState { theme, root: root.clone(), files: files.clone() }
+    let config = tui.RunConfig { title: "Gambit" }
+    let rt = tui.Runtime.new<TrustAnswer>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<TrustAnswer>(0)
+    let _ = tui.run(mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw_trust(s, mut v) },
+        { mut s, move answer => {
+            s.answer = answer
+            tui.Action.Quit
+        } },
+        { mut s, ev, _ => match ev {
+            .Key { code, mods, kind, .. } => trust_key(mut s, tui.KeyEvent { code, mods, kind }),
+            _ => tui.Action.None,
+        } },
+    )
+    std.sync.Channel.close(inbox)
+    let _ = std.sync.Channel.into_vec<TrustAnswer>(move inbox)
+    state.answer
+}

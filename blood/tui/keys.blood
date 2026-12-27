@@ -12,7 +12,7 @@ pub struct SlashCommand {
     pub description: str,
 }
 
-const COMMANDS: [(str, str); 14] = [
+const COMMANDS: [(str, str); 15] = [
     ("/help", "Show commands and keys"),
     ("/clear", "Start a new conversation"),
     ("/model", "Choose a model"),
@@ -24,6 +24,7 @@ const COMMANDS: [(str, str); 14] = [
     ("/agents", "List the kinds of agents"),
     ("/sidebar", "Show or hide the sidebar"),
     ("/permissions", "Show the rules that apply here"),
+    ("/hooks", "Show the hooks that run, and what is wrong with others"),
     ("/mode", "Change what Gambit may do without asking"),
     ("/themes", "Choose the colours"),
     ("/quit", "Exit Gambit"),
@@ -68,15 +69,22 @@ fn stop_turn(mut s: AppState) {
     if s.question is .Some(question) && question.who.is_empty() {
         answer(mut s, .Deny)
     }
+    if s.plan.is_some() {
+        settle_plan(mut s, false)
+    }
+    if s.form is .Some(form) && form.who.is_empty() {
+        cancel_form(mut s)
+    }
 }
 
 fn answer(mut s: AppState, reply: Reply) {
     s.question = .None
-    s.reply = .Some(reply)
+    s.reply = .Some(reply.clone())
 }
 
 fn change_mode(mut s: AppState, mode: gambit.permissions.Mode) {
     s.mode = mode
+    s.mode_changed = true
     // A question the new mode would not have asked is settled. One asked by a rule stays.
     if mode is .AutoAccept && s.question is .Some(question) && question.because.is_none() {
         answer(mut s, .Allow)
@@ -108,8 +116,16 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         }
         return .Redraw
     }
+    if s.form.is_some() {
+        form_key(mut s, ev)
+        return .Redraw
+    }
     if ev.code == terminal.KEY_TAB && (ev.mods & terminal.MOD_SHIFT) != 0 {
         change_mode(mut s, s.mode.next())
+        return .Redraw
+    }
+    if s.plan.is_some() {
+        plan_key(mut s, ev)
         return .Redraw
     }
     if s.question.is_some() {
@@ -404,6 +420,7 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             s.sidebar = !s.sidebar
             s.jobs.push(.SetSidebar(s.sidebar))
         }
+        "/hooks" => s.jobs.push(.ListHooks),
         "/permissions" => s.jobs.push(.ListRules),
         "/mode" => {
             let mode: Option<gambit.permissions.Mode> = if argument.is_empty() { .Some(s.mode.next()) } else { gambit.permissions.Mode.parse(argument) }
@@ -430,7 +447,11 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
 
 /// Puts pasted text where it is being typed.
 pub fn paste(mut s: AppState, text: str) {
-    if s.question.is_some() {
+    if s.form.is_some() {
+        paste_into_form(mut s, text)
+        return
+    }
+    if is_asked(s) {
         return
     }
     if s.picker.is_some() {
