@@ -1,0 +1,89 @@
+namespace gambit.agent
+
+test "read shows numbered lines and paging" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "alpha\nbeta\ngamma\n")?
+        let out = read_file_tool("/w", "{\"path\":\"a.txt\"}")
+        assert out.contains("<path>a.txt</path>")
+        assert out.contains("1: alpha")
+        assert out.contains("3: gamma")
+        assert out.contains("(End of file - total 3 lines)")
+        let page = read_file_tool("/w", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":1}")
+        assert page.contains("2: beta")
+        assert !page.contains("1: alpha")
+        assert page.contains("Use offset=3 to continue")
+    }
+}
+
+test "read reports missing files" {
+    provide { std.sys.MemFs } {
+        let out = read_file_tool("/w", "{\"path\":\"nope.txt\"}")
+        assert out == "File not found: nope.txt"
+    }
+}
+
+test "read lists directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.write_text("/w/b.txt", "b")?
+        std.sys.write_text("/w/a.txt", "a")?
+        let out = read_file_tool("/w", "{\"path\":\"\"}")
+        let _ = dbg(out.clone())
+        let out2 = read_file_tool("/w", "{\"path\":\".\"}")
+        assert out2.contains("<type>directory</type>")
+        assert out2.contains("sub/")
+    }
+}
+
+test "write creates and reports bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let a = write_file_tool("/w", "{\"path\":\"new.txt\",\"content\":\"hello\"}")
+        assert a == "Wrote 5 bytes to new file new.txt."
+        let b = write_file_tool("/w", "{\"path\":\"new.txt\",\"content\":\"bye\"}")
+        assert b == "Wrote 3 bytes to new.txt."
+        assert std.sys.Fs.read_text("/w/new.txt")? == "bye"
+    }
+}
+
+test "edit replaces a unique match" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "one two three")?
+        let a = edit_file_tool("/w", "{\"path\":\"a.txt\",\"oldString\":\"two\",\"newString\":\"2\"}")
+        assert a == "Edited a.txt."
+        assert std.sys.Fs.read_text("/w/a.txt")? == "one 2 three"
+        let b = edit_file_tool("/w", "{\"path\":\"a.txt\",\"oldString\":\"nope\",\"newString\":\"x\"}")
+        assert b.starts_with("Could not find oldString")
+    }
+}
+
+test "edit refuses ambiguous matches without replaceAll" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "x x x")?
+        let a = edit_file_tool("/w", "{\"path\":\"a.txt\",\"oldString\":\"x\",\"newString\":\"y\"}")
+        assert a.starts_with("Found multiple matches")
+        let b = edit_file_tool("/w", "{\"path\":\"a.txt\",\"oldString\":\"x\",\"newString\":\"y\",\"replaceAll\":true}")
+        assert b == "Edited a.txt."
+        assert std.sys.Fs.read_text("/w/a.txt")? == "y y y"
+    }
+}
+
+test "bash runs a command and reports its exit code" {
+    provide { std.sys.Host } {
+        let out = bash_tool("/tmp", "{\"command\":\"echo hi; exit 3\"}")
+        let _ = dbg(out.clone())
+        assert out.contains("exit_code: 3")
+        assert out.contains("stdout:\nhi")
+        assert out.contains("stderr: <empty>")
+    }
+}
+
+test "unknown tool explains what exists" {
+    provide { std.sys.Host } {
+        let out = execute_tool("nope", "{}", "/tmp")
+        assert out.starts_with("Unknown tool \"nope\"")
+    }
+}

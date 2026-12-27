@@ -1,5 +1,393 @@
+/// The agent turn loop and its built-in tools.
+///
+/// Phase 1 of the Blood rewrite: one conversation turn that streams a model
+/// step, runs the tool calls it asks for (`read`, `write`, `edit`, `bash`), and
+/// loops until the model answers in text. Tool output formats mirror the
+/// TypeScript implementation in `src/tools/builtins/` so transcripts stay
+/// comparable during the migration.
 namespace gambit.agent
 
-pub fn placeholder() -> str {
-    "gambit.agent\n"
+const MAX_FILE_CHARS: u64 = 60_000
+const MAX_LINE_LENGTH: u64 = 2_000
+const DEFAULT_READ_LIMIT: u64 = 2_000
+const MAX_SHELL_OUTPUT: u64 = 60_000
+
+pub const DEFAULT_MAX_STEPS: u64 = 32
+
+pub const DEFAULT_SYSTEM_PROMPT: str = """
+You are Gambit, a terminal coding agent. You help the user with software tasks in the current workspace by reading files, editing them and running commands. Use the tools for file and shell work instead of guessing. Start every reply with what you found or changed, be concise, and end with the next step the user can take. Never invent work that was not asked for.
+"""
+
+/// Configuration for one agent run.
+@derive(std.Eq, std.Show)
+pub struct AgentConfig {
+    pub workspace_root: str,
+    pub model: str,
+    pub api_key: str,
+    pub base_url: str = "https://openrouter.ai/api/v1",
+    pub max_steps: u64 = DEFAULT_MAX_STEPS,
+    pub system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+}
+
+/// Result of one run: the final answer plus what it cost.
+@derive(std.Eq, std.Show)
+pub struct RunOutcome {
+    pub text: str,
+    pub usage: gambit.providers.Usage,
+    pub steps: u64,
+    pub error: Option<str>,
+    /// Full transcript, ready to be saved or continued.
+    pub messages: Vec<gambit.providers.Message>,
+}
+
+/// Tool definitions sent with every request.
+pub fn tool_defs() -> Vec<gambit.providers.ToolDef> {
+    let defs: Vec<gambit.providers.ToolDef> = []
+    defs.push(gambit.providers.tool_def(
+        "read",
+        "Read a file or directory with line-numbered, paged output using path, offset, and limit.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file or directory path, or an absolute path.\"},\"offset\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Optional 1-indexed line or directory-entry offset. Defaults to 1.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Optional maximum number of lines or directory entries to return. Defaults to 2000.\"}},\"required\":[\"path\"]}",
+    ))
+    defs.push(gambit.providers.tool_def(
+        "write",
+        "Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path to create or overwrite.\"},\"content\":{\"type\":\"string\",\"description\":\"Complete file contents. This overwrites the target file.\"}},\"required\":[\"path\",\"content\"]}",
+    ))
+    defs.push(gambit.providers.tool_def(
+        "edit",
+        "Replace exact text in an existing workspace file using oldString and newString.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path to modify.\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace. Must uniquely identify the intended edit unless replaceAll is true.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text. Must be different from oldString.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences of oldString. Defaults to false.\"}},\"required\":[\"path\",\"oldString\",\"newString\"]}",
+    ))
+    defs.push(gambit.providers.tool_def(
+        "bash",
+        "Run terminal commands with bash -lc; prefer read/edit/write tools for file operations.",
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Command to execute using bash -lc from the workspace root.\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Optional timeout in milliseconds.\"},\"workdir\":{\"type\":\"string\",\"description\":\"Optional workspace-relative working directory.\"}},\"required\":[\"command\"]}",
+    ))
+    defs
+}
+
+fn resolve_path(root: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else {
+        std.path.join(root, path)
+    }
+}
+
+fn display_path(root: str, path: str) -> str {
+    if path.starts_with("/") {
+        let rel = std.path.relative(root, path)
+        if rel == path || rel.starts_with("..") {
+            path.clone()
+        } else {
+            rel
+        }
+    } else if path.starts_with("./") {
+        path[2..].clone()
+    } else {
+        path.clone()
+    }
+}
+
+fn arg_str(doc: std.json.Cursor, key: str, fallback: str) -> str {
+    let v: Option<str> = try { doc.opt_str(key)? } catch { std.json.Bad { .. } => Option.None }
+    v ?? fallback
+}
+
+fn arg_u64(doc: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let v: Option<u64> = try { doc.opt_u64(key)? } catch { std.json.Bad { .. } => Option.None }
+    v ?? fallback
+}
+
+fn arg_bool(doc: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let v: Option<bool> = try { doc.opt_bool(key)? } catch { std.json.Bad { .. } => Option.None }
+    v ?? fallback
+}
+
+fn truncate_chars(text: str, max: u64) -> str {
+    if text.len() <= max {
+        text.clone()
+    } else {
+        let cut = text.floor_char_boundary(max)
+        "${text[0..cut]}\n...\n[truncated ${std.text.show(text.len() - max)} characters]"
+    }
+}
+
+fn truncate_line(line: str) -> str {
+    if line.len() <= MAX_LINE_LENGTH {
+        line.clone()
+    } else {
+        let cut = line.floor_char_boundary(MAX_LINE_LENGTH)
+        "${line[0..cut]}... (line truncated to ${std.text.show(MAX_LINE_LENGTH)} chars)"
+    }
+}
+
+fn read_directory(root: str, path: str, display: str, offset: u64, limit: u64) -> str needs { std.sys.Fs } {
+    let entries: Vec<str> = []
+    let listed = try { std.sys.Fs.list(path)? } catch { err => return "Cannot list ${display}: ${std.text.show(err)}" }
+    for entry in listed {
+        let suffix = match entry.kind {
+            std.sys.FileKind.Dir => "/",
+            _ => ""
+        }
+        entries.push("${entry.name}${suffix}")
+    }
+    entries.sort()
+    let total = entries.len()
+    let start = if offset > 0u64 { offset - 1u64 } else { 0u64 }
+    if start >= total && !(total == 0u64 && offset == 1u64) {
+        return "Offset ${std.text.show(offset)} is out of range for ${display} (${std.text.show(total)} entries)."
+    }
+    let end = std.num.min(start + limit, total)
+    let rows: Vec<str> = []
+    for i in start..end {
+        rows.push(entries[i].clone())
+    }
+    let body = std.text.join(rows, "\n")
+    let last = offset + (end - start) - 1u64
+    let footer = if end < total {
+        "(Showing entries ${std.text.show(offset)}-${std.text.show(last)} of ${std.text.show(total)}. Use offset=${std.text.show(last + 1u64)} to continue.)"
+    } else {
+        "(End of directory - total ${std.text.show(total)} entries)"
+    }
+    "<path>${display}</path>\n<type>directory</type>\n<entries>\n${body}\n\n${footer}\n</entries>"
+}
+
+fn read_file_tool(root: str, args: str) -> str needs { std.sys.Fs } {
+    let doc = std.json.Cursor.new(args)
+    let raw_path = arg_str(doc, "path", "")
+    if raw_path.is_empty() {
+        return "Parameter \"path\" must be a non-empty string."
+    }
+    let offset = arg_u64(doc, "offset", 1u64)
+    let limit = arg_u64(doc, "limit", DEFAULT_READ_LIMIT)
+    let path = resolve_path(root, raw_path)
+    let display = display_path(root, raw_path)
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return "File not found: ${display}" }
+    match stat.kind {
+        std.sys.FileKind.Dir => return read_directory(root, path, display, offset, limit),
+        std.sys.FileKind.File => (),
+        _ => return "Path is not a regular file: ${display}"
+    }
+    let content = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return "Cannot read ${display}: I/O error",
+        std.Malformed { .. } => return "Cannot read ${display}: file is not valid UTF-8",
+    }
+    let lines = content.lines()
+    let total = lines.len()
+    let start = if offset > 0u64 { offset - 1u64 } else { 0u64 }
+    if start > total && !(total == 0u64 && offset == 1u64) {
+        return "Offset ${std.text.show(offset)} is out of range for ${display} (${std.text.show(total)} lines)."
+    }
+    let end = std.num.min(start + limit, total)
+    let rows: Vec<str> = []
+    let n = offset
+    for i in start..end {
+        rows.push("${std.text.show(n)}: ${truncate_line(lines[i])}")
+        n += 1
+    }
+    let body = std.text.join(rows, "\n")
+    let last = if end > start { offset + (end - start) - 1u64 } else { offset }
+    let footer = if end < total {
+        "(Showing lines ${std.text.show(offset)}-${std.text.show(last)} of ${std.text.show(total)}. Use offset=${std.text.show(last + 1u64)} to continue.)"
+    } else {
+        "(End of file - total ${std.text.show(total)} lines)"
+    }
+    let output = "<path>${display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>"
+    truncate_chars(output, MAX_FILE_CHARS)
+}
+
+fn write_file_tool(root: str, args: str) -> str needs { std.sys.Fs } {
+    let doc = std.json.Cursor.new(args)
+    let raw_path = arg_str(doc, "path", "")
+    let content = arg_str(doc, "content", "")
+    if raw_path.is_empty() {
+        return "Parameter \"path\" must be a non-empty string."
+    }
+    let path = resolve_path(root, raw_path)
+    let display = display_path(root, raw_path)
+    let existed = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    try { std.sys.write_text(path, content)? } catch { err => return "Cannot write ${display}: ${std.text.show(err)}" }
+    if existed {
+        "Wrote ${std.text.show(content.len())} bytes to ${display}."
+    } else {
+        "Wrote ${std.text.show(content.len())} bytes to new file ${display}."
+    }
+}
+
+fn replace_all_occurrences(content: str, old: str, new: str) -> str {
+    content.replace(old, new)
+}
+
+/// The `edit` tool: replace exact text, requiring a unique match unless `replaceAll`.
+fn edit_file_tool(root: str, args: str) -> str needs { std.sys.Fs } {
+    let doc = std.json.Cursor.new(args)
+    let raw_path = arg_str(doc, "path", "")
+    let old = arg_str(doc, "oldString", "")
+    let new = arg_str(doc, "newString", "")
+    let replace_all = arg_bool(doc, "replaceAll", false)
+    if raw_path.is_empty() {
+        return "Parameter \"path\" must be a non-empty string."
+    }
+    if old == new {
+        return "No changes to apply: oldString and newString are identical."
+    }
+    if old.is_empty() {
+        return "oldString must not be empty. Use write for full-file creation or replacement."
+    }
+    let path = resolve_path(root, raw_path)
+    let display = display_path(root, raw_path)
+    let content = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return "File not found: ${display}", std.Malformed { .. } => return "File not valid UTF-8: ${display}" }
+    let first = try { content.find(old)? } catch { std.NotFound { .. } => return "Could not find oldString in the file. Re-read the file and provide exact text." }
+    let updated = if replace_all {
+        replace_all_occurrences(content, old, new)
+    } else {
+        let tail_start = first + old.len()
+        let tail = content[tail_start..]
+        if tail.contains(old) {
+            return "Found multiple matches for oldString. Provide more surrounding context or set replaceAll."
+        }
+        "${content[0..first]}${new}${tail}"
+    }
+    let ending = if content.contains("\r\n") { "\r\n" } else { "\n" }
+    let _ = ending
+    try { std.sys.write_text(path, updated)? } catch { err => return "Cannot write ${display}: ${std.text.show(err)}" }
+    "Edited ${display}."
+}
+
+fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128i64 + number.to_i64(),
+        std.sys.Exit.Unknown => 1i64,
+    }
+}
+
+fn shell_section(label: str, text: str) -> str {
+    if text.is_empty() {
+        "${label}: <empty>"
+    } else {
+        "${label}:\n${text}"
+    }
+}
+
+/// The `bash` tool: run `command` with `bash -lc` in `workdir` (default the workspace root).
+fn bash_tool(root: str, args: str) -> str needs { std.sys.Process } {
+    let doc = std.json.Cursor.new(args)
+    let command = arg_str(doc, "command", "")
+    if command.trim().is_empty() {
+        return "No command provided."
+    }
+    let timeout_ms = arg_u64(doc, "timeoutMs", 0u64)
+    let workdir = arg_str(doc, "workdir", "")
+    let cwd = if workdir.trim().is_empty() {
+        root.clone()
+    } else {
+        resolve_path(root, workdir.trim())
+    }
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command.trim())
+    std.sys.in_dir(mut cmd, cwd)
+    if timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { err => return "Cannot run command: ${std.text.show(err)}" }
+    let code = exit_code_of(out.status)
+    let stdout = if out.timed_out {
+        "${out.stdout}\n(command timed out after ${std.text.show(timeout_ms)} ms)"
+    } else {
+        out.stdout.clone()
+    }
+    let parts: Vec<str> = []
+    parts.push("exit_code: ${std.text.show(code)}")
+    parts.push(shell_section("stdout", truncate_chars(stdout, MAX_SHELL_OUTPUT)))
+    parts.push(shell_section("stderr", truncate_chars(out.stderr, MAX_SHELL_OUTPUT)))
+    std.text.join(parts, "\n\n")
+}
+
+/// Runs one tool call by name. Unknown names and bad arguments come back as text.
+pub fn execute_tool(name: str, arguments: str, root: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    match name {
+        "read" => read_file_tool(root, arguments),
+        "write" => write_file_tool(root, arguments),
+        "edit" => edit_file_tool(root, arguments),
+        "bash" => bash_tool(root, arguments),
+        _ => "Unknown tool \"${name}\". Available tools: read, write, edit, bash."
+    }
+}
+
+/// Runs one user prompt to completion: stream a step, run its tool calls, repeat
+/// until the model answers in text or `max_steps` runs out.
+pub fn run_prompt(
+    cfg: AgentConfig,
+    move seed: Vec<gambit.providers.Message>,
+    move prompt: str,
+    on_event: |gambit.providers.Event| -> (),
+) -> RunOutcome needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let messages = seed
+    messages.push(gambit.providers.user_message(move prompt))
+    let total = gambit.providers.Usage {}
+    let steps: u64 = 0
+    let final_text = ""
+    let error: Option<str> = .None
+    let defs = tool_defs()
+    let root = cfg.workspace_root.clone()
+    loop {
+        if steps >= cfg.max_steps {
+            error = .Some("step limit reached (${std.text.show(cfg.max_steps)} steps)")
+            break
+        }
+        steps += 1
+        let request = gambit.providers.ChatRequest {
+            model: cfg.model.clone(),
+            messages: messages.clone(),
+            stream: true,
+            tools: defs.clone(),
+        }
+        let pcfg = gambit.providers.ProviderConfig {
+            base_url: cfg.base_url.clone(),
+            api_key: cfg.api_key.clone(),
+            model: cfg.model.clone(),
+        }
+        let turn = match try gambit.providers.stream_chat(pcfg, move request, |ev| {
+            on_event(ev)
+            true
+        }) {
+            .Ok(turn) => turn,
+            .Err(err) => {
+                error = .Some(format_chat_error(err))
+                break
+            }
+        }
+        total = gambit.providers.usage_add(total, turn.usage)
+        messages.push(turn.message.clone())
+        let calls = turn.message.tool_calls
+        if calls.is_empty() {
+            final_text = turn.message.content ?? ""
+            break
+        }
+        for call in calls {
+            let output = execute_tool(call.function.name.clone(), call.function.arguments.clone(), root)
+            messages.push(gambit.providers.tool_message(call.id.clone(), output))
+        }
+    }
+    RunOutcome { text: final_text, usage: total, steps, error, messages }
+}
+
+pub fn format_chat_error(err: gambit.providers.ChatError) -> str {
+    match err {
+        gambit.providers.ChatError.Http { detail } => "request failed: ${detail}",
+        gambit.providers.ChatError.Status { status, detail } => "provider answered ${std.text.show(status)}: ${detail}",
+        gambit.providers.ChatError.BadStream { detail } => "bad stream: ${detail}",
+        gambit.providers.ChatError.InvalidHeader { detail } => "invalid header: ${detail}",
+    }
 }

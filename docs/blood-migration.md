@@ -141,3 +141,44 @@ blood run gambit.cli.main -- --help
 
 Skill/reference: `~/.gambit/skills/blood` (`SKILL.md`, `references/`) and
 `blood guide <topic>`.
+
+## Status log
+
+### Phase 1 progress (2026-12-27)
+
+Working end to end in `blood/`, run with `blood run gambit.cli.main -- -p "..."`:
+
+- `gambit.providers`: OpenRouter chat-completions client over
+  `http.stream_request_sse` (`http.tls.Live` + `http.DnsLookup` +
+  `std.sys.Host`). `Message`/`ToolCall`/`ToolDef`/`ChatRequest` derive
+  `std.Json` and encode the exact OpenAI wire shape (verified by tests);
+  `parse_chunk`/`apply_chunk`/`turn_from` turn SSE deltas into one `Turn`
+  (text, reasoning, tool-call fragments, usage incl. cost).
+- `gambit.agent`: turn loop `run_prompt` and tools `read`, `write`, `edit`,
+  `bash`, whose output formats mirror `src/tools/builtins/`.
+- `gambit.cli`: `-p/--prompt`, `--model`, `--max-steps`, `--verbose`,
+  `--help`, `--version`; reads `OPENROUTER_API_KEY`, `GAMBIT_MODEL` /
+  `OPENROUTER_MODEL`, `OPENROUTER_BASE_URL`.
+
+Verified:
+
+- `blood check` and `blood lint` are clean; 15 tests pass.
+- Live OpenRouter run streams text, runs a multi-step tool loop (read + bash),
+  reports usage.
+- `blood build gambit.cli.main -o out/gambit` produces a 1.7 MB binary that
+  completes the same prompt (the Bun build is 131 MB).
+
+Findings that shape phase 2:
+
+- `std.sys.cwd()` needs the raw `std.sys.FsSys` extern service, which a
+  package without an `ffi` declaration cannot receive from `std.sys.Host`.
+  Phase 1 reads `PWD`; later either declare `ffi` in `gambit.cli` or add a
+  helper package.
+- Error values with several `fails` types can only be caught arm by arm (or
+  ignored); tool helpers name `std.json.Bad` / `std.sys.IoError` /
+  `std.NotFound` explicitly.
+- `blood test --parallel` (from the Bun test vocabulary) is not a Blood flag.
+
+Next in phase 1: more tools (`glob`, `grep`, `patchFile`), tool preambles,
+`--output-format json`, `--permission-mode` scaffolding, and a `-p` parity
+check against the Bun binary on the same prompts.
