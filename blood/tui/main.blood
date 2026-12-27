@@ -8,6 +8,7 @@ fn pass_on(
     controls: Controls,
     requests: std.sync.Sink<Job>,
     answers: std.sync.Sink<Reply>,
+    chores: std.sync.Sink<Chore>,
 ) {
     controls.mode.store(mode_number(s.mode), .Release)
     controls.stop.store(s.stopping, .Release)
@@ -15,6 +16,9 @@ fn pass_on(
     if s.reply is .Some(reply) {
         let _ = answers.try_send(reply)
         s.reply = .None
+    }
+    for chore in std.mem.take(mut s.chores) {
+        let _ = chores.try_send(chore.clone())
     }
     for job in std.mem.take(mut s.jobs) {
         if requests.try_send(job.clone()).is_err() {
@@ -96,8 +100,10 @@ fn run_tui(options: Options) -> u8 needs {
     let request_sink = requests.sink()
     let answers = std.sync.Channel.new<Reply>(0)
     let answer_sink = answers.sink()
+    let chores = std.sync.Channel.new<Chore>(0)
+    let chore_sink = chores.sink()
     let controls = Controls.new(mode)
-    pass_on(mut state, controls, request_sink, answer_sink)
+    pass_on(mut state, controls, request_sink, answer_sink, chore_sink)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
     let rc: i32 = 0
@@ -106,7 +112,7 @@ fn run_tui(options: Options) -> u8 needs {
             work(requests, answers, inbox_sink, waker, controls, ready, session, records)
         }
         let loader = fork {
-            load_lists(inbox_sink, waker, ready)
+            assist(chores, inbox_sink, waker, ready)
         }
         rc = tui.run(mut rt, mut state, run_config, wake, inbox,
             { mut s, mut v => {
@@ -115,7 +121,7 @@ fn run_tui(options: Options) -> u8 needs {
             } },
             { mut s, move msg => {
                 apply_msg(mut s, move msg)
-                pass_on(mut s, controls, request_sink, answer_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink)
                 tui.Action.Redraw
             } },
             { mut s, ev, bytes => {
@@ -125,13 +131,14 @@ fn run_tui(options: Options) -> u8 needs {
                         paste(mut s, std.text.from_utf8_lossy(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
                         tui.Action.Redraw
                     }
+                    .Mouse { kind, button, col, row, .. } => handle_mouse(mut s, kind, button, col.to_u64(), row.to_u64()),
                     .Focus(gained) => {
                         s.focused = gained
                         tui.Action.Redraw
                     }
                     _ => tui.Action.None,
                 }
-                pass_on(mut s, controls, request_sink, answer_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink)
                 action
             } },
         )
@@ -139,6 +146,7 @@ fn run_tui(options: Options) -> u8 needs {
         controls.stop.store(true, .Release)
         std.sync.Channel.close(answers)
         std.sync.Channel.close(requests)
+        std.sync.Channel.close(chores)
         std.tasks.Task.cancel(move loader)
         std.tasks.Task.cancel(move worker)
     }
@@ -146,9 +154,11 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<Msg>(move inbox)
     let _ = std.sync.Channel.into_vec<Job>(move requests)
     let _ = std.sync.Channel.into_vec<Reply>(move answers)
+    let _ = std.sync.Channel.into_vec<Chore>(move chores)
     std.sync.Sink.release<Msg>(move inbox_sink)
     std.sync.Sink.release<Job>(move request_sink)
     std.sync.Sink.release<Reply>(move answer_sink)
+    std.sync.Sink.release<Chore>(move chore_sink)
     if rc == 0 { 0 } else { 1 }
 }
 

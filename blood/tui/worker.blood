@@ -139,9 +139,9 @@ fn tell_models(line: Line, ready: gambit.launch.Ready) needs {
     }
 }
 
-/// Loads the lists of files and models once at the start, beside the worker, so that no prompt
-/// waits for them.
-pub fn load_lists(inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
+/// Does what must not wait for a turn, beside the worker: loads the lists of files and models once
+/// at the start, then takes chores until the UI closes the channel.
+pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
     terminal.TermWakeSys,
     http.Tls,
     std.sys.Net,
@@ -149,10 +149,21 @@ pub fn load_lists(inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambi
     std.sys.Clock,
     http.HostLookup,
     std.sys.Fs,
+    std.sys.Process,
 } {
     let line = Line { inbox, waker }
     tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
     tell_models(line, ready)
+    loop {
+        let chore = chores.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        match chore {
+            .Copy(text) => if !copy_text(text) {
+                tell(line, Msg.Fault { text: "Could not copy the text: no program for the clipboard was found." })
+            },
+        }
+    }
 }
 
 /// Runs one turn and tells the UI how it ended. Answers with the conversation after it.

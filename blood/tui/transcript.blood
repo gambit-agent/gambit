@@ -121,7 +121,12 @@ fn block_rows(block: Block, cols: u64, open: bool, frame: u64) -> Vec<Row> {
             inset(rows, room)
         }
         .Reasoning => {
-            let rows: Vec<Row> = [Row { pieces: [Piece { text: if block.streaming { "▾ Thinking" } else { "▾ Reasoning summary" }, ink: .Reasoning }] }]
+            let label = if block.streaming { "Thinking" } else { "Reasoning summary" }
+            if block.flipped && !block.streaming {
+                let title = Piece { text: " · ${gambit.files.one_line(block.text)}", ink: .Body }
+                return inset([Row { pieces: fit([Piece { text: "▸ ${label}", ink: .Reasoning }, title], room) }], room)
+            }
+            let rows: Vec<Row> = [Row { pieces: [Piece { text: "▾ ${label}", ink: .Reasoning }] }]
             for row in plain_rows(block.text, .Muted, room - 2) {
                 rows.push(Row { pieces: [Piece { text: "  " }, row.pieces[0].clone()] })
             }
@@ -158,18 +163,53 @@ pub struct Laid {
     rows: Vec<Row> = [],
 }
 
+/// What a click on a row is about.
+@derive(std.Eq, std.Show, Copy)
+pub enum Target {
+    Nothing,
+    Block(u64),
+    /// Calls folded into one line, by the first of them.
+    Group(u64),
+}
+
 /// One thing on the screen: a block, or a line that stands for several calls.
 enum Item {
-    One { index: u64 },
-    Summary { text: str },
+    One { index: u64, open: bool },
+    Summary { text: str, first: u64 },
+}
+
+/// Finished calls being gathered into one line.
+struct Gathered {
+    calls: Vec<u64> = [],
+    thoughts: u64 = 0,
+}
+
+fn put_group(s: AppState, mut group: Gathered, mut out: Vec<Item>) {
+    if group.calls.is_empty() {
+        return
+    }
+    let names: Vec<str> = []
+    for i in group.calls {
+        if s.blocks[i].call is .Some(call) {
+            names.push(call.name.clone())
+        }
+    }
+    let first = group.calls[0]
+    let open = s.blocks[first].group_open
+    out.push(.Summary { text: "${if open { "−" } else { "+" }} ${summarize_calls(names, group.thoughts)}", first })
+    if open {
+        for i in group.calls {
+            out.push(.One { index: i, open: true })
+        }
+    }
+    group = Gathered {}
 }
 
 /// Groups finished calls. Thoughts that are not shown are counted with the calls after them.
 fn items_of(s: AppState) -> Vec<Item> {
     let out: Vec<Item> = []
-    let names: Vec<str> = []
+    let group = Gathered {}
     let thoughts: u64 = 0
-    let grouped: u64 = 0
     for i in 0..s.blocks.len() {
         let block = s.blocks[i]
         if block.kind == BlockKind.Reasoning && !s.show_thinking && !s.open_all {
@@ -177,89 +217,108 @@ fn items_of(s: AppState) -> Vec<Item> {
             continue
         }
         if !s.open_all && block.call is .Some(call) && is_quiet(call) {
-            names.push(call.name.clone())
-            grouped += thoughts
+            group.calls.push(i)
+            group.thoughts += thoughts
             thoughts = 0
             continue
         }
-        if !names.is_empty() {
-            out.push(.Summary(summarize_calls(names, grouped)))
-            names.clear()
-            grouped = 0
-        }
+        put_group(s, mut group, mut out)
         thoughts = 0
-        out.push(.One(i))
+        out.push(.One { index: i, open: s.open_all })
     }
-    if !names.is_empty() {
-        out.push(.Summary(summarize_calls(names, grouped)))
-    }
+    put_group(s, mut group, mut out)
     out
 }
 
-/// The rows of the conversation that are in view. Also notes how many there are in all.
-pub fn visible_rows(mut s: AppState, cols: u64, viewport: u64, frame: u64) -> Vec<Row> {
+/// Lays out what changed and answers how many lines there are.
+pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
     s.laid.truncate(s.blocks.len())
     while s.laid.len() < s.blocks.len() {
         s.laid.push(Laid {})
     }
-    let items = items_of(s)
     let total: u64 = 0
-    for item in items {
+    for item in items_of(s) {
         if total > 0 {
             total += 1
         }
         match item {
-            .Summary(_) => total += 1,
-            .One(i) => {
+            .Summary { .. } => total += 1,
+            .One { index: i, open } => {
                 let block = s.blocks[i]
                 let (size, moving) = match block.call {
                     .Some(call) => (call.output.len(), call.status.is_none()),
                     .None => (block.text.len() + block.time.len() + block.files.len(), false),
                 }
-                let flags: u64 = (if s.open_all { 1 } else { 0 }) + (if block.streaming { 2 } else { 0 }) + (if moving { 4 } else { 0 })
+                // Folding turns around what is usual.
+                let shown = open != (block.flipped && block.kind != BlockKind.Reasoning)
+                let flags: u64 = (if shown { 1 } else { 0 }) + (if block.streaming { 2 } else { 0 }) + (if moving { 4 } else { 0 }) + (if block.flipped { 8 } else { 0 })
                 let key = LaidKey { cols, size, flags, frame: if moving { frame } else { 0 } }
                 if s.laid[i].key != key {
-                    s.laid[i] = Laid { key, rows: block_rows(block, cols, s.open_all, frame) }
+                    s.laid[i] = Laid { key, rows: block_rows(block, cols, shown, frame) }
                 }
                 total += s.laid[i].rows.len()
             }
         }
     }
-    s.total_lines = total
-    s.viewport = viewport
-    let last = if total > viewport { total - viewport } else { 0 }
-    if s.follow || s.scroll.to_u64() > last {
-        s.scroll = last.to_u32()
-    }
-    let from = s.scroll.to_u64()
-    let out: Vec<Row> = []
+    total
+}
+
+/// A row of the conversation and where it is.
+pub struct Placed {
+    pub line: u64,
+    pub row: Row,
+    pub target: Target,
+}
+
+/// The laid out rows `from..to`.
+pub fn rows_between(s: AppState, from: u64, to: u64) -> Vec<Placed> {
+    let out: Vec<Placed> = []
     let at: u64 = 0
-    for item in items {
+    for item in items_of(s) {
+        if at >= to {
+            break
+        }
         if at > 0 {
-            if at >= from && out.len() < viewport {
-                out.push(Row {})
+            if at >= from {
+                out.push(Placed { line: at, row: Row {}, target: .Nothing })
             }
             at += 1
         }
         match item {
-            .Summary(text) => {
-                if at >= from && out.len() < viewport {
-                    out.push(Row { pieces: [Piece { text: "${blanks(INSET)}+ ${text}", ink: .Muted }] })
+            .Summary { text, first } => {
+                if at >= from && at < to {
+                    out.push(Placed { line: at, row: Row { pieces: [Piece { text: "${blanks(INSET)}${text}", ink: .Muted }] }, target: .Group(first) })
                 }
                 at += 1
             }
-            .One(i) => {
-                for row in s.laid[i].rows {
-                    if at >= from && out.len() < viewport {
-                        out.push(row.clone())
-                    }
-                    at += 1
+            .One { index: i, .. } => {
+                let count = s.laid[i].rows.len()
+                let start = if from > at { std.num.min(from - at, count) } else { 0 }
+                for k in start..std.num.min(count, if to > at { to - at } else { 0 }) {
+                    out.push(Placed { line: at + k, row: s.laid[i].rows[k].clone(), target: .Block(i) })
                 }
+                at += count
             }
         }
-        if out.len() >= viewport {
-            break
-        }
+    }
+    out
+}
+
+/// The rows of the conversation that are in view, with marked text shown.
+pub fn visible_rows(mut s: AppState, cols: u64, viewport: u64, frame: u64) -> Vec<Row> {
+    s.total_lines = lay_out(mut s, cols, frame)
+    s.viewport = viewport
+    s.body_cols = cols
+    let last = last_scroll(s)
+    if s.follow || s.scroll.to_u64() > last {
+        s.scroll = last.to_u32()
+    }
+    // Whoever is at the end wants to stay there.
+    s.follow = s.scroll.to_u64() == last
+    let from = s.scroll.to_u64()
+    let out: Vec<Row> = []
+    for placed in rows_between(s, from, from + viewport) {
+        out.push(mark(placed.row, placed.line, s.selection))
     }
     out
 }

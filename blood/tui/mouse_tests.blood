@@ -1,0 +1,108 @@
+namespace gambit.tui
+
+priv fn opened(blocks: Vec<Block>) -> AppState {
+    let s = new_state(Setup { model: "m", mode: .Normal, session: "0fa4a5c1", place: "~/x" })
+    s.blocks = blocks.clone()
+    s
+}
+
+priv fn shown(mut s: AppState) -> str {
+    let app = tui.TestApp.new<Msg>(60, 40)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+priv fn mouse(mut s: AppState, kind: u8, col: u64, row: u64) { let _ = handle_mouse(mut s, kind, 0, col, row) }
+
+/// The row and column of the screen where `text` is.
+priv fn place_of(screen: str, text: str) -> (u64, u64) fails { std.NotFound } {
+    let lines = screen.lines()
+    for i in 0..lines.len() {
+        if (try lines[i].find(text)) is .Ok(at) {
+            return (gambit.markdown.width_of(lines[i][0..at]), i)
+        }
+    }
+    fail std.NotFound {}
+}
+
+priv fn click(mut s: AppState, text: str) needs {} fails { std.NotFound } {
+    let (col, row) = place_of(shown(mut s), text)?
+    mouse(mut s, terminal.MOUSE_PRESS, col, row)
+    mouse(mut s, terminal.MOUSE_RELEASE, col, row)
+}
+
+priv fn read_call(path: str) -> Block {
+    Block { kind: .Tool, call: .Some(Call { name: "read", arguments: "{\"path\":\"${path}\"}", output: "1: inside ${path}", status: .Some(.Completed) }) }
+}
+
+test "the wheel and the scrollbar move the conversation" {
+    let blocks: Vec<Block> = []
+    for i in 0..40 {
+        blocks.push(Block { kind: .Notice, text: "line ${i}" })
+    }
+    let s = opened(blocks)
+    let _ = shown(mut s)
+    let end = s.scroll.to_u64()
+    assert end > 0 && s.follow
+    mouse(mut s, terminal.MOUSE_SCROLL_UP, 5, 8)
+    assert s.scroll.to_u64() == end - WHEEL_LINES && !s.follow && shown(mut s).contains("To the latest")
+    mouse(mut s, terminal.MOUSE_SCROLL_DOWN, 5, 8)
+    mouse(mut s, terminal.MOUSE_SCROLL_DOWN, 5, 8)
+    assert s.scroll.to_u64() == last_scroll(s) && s.follow
+    // The bar is in the last column.
+    let screen = shown(mut s)
+    let (col, _) = place_of(screen, "┃")?
+    assert col == 58
+    mouse(mut s, terminal.MOUSE_PRESS, col, HEADER_ROWS)
+    assert s.scroll == 0 && !s.follow
+    mouse(mut s, terminal.MOUSE_DRAG, col, HEADER_ROWS + 50)
+    assert s.follow
+    mouse(mut s, terminal.MOUSE_RELEASE, col, HEADER_ROWS + 50)
+    assert s.drag.is_none() && s.chores.is_empty()
+    mouse(mut s, terminal.MOUSE_SCROLL_UP, 5, 8)
+    click(mut s, "To the latest")?
+    assert s.follow
+}
+
+test "a click opens and folds" {
+    let s = opened([Block { kind: .User, text: "go" }, read_call("a.txt"), read_call("b.txt"), Block { kind: .Assistant, text: "done" }])
+    assert shown(mut s).contains("+ 2 reads") && !shown(mut s).contains("inside")
+    click(mut s, "2 reads")?
+    assert shown(mut s).contains("− 2 reads") && shown(mut s).contains("inside a.txt") && shown(mut s).contains("inside b.txt")
+    click(mut s, "inside a.txt")?
+    assert !shown(mut s).contains("inside a.txt") && shown(mut s).contains("inside b.txt")
+    click(mut s, "2 reads")?
+    assert !shown(mut s).contains("inside b.txt")
+    // Plain text has nothing to fold.
+    click(mut s, "done")?
+    assert shown(mut s).contains("done") && s.selection.is_none()
+}
+
+test "marked text is copied without the margins" {
+    let s = opened([Block { kind: .User, text: "first question" }, Block { kind: .Assistant, text: "An **answer** in\n\n```ts\nconst a = 1\n```" }])
+    let screen = shown(mut s)
+    let (from_col, from_row) = place_of(screen, "question")?
+    let (_, to_row) = place_of(screen, "const")?
+    mouse(mut s, terminal.MOUSE_PRESS, from_col, from_row)
+    mouse(mut s, terminal.MOUSE_DRAG, 50, to_row)
+    mouse(mut s, terminal.MOUSE_RELEASE, 50, to_row)
+    assert s.chores.len() == 1
+    let .Copy(text) = s.chores[0]
+    assert text.starts_with("question\n") && text.contains("\nAn answer in\n") && text.ends_with("const a = 1") && !text.contains("│")
+    assert shown(mut s).contains("copied")
+    // Backwards, within one line.
+    let (col, row) = place_of(screen, "answer")?
+    mouse(mut s, terminal.MOUSE_PRESS, col + 5, row)
+    mouse(mut s, terminal.MOUSE_DRAG, col, row)
+    mouse(mut s, terminal.MOUSE_RELEASE, col, row)
+    let .Copy(word) = s.chores[1]
+    assert word == "answer"
+}
+
+test "the wheel moves through an open list" {
+    let s = opened([])
+    open_picker(mut s, .Theme)
+    let before = s.picker_index
+    mouse(mut s, terminal.MOUSE_SCROLL_DOWN, 5, 5)
+    assert s.picker_index == before + 1
+}

@@ -1,0 +1,223 @@
+/// The mouse: scrolling, folding, and selecting text to copy.
+///
+/// The terminal cannot select text itself while a program listens to the mouse, so it is done here.
+namespace gambit.tui
+
+/// Lines a notch of the wheel moves.
+const WHEEL_LINES: u64 = 3
+/// Column of the first cell of the conversation.
+const LEFT_EDGE: u64 = 1
+/// How long the status line says that something was copied.
+const COPIED_NS: u64 = 2_000_000_000
+
+/// Past the end of any line.
+const WHOLE_LINE: u64 = 1_000_000
+
+/// A place in the conversation: a line counted from its start, and a cell in it.
+@derive(std.Eq, std.Show, Copy)
+pub struct Spot {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Text marked with the mouse, in the direction it was marked.
+@derive(std.Eq, std.Show, Copy)
+pub struct Selection {
+    pub from: Spot,
+    pub to: Spot,
+}
+
+/// What a pressed button moves.
+@derive(std.Eq, std.Show, Copy)
+pub enum Drag {
+    Text,
+    Bar,
+}
+
+/// The first and the last cell, in reading order.
+fn Selection.ends(selection: Selection) -> (Spot, Spot) {
+    let (a, b) = (selection.from, selection.to)
+    if b.line < a.line || (b.line == a.line && b.col < a.col) { (b, a) } else { (a, b) }
+}
+
+/// The cells of `line` that are marked, from the first to before the last.
+fn Selection.cells(selection: Selection, line: u64) -> Option<(u64, u64)> {
+    let (start, end) = selection.ends()
+    if line < start.line || line > end.line || start == end {
+        return .None
+    }
+    .Some((if line == start.line { start.col } else { 0 }, if line == end.line { end.col + 1 } else { WHOLE_LINE }))
+}
+
+/// Splits pieces so that the cells `from..to` stand alone, and changes those with `edit`.
+fn edit_cells(pieces: Vec<Piece>, from: u64, to: u64, edit: |Piece| -> Piece) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    for piece in pieces {
+        let parts: [str; 3] = ["", "", ""]
+        for c in piece.text.chars() {
+            let part: u64 = if at < from { 0 } else if at < to { 1 } else { 2 }
+            parts[part].push_char(c)
+            let one = ""
+            one.push_char(c)
+            at += gambit.markdown.width_of(one)
+        }
+        for i in 0..3u64 {
+            if !parts[i].is_empty() {
+                let kept = Piece { text: parts[i].clone(), ..piece.clone() }
+                out.push(if i == 1 { edit(kept) } else { kept })
+            }
+        }
+    }
+    out
+}
+
+/// A row with its marked cells shown.
+fn mark(row: Row, line: u64, selection: Option<Selection>) -> Row {
+    let .Some(marked) = selection else { return row.clone() }
+    let .Some((from, to)) = marked.cells(line) else { return row.clone() }
+    Row { pieces: edit_cells(row.pieces, from, to, { piece => Piece { ground: .Some(.SelectedGround), ..piece.clone() } }), ground: row.ground }
+}
+
+/// The marked text, without the bars and margins around messages.
+pub fn selected_text(mut s: AppState) -> str {
+    let .Some(selection) = s.selection else { return "" }
+    let (start, end) = selection.ends()
+    let lines: Vec<str> = []
+    for placed in rows_between(s, start.line, end.line + 1) {
+        let .Some((from, to)) = selection.cells(placed.line) else { continue }
+        let text = ""
+        let _ = edit_cells(placed.row.pieces, std.num.max(from, INSET), to, { piece =>
+            if piece.ink != Ink.CodeBorder {
+                text.push(piece.text)
+            }
+            piece.clone()
+        })
+        lines.push(text.trim_end().clone())
+    }
+    std.text.join(lines, "\n").trim().clone()
+}
+
+/// The place under the mouse, or the nearest one.
+fn spot_at(s: AppState, col: u64, row: u64) -> Spot {
+    let below = if row > s.body_top { row - s.body_top } else { 0 }
+    let line = s.scroll.to_u64() + std.num.min(below, if s.viewport > 0 { s.viewport - 1 } else { 0 })
+    Spot { line: std.num.min(line, if s.total_lines > 0 { s.total_lines - 1 } else { 0 }), col: if col > LEFT_EDGE { col - LEFT_EDGE } else { 0 } }
+}
+
+/// The first line in view when the conversation is scrolled to its end.
+pub fn last_scroll(s: AppState) -> u64 { if s.total_lines > s.viewport { s.total_lines - s.viewport } else { 0 } }
+
+pub fn scroll_to(mut s: AppState, line: u64) {
+    let last = last_scroll(s)
+    s.scroll = std.num.min(line, last).to_u32()
+    s.follow = line >= last
+}
+
+fn scroll_lines(mut s: AppState, count: u64, down: bool) {
+    let at = s.scroll.to_u64()
+    if down {
+        scroll_to(mut s, at + count)
+    } else if last_scroll(s) > 0 {
+        scroll_to(mut s, if at > count { at - count } else { 0 })
+    }
+}
+
+/// Moves the scrollbar to a row of the screen.
+fn drag_bar(mut s: AppState, row: u64) {
+    let below = if row > s.body_top { row - s.body_top } else { 0 }
+    let track = if s.viewport > 1 { s.viewport - 1 } else { 1 }
+    scroll_to(mut s, std.num.min(below, track) * last_scroll(s) / track)
+}
+
+/// Opens or folds what was clicked. False when there is nothing to fold.
+fn toggle_at(mut s: AppState, line: u64) -> bool {
+    for placed in rows_between(s, line, line + 1) {
+        match placed.target {
+            .Nothing => return false,
+            .Group(i) => s.blocks[i].group_open = !s.blocks[i].group_open,
+            .Block(i) => {
+                let folds = match s.blocks[i].kind {
+                    .Reasoning | .User => true,
+                    .Tool => if s.blocks[i].call is .Some(call) { call.status.is_some() && !call.own } else { false },
+                    _ => false,
+                }
+                if !folds {
+                    return false
+                }
+                s.blocks[i].flipped = !s.blocks[i].flipped
+            }
+        }
+        // The page stays where it is instead of jumping to the end.
+        s.follow = false
+        return true
+    }
+    false
+}
+
+/// Handles one event of the mouse. `col` and `row` are cells of the screen.
+pub fn handle_mouse(mut s: AppState, kind: u8, button: u8, col: u64, row: u64) -> tui.Action {
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if s.picker is .Some(picker) {
+            picker_key(mut s, picker, tui.KeyEvent { code: if down { terminal.KEY_DOWN } else { terminal.KEY_UP } })
+        } else {
+            scroll_lines(mut s, WHEEL_LINES, down)
+        }
+        return .Redraw
+    }
+    if s.picker.is_some() || s.question.is_some() || s.blocks.is_empty() {
+        return .None
+    }
+    let inside = row >= s.body_top && row < s.body_top + s.viewport
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        s.selection = .None
+        s.drag = .None
+        if inside && col >= LEFT_EDGE + s.body_cols && last_scroll(s) > 0 {
+            s.drag = .Some(.Bar)
+            drag_bar(mut s, row)
+        } else if inside {
+            let spot = spot_at(s, col, row)
+            s.drag = .Some(.Text)
+            s.selection = .Some(Selection { from: spot, to: spot })
+        } else if !s.follow && row == s.body_top + s.viewport {
+            // The line that leads to the end.
+            let end = last_scroll(s)
+            scroll_to(mut s, end)
+        }
+        return .Redraw
+    }
+    let .Some(drag) = s.drag else { return .None }
+    if kind == terminal.MOUSE_DRAG {
+        if drag is .Bar {
+            drag_bar(mut s, row)
+            return .Redraw
+        }
+        if row < s.body_top {
+            scroll_lines(mut s, 1, false)
+        } else if row >= s.body_top + s.viewport {
+            scroll_lines(mut s, 1, true)
+        }
+        let spot = spot_at(s, col, row)
+        if s.selection is .Some(selection) {
+            s.selection = .Some(Selection { to: spot, ..selection })
+        }
+        return .Redraw
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        s.drag = .None
+        let .Some(selection) = s.selection else { return .Redraw }
+        if selection.from == selection.to {
+            s.selection = .None
+            let _ = toggle_at(mut s, selection.from.line)
+            return .Redraw
+        }
+        let text = selected_text(mut s)
+        if !text.is_empty() {
+            s.chores.push(.Copy(text))
+            s.copied_at = .Some(s.now)
+        }
+        return .Redraw
+    }
+    .None
+}
