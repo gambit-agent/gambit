@@ -7,6 +7,9 @@ rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.25 on branch
 This is a staged rewrite, not a port: Blood has no JS/TS runtime, no React and
 no LLM SDK. Every phase has to stand on its own and stay runnable.
 
+Current status and ordered next steps: [`docs/blood-project-plan.md`](blood-project-plan.md).
+This file keeps the plan rationale, module map and the dated status log.
+
 ## Why Blood
 
 - Native compiled binary: no Bun runtime, fast start, single file.
