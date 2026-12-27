@@ -394,6 +394,10 @@ Flags:
 | `-h` / `--help` | Show the CLI help (`gambit acp --help` shows ACP help). |
 | `-V` / `--version` | Print the version. |
 
+### Reviews of pull requests
+
+A GitHub Actions workflow lets Gambit review each pull request and post what it found as a comment. [Reviewing pull requests](docs/pull-request-reviews.md) says how to set it up and what it can access.
+
 ### Agent Client Protocol (ACP)
 
 Run Gambit as an [ACP](https://agentclientprotocol.com/) agent over stdio:
