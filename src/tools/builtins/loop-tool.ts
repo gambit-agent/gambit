@@ -26,8 +26,6 @@ export function createLoopTool(): AnyToolDefinition {
     id: 'schedule',
     displayName: 'Schedule',
     onDemand: true,
-    // The check is a command and passes the permissions of one.
-    readOnly: true,
     description: [
       'Get a prompt later, once or repeatedly: to remind the user, look at something every few minutes, or go on with something when it is ready.',
       'It returns at once. Each run starts when the conversation is idle, and works only while Gambit is open.',
@@ -52,8 +50,14 @@ export function createLoopTool(): AnyToolDefinition {
       if (firstRunAt <= now) throw new Error(`${at} is in the past.`)
       if (firstRunAt.getTime() - now.getTime() > MAX_LOOP_AGE_MS) throw new Error('At most 7 days ahead.')
 
-      // As the command it is, with the user's rules, hooks and permission mode.
-      if (check) await context.callTool?.('bash', { command: check })
+      if (check) {
+        // The runner asks for the permission of a command; whether this conversation may run any is known here.
+        const toolIds = context.agentExecutionOptions?.toolIds
+        const restricted = toolIds && !toolIds.includes('bash')
+          ? 'A check needs the bash tool, which is not available here.'
+          : context.toolRestriction?.explainDenial('bash', { command: check })
+        if (restricted) throw new Error(restricted)
+      }
       const loop = await loopRunner.create({ prompt, title, author: 'agent', everyMs, firstRunAt, check })
       return [
         `Scheduled as task ${loop.id}: ${loopRunner.describe(loop.state)}. It is now ${now.toTimeString().slice(0, 5)}.`,
@@ -61,6 +65,11 @@ export function createLoopTool(): AnyToolDefinition {
         everyMs && 'It ends after 7 days at the latest.',
       ].filter(Boolean).join('\n')
     },
+    // Later runs cost money without anyone asking for them again.
+    getPermissionRequest: ({ prompt, title, in: after, at, every, check }) => ({
+      subject: `Schedule "${title ?? prompt.slice(0, 80)}" ${[every && `every ${every}`, after && `in ${after}`, at && `at ${at}`].filter(Boolean).join(', ')}`,
+      metadata: { prompt, ...(check ? { check } : {}) },
+    }),
   }
   return schedule
 }

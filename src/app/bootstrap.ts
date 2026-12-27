@@ -359,6 +359,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
   const loopRunner = new LoopRunner({
     tasks: taskRuntime,
     permissions: permissionEngine,
+    hooks: hookManager,
     workspaceRoot: runtimeRoot,
     tell: (sessionId, title, text) => {
       if (sessionId !== conversationStore.conversationId) return

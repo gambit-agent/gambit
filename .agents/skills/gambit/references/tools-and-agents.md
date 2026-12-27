@@ -129,12 +129,12 @@ Claude Code agent files load as-is. `hooks`, `mcpServers`, `memory`, and `backgr
 `/loop <interval> <prompt>` or the `schedule` tool. Loops need the interactive TUI and run while Gambit is open.
 
 - Intervals: 1 minute to 7 days, such as `5m`, `1h30m`, or `every 2 hours` at the start or end. `/loop <command>` without an interval runs every 10 minutes.
-- A check (`` /loop 5m `gh pr list` review what is new ``) runs without the model. The model starts when its output changed, or when it failed three times in a row. It passes permission rules, hooks and mode like `bash`.
+- A check (`` /loop 5m `gh pr list` review what is new ``) runs without the model. The model starts when its output changed, or when it failed three times in a row. It passes permission rules, hooks and mode like `bash`: the user is asked once, when the loop starts; hooks, `deny` rules and Plan mode count each time.
 - A run starts when the conversation is idle; the user's messages go first; missed runs are made up for once.
 - A loop ends with `/loop stop`, `cancelTask`, `x` in Activity, `Esc` during its run, three failed runs in a row, or after 7 days. At most 20 per conversation.
 - Loops go on when their conversation is opened again (`gambit -c`, `/resume`). To run without Gambit open, use cron or Task Scheduler with `gambit -p`.
 - To wait for one thing that ends by itself, use a background command instead: it reports when it ends.
-- The model cannot schedule commands that change settings, such as `/permissions`; the user can only repeat commands that start work.
+- `schedule` asks for permission where the mode asks. The model can only schedule commands that start work (`/goal`, `/review`, `/team`, ...) and custom commands without shell commands inside. The user can repeat most commands, but not those that need the screen or change the conversation.
 
 ## Teams
 

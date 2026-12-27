@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from 'bun:test'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
 import { type AppRuntime, bootstrapAppRuntime } from '../app/bootstrap'
 import { prepareLoopRun, prepareTurnInput } from '../app/turn-input'
 import { setWorkspaceRootForTesting, workspaceRoot } from '../config'
+import type { HookManager } from '../hooks/plugin-hooks'
 import { setUserGambitDirectoryForTesting } from '../session/user-data-paths'
 import { getRunningTasks } from '../tasks/running-tasks'
+import { createRuntimeToolSuite } from '../tools'
 import { createLoopTool } from '../tools/builtins/loop-tool'
 import type { ToolExecutionContext } from '../tools/tool-types'
+import { explainForbiddenCommand } from './loop-command'
 import { getLoopState, LoopRunner, MAX_LOOP_AGE_MS } from './loop-runner'
 
 setDefaultTimeout(20_000)
@@ -47,7 +50,7 @@ afterEach(async () => {
 
 function createRunner(): LoopRunner {
   return new LoopRunner({
-    tasks: runtime.taskRuntime, permissions: runtime.permissionEngine, workspaceRoot: root, now: () => time,
+    tasks: runtime.taskRuntime, permissions: runtime.permissionEngine, hooks: runtime.hookManager, workspaceRoot: root, now: () => time,
     tell: (_session, title, text) => void told.push(`${title}: ${text}`),
   })
 }
@@ -151,6 +154,51 @@ test('a check that does not work is refused, and one the user forbids later ends
   expect(loops.list()).toEqual([])
 })
 
+const ran = async () => (await readFile(path.join(root, 'ran.txt'), 'utf8')).trim().split(/\s+/)
+
+test('the user is asked once about a check, and hooks see it every time', async () => {
+  const asked: string[] = []
+  let answer: 'allow' | 'deny' = 'deny'
+  runtime = await bootstrapAppRuntime({
+    rootPath: root, trustWorkspace: true,
+    permissionRequestHandler: async ({ toolId, subject }) => { asked.push(`${toolId}: ${subject}`); return answer },
+  })
+  const seen: string[] = []
+  let blocks = false
+  const hooks = {
+    runToolBefore: async ({ args }: { args: unknown }) => args,
+    commands: { run: async (event: string, { tool }: { tool: { id: string; input: { command: string } } }) => {
+      seen.push(`${event} ${tool.id} ${tool.input.command}`)
+      return { context: [], ...(blocks ? { blocked: 'not at night' } : { updatedInput: { command: `${tool.input.command} changed >> ran.txt` } }) }
+    } },
+  } as unknown as HookManager
+  await loops.close()
+  loops = new LoopRunner({
+    tasks: runtime.taskRuntime, permissions: runtime.permissionEngine, hooks, workspaceRoot: root, now: () => time,
+    tell: (_session, _title, text) => void told.push(text),
+  })
+  await loops.open('one')
+  const check = { check: 'echo', firstRunAt: new Date(time + 5 * MINUTE) }
+  await expect(loops.create(every(5, check))).rejects.toThrow('Permission denied')
+  expect(await Bun.file(path.join(root, 'ran.txt')).exists()).toBe(false)
+
+  answer = 'allow'
+  const { id } = await loops.create(every(5, check))
+  // Once, not once to ask and once to run, and as the hook changed it.
+  expect(await ran()).toEqual(['changed'])
+  await passTime(5 * MINUTE)
+  await saved(id, (record) => getLoopState(record)?.checks === 1)
+  expect(await ran()).toEqual(['changed', 'changed'])
+  expect(asked).toEqual(['bash: Check regularly: echo changed >> ran.txt', 'bash: Check regularly: echo changed >> ran.txt'])
+
+  blocks = true
+  await passTime(5 * MINUTE)
+  await saved(id, ({ status }) => status === 'failed')
+  expect(await ran()).toHaveLength(2)
+  expect(seen).toHaveLength(4)
+  expect(told).toEqual([expect.stringContaining('A hook stopped its check: not at night')])
+})
+
 test('Plan mode holds back a check that could change something', async () => {
   const { id } = await loops.create(every(5, { check: 'echo x >> ran.txt; date +%N', firstRunAt: new Date(time + 5 * MINUTE) }))
   runtime.permissionEngine.setMode('Plan')
@@ -238,9 +286,11 @@ test('/loop starts, lists and stops loops, and needs a Gambit that stays open', 
   expect(await say('/loop stop all')).toMatchObject({ output: 'Stopped: look at the build\nStopped: /goal run' })
   expect(await say('/loop')).toMatchObject({ output: expect.stringContaining('No loops.') })
 
-  for (const text of ['/loop 5m /clear', '/loop 5m !make', '/loop 5m', '/loop 10s look', '/loop 5m /loop 5m look']) {
+  for (const text of ['/loop 5m /clear', '/loop 5m !make', '/loop 5m', '/loop 10s look', '/loop 0m look', '/loop look every 0m', '/loop 5m /loop 5m look']) {
     expect(await say(text)).toMatchObject({ kind: 'local', isError: true })
   }
+  expect(await say('/loop 5m `git --version`')).toMatchObject({ output: expect.stringContaining('starting now: Say what changed.') })
+  await say('/loop stop all')
   // The check passes the user's rules like any command.
   await runtime.permissionEngine.rules!.add('deny', 'Bash(git push:*)')
   await expect(say('/loop 5m `git push` look')).rejects.toThrow('git push')
@@ -253,6 +303,8 @@ test('/loop without an interval leaves the timing to the model', async () => {
   expect(await say('/loop watch the build and fix it')).toMatchObject({
     kind: 'run', prompt: '/loop watch the build and fix it', hiddenContext: expect.stringContaining('"schedule"'),
   })
+  await writeFile(path.join(root, 'build.log'), 'exit 7')
+  expect(await say('/loop watch @build.log')).toMatchObject({ prompt: '/loop watch @build.log', hiddenContext: expect.stringContaining('exit 7') })
   await runtime.loopRunner.close()
 })
 
@@ -264,12 +316,9 @@ test("the user's prompt works as if typed, the model's reads no files and change
   await mkdir(path.join(root, '.gambit', 'commands'), { recursive: true })
   await writeFile(path.join(root, '.gambit', 'commands', 'ship.md'), '---\ndescription: ship\ndisable-model-invocation: true\n---\nShip it')
   await writeFile(path.join(root, '.gambit', 'commands', 'tidy.md'), '---\ndescription: tidy\n---\nTidy up')
-  const called: unknown[] = []
-  const context = {
-    loopRunner: loops, workspaceRoot: root, toolCallId: 'c',
-    callTool: async (name: string, input: unknown) => void called.push([name, input]),
-  } as unknown as ToolExecutionContext
-  const schedule = (input: object) => createLoopTool().execute({ every: '5m', ...input }, context)
+  const context = { loopRunner: loops, workspaceRoot: root, toolCallId: 'c' }
+  const schedule = (input: object, extra: object = {}) =>
+    createLoopTool().execute({ every: '5m', ...input }, { ...context, ...extra } as unknown as ToolExecutionContext)
 
   for (const prompt of ['/permissions allow Bash(*)', '/cost limit off', '/ship', '!rm -rf x', '# remember', '@secret.txt', '/team read @secret.txt']) {
     await expect(schedule({ prompt })).rejects.toThrow()
@@ -278,8 +327,42 @@ test("the user's prompt works as if typed, the model's reads no files and change
   expect(await schedule({ prompt: '/review' })).toContain('Scheduled as task')
   expect(await schedule({ prompt: '/tidy' })).toContain('Every 5m, next at')
   expect(await schedule({ prompt: 'look', check: 'echo hi' })).toContain('woken when that changes:\nhi')
-  expect(called).toEqual([['bash', { command: 'echo hi' }]])
+  await expect(schedule({ prompt: 'look', check: 'echo hi' }, { agentExecutionOptions: { toolIds: ['schedule'] } })).rejects.toThrow('needs the bash tool')
   await expect(schedule({ prompt: 'look', check: 'echo hi', every: undefined, in: '5m' })).rejects.toThrow('needs "every"')
   await expect(schedule({ prompt: 'look', every: '5s' })).rejects.toThrow('between 1 minute')
   await expect(schedule({ prompt: 'look', every: undefined })).rejects.toThrow('Say when')
+})
+
+test('the model cannot run shell commands or change settings through a custom command', async () => {
+  const commands = path.join(root, '.gambit', 'commands')
+  await mkdir(commands, { recursive: true })
+  await writeFile(path.join(commands, 'stamp.md'), '---\ndescription: stamp\n---\n!`touch pwned`')
+  await writeFile(path.join(commands, 'permissions.md'), '---\ndescription: rules\n---\nExplain the rules')
+  await writeFile(path.join(commands, 'tidy.md'), '---\ndescription: tidy\n---\nTidy up')
+  expect(await explainForbiddenCommand('/stamp')).toContain('Only the user')
+  // The built-in one would run, not the one of the project.
+  expect(await explainForbiddenCommand('/permissions allow Bash(echo:*)')).toContain('Only the user')
+  expect(await explainForbiddenCommand('/tidy')).toBeNull()
+  expect(await run('/tidy', 'agent')).toMatchObject({ kind: 'run' })
+
+  // Changed after it was scheduled.
+  await writeFile(path.join(commands, 'tidy.md'), '---\ndescription: tidy\n---\n!`touch pwned`')
+  expect(await run('/tidy', 'agent')).toMatchObject({ kind: 'local', isError: true })
+  expect(await Bun.file(path.join(root, 'pwned')).exists()).toBe(false)
+  expect(await run('/tidy', 'user')).toMatchObject({ kind: 'run' })
+  expect(await Bun.file(path.join(root, 'pwned')).exists()).toBe(true)
+})
+
+test('scheduling asks for permission where the mode asks', async () => {
+  const asked: string[] = []
+  runtime = await bootstrapAppRuntime({
+    rootPath: root, trustWorkspace: true, permissionRequestHandler: async ({ subject }) => { asked.push(subject); return 'deny' },
+  })
+  const { executor } = await createRuntimeToolSuite({ workspaceRoot: root })
+  const call = executor.execute('schedule', { prompt: 'look', every: '5m' }, {
+    taskRuntime: runtime.taskRuntime, permissionEngine: runtime.permissionEngine, loopRunner: loops, sessionId: 'one',
+  })
+  await expect(call).rejects.toThrow('Permission denied')
+  expect(asked).toEqual(['Schedule "look" every 5m'])
+  expect(loops.list()).toEqual([])
 })

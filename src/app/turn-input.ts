@@ -34,7 +34,7 @@ import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { describeTeam } from '../teams/team'
-import { prepareLoopInput } from '../loops/loop-command'
+import { explainForbiddenCommand, prepareLoopInput } from '../loops/loop-command'
 import type { LoopRun } from '../loops/loop-runner'
 import { prepareTeamInput } from '../teams/team-command'
 import { prepareReviewInput } from '../review/review-command'
@@ -303,6 +303,9 @@ export async function prepareLoopRun(
   model: Parameters<typeof prepareTurnInput>[2],
 ): Promise<PreparedTurnInput> {
   const isTyped = run.author === 'user' || run.prompt.startsWith('/')
+  // The command can have changed since the model scheduled it.
+  const forbidden = run.author === 'agent' && isTyped ? await explainForbiddenCommand(run.prompt) : null
+  if (forbidden) return { kind: 'local', output: forbidden, isError: true, delivery: 'transcript' }
   const prepared: PreparedTurnInput = isTyped ? await prepareTurnInput(runtime, run.prompt, model) : { kind: 'run', prompt: run.prompt }
   if (prepared.kind === 'local') return prepared
   return { ...prepared, sentBy: run.label, hiddenContext: [run.context, prepared.hiddenContext].filter(Boolean).join('\n\n') }

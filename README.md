@@ -267,12 +267,12 @@ A team is for work whose parts depend on each other: a feature with an API, a pa
 ```
 
 - The first form runs the prompt now and then every 10 minutes. The prompt can be a command, such as `/review`.
-- The second runs only the command every 5 minutes. The model starts when the output of the command has changed, and sees what it was before. Quiet times cost nothing.
+- The second runs only the command every 5 minutes. The model starts when the output of the command has changed, and sees what it was before. Without a prompt it says what changed. Quiet times cost nothing.
 - In the third the model chooses when to look again, and whether a command can do the waiting. You can also ask in your own words: "remind me at 15:00 to call Ana", "look at the build every 10 minutes".
 - A run starts when the conversation is idle, so your messages come first. A run that was missed is made up for once.
 - The sidebar shows when each loop runs next. `/loop` lists them, `/loop stop` ends them, and so does **Ctrl+B** and `x`. **Esc** during a run ends its loop. A loop also ends when three runs fail in a row, and after 7 days.
 - Loops stop with Gambit and go on when you open their conversation again. For something that has to run without Gambit, let `cron` or the Windows Task Scheduler call `gambit -p`.
-- A command that a loop runs goes through your permission rules, hooks and mode like any other, and a new `deny` rule ends it.
+- A command that a loop runs goes through your permission rules, hooks and mode like any other. You agree to it once, when the loop starts. After that a `deny` rule or a hook can still end the loop, and Plan mode holds the command back.
 
 For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Set `isolation: "worktree"` on an agent to give it its own git worktree, created from the last commit, so parallel edits cannot collide; its result says how to review the changes and bring them over. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
 

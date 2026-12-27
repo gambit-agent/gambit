@@ -488,7 +488,7 @@ function TaskDetail({
   const subtitle = [
     task.kind,
     truncateMiddle(task.id, 18),
-    task.finishedAt ? `ran ${elapsed}` : task.startedAt ? `started ${elapsed} ago` : 'not started',
+    task.kind === 'loop' && task.status === 'pending' ? `next run ${elapsed}` : task.finishedAt ? `ran ${elapsed}` : task.startedAt ? `started ${elapsed} ago` : 'not started',
     ...(snapshot ? [`${summarizeWorkflowPhases(snapshot).length} phases`, `${snapshot.agentCount} agents`] : []),
     ...(typeof task.metadata?.agentRole === 'string' ? [task.metadata.agentRole] : []),
     ...(cost?.costUsd ? [formatUsd(cost.costUsd, cost.isEstimated)] : []),
