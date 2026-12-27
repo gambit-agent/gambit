@@ -14,6 +14,79 @@ const MAX_SHELL_OUTPUT: u64 = 60_000
 
 pub const DEFAULT_MAX_STEPS: u64 = 32
 
+/// Longest assistant text still treated as a tool call's stated reason.
+const MAX_PREAMBLE_CHARS: u64 = 200
+
+/// Progress surfaced to a front end during one run.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    /// Assistant text delta.
+    Text { text: str }
+    /// Reasoning delta (thinking traces).
+    Reasoning { text: str }
+    /// A tool call is about to run. `preamble` is the model's one-line reason
+    /// from the assistant text right before the call, when it qualifies.
+    ToolStart { id: str, name: str, arguments: str, preamble: Option<str> }
+    /// The tool returned; `output` is the text the model sees as its result.
+    ToolEnd { id: str, name: str, output: str }
+}
+
+/// Markdown structure (headings, lists, quotes, fences) is never a preamble.
+fn is_structured_prefix(text: str) -> bool {
+    if text.starts_with("```") || text.starts_with(">") {
+        return true
+    }
+    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
+        return true
+    }
+    if text.starts_with("#") {
+        let hashes: u64 = 0
+        while hashes < text.len() && hashes < 7u64 && text.byte(hashes) == 35u8 {
+            hashes += 1
+        }
+        if hashes >= 1u64 && hashes <= 6u64 && hashes < text.len() && is_space_byte(text.byte(hashes)) {
+            return true
+        }
+    }
+    let digits: u64 = 0
+    while digits < text.len() && is_digit_byte(text.byte(digits)) {
+        digits += 1
+    }
+    if digits > 0u64 && digits + 1u64 < text.len() {
+        let marker = text.byte(digits)
+        if (marker == 46u8 || marker == 41u8) && is_space_byte(text.byte(digits + 1u64)) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Reads the assistant text that ran immediately before a tool call as that
+/// call's stated reason. Deliberately conservative: anything that fails these
+/// checks stays ordinary prose. Matches `extractToolPreamble` in
+/// `src/conversation/tool-preamble.ts`.
+pub fn extract_tool_preamble(text: str, has_reasoning: bool) -> Option<str> {
+    if has_reasoning {
+        return Option.None
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_PREAMBLE_CHARS {
+        return Option.None
+    }
+    if trimmed.contains("\n") || is_structured_prefix(trimmed) {
+        return Option.None
+    }
+    Option.Some(trimmed.clone())
+}
+
 pub const DEFAULT_SYSTEM_PROMPT: str = """
 You are Gambit, a terminal coding agent. You help the user with software tasks in the current workspace by reading files, editing them and running commands. Use the tools for file and shell work instead of guessing. Start every reply with what you found or changed, be concise, and end with the next step the user can take. Never invent work that was not asked for.
 """
@@ -27,6 +100,9 @@ pub struct AgentConfig {
     pub base_url: str = "https://openrouter.ai/api/v1",
     pub max_steps: u64 = DEFAULT_MAX_STEPS,
     pub system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    /// Whether the front end shows thinking traces. When it does, a step with
+    /// reasoning is never folded into a tool preamble.
+    pub show_reasoning: bool = false,
 }
 
 /// Result of one run: the final answer plus what it cost.
@@ -321,9 +397,9 @@ fn bash_tool(root: str, args: str) -> str needs { std.sys.Process } {
     std.text.join(parts, "\n\n")
 }
 
-/// Runs `rg` in `root`; `.None` when the executable could not be started.
-fn run_rg(root: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
-    let cmd = std.sys.command("rg")
+/// Runs `bgrep` (Blood's ripgrep-compatible searcher) in `root`; `.None` when it could not be started.
+fn run_bgrep(root: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command("bgrep")
     for a in args {
         std.sys.arg(mut cmd, a)
     }
@@ -336,16 +412,18 @@ fn run_rg(root: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.P
     out
 }
 
-fn rg_failure(code: i64, stderr: str) -> str {
+fn bgrep_failure(code: i64, stderr: str) -> str {
     let detail = stderr.trim()
     if detail.is_empty() {
-        "rg exited with code ${std.text.show(code)}"
+        "bgrep exited with code ${std.text.show(code)}"
     } else {
         detail.clone()
     }
 }
 
-/// The `glob` tool: list files matching a glob via ripgrep.
+const BGREP_MISSING: str = "bgrep is not available: install bgrep (https://github.com/anomalyco/blood/tree/dev/apps/bgrep) to use the glob and grep tools."
+
+/// The `glob` tool: list files matching a glob via bgrep (`--files`, same flags as ripgrep).
 fn glob_tool(root: str, args: str) -> str needs { std.sys.Process } {
     let doc = std.json.Cursor.new(args)
     let pattern = arg_str(doc, "pattern", "")
@@ -354,18 +432,18 @@ fn glob_tool(root: str, args: str) -> str needs { std.sys.Process } {
     }
     let raw_path = arg_str(doc, "path", "")
     let search_path = if raw_path.trim().is_empty() { "." } else { display_path(root, raw_path.trim()) }
-    let rg_args: Vec<str> = []
-    rg_args.push("--files")
-    rg_args.push("--color=never")
-    rg_args.push("--path-separator")
-    rg_args.push("/")
-    rg_args.push("--glob")
-    rg_args.push(pattern.trim().clone())
-    rg_args.push("--")
-    rg_args.push(search_path)
-    let out = match run_rg(root, rg_args) {
+    let bgrep_args: Vec<str> = []
+    bgrep_args.push("--files")
+    bgrep_args.push("--color=never")
+    bgrep_args.push("--path-separator")
+    bgrep_args.push("/")
+    bgrep_args.push("--glob")
+    bgrep_args.push(pattern.trim().clone())
+    bgrep_args.push("--")
+    bgrep_args.push(search_path)
+    let out = match run_bgrep(root, bgrep_args) {
         .Some(o) => o,
-        .None => return "ripgrep (rg) is not available: install ripgrep to use the glob and grep tools."
+        .None => return BGREP_MISSING
     }
     let code = exit_code_of(out.status)
     if code == 0i64 {
@@ -378,11 +456,11 @@ fn glob_tool(root: str, args: str) -> str needs { std.sys.Process } {
     } else if code == 1i64 {
         "No files found."
     } else {
-        rg_failure(code, out.stderr)
+        bgrep_failure(code, out.stderr)
     }
 }
 
-/// The `grep` tool: search file contents via ripgrep.
+/// The `grep` tool: search file contents via bgrep (ripgrep flags and output).
 fn grep_tool(root: str, args: str) -> str needs { std.sys.Process } {
     let doc = std.json.Cursor.new(args)
     let pattern = arg_str(doc, "pattern", "")
@@ -392,20 +470,20 @@ fn grep_tool(root: str, args: str) -> str needs { std.sys.Process } {
     let raw_path = arg_str(doc, "path", "")
     let raw_glob = arg_str(doc, "glob", "")
     let search_path = if raw_path.trim().is_empty() { "." } else { display_path(root, raw_path.trim()) }
-    let rg_args: Vec<str> = []
-    rg_args.push("--line-number")
-    rg_args.push("--no-heading")
-    rg_args.push("--color=never")
+    let bgrep_args: Vec<str> = []
+    bgrep_args.push("--line-number")
+    bgrep_args.push("--no-heading")
+    bgrep_args.push("--color=never")
     if !raw_glob.trim().is_empty() {
-        rg_args.push("--glob")
-        rg_args.push(raw_glob.trim().clone())
+        bgrep_args.push("--glob")
+        bgrep_args.push(raw_glob.trim().clone())
     }
-    rg_args.push("--")
-    rg_args.push(pattern.trim().clone())
-    rg_args.push(search_path)
-    let out = match run_rg(root, rg_args) {
+    bgrep_args.push("--")
+    bgrep_args.push(pattern.trim().clone())
+    bgrep_args.push(search_path)
+    let out = match run_bgrep(root, bgrep_args) {
         .Some(o) => o,
-        .None => return "ripgrep (rg) is not available: install ripgrep to use the glob and grep tools."
+        .None => return BGREP_MISSING
     }
     let code = exit_code_of(out.status)
     if code == 0i64 {
@@ -413,7 +491,7 @@ fn grep_tool(root: str, args: str) -> str needs { std.sys.Process } {
     } else if code == 1i64 {
         "No matches found."
     } else {
-        rg_failure(code, out.stderr)
+        bgrep_failure(code, out.stderr)
     }
 }
 
@@ -714,7 +792,7 @@ pub fn run_prompt(
     cfg: AgentConfig,
     move seed: Vec<gambit.providers.Message>,
     move prompt: str,
-    on_event: |gambit.providers.Event| -> (),
+    on_event: |Event| -> (),
 ) -> RunOutcome needs {
     http.Tls,
     std.sys.Net,
@@ -750,7 +828,10 @@ pub fn run_prompt(
             model: cfg.model.clone(),
         }
         let turn = match try gambit.providers.stream_chat(pcfg, move request, |ev| {
-            on_event(ev)
+            match ev {
+                gambit.providers.Event.Text { text } => on_event(Event.Text { text: text.clone() }),
+                gambit.providers.Event.Reasoning { text } => on_event(Event.Reasoning { text: text.clone() }),
+            }
             true
         }) {
             .Ok(turn) => turn,
@@ -766,8 +847,28 @@ pub fn run_prompt(
             final_text = turn.message.content ?? ""
             break
         }
+        // The step's text is the first tool call's stated reason, when it reads
+        // as a one-line note rather than prose (see extract_tool_preamble).
+        let preamble: Option<str> = match turn.message.content {
+            .Some(text) => extract_tool_preamble(text, cfg.show_reasoning && !turn.reasoning.trim().is_empty()),
+            .None => Option.None
+        }
+        let first = true
         for call in calls {
+            let call_preamble: Option<str> = if first { preamble.clone() } else { Option.None }
+            first = false
+            on_event(Event.ToolStart {
+                id: call.id.clone(),
+                name: call.function.name.clone(),
+                arguments: call.function.arguments.clone(),
+                preamble: call_preamble,
+            })
             let output = execute_tool(call.function.name.clone(), call.function.arguments.clone(), root)
+            on_event(Event.ToolEnd {
+                id: call.id.clone(),
+                name: call.function.name.clone(),
+                output: output.clone(),
+            })
             messages.push(gambit.providers.tool_message(call.id.clone(), output))
         }
     }

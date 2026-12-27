@@ -1,6 +1,6 @@
 /// `gambit` command line entry point (Blood rewrite, phase 1).
 ///
-/// Usage: `gambit -p "prompt" [--model MODEL] [--max-steps N] [--verbose]`
+/// Usage: `gambit -p "prompt" [--model MODEL] [--max-steps N] [--verbose] [--output-format text|json]`
 ///
 /// Environment: `OPENROUTER_API_KEY` (required), `GAMBIT_MODEL` or
 /// `OPENROUTER_MODEL` (default model), `OPENROUTER_BASE_URL` (provider base).
@@ -17,25 +17,56 @@ usage:
   gambit --version
 
 options:
-  -p, --prompt TEXT     Run one prompt headless and print the answer.
-  --model MODEL         Model id (default: GAMBIT_MODEL or OPENROUTER_MODEL).
-  --max-steps N         Maximum model steps for this prompt (default: 32).
-  --verbose             Print tool calls and token usage to stderr.
-  -h, --help            Show this help.
-  --version             Print the version.
+  -p, --prompt TEXT       Run one prompt headless and print the answer.
+  --model MODEL           Model id (default: GAMBIT_MODEL or OPENROUTER_MODEL).
+  --max-steps N           Maximum model steps for this prompt (default: 32).
+  --output-format FMT     text (default) streams the answer and prints tool
+                          lines to stderr; json prints one result line.
+  --verbose               Print reasoning deltas and token usage to stderr.
+  -h, --help              Show this help.
+  --version               Print the version.
 
 environment:
-  OPENROUTER_API_KEY    API key for OpenRouter (required).
-  OPENROUTER_BASE_URL   Override the provider base URL.
+  OPENROUTER_API_KEY      API key for OpenRouter (required).
+  OPENROUTER_BASE_URL     Override the provider base URL.
 """
 
 pub struct Options {
     pub prompt: Option<str> = .None,
     pub model: Option<str> = .None,
     pub max_steps: Option<u64> = .None,
+    pub output_format: str = "text",
     pub verbose: bool = false,
     pub help: bool = false,
     pub version: bool = false,
+}
+
+/// Token counts in the shape the TypeScript runner emits (`usage` of the result event).
+@derive(std.Json, Copy)
+pub struct ResultUsage {
+    pub input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// The single JSON line `--output-format json` prints, mirroring the
+/// TypeScript runner's `result` stream event.
+@derive(std.Json)
+pub struct ResultEvent {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub session_id: str,
+    pub result: str,
+    pub is_error: bool,
+    @std.Json(omit_empty)
+    pub error: Option<str>,
+    pub duration_ms: u64,
+    pub num_turns: u64,
+    pub model: str,
+    pub total_cost_usd: f64,
+    pub cost_is_estimated: bool,
+    pub usage: ResultUsage,
 }
 
 fn parse_args(args: Vec<str>) -> Options {
@@ -83,11 +114,26 @@ fn parse_args(args: Vec<str>) -> Options {
             } else {
                 i += 1
             }
+        } else if arg == "--output-format" {
+            if i + 1 < n {
+                let value = args[i + 1].trim()
+                if value == "text" || value == "json" {
+                    opts.output_format = value.clone()
+                }
+                i += 2
+            } else {
+                i += 1
+            }
         } else {
             if arg.starts_with("--prompt=") {
                 opts.prompt = .Some(arg[9..].clone())
             } else if arg.starts_with("--model=") {
                 opts.model = .Some(arg[8..].clone())
+            } else if arg.starts_with("--output-format=") {
+                let value = arg[16..].trim()
+                if value == "text" || value == "json" {
+                    opts.output_format = value.clone()
+                }
             } else if opts.prompt is .None && !arg.starts_with("-") {
                 opts.prompt = .Some(arg.clone())
             }
@@ -99,6 +145,37 @@ fn parse_args(args: Vec<str>) -> Options {
 
 fn write_err(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
+}
+
+fn result_usage(usage: gambit.providers.Usage) -> ResultUsage {
+    ResultUsage {
+        input_tokens: usage.prompt_tokens,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        output_tokens: usage.completion_tokens,
+    }
+}
+
+fn emit_result(
+    move session_id: str,
+    move model: str,
+    outcome: gambit.agent.RunOutcome,
+    duration_ms: u64,
+) needs { std.sys.Stdio } {
+    let event = ResultEvent {
+        kind: "result",
+        session_id,
+        result: outcome.text.clone(),
+        is_error: outcome.error.is_some(),
+        error: outcome.error.clone(),
+        duration_ms,
+        num_turns: 1,
+        model,
+        total_cost_usd: outcome.usage.cost,
+        cost_is_estimated: false,
+        usage: result_usage(outcome.usage),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(event)}\n") ?? ()
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
@@ -133,36 +210,60 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let key = api_key.trim().clone()
     let cfg = gambit.agent.AgentConfig {
         workspace_root: cwd,
-        model: model_name,
+        model: model_name.clone(),
         api_key: key,
         base_url: base_url,
         max_steps: opts.max_steps ?? gambit.agent.DEFAULT_MAX_STEPS,
+        show_reasoning: opts.verbose,
     }
     let verbose = opts.verbose
+    let json_output = opts.output_format == "json"
+    let started_ns = std.perf.now_ns()
+    let session_id = "blood-${std.text.show(started_ns)}"
     let exit_code: u8 = 0
     provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
         let outcome = gambit.agent.run_prompt(cfg, [], move prompt, |ev| {
             match ev {
-                gambit.providers.Event.Text { text } => {
-                    std.sys.Stdio.write_out(text) ?? ()
+                gambit.agent.Event.Text { text } => {
+                    if !json_output {
+                        std.sys.Stdio.write_out(text) ?? ()
+                    }
                 }
-                gambit.providers.Event.Reasoning { text } => {
+                gambit.agent.Event.Reasoning { text } => {
                     if verbose {
                         std.sys.Stdio.eprintln("thinking: ${text}")
                     }
                 }
+                gambit.agent.Event.ToolStart { name, preamble, .. } => {
+                    if !json_output {
+                        match preamble {
+                            .Some(reason) => std.sys.Stdio.eprintln("\n[${name}:started] ${reason}"),
+                            .None => std.sys.Stdio.eprintln("\n[${name}:started]")
+                        }
+                    }
+                }
+                gambit.agent.Event.ToolEnd { .. } => ()
             }
         })
-        std.sys.Stdio.write_out("\n") ?? ()
-        match outcome.error {
-            .Some(message) => {
-                write_err("gambit: ${message}")
+        let elapsed_ns = std.perf.now_ns() - started_ns
+        let duration_ms = elapsed_ns / 1_000_000u64
+        if json_output {
+            emit_result(session_id, model_name, outcome, duration_ms)
+            if outcome.error.is_some() {
                 exit_code = 1u8
             }
-            .None => ()
-        }
-        if verbose {
-            write_err("steps: ${std.text.show(outcome.steps)} tokens: ${std.text.show(outcome.usage.total_tokens)} cost: ${std.text.show(outcome.usage.cost)}")
+        } else {
+            std.sys.Stdio.write_out("\n") ?? ()
+            match outcome.error {
+                .Some(message) => {
+                    write_err("\nError: ${message}")
+                    exit_code = 1u8
+                }
+                .None => ()
+            }
+            if verbose {
+                write_err("steps: ${std.text.show(outcome.steps)} tokens: ${std.text.show(outcome.usage.total_tokens)} cost: ${std.text.show(outcome.usage.cost)}")
+            }
         }
     }
     exit_code

@@ -190,8 +190,34 @@ A live run used glob, grep and patchFile in one 4-step turn and edited the file
 correctly. 32 tests pass; `blood check` and `blood lint` are clean; the
 compiled binary is 1.85 MB.
 
-Gap: when `rg` is missing, `glob`/`grep` report it instead of walking the tree
-with the TypeScript fallback.
+### Phase 1 update (2026-12-27, bgrep + preambles + json output)
 
-Next in phase 1: tool preambles, `--output-format json`, `--permission-mode`
-scaffolding, and a `-p` parity check against the Bun binary on the same prompts.
+- **`glob`/`grep` now run bgrep**, Blood's own ripgrep replacement
+  (`apps/bgrep` in the blood repo), instead of `rg`. bgrep takes ripgrep's flags
+  and prints the same line format, so the tool code changed only the program
+  name and the missing-binary message. Installed for this machine as
+  `~/.blood/bin/bgrep` (0.1.9, linux-x64, sha256 verified against
+  `https://anoma.ly/release/bgrep/cli/stable.json`). The glob/grep tests skip
+  themselves when `bgrep` is not on PATH.
+- **Tool preambles**: `extract_tool_preamble` ports
+  `src/conversation/tool-preamble.ts` (trimmed text, <= 200 chars, one line,
+  no heading/list/quote/fence, none when reasoning is shown). The first tool
+  call of a step receives the step's text as its preamble; `AgentConfig` grew
+  `show_reasoning` (true under `--verbose`) so visible reasoning suppresses
+  folding, as in the TypeScript builder. Text mode prints
+  `[name:started] <reason>` to stderr.
+- **`--output-format text|json`**: `json` prints one `result` line to stdout
+  with the TypeScript runner's fields (`type`, `session_id`, `result`,
+  `is_error`, `error`, `duration_ms`, `num_turns`, `model`, `total_cost_usd`,
+  `cost_is_estimated`, `usage`), and streams nothing to stdout while running.
+  Invalid formats are ignored, leaving `text` (same as the Bun parser).
+  `session_id` is `blood-<start-now_ns>` until conversation storage lands in
+  phase 2; `num_turns` is always 1 for a `-p` run.
+- `gambit.agent.Event` now carries `Text`, `Reasoning`, `ToolStart` (with
+  `preamble`) and `ToolEnd`; `gambit.providers.Turn` exposes the step's
+  `reasoning`.
+
+Not ported yet: `--output-format stream-json` / `--events`.
+
+Next in phase 1: `--permission-mode` scaffolding and a `-p` parity check
+against the Bun binary on the same prompts.
