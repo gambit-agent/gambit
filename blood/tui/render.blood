@@ -43,38 +43,8 @@ fn clip_body(text: str) -> str {
     "...${text[cut..]}"
 }
 
-fn wrap_paragraph(line: str, cols: u64, mut out: Vec<str>) {
-    if line.is_empty() {
-        out.push("")
-        return
-    }
-    let pos: u64 = 0u64
-    while pos < line.len() {
-        let br = ui.tokens.wrap_break(line, pos, line.len(), cols)
-        let end = if br.end > line.len() { line.len() } else { br.end }
-        out.push(line[pos..end].clone())
-        if br.next <= pos || br.next > line.len() {
-            return
-        }
-        pos = br.next
-    }
-}
-
-/// Wraps `text` into lines of at most `cols` display cells.
-pub fn wrap_lines(text: str, cols: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    if cols == 0u64 {
-        return out
-    }
-    let lines = text.split("\n")
-    for line in lines {
-        wrap_paragraph(line, cols, mut out)
-    }
-    out
-}
-
 fn push_body(mut out: Vec<RenderedLine>, text: str, style: LineStyle, cols: u64, max_lines: u64) {
-    let wrapped = wrap_lines(text, cols)
+    let wrapped = gambit.markdown.wrap_lines(text, cols)
     let n = wrapped.len()
     let shown = if max_lines > 0u64 && n > max_lines { max_lines } else { n }
     let i: u64 = 0
@@ -113,9 +83,15 @@ pub fn build_lines(s: AppState, cols: u64) -> Vec<RenderedLine> {
             }
             .Assistant => {
                 push_heading(mut out, "Gambit", .AssistantLabel, cols)
-                let md = markdown_lines(text, cols)
-                for line in md {
-                    out.push(RenderedLine { text: line.text.clone(), style: line.style })
+                for line in gambit.markdown.render(text, cols) {
+                    let style: LineStyle = match line.kind {
+                        .Heading => .Heading,
+                        .Bullet => .Bullet,
+                        .CodeBlock => .CodeBlock,
+                        .Quote => .Quote,
+                        .Text => .AssistantText,
+                    }
+                    out.push(RenderedLine { text: line.text.clone(), style })
                 }
             }
             .Reasoning => {
@@ -221,6 +197,43 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
             v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1 }) { mut v =>
                 v.text(">", tui.TextOptions { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true })
                 tui.text_input_themed(mut v, "prompt", mut s.input, "Message Gambit (Enter sends, / commands)", tui.TextInputOptions { width: .Fill, height: .fixed(1) })
+            }
+        }
+        if s.picker_open {
+            let choices = picker_filtered(s)
+            let n = choices.len()
+            let box_w_u: u64 = if width > 84u64 { 76u64 } else if width > 16u64 { width - 8u64 } else { width }
+            let box_w = box_w_u.to_u16()
+            v.overlay("picker", tui.Overlay { width: .fixed(box_w), height: .fixed(15u16), anchor: .Center, border: .Rounded, border_color: th.border_focus, background: th.overlay, padding: .xy(1, 1) }) { mut v =>
+                v.text("Select model", tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes, bold: true })
+                v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1 }) { mut v =>
+                    v.text("filter", tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
+                    tui.text_input_themed(mut v, "picker-query", mut s.picker_query, "type to filter models", tui.TextInputOptions { width: .Fill, height: .fixed(1) })
+                }
+                if n == 0u64 {
+                    v.text(if s.picker_loading { "loading models..." } else { "no matching models" }, tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
+                    let pad: u64 = 0u64
+                    while pad < 7u64 {
+                        v.text(" ", tui.TextOptions {})
+                        pad += 1u64
+                    }
+                } else {
+                    let visible = 8u64
+                    let sel = s.picker_index % n
+                    let first = if sel >= visible { sel - visible + 1u64 } else { 0u64 }
+                    let last = if first + visible < n { first + visible } else { n }
+                    let k = first
+                    while k < last {
+                        let row_text = " ${choices[k]}"
+                        if k == sel {
+                            v.text_untrusted(row_text, tui.TextOptions { width: .Fill, foreground: th.text.foreground, background: th.selected, bold: true })
+                        } else {
+                            v.text_untrusted(row_text, tui.TextOptions { width: .Fill, foreground: th.text.foreground })
+                        }
+                        k += 1u64
+                    }
+                }
+                v.text("↑↓ select   Enter choose   Esc cancel", tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
             }
         }
         let spinner = tui.kit.spinner_glyph(v.now() / 100_000_000u64)

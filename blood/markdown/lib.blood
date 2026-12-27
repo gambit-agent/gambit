@@ -1,11 +1,29 @@
 /// Lightweight Markdown rendering for assistant replies.
 ///
-/// Blocks: ATX headings, fenced code, bullet and numbered lists, block quotes
-/// and paragraphs. Inline: `code`, **bold**, *italic*, __bold__, ~~strike~~
-/// and `[label](url)` links (shown as `label (url)`). Text wraps to the
-/// requested column width. A structured `pkg/md` renderer can replace this
-/// file later without touching the transcript model.
-namespace gambit.tui
+/// Pure Blood with no terminal or UI crate types: callers get styled lines
+/// (`Line { text, kind }`) they map onto their own theme. Blocks: ATX
+/// headings, fenced code, bullet and numbered lists, block quotes and
+/// paragraphs. Inline: `code`, **bold**, *italic*, __bold__, ~~strike~~ and
+/// `[label](url)` links (shown as `label (url)`). A structured renderer over
+/// `pkg/md`'s event stream can replace this file later.
+namespace gambit.markdown
+
+/// How a rendered Markdown line is styled by the front end.
+@derive(std.Eq, std.Show, Copy)
+pub enum LineKind {
+    Text,
+    Heading,
+    Bullet,
+    CodeBlock,
+    Quote,
+}
+
+/// One wrapped Markdown line with its block kind.
+@derive(std.Eq, std.Show)
+pub struct Line {
+    pub text: str,
+    pub kind: LineKind,
+}
 
 /// Removes inline Markdown markers, keeping the visible text.
 pub fn strip_inline(line: str) -> str {
@@ -68,16 +86,46 @@ fn is_digit(c: u8) -> bool {
     c >= 48u8 && c <= 57u8
 }
 
-fn push_wrapped(mut out: Vec<RenderedLine>, text: str, style: LineStyle, cols: u64) {
-    let wrapped = wrap_lines(text, cols)
-    for l in wrapped {
-        out.push(RenderedLine { text: l.clone(), style })
+fn wrap_paragraph(line: str, cols: u64, mut out: Vec<str>) {
+    if line.is_empty() {
+        out.push("")
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < line.len() {
+        let br = ui.tokens.wrap_break(line, pos, line.len(), cols)
+        let end = if br.end > line.len() { line.len() } else { br.end }
+        out.push(line[pos..end].clone())
+        if br.next <= pos || br.next > line.len() {
+            return
+        }
+        pos = br.next
     }
 }
 
-/// Renders Markdown text into styled, wrapped transcript lines.
-pub fn markdown_lines(text: str, cols: u64) -> Vec<RenderedLine> {
-    let out: Vec<RenderedLine> = []
+/// Wraps `text` into lines of at most `cols` display cells.
+pub fn wrap_lines(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if cols == 0u64 {
+        return out
+    }
+    let lines = text.split("\n")
+    for line in lines {
+        wrap_paragraph(line, cols, mut out)
+    }
+    out
+}
+
+fn push_wrapped(mut out: Vec<Line>, text: str, kind: LineKind, cols: u64) {
+    let wrapped = wrap_lines(text, cols)
+    for l in wrapped {
+        out.push(Line { text: l.clone(), kind })
+    }
+}
+
+/// Renders Markdown text into styled, wrapped lines.
+pub fn render(text: str, cols: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
     if cols == 0u64 {
         return out
     }
@@ -95,13 +143,13 @@ pub fn markdown_lines(text: str, cols: u64) -> Vec<RenderedLine> {
         if in_code {
             let wrapped = wrap_lines("  ${raw}", cols)
             for l in wrapped {
-                out.push(RenderedLine { text: l.clone(), style: .CodeBlock })
+                out.push(Line { text: l.clone(), kind: .CodeBlock })
             }
             i += 1u64
             continue
         }
         if trimmed.is_empty() {
-            out.push(RenderedLine { text: "", style: .AssistantText })
+            out.push(Line { text: "", kind: .Text })
             i += 1u64
             continue
         }
@@ -133,7 +181,7 @@ pub fn markdown_lines(text: str, cols: u64) -> Vec<RenderedLine> {
             let k: u64 = 0u64
             while k < wrapped.len() {
                 let prefix = if k == 0u64 { "• " } else { "  " }
-                out.push(RenderedLine { text: "${prefix}${wrapped[k]}", style: .Bullet })
+                out.push(Line { text: "${prefix}${wrapped[k]}", kind: .Bullet })
                 k += 1u64
             }
             i += 1u64
@@ -154,9 +202,9 @@ pub fn markdown_lines(text: str, cols: u64) -> Vec<RenderedLine> {
                 let k: u64 = 0u64
                 while k < wrapped.len() {
                     if k == 0u64 {
-                        out.push(RenderedLine { text: "${prefix}${wrapped[k]}", style: .Bullet })
+                        out.push(Line { text: "${prefix}${wrapped[k]}", kind: .Bullet })
                     } else {
-                        out.push(RenderedLine { text: "  ${wrapped[k]}", style: .Bullet })
+                        out.push(Line { text: "  ${wrapped[k]}", kind: .Bullet })
                     }
                     k += 1u64
                 }
@@ -164,7 +212,7 @@ pub fn markdown_lines(text: str, cols: u64) -> Vec<RenderedLine> {
                 continue
             }
         }
-        push_wrapped(mut out, strip_inline(raw), .AssistantText, cols)
+        push_wrapped(mut out, strip_inline(raw), .Text, cols)
         i += 1u64
     }
     out

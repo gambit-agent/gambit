@@ -302,8 +302,43 @@ Verified live in a pty with the rebuilt `out/gambit-tui`: `/` menu, Tab
 completion, `/help` output, a markdown bullet-list reply rendered with `•`
 bullets and no `**` markers, reasoning dim block, status bar, Ctrl+C exit 0.
 
-Next TUI slices: input history, model/session pickers, permission and question
-overlays, sidebar and task drawer, session persistence, diff views.
+### Package layout after the split (2026-12-27)
+
+The workspace is now seven packages, each with one job:
+
+- `gambit.config` (`blood/config`): config loading and merge (`.env`,
+  `~/.gambit/config.json`, `model-selection.json`, `GAMBIT_DATA_HOME`), plus
+  `write_model_selection`. Depends on the `config` Blood package only. Used by
+  both front ends (the TUI no longer depends on the CLI package).
+- `gambit.providers` (`blood/providers`): OpenRouter/OpenAI wire types, SSE
+  streaming chat step, and `list_models` (`GET /models`, `parse_model_ids`).
+- `gambit.tools` (`blood/tools`): the built-in tools (read, write, edit, bash,
+  glob, grep, patchFile), their JSON schemas and the diff/patch engine; 25 tool
+  tests.
+- `gambit.agent` (`blood/agent`): the turn loop, preamble extraction and
+  streaming events; calls `gambit.tools`.
+- `gambit.markdown` (`blood/markdown`): pure Markdown-to-styled-lines renderer
+  (`Line { text, kind }`), wrapping through `ui.tokens`; no UI crate types.
+- `gambit.cli` (`blood/cli`): the headless `-p` binary.
+- `gambit.tui` (`blood/tui`): the full-screen TUI binary.
+
+### TUI update (2026-12-27): input history and model picker
+
+- Input history: submitted prompts are recorded (repeats skipped); Up/Down in
+  the composer walk the history and restore the unsent draft.
+- Model picker: `/model` opens a centered overlay with a filter box and the
+  model list (current model first, presets, then OpenRouter's `/models` ids
+  fetched by the worker task via `Job.ListModels`). Up/Down select, Enter
+  applies, Esc cancels; `/model <id>` sets directly. The choice is written to
+  `$GAMBIT_DATA_HOME/model-selection.json` (keeping `reasoningEffort`) and each
+  `Job.Run` carries its model, so the next turn uses the picked model.
+- 72 workspace tests pass; `blood check` and `blood lint` clean. Live pty run:
+  Up arrow restored the submitted prompt; `/model` opened the overlay, typing
+  "qwen" filtered the fetched list, Enter picked a model and wrote
+  `model-selection.json` in an isolated `GAMBIT_DATA_HOME`.
+
+Next TUI slices: session picker and persistence, permission and question
+overlays, sidebar and task drawer, diff views, theme switching.
 
 Next in phase 1: `--permission-mode` scaffolding and a `-p` parity check
 against the Bun binary on the same prompts.

@@ -35,6 +35,15 @@ pub struct TurnRequest {
     pub prompt: str,
     /// Conversation transcript so far, so a session continues across turns.
     pub seed: Vec<gambit.providers.Message>,
+    /// Model to use for this turn; the picker can change it between turns.
+    pub model: str,
+}
+
+/// One job sent from the UI thread to the agent worker task.
+@derive(std.Eq, std.Show)
+pub enum Job {
+    Run { request: TurnRequest },
+    ListModels,
 }
 
 /// Messages delivered to the TUI loop by the agent worker task.
@@ -52,6 +61,8 @@ pub enum Msg {
         steps: u64,
         error: Option<str>,
     },
+    /// Model ids listed by the provider's `/models` endpoint.
+    ModelsList { ids: Vec<str> },
 }
 
 /// Outcome of a key press that reached the app (not handled by a widget).
@@ -61,6 +72,7 @@ pub enum KeyOutcome {
     Redraw,
     Scroll,
     Submit,
+    PickModel,
 }
 
 /// What to do after the user pressed Enter in the input box.
@@ -134,11 +146,47 @@ pub struct AppState {
     pub open_tool: Option<u64>,
     /// Selected row of the slash-command menu.
     pub menu_index: u64,
+    /// `~/.gambit`-style data directory where the model choice is persisted.
+    pub gambit_dir: str,
+    /// Reasoning effort kept when writing `model-selection.json`.
+    pub reasoning_effort: Option<str>,
+    /// Prompts submitted in this session, oldest first (Up/Down history).
+    pub input_history: Vec<str>,
+    /// Row of `input_history` shown in the composer, or None for the draft.
+    pub history_pos: Option<u64>,
+    /// Text that was in the composer before browsing history.
+    pub history_draft: str,
+    /// Model picker overlay (opened by `/model`).
+    pub picker_open: bool,
+    /// True while the model list request is outstanding.
+    pub picker_loading: bool,
+    pub picker_query: tui.TextInputState,
+    pub picker_items: Vec<str>,
+    pub picker_index: u64,
 }
 
 pub const HELP_TEXT: str = "/help  show commands\n/model show the current model\n/clear clear the transcript and history\n/quit  exit gambit"
 
-pub fn new_state(move model: str) -> AppState {
+/// Model presets shown in the picker before the provider list arrives.
+pub fn default_models() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("qwen/qwen3.6-plus")
+    out.push("deepseek/deepseek-v4.1-flash-1214")
+    out.push("openai/gpt-4o-mini")
+    out.push("anthropic/claude-3.5-haiku")
+    out
+}
+
+fn list_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn new_state(move model: str, move gambit_dir: str, reasoning_effort: Option<str>) -> AppState {
     let blocks: Vec<Block> = []
     blocks.push(Block {
         kind: .Notice,
@@ -164,7 +212,66 @@ pub fn new_state(move model: str) -> AppState {
         open_reasoning: Option.None,
         open_tool: Option.None,
         menu_index: 0u64,
+        gambit_dir,
+        reasoning_effort: reasoning_effort.clone(),
+        input_history: [],
+        history_pos: Option.None,
+        history_draft: "",
+        picker_open: false,
+        picker_loading: false,
+        picker_query: tui.TextInputState.single_line(),
+        picker_items: [],
+        picker_index: 0u64,
     }
+}
+
+/// Opens the model picker with the current model first and presets behind it.
+pub fn open_picker(mut s: AppState) {
+    let items: Vec<str> = []
+    items.push(s.model.clone())
+    for preset in default_models() {
+        if preset != s.model {
+            items.push(preset.clone())
+        }
+    }
+    s.picker_items = items
+    s.picker_query.clear()
+    s.picker_index = 0u64
+    s.picker_open = true
+    s.picker_loading = true
+}
+
+/// Picker rows matching the filter text (case-insensitive substring).
+pub fn picker_filtered(s: AppState) -> Vec<str> {
+    let query = std.text.lower(s.picker_query.text().trim().clone())
+    let out: Vec<str> = []
+    if query.is_empty() {
+        for item in s.picker_items {
+            out.push(item.clone())
+        }
+        return out
+    }
+    for item in s.picker_items {
+        if std.text.lower(item).contains(query) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Applies a chosen model: updates the state, closes the picker and notes it.
+pub fn apply_model_choice(mut s: AppState, move model: str) {
+    let chosen = model.trim().clone()
+    s.model = chosen.clone()
+    s.picker_open = false
+    s.picker_loading = false
+    notice(mut s, "model set to ${chosen}")
+}
+
+/// Marks a failed model list request and keeps the presets visible.
+pub fn picker_failed(mut s: AppState) {
+    s.picker_loading = false
+    notice(mut s, "could not list models from the provider; showing presets")
 }
 
 fn push_block(mut s: AppState, move block: Block) -> u64 {
@@ -293,6 +400,24 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             }
             s.open_tool = Option.None
         }
+        Msg.ModelsList { ids } => {
+            if s.picker_open {
+                s.picker_loading = false
+                let merged: Vec<str> = []
+                if s.picker_items.len() > 0u64 {
+                    merged.push(s.picker_items[0u64].clone())
+                }
+                for id in ids {
+                    if !list_contains(merged, id) {
+                        merged.push(id.clone())
+                    }
+                }
+                if merged.len() > 0u64 {
+                    s.picker_items = merged
+                }
+                s.picker_index = 0u64
+            }
+        }
         Msg.TurnDone { text, messages, tokens, cost, steps, error } => {
             let _ = text
             let _ = steps
@@ -321,6 +446,9 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
 /// Handles a key that no widget claimed: PageUp/PageDown scroll the transcript,
 /// everything else goes to the input box.
 pub fn handle_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
+    if s.picker_open {
+        return handle_picker_key(mut s, ev)
+    }
     if ev.code == terminal.KEY_PAGE_UP {
         s.follow = false
         let page = if s.viewport > 0u64 { s.viewport } else { 1u64 }
@@ -362,18 +490,90 @@ pub fn handle_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
             }
         }
     }
+    if ev.code == terminal.KEY_UP && s.input_history.len() > 0u64 {
+        let len = s.input_history.len()
+        match s.history_pos {
+            .None => {
+                s.history_draft = s.input.text().clone()
+                s.history_pos = Option.Some(len - 1u64)
+                s.input.set_text(s.input_history[len - 1u64].clone())
+            }
+            .Some(pos) => {
+                if pos > 0u64 {
+                    s.history_pos = Option.Some(pos - 1u64)
+                    s.input.set_text(s.input_history[pos - 1u64].clone())
+                }
+            }
+        }
+        return .Redraw
+    }
+    if ev.code == terminal.KEY_DOWN {
+        match s.history_pos {
+            .Some(pos) => {
+                let len = s.input_history.len()
+                if pos + 1u64 < len {
+                    s.history_pos = Option.Some(pos + 1u64)
+                    s.input.set_text(s.input_history[pos + 1u64].clone())
+                } else {
+                    s.history_pos = Option.None
+                    s.input.set_text(s.history_draft.clone())
+                }
+                return .Redraw
+            }
+            .None => ()
+        }
+    }
     match s.input.handle_key(ev) {
         tui.InputAction.Changed => {
             s.menu_index = 0u64
+            s.history_pos = Option.None
             .Redraw
         }
         tui.InputAction.Submit => .Submit,
         tui.InputAction.Cancel => {
             s.input.clear()
             s.menu_index = 0u64
+            s.history_pos = Option.None
             .Redraw
         }
         tui.InputAction.None => .Ignore,
+    }
+}
+
+/// Keys while the model picker overlay is open.
+fn handle_picker_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
+    if ev.code == terminal.KEY_ESCAPE {
+        s.picker_open = false
+        s.picker_loading = false
+        return .Redraw
+    }
+    let items = picker_filtered(s)
+    if items.len() > 0u64 {
+        let len = items.len()
+        if ev.code == terminal.KEY_UP {
+            s.picker_index = if s.picker_index % len > 0u64 { (s.picker_index % len) - 1u64 } else { len - 1u64 }
+            return .Redraw
+        }
+        if ev.code == terminal.KEY_DOWN {
+            s.picker_index = (s.picker_index % len + 1u64) % len
+            return .Redraw
+        }
+        if ev.code == terminal.KEY_ENTER {
+            return .PickModel
+        }
+    }
+    match s.picker_query.handle_key(ev) {
+        tui.InputAction.Changed => {
+            s.picker_index = 0u64
+            .Redraw
+        }
+        tui.InputAction.Cancel => {
+            s.picker_open = false
+            s.picker_loading = false
+            .Redraw
+        }
+        tui.InputAction.None => .Ignore,
+        tui.InputAction.Submit => .Ignore,
     }
 }
 
@@ -409,7 +609,12 @@ pub fn handle_slash(mut s: AppState, command: str) -> SubmitResult {
         return SubmitResult.Handled
     }
     if name == "/model" {
-        notice(mut s, "model: ${s.model}")
+        let args = command.trim()[name.len()..].trim().clone()
+        if args.is_empty() {
+            open_picker(mut s)
+        } else {
+            apply_model_choice(mut s, args)
+        }
         return SubmitResult.Handled
     }
     notice(mut s, "unknown command ${name}. Try /help.")
@@ -445,7 +650,13 @@ pub fn prepare_submit(mut s: AppState) -> SubmitResult {
     s.busy = true
     s.open_text = Option.None
     s.follow = true
-    let request = TurnRequest { prompt: text, seed: s.history.clone() }
+    let repeat = s.input_history.len() > 0u64 && s.input_history[s.input_history.len() - 1u64] == text
+    if !repeat {
+        s.input_history.push(text.clone())
+    }
+    s.history_pos = Option.None
+    s.history_draft = ""
+    let request = TurnRequest { prompt: text, seed: s.history.clone(), model: s.model.clone() }
     SubmitResult.Send { request }
 }
 

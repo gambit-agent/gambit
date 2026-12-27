@@ -57,7 +57,7 @@ fn has_flag(args: Vec<str>, want: str) -> bool {
 /// Background task: takes prompts from `requests`, runs the agent turn, and
 /// streams `Msg`s to the UI through `inbox`, waking the loop after each one.
 fn agent_worker(
-    requests: std.sync.Channel<TurnRequest>,
+    requests: std.sync.Channel<Job>,
     inbox: std.sync.Sink<Msg>,
     waker: terminal.Waker,
     cfg: gambit.agent.AgentConfig,
@@ -72,62 +72,98 @@ fn agent_worker(
     std.sys.Process,
 } {
     loop {
-        let req: Option<TurnRequest> = try {
+        let next: Option<Job> = try {
             Option.Some(requests.recv()?)
         } catch {
             std.sync.ChannelClosed { .. } => Option.None
         }
-        let .Some(request) = req else { break }
-        let outcome = gambit.agent.run_prompt(cfg, request.seed, request.prompt, |ev| {
-            let msg: Msg = match ev {
-                gambit.agent.Event.Text { text } => Msg.TextDelta { text: text.clone() },
-                gambit.agent.Event.Reasoning { text } => Msg.ReasoningDelta { text: text.clone() },
-                gambit.agent.Event.ToolStart { name, preamble, .. } => Msg.ToolStart { name: name.clone(), preamble: preamble.clone() },
-                gambit.agent.Event.ToolEnd { name, output, .. } => Msg.ToolEnd { name: name.clone(), output: output.clone() },
+        let .Some(job) = next else { break }
+        match job {
+            .ListModels => {
+                let ids = gambit.providers.list_models(cfg.base_url, cfg.api_key)
+                let _ = inbox.try_send(Msg.ModelsList { ids })
+                let _ = waker.wake()
             }
-            let _ = inbox.try_send(move msg)
-            let _ = waker.wake()
-        })
-        let done = Msg.TurnDone {
-            text: outcome.text.clone(),
-            messages: outcome.messages.clone(),
-            tokens: outcome.usage.total_tokens,
-            cost: outcome.usage.cost,
-            steps: outcome.steps,
-            error: outcome.error.clone(),
+            .Run { request } => {
+                let turn_cfg = cfg.clone()
+                turn_cfg.model = request.model.clone()
+                let outcome = gambit.agent.run_prompt(turn_cfg, request.seed, request.prompt, |ev| {
+                    let msg: Msg = match ev {
+                        gambit.agent.Event.Text { text } => Msg.TextDelta { text: text.clone() },
+                        gambit.agent.Event.Reasoning { text } => Msg.ReasoningDelta { text: text.clone() },
+                        gambit.agent.Event.ToolStart { name, preamble, .. } => Msg.ToolStart { name: name.clone(), preamble: preamble.clone() },
+                        gambit.agent.Event.ToolEnd { name, output, .. } => Msg.ToolEnd { name: name.clone(), output: output.clone() },
+                    }
+                    let _ = inbox.try_send(move msg)
+                    let _ = waker.wake()
+                })
+                let done = Msg.TurnDone {
+                    text: outcome.text.clone(),
+                    messages: outcome.messages.clone(),
+                    tokens: outcome.usage.total_tokens,
+                    cost: outcome.usage.cost,
+                    steps: outcome.steps,
+                    error: outcome.error.clone(),
+                }
+                let _ = inbox.try_send(move done)
+                let _ = waker.wake()
+            }
         }
-        let _ = inbox.try_send(move done)
-        let _ = waker.wake()
     }
 }
 
-/// Routes one terminal event: keys go to scrolling, the input box or a submit.
 pub fn on_event(
     mut s: AppState,
     ev: terminal.Event,
-    req_sink: std.sync.Sink<TurnRequest>,
+    req_sink: std.sync.Sink<Job>,
     waker: terminal.Waker,
-) -> tui.Action needs { terminal.TermWakeSys } {
+) -> tui.Action needs { terminal.TermWakeSys, std.sys.Fs } {
     if ev is .Key { code, mods, kind, .. } {
         let key = tui.KeyEvent { code, mods, kind }
         match handle_key(mut s, key) {
             .Scroll => tui.Action.Redraw,
             .Redraw => tui.Action.Redraw,
             .Ignore => tui.Action.None,
-            .Submit => match prepare_submit(mut s) {
-                .Quit => tui.Action.Quit,
-                .Nothing => tui.Action.Redraw,
-                .Handled => tui.Action.Redraw,
-                .Send { request } => {
-                    match req_sink.try_send(move request) {
+            .PickModel => {
+                let items = picker_filtered(s)
+                if items.len() > 0u64 {
+                    let picked = items[s.picker_index % items.len()].clone()
+                    apply_model_choice(mut s, picked)
+                    let _ = gambit.config.write_model_selection(s.gambit_dir, s.model, s.reasoning_effort)
+                }
+                tui.Action.Redraw
+            }
+            .Submit => {
+                let before_model = s.model.clone()
+                let result = prepare_submit(mut s)
+                let action = match result {
+                    .Quit => tui.Action.Quit,
+                    .Nothing => tui.Action.Redraw,
+                    .Handled => tui.Action.Redraw,
+                    .Send { request } => {
+                        match req_sink.try_send(Job.Run { request }) {
+                            .Ok(_) => {
+                                let _ = waker.wake()
+                            }
+                            .Err(_) => worker_lost(mut s)
+                        }
+                        tui.Action.Redraw
+                    }
+                }
+                if s.model != before_model {
+                    let _ = gambit.config.write_model_selection(s.gambit_dir, s.model, s.reasoning_effort)
+                }
+                if s.picker_loading {
+                    match req_sink.try_send(Job.ListModels) {
                         .Ok(_) => {
                             let _ = waker.wake()
                         }
-                        .Err(_) => worker_lost(mut s)
+                        .Err(_) => picker_failed(mut s)
                     }
-                    tui.Action.Redraw
+                    s.picker_loading = false
                 }
-            },
+                action
+            }
         }
     } else {
         tui.Action.None
@@ -162,7 +198,7 @@ fn run_tui() -> u8 needs {
     }
     let cwd = std.sys.Env.var("PWD") ?? "."
     let model_flag = parse_model_flag(args)
-    let cli_cfg = match try gambit.cli.load_config(cwd, model_flag, false) {
+    let cli_cfg = match try gambit.config.load_config(cwd, model_flag, false) {
         .Ok(cfg) => cfg,
         .Err(err) => {
             std.sys.Stdio.eprintln("Error: failed to load configuration: ${std.text.show(err)}")
@@ -194,9 +230,9 @@ fn run_tui() -> u8 needs {
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(0u64)
     let inbox_sink = inbox.sink()
-    let requests = std.sync.Channel.new<TurnRequest>(0u64)
+    let requests = std.sync.Channel.new<Job>(0u64)
     let req_sink = requests.sink()
-    let state = new_state(model_name)
+    let state = new_state(model_name, cli_cfg.gambit_dir.clone(), cli_cfg.reasoning_effort.clone())
     let rc: i32 = 0i32
     scope {
         let waker = wake.waker()
@@ -217,9 +253,9 @@ fn run_tui() -> u8 needs {
     }
     std.sync.Channel.close(inbox)
     let _ = std.sync.Channel.into_vec<Msg>(move inbox)
-    let _ = std.sync.Channel.into_vec<TurnRequest>(move requests)
+    let _ = std.sync.Channel.into_vec<Job>(move requests)
     std.sync.Sink.release<Msg>(move inbox_sink)
-    std.sync.Sink.release<TurnRequest>(move req_sink)
+    std.sync.Sink.release<Job>(move req_sink)
     if rc == 0i32 { 0u8 } else { 1u8 }
 }
 

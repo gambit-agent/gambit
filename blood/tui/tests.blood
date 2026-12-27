@@ -1,7 +1,7 @@
 namespace gambit.tui
 
 test "welcome screen shows the input box and status bar" {
-    let state = new_state("qwen/qwen3.6-plus")
+    let state = new_state("qwen/qwen3.6-plus", "/tmp/gambit", Option.None)
     let app = tui.TestApp.new<Msg>(60u16, 12u16)
     let _ = app.draw(|mut v| draw(mut state, mut v))
     let text = app.text()
@@ -13,7 +13,7 @@ test "welcome screen shows the input box and status bar" {
 }
 
 test "text deltas stream into one assistant block" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     apply_msg(mut state, Msg.TextDelta { text: "Hello " })
     apply_msg(mut state, Msg.TextDelta { text: "world" })
     assert state.blocks.len() == 2u64
@@ -41,7 +41,7 @@ test "text deltas stream into one assistant block" {
 }
 
 test "a tool call shows its preamble and first output line" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     apply_msg(mut state, Msg.TextDelta { text: "Let me check the tests" })
     apply_msg(mut state, Msg.ToolStart { name: "bash", preamble: Option.Some("Run the test suite") })
     apply_msg(mut state, Msg.ToolEnd { name: "bash", output: "exit_code: 0\n\nstdout:\nall green\n\nstderr: <empty>" })
@@ -56,7 +56,7 @@ test "a tool call shows its preamble and first output line" {
 }
 
 test "reasoning streams dim and closes when text arrives" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     apply_msg(mut state, Msg.ReasoningDelta { text: "weighing options " })
     apply_msg(mut state, Msg.ReasoningDelta { text: "carefully" })
     assert state.blocks[1].kind == .Reasoning
@@ -68,7 +68,7 @@ test "reasoning streams dim and closes when text arrives" {
 }
 
 test "slash commands handle help, model, clear and quit" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     let help = prepare_submit(mut state)
     let _ = help
     // prepare_submit on empty input does nothing.
@@ -76,9 +76,10 @@ test "slash commands handle help, model, clear and quit" {
     state.input.insert("/help")
     assert prepare_submit(mut state) == SubmitResult.Handled
     assert state.blocks[1].text.contains("/quit")
-    state.input.insert("/model")
+    state.input.insert("/model other/model")
     assert prepare_submit(mut state) == SubmitResult.Handled
-    assert state.blocks[2].text == "model: m"
+    assert state.model == "other/model"
+    assert state.blocks[2].text == "model set to other/model"
     state.input.insert("/bogus")
     assert prepare_submit(mut state) == SubmitResult.Handled
     assert state.blocks[3].text.starts_with("unknown command /bogus")
@@ -93,7 +94,7 @@ test "slash commands handle help, model, clear and quit" {
 }
 
 test "typing and Enter prepares a turn request" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     let events = [
         tui.KeyEvent { code: 'h' },
         tui.KeyEvent { code: 'i' },
@@ -124,7 +125,7 @@ test "typing and Enter prepares a turn request" {
 }
 
 test "PageUp and PageDown scroll the transcript" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     let i: u64 = 0
     while i < 30u64 {
         state.blocks.push(Block {
@@ -154,7 +155,7 @@ test "PageUp and PageDown scroll the transcript" {
 }
 
 test "a failed turn adds an Error block" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     state.busy = true
     apply_msg(mut state, Msg.TurnDone {
         text: "",
@@ -189,48 +190,11 @@ test "summarize_tool_output takes the first line and clips" {
     assert clipped.ends_with("...")
 }
 
-test "wrapped lines fit the requested width" {
-    let lines = wrap_lines("alpha beta gamma delta epsilon zeta eta theta", 10u64)
-    assert lines.len() > 1u64
-    for line in lines {
-        assert std.text.str_width(line) <= 10u64
-    }
-}
 
-test "strip_inline removes markers and keeps link text and url" {
-    assert strip_inline("**bold** and `code` and *it*") == "bold and code and it"
-    assert strip_inline("see [docs](https://example.test) and ~~old~~") == "see docs (https://example.test) and old"
-    assert strip_inline("keep snake_case names") == "keep snake_case names"
-    assert strip_inline("`**literal**`") == "literal"
-}
 
-test "markdown_lines renders headings, lists, code, quotes and paragraphs" {
-    let src = "# Title\n\n- one\n- two\n\n```sh\necho hi\n```\n\n> quoted\n1. first\n2. second\n\n**bold** text"
-    let lines = markdown_lines(src, 40u64)
-    let kinds: Vec<LineStyle> = []
-    let texts: Vec<str> = []
-    for l in lines {
-        kinds.push(l.style)
-        texts.push(l.text.clone())
-    }
-    let _ = dbg(texts.clone())
-    assert kinds[0] == .Heading
-    assert texts[0] == "Title"
-    assert texts[2] == "• one"
-    assert kinds[2] == .Bullet
-    assert texts[3] == "• two"
-    assert kinds[5] == .CodeBlock
-    assert texts[5] == "  echo hi"
-    assert kinds[7] == .Quote
-    assert texts[7] == "│ quoted"
-    assert texts[8] == "1. first"
-    assert texts[9] == "2. second"
-    assert texts[11] == "bold text"
-    assert kinds[11] == .AssistantText
-}
 
 test "assistant replies render markdown through the transcript" {
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     let reply = "# Summary\n\n- did **one** thing\n\n```sh\necho ok\n```"
     apply_msg(mut state, Msg.TextDelta { text: reply })
     let app = tui.TestApp.new<Msg>(60u16, 16u16)
@@ -249,7 +213,7 @@ test "slash menu opens on a slash, filters, and completes with Tab" {
     assert menu_open("/")
     assert menu_open("/he")
     assert !menu_open("/model x")
-    let state = new_state("m")
+    let state = new_state("m", "/tmp/gambit", Option.None)
     state.input.insert("/")
     assert menu_items(state.input.text()).len() == 4u64
     let app = tui.TestApp.new<Msg>(60u16, 16u16)
@@ -276,10 +240,104 @@ test "slash menu opens on a slash, filters, and completes with Tab" {
 }
 
 test "Enter on an exact command name runs it directly" {
-    let state = new_state("m")
-    state.input.insert("/model")
+    let state = new_state("m", "/tmp/gambit", Option.None)
+    state.input.insert("/model acme/four")
     assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER }) == KeyOutcome.Submit
     assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.model == "acme/four"
     let last = state.blocks.len() - 1u64
-    assert state.blocks[last].text == "model: m"
+    assert state.blocks[last].text == "model set to acme/four"
+}
+
+test "Up and Down walk the input history and restore the draft" {
+    let state = new_state("m", "/tmp/gambit", Option.None)
+    state.input.insert("first prompt")
+    match prepare_submit(mut state) {
+        .Send { request } => assert request.prompt == "first prompt",
+        _ => assert false
+    }
+    apply_msg(mut state, Msg.TurnDone { text: "", messages: [], tokens: 0u64, cost: 0.0, steps: 1u64, error: Option.None })
+    state.input.insert("second prompt")
+    match prepare_submit(mut state) {
+        .Send { request } => assert request.prompt == "second prompt",
+        _ => assert false
+    }
+    apply_msg(mut state, Msg.TurnDone { text: "", messages: [], tokens: 0u64, cost: 0.0, steps: 1u64, error: Option.None })
+    assert state.input_history.len() == 2u64
+    state.input.insert("draft text")
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_UP }) == KeyOutcome.Redraw
+    assert state.input.text() == "second prompt"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_UP }) == KeyOutcome.Redraw
+    assert state.input.text() == "first prompt"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_UP }) == KeyOutcome.Redraw
+    assert state.input.text() == "first prompt"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN }) == KeyOutcome.Redraw
+    assert state.input.text() == "second prompt"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN }) == KeyOutcome.Redraw
+    assert state.input.text() == "draft text"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN }) == KeyOutcome.Ignore
+    assert state.input.text() == "draft text"
+    // A repeat of the last prompt is not recorded twice.
+    state.input.set_text("second prompt")
+    match prepare_submit(mut state) {
+        .Send { .. } => (),
+        _ => assert false
+    }
+    assert state.input_history.len() == 2u64
+}
+
+test "/model opens the model picker and a chosen model drives the next turn" {
+    let state = new_state("qwen/qwen3.6-plus", "/tmp/gambit", Option.None)
+    state.input.insert("/model")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.picker_open
+    assert state.picker_loading
+    assert state.picker_items[0] == "qwen/qwen3.6-plus"
+    // Escape closes the picker without changing the model.
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_ESCAPE }) == KeyOutcome.Redraw
+    assert !state.picker_open
+    assert state.model == "qwen/qwen3.6-plus"
+    // Reopen and deliver the provider list: current model first, ids merged in.
+    state.input.insert("/model")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    apply_msg(mut state, Msg.ModelsList { ids: ["deepseek/deepseek-v4.1-flash-1214", "acme/one", "acme/two"] })
+    assert !state.picker_loading
+    assert state.picker_items[0] == "qwen/qwen3.6-plus"
+    assert state.picker_items[1] == "deepseek/deepseek-v4.1-flash-1214"
+    let app = tui.TestApp.new<Msg>(70u16, 20u16)
+    let _ = app.draw(|mut v| draw(mut state, mut v))
+    let screen = app.text()
+    assert screen.contains("Select model")
+    assert screen.contains("type to filter models")
+    assert screen.contains("acme/one")
+    assert screen.contains("Esc cancel")
+    // Filtering narrows the rows, Down moves the selection, Enter picks it.
+    state.picker_query.insert("acme/")
+    let filtered = picker_filtered(state)
+    assert filtered.len() == 2u64
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN }) == KeyOutcome.Redraw
+    assert picker_filtered(state)[state.picker_index % 2u64] == "acme/two"
+    assert handle_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER }) == KeyOutcome.PickModel
+    let items = picker_filtered(state)
+    let picked = items[state.picker_index % items.len()].clone()
+    apply_model_choice(mut state, picked)
+    assert state.model == "acme/two"
+    assert !state.picker_open
+    let last = state.blocks.len() - 1u64
+    assert state.blocks[last].text == "model set to acme/two"
+    state.input.insert("hi")
+    match prepare_submit(mut state) {
+        .Send { request } => assert request.model == "acme/two",
+        _ => assert false
+    }
+}
+
+test "/model <id> sets the model directly" {
+    let state = new_state("old/model", "/tmp/gambit", Option.None)
+    state.input.insert("/model acme/three")
+    assert prepare_submit(mut state) == SubmitResult.Handled
+    assert state.model == "acme/three"
+    assert !state.picker_open
+    let last = state.blocks.len() - 1u64
+    assert state.blocks[last].text == "model set to acme/three"
 }

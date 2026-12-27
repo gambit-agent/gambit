@@ -345,6 +345,69 @@ pub fn turn_from(move acc: Accum) -> Turn {
     }
 }
 
+/// Parses model ids out of a `/models` response body: `data[].id`.
+pub fn parse_model_ids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Cursor.new(text)
+    let data: Option<std.json.Cursor> = try { doc.get_field("data")? } catch { std.json.Bad { .. } => Option.None }
+    match data {
+        .None => (),
+        .Some(arr) => {
+            let it = arr
+            loop {
+                let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+                let .Some(elem) = next else { break }
+                let id: Option<str> = try { elem.opt_str("id")? } catch { std.json.Bad { .. } => Option.None }
+                match id {
+                    .Some(value) => {
+                        if !value.is_empty() {
+                            out.push(value)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lists chat model ids from the OpenAI-compatible `/models` endpoint.
+/// Returns an empty list when the provider cannot be reached or refuses the key.
+pub fn list_models(base_url: str, api_key: str) -> Vec<str> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let request = http.ClientRequest.get("${base_url}/models")
+    let header_ok = true
+    request.headers.set("Authorization", "Bearer ${api_key}") catch {
+        err => {
+            let why = std.text.show(err)
+            let _ = why
+            header_ok = false
+        }
+    }
+    if !header_ok {
+        return []
+    }
+    let body: Option<str> = try {
+        Option.Some(http.get_text(request, http.StreamConfig {})?)
+    } catch {
+        err => {
+            let reason = err.describe()
+            let _ = reason
+            Option.None
+        }
+    }
+    match body {
+        .Some(text) => parse_model_ids(text),
+        .None => []
+    }
+}
+
 /// Streams one chat-completions step. `on_event` sees text and reasoning deltas;
 /// returning false from it cancels the stream.
 pub fn stream_chat(
