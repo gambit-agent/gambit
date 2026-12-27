@@ -217,6 +217,37 @@ compiled binary is 1.85 MB.
   `preamble`) and `ToolEnd`; `gambit.providers.Turn` exposes the step's
   `reasoning`.
 
+### Phase 1 update (2026-12-27, config loading)
+
+The CLI now loads the same configuration as the Bun runtime, through the
+official `config` package (`blood pkg add config`; `.env` parser + snapshots):
+
+- `.env` in the working directory, then process environment variables
+  (`config.Loader.with_dotenv_file(..., true).with_env_keys(...)`; later layers
+  win, so variables already set beat `.env`, like Bun). A malformed `.env` is
+  reported instead of silently ignored.
+- `~/.gambit/config.json` (`GAMBIT_DATA_HOME` overrides the directory):
+  `providers.openrouter.apiKey` / `baseURL` beat environment values, and
+  `showThinking` / `show_thinking` makes reasoning visible (suppresses tool
+  preamble folding, like the TUI setting).
+- `~/.gambit/model-selection.json`: the saved `/model` choice (written by the
+  Bun TUI) beats `GAMBIT_MODEL` / `OPENROUTER_MODEL`, and its
+  `reasoningEffort` is sent as OpenRouter's `reasoning: { enabled, effort }`
+  when the choice came from the file (`--model` overrides both).
+- `WORKSPACE_ROOT` overrides the working directory as the workspace root.
+- Missing or malformed JSON config files fall back to empty settings, matching
+  the TypeScript loader.
+- Aligned error messages and exit codes with the Bun headless runner
+  (`Error: --prompt/-p requires a non-empty prompt.`, no model, missing key →
+  exit 1).
+
+Verified live with the compiled binary: no env exports at all picks up the
+saved OpenRouter key and the `deepseek/deepseek-v4.1-flash-1214` model selection
+with reasoning effort; a project `.env` supplies key and model when
+`GAMBIT_DATA_HOME` points at an empty directory; a clean directory with no key
+prints the missing-key error and exits 1. 52 tests pass (10 new config tests
+use `MemFs` + `std.sys.Env.Fixed`).
+
 Not ported yet: `--output-format stream-json` / `--events`.
 
 Next in phase 1: `--permission-mode` scaffolding and a `-p` parity check

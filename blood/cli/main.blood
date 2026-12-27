@@ -26,9 +26,17 @@ options:
   -h, --help              Show this help.
   --version               Print the version.
 
-environment:
-  OPENROUTER_API_KEY      API key for OpenRouter (required).
+config:
+  reads .env in the working directory, then ~/.gambit/config.json and
+  ~/.gambit/model-selection.json. Saved provider credentials beat the
+  environment; the saved /model choice beats GAMBIT_MODEL.
+
+environment (process env beats .env):
+  OPENROUTER_API_KEY      API key for OpenRouter (also: config.json providers.openrouter).
   OPENROUTER_BASE_URL     Override the provider base URL.
+  GAMBIT_MODEL            Default model (or OPENROUTER_MODEL).
+  GAMBIT_DATA_HOME        Override ~/.gambit.
+  WORKSPACE_ROOT          Override the working directory as the workspace root.
 """
 
 pub struct Options {
@@ -178,93 +186,122 @@ fn emit_result(
     std.sys.Stdio.write_out("${std.json.encode(event)}\n") ?? ()
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
-    let opts = parse_args(args)
-    if opts.help {
-        std.sys.Stdio.write_out(USAGE) ?? ()
-        return 0
-    }
-    if opts.version {
-        std.sys.Stdio.write_out("gambit ${VERSION}\n") ?? ()
-        return 0
-    }
-    let prompt = opts.prompt ?? ""
-    if prompt.trim().is_empty() {
-        write_err("gambit: no prompt given (use -p \"prompt\" or --help)")
-        return 2
-    }
-    let api_key = std.sys.Env.var("OPENROUTER_API_KEY") ?? ""
-    if api_key.trim().is_empty() {
-        write_err("gambit: OPENROUTER_API_KEY is not set")
-        return 2
-    }
-    let model = opts.model ?? std.sys.Env.var("GAMBIT_MODEL") ?? std.sys.Env.var("OPENROUTER_MODEL") ?? ""
-    if model.trim().is_empty() {
-        write_err("gambit: no model selected (set GAMBIT_MODEL or pass --model)")
-        return 2
-    }
-    let base_url = std.sys.Env.var("OPENROUTER_BASE_URL") ?? "https://openrouter.ai/api/v1"
+/// Runs the CLI inside the provided host. Split from `main` so `main` can be
+/// the single program root that provides the machine and TLS layers.
+fn execute(opts: Options) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} {
     let cwd = std.sys.Env.var("PWD") ?? "."
+    let cli_cfg = match try load_config(cwd, opts.model, opts.verbose) {
+        .Ok(cfg) => cfg,
+        .Err(err) => {
+            write_err("Error: failed to load configuration: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    let prompt: str = match opts.prompt {
+        .Some(p) => p.clone(),
+        .None => ""
+    }
+    let api_key = cli_cfg.api_key ?? ""
+    if api_key.trim().is_empty() {
+        write_err("Error: an OpenRouter API key is required for -p mode with OpenRouter models. Set OPENROUTER_API_KEY, add it to .env, or connect openrouter in ~/.gambit/config.json.")
+        return 1u8
+    }
+    let model = cli_cfg.model ?? ""
+    if model.trim().is_empty() {
+        write_err("Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL, add it to .env, or pass --model.")
+        return 1u8
+    }
     let model_name = model.trim().clone()
     let key = api_key.trim().clone()
     let cfg = gambit.agent.AgentConfig {
-        workspace_root: cwd,
+        workspace_root: cli_cfg.workspace_root.clone(),
         model: model_name.clone(),
         api_key: key,
-        base_url: base_url,
+        base_url: cli_cfg.base_url.clone(),
         max_steps: opts.max_steps ?? gambit.agent.DEFAULT_MAX_STEPS,
-        show_reasoning: opts.verbose,
+        show_reasoning: cli_cfg.show_reasoning,
+        reasoning_effort: cli_cfg.reasoning_effort.clone(),
     }
     let verbose = opts.verbose
     let json_output = opts.output_format == "json"
     let started_ns = std.perf.now_ns()
     let session_id = "blood-${std.text.show(started_ns)}"
-    let exit_code: u8 = 0
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
-        let outcome = gambit.agent.run_prompt(cfg, [], move prompt, |ev| {
-            match ev {
-                gambit.agent.Event.Text { text } => {
-                    if !json_output {
-                        std.sys.Stdio.write_out(text) ?? ()
-                    }
+    let outcome = gambit.agent.run_prompt(cfg, [], move prompt, |ev| {
+        match ev {
+            gambit.agent.Event.Text { text } => {
+                if !json_output {
+                    std.sys.Stdio.write_out(text) ?? ()
                 }
-                gambit.agent.Event.Reasoning { text } => {
-                    if verbose {
-                        std.sys.Stdio.eprintln("thinking: ${text}")
-                    }
-                }
-                gambit.agent.Event.ToolStart { name, preamble, .. } => {
-                    if !json_output {
-                        match preamble {
-                            .Some(reason) => std.sys.Stdio.eprintln("\n[${name}:started] ${reason}"),
-                            .None => std.sys.Stdio.eprintln("\n[${name}:started]")
-                        }
-                    }
-                }
-                gambit.agent.Event.ToolEnd { .. } => ()
             }
-        })
-        let elapsed_ns = std.perf.now_ns() - started_ns
-        let duration_ms = elapsed_ns / 1_000_000u64
-        if json_output {
-            emit_result(session_id, model_name, outcome, duration_ms)
-            if outcome.error.is_some() {
+            gambit.agent.Event.Reasoning { text } => {
+                if verbose {
+                    std.sys.Stdio.eprintln("thinking: ${text}")
+                }
+            }
+            gambit.agent.Event.ToolStart { name, preamble, .. } => {
+                if !json_output {
+                    match preamble {
+                        .Some(reason) => std.sys.Stdio.eprintln("\n[${name}:started] ${reason}"),
+                        .None => std.sys.Stdio.eprintln("\n[${name}:started]")
+                    }
+                }
+            }
+            gambit.agent.Event.ToolEnd { .. } => ()
+        }
+    })
+    let elapsed_ns = std.perf.now_ns() - started_ns
+    let duration_ms = elapsed_ns / 1_000_000u64
+    let exit_code: u8 = 0
+    if json_output {
+        emit_result(session_id, model_name, outcome, duration_ms)
+        if outcome.error.is_some() {
+            exit_code = 1u8
+        }
+    } else {
+        std.sys.Stdio.write_out("\n") ?? ()
+        match outcome.error {
+            .Some(message) => {
+                write_err("\nError: ${message}")
                 exit_code = 1u8
             }
-        } else {
-            std.sys.Stdio.write_out("\n") ?? ()
-            match outcome.error {
-                .Some(message) => {
-                    write_err("\nError: ${message}")
-                    exit_code = 1u8
-                }
-                .None => ()
-            }
-            if verbose {
-                write_err("steps: ${std.text.show(outcome.steps)} tokens: ${std.text.show(outcome.usage.total_tokens)} cost: ${std.text.show(outcome.usage.cost)}")
-            }
+            .None => ()
         }
+        if verbose {
+            write_err("steps: ${std.text.show(outcome.steps)} tokens: ${std.text.show(outcome.usage.total_tokens)} cost: ${std.text.show(outcome.usage.cost)}")
+        }
+    }
+    exit_code
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let opts = parse_args(args)
+    if opts.help {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0u8
+    }
+    if opts.version {
+        std.sys.Stdio.write_out("gambit ${VERSION}\n") ?? ()
+        return 0u8
+    }
+    let prompt_text = opts.prompt ?? ""
+    if prompt_text.trim().is_empty() {
+        write_err("Error: --prompt/-p requires a non-empty prompt.")
+        return 1u8
+    }
+    let exit_code: u8 = 0
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        exit_code = execute(opts)
     }
     exit_code
 }

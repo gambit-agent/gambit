@@ -1,0 +1,256 @@
+/// Configuration loading for the `gambit` CLI.
+///
+/// Mirrors the TypeScript runtime's sources and precedence:
+///
+/// - `.env` in the current directory, then process environment variables
+///   (variables already set win, as Bun's dotenv loader does).
+/// - `~/.gambit/config.json` (`GAMBIT_DATA_HOME` overrides the directory):
+///   `providers.openrouter.apiKey` and `baseURL` beat environment values, and
+///   `showThinking` (or `show_thinking`) makes reasoning visible.
+/// - `~/.gambit/model-selection.json`: the `/model` choice (`modelId`) and its
+///   `reasoningEffort` beat `GAMBIT_MODEL` / `OPENROUTER_MODEL`.
+/// - `WORKSPACE_ROOT` overrides the working directory as the workspace root.
+///
+/// Malformed JSON files fall back to empty settings, as the TypeScript loader
+/// does; a malformed `.env` is reported because the `config` package records
+/// every issue instead of failing open.
+namespace gambit.cli
+
+pub const DEFAULT_BASE_URL: str = "https://openrouter.ai/api/v1"
+
+/// Every environment key the CLI reads. `config.Loader` copies only these into
+/// the merged snapshot.
+const ENV_KEYS: [str; 6] = [
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_BASE_URL",
+    "GAMBIT_MODEL",
+    "OPENROUTER_MODEL",
+    "GAMBIT_DATA_HOME",
+    "WORKSPACE_ROOT",
+]
+
+/// What one run needs after merging the environment, `.env` and `~/.gambit`.
+@derive(std.Eq, std.Show)
+pub struct CliConfig {
+    pub workspace_root: str,
+    pub gambit_dir: str,
+    pub api_key: Option<str>,
+    pub base_url: str,
+    pub model: Option<str>,
+    pub reasoning_effort: Option<str>,
+    pub show_reasoning: bool,
+}
+
+@derive(std.Json)
+pub struct CredentialFile {
+    pub apiKey: Option<str> = .None,
+    pub baseURL: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ProvidersFile {
+    pub openrouter: Option<CredentialFile> = .None,
+}
+
+/// `~/.gambit/config.json`, limited to the fields the CLI uses.
+@derive(std.Json)
+pub struct UserConfigFile {
+    pub providers: Option<ProvidersFile> = .None,
+    pub showThinking: Option<bool> = .None,
+    pub show_thinking: Option<bool> = .None,
+}
+
+/// `~/.gambit/model-selection.json`, written by the TUI's `/model`.
+@derive(std.Json)
+pub struct SelectionFile {
+    pub modelId: Option<str> = .None,
+    pub reasoningEffort: Option<str> = .None,
+}
+
+/// Trimmed non-empty string, or `.None`.
+fn clean(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() {
+                Option.None
+            } else {
+                Option.Some(t.clone())
+            }
+        }
+        .None => Option.None
+    }
+}
+
+fn env_value(env: config.Snapshot, key: str) -> Option<str> {
+    let value: Option<str> = try { env.get<str>(key)? } catch {
+        config.Error { .. } => Option.None
+    }
+    clean(value)
+}
+
+/// Parses `config.json` text leniently: bad JSON keeps the defaults.
+pub fn parse_user_config(text: Option<str>) -> UserConfigFile {
+    let raw = match text {
+        .Some(t) => t,
+        .None => return UserConfigFile {}
+    }
+    let parsed: UserConfigFile = try { std.json.decode<UserConfigFile>(raw)? } catch {
+        std.json.Bad { .. } => UserConfigFile {}
+    }
+    parsed
+}
+
+/// Parses `model-selection.json` text leniently: bad JSON means no selection.
+pub fn parse_selection(text: Option<str>) -> SelectionFile {
+    let raw = match text {
+        .Some(t) => t,
+        .None => return SelectionFile {}
+    }
+    let parsed: SelectionFile = try { std.json.decode<SelectionFile>(raw)? } catch {
+        std.json.Bad { .. } => SelectionFile {}
+    }
+    parsed
+}
+
+/// Resolves a possibly relative path from the environment against `base`.
+fn resolve_path_from(base: str, move value: str) -> str {
+    if value.starts_with("/") {
+        value
+    } else {
+        std.path.join(base, value)
+    }
+}
+
+fn resolve_from(base: str, value: Option<str>) -> str {
+    match clean(value) {
+        .Some(v) => resolve_path_from(base, v),
+        .None => base.clone()
+    }
+}
+
+/// Reads `.env`, process environment, `~/.gambit/config.json` and
+/// `~/.gambit/model-selection.json` and merges them into one `CliConfig`.
+///
+/// `model_flag` is `--model` from the command line (wins over saved choices);
+/// `verbose` is `--verbose`, which shows reasoning regardless of config.
+pub fn load_config(
+    cwd: str,
+    model_flag: Option<str>,
+    verbose: bool,
+) -> CliConfig needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
+    let env = config.Loader.new()
+        .with_dotenv_file(std.path.join(cwd, ".env"), true)
+        .with_env_keys(ENV_KEYS)
+        .finish()?
+    assemble_config(env, cwd, model_flag, verbose)
+}
+
+/// The pure merge behind `load_config`: everything from files and environment
+/// is already in `env` (and the two JSON files are passed as text).
+pub fn assemble_config(
+    env: config.Snapshot,
+    cwd: str,
+    model_flag: Option<str>,
+    verbose: bool,
+) -> CliConfig needs { std.sys.Fs, std.sys.Env } {
+    let workspace_root = resolve_from(cwd, env_value(env, "WORKSPACE_ROOT"))
+    let home = std.sys.Env.var("HOME") ?? ""
+    let default_gambit_dir = if home.is_empty() { ".gambit" } else { std.path.join(home, ".gambit") }
+    let gambit_dir = match env_value(env, "GAMBIT_DATA_HOME") {
+        .Some(v) => resolve_path_from(cwd, v),
+        .None => default_gambit_dir
+    }
+    assemble_with_dir(env, workspace_root, gambit_dir, model_flag, verbose)
+}
+
+/// Same merge as `assemble_config`, with the data directory already chosen
+/// (tests pass paths without touching `HOME`).
+pub fn assemble_with_dir(
+    env: config.Snapshot,
+    workspace_root: str,
+    gambit_dir: str,
+    model_flag: Option<str>,
+    verbose: bool,
+) -> CliConfig needs { std.sys.Fs } {
+    let user_text = read_optional_text(std.path.join(gambit_dir, "config.json"))
+    let selection_text = read_optional_text(std.path.join(gambit_dir, "model-selection.json"))
+    merge_config(env, workspace_root.clone(), gambit_dir.clone(), user_text, selection_text, model_flag, verbose)
+}
+
+fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !present {
+        return Option.None
+    }
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None
+    }
+    text
+}
+
+/// Pure merge of already-read inputs. Precedence follows the TypeScript
+/// runtime: saved provider credentials beat the environment; `--model` beats
+/// the saved selection, which beats `GAMBIT_MODEL`, then `OPENROUTER_MODEL`.
+pub fn merge_config(
+    env: config.Snapshot,
+    move workspace_root: str,
+    move gambit_dir: str,
+    user_text: Option<str>,
+    selection_text: Option<str>,
+    model_flag: Option<str>,
+    verbose: bool,
+) -> CliConfig {
+    let user = parse_user_config(user_text)
+    let selection = parse_selection(selection_text)
+    let credential: Option<CredentialFile> = match user.providers {
+        .Some(p) => p.openrouter,
+        .None => Option.None
+    }
+    let saved_key: Option<str> = match credential {
+        .Some(c) => clean(c.apiKey),
+        .None => Option.None
+    }
+    let saved_base: Option<str> = match credential {
+        .Some(c) => clean(c.baseURL),
+        .None => Option.None
+    }
+    let api_key = if saved_key.is_some() { saved_key } else { env_value(env, "OPENROUTER_API_KEY") }
+    let base_url = match saved_base {
+        .Some(v) => v,
+        .None => match env_value(env, "OPENROUTER_BASE_URL") {
+            .Some(v) => v,
+            .None => DEFAULT_BASE_URL.clone()
+        }
+    }
+    let selected_model = clean(selection.modelId)
+    let model_from_selection = clean(model_flag).is_none() && selected_model.is_some()
+    let model: Option<str> = match clean(model_flag) {
+        .Some(v) => Option.Some(v),
+        .None => match selected_model {
+            .Some(v) => Option.Some(v),
+            .None => match env_value(env, "GAMBIT_MODEL") {
+                .Some(v) => Option.Some(v),
+                .None => env_value(env, "OPENROUTER_MODEL")
+            }
+        }
+    }
+    let reasoning_effort: Option<str> = if model_from_selection {
+        clean(selection.reasoningEffort)
+    } else {
+        Option.None
+    }
+    let thinking = user.showThinking ?? user.show_thinking ?? false
+    CliConfig {
+        workspace_root,
+        gambit_dir,
+        api_key,
+        base_url,
+        model,
+        reasoning_effort,
+        show_reasoning: verbose || thinking,
+    }
+}
