@@ -73,6 +73,15 @@ test('getActiveThemeName returns the display name', () => {
   expect(getActiveThemeName()).toBe('Tokyo Night')
 })
 
+test('dark-blood is registered with its display name and palette', () => {
+  const def = getThemeById('dark-blood')
+  expect(def?.name).toBe('Dark Blood')
+  expect(def?.mode).toBe('dark')
+  expect(def?.colors.background).toBe('#0a0a0a')
+  applyTheme('dark-blood')
+  expect(theme.headerAccent).toBe('#ff4258')
+})
+
 test('applyTheme notifies listeners (isLight derives from mode)', () => {
   applyTheme('gambit-dark')
   expect(theme.mode).toBe('dark')

@@ -14,7 +14,7 @@
 | Key | Type | Default | Accepted shapes / notes | When read |
 |---|---|---|---|---|
 | `maxDepth` | number \| null | `null` (effective `5`) | Aliases accepted: `max_depth`, `maxDelegationDepth` (first present wins). Parsed as a positive integer (floored, minimum 1). Env `GAMBIT_MAX_DELEGATION_DEPTH` (legacy `GAMBIT_MAX_DEPTH`) overrides both config and default. | Startup |
-| `theme` | string \| null | `null` -> `gambit-dark` | Valid IDs: `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`. Unknown ID falls back to `gambit-dark` at apply time. | Startup; `/themes` applies live and writes |
+| `theme` | string \| null | `null` -> `gambit-dark` | Valid IDs: `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `dark-blood`. Unknown ID falls back to `gambit-dark` at apply time. | Startup; `/themes` applies live and writes |
 | `showThinking` | boolean | `false` | Only literal `true` enables it. Alias `show_thinking` accepted. TUI has a session-only toggle (Tab when no next-prompt suggestion is shown); it does not persist. | Startup |
 | `sidebar` | boolean | `true` | Only `false` disables it. `/sidebar` writes this key. | Startup; `/sidebar` toggles live and writes |
 | `animations` | boolean | `true` | Only `false` disables it. Also disabled when `SSH_CONNECTION` is set. | Startup |

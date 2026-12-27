@@ -86,7 +86,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Streaming transcript, tool lines, thinking, command menu, prompt history
 - [x] Model and conversation pickers, permission questions with the change shown
 - [x] Esc and Ctrl+C stop a turn or a running command; Shift+Tab changes the mode
-- [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 13 themes with `/themes`
+- [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 14 themes with `/themes`
 - [x] Welcome screen with the turning chess piece
 - [x] Highlighted code, Markdown with tables
 - [x] Multi-line composer and pasting. Partly: long pastes are not folded into `[Pasted text]`

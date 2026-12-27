@@ -189,7 +189,7 @@ AskUserQuestion: arrows move, number keys pick or toggle, `Ctrl+Space` toggles m
 
 | Key | Default | Meaning |
 |---|---|---|
-| `theme` | `null` | Theme id (`gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`) |
+| `theme` | `null` | Theme id (`gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `dark-blood`) |
 | `showThinking` | `false` | Show thinking traces at startup (Tab toggles per session) |
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `animations` | `true` | Animate the start screen (turned off over SSH) |
