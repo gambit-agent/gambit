@@ -111,13 +111,23 @@ function Invoke-DownloadFile {
   # it is restored on return and never leaks into an `irm | iex` caller session.
   $ProgressPreference = 'SilentlyContinue'
 
-  # Part of Windows since 2018. It shows how far it is, and gives up on a dead connection.
+  # Part of Windows since 2018. It shows how far it is. Connections to GitHub sometimes go dead
+  # halfway, so this gives up on one quickly and goes on where it stopped.
   $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($curl) {
-    & $curl.Source -fL --progress-bar --connect-timeout 20 --retry 3 --speed-limit 1000 --speed-time 30 -o $Output $Url
-    if ($LASTEXITCODE -eq 0) {
-      return
+    for ($attempt = 1; $attempt -le 6; $attempt += 1) {
+      & $curl.Source -fL --progress-bar --connect-timeout 15 --speed-limit 1000 --speed-time 10 -C - -o $Output $Url
+      if ($LASTEXITCODE -eq 0) {
+        return
+      }
+      # An answer of the server, which would be the same again.
+      if ($LASTEXITCODE -eq 22) {
+        break
+      }
+      Write-Host 'The download was interrupted. Going on where it stopped...'
+      Start-Sleep -Seconds 1
     }
+    Remove-Item -LiteralPath $Output -Force -ErrorAction SilentlyContinue
   }
 
   $parameters = @{
@@ -269,6 +279,26 @@ function Add-ToUserPath {
   }
 }
 
+# Moving can fail for a moment while a virus scanner looks at a new file.
+function Move-WithRetry {
+  param(
+    [string]$Source,
+    [string]$Destination
+  )
+
+  for ($attempt = 1; $true; $attempt += 1) {
+    try {
+      [System.IO.File]::Move($Source, $Destination)
+      return
+    } catch {
+      if ($attempt -ge 10) {
+        throw
+      }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
+
 function Install-Binary {
   param(
     [string]$Source,
@@ -276,29 +306,41 @@ function Install-Binary {
   )
 
   New-Item -ItemType Directory -Force -Path $DestinationDirectory | Out-Null
-  $destination = Join-Path $DestinationDirectory "$App.exe"
-  $copyError = $null
+  # .NET has a current folder of its own.
+  $directory = (Get-Item -LiteralPath $DestinationDirectory).FullName
+  $destination = Join-Path $directory "$App.exe"
 
-  for ($attempt = 1; $attempt -le 10; $attempt += 1) {
-    try {
-      Copy-Item -LiteralPath $Source -Destination $destination -Force
-      $copyError = $null
-      break
-    } catch {
-      $copyError = $_
-      if ($attempt -eq 10) {
-        break
-      }
-      Start-Sleep -Milliseconds 250
+  # What earlier installations replaced. The one that still runs cannot be deleted yet.
+  Get-ChildItem -LiteralPath $directory -Filter "$App.exe.old-*" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+
+  # Copied next to the old one first, so that there is a working one at any time.
+  $fresh = "$destination.new-$PID"
+  try {
+    Copy-Item -LiteralPath $Source -Destination $fresh -Force
+    if (Get-Command Unblock-File -ErrorAction SilentlyContinue) {
+      Unblock-File -LiteralPath $fresh -ErrorAction SilentlyContinue
     }
-  }
 
-  if ($copyError) {
-    throw $copyError
-  }
-
-  if (Get-Command Unblock-File -ErrorAction SilentlyContinue) {
-    Unblock-File -LiteralPath $destination -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $destination) {
+      # A running program can be renamed, but not replaced. Gambit deletes it when it starts next.
+      $replaced = "$destination.old-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+      Move-WithRetry $destination $replaced
+      try {
+        Move-WithRetry $fresh $destination
+      } catch {
+        [System.IO.File]::Move($replaced, $destination)
+        throw
+      }
+      Remove-Item -LiteralPath $replaced -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $replaced) {
+        Write-Host 'Gambit windows that are open keep their version until you start them again.'
+      }
+    } else {
+      Move-WithRetry $fresh $destination
+    }
+  } finally {
+    Remove-Item -LiteralPath $fresh -Force -ErrorAction SilentlyContinue
   }
 
   Write-Host "Installed $App to $destination"
@@ -371,6 +413,10 @@ try {
   $manifestJson = Invoke-DownloadText $manifestUrl
   $manifest = $manifestJson | ConvertFrom-Json
   $specificVersion = $manifest.version
+  if ($specificVersion) {
+    # The very release that the manifest describes: `latest` can become another one meanwhile.
+    $binaryUrl = "$releaseBase/download/v$specificVersion/$binaryName"
+  }
   $platformEntry = Get-ManifestPlatform -Manifest $manifest -Platform $platform
   $checksum = if ($platformEntry) { [string]$platformEntry.checksum } else { '' }
 

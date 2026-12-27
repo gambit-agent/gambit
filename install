@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+# macOS comes with Bash 3.2, so nothing newer may be used here: no ${name,,}, no associative
+# arrays, and regular expressions with parentheses go through a variable.
 set -euo pipefail
 
 APP="gambit"
@@ -104,15 +106,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
 download_file() {
   local url="$1"
   local output="${2:-}"
 
   if command -v curl >/dev/null 2>&1; then
     if [[ -n "$output" ]]; then
-      curl -fsSL -o "$output" "$url"
+      curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 -o "$output" "$url"
     else
-      curl -fsSL "$url"
+      curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 "$url"
     fi
     return
   fi
@@ -130,7 +136,8 @@ download_file() {
   exit 1
 }
 
-# Large files: shows how far it is, and does not wait forever for a dead connection.
+# Large files: shows how far it is. Connections to GitHub sometimes go dead halfway, so this gives
+# up on one quickly and goes on where it stopped.
 download_large_file() {
   local url="$1"
   local output="$2"
@@ -138,12 +145,22 @@ download_large_file() {
   if command -v curl >/dev/null 2>&1; then
     local progress="-sS"
     if [[ -t 2 ]]; then progress="--progress-bar"; fi
-    curl -fL "$progress" --connect-timeout 20 --retry 3 --speed-limit 1000 --speed-time 30 -o "$output" "$url"
-    return
+    local attempt status
+    for attempt in 1 2 3 4 5 6; do
+      status=0
+      curl -fL "$progress" --connect-timeout 15 --speed-limit 1000 --speed-time 10 -C - -o "$output" "$url" || status=$?
+      # 22 is an answer of the server, which would be the same again.
+      if [[ "$status" -eq 0 || "$status" -eq 22 ]]; then return "$status"; fi
+      if [[ "$attempt" -lt 6 ]]; then
+        print_warning "The download was interrupted. Going on where it stopped..."
+        sleep 1
+      fi
+    done
+    return "$status"
   fi
 
   if [[ -t 2 ]] && wget --help 2>&1 | grep -q -- --show-progress; then
-    wget -q --show-progress --timeout=30 -O "$output" "$url"
+    wget -q --show-progress --timeout=10 --tries=6 -c -O "$output" "$url"
     return
   fi
   download_file "$url" "$output"
@@ -163,7 +180,8 @@ json_string_field() {
   local field="$2"
 
   json=$(printf '%s' "$json" | tr -d '\n\r\t' | tr -s ' ')
-  if [[ "$json" =~ \"$field\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+  local pattern="\"$field\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+  if [[ "$json" =~ $pattern ]]; then
     printf '%s\n' "${BASH_REMATCH[1]}"
     return 0
   fi
@@ -180,8 +198,9 @@ manifest_checksum() {
   fi
 
   json=$(printf '%s' "$json" | tr -d '\n\r\t' | tr -s ' ')
-  if [[ "$json" =~ \"$platform\"[[:space:]]*:[[:space:]]*\{[^}]*\"checksum\"[[:space:]]*:[[:space:]]*\"([a-fA-F0-9]{64})\" ]]; then
-    printf '%s\n' "${BASH_REMATCH[1],,}"
+  local pattern="\"$platform\"[[:space:]]*:[[:space:]]*[{][^}]*\"checksum\"[[:space:]]*:[[:space:]]*\"([a-fA-F0-9]{64})\""
+  if [[ "$json" =~ $pattern ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
     return 0
   fi
   return 1
@@ -365,7 +384,8 @@ if [[ -z "$requested_version" || "$requested_version" == "stable" || "$requested
   version_label="latest"
 else
   requested_version="${requested_version#v}"
-  if [[ ! "$requested_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+  version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
+  if [[ ! "$requested_version" =~ $version_pattern ]]; then
     print_error "Error: version must look like 1.2.3, v1.2.3, or latest."
     exit 1
   fi
@@ -394,6 +414,11 @@ tmp_dir="${TMPDIR:-/tmp}/gambit_install_$$"
 mkdir -p "$tmp_dir"
 trap 'rm -rf "$tmp_dir"' EXIT
 
+# The very release that the manifest describes: `latest` can become another one meanwhile.
+if [[ -n "$specific_version" ]]; then
+  binary_url="${release_base}/download/v${specific_version}/${binary_name}"
+fi
+
 download_path="$tmp_dir/$binary_name"
 print_info "Downloading ${APP}${specific_version:+ ${specific_version}} ..."
 # Half the size. Releases up to 0.24.0 do not have it.
@@ -410,7 +435,7 @@ else
 fi
 
 actual_checksum="$(checksum_file "$download_path")"
-if [[ "${actual_checksum,,}" != "${checksum,,}" ]]; then
+if [[ "$(to_lower "$actual_checksum")" != "$(to_lower "$checksum")" ]]; then
   print_error "Error: checksum verification failed."
   print_error "  expected: $checksum"
   print_error "  actual:   $actual_checksum"
