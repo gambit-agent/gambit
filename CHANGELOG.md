@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `gambit update` refuses to run in a folder whose `.env` file sets `GAMBIT_REPO` or `GAMBIT_BIN_DIR`. A downloaded project could have replaced Gambit that way.
 - `schedule` no longer runs shell commands inside a custom command, or a built-in command such as `/permissions` that a custom one is named after, without permission. It asks before it schedules anything, as other tools that start work do.
 - Hooks see the command of a loop's check each time, not only the first. When one asks for permission later, the user is asked.
 
@@ -77,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/mcp.md` covering protocol coverage, configuration, and unsupported features.
 
 ### Changed
+- `gambit update` shows a progress bar and downloads only what changed, usually about 10 MB instead of 180. When the connection drops or stalls it goes on where it was. On Windows it no longer continues in a hidden window after Gambit exits, and says so when it fails. The install scripts show the progress too and download half as much.
 - Long sessions stay fast and small. Only the messages near the part in view are built, so memory, opening a conversation, typing, answers and `Ctrl+O` no longer depend on how long the conversation is. Finished parts of an answer are not drawn again while it goes on.
 - The list of tasks no longer grows forever, which slowed down every command and agent. Old finished tasks move to `~/.gambit/tasks/archive.jsonl` and are still found by id.
 - Remembered versions of edited files are compressed, and an edit only compares the file it changed.

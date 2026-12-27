@@ -80,16 +80,15 @@ After installing, update to the latest release with:
 gambit update
 ```
 
-To update to a specific version, run `gambit update 0.21.0`. `gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. On Windows, `gambit update` runs its own PowerShell updater, which waits for the running `gambit.exe` to exit before replacing it; on Unix it runs the Bash installer.
+To update to a specific version, run `gambit update 0.21.0`. `gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. It only downloads the parts that differ from the installed version (usually about 10 MB instead of 180), goes on where it was when the connection drops, and works while Gambit is open.
 
 Supported platforms: `linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`.
 
 Environment overrides:
 
 - `GAMBIT_REPO` — `owner/repo` to download from (default: `gambit-agent/gambit`).
-- `GAMBIT_BIN_DIR` — install location for the launcher (default: `~/.local/bin` on Unix and `$HOME\.local\bin` on Windows).
+- `GAMBIT_BIN_DIR` — install location for the launcher (default: `~/.local/bin` on Unix and `$HOME\.local\bin` on Windows; `gambit update` keeps to where Gambit is installed).
 - `VERSION` — version to install when `--version` is not passed.
-- `GAMBIT_INSTALL_REF` — git ref the Bash installer script is fetched from by `gambit update` on Unix (default: `main`).
 
 ### Manual install
 
@@ -648,7 +647,7 @@ Environment variables:
 | `PROJECT_DOC_MAX_BYTES` | Byte limit for the project-doc prompt fragment (default `64000`). |
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Comma-separated fallback project doc filenames when `AGENTS.md` is absent. |
 | `WORKSPACE_ROOT` | Override the workspace root directory (default: current directory). |
-| `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `GAMBIT_INSTALL_REF`, `VERSION` | Installer and `gambit update` overrides; see [Install](#install). |
+| `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | Installer and `gambit update` overrides; see [Install](#install). |
 
 ## Runtime data
 

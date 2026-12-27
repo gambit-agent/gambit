@@ -111,6 +111,15 @@ function Invoke-DownloadFile {
   # it is restored on return and never leaks into an `irm | iex` caller session.
   $ProgressPreference = 'SilentlyContinue'
 
+  # Part of Windows since 2018. It shows how far it is, and gives up on a dead connection.
+  $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($curl) {
+    & $curl.Source -fL --progress-bar --connect-timeout 20 --retry 3 --speed-limit 1000 --speed-time 30 -o $Output $Url
+    if ($LASTEXITCODE -eq 0) {
+      return
+    }
+  }
+
   $parameters = @{
     Uri = $Url
     OutFile = $Output
@@ -121,6 +130,38 @@ function Invoke-DownloadFile {
   }
 
   Invoke-WebRequest @parameters
+}
+
+function Test-UrlExists {
+  param([string]$Url)
+
+  try {
+    Invoke-WebRequest -UseBasicParsing -Method Head -Uri $Url -ErrorAction Stop | Out-Null
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Expand-GzipFile {
+  param(
+    [string]$Source,
+    [string]$Destination
+  )
+
+  $packed = [System.IO.File]::OpenRead($Source)
+  try {
+    $gzip = New-Object System.IO.Compression.GZipStream($packed, [System.IO.Compression.CompressionMode]::Decompress)
+    $target = [System.IO.File]::Create($Destination)
+    try {
+      $gzip.CopyTo($target)
+    } finally {
+      $target.Dispose()
+      $gzip.Dispose()
+    }
+  } finally {
+    $packed.Dispose()
+  }
 }
 
 function Get-Platform {
@@ -342,7 +383,14 @@ try {
 
   try {
     $downloadPath = Join-Path $tmpDir $binaryName
-    Invoke-DownloadFile -Url $binaryUrl -Output $downloadPath
+    Write-Host "Downloading $App $specificVersion ..."
+    # Half the size. Releases up to 0.24.0 do not have it.
+    if (Test-UrlExists "$binaryUrl.gz") {
+      Invoke-DownloadFile -Url "$binaryUrl.gz" -Output "$downloadPath.gz"
+      Expand-GzipFile -Source "$downloadPath.gz" -Destination $downloadPath
+    } else {
+      Invoke-DownloadFile -Url $binaryUrl -Output $downloadPath
+    }
 
     $actualChecksum = (Get-FileHash -LiteralPath $downloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualChecksum -ne $checksum.ToLowerInvariant()) {

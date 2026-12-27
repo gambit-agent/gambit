@@ -130,6 +130,34 @@ download_file() {
   exit 1
 }
 
+# Large files: shows how far it is, and does not wait forever for a dead connection.
+download_large_file() {
+  local url="$1"
+  local output="$2"
+
+  if command -v curl >/dev/null 2>&1; then
+    local progress="-sS"
+    if [[ -t 2 ]]; then progress="--progress-bar"; fi
+    curl -fL "$progress" --connect-timeout 20 --retry 3 --speed-limit 1000 --speed-time 30 -o "$output" "$url"
+    return
+  fi
+
+  if [[ -t 2 ]] && wget --help 2>&1 | grep -q -- --show-progress; then
+    wget -q --show-progress --timeout=30 -O "$output" "$url"
+    return
+  fi
+  download_file "$url" "$output"
+}
+
+file_exists_at() {
+  local url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSIL --connect-timeout 20 -o /dev/null "$url" 2>/dev/null
+  else
+    wget -q --spider "$url" 2>/dev/null
+  fi
+}
+
 json_string_field() {
   local json="$1"
   local field="$2"
@@ -225,12 +253,15 @@ checksum_file() {
 
 install_binary() {
   local source="$1"
-  local destination="$INSTALL_DIR/$APP"
+  # Copied next to the old one and then moved over it, which also works while Gambit
+  # runs. `gambit update` up to 0.24.0 looks for the line with `cp`, so it stays as it is.
+  local destination="$INSTALL_DIR/.$APP.new.$$"
 
   mkdir -p "$INSTALL_DIR"
   cp "$source" "$destination"
   chmod 755 "$destination"
-  print_info "Installed ${APP} to ${destination}"
+  mv -f "$destination" "$INSTALL_DIR/$APP"
+  print_info "Installed ${APP} to ${INSTALL_DIR}/${APP}"
 }
 
 add_to_path() {
@@ -364,10 +395,19 @@ mkdir -p "$tmp_dir"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 download_path="$tmp_dir/$binary_name"
-download_file "$binary_url" "$download_path" || {
-  print_error "Error: failed to download binary: $binary_url"
-  exit 1
-}
+print_info "Downloading ${APP}${specific_version:+ ${specific_version}} ..."
+# Half the size. Releases up to 0.24.0 do not have it.
+if command -v gzip >/dev/null 2>&1 && file_exists_at "${binary_url}.gz"; then
+  download_large_file "${binary_url}.gz" "${download_path}.gz" && gzip -dc "${download_path}.gz" > "$download_path" || {
+    print_error "Error: failed to download binary: ${binary_url}.gz"
+    exit 1
+  }
+else
+  download_large_file "$binary_url" "$download_path" || {
+    print_error "Error: failed to download binary: $binary_url"
+    exit 1
+  }
+fi
 
 actual_checksum="$(checksum_file "$download_path")"
 if [[ "${actual_checksum,,}" != "${checksum,,}" ]]; then
