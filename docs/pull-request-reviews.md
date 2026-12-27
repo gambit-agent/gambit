@@ -23,7 +23,15 @@ jobs:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-To decide yourself when it changes, put a commit in place of `main` **and** set `gambit-version`: the workflow installs Gambit, so a commit alone does not fix what runs next to your key. Without the secret, nothing is reviewed and no check fails.
+To decide yourself when it changes, put a commit in place of `main` **and** set `gambit-version`: the workflow installs Gambit, so a commit alone does not fix what runs next to your key:
+
+```yaml
+    uses: gambit-agent/gambit/.github/workflows/review.yml@<commit>
+    with:
+      gambit-version: 0.23.0
+```
+
+Without the secret, nothing is reviewed and no check fails.
 
 | Input | Repository variable | Default |
 | --- | --- | --- |

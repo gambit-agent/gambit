@@ -67,6 +67,11 @@ test('a chosen version comes with its own installer', async () => {
   for (const version of ['0.23.0', 'v0.23.0']) {
     expect(await calls(version)).toEqual([`-fsSL ${url}/v0.23.0/install`, 'installer --no-modify-path --version 0.23.0'])
   }
+  await rm(path.join(root, 'calls.txt'))
+  for (const VERSION of ['x/../../../other/repo/main', '0.23.0/../main', '0.23.0-../../x', '0.23.0\n../x', '0.23']) {
+    expect((await run(step, { VERSION, GITHUB_PATH: 'path.txt' })).code).toBe(1)
+  }
+  expect(await Bun.file(path.join(root, 'calls.txt')).exists()).toBe(false)
 })
 
 test('the rules come from the default branch, whatever it is called', async () => {
