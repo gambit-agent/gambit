@@ -5,6 +5,7 @@ layer Model.Script: Model {
     fn step(
         provider: gambit.providers.ProviderConfig,
         request: gambit.providers.ChatRequest,
+        shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let last = request.messages[request.messages.len() - 1]
         if provider.model == "broken" {
@@ -20,6 +21,7 @@ layer Model.Script: Model {
         }
         gambit.providers.Turn { message, usage: gambit.providers.Usage { total_tokens: 10, cost: 0.5 }, finish_reason: .None, model: .None, reasoning: "" }
     }
+    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
 }
 
 /// Prints what it is shown and allows everything but commands.
@@ -40,11 +42,54 @@ layer Frontend.Print: Frontend needs { std.sys.Stdio } {
     fn stopped() -> bool { false }
 }
 
+priv fn bump(count: std.sync.Atomic<u64>) -> u64 { count.fetch_add(1, .Relaxed) }
+
+/// Reads a big file 40 times. Sends no more than its window of 40,000 tokens and answers with how
+/// often it wrote a note.
+layer Model.Small(notes: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<u64>): Model {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let usage = gambit.providers.Usage { cost: 1.0 }
+        if !shown {
+            let count = bump(notes) + 1
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note ${count}"), []), usage, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let size = gambit.compaction.count_tokens(request.messages)
+        if size > 40_000 {
+            fail gambit.providers.ChatError.Status { status: 400, detail: "too long: ${size}" }
+        }
+        let step = bump(steps)
+        let calls: Vec<gambit.providers.ToolCall> = []
+        if step < 40 {
+            calls.push(gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } })
+        }
+        let text = if calls.is_empty() { std.json.encode(request.messages.slice(1, 3)) } else { "reading" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 40_000 }
+}
+
+/// Prints compactions only.
+layer Frontend.Room: Frontend needs { std.sys.Stdio } {
+    fn show(event: Event) {
+        if event is .Compacted { saving, .. } {
+            std.sys.Stdio.write_out("${saving.text()}\n") ?? ()
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict { .Allow }
+    fn may_read(path: str) -> bool { true }
+    fn stopped() -> bool { false }
+}
+
 /// Activates a skill, then runs two commands.
 layer Model.Skilled: Model {
     fn step(
         provider: gambit.providers.ProviderConfig,
         request: gambit.providers.ChatRequest,
+        shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let (name, arguments) = match request.messages.len() {
             2 => ("activateSkill", "{\"name\":\"tidy\"}"),
@@ -59,6 +104,7 @@ layer Model.Skilled: Model {
         }
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
+    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
 }
 
 /// Refuses every call and prints the limits it was asked with.
@@ -131,5 +177,29 @@ test "a skill limits the rest of the turn until one without a limit is used" {
         assert run_prompt(started, [], "go").error.is_none()
         let shown = std.sys.Stdio.Capture.stdout_text()?
         assert shown == "activateSkill []\nbash [tidy]\nactivateSkill [tidy]\nbash []\nactivateSkill [own]\nbash [own,tidy]\nactivateSkill [own,tidy]\nbash []\n"
+    }
+}
+
+test "a long turn stays inside the model's window and keeps its task" {
+    let notes = std.sync.Atomic.new(0u64)
+    let steps = std.sync.Atomic.new(0u64)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Small(notes, steps), Frontend.Room } {
+        gambit.files.save("/w/a.txt", "z".repeat(1_500).replace("z", "word\n"))?
+        let cfg = AgentConfig { max_steps: 99, ..config("m") }
+        let outcome = run_prompt(cfg, [], "Audit it. CONSTRAINT: read only")
+        assert outcome.error.is_none() && outcome.steps == 41
+        let written = notes.load(.Relaxed)
+        assert written > 1 && outcome.usage.cost == 41.0 + written.to_f64()
+        assert outcome.text.contains("CONSTRAINT: read only") && outcome.text.contains("note ${written}")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Compacted conversation: ")
+        // Asked for, it also shortens what would still fit.
+        let short: Vec<gambit.providers.Message> = []
+        for i in 0..15u64 {
+            short.push(gambit.providers.user_message("question ${i} ${"q".repeat(400)}"))
+            short.push(gambit.providers.assistant_message(.Some("answer ${"a".repeat(400)}"), []))
+        }
+        let asked = compact_now(cfg, short, "tests")
+        assert asked.done && asked.messages.len() < 10 && asked.usage.cost == 1.0
+        assert !compact_now(cfg, [], "").done
     }
 }

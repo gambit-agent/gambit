@@ -381,3 +381,14 @@ Where the notes above disagree with it, it is right.
 - `!command` runs a command of the user; the model sees its output from the next turn on.
 - `gambit -p` understands `!`, `#`, `/memory`, `/permissions` and `/skill` as the terminal UI does.
 - **Checked** in the compiled programs on Windows 11. 151 tests pass.
+
+### Compaction (2026-12-27)
+
+- **New package:** `gambit.compaction`. A model writes a note about the older messages; the user's
+  requests, changed files and active skills are carried over word for word. If no model can write
+  it, a plainer note is put together.
+- Fixed on the way: an answer such as `55.` was not shown, because Markdown reads it as an empty
+  list item.
+- **Checked** on Windows 11 against OpenRouter: a model with a window of 41k tokens read 38k tokens
+  of files, was compacted once from 33k to 7k, and still knew what it had read before. `/compact` in
+  the terminal UI, then going on with `gambit -c -p`. 163 tests pass.

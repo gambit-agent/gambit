@@ -50,6 +50,8 @@ pub enum Job {
     OpenSession { id: str },
     NewSession,
     ListRules,
+    /// Summarize older messages.
+    Compact { focus: str },
 }
 
 /// The user's answer to a permission question.
@@ -97,8 +99,10 @@ pub enum Msg {
     NoModels { reason: str },
     Sessions { items: Vec<Choice> },
     /// Another conversation is open now.
-    Opened { id: str, blocks: Vec<Block> },
+    Opened { id: str, blocks: Vec<Block>, tokens: u64 },
     Branch { name: str },
+    /// Older messages are being summarized.
+    Compacting,
     /// Tokens that the system prompt and the tools take in every request.
     Overhead { tokens: u64 },
     /// Files of the workspace, to suggest for mentions.
@@ -158,6 +162,8 @@ pub struct AppState {
     pub busy_since: u64 = 0,
     /// The user asked to stop, and the worker has not finished yet.
     pub stopping: bool = false,
+    /// Older messages are being summarized.
+    pub compacting: bool = false,
     /// Work not yet handed to the worker, oldest first.
     pub jobs: Vec<Job> = [],
     pub question: Option<Question> = .None,
@@ -294,6 +300,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             settle(mut s)
             s.busy = false
             s.stopping = false
+            s.compacting = false
             s.question = .None
             if context > 0 {
                 s.context = std.num.max(context, s.overhead)
@@ -328,18 +335,20 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.picker_items = items.clone()
             }
         }
-        .Opened { id, blocks } => {
+        .Opened { id, blocks, tokens } => {
             s.session = id.clone()
             s.blocks = blocks.clone()
             s.laid = []
-            s.context = s.overhead
+            s.context = s.overhead + tokens
             s.cost = 0.0
             s.follow = true
         }
         .Branch(name) => s.branch = name.clone(),
+        .Compacting => s.compacting = true,
         .Overhead(tokens) => {
+            // What the conversation takes stays the same.
+            s.context = s.context - std.num.min(s.overhead, s.context) + tokens
             s.overhead = tokens
-            s.context = std.num.max(s.context, tokens)
         }
         .Files(files) => {
             s.files = files.clone()
@@ -354,7 +363,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 }
             }
         }
-        .Note(text) => notice(mut s, text),
+        .Note(text) => {
+            settle(mut s)
+            s.compacting = false
+            notice(mut s, text)
+        }
         .Fault(text) => fault(mut s, text),
     }
 }
@@ -363,10 +376,14 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
 pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
     let out: Vec<Block> = []
     for record in records {
+        let data = record.metadata ?? gambit.session.Metadata {}
+        if data.compactionSummary ?? false {
+            out.push(Block { kind: .Notice, text: "The model goes on from a summary of the messages above." })
+            continue
+        }
         if record.hidden ?? false {
             continue
         }
-        let data = record.metadata ?? gambit.session.Metadata {}
         let thinking = (data.reasoningText ?? "").trim().clone()
         if !thinking.is_empty() {
             out.push(Block { kind: .Reasoning, text: thinking })

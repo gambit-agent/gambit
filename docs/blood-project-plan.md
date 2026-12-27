@@ -29,6 +29,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
+| `gambit.compaction` | Summarizing older messages | |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services | |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.launch` | Startup and commands shared by both front ends | |
@@ -60,7 +61,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] System prompt: `system.prompt.md` of the workspace, `AGENTS.md`, memories, skills, environment
 - [ ] Built-in skills `gambit` and `gambit-config`. They describe the TypeScript version, so they move with the cutover
 - [ ] Turn context, next steps, goals
-- [ ] Compaction and summaries. Long conversations fail when the model's window is full
+- [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. Add the plan, todos and running tasks to the summary once they exist
 - [ ] Undo and redo of file changes, fork, tree
 - [ ] Usage records, `/cost`, `/context`, spending limits per conversation
 - [ ] Images
@@ -89,8 +90,8 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Trust question
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [ ] Messages to a running turn
-- [x] `/memory`, `/skill`, and `# note` to save a memory
-- [ ] Commands: `/connect /compact /context /cost /diff /hooks /agents /mcp /team /goal /swarm /review /workflow /loop /sidebar /fork /tree /redo`
+- [x] `/compact`, `/memory`, `/skill`, and `# note` to save a memory
+- [ ] Commands: `/connect /context /cost /diff /hooks /agents /mcp /team /goal /swarm /review /workflow /loop /sidebar /fork /tree /redo`
 
 ### Around it
 
@@ -103,12 +104,11 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Order
 
-1. Compaction: without it long work is worse than in the TypeScript version.
-2. Plan mode, questions and todos; hooks.
-3. Background tasks, then agents; teams, loops, `/review` and goals build on them.
-4. Providers, MCP, web tools.
-5. The rest of the UI.
-6. ACP, trajectories, installers, cutover.
+1. Plan mode, questions and todos; hooks.
+2. Background tasks, then agents; teams, loops, `/review` and goals build on them.
+3. Providers, MCP, web tools.
+4. The rest of the UI.
+5. ACP, trajectories, installers, cutover.
 
 ## Decisions on packages
 
@@ -129,6 +129,10 @@ Done means it works and is tested. Partly says what is missing.
 
 - `@` suggests what git would track instead of skipping a fixed list of folders. Names with spaces or
   brackets work too: `@"my notes.txt"`, `@app/[id]/page.tsx`.
+- Compaction adds the summary to the conversation's file instead of removing the older messages from
+  it, so they can still be read. The TypeScript version can go on from such a file, but starts with
+  the whole conversation.
+- `/compact` does nothing when the summary would not be shorter.
 - A command after `!` is not checked against the permission mode: the user typed it.
 - Unknown options and misspelled values are errors instead of being ignored: a misspelled
   `--permission-mode` used to fall back to allowing everything.

@@ -5,6 +5,8 @@ namespace gambit.tui
 pub struct Controls {
     pub stop: std.sync.Atomic<bool>,
     pub mode: std.sync.Atomic<u8>,
+    /// Tokens the model takes in, or 0.
+    pub window: std.sync.Atomic<u64>,
 }
 
 const MODES: [gambit.permissions.Mode; 4] = [
@@ -21,7 +23,7 @@ pub fn mode_number(mode: gambit.permissions.Mode) -> u8 {
 }
 
 pub fn Controls.new(mode: gambit.permissions.Mode) -> Controls {
-    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)) }
+    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), window: std.sync.Atomic.new(0u64) }
 }
 
 fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.mode.load(.Acquire).to_u64()] }
@@ -60,6 +62,8 @@ layer Screen(
                 call: Call { name: call.function.name.clone(), arguments: call.function.arguments.clone(), preamble: preamble.clone() },
             }),
             .ToolEnd { output, status, .. } => tell(line, Msg.ToolEnd { output: output.clone(), status }),
+            .Compacting => tell(line, Msg.Compacting),
+            .Compacted { saving, .. } => tell(line, Msg.Note { text: saving.text() }),
         }
     }
 
@@ -181,6 +185,7 @@ fn run_turn(
     }
     ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
     ready.agent.active = start.active.clone()
+    ready.agent.window = controls.window.load(.Acquire)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
         gambit.agent.run_prompt(ready.agent, history, start.prompt.clone())
@@ -192,6 +197,41 @@ fn run_turn(
         interrupted: outcome.interrupted,
     })
     look_around(line, ready.agent.workspace.root)
+    outcome.messages.clone()
+}
+
+/// Summarizes older messages because the user wants it. Answers with the conversation after it.
+fn compact(
+    line: Line,
+    controls: Controls,
+    answers: std.sync.Channel<Reply>,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    focus: str,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    ready.agent.window = controls.window.load(.Acquire)
+    let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
+        gambit.agent.compact_now(ready.agent, messages, focus)
+    }
+    if !outcome.done && !is_stopping(controls) {
+        tell(line, Msg.Note { text: gambit.launch.NOTHING_TO_COMPACT.clone() })
+    }
+    tell(line, Msg.TurnDone {
+        context: gambit.agent.request_overhead(ready.agent) + gambit.compaction.count_tokens(outcome.messages),
+        cost: outcome.usage.cost,
+        error: .None,
+        interrupted: is_stopping(controls),
+    })
     outcome.messages.clone()
 }
 
@@ -266,6 +306,7 @@ pub fn work(
                 .Ok(start) => messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), start),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
+            .Compact(focus) => messages = compact(line, controls, answers, mut ready, session, std.mem.take(mut messages), focus),
             .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
@@ -300,8 +341,8 @@ pub fn work(
             .OpenSession(id) => {
                 match try gambit.launch.open_session(ready, .Id(id.clone())) {
                     .Ok((opened, records)) => {
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records) })
                         messages = gambit.session.to_messages(records)
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages) })
                         session = opened.clone()
                         ready.briefing.refresh()
                     }
@@ -311,7 +352,7 @@ pub fn work(
             .NewSession => {
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
-                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [] })
+                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0 })
                         messages = []
                         session = started.clone()
                         ready.briefing.refresh()
