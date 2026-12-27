@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, useState, useSyncExternalStore } from 'react'
+import { createContext, memo, useContext, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { RGBA, StyledText, TextAttributes, type CliRenderer } from '@opentui/core'
 import { useRenderer } from '@opentui/react'
@@ -9,7 +9,7 @@ import './components/TextTable'
 import { type CellRun, chooseTableForm, type RunStyle, type TableCell, toChunks } from './markdown-table'
 import { type DiagramLine, type DiagramSpan, isMermaidLanguage, renderMermaid } from './mermaid'
 import { getSyntaxColor, splitTokenLines, type SyntaxToken, tokenizeCode } from './syntax'
-import { layout, theme } from './theme'
+import { getActiveThemeId, layout, theme } from './theme'
 
 marked.use({
   gfm: true,
@@ -499,21 +499,38 @@ function renderBlocks(
   return elements
 }
 
+interface MarkdownBlockProps extends RenderOptions {
+  token: Token
+  id: string
+  /** Not used, but a block has to be drawn again when one of these changes. */
+  themeId: string
+  linkTargets: string
+}
+
+/** While an answer is written only its last block changes. The others are not built again. */
+const MarkdownBlock = memo(function MarkdownBlock({ token, id, textColor, strongColor, availableWidth }: MarkdownBlockProps) {
+  return renderBlocks([token], id, 0, { textColor, strongColor, availableWidth })
+}, (previous, next) =>
+  previous.token.raw === next.token.raw
+  && previous.token.type === next.token.type
+  && previous.id === next.id
+  && previous.textColor === next.textColor
+  && previous.strongColor === next.strongColor
+  && previous.availableWidth === next.availableWidth
+  && previous.themeId === next.themeId
+  && previous.linkTargets === next.linkTargets)
+
 export function Markdown({ content, textColor, strongColor, availableWidth }: MarkdownProps) {
   const sanitizedContent = content.trimEnd()
-  const tokens = useMemo(() => marked.lexer(sanitizedContent), [sanitizedContent])
+  const { tokens, linkTargets } = useMemo(() => {
+    const lexed = marked.lexer(sanitizedContent)
+    // `[text][1]` says the same before and after its address arrives further down.
+    return { tokens: lexed, linkTargets: Object.keys(lexed.links).length > 0 ? JSON.stringify(lexed.links) : '' }
+  }, [sanitizedContent])
   const resolvedColor = textColor ?? theme.assistantFg
   const resolvedStrongColor = strongColor ?? theme.responseStrongFg
   const resolvedWidth = useMarkdownWidth(availableWidth)
-  const renderedBlocks = useMemo(
-    () =>
-      renderBlocks(tokens, 'md', 0, {
-        textColor: resolvedColor,
-        strongColor: resolvedStrongColor,
-        availableWidth: resolvedWidth,
-      }),
-    [resolvedColor, resolvedStrongColor, resolvedWidth, tokens],
-  )
+  const themeId = getActiveThemeId()
 
   if (!tokens.length) {
     return <text selectable fg={resolvedColor} content={content.length ? content : ' '} />
@@ -521,7 +538,18 @@ export function Markdown({ content, textColor, strongColor, availableWidth }: Ma
 
   return (
     <box flexDirection="column" gap={layout.markdownBlockGap}>
-      {renderedBlocks}
+      {tokens.map((token, index) => (token.type === 'space' ? null : (
+        <MarkdownBlock
+          key={index}
+          id={`md-block-${index}`}
+          token={token}
+          textColor={resolvedColor}
+          strongColor={resolvedStrongColor}
+          availableWidth={resolvedWidth}
+          themeId={themeId}
+          linkTargets={linkTargets}
+        />
+      )))}
     </box>
   )
 }
