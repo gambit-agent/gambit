@@ -122,6 +122,9 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
         let catalog = gambit.roles.catalog(gambit.roles.custom(cfg.roles))
         out.push(def<RunAgentsArgs>("runAgents", "Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, their results are reported to you when they finish; use waitForTasks only when you cannot continue without them.${catalog}"))
         out.push(def<SpawnAgentArgs>("spawnAgent", "Spawn one delegated agent task. Use for substantial independent work; background true returns a task id and reports the result to you when the agent finishes, otherwise this waits and includes output. Continue an agent later with sendMessage. Prefer runAgents for several parallel agents.${catalog}"))
+        if cfg.me.is_empty() {
+            out.append_move(lead_defs(catalog))
+        }
         out.push(def<SendMessageArgs>("sendMessage", "Send a message to an agent you started. A working agent reads it before its next step, so use this to correct or add to its task. A finished, failed or cancelled agent continues with everything it already knows, which is cheaper than explaining the task to a new one."))
     }
     out.push(def<TaskOutputArgs>("readTaskOutput", "Read the most recent output of a background command or agent by task id."))
@@ -135,7 +138,7 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
 /// Whether a tool is one of those above.
 pub fn is_delegation(name: str) -> bool {
     match name {
-        "runAgents" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" => true,
+        "runAgents" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" => true,
         _ => false,
     }
 }
@@ -220,16 +223,15 @@ fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: 
     result
 }
 
-/// Puts one agent on the board and answers with its id.
-fn start_agent(
+/// Checks an assignment, and describes the agent for it.
+fn prepare_agent(
     cfg: AgentConfig,
-    board: Board,
     limits: Vec<gambit.tools.Active>,
     args: AgentArgs,
     background: bool,
     batch: str,
     width: u64,
-) -> str needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+) -> (Task, AgentWork) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
     if cfg.depth >= cfg.max_depth {
         fail gambit.tools.ToolError { message: "Maximum delegation depth reached (${cfg.max_depth})." }
     }
@@ -261,6 +263,7 @@ fn start_agent(
         bounds,
         role: role.name.clone(),
         active: .None,
+        team: "",
         model: model.clone(),
         ..cfg.clone()
     }
@@ -277,7 +280,7 @@ fn start_agent(
         model,
         progress: "Starting",
     }
-    board.add(task, Work.Agent(AgentWork {
+    (task, AgentWork {
         isolated: args.isolation.is_some() || role.isolated,
         role,
         first: prompt.clone(),
@@ -285,7 +288,22 @@ fn start_agent(
         config,
         batch: batch.clone(),
         width,
-    }))
+    })
+}
+
+/// Puts one agent on the board and answers with its id.
+fn start_agent(
+    cfg: AgentConfig,
+    board: Board,
+    limits: Vec<gambit.tools.Active>,
+    args: AgentArgs,
+    background: bool,
+    batch: str,
+    width: u64,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    let (task, work) = prepare_agent(cfg, limits, args, background, batch, width)?
+    let id = task.id.clone()
+    board.add(task, Work.Agent(work))
     id
 }
 
@@ -518,6 +536,7 @@ fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> str
 fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, name: str, arguments: str) -> Option<gambit.tools.ToolResult> needs {
     Frontend,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Random,
 } {
     let tool = gambit.tools.canonical_id(name)
@@ -527,6 +546,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
     try {
         let text = match tool {
             "bash" => run_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?,
+            "startTeam" | "teamTasks" | "messageTeam" => run_team_tool(cfg, board, limits, tool, arguments)?,
             "spawnAgent" => spawn_agent(cfg, board, limits, gambit.tools.parse_args<SpawnAgentArgs>(arguments)?)?,
             "runAgents" => run_agents(cfg, board, limits, gambit.tools.parse_args<RunAgentsArgs>(arguments)?)?,
             "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,

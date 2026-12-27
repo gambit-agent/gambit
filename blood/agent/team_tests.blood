@@ -1,0 +1,119 @@
+namespace gambit.agent
+
+priv fn lead() -> AgentConfig { AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", api_key: "k", session: "s" } }
+
+priv fn use_tool(cfg: AgentConfig, board: Board, tool: str, arguments: str) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let .Some(result) = run_on_board(cfg, board, [], tool, arguments) else { return "?" }
+    if result.ok { result.text.clone() } else { "ERROR ${result.text}" }
+}
+
+/// The configuration a member runs with.
+priv fn member_config(board: Board, name: str) -> AgentConfig {
+    let team = board.team("s") ?? { assert false; return lead() }
+    let member = team.member(name) catch { gambit.teams.TeamError { .. } => { assert false; return lead() } }
+    AgentConfig { me: member.agent.clone(), team: team.name.clone(), role: member.role.clone(), ..lead() }
+}
+
+priv fn next_step(board: Board, cfg: AgentConfig, said: str) -> str {
+    let next: Option<MemberNext> = board.state.with { mut state => decide_next(mut state, cfg.me, said) }
+    match next {
+        .None => "wait",
+        .Some(.Read) => "read",
+        .Some(.Leave) => "leave",
+        .Some(.Work(text)) => text.clone(),
+    }
+}
+
+const DUO: str = """
+{"name":"billing","goal":"Add billing","members":[{"name":"api","role":"worker","prompt":"The API."},{"name":"page","role":"worker","prompt":"The page."}],
+"tasks":[{"title":"schema","assignee":"api"},{"title":"form","dependsOn":[1],"assignee":"page"}]}
+"""
+
+test "a team shares its tasks, writes to each other and reports once" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            assert use_tool(lead(), board, "startTeam", DUO.replace("\"page\",\"role\":\"worker\"", "\"page\",\"role\":\"nobody\"")).starts_with("ERROR ")
+            assert board.tasks("s").is_empty() && board.team("s").is_none()
+            assert use_tool(lead(), board, "startTeam", DUO).contains("[~] #1 schema (api)\n[ ] #2 form (for page, after #1)")
+            assert use_tool(lead(), board, "startTeam", DUO).contains("still at work")
+            let (api, page) = (member_config(board, "api"), member_config(board, "page"))
+            let .Some((task, .Agent(work))) = board.work_of(1) else { assert false; return }
+            assert task.title == "billing: api" && task.background && work.config.team == "billing"
+            assert work.prompt.contains("You are \"api\"") && work.prompt.ends_with("Your first task is:\n\nTask #1: schema")
+            for number in 1..=2u64 {
+                let _ = board.begin(number, 1)
+            }
+            assert next_step(board, page, "waiting") == "wait" && !(board.team("s") ?? { assert false; return }).is_over
+            assert use_tool(page, board, "teamTasks", "{\"action\":\"complete\",\"id\":\"1\"}") == "ERROR \"api\" is working on task 1."
+            assert use_tool(api, board, "messageTeam", "{\"to\":\"page\",\"message\":\"use /v2\"}").starts_with("Sent to page")
+            assert next_step(board, page, "") == "read"
+            let letters = board.take(page.me)
+            assert letters.len() == 1 && letter_text(letters[0]).contains("teammate \"api\" (worker)") && letter_text(letters[0]).ends_with("use /v2")
+            assert use_tool(api, board, "messageTeam", "{\"to\":\"lead\",\"message\":\"EUR or USD?\"}").starts_with("Sent to lead")
+            assert board.take("").len() == 1
+
+            let done = use_tool(api, board, "teamTasks", "{\"action\":\"complete\",\"id\":\"#1\",\"result\":\"table invoices\"}")
+            assert done.starts_with("Task #1 is completed, 1 of 2 are.") && done.contains("nothing for you to do")
+            assert next_step(board, page, "").contains("Task #2: form") && next_step(board, api, "ready") == "wait"
+            let _ = use_tool(page, board, "teamTasks", "{\"action\":\"complete\",\"id\":2,\"result\":\"done\"}")
+            // What a member started still runs, and could wake it.
+            board.add(Task { started_by: page.me.clone(), ..Task { id: "job", kind: .Command, title: "tests", status: .Running, background: true, session: "s" } }, work_command())
+            assert next_step(board, page, "waiting for the tests") == "wait" && board.team("s").is_some()
+            board.finish(3, .Completed, "ok", "", 5)
+            assert next_step(board, page, "") == "read"
+            let _ = board.take(page.me)
+            assert next_step(board, page, "all green") == "wait" && next_step(board, api, "bye") == "leave" && next_step(board, page, "") == "leave"
+            board.finish(1, .Completed, "bye", "", 9)
+            assert !board.has_mail("")
+            board.finish(2, .Completed, "all green", "", 9)
+            let reports = board.take("")
+            assert reports.len() == 1 && letter_text(reports[0]).contains("The team \"billing\" has finished: 2 of 2 tasks completed.") && letter_text(reports[0]).contains("all green")
+            assert use_tool(lead(), board, "teamTasks", "{\"action\":\"list\"}") == "There is no team at work."
+        })
+        assert ran
+    }
+}
+
+priv fn work_command() -> Work {
+    Work.Command { workspace: gambit.tools.Workspace { root: "/w" }, command: gambit.tools.Command { text: "x", folder: "/w", timeout_ms: .None }, data_dir: "" }
+}
+
+test "whoever is stopped leaves its task to the others, and stopping all is no news" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let _ = use_tool(lead(), board, "startTeam", DUO)
+            let page = member_config(board, "page")
+            for number in 1..=2u64 {
+                let _ = board.begin(number, 1)
+            }
+            board.stop(member_config(board, "api").me)
+            board.finish(1, .Completed, "", "", 2)
+            assert next_step(board, page, "").contains("Given back earlier by api: it was stopped")
+            assert use_tool(lead(), board, "teamTasks", "{\"action\":\"release\",\"id\":\"1\",\"result\":\"wrong way\"}") == "Task #1 is free again."
+            assert letter_text(board.take(page.me)[0]).contains("The lead has taken task #1")
+            assert use_tool(lead(), board, "messageTeam", "{\"to\":\"api\",\"message\":\"x\"}") == "ERROR \"api\" is no longer working in the team."
+            assert use_tool(lead(), board, "teamTasks", "{\"action\":\"stop\"}").contains("0 of 2 tasks completed")
+            assert board.is_stopped(2)
+            board.finish(2, .Completed, "", "", 3)
+            assert !board.has_mail("") && board.team("s").is_none()
+        })
+        assert ran
+    }
+}
+
+test "a hook can refuse a completion" {
+    provide { std.sys.Host, Frontend.Print } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-team")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        gambit.files.save(gambit.paths.join(root, "hooks.json"), "{\"hooks\":{\"TaskCompleted\":[{\"hooks\":[{\"command\":\"if grep -q '\\\"task_subject\\\":\\\"schema\\\"'; then echo no-tests >&2; exit 2; fi\"}]}]}}")?
+        let hooks = gambit.hooks.load(root, root, gambit.paths.bash_program(), false)
+        let ran = with_board({ board =>
+            let boss = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, hooks: hooks.clone(), ..lead() }
+            let _ = use_tool(boss, board, "startTeam", DUO)
+            assert use_tool(boss, board, "teamTasks", "{\"action\":\"complete\",\"id\":\"1\"}") == "ERROR A hook of the user says that task #1 is not finished: no-tests"
+            assert use_tool(boss, board, "teamTasks", "{\"action\":\"complete\",\"id\":\"2\"}").starts_with("Task #2 is completed")
+        })
+        assert ran
+    }
+}

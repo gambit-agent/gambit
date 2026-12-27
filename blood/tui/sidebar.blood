@@ -129,11 +129,25 @@ fn change_rows_of(changes: Vec<Changed>, cols: u64) -> Vec<Row> {
     out
 }
 
-fn running_rows(tasks: Vec<gambit.agent.Task>, now: u64, cols: u64) -> Vec<Row> {
+/// The tasks of a team with who does them.
+fn team_todos(team: gambit.teams.Team) -> Vec<gambit.tools.Todo> {
+    team.tasks.map { task =>
+        let who = if task.owner.is_empty() { task.assignee.clone() } else { task.owner.clone() }
+        let status: gambit.tools.TodoStatus = match task.state {
+            .Completed => .completed,
+            .InProgress => .in_progress,
+            .Pending => .pending,
+        }
+        gambit.tools.Todo { content: if who.is_empty() { task.title.clone() } else { "${who}: ${task.title}" }, status }
+    }
+}
+
+/// `prefix` is what the titles need not say again.
+fn running_rows(tasks: Vec<gambit.agent.Task>, prefix: str, now: u64, cols: u64) -> Vec<Row> {
     let out: Vec<Row> = [ends(title("Running"), [Piece { text: "Ctrl+B", ink: .Muted, dim: true }], cols)]
     for i in 0..std.num.min(tasks.len(), MAX_RUNNING) {
         let spent = if tasks[i].usage.cost > 0.0 { "${cost_text(tasks[i].usage.cost)} " } else { "" }
-        out.push(ends(Piece { text: tasks[i].title.clone() }, [Piece { text: "${spent}${elapsed_text(tasks[i], now)}", ink: .Muted }], cols))
+        out.push(ends(Piece { text: if !prefix.is_empty() && tasks[i].title.starts_with(prefix) { tasks[i].title[prefix.len()..].clone() } else { tasks[i].title.clone() } }, [Piece { text: "${spent}${elapsed_text(tasks[i], now)}", ink: .Muted }], cols))
     }
     if tasks.len() > MAX_RUNNING {
         out.push(Row { pieces: [Piece { text: "${tasks.len() - MAX_RUNNING} more", ink: .Muted }] })
@@ -166,12 +180,17 @@ pub fn sidebar_rows(s: AppState) -> Vec<Row> {
         rows.append_move(todo_rows(s.todos, cols))
         sections.push(rows)
     }
+    if s.team is .Some(team) {
+        let rows: Vec<Row> = [ends(title("Team ${team.name}"), [Piece { text: "${team.count_completed()}/${team.tasks.len()}", ink: .Muted }], cols)]
+        rows.append_move(todo_rows(team_todos(team), cols))
+        sections.push(rows)
+    }
     if !s.changes.is_empty() {
         sections.push(change_rows_of(s.changes, cols))
     }
     let running = running_tasks(s)
     if !running.is_empty() {
-        sections.push(running_rows(running, s.now, cols))
+        sections.push(running_rows(running, if s.team is .Some(team) { "${team.name}: " } else { "" }, s.now, cols))
     }
     if s.cost + agents_cost(s) > 0.0 {
         sections.push(cost_rows(s, cols))

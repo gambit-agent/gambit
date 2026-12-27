@@ -162,6 +162,8 @@ pub struct AgentConfig {
     pub can_ask: bool = false,
     /// Role of the agent that runs, or empty.
     pub role: str = "",
+    /// The team it is in, or empty.
+    pub team: str = "",
     /// Commands of the user that run at certain points.
     pub hooks: gambit.hooks.Hooks = gambit.hooks.Hooks {},
     /// Nobody goes on after this turn, so results have to be waited for.
@@ -362,6 +364,7 @@ pub fn run_prompt(
     let usage = gambit.providers.Usage {}
     let context_tokens: u64 = 0
     let steps: u64 = 0
+    let first_step: u64 = 0
     let answers: Vec<str> = []
     let error: Option<str> = .None
     let cut_off = false
@@ -376,6 +379,9 @@ pub fn run_prompt(
     if cfg.tools is .Some(offered) {
         tools.retain { tool => offered.contains(tool.function.name) }
     }
+    if !cfg.team.is_empty() {
+        tools.append_move(member_defs())
+    }
     let limits = SkillLimits {}
     if cfg.active is .Some(active) {
         limits.add(active)
@@ -383,7 +389,7 @@ pub fn run_prompt(
     let provider = provider_of(cfg, cfg.model)
     let room = Room { window: cfg.window, overhead: overhead_of(cfg, tools) }
     while !Frontend.stopped() {
-        if steps >= cfg.max_steps {
+        if steps - first_step >= cfg.max_steps {
             cut_off = true
             error = .Some("step limit reached (${cfg.max_steps} steps)")
             break
@@ -438,6 +444,22 @@ pub fn run_prompt(
             // Something arrived during the last step.
             if board is .Some(shared) && shared.has_mail(cfg.me) {
                 continue
+            }
+            if board is .Some(shared) && !cfg.team.is_empty() {
+                match shared.next_for_member(cfg.me, said) {
+                    .Read => continue,
+                    .Work(text) => {
+                        // Each piece of work may take as many steps as an agent of its own.
+                        first_step = steps
+                        let letter = Letter.Mate { text: text.clone() }
+                        Frontend.show(Event.Heard { letter: letter.clone() })
+                        messages.push(gambit.providers.user_message(letter_text(letter)))
+                        continue
+                    }
+                    .Leave => if Frontend.stopped() {
+                        break
+                    },
+                }
             }
             if left_to_do(cfg, board, said, sent_back) is .Some(wanted) {
                 sent_back += 1

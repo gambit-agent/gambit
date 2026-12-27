@@ -1,0 +1,386 @@
+/// A team of agents that share a list of tasks. It knows nothing about how agents run:
+/// `gambit.agent` keeps it on its board and does what it says.
+namespace gambit.teams
+
+pub const MAX_TASKS: u64 = 60
+/// The conversation that started the team.
+pub const LEAD: str = "lead"
+/// Two agents could otherwise write to each other forever.
+pub const MAX_MESSAGES: u64 = 30
+const MAX_RESULT: u64 = 1_500
+const MAX_LAST_WORDS: u64 = 1_500
+
+/// Something that cannot be done, in words for the agent that tried.
+@derive(std.Eq, std.Show)
+pub struct TeamError {
+    pub message: str,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TaskState {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TeamTask {
+    /// Counts from 1.
+    pub id: u64,
+    pub title: str,
+    pub description: str = "",
+    pub state: TaskState = .Pending,
+    /// Tasks that have to be completed first.
+    pub depends_on: Vec<u64> = [],
+    /// The only member that may do it, or empty.
+    pub assignee: str = "",
+    /// Who is doing it or has done it, or empty.
+    pub owner: str = "",
+    /// What came out of it, for the others.
+    pub result: str = "",
+    /// Why members gave it back, and who did: they do not get it again.
+    pub notes: Vec<str> = [],
+    refused_by: Vec<str> = [],
+}
+
+/// A task that is not on the list yet.
+@derive(std.Eq, std.Show)
+pub struct NewTask {
+    pub title: str,
+    pub description: str = "",
+    pub assignee: str = "",
+    pub depends_on: Vec<u64> = [],
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum MemberState {
+    Working,
+    /// Has nothing to do, but goes on when a message or a task arrives.
+    Waiting,
+    Finished,
+    Failed,
+    Stopped,
+}
+
+pub fn MemberState.is_gone(state: MemberState) -> bool { state is .Finished | .Failed | .Stopped }
+
+@derive(std.Eq, std.Show)
+pub struct Member {
+    pub name: str,
+    pub role: str,
+    /// What it is there for.
+    pub part: str,
+    /// Its agent.
+    pub agent: str,
+    pub state: MemberState = .Working,
+    pub messages_sent: u64 = 0,
+    pub last_words: str = "",
+    pub error: str = "",
+    /// Tasks it was told it still has, and those it was told nobody will answer about.
+    reminded_of: Vec<u64> = [],
+    warned_of: Vec<u64> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Team {
+    pub name: str,
+    pub goal: str,
+    pub members: Vec<Member>,
+    pub tasks: Vec<TeamTask> = [],
+    /// Everyone may go.
+    pub is_over: bool = false,
+    /// Ended on request, so the answer to that is the report.
+    pub is_stopped: bool = false,
+}
+
+/// What a member does next.
+@derive(std.Eq, std.Show)
+pub enum Next {
+    /// Go on with this.
+    Work { text: str },
+    /// Nothing yet.
+    Wait,
+    Leave,
+}
+
+fn clip(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}… [shortened]" } }
+
+/// Checks the members and starts the list.
+pub fn Team.new(name: str, goal: str, members: Vec<Member>, tasks: Vec<NewTask>) -> Team fails { TeamError } {
+    for i in 0..members.len() {
+        let one = members[i].name
+        if one.trim().is_empty() {
+            fail TeamError { message: "Every member needs a name." }
+        }
+        if one == LEAD {
+            fail TeamError { message: "\"${LEAD}\" is you. Give the member another name." }
+        }
+        for k in 0..i {
+            if members[k].name == one {
+                fail TeamError { message: "Two members are called \"${one}\". Give each its own name." }
+            }
+        }
+    }
+    let team = Team { name: name.clone(), goal: goal.clone(), members: members.clone() }
+    let _ = team.add(tasks)?
+    team
+}
+
+/// Reads the number of a task, with or without `#`.
+pub fn Team.task_id(team: Team, text: str) -> u64 fails { TeamError } {
+    let id = std.text.parse_u64(text.replace("#", "").trim()) ?? 0
+    if id == 0 || id > team.tasks.len() {
+        fail TeamError { message: "There is no task ${text}." }
+    }
+    id
+}
+
+fn Team.member_at(team: Team, name: str) -> u64 fails { TeamError } {
+    for i in 0..team.members.len() {
+        if team.members[i].name == name {
+            return i
+        }
+    }
+    let names: Vec<str> = team.members.map { member => member.name.clone() }
+    fail TeamError { message: "There is no member \"${name}\". Members: ${std.text.join(names, ", ")}" }
+}
+
+pub fn Team.member(team: Team, name: str) -> Member fails { TeamError } { team.members[team.member_at(name)?].clone() }
+
+/// The member an agent is, while it takes part.
+pub fn Team.member_of(team: Team, agent: str) -> Option<Member> {
+    for member in team.members {
+        if member.agent == agent && !member.state.is_gone() {
+            return .Some(member.clone())
+        }
+    }
+    .None
+}
+
+/// Puts tasks on the list. All of them or, when one cannot be, none.
+pub fn Team.add(mut team: Team, tasks: Vec<NewTask>) -> Vec<TeamTask> fails { TeamError } {
+    let before = team.tasks.len()
+    if before + tasks.len() > MAX_TASKS {
+        fail TeamError { message: "A team can have ${MAX_TASKS} tasks at most." }
+    }
+    let added: Vec<TeamTask> = []
+    for i in 0..tasks.len() {
+        let task = tasks[i]
+        let id = before + i + 1
+        if task.title.trim().is_empty() {
+            fail TeamError { message: "A task needs a title." }
+        }
+        if !task.assignee.is_empty() {
+            let _ = team.member_at(task.assignee)?
+        }
+        for other in task.depends_on {
+            if other == 0 || other > before + tasks.len() {
+                fail TeamError { message: "\"${task.title}\" depends on task ${other}, which does not exist." }
+            }
+            // So there are no circles.
+            if other >= id {
+                fail TeamError { message: "\"${task.title}\" is task ${id} and cannot depend on task ${other}. List a task after those it needs." }
+            }
+        }
+        added.push(TeamTask { id, title: task.title.trim().clone(), description: task.description.trim().clone(), assignee: task.assignee.clone(), depends_on: task.depends_on.clone() })
+    }
+    for task in added {
+        team.tasks.push(task.clone())
+    }
+    added
+}
+
+/// The tasks something still has to wait for.
+fn Team.open_needs(team: Team, id: u64) -> Vec<u64> { team.tasks[id - 1].depends_on.filter { other => !(team.tasks[other - 1].state is .Completed) } }
+
+fn Team.can_do(team: Team, id: u64, member: str) -> bool {
+    let task = team.tasks[id - 1]
+    task.state is .Pending && team.open_needs(id).is_empty() && (task.assignee.is_empty() || task.assignee == member) && !task.refused_by.contains(member)
+}
+
+/// What a member would get next: its own first, then whatever is free.
+fn Team.find_next(team: Team, member: str) -> Option<u64> {
+    for own in [true, false] {
+        for task in team.tasks {
+            if (task.assignee == member || !own) && team.can_do(task.id, member) {
+                return .Some(task.id)
+            }
+        }
+    }
+    .None
+}
+
+fn Team.give(mut team: Team, id: u64, member: str) {
+    team.tasks[id - 1].state = .InProgress
+    team.tasks[id - 1].owner = member.clone()
+}
+
+pub fn Team.claim_next(mut team: Team, member: str) -> Option<u64> {
+    let .Some(id) = team.find_next(member) else { return .None }
+    team.give(id, member)
+    .Some(id)
+}
+
+/// What a member still has in hand.
+pub fn Team.held(team: Team, member: str) -> Vec<u64> { team.tasks.filter({ task => task.state is .InProgress && task.owner == member }).map { task => task.id } }
+
+fn Team.check_claim(team: Team, id: u64, member: str) fails { TeamError } {
+    let task = team.tasks[id - 1]
+    if task.state is .Completed {
+        fail TeamError { message: "Task ${id} is already completed." }
+    }
+    if task.owner == member {
+        return
+    }
+    if !task.owner.is_empty() {
+        fail TeamError { message: "\"${task.owner}\" is working on task ${id}." }
+    }
+    if !task.assignee.is_empty() && task.assignee != member {
+        fail TeamError { message: "Task ${id} is meant for \"${task.assignee}\"." }
+    }
+    let open = team.open_needs(id)
+    if !open.is_empty() {
+        let names: Vec<str> = open.map { other => "task ${other}" }
+        fail TeamError { message: "Task ${id} has to wait for ${std.text.join(names, " and ")}." }
+    }
+}
+
+pub fn Team.claim(mut team: Team, id: u64, member: str) fails { TeamError } {
+    team.check_claim(id, member)?
+    team.give(id, member)
+}
+
+/// Takes a task to complete it. A free one is claimed first, so that nobody else takes it while the
+/// completion is checked.
+pub fn Team.begin_completion(mut team: Team, id: u64, by: str) -> TeamTask fails { TeamError } {
+    if by == LEAD {
+        if team.tasks[id - 1].state is .Completed {
+            fail TeamError { message: "Task ${id} is already completed." }
+        }
+    } else {
+        team.claim(id, by)?
+    }
+    team.tasks[id - 1].clone()
+}
+
+pub fn Team.begin_completion_of(mut team: Team, id: str, by: str) -> TeamTask fails { TeamError } { team.begin_completion(team.task_id(id)?, by)? }
+
+pub fn Team.task(team: Team, id: str) -> TeamTask fails { TeamError } { team.tasks[team.task_id(id)? - 1].clone() }
+
+pub fn Team.complete(mut team: Team, id: u64, by: str, result: str) fails { TeamError } {
+    let _ = team.begin_completion(id, by)?
+    team.tasks[id - 1].state = .Completed
+    team.tasks[id - 1].result = result.trim().clone()
+    if team.tasks[id - 1].owner.is_empty() {
+        team.tasks[id - 1].owner = by.clone()
+    }
+}
+
+/// Gives a task back, for someone else to do.
+pub fn Team.release(mut team: Team, id: u64, by: str, reason: str) fails { TeamError } {
+    let task = team.tasks[id - 1].clone()
+    if task.state is .Completed {
+        fail TeamError { message: "Task ${id} is already completed." }
+    }
+    if by != LEAD && task.owner != by {
+        fail TeamError { message: if task.owner.is_empty() { "Task ${id} is not yours to give back." } else { "\"${task.owner}\" is working on task ${id}, not you." } }
+    }
+    let from = if task.owner.is_empty() { by.clone() } else { task.owner.clone() }
+    if !task.owner.is_empty() {
+        team.tasks[id - 1].refused_by.push(task.owner.clone())
+    }
+    team.tasks[id - 1].notes.push("${from}: ${reason}")
+    team.tasks[id - 1].state = .Pending
+    team.tasks[id - 1].owner = ""
+    // Kept for the one who gave it back, nobody could ever do it.
+    team.tasks[id - 1].assignee = ""
+}
+
+pub fn Team.count_completed(team: Team) -> u64 { team.tasks.filter({ task => task.state is .Completed }).len() }
+
+fn Team.named(team: Team, ids: Vec<u64>) -> str {
+    let names: Vec<str> = ids.map { id => "#${id} \"${team.tasks[id - 1].title}\"" }
+    std.text.join(names, " and ")
+}
+
+/// What a member that has ended its turn does next.
+pub fn Team.next_for(mut team: Team, name: str, said: str) -> Next {
+    let at = team.member_at(name) catch { TeamError { .. } => return .Leave }
+    if !said.trim().is_empty() {
+        team.members[at].last_words = said.clone()
+    }
+    if team.is_over {
+        return .Leave
+    }
+    let held = team.held(name)
+    let forgotten = held.filter { id => !team.members[at].reminded_of.contains(id) }
+    if !forgotten.is_empty() {
+        for id in forgotten {
+            team.members[at].reminded_of.push(id)
+        }
+        return .Work("You ended your turn, but still have ${team.named(forgotten)}.\nIf it is done, complete it with teamTasks. If you cannot do it, give it back. If there is more to do, go on. If you are waiting for an answer, just end your turn again.")
+    }
+    // Whoever still holds a task waits for an answer, not for more work.
+    if held.is_empty() && team.claim_next(name) is .Some(id) {
+        team.members[at].state = .Working
+        return .Work("There is a task for you.\n\n${team.assignment(id)}")
+    }
+    team.members[at].state = .Waiting
+    .Wait
+}
+
+/// A message for a member arrived.
+pub fn Team.wake(mut team: Team, name: str) {
+    for i in 0..team.members.len() {
+        if team.members[i].name == name && team.members[i].state is .Waiting {
+            team.members[i].state = .Working
+        }
+    }
+}
+
+/// Ends the team when nobody works and nothing in it can change that. Before that, one who waits
+/// for an answer with a task in hand hears that none will come: that one and the note.
+pub fn Team.settle(mut team: Team) -> Option<(str, str)> {
+    if team.is_over || team.members.any({ member => member.state is .Working }) {
+        return .None
+    }
+    for i in 0..team.members.len() {
+        let member = team.members[i].clone()
+        if !(member.state is .Waiting) {
+            continue
+        }
+        let held = team.held(member.name)
+        if held.is_empty() && team.find_next(member.name).is_some() {
+            return .None
+        }
+        let open = held.filter { id => !member.warned_of.contains(id) }
+        if !open.is_empty() {
+            for id in open {
+                team.members[i].warned_of.push(id)
+            }
+            team.members[i].state = .Working
+            return .Some((member.name.clone(), "Everyone else is waiting as well, so no answer will come. Finish ${team.named(open)} with what you know, or give it back."))
+        }
+    }
+    team.is_over = true
+    .None
+}
+
+/// A member is gone, and what it was doing is free again. True when it was the last one.
+pub fn Team.end_member(mut team: Team, name: str, state: MemberState, said: str, error: str) -> bool {
+    let at = team.member_at(name) catch { TeamError { .. } => return false }
+    team.members[at].state = state
+    team.members[at].error = error.clone()
+    if !said.trim().is_empty() {
+        team.members[at].last_words = said.trim().clone()
+    }
+    if !team.is_over {
+        let reason = if state is .Failed { "it failed: ${error}" } else { "it was stopped" }
+        for id in team.held(name) {
+            team.release(id, name, reason) ?? ()
+        }
+    }
+    let is_last = !team.members.any { member => !member.state.is_gone() }
+    team.is_over = team.is_over || is_last
+    is_last
+}

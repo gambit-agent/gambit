@@ -440,3 +440,14 @@ Where the notes above disagree with it, it is right.
 - A running agent holds a lock that ends with the program, so a second window leaves it alone.
 - **Checked** on Windows 11 against OpenRouter: closed while an agent ran `sleep 25`, opened again,
   its transcript read, and a fact asked for that only the agent had been told.
+
+### Teams (2026-12-27)
+
+- **New package:** `gambit.teams`, the rules of a team without anything that runs. The board keeps
+  the team and changes it in one step with the letters and tasks of its members, so it knows for
+  certain when nobody has anything left to do. The TypeScript version waits a moment and looks again.
+- `startTeam`, `teamTasks` and `messageTeam`, for the conversation and in another form for members;
+  `/team <goal>` in both front ends; the tasks in the sidebar; the `TaskCompleted` hook.
+- Fixed on the way: the command menu showed its first 12 entries only.
+- **Checked** on Windows 11 against OpenRouter: two members, one waiting for the other's task and
+  asking it something by message, one report at the end, in the terminal UI and with `-p`.
