@@ -6,7 +6,7 @@ import type { ContextBreakdown } from './context-breakdown'
 export type ConversationRole = 'system' | 'user' | 'assistant' | 'tool'
 
 export interface SessionRunTag {
-  kind: 'goal' | 'swarm'
+  kind: 'goal' | 'swarm' | 'review'
   title: string
 }
 

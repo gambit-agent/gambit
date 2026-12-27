@@ -47,3 +47,21 @@ export const readOnlyAgentToolIds: readonly AgentToolId[] = [
   'getTaskStatus',
   'waitForTasks',
 ]
+
+/**
+ * Reads the code and runs commands to prove a finding, but has no file
+ * mutation tools. Temporary files belong outside the repository.
+ */
+export const reviewerToolIds: readonly AgentToolId[] = [
+  'read',
+  'glob',
+  'grep',
+  'bash',
+  'webFetch',
+  'webSearch',
+  'readTaskOutput',
+  'listTasks',
+  'getTaskStatus',
+  'waitForTasks',
+  'cancelTask',
+]

@@ -18,7 +18,7 @@ Session options:
 |---|---|
 | `-c`, `--continue` | Continue this project's most recent conversation |
 | `-r`, `--resume [id\|query]` | A UUID resumes that conversation; any other value opens the session picker with the query as a filter; no value opens the picker |
-| `--agent <name>` | Run the conversation as an agent (built-in `default`/`explorer`/`worker` or a custom agent). Its instructions, tools, model, effort, and turn limit apply. Validated before the UI starts; also works with `-p`, `-c`, `-r` |
+| `--agent <name>` | Run the conversation as an agent (built-in `default`/`explorer`/`reviewer`/`worker` or a custom agent). Its instructions, tools, model, effort, and turn limit apply. Validated before the UI starts; also works with `-p`, `-c`, `-r` |
 
 Interactive startup nuance: the permission engine starts in `Auto-accept` in a trusted folder and in `Normal` in an untrusted folder. The folder trust prompt appears on first use (see `permissions-and-hooks.md`).
 
@@ -52,7 +52,7 @@ Headless behavior:
 - Exit codes: `0` success, `1` error (bad prompt, missing model/credentials, failed turn), `130` interrupted.
 - `stream-json` emits one JSON object per line: `system` (`subtype: init`, session id, model, provider, cwd, permission mode, agent, tools), `user`, with `--verbose` `tool_use` and `tool_result`, with `--verbose --include-partial-messages` `stream_event` text deltas, then `assistant` and `result`. `result` includes `result`, `is_error`, `duration_ms`, `num_turns`, `model`, `total_cost_usd`, `cost_is_estimated`, and token `usage`.
 - `json` emits a single `result` line.
-- Slash commands that work without a UI (`/compact`, `/goal`, `/team`, `/workflow`, `/swarm`, `/skill`, `/permissions`, `/memory`, `/cost`, `/context`, `/hooks`, `/agents`, `/clear`, `/reset`, `/fork`, `/tree`, custom commands) work through the same input path. Outside the TUI, `/model`, `/resume`, `/themes`, and `/connect` report that they are only available in the interactive TUI; `/diff`, `/sidebar`, `/mcp`, and `/help` are handled only by the TUI, and `/loop` says that it needs the TUI (headless falls through to unknown-command handling; ACP handles `/help` itself).
+- Slash commands that work without a UI (`/compact`, `/goal`, `/team`, `/workflow`, `/swarm`, `/review`, `/skill`, `/permissions`, `/memory`, `/cost`, `/context`, `/hooks`, `/agents`, `/clear`, `/reset`, `/fork`, `/tree`, custom commands) work through the same input path. Outside the TUI, `/model`, `/resume`, `/themes`, and `/connect` report that they are only available in the interactive TUI; `/diff`, `/sidebar`, `/mcp`, and `/help` are handled only by the TUI, and `/loop` says that it needs the TUI (headless falls through to unknown-command handling; ACP handles `/help` itself).
 
 ## Install and Update
 
@@ -96,7 +96,7 @@ Headless behavior:
 | `!<command>` | Run a shell command directly and record its output in the conversation. With `Ctrl+B` on a non-empty `!` command it starts in the background instead |
 | `# <memory entry>` | Save a free-form `feedback` memory |
 | `@template [args]` | Run a prompt template from `.gambit/prompts/` or `~/.gambit/prompts/` |
-| `@agent <task>` (anywhere in a message) | Delegate to that agent by name; built-in `@explorer` and `@worker` and custom agents are recognized. `@agent-<name>` always means the agent |
+| `@agent <task>` (anywhere in a message) | Delegate to that agent by name; built-in `@explorer`, `@worker` and `@reviewer` and custom agents are recognized. `@agent-<name>` always means the agent |
 | `@path/to/file` | Expand a workspace file's contents into the prompt (up to 8 files, 24 KB each, 96 KB total) |
 
 Mention precedence for `@name`: prompt template, then agent, then workspace file. Typing `/` opens fuzzy slash-command completion (built-ins, custom commands, `/skill <name>`); Tab accepts a completion. Typing `@` opens mention completion.
@@ -127,6 +127,7 @@ Type `/help` for the list including custom commands, skills, and prompt template
 | `/hooks` | List active command hooks and plugins |
 | `/memory [forget <name>]` | List applicable memories or forget one |
 | `/skill <name> [prompt]` | Activate an installed skill and run a turn with it |
+| `/review [fix] [deep] [all] [target]` | Review a change with independent `reviewer` agents, prove each finding, check findings in parallel with fresh agents, then report or fix confirmed important findings. Default target is branch commits not in the default branch plus uncommitted changes (on the default branch: unpushed commits plus uncommitted); `uncommitted`, `<ref>`, `<range>`, `<commit>`, `<path>` and `all` work; `fix` checks each fix once with a fresh agent. `/review help` explains it. Unknown refs, non-repos, git errors and empty changes answer without a model; failed reviewers or interruptions keep usable findings and mark the review incomplete |
 | `/swarm <issue>` | Delegate three read-only explorer assignments (behavior, changes, verification), then let the main agent continue with the reports |
 | `/team <goal>` | Ask for a team of agents sharing tasks and messaging each other |
 | `/loop [<interval>] <prompt>` | Repeat a prompt or command, e.g. `/loop 10m look at the build`. A command in backquotes before the prompt is a check: the model only runs when its output changed. Without an interval the model chooses the timing. `/loop` lists, `/loop stop [number\|all]` ends |

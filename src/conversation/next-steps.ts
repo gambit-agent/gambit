@@ -15,7 +15,7 @@ export const nextStepsPrompt = [
   '- Never invent work to have something to offer. Leave the part out after small talk and quick facts, when nothing sensible follows, or when you end with a question anyway.',
   '- Offering a step is not permission to do it. Start it only when the user says so or already asked for it; "yes" or "go ahead" counts, but a turn caused by a background job reporting does not.',
   '- Do not offer a step again that the user has passed over, unless something about it has changed.',
-  '- While work you were asked for is still going on, say what is running and what you will do with the result. Do not put a step for after it in quotes and bold: the message field offers that at once.',
+  '- While work you were asked for is still going on, say what is running and what you will do with the result. Do not put a step for after it in quotes and bold: offered steps are not suggested while agents, teams or workflows run.',
 ].join('\n')
 
 /** Bold and in quotes, either way around. */

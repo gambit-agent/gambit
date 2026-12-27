@@ -75,7 +75,7 @@ const createDelegationSchema = (customAgents: readonly string[]) => z.object({
   role: z
     .enum([...BUILT_IN_AGENT_NAMES, ...customAgents])
     .default('default')
-    .describe('Delegated agent role: explorer is read-only, worker can edit/run shell, default has the broad default tool set. Custom agents are listed in the tool description.'),
+    .describe('Delegated agent role: explorer is read-only, reviewer can read and run commands but not change files, worker can edit/run shell, default has the broad default tool set. Custom agents are listed in the tool description.'),
   prompt: z.string().trim().min(1).describe('Clear prompt for the delegated agent, including objective, relevant files, and constraints.'),
   description: z.string().trim().min(1).max(160).optional().describe('Task title shown in the drawer.'),
   isolation: z

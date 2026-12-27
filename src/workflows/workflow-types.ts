@@ -64,6 +64,8 @@ export interface WorkflowRunOptions {
   /** Names usable as an agent's role besides the built-in ones. */
   customAgents?: readonly string[]
   callTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<unknown>
+  /** Host functions available to the script as globals, apart from agent() and callTool(). */
+  helpers?: Readonly<Record<string, (...args: unknown[]) => unknown>>
   concurrency?: number
   tokenBudget?: number | null
   executionTimeoutMs?: number

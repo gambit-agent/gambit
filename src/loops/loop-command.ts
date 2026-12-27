@@ -8,7 +8,7 @@ import { formatInterval, MIN_INTERVAL_MS, splitInterval } from './loop-schedule'
 const DEFAULT_COMMAND_INTERVAL_MS = 10 * 60_000
 
 const USAGE = [
-  'Usage: /loop <interval> <prompt>, for example "/loop 10m look at the build and fix what broke". The prompt can be a command such as /goal.',
+  'Usage: /loop <interval> <prompt>, for example "/loop 10m look at the build and fix what broke". The prompt can be a command such as /review.',
   'With a command in backquotes before the prompt, only the command runs each time. The model starts when its output has changed, so waiting costs nothing.',
   '/loop <prompt> leaves the timing to the model.',
   '/loop stop [number|all] ends loops. They run while Gambit is open, and for 7 days at most.',

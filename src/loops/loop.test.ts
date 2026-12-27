@@ -275,6 +275,7 @@ test("the user's prompt works as if typed, the model's reads no files and change
     await expect(schedule({ prompt })).rejects.toThrow()
   }
   expect(loops.list()).toEqual([])
+  expect(await schedule({ prompt: '/review' })).toContain('Scheduled as task')
   expect(await schedule({ prompt: '/tidy' })).toContain('Every 5m, next at')
   expect(await schedule({ prompt: 'look', check: 'echo hi' })).toContain('woken when that changes:\nhi')
   expect(called).toEqual([['bash', { command: 'echo hi' }]])

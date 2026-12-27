@@ -37,6 +37,10 @@ import { describeTeam } from '../teams/team'
 import { prepareLoopInput } from '../loops/loop-command'
 import type { LoopRun } from '../loops/loop-runner'
 import { prepareTeamInput } from '../teams/team-command'
+import { prepareReviewInput } from '../review/review-command'
+import type { ReviewPlan } from '../review/review-types'
+import { buildVerificationHiddenContext } from '../review/review-report'
+import { verifyFixedReviewIfNeeded } from '../review/review-verification-flow'
 import {
   clearWorkflowMessages,
   findLatestWorkflowScript,
@@ -57,6 +61,7 @@ export interface PreparedRunInput {
   prompt: string
   hiddenContext?: string
   swarm?: boolean
+  review?: ReviewPlan
   sessionRun?: SessionRunTag
   /** Set when the prompt came from a custom slash command. */
   command?: { command: string; arguments: string }
@@ -209,6 +214,13 @@ export async function prepareTurnInput(
 
   if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
   if (routed.name === 'team') return prepareTeamInput(routed.argument, routed.raw)
+  if (routed.name === 'review') {
+    // A user or project command called review keeps working and wins.
+    const customCommands = await loadSlashCommands({ fresh: true }).catch(() => [])
+    if (!customCommands.some((command) => command.id === routed.name)) {
+      return prepareReviewInput(runtime, routed.argument, routed.raw)
+    }
+  }
 
   if (routed.name === 'loop') return prepareLoopInput(runtime, routed.argument, routed.raw)
 
@@ -301,12 +313,13 @@ export async function prepareSteeringInput(
   runtime: Pick<AppRuntime, 'conversationStore' | 'taskRuntime' | 'hookManager'>,
   input: string,
 ): Promise<{ text: string; context?: string }> {
+  const prepared = await expandSteeringInput(runtime, input)
   const { blocked, context: notes } = await runtime.hookManager.announce('UserPromptSubmit', {
-    sessionID: runtime.conversationStore.conversationId, data: { prompt: input },
+    sessionID: runtime.conversationStore.conversationId,
+    data: promptHookData(prepared.text, prepared.context),
   })
   // The model hears that there was something, or it would wonder why it was interrupted.
   if (blocked) return { text: `[A message of the user was held back by a hook: ${blocked}]` }
-  const prepared = await expandSteeringInput(runtime, input)
   return { ...prepared, context: [prepared.context, formatHookContext(notes)].filter(Boolean).join('\n\n') || undefined }
 }
 
@@ -493,8 +506,13 @@ async function pushConversationMessage(
 /** Conversations whose SessionStart hooks have run, by runtime. */
 const startedSessions = new WeakMap<AppRuntime, string>()
 
+/** What a UserPromptSubmit hook is told: the message and any hidden text sent with it. */
+function promptHookData(prompt: string, hiddenContext?: string): Record<string, unknown> {
+  return hiddenContext?.trim() ? { prompt, hidden_context: hiddenContext } : { prompt }
+}
+
 /** Runs the hooks for a new message. Returns what they add to it, and throws when one holds it back. */
-async function runPromptHooks(runtime: AppRuntime, prompt: string, signal?: AbortSignal): Promise<string> {
+async function runPromptHooks(runtime: AppRuntime, prompt: string, hiddenContext: string | undefined, signal?: AbortSignal): Promise<string> {
   const { hookManager, conversationStore } = runtime
   const { conversationId, messages } = conversationStore.getSnapshot()
   const context: string[] = []
@@ -504,7 +522,7 @@ async function runPromptHooks(runtime: AppRuntime, prompt: string, signal?: Abor
     const source = messages.some(({ role }) => role !== 'system') ? 'resume' : lastSession ? 'clear' : 'startup'
     context.push(...(await hookManager.announce('SessionStart', { subject: source, sessionID: conversationId, data: { source }, signal })).context)
   }
-  const outcome = await hookManager.announce('UserPromptSubmit', { sessionID: conversationId, data: { prompt }, signal })
+  const outcome = await hookManager.announce('UserPromptSubmit', { sessionID: conversationId, data: promptHookData(prompt, hiddenContext), signal })
   if (outcome.blocked) {
     const message = `A hook held this message back: ${outcome.blocked}`
     conversationStore.setError(message)
@@ -544,13 +562,13 @@ async function runStopHooks(runtime: AppRuntime, turn: ConversationTurnRecord, s
 export async function runPreparedTurn(
   runtime: AppRuntime,
   input: PreparedRunInput,
-  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm' | 'toolLimit'> & { attachments?: ImageAttachment[] },
+  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm' | 'review' | 'toolLimit'> & { attachments?: ImageAttachment[] },
 ): Promise<ConversationTurnRecord> {
   const { attachments, ...turnOptions } = options
 
   let turn: ConversationTurnRecord | undefined
   try {
-    const hookContext = input.continuation ? '' : await runPromptHooks(runtime, input.prompt, options.signal)
+    const hookContext = input.continuation ? '' : await runPromptHooks(runtime, input.prompt, input.hiddenContext, options.signal)
 
     if (input.hiddenContext?.trim()) {
       // Hidden user-role message (not system): system messages are hoisted into
@@ -581,6 +599,7 @@ export async function runPreparedTurn(
       ...turnOptions,
       userInput: input.prompt,
       swarm: input.swarm,
+      review: input.review,
       toolLimit: input.toolLimit,
     })
     for (let sentBack = 0; !turn.interrupted; sentBack += 1) {
@@ -588,6 +607,19 @@ export async function runPreparedTurn(
       if (!unfinished) break
       await appendRuntimeNotice(runtime.conversationStore, unfinished, { agentReport: 'message', reportTitle: 'Stop hook' })
       turn = await runtime.conversationRunner.runTurn({ ...turnOptions, userInput: unfinished, toolLimit: input.toolLimit })
+    }
+    if (!turn.interrupted && !options.signal?.aborted) {
+      // After `/review fix`, a fresh agent checks each fixed finding once.
+      const verification = await verifyFixedReviewIfNeeded(runtime, turnOptions)
+      if (verification) {
+        await pushConversationMessage(runtime, 'user', buildVerificationHiddenContext(verification), { hidden: true })
+        const reportTurn = await runtime.conversationRunner.runTurn({
+          ...turnOptions,
+          userInput: '',
+          toolLimit: input.toolLimit,
+        })
+        if (!reportTurn.interrupted) turn = reportTurn
+      }
     }
     return turn
   } finally {
