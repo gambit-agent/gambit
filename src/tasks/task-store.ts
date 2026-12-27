@@ -24,7 +24,7 @@ const interruptedTaskSummary = 'Task was interrupted when Gambit exited.'
 const abandonedTaskSummary = 'Task did not start before Gambit exited.'
 
 function isTaskKind(value: unknown): value is TaskRecord['kind'] {
-  return value === 'shell' || value === 'agent' || value === 'workflow'
+  return value === 'shell' || value === 'agent' || value === 'workflow' || value === 'loop'
 }
 
 function isTaskStatus(value: unknown): value is TaskStatus {

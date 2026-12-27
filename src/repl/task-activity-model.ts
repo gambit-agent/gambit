@@ -1,3 +1,4 @@
+import { getLoopState } from '../loops/loop-runner'
 import type { TaskRecord, TaskStatus } from '../tasks/task-types'
 import { theme } from '../ui/theme'
 import type { WorkflowSnapshot } from '../workflows/workflow-display'
@@ -132,12 +133,16 @@ export interface ActivityCounts {
   cancelled: number
 }
 
-/** Count jobs: what an agent started belongs to it, unless that agent is no longer listed. */
+/**
+ * Count jobs: what an agent started belongs to it, unless that agent is no
+ * longer listed. A loop between two runs is not waiting for anything to end.
+ */
 export function countActivity(tasks: readonly TaskRecord[]): ActivityCounts {
   const listed = new Set(tasks.map(({ id }) => id))
   const counts: ActivityCounts = { running: 0, pending: 0, done: 0, failed: 0, cancelled: 0 }
   for (const task of tasks) {
     if (typeof task.metadata?.startedBy === 'string' && listed.has(task.metadata.startedBy)) continue
+    if (task.kind === 'loop' && task.status === 'pending') continue
     switch (task.status) {
       case 'running':
         counts.running += 1
@@ -286,7 +291,8 @@ export function getTaskElapsedMs(task: TaskRecord, now: number): number | null {
 
 export function formatTaskElapsed(task: TaskRecord, now: number): string {
   if (task.status === 'pending') {
-    return 'queued'
+    const loop = getLoopState(task)
+    return loop ? `in ${formatCompactDuration(Date.parse(loop.nextRunAt) - now)}` : 'queued'
   }
   const elapsed = getTaskElapsedMs(task, now)
   return elapsed === null ? '--' : formatCompactDuration(elapsed)

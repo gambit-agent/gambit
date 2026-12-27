@@ -4,8 +4,8 @@ import type { TaskKind, TaskRecord } from '../tasks/task-types'
 interface AgentReportState {
   /** Reports the model has not been shown yet, oldest first. */
   pending: readonly string[]
-  /** Set when the last turn was interrupted or failed: wait for the user. */
-  paused: boolean
+  /** Why the last turn did not finish: wait for the user. */
+  paused: false | 'interrupted' | 'failed'
 }
 
 /**
@@ -36,14 +36,14 @@ export class AgentReports {
     this.store.setState({ pending: [], paused: false })
   }
 
-  pause(): void {
-    this.store.setState((state) => ({ ...state, paused: true }))
+  pause(reason: 'interrupted' | 'failed' = 'interrupted'): void {
+    this.store.setState((state) => ({ ...state, paused: reason }))
   }
 }
 
 const MAX_REPORT_CHARS = 4_000
 
-const JOB_NAMES: Record<TaskKind, string> = { agent: 'agent', shell: 'command', workflow: 'workflow' }
+const JOB_NAMES: Record<TaskKind, string> = { agent: 'agent', shell: 'command', workflow: 'workflow', loop: 'loop' }
 
 /** Name of a job without the kind, which the task title of a command starts with. */
 export function getJobTitle({ title }: Pick<TaskRecord, 'title'>): string {

@@ -19,7 +19,10 @@ export interface HookProcessResult {
   timedOut: boolean
 }
 
-function getCommandLine({ command, args, shell }: CommandHook, projectDirectory: string): [string, string[]] {
+/** What it takes to run a command the way hooks run: without a terminal, a task or a login shell. */
+export type HookProcess = Pick<CommandHook, 'command' | 'args' | 'shell' | 'timeoutMs'>
+
+function getCommandLine({ command, args, shell }: HookProcess, projectDirectory: string): [string, string[]] {
   // Without a shell nobody else fills this in.
   const fill = (text: string) => text.replace(/\$\{(?:GAMBIT|CLAUDE)_PROJECT_DIR\}/g, () => projectDirectory)
   if (args) return [fill(command), args.map(fill)]
@@ -39,7 +42,7 @@ function getEnvironment(projectDirectory: string): NodeJS.ProcessEnv {
 
 /** Runs one hook with `input` as JSON on its standard input. Throws when it cannot be started. */
 export async function runHookProcess(
-  hook: CommandHook,
+  hook: HookProcess,
   input: unknown,
   { cwd, projectDirectory, signal }: { cwd: string; projectDirectory: string; signal?: AbortSignal },
 ): Promise<HookProcessResult> {

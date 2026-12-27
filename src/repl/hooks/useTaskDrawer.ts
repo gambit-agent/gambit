@@ -47,8 +47,8 @@ export function useTaskDrawer({
   }, [conversation.conversationId, close])
 
   const visible = isOpen || zoomId !== null
-  // A goal goes on while its agents do, also between turns. A server left running is not work on it.
-  const agentsRunning = getRunningTasks(sessionTasks, conversation.conversationId).some(({ kind }) => kind !== 'shell')
+  // A goal goes on while its agents do, also between turns. A server or loop left running is not work on it.
+  const agentsRunning = getRunningTasks(sessionTasks, conversation.conversationId).some(({ kind }) => kind !== 'shell' && kind !== 'loop')
   const runs = useMemo(
     () => visible ? getSessionRuns(conversation.messages, conversation.status === 'running' || agentsRunning) : [],
     [agentsRunning, visible, conversation.messages, conversation.status],

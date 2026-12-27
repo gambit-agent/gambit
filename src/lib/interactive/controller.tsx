@@ -37,6 +37,8 @@ type SubmitOptions = {
   attachments: ImageAttachment[]
   /** Continue the conversation without a new user message. */
   continuation?: boolean
+  /** Run this loop, whose time has come. */
+  dueLoop?: string
 }
 
 export interface QueuedPrompt {
@@ -139,7 +141,7 @@ export interface UseInteractiveControllerResult {
    * Run a turn that nobody typed anything for. It can be interrupted like any
    * other. Resolves to false when a run is already active.
    */
-  continueConversation: () => Promise<boolean>
+  continueConversation: (dueLoop?: string) => Promise<boolean>
   /** Synchronous run indicator (flips in `startRun`, before store snapshots update). */
   isRunActive: () => boolean
 }
@@ -368,12 +370,12 @@ export function useInteractiveController({
     ],
   )
 
-  const continueConversation = useCallback(async (): Promise<boolean> => {
+  const continueConversation = useCallback(async (dueLoop?: string): Promise<boolean> => {
     const session = sessionRef.current
     if (isRunning || session.isRunActive) return false
     const signal = session.startRun()
     try {
-      await performSubmit('', { signal, attachments: [], continuation: true })
+      await performSubmit('', { signal, attachments: [], ...(dueLoop ? { dueLoop } : { continuation: true }) })
     } finally {
       session.clearRun()
     }
