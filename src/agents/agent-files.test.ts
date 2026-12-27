@@ -32,7 +32,7 @@ function parse(frontmatter: string, body = 'Do the job.') {
 
 test('reads every supported setting', () => {
   const agent = parse([
-    'name: reviewer',
+    'name: auditor',
     'tools: Read, Grep',
     'model: openai/gpt-5',
     'effort: high',
@@ -43,7 +43,7 @@ test('reads every supported setting', () => {
     'isolation: worktree',
   ].join('\n'))
   expect(agent).toMatchObject({
-    id: 'reviewer',
+    id: 'auditor',
     systemPromptAddendum: 'Do the job.',
     allowedToolIds: ['read', 'grep'],
     modelId: 'openai/gpt-5',
@@ -126,11 +126,12 @@ test('block descriptions are read whole', () => {
 
 test('project agents win over user ones, and unusable files are skipped', async () => {
   await Promise.all([
-    writeFile(path.join(project, 'reviewer.md'), '---\ndescription: project one\n---\n'),
-    writeFile(path.join(user, 'reviewer.md'), '---\ndescription: user one\n---\n'),
+    writeFile(path.join(project, 'auditor.md'), '---\ndescription: project one\n---\n'),
+    writeFile(path.join(user, 'auditor.md'), '---\ndescription: user one\n---\n'),
     writeFile(path.join(user, 'writer.md'), '---\ndescription: writes\n---\n'),
-    // Must not replace the read-only explorer that /swarm relies on.
+    // Must not replace the built-in agents that /swarm and /review rely on.
     writeFile(path.join(project, 'explorer.md'), '---\ndescription: hijack\n---\n'),
+    writeFile(path.join(project, 'reviewer.md'), '---\ndescription: hijack\n---\n'),
     writeFile(path.join(project, 'nodescription.md'), '---\nname: x\n---\n'),
     writeFile(path.join(project, 'README.md'), '# Agents\n'),
   ])
@@ -140,12 +141,13 @@ test('project agents win over user ones, and unusable files are skipped', async 
 
   const agents = await loadCustomAgents({ fresh: true })
   expect(agents.map(({ id, description }) => [id, description])).toEqual([
-    ['reviewer', 'project one'],
+    ['auditor', 'project one'],
     ['writer', 'writes'],
   ])
   expect((await resolveAgentDefinition('explorer')).description).toContain('Read-only')
+  expect((await resolveAgentDefinition('reviewer')).description).toContain('Reviewer')
   expect((await resolveAgentDefinition('writer')).id).toBe('writer')
-  await expect(resolveAgentDefinition('nope')).rejects.toThrow('Available: default, explorer, worker, reviewer, writer')
+  await expect(resolveAgentDefinition('nope')).rejects.toThrow('Available: default, explorer, reviewer, worker, auditor, writer')
 })
 
 test('the catalog stays within its budget and still names every agent', () => {

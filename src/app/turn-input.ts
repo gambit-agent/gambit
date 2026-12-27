@@ -35,6 +35,10 @@ import { routeInput } from '../repl/input-router'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { describeTeam } from '../teams/team'
 import { prepareTeamInput } from '../teams/team-command'
+import { prepareReviewInput } from '../review/review-command'
+import type { ReviewPlan } from '../review/review-types'
+import { buildVerificationHiddenContext } from '../review/review-report'
+import { verifyFixedReviewIfNeeded } from '../review/review-verification-flow'
 import {
   clearWorkflowMessages,
   findLatestWorkflowScript,
@@ -55,6 +59,7 @@ export interface PreparedRunInput {
   prompt: string
   hiddenContext?: string
   swarm?: boolean
+  review?: ReviewPlan
   sessionRun?: SessionRunTag
   /** Set when the prompt came from a custom slash command. */
   command?: { command: string; arguments: string }
@@ -205,6 +210,13 @@ export async function prepareTurnInput(
 
   if (routed.name === 'swarm') return prepareSwarmInput(routed.argument)
   if (routed.name === 'team') return prepareTeamInput(routed.argument, routed.raw)
+  if (routed.name === 'review') {
+    // A user or project command called review keeps working and wins.
+    const customCommands = await loadSlashCommands({ fresh: true }).catch(() => [])
+    if (!customCommands.some((command) => command.id === routed.name)) {
+      return prepareReviewInput(runtime, routed.argument, routed.raw)
+    }
+  }
 
   if (routed.name === 'workflow') {
     return prepareWorkflowInput(runtime, routed.argument)
@@ -532,7 +544,7 @@ async function runStopHooks(runtime: AppRuntime, turn: ConversationTurnRecord, s
 export async function runPreparedTurn(
   runtime: AppRuntime,
   input: PreparedRunInput,
-  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm' | 'toolLimit'> & { attachments?: ImageAttachment[] },
+  options: Omit<RunConversationTurnOptions, 'userInput' | 'swarm' | 'review' | 'toolLimit'> & { attachments?: ImageAttachment[] },
 ): Promise<ConversationTurnRecord> {
   const { attachments, ...turnOptions } = options
 
@@ -568,6 +580,7 @@ export async function runPreparedTurn(
       ...turnOptions,
       userInput: input.prompt,
       swarm: input.swarm,
+      review: input.review,
       toolLimit: input.toolLimit,
     })
     for (let sentBack = 0; !turn.interrupted; sentBack += 1) {
@@ -575,6 +588,19 @@ export async function runPreparedTurn(
       if (!unfinished) break
       await appendRuntimeNotice(runtime.conversationStore, unfinished, { agentReport: 'message', reportTitle: 'Stop hook' })
       turn = await runtime.conversationRunner.runTurn({ ...turnOptions, userInput: unfinished, toolLimit: input.toolLimit })
+    }
+    if (!turn.interrupted && !options.signal?.aborted) {
+      // After `/review fix`, a fresh agent checks each fixed finding once.
+      const verification = await verifyFixedReviewIfNeeded(runtime, turnOptions)
+      if (verification) {
+        await pushConversationMessage(runtime, 'user', buildVerificationHiddenContext(verification), { hidden: true })
+        const reportTurn = await runtime.conversationRunner.runTurn({
+          ...turnOptions,
+          userInput: '',
+          toolLimit: input.toolLimit,
+        })
+        if (!reportTurn.interrupted) turn = reportTurn
+      }
     }
     return turn
   } finally {

@@ -2,7 +2,7 @@ import type { ReasoningEffort } from '../lib/model'
 import type { AgentToolId } from './agent-tool-policy'
 import type { AgentWorktree } from './agent-worktree'
 
-export const BUILT_IN_AGENT_NAMES = ['default', 'explorer', 'worker'] as const
+export const BUILT_IN_AGENT_NAMES = ['default', 'explorer', 'worker', 'reviewer'] as const
 
 export type BuiltInAgentName = (typeof BUILT_IN_AGENT_NAMES)[number]
 

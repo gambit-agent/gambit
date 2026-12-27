@@ -177,6 +177,7 @@ flowchart TD
     TEAM["startTeam / teamTasks / messageTeam<br/>(/team asks for one)"]
     MSG["sendMessage"]
     SWARM["/swarm<br/>3 explorers + coordinator"]
+    REVIEW["/review<br/>hidden review tool"]
     GOAL["/goal<br/>autonomous run"]
   end
 
@@ -188,6 +189,7 @@ flowchart TD
   TR --> ATR
   TR --> RT["TaskRuntime<br/>tasks.jsonl + events"]
   SWARM --> RA
+  REVIEW --> ATR
   GOAL --> CR["ConversationRunner"]
 
   ATR["AgentTaskRunner"] --> AR["AgentRunner<br/>own tool map per child"]
@@ -210,6 +212,14 @@ flowchart TD
   run transcript through `src/repl/agent-transcript.ts` and lets the user write
   to the agent (`AgentMessageInput` → `AgentTaskRunner.message` with
   `fromUser: true`).
+- `/review` prepares its git target and rules in `src/review/review-command.ts`
+  and `review-git.ts`, then the conversation executes the hidden `review` tool
+  through the same pipeline and workflow engine (`runWorkflowInContext`) before
+  its model turn. Findings are persisted as the `review` tool message; a
+  message during the run detaches it and the result is reported later. After a
+  `fix` turn, `review-verification-flow.ts` runs the hidden `reviewVerify` tool
+  once. See
+  [`agent-orchestration.md#reviewing-changes`](agent-orchestration.md#reviewing-changes).
 - Child agents start from `agentToolIds` (`src/agents/agent-tool-policy.ts`),
   narrowed by role (built-in `explorer` is read-only) and by a custom agent
   file, then intersected with the caller's visible tool ids

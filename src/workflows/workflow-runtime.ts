@@ -201,6 +201,7 @@ export async function runWorkflow<T = unknown>(
     args: options.args,
     cwd: options.cwd ?? process.cwd(),
     budget,
+    helpers: options.helpers,
   })
 
   const wrapped = `(async () => {\n${body}\n})()`
@@ -243,6 +244,7 @@ function createWorkflowContext(options: {
     spent: () => number
     remaining: () => number
   }>
+  helpers?: Readonly<Record<string, (...args: unknown[]) => unknown>>
 }): vm.Context {
   const sandbox = Object.create(null) as Record<string, unknown>
   Object.assign(sandbox, {
@@ -268,6 +270,9 @@ function createWorkflowContext(options: {
       error: safeCallable((message: unknown) => options.log(`[error] ${String(message)}`)),
     }),
     __workflowArgsJson: options.args === undefined ? undefined : JSON.stringify(options.args),
+    ...Object.fromEntries(
+      Object.entries(options.helpers ?? {}).map(([name, helper]) => [name, safeCallable(helperThroughJson(helper))]),
+    ),
     Date: undefined,
     Function: undefined,
     eval: undefined,
@@ -287,6 +292,14 @@ function createWorkflowContext(options: {
     { filename: 'workflow-sandbox-prelude.js' },
   ).runInContext(context, { timeout: DEFAULT_WORKFLOW_EXECUTION_TIMEOUT_MS })
   return context
+}
+
+function helperThroughJson(helper: (...args: unknown[]) => unknown): (...args: unknown[]) => unknown {
+  return (...args: unknown[]) => {
+    const plain = JSON.parse(JSON.stringify(args)) as unknown[]
+    const result = helper(...plain)
+    return result === undefined ? undefined : JSON.parse(JSON.stringify(result))
+  }
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: sandbox proxy wraps arbitrary workflow globals; rest params stay untyped by design.

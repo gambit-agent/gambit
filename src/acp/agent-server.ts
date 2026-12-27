@@ -463,12 +463,15 @@ export class GambitAcpAgent {
 
   private async getAvailableCommands(): Promise<AvailableCommand[]> {
     const customCommands = await loadSlashCommands().catch(() => [])
+    const customNames = new Set(customCommands.map((command) => command.id))
     const commands: AvailableCommand[] = [
-      ...builtInSlashCommands.map((command) => ({
-        name: command.name,
-        description: command.description,
-        ...(command.argumentHint ? { input: { hint: command.argumentHint } } : {}),
-      })),
+      ...builtInSlashCommands
+        .filter((command) => !customNames.has(command.name))
+        .map((command) => ({
+          name: command.name,
+          description: command.description,
+          ...(command.argumentHint ? { input: { hint: command.argumentHint } } : {}),
+        })),
       ...customCommands.map((command) => ({
         name: command.id,
         description: command.description ?? `Run ${command.relativePath}.`,

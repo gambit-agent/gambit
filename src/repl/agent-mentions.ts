@@ -30,7 +30,11 @@ export interface MentionMatch {
 type MentionableAgent = Pick<AgentDefinition, 'id' | 'description'>
 
 /** `default` is left out: it is what the model uses when nobody is named. */
-const builtInAgents: readonly MentionableAgent[] = [DEFAULT_AGENT_DEFINITIONS.explorer, DEFAULT_AGENT_DEFINITIONS.worker]
+const builtInAgents: readonly MentionableAgent[] = [
+  DEFAULT_AGENT_DEFINITIONS.explorer,
+  DEFAULT_AGENT_DEFINITIONS.worker,
+  DEFAULT_AGENT_DEFINITIONS.reviewer,
+]
 
 /** Agents mentioned in a message, in order. `taken` holds names that mean something else here. */
 export function findAgentMentions<T extends Pick<AgentDefinition, 'id'>>(

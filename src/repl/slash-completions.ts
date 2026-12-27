@@ -48,6 +48,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'memory', argumentHint: '[forget <name>]', description: 'Show saved memories, or forget one.' },
   { name: 'reset', description: 'Start a fresh conversation.' },
   { name: 'mcp', description: 'Open MCP server management.' },
+  { name: 'review', argumentHint: '[fix] [deep] [all] [target]', description: 'Review a change with independent agents, prove findings, check them, then report or fix.' },
   { name: 'team', argumentHint: '<goal>', description: 'Work on a goal with several agents that share tasks and write to each other.' },
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'agents', description: 'List the agents available for delegation, with their limits.' },
@@ -151,10 +152,13 @@ export function getSlashCompletionMatchesFromCatalog(
   skills: readonly SkillDefinition[],
   maxResults: number = defaultMaxResults,
 ): SlashCompletionMatch[] {
+  const customNames = new Set(commands.map((command) => command.id))
   const items = mode === 'skill'
     ? skills.map(skillToCompletion)
     : [
-        ...builtInSlashCommands.map(builtInToCompletion),
+        ...builtInSlashCommands
+          .filter((command) => !customNames.has(command.name))
+          .map(builtInToCompletion),
         ...commands.map(commandToCompletion),
         ...skills.map(skillToSlashCommandCompletion),
       ]

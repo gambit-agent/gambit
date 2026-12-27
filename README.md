@@ -145,7 +145,7 @@ Inside the REPL, built-in slash commands drive the shell itself; `/help` lists e
 - `/goal <goal>` — set and run a Codex-style autonomous conversation goal
 - `/reset` — clear the current session state
 
-Slash commands (`/name [args]`) are loaded from markdown files in `~/.gambit/commands/` (user scope) and `./.gambit/commands/` (project scope); subdirectories become namespaces such as `/git/commit`. They support frontmatter for `description`, `argument-hint`, `allowed-tools`, `model`, and `disable-model-invocation`. Built-ins include `/help`, `/model`, `/connect`, `/resume`, `/clear`, `/reset`, `/compact`, `/context`, `/cost`, `/diff`, `/memory`, `/permissions`, `/hooks`, `/agents`, `/mcp`, `/team <goal>`, `/goal <goal>`, `/swarm <issue>`, `/workflow <task>`, `/skill <name>`, `/sidebar`, `/themes`, `/fork`, `/tree`, and `/redo`; `/goal <goal>` starts a Codex-style autonomous run immediately, `/goal set <goal>` stores without running, `/goal run` resumes the stored goal, and `/goal clear` removes it. `/workflow <task>` asks Gambit to create and run a dynamic multi-agent workflow for the task. `/workflow edit <change>` revises and reruns the most recent workflow script, `/workflow clear` removes completed workflow result messages from the conversation, and `/workflow stop` shows the abort shortcut. Active workflows run inside the current generation; press `Ctrl+C` to stop the active workflow/model run.
+Slash commands (`/name [args]`) are loaded from markdown files in `~/.gambit/commands/` (user scope) and `./.gambit/commands/` (project scope); subdirectories become namespaces such as `/git/commit`. They support frontmatter for `description`, `argument-hint`, `allowed-tools`, `model`, and `disable-model-invocation`. Built-ins include `/help`, `/model`, `/connect`, `/resume`, `/clear`, `/reset`, `/compact`, `/context`, `/cost`, `/diff`, `/memory`, `/permissions`, `/hooks`, `/agents`, `/mcp`, `/team <goal>`, `/goal <goal>`, `/swarm <issue>`, `/review [fix] [deep] [all] [target]`, `/workflow <task>`, `/skill <name>`, `/sidebar`, `/themes`, `/fork`, `/tree`, and `/redo`; `/goal <goal>` starts a Codex-style autonomous run immediately, `/goal set <goal>` stores without running, `/goal run` resumes the stored goal, and `/goal clear` removes it. `/review` reviews the branch commits not in the default branch plus uncommitted changes (on the default branch: unpushed commits plus uncommitted), or a chosen `uncommitted`, ref, range, commit or path; `/review fix` fixes confirmed important findings and checks each fix once. `/workflow <task>` asks Gambit to create and run a dynamic multi-agent workflow for the task. `/workflow edit <change>` revises and reruns the most recent workflow script, `/workflow clear` removes completed workflow result messages from the conversation, and `/workflow stop` shows the abort shortcut. Active workflows run inside the current generation; press `Ctrl+C` to stop the active workflow/model run.
 
 A command's `allowed-tools` limits the turn it starts to those tools, including anything it delegates. Gambit and Claude Code tool names both work, and `Bash(git add:*)` allows one command starting with `git add`, without pipes, redirects or chaining.
 
@@ -227,7 +227,20 @@ Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **
 
 ### Swarms and programmatic tool calls
 
-Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks, select a session row, and press **Enter** to open its full transcript. The Activity list includes goal runs, swarm runs, and every agent in the current session; reopening it from a zoomed view adds Main at the top, so **Ctrl+B** switches to another target and **Esc** returns to Main without interrupting anything.
+Run `/swarm fix the race in @src/tasks/task-runtime.ts` in the terminal or pass the same command to `gambit -p`. After delegation is approved, three read-only explorers trace behavior, assess changes, and plan verification. The main agent receives the reports and continues the requested work. This uses additional model calls. Press **Ctrl+B** to monitor or cancel tasks, select a session row, and press **Enter** to open its full transcript. The Activity list includes goal runs, swarm runs, review runs, and every agent in the current session; reopening it from a zoomed view adds Main at the top, so **Ctrl+B** switches to another target and **Esc** returns to Main without interrupting anything.
+
+### Reviewing changes
+
+Run `/review` to have agents with fresh eyes check a change before it goes in. They do not see what the author said about it, so "all tests pass" and a summary cannot colour what they look for.
+
+- `/review` reviews everything not in the default branch yet: the commits of this branch and the uncommitted changes, new files included. On the default branch itself it reviews the commits not pushed yet and the uncommitted changes.
+- `/review uncommitted` limits it to what is not committed. `/review main` reviews the commits of this branch not in that ref, `/review <commit>` one commit, `/review abc123..HEAD` a range, and `/review src/teams` a path. When a word could be both a ref and a path, the report says how it was understood.
+- `/review all` also shows minor and existing findings; `/review deep` uses five reviewers that look further. `/review fix [target]` reviews and then has the conversation fix the confirmed important findings, and another fresh agent checks each one once. Without `fix` it only reports: one line per problem with file and line, for whom and when, and the proof in one line, most serious first, and nothing is changed.
+- `/review help` explains this. Outside a git repository, for an unknown ref, or with nothing to review, it says so without asking a model.
+
+Reviewers look for bugs and regressions, parts of the task that are missing or done differently, tests that would also pass without the change or test unused code, security problems, docs that no longer fit, and project rules from `AGENTS.md` and `REVIEW.md`. Both are read from the default branch, not from the change under review, so a change cannot weaken its own review; if `REVIEW.md` is part of the change, the report says so. Findings are important (the change adds the problem or makes it worse), minor (real, but harms little or breaks a project rule) or existing (there before the change). Only important findings and security problems are listed by default; minor and existing ones are counted: ask to see them, or start with `/review all`. Every finding needs file, a line when there is one, what goes wrong, for whom and when, and proof: a command with its output or the exact code path. A small change gets one `reviewer`; a larger one gets three at once with different focuses, and `deep` gets five. The same problem found by two reviewers becomes one finding, also when the check notices it, at most 20 are shown and the rest counted. Checkers work in parallel, about five findings each, with findings about the same file together; they try to refute each finding: confirmed and undecided findings are reported (undecided marked), refuted ones are dropped and counted. The structured result is kept in the transcript as the `review` tool message. A later normal `/review` names what was already shown and is still there in one line each, instead of reporting it again.
+
+Reviewers can read and run commands but have no file-editing tools; they keep temporary files outside the repository. Their working tree is compared before and after the review, and files that changed meanwhile are named in the result without guessing who changed them. Lock files, generated code and binary files are left out and named; a change over about 8,000 changed lines is not reviewed in part: the largest files are named and a smaller target suggested. Large changes are named by the command that shows the diff and the files in it, not pasted into the prompt. The whole review runs before the conversation's turn, on the workflow engine, so it asks permission once to start in gated modes, works in Plan mode (which blocks `/review fix`), can be cancelled, and shows progress in Activity. If you write while a review runs, it goes on in the background, your message is answered, and the result arrives as a report. Any git failure, timeout or cut-off output is shown as an error, never as "nothing to review". If a reviewer fails, part of an answer cannot be read, or the review is interrupted, every usable finding is kept, the number unreadable is shown, and the result says the review is incomplete; "no problems found" is only allowed when it ran to the end. A user or project slash command named `review` wins over the built-in one. In Git Bash on Windows, a prompt rewritten to the Git install path (for example `C:/Program Files/Git/review`) is turned back into the slash command when it names a command that exists.
 
 ### Agent teams
 
@@ -393,7 +406,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 - `activateSkill` — load an Agent Skill's full instructions on demand. Only registered when at least one skill is installed.
 - `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` — inspect and control background shell/agent tasks.
 - `writeMemory` / `deleteMemory` — remember or forget something across sessions. See [Memory](#memory).
-- `spawnAgent` — delegate to a local subagent (`default`, `explorer`, `worker`, or a [custom agent](#custom-agents)).
+- `spawnAgent` — delegate to a local subagent (`default`, `explorer`, `reviewer`, `worker`, or a [custom agent](#custom-agents)).
 - `runAgents` — launch and collect a batch, or return task IDs for background work.
 - `sendMessage` — steer a working agent, or have a finished one continue.
 - `startTeam`, `teamTasks`, `messageTeam` — run an [agent team](#agent-teams) that shares a task list and messages.
@@ -425,12 +438,12 @@ See [Using MCP with Gambit](docs/mcp.md) for config schema, protocol coverage, t
 
 A custom agent is a markdown file: the frontmatter sets its limits and the body is its instructions. The model delegates to it by name through `spawnAgent`, `runAgents` or a workflow when a task matches its description, or when you ask for it. `/agents` lists what was found, with each agent's limits.
 
-Type `@` and a name anywhere in a message to choose the agent yourself, for example `have @reviewer check the parser`. The built-in `@explorer` and `@worker` work too. Gambit still writes the agent's prompt from your message, and continues an earlier run when you follow up on it. A file or prompt template with the same name takes precedence; `@agent-reviewer` always means the agent.
+Type `@` and a name anywhere in a message to choose the agent yourself, for example `have @reviewer check the parser`. The built-in `@explorer`, `@worker` and `@reviewer` work too. Gambit still writes the agent's prompt from your message, and continues an earlier run when you follow up on it. A file or prompt template with the same name takes precedence; `@agent-reviewer` always means the agent.
 
 ```markdown
 ---
-name: reviewer
-description: Reviews a diff for bugs. Use after finishing a change.
+name: auditor
+description: Audits a diff for bugs. Use after finishing a change.
 tools: Read, Grep, Bash(git diff:*)
 model: openai/gpt-5
 effort: high
@@ -439,7 +452,7 @@ maxTurns: 20
 Read the diff first. Report only problems you can point to in the code.
 ```
 
-Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.gambit/agents/` and `~/.claude/agents/`. The first file with a given name wins. `default`, `explorer` and `worker` are built in and cannot be replaced.
+Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.gambit/agents/` and `~/.claude/agents/`. The first file with a given name wins. `default`, `explorer`, `reviewer` and `worker` are built in and cannot be replaced.
 
 | Field | Meaning |
 |---|---|
@@ -455,7 +468,7 @@ Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.ga
 
 ### Run a conversation as an agent
 
-`gambit --agent reviewer` runs the whole conversation as that agent, with its instructions, tools, model, effort, skills and turn limit. The footer shows its name. It works with `-p`, `-c` and `-r`, and with the built-in agents: `gambit --agent explorer` cannot change files or run commands.
+`gambit --agent auditor` runs the whole conversation as that agent, with its instructions, tools, model, effort, skills and turn limit. The footer shows its name. It works with `-p`, `-c` and `-r`, and with the built-in agents: `gambit --agent explorer` cannot change files or run commands, and `gambit --agent reviewer` can read and run commands but cannot edit files.
 
 - Its limits also apply to agents it starts. Commands you type yourself with `!` are not limited.
 - An agent without a `tools` list gets every tool, including MCP ones. One with a list gets MCP tools only if the list names them, such as `mcp__github`.
@@ -671,6 +684,7 @@ src/
 ├── plans/          # Plan mode storage and utilities
 ├── questions/      # AskUserQuestion engine
 ├── repl/           # Interactive REPL and input routing
+├── review/         # /review: git targets, reviewer prompts, check pipeline
 ├── session/        # Session transcripts and model selection
 ├── tasks/          # Background task runtime (shell + agent)
 ├── teams/          # Agent teams: shared tasks, messages, runner

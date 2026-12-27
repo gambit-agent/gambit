@@ -1,4 +1,5 @@
 import { parseAmount } from '../lib/usage-types'
+import { fixGitBashPrompt, type GitBashPromptContext } from './git-bash'
 
 export type LaunchMode = 'new' | 'continue' | 'resume-id' | 'resume-picker'
 export type OutputFormat = 'text' | 'json' | 'stream-json'
@@ -69,7 +70,7 @@ function readRequiredValue(argv: string[], index: number): { value: string | und
  * `LaunchOptions` object. Supports both interactive session flags and headless
  * scripting flags.
  */
-export function parseLaunchOptions(argv: string[]): LaunchOptions {
+export function parseLaunchOptions(argv: string[], gitBash: GitBashPromptContext = {}): LaunchOptions {
   let mode: LaunchMode = 'new'
   let conversationId: string | undefined
   let query: string | undefined
@@ -127,7 +128,7 @@ export function parseLaunchOptions(argv: string[]): LaunchOptions {
       const next = readRequiredValue(argv, index)
       if (next.value === undefined) continue
       index += next.consumed
-      prompt = next.value
+      prompt = fixGitBashPrompt(next.value, gitBash)
       continue
     }
 
