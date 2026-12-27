@@ -26,8 +26,6 @@ export async function verifyFixedReviewIfNeeded(
   runtime: AppRuntime,
   options: VerifyFixOptions,
 ): Promise<ReviewVerification | null> {
-  // A review that has just finished in the background has not been answered yet.
-  if (runtime.agentReports.getSnapshot().pending.length > 0) return null
   const messages = runtime.conversationStore.getSnapshot().messages
   const verified = new Set<string>()
   for (const message of messages) {
@@ -51,6 +49,8 @@ export async function verifyFixedReviewIfNeeded(
     break
   }
   if (!candidate || !reviewResult) return null
+  // A review that has just finished in the background has not been answered yet.
+  if (runtime.agentReports.getSnapshot().pending.length > 0) return null
 
   const findings = findingsToFix(reviewResult).map((finding, index) => ({
     id: `V${index + 1}`,
