@@ -1,0 +1,178 @@
+name: Release (Blood)
+
+# Builds the Blood version of Gambit with the names `install`, `install.ps1` and `gambit update`
+# look for. Run by hand it publishes a release. A version with a dash, such as 0.27.0-blood.1,
+# becomes a pre-release: nobody gets it who does not ask for that version. One without a dash
+# becomes the latest release, which also moves everyone on the TypeScript version to it.
+on:
+  push:
+    branches: [blood/rewrite]
+    paths: ['blood/**', 'package.lock', 'workspace.blood', '.github/workflows/release-blood.yml']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, such as 0.27.0-blood.1 for a pre-release or 0.27.0'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-blood-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+env:
+  BLOOD_VERSION: 0.0.25
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linked statically, so one program runs on every Linux, old or new, glibc or musl.
+          - name: linux-x64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl=linux-x64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl=linux-arm64
+          # Blood has no compiler for Intel Macs, but builds for them on the others.
+          - name: darwin
+            os: macos-15
+            targets: macos-arm64=darwin-arm64 macos-x64=darwin-x64
+          - name: windows-x64
+            os: windows-latest
+            targets: windows-x64=windows-x64.exe
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q
+            sudo apt-get install -yq clang musl-dev
+          fi
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install-blood.ps1"
+          & "$env:RUNNER_TEMP/install-blood.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Write the version
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            echo "The version must look like 1.2.3 or 1.2.3-blood.1, got $VERSION" >&2
+            exit 1
+          fi
+          sed "s/^pub const VERSION: str = .*/pub const VERSION: str = \"$VERSION\"/" blood/launch/version.blood > version.tmp
+          mv version.tmp blood/launch/version.blood
+          grep -F "\"$VERSION\"" blood/launch/version.blood
+
+      - name: Check and test
+        shell: bash
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p dist
+          for pair in ${{ matrix.targets }}; do
+            blood build gambit.app.main --release --target "${pair%%=*}" -o "dist/gambit-${pair#*=}"
+          done
+          ls -la dist
+
+      - name: Try the program
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) program="dist/gambit-${{ matrix.name }}" ;;
+            macOS) program=dist/gambit-darwin-arm64 ;;
+            Windows) program=dist/gambit-windows-x64.exe ;;
+          esac
+          "$program" --version
+          wanted="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' blood/launch/version.blood)"
+          [ "$("$program" --version | tr -d '\r')" = "gambit $wanted" ]
+          "$program" update --help > /dev/null
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gambit-${{ matrix.name }}
+          path: dist/gambit-*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Release
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Collect the programs
+        run: |
+          mkdir -p dist
+          find artifacts -type f -name 'gambit-*' -exec cp {} dist/ \;
+          # The static programs are what Alpine and others need as well.
+          cp dist/gambit-linux-x64 dist/gambit-linux-x64-musl
+          cp dist/gambit-linux-arm64 dist/gambit-linux-arm64-musl
+          for name in linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl darwin-x64 darwin-arm64 windows-x64.exe; do
+            [ -f "dist/gambit-$name" ] || { echo "gambit-$name is missing" >&2; exit 1; }
+          done
+
+      - name: Describe and pack them
+        run: |
+          (cd dist && sha256sum gambit-*) | jq -R -s --arg version "$VERSION" '
+            { version: $version,
+              platforms: (split("\n") | map(select(length > 0) | split("  "))
+                | map({ key: (.[1] | ltrimstr("gambit-") | rtrimstr(".exe")), value: { checksum: .[0] } }) | from_entries) }' > manifest.json
+          cat manifest.json
+          bun install --frozen-lockfile
+          bun scripts/pack-release.ts dist
+          mv manifest.json dist/
+          (cd dist && sha256sum gambit-* manifest.json > SHA256SUMS)
+
+      - name: Publish
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(inputs.version, '-') }}
+          make_latest: ${{ contains(inputs.version, '-') && 'false' || 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/gambit-*
+            dist/manifest.json
+            dist/SHA256SUMS

@@ -477,3 +477,20 @@ Where the notes above disagree with it, it is right.
   sent meanwhile was answered at once, and the report followed.
 - After these four parts 239 tests pass; `blood check` and `blood lint` are clean. Not run on Linux
   or macOS.
+
+### One program, updates and releases (2026-12-27)
+
+- `gambit` is one program, `gambit.app.main`: without a prompt it opens the terminal UI.
+- **New package:** `gambit.update`. A broken download goes on where it stopped, the checksum of the
+  manifest is checked, and a running program is moved aside. Asked for the latest release it never
+  installs an older version: there is no Blood release yet, and `latest` is the TypeScript version.
+- `release-blood.yml` builds with the names the installers and both updaters look for. A version with
+  a dash becomes a pre-release, which nobody gets who does not name it; one without becomes `latest`
+  and moves everyone over. The Linux programs are static, so they also run on Alpine and old systems.
+  Programs for Macs need macOS 15, the ones of the TypeScript version ran on older ones.
+- The installers: the Bash one never worked with the Bash of macOS, the PowerShell one not while
+  Gambit was open, and both started again from nothing when a connection went dead.
+- **Checked:** both installers against GitHub and against a server that hangs up twice; from this
+  version to 0.25.0 and from 0.25.0 to this one through a mock release, on Windows; the static
+  program on Linux. All 244 tests pass on Windows and, for the first time, on Linux. Not run: the
+  workflow, and anything on a Mac.

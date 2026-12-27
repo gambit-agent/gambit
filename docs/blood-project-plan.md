@@ -39,6 +39,8 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
+| `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
+| `gambit.update` | `gambit update` | `http`, `cli` derive |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI, in the design of the TypeScript version | `tui`, `fuzzy`, `diff`, `git` |
 
@@ -111,7 +113,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`. Partly: a slash command file named `review` cannot replace it yet, because those are missing
 - [ ] ACP server (`jsonrpc`), trajectory export
-- [ ] One `gambit` program, installers, `gambit update`, release workflow
+- [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow has not run yet, there is no release, and the subcommands `install`, `acp` and others are missing
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order
@@ -164,8 +166,7 @@ Done means it works and is tested. Partly says what is missing.
 ```sh
 blood test
 blood check && blood lint
-blood build gambit.cli.main -o out/gambit
-blood build gambit.tui.main -o out/gambit-tui
+blood build gambit.app.main -o out/gambit
 ```
 
 Commands on one store cancel each other. To run several at once, give each its own: `blood --db DIR ...`.

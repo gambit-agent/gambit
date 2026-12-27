@@ -1,0 +1,116 @@
+/// Downloads that survive connections that go dead halfway, which happens with GitHub now and then.
+namespace gambit.update
+
+const ATTEMPTS: u64 = 6
+const MAX_REDIRECTS: u64 = 5
+const MAX_BYTES: u64 = 500_000_000
+
+/// Why an update did not happen, in words for the user.
+@derive(std.Eq, std.Show)
+pub struct UpdateError {
+    pub message: str,
+}
+
+/// How a server is spoken to. Tests use one of their own, without encryption.
+@derive(std.Eq, std.Show, Copy)
+pub struct Transport {
+    pub is_local: bool = false,
+    /// Silence after which a connection counts as dead.
+    pub idle_ms: u64 = 10_000,
+}
+
+/// How one connection ended.
+enum Fetched {
+    Done,
+    Missing,
+    /// It is worth trying again. What went wrong.
+    Broken { why: str },
+    /// It would be the same again.
+    Refused { why: str },
+}
+
+/// Fetches what is still missing of `url` into `got`.
+fn fetch_rest(url: str, transport: Transport, mut got: Vec<u8>, seen: |u64, u64| -> ()) -> Fetched needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let place = url.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 20_000, idle_ms: transport.idle_ms, total_ms: 3_600_000 }
+        let request = http.ClientRequest.get(place).with_timeout(timeout).with_max_response_bytes(MAX_BYTES)
+        request = request.with_header("User-Agent", "gambit") catch { error => return .Refused("the request could not be made: ${std.text.show(error)}") }
+        if !got.is_empty() {
+            request = request.with_header("Range", "bytes=${got.len()}-") catch { error => return .Refused("the request could not be made: ${std.text.show(error)}") }
+        }
+        let config = http.StreamConfig { allow_http: transport.is_local, allow_private_ips: transport.is_local }
+        let stream = http.HttpStream.open(request, config) catch { error => return .Broken(error.describe()) }
+        if stream.is_redirect() {
+            let next = (stream.header("Location") ?? "").clone()
+            http.HttpStream.close(move stream)
+            // Never on to an address without encryption.
+            if !next.starts_with("https://") && !transport.is_local {
+                return .Refused("the server sent the download to ${next}")
+            }
+            place = next
+            continue
+        }
+        let status = stream.status()
+        if status != 200 && status != 206 {
+            http.HttpStream.close(move stream)
+            return if status == 404 { .Missing } else if status >= 500 || status == 429 { .Broken("the server answered ${status}") } else { .Refused("the server answered ${status}") }
+        }
+        // It started again from the beginning.
+        if status == 200 {
+            got.clear()
+        }
+        let total = got.len() + (std.num.parse_u64(stream.header("Content-Length") ?? "0") ?? 0)
+        let result: Fetched = .Done
+        loop {
+            match try stream.next_chunk() {
+                .Ok(.Some(bytes)) => {
+                    got.append_move(bytes)
+                    seen(got.len(), total)
+                }
+                .Ok(.None) => break,
+                .Err(error) => {
+                    result = .Broken(error.describe())
+                    break
+                }
+            }
+        }
+        http.HttpStream.close(move stream)
+        if result is .Done && got.len() < total {
+            return .Broken("the connection ended early")
+        }
+        return result
+    }
+    .Refused("there were too many redirects")
+}
+
+/// Downloads a file. `.None` when there is none. A broken download goes on where it stopped;
+/// `seen` hears how much is there, and of how much.
+pub fn download(url: str, transport: Transport, seen: |u64, u64| -> ()) -> Option<Vec<u8>> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { UpdateError } {
+    let got: Vec<u8> = []
+    let last = ""
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            let _ = std.sys.Clock.sleep(std.time.millis(if transport.is_local { 10 } else { 1_000 }))
+        }
+        match fetch_rest(url, transport, mut got, seen) {
+            .Done => return .Some(got),
+            .Missing => return .None,
+            .Refused(why) => fail UpdateError { message: "The download failed: ${why}." },
+            .Broken(why) => last = why.clone(),
+        }
+    }
+    fail UpdateError { message: "The download failed ${ATTEMPTS} times, the last time because ${last}. Try again later." }
+}
