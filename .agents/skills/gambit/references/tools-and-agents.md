@@ -61,7 +61,7 @@ When on-demand tools (MCP management tools, team tools, or all `mcp__` tools whe
 
 - `bash` with `background: true`, `spawnAgent`/`runAgents` with `background: true`, and `workflow` interrupted mid-wait become runtime tasks. Tool result replies include a `task_id`; use `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask`.
 - Background jobs live in the running Gambit process and do not survive exit; they are not resumed after a restart.
-- Task records live in `~/.gambit/tasks/` (`tasks.jsonl`, per-task `transcript.jsonl` and `output/`). Above 300 finished tasks of a kind, all but the newest 200 move to `archive.jsonl`: no longer listed, but still found by id. `Ctrl+B` opens Activity to view, zoom into (`Enter`), search, and kill (`x`) work.
+- Task records live in `~/.gambit/tasks/` (`tasks.jsonl`, per-task `transcript.jsonl` and `output/`). Above 300 finished tasks of a kind, all but the newest 200 move to `archive.jsonl`: no longer listed, but the task tools still find them by id. Loops always stay listed. `Ctrl+B` opens Activity to view, zoom into (`Enter`), search, and kill (`x`) work.
 - Background agent results report to the agent that started them if it is still working, otherwise to the conversation. When the conversation is idle, Gambit starts a continuation turn to act on the report (this costs model calls). Cancelled jobs are not reported.
 
 ## Delegation and Agent Roles

@@ -113,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Runtime bootstrap and tool execution now accept ACP-scoped workspace, cancellation, permission, and disabled-tool configuration.
 
 ### Fixed
+- The status and output of an archived task can be read again. In a conversation with more than 300 finished commands, v0.24.0 answered "Task not found".
 - A team member can complete a free task meant for it without claiming it first; everything that forbids claiming still forbids completing.
 - A team member can only give back a task it holds, and the lead can give back any. Before, a member could give back a free task it never claimed.
 - Completing a free team task claims it before the `TaskCompleted` hook runs, so another member cannot take it meanwhile; if the hook refuses, the member keeps the task.
