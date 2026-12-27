@@ -73,6 +73,7 @@ layer Screen(
             .Compacting => tell(line, Msg.Compacting),
             .Compacted { saving, .. } => tell(line, Msg.Note { text: saving.text() }),
             .Heard(letter) => tell(line, Msg.Heard { letter: letter.clone() }),
+            .Notice(text) => tell(line, Msg.Note { text: text.clone() }),
             .Warning(text) => tell(line, Msg.Warn { text: text.clone() }),
             .Spent { usage, context } => tell(line, Msg.Spent { usage, context }),
         }
@@ -196,7 +197,7 @@ fn run_turn(
     move messages: Vec<gambit.providers.Message>,
     start: gambit.launch.TurnStart,
     source: str,
-) -> Vec<gambit.providers.Message> needs {
+) -> (Vec<gambit.providers.Message>, gambit.loops.Outcome) needs {
     terminal.TermWakeSys,
     http.Tls,
     std.sys.Net,
@@ -216,11 +217,11 @@ fn run_turn(
     ready.brief(session, mode)
     let prompt = ""
     if !start.prompt.is_empty() {
-        let moment = gambit.launch.Moment { mode, running: board.running_lines(session.id), cut_off: board.take_cut_off(session.id), source: source.clone() }
+        let moment = gambit.launch.Moment { mode, running: board.running_lines(session.id), cut_off: board.take_cut_off(session.id), told: board.take_told(session.id), source: source.clone() }
         let begun = gambit.launch.begin_turn(ready, session, start, moment, { => is_stopping(controls) }) catch {
             gambit.session.SessionError { message } | gambit.launch.HeldBack { message } => {
                 tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(message.clone()), interrupted: false })
-                return history
+                return (history, .Failed)
             }
         }
         for text in begun.warnings {
@@ -243,7 +244,8 @@ fn run_turn(
         interrupted: outcome.interrupted,
     })
     look_around(line, ready.agent.workspace.root)
-    outcome.messages.clone()
+    let ended: gambit.loops.Outcome = if outcome.interrupted { .Interrupted } else if outcome.error.is_some() { .Failed } else { .Done }
+    (outcome.messages.clone(), ended)
 }
 
 /// Summarizes older messages because the user wants it. Answers with the conversation after it.
@@ -313,6 +315,105 @@ fn run_own_command(line: Line, controls: Controls, ready: gambit.launch.Ready, s
     }
 }
 
+/// Does what `/loop` asks for. Answers with the conversation after it.
+fn answer_loop(
+    desk: Desk,
+    board: gambit.agent.Board,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    argument: str,
+    source: str,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let line = desk.line
+    let said: Result<str, str> = match gambit.launch.read_loop(ready, board, session.id, argument) {
+        .Turn(start) => {
+            tell(line, Msg.LoopRun { label: "", prompt: start.prompt.clone() })
+            return run_turn(desk, board, mut ready, session, messages, start, source).0
+        }
+        .Say(text) => .Ok(text.clone()),
+        .Stop { ids, text } => {
+            for id in ids {
+                board.stop(id)
+            }
+            .Ok(text.clone())
+        }
+        .Add(wanted) => {
+            ready.brief(session, current_mode(desk.controls))
+            let made = provide { Screen(desk, ready, session) } { try gambit.agent.add_loop(ready.agent, board, wanted) }
+            match made {
+                .Ok((_, one)) => .Ok(gambit.launch.describe_new_loop(one)),
+                .Err(error) => .Err(error.message.clone()),
+            }
+        }
+    }
+    let error: Option<str> = match said {
+        .Ok(text) => {
+            tell(line, Msg.Note { text: text.clone() })
+            .None
+        }
+        .Err(text) => .Some(text.clone()),
+    }
+    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
+    messages
+}
+
+/// Runs the loop whose time has come. Answers with the conversation after it.
+fn run_loop(
+    desk: Desk,
+    board: gambit.agent.Board,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    source: str,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let line = desk.line
+    let .Some(run) = board.take_due(session.id) else {
+        tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+        return messages
+    }
+    tell(line, Msg.LoopRun { label: run.label.clone(), prompt: run.prompt.clone() })
+    let start = gambit.launch.start_run(ready, run) catch {
+        gambit.tools.ToolError { message } => {
+            board.end_run(run.id, .Failed)
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(message.clone()), interrupted: false })
+            return messages
+        }
+    }
+    match start {
+        .Compact(focus) => {
+            let shorter = compact(desk, board, mut ready, session, messages, focus)
+            board.end_run(run.id, if is_stopping(desk.controls) { .Interrupted } else { .Done })
+            shorter
+        }
+        .Turn(first) => {
+            let (after, outcome) = run_turn(desk, board, mut ready, session, messages, first, source)
+            board.end_run(run.id, outcome)
+            after
+        }
+    }
+}
+
 /// Takes jobs until the UI closes the channel. Owns the open conversation.
 pub fn work(
     requests: std.sync.Channel<Job>,
@@ -358,21 +459,28 @@ pub fn work(
         }
         match job {
             .Run(prompt) => {
-                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_prompt(ready, prompt), source)
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_prompt(ready, prompt), source).0
                 source = ""
             }
             .Continue => {
-                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.TurnStart { prompt: "" }, "")
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.TurnStart { prompt: "" }, "").0
             }
             .RunSkill { name, task } => match try gambit.launch.start_skill(ready, name, task) {
                 .Ok(start) => {
-                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source)
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
                     source = ""
                 }
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
             .RunTeam(goal) => {
-                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_team(ready, goal), source)
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_team(ready, goal), source).0
+                source = ""
+            }
+            .Loop(argument) => {
+                messages = answer_loop(desk, board, mut ready, session, std.mem.take(mut messages), argument, source)
+            }
+            .RunLoop => {
+                messages = run_loop(desk, board, mut ready, session, std.mem.take(mut messages), source)
                 source = ""
             }
             .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),

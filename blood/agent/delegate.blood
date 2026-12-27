@@ -124,6 +124,9 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
         out.push(def<SpawnAgentArgs>("spawnAgent", "Spawn one delegated agent task. Use for substantial independent work; background true returns a task id and reports the result to you when the agent finishes, otherwise this waits and includes output. Continue an agent later with sendMessage. Prefer runAgents for several parallel agents.${catalog}"))
         if cfg.me.is_empty() {
             out.append_move(lead_defs(catalog))
+            if !cfg.ends_with_turn {
+                out.append_move(schedule_defs())
+            }
         }
         out.push(def<SendMessageArgs>("sendMessage", "Send a message to an agent you started. A working agent reads it before its next step, so use this to correct or add to its task. A finished, failed or cancelled agent continues with everything it already knows, which is cheaper than explaining the task to a new one."))
     }
@@ -138,7 +141,7 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
 /// Whether a tool is one of those above.
 pub fn is_delegation(name: str) -> bool {
     match name {
-        "runAgents" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" => true,
+        "runAgents" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" | "schedule" => true,
         _ => false,
     }
 }
@@ -156,7 +159,7 @@ fn summary_of(task: Task, now: u64) -> TaskSummary {
     let end = if task.finished > 0 { task.finished } else { now }
     TaskSummary {
         id: task.id.clone(),
-        kind: if task.kind is .Agent { "agent" } else { "shell" },
+        kind: if task.kind is .Command { "shell" } else { name_of(task.kind) },
         title: task.title.clone(),
         status: task.status.word(),
         background: task.background,
@@ -457,7 +460,11 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
     }
     let ids: Vec<str> = []
     for id in args.taskIds {
-        ids.push(known_task(cfg, board, id)?.id.clone())
+        let task = known_task(cfg, board, id)?
+        if task.kind is .Loop {
+            fail gambit.tools.ToolError { message: "${id} is a loop, which wakes you by itself. There is nothing to wait for." }
+        }
+        ids.push(task.id.clone())
     }
     let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(ms * 1_000_000) } else { .None }
     let note = match wait_for(cfg, board, ids, args.mode == .Some(WaitMode.any), limit) {
@@ -537,6 +544,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
     Frontend,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Clock,
     std.sys.Random,
 } {
     let tool = gambit.tools.canonical_id(name)
@@ -547,6 +555,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
         let text = match tool {
             "bash" => run_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?,
             "startTeam" | "teamTasks" | "messageTeam" => run_team_tool(cfg, board, limits, tool, arguments)?,
+            "schedule" => schedule(cfg, board, gambit.tools.parse_args<ScheduleArgs>(arguments)?)?,
             "spawnAgent" => spawn_agent(cfg, board, limits, gambit.tools.parse_args<SpawnAgentArgs>(arguments)?)?,
             "runAgents" => run_agents(cfg, board, limits, gambit.tools.parse_args<RunAgentsArgs>(arguments)?)?,
             "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,

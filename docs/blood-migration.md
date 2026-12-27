@@ -451,3 +451,14 @@ Where the notes above disagree with it, it is right.
 - Fixed on the way: the command menu showed its first 12 entries only.
 - **Checked** on Windows 11 against OpenRouter: two members, one waiting for the other's task and
   asking it something by message, one report at the end, in the terminal UI and with `-p`.
+
+### Loops (2026-12-27)
+
+- **New package:** `gambit.loops`. A loop is a task on the board that waits, so the sidebar, Ctrl+B,
+  the task tools and saving work for it as for agents. One task looks at the clock for all loops, and
+  a check runs in a task of its own. A run is an ordinary turn that starts when the conversation is idle.
+- `/loop` and the tool `schedule`, with checks, limits and wording as before. A check goes through
+  hooks, rules and the mode every time; what the user agreed to once is not asked again.
+- When two windows have the same conversation open, the first to write down a run does it.
+- **Checked** on Windows 11 against OpenRouter: `/loop 1m` with a check, whose second run started
+  because the file it prints had changed.

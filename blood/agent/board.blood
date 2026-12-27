@@ -16,6 +16,8 @@ const LOOK_AGAIN_NS: u64 = 50_000_000
 pub enum TaskKind {
     Command,
     Agent,
+    /// Waits for its next time and then wakes the conversation; it does no work itself.
+    Loop,
 }
 
 @derive(std.Eq, std.Show, Copy, std.Json)
@@ -107,6 +109,8 @@ pub struct AgentWork {
 pub enum Work {
     Command { workspace: gambit.tools.Workspace, command: gambit.tools.Command, data_dir: str },
     Agent { work: AgentWork },
+    /// `config` is what its check runs with.
+    Loop { one: gambit.loops.Loop, config: AgentConfig },
 }
 
 struct Entry {
@@ -132,6 +136,10 @@ pub struct BoardState {
     /// Answers to calls that nobody has taken yet.
     answers: Vec<(u64, Response)> = [],
     teams: Vec<TeamAtWork> = [],
+    /// Notes about loops for the model, with their conversation.
+    told: Vec<(str, str)> = [],
+    /// Mode of the conversation.
+    mode: gambit.permissions.Mode = .AutoAccept,
     /// Work that was cut off when Gambit was closed, and the model does not know of yet.
     cut_off: Vec<u64> = [],
     /// Gambit is about to end.
@@ -396,7 +404,13 @@ pub fn Board.write_to(board: Board, id: str, text: str) -> bool {
     false
 }
 
-fn name_of(kind: TaskKind) -> str { if kind is .Agent { "agent" } else { "command" } }
+fn name_of(kind: TaskKind) -> str {
+    match kind {
+        .Agent => "agent",
+        .Command => "command",
+        .Loop => "loop",
+    }
+}
 
 /// What whoever started background work is told when it ends.
 fn report_of(task: Task, output: str, others: Vec<Task>) -> str {
@@ -422,7 +436,7 @@ fn report_of(task: Task, output: str, others: Vec<Task>) -> str {
     }
     let still: Vec<str> = []
     for other in others {
-        if other.id != task.id && !other.status.is_over() && other.started_by == task.started_by {
+        if other.id != task.id && other.kind != TaskKind.Loop && !other.status.is_over() && other.started_by == task.started_by {
             still.push("\"${other.title}\" (task ${other.id})")
         }
     }

@@ -94,6 +94,7 @@ fn apply_agent_event(mut s: AppState, id: str, event: gambit.agent.Event) {
             .Report { title, text, ok } => change(mut s, id, { mut blocks => put_report(mut blocks, title, text, ok) }),
         },
         .Compacted { saving, .. } => change(mut s, id, { mut blocks => blocks.push(Block { kind: .Notice, text: saving.text() }) }),
+        .Notice(text) => change(mut s, id, { mut blocks => blocks.push(Block { kind: .Notice, text: text.clone() }) }),
         .Warning(text) => change(mut s, id, { mut blocks => blocks.push(Block { kind: .Notice, text: "Warning: ${text}" }) }),
         .Compacting | .Spent { .. } => (),
     }
@@ -101,7 +102,9 @@ fn apply_agent_event(mut s: AppState, id: str, event: gambit.agent.Event) {
 
 fn put_report(mut blocks: Vec<Block>, title: str, text: str, ok: bool) {
     settle(mut blocks)
-    blocks.push(Block { kind: .Report, text: "${title} ${if ok { "finished" } else { "failed" }}\n\n${text}", time: if ok { "" } else { "failed" } })
+    // A message of a member of a team is no end of anything.
+    let what = if text.starts_with("Message from ") { "" } else if ok { " finished" } else { " failed" }
+    blocks.push(Block { kind: .Report, text: "${title}${what}\n\n${text}", time: if ok { "" } else { "failed" } })
 }
 
 /// The model reads something that arrived during the turn.
@@ -162,8 +165,11 @@ pub fn task_of(s: AppState, id: str) -> Option<gambit.agent.Task> {
 
 /// Work that goes on beside the conversation.
 pub fn running_tasks(s: AppState) -> Vec<gambit.agent.Task> {
-    s.tasks.filter { task => !task.status.is_over() && (task.background || task.kind == gambit.agent.TaskKind.Agent) }
+    s.tasks.filter { task => !task.status.is_over() && task.kind != gambit.agent.TaskKind.Loop && (task.background || task.kind == gambit.agent.TaskKind.Agent) }
 }
+
+/// Loops of the conversation.
+pub fn waiting_loops(s: AppState) -> Vec<gambit.agent.Task> { s.tasks.filter { task => !task.status.is_over() && task.kind == gambit.agent.TaskKind.Loop } }
 
 /// Dollars the agents have used.
 pub fn agents_cost(s: AppState) -> f64 {
@@ -179,6 +185,7 @@ fn look_at_board(mut s: AppState, board: gambit.agent.Board) {
     s.tasks = board.tasks(s.session)
     s.team = board.team(s.session)
     s.has_mail = board.has_mail("")
+    s.has_due = board.has_due(s.session)
     if s.drawer is .Some(drawer) {
         let rows = drawer_tasks(s)
         if !rows.is_empty() {
@@ -194,6 +201,9 @@ fn tend(mut s: AppState) {
     if s.has_mail && !s.busy && (!s.paused || !s.waiting.is_empty()) {
         s.has_mail = false
         begin_turn(mut s, .Continue)
+    } else if s.has_due && !s.busy && !s.interrupted && !is_asked(s) {
+        s.has_due = false
+        begin_turn(mut s, .RunLoop)
     }
 }
 
