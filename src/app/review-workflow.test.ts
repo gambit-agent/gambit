@@ -61,7 +61,9 @@ test('a chosen version comes with its own installer', async () => {
     return (await readFile(path.join(root, 'calls.txt'), 'utf8')).trim().split('\n')
   }
   const url = 'https://raw.githubusercontent.com/gambit-agent/gambit'
-  expect(await calls('')).toEqual([`-fsSL ${url}/main/install`, 'installer --no-modify-path'])
+  for (const version of ['', 'latest', 'stable']) {
+    expect(await calls(version)).toEqual([`-fsSL ${url}/main/install`, 'installer --no-modify-path'])
+  }
   for (const version of ['0.23.0', 'v0.23.0']) {
     expect(await calls(version)).toEqual([`-fsSL ${url}/v0.23.0/install`, 'installer --no-modify-path --version 0.23.0'])
   }
