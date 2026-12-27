@@ -218,6 +218,9 @@ flowchart TD
   `AgentTaskRunner`, connects their mailboxes to the task list, and sends one
   report when the team is done. See
   [`agent-orchestration.md#teams`](agent-orchestration.md#teams).
+- Loops live in `src/loops/`: `LoopRunner` keeps the time of `loop` tasks, and
+  `useIdleTurn` runs those that are due when the conversation is idle. See
+  [`agent-orchestration.md#loops`](agent-orchestration.md#loops).
 - `isolation: 'worktree'` gives a child its own checkout under
   `~/.gambit/worktrees/<repo>-<id>`; tools resolve paths through the active
   workspace scope. Workflow scripts run inside the CLI process (no OS
