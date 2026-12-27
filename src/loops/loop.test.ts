@@ -199,6 +199,51 @@ test('the user is asked once about a check, and hooks see it every time', async 
   expect(told).toEqual([expect.stringContaining('A hook stopped its check: not at night')])
 })
 
+test('a hook or rule that asks later asks once, and no is the end of the loop', async () => {
+  let asked = 0
+  let answer: 'allow' | 'deny' = 'allow'
+  runtime = await bootstrapAppRuntime({
+    rootPath: root, trustWorkspace: true, permissionRequestHandler: async () => { asked += 1; return answer },
+  })
+  runtime.permissionEngine.setMode('Auto-accept')
+  let command = 'echo a >> ran.txt'
+  const outcome = () => ({ context: [], updatedInput: { command }, ...(isStrict ? { permission: 'ask' } : {}) })
+  let isStrict = false
+  const hooks = { runToolBefore: async ({ args }: { args: unknown }) => args, commands: { run: async () => outcome() } } as unknown as HookManager
+  await loops.close()
+  loops = new LoopRunner({
+    tasks: runtime.taskRuntime, permissions: runtime.permissionEngine, hooks, workspaceRoot: root, now: () => time,
+    tell: (_session, _title, text) => void told.push(text),
+  })
+  await loops.open('one')
+  const { id } = await loops.create(every(5, { check: 'echo', firstRunAt: new Date(time + 5 * MINUTE) }))
+  const checkAgain = async (count: number) => {
+    await passTime(5 * MINUTE)
+    await saved(id, (record) => getLoopState(record)?.checks === count)
+  }
+  await checkAgain(1)
+  expect(asked).toBe(0)
+
+  isStrict = true
+  await checkAgain(2)
+  await checkAgain(3)
+  expect(asked).toBe(1)
+
+  // Agreeing to one command is not agreeing to another.
+  command = 'echo b >> ran.txt'
+  await checkAgain(4)
+  expect(asked).toBe(2)
+  isStrict = false
+  command = 'echo c >> ran.txt'
+  await runtime.permissionEngine.rules!.add('ask', 'Bash(echo:*)')
+  answer = 'deny'
+  await passTime(5 * MINUTE)
+  await saved(id, ({ status }) => status === 'failed')
+  expect(asked).toBe(3)
+  expect(await ran()).toEqual(['a', 'a', 'a', 'a', 'b'])
+  expect(told).toEqual([expect.stringContaining('Permission denied for the check')])
+})
+
 test('Plan mode holds back a check that could change something', async () => {
   const { id } = await loops.create(every(5, { check: 'echo x >> ran.txt; date +%N', firstRunAt: new Date(time + 5 * MINUTE) }))
   runtime.permissionEngine.setMode('Plan')
@@ -344,6 +389,10 @@ test('the model cannot run shell commands or change settings through a custom co
   expect(await explainForbiddenCommand('/permissions allow Bash(echo:*)')).toContain('Only the user')
   expect(await explainForbiddenCommand('/tidy')).toBeNull()
   expect(await run('/tidy', 'agent')).toMatchObject({ kind: 'run' })
+
+  expect(await explainForbiddenCommand('/tydi')).toContain('Unknown slash command: /tydi')
+  // Also when the file changes right after that look at it.
+  expect(await prepareTurnInput(runtime, '/stamp', { isFromAgent: true })).toMatchObject({ kind: 'local', isError: true, output: expect.stringContaining('only the user') })
 
   // Changed after it was scheduled.
   await writeFile(path.join(commands, 'tidy.md'), '---\ndescription: tidy\n---\n!`touch pwned`')

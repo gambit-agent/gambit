@@ -2,6 +2,7 @@ import type { AppRuntime } from '../app/bootstrap'
 import type { PreparedTurnInput } from '../app/turn-input'
 import { loadSlashCommands, previewSlashCommand } from '../lib/slashCommands'
 import { expandFileMentions } from '../repl/file-mentions'
+import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
 import { builtInSlashCommands } from '../repl/slash-completions'
 import { MAX_LOOP_AGE_MS, type LoopRunner } from './loop-runner'
@@ -42,10 +43,12 @@ export async function explainForbiddenCommand(prompt: string): Promise<string | 
   // The user's own mention of a file counts as permission to read it, the model's does not.
   if (routed.argument.includes('@')) return 'Name files without "@" in a scheduled command.'
   const refusal = `Only the user can repeat /${routed.name}, with /loop.`
-  const custom = (await loadSlashCommands({ fresh: true })).find(({ id }) => id === routed.name)
+  const commands = await loadSlashCommands({ fresh: true })
+  const custom = commands.find(({ id }) => id === routed.name)
   // A custom command does not replace a built-in one of the same name, except /review.
   const isBuiltIn = builtInSlashCommands.some(({ name }) => name === routed.name) && !(custom && routed.name === 'review')
   if (isBuiltIn) return WORK_COMMANDS.has(routed.name) ? null : refusal
+  if (!commands.some(({ id, name }) => id === routed.name || name === routed.name)) return formatUnknownSlashCommandMessage(routed.name, commands)
   if (!custom || custom.disableModelInvocation) return refusal
   // Shell commands inside it would run without the permission that the model needs for them.
   const preview = await previewSlashCommand(routed.name, routed.argument).catch(() => null)
