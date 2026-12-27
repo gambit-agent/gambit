@@ -1,0 +1,69 @@
+namespace gambit.agent
+
+/// Talks at first, and gives its answer when told to. `never` only talks.
+layer Model.Shy: Model {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1].content ?? ""
+        let calls: Vec<gambit.providers.ToolCall> = []
+        let offers = request.tools.any({ tool => tool.function.name == ANSWER_TOOL })
+        if last.starts_with("Give your answer") && offers && provider.model != "never" {
+            calls.push(gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: ANSWER_TOOL, arguments: "{\"findings\":[]}" } })
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("All fine."), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
+}
+
+test "an agent whose answer a program reads is asked for it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Free, Model.Shy } {
+        std.sys.Fs.make_dir_all("/w")?
+        let cfg = AgentConfig { answer: .Some(answer_def<gambit.review.ReviewerArgs>()), ..lead() }
+        let done = run_prompt(cfg, .None, [], "review")
+        assert done.text == "{\"findings\":[]}" && done.error.is_none() && done.steps == 2
+        let silent = run_prompt(AgentConfig { model: "never", ..cfg }, .None, [], "review")
+        assert (silent.error ?? "").contains("gave no answer") && silent.steps == 3
+    }
+}
+
+priv fn review_work(root: str, fix: bool) -> ReviewWork {
+    let target = gambit.review.Target { label: "uncommitted changes", diff_command: "git diff", files: ["a.ts"], changed_lines: 2, large: false }
+    ReviewWork { plan: gambit.review.Plan { target, fix }, config: AgentConfig { data_dir: root.clone(), ..lead() } }
+}
+
+priv fn review_task(id: str, background: bool) -> Task { Task { id: id.clone(), kind: .Review, title: "Review", status: .Waiting, background, session: "s" } }
+
+const ONE_FINDING: str = "{\"target\":\"t\",\"fix\":true,\"deep\":false,\"complete\":true,\"findings\":[{\"file\":\"a.ts\",\"line\":3,\"kind\":\"important\",\"security\":false,\"problem\":\"division by zero\",\"input\":\"i\",\"proof\":\"p\",\"verdict\":\"confirmed\",\"reviewers\":[]}]}"
+
+test "a review reports when nobody waits, and its fixes are checked once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-rev")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ran = with_board({ board =>
+            board.add(review_task("a", true), Work.Review(review_work(root, true)))
+            board.add(review_task("b", false), Work.Review(review_work(root, false)))
+            for number in 1..=2u64 {
+                let _ = board.begin(number, 1)
+            }
+            assert board.take_unchecked("s").is_none()
+            board.change_review(1, { mut work => work.report = "LATE REPORT" })
+            board.finish(1, .Completed, ONE_FINDING, "", 2)
+            board.finish(2, .Completed, ONE_FINDING, "", 2)
+            assert letter_text(board.take("")[0]).ends_with("LATE REPORT") && !board.has_mail("")
+            let .Some((plan, fixed)) = board.take_unchecked("s") else { assert false; return }
+            assert plan.fix && fixed.len() == 1 && fixed[0].line == .Some(3u64) && board.take_unchecked("s").is_none()
+            board.save(1)
+        })
+        assert ran
+        assert seen_findings(root, "s") == ["a.ts|division zero"] && seen_findings(root, "x").is_empty()
+        let again = with_board({ board =>
+            board.restore(AgentConfig { data_dir: root.clone(), ..lead() }, saved_tasks(root, "s"))
+            assert seen(board, "a").kind == TaskKind.Review && board.output("a") == ONE_FINDING && board.take_unchecked("s").is_none()
+        })
+        assert again
+    }
+}

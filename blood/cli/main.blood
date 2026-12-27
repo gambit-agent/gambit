@@ -25,6 +25,7 @@ fn run_turns(
     board: gambit.agent.Board,
     move history: Vec<gambit.providers.Message>,
     prompt: str,
+    review: Option<gambit.review.Plan>,
 ) -> gambit.agent.RunOutcome needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -37,11 +38,11 @@ fn run_turns(
     http.HostLookup,
 } {
     provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
-        let outcome = gambit.agent.run_prompt(ready.agent, .Some(board), history, prompt.clone())
+        let outcome = gambit.agent.run_turn(ready.agent, board, history, prompt.clone(), review)
         let told = false
         while outcome.error.is_none() {
             if board.has_mail("") {
-                let next = gambit.agent.run_prompt(ready.agent, .Some(board), outcome.messages.clone(), "")
+                let next = gambit.agent.run_turn(ready.agent, board, outcome.messages.clone(), "", .None)
                 outcome = gambit.agent.RunOutcome {
                     text: std.text.join([outcome.text.clone(), next.text.clone()], "\n\n").trim().clone(),
                     usage: gambit.providers.usage_add(outcome.usage, next.usage),
@@ -53,7 +54,7 @@ fn run_turns(
             }
             let running: u64 = 0
             for task in board.tasks(session.id) {
-                if task.kind == gambit.agent.TaskKind.Agent && !task.status.is_over() {
+                if (task.kind == gambit.agent.TaskKind.Agent || task.kind == gambit.agent.TaskKind.Review) && !task.status.is_over() {
                     running += 1
                 }
             }
@@ -77,6 +78,7 @@ fn run_with_agents(
     session: gambit.session.Session,
     move history: Vec<gambit.providers.Message>,
     prompt: str,
+    review: Option<gambit.review.Plan>,
 ) -> gambit.agent.RunOutcome needs {
     gambit.agent.Archive,
     std.tasks.Tasks,
@@ -105,7 +107,7 @@ fn run_with_agents(
         ready.open_board(board, session)
         // The prompt says it already.
         let _ = board.take_cut_off(session.id)
-        let outcome = run_turns(ready, settings, session, board, history, prompt)
+        let outcome = run_turns(ready, settings, session, board, history, prompt, review)
         board.close()
         board.stop_all(session.id)
         std.sync.Channel.close(queue)
@@ -176,7 +178,7 @@ fn execute(options: Options) -> u8 needs {
         print_line(UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
     }
     let started = std.sys.Clock.now()
-    let outcome = match read_input(ready, session, prompt)? {
+    let outcome = match read_input(ready, session, prompt, settings.mode)? {
         .Answered { text, ok } => answered(format, text, ok, gambit.providers.Usage {}),
         .Compact(focus) => {
             let done = provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
@@ -193,7 +195,7 @@ fn execute(options: Options) -> u8 needs {
             }
             history.append_move(begun.before.clone())
             ready.agent.active = start.active.clone()
-            run_with_agents(ready, settings, session, history, begun.prompt)
+            run_with_agents(ready, settings, session, history, begun.prompt, start.review)
         }
     }
     report(settings, session.id, ready.agent.model, outcome, (std.sys.Clock.now() - started) / 1_000_000)

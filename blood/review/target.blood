@@ -1,0 +1,243 @@
+/// Finding out what is to be reviewed.
+namespace gambit.review
+
+/// One reviewer is enough up to here.
+const SMALL_FILES: u64 = 2
+const SMALL_LINES: u64 = 150
+/// A larger change is not reviewed in part.
+const MAX_LINES: u64 = 8_000
+const MAX_RULES: u64 = 20_000
+const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+const LOCK_FILES: [str; 5] = ["bun.lockb", "go.sum", "npm-shrinkwrap.json", "shrinkwrap.yaml", "gradle.lockfile"]
+
+/// What came of looking for the change.
+@derive(std.Eq, std.Show)
+pub enum Found {
+    Ready { target: Target, rules: Rules },
+    /// There is nothing to do, in words for the user, and whether that is a mistake of theirs.
+    Not { text: str, is_error: bool },
+}
+
+/// Whether a line is a comment as generators write it. Code that merely mentions one does not count.
+fn is_generated_mark(line: str) -> bool {
+    let is_comment = false
+    for mark in ["//", "/*", "*", "#", "--", ";", "<!--"] {
+        is_comment = is_comment || line.starts_with(mark)
+    }
+    let says_so = line.contains("generated") && (line.contains("do not edit") || line.contains("do not modify"))
+    is_comment && (says_so || line.contains(" @generated"))
+}
+
+fn has_generated_mark(head: str) -> bool {
+    let lines = head.lines()
+    for i in 0..std.num.min(5, lines.len()) {
+        if is_generated_mark(std.text.lower(lines[i].trim())) {
+            return true
+        }
+    }
+    false
+}
+
+/// Why nobody reads a file, or empty. Not `build/`, `out/` or `gen/`: projects keep code they write
+/// themselves there.
+fn skip_reason(file: str, is_binary: bool, head: str) -> str {
+    let path = "/${std.text.lower(file.replace("\\", "/"))}"
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if is_binary {
+        return "binary file"
+    }
+    let is_lock = name.ends_with(".lock") || name.ends_with("-lock.json") || name.ends_with("-lock.yaml") || name.ends_with("-lock.yml") || name == "packages.lock.json"
+    for known in LOCK_FILES {
+        is_lock = is_lock || name == known
+    }
+    if is_lock {
+        return "lock file"
+    }
+    let generated = name.contains(".generated.") || has_generated_mark(head)
+    for part in ["/dist/", "/coverage/", "/__generated__/", "/__snapshots__/"] {
+        generated = generated || path.contains(part)
+    }
+    for ending in [".min.js", ".min.css", ".map", ".pb.go", ".pb.ts"] {
+        generated = generated || name.ends_with(ending)
+    }
+    if generated { "generated code" } else { "" }
+}
+
+fn quoted_path(path: str) -> str {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '.' && c != '/' && c != '@' && c != '-' {
+            return "'${path.replace("'", "'\\''")}'"
+        }
+    }
+    path.clone()
+}
+
+fn make_target(root: str, change: Change, label: str, diff_command: str, path: str, is_ambiguous: bool) -> Found needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let skipped: Vec<Skipped> = []
+    let sizes: Vec<(u64, str)> = []
+    let total: u64 = 0
+    for i in 0..change.files.len() {
+        let file = change.files[i].clone()
+        let reason = skip_reason(file, change.binary.contains(file), head_of(root, file) ?? "")
+        if !reason.is_empty() {
+            skipped.push(Skipped { file, reason })
+            continue
+        }
+        total += change.lines[i]
+        sizes.push((change.lines[i], file.clone()))
+        files.push(file)
+    }
+    if total > MAX_LINES {
+        sizes.sort_by { a, b => b.0.cmp(a.0) }
+        let lines: Vec<str> = ["This change is too large to review at once: ${total} changed lines across ${count_text(files.len(), "file")} (the limit is about ${MAX_LINES}).", "", "Largest changed files:"]
+        for i in 0..std.num.min(10, sizes.len()) {
+            lines.push("- ${sizes[i].1}: ${sizes[i].0} changed lines")
+        }
+        lines.push("")
+        lines.push("Review a smaller target instead, for example /review ${if path.is_empty() { "<folder or file>" } else { "${path}/<folder>" }} or /review <commit>..HEAD.")
+        return .Not { text: std.text.join(lines, "\n"), is_error: false }
+    }
+    let new_files = change.new_files.filter { file => files.contains(file) }
+    .Ready {
+        target: Target {
+            label: label.clone(), diff_command: diff_command.clone(), new_files, changed_lines: total,
+            large: files.len() > SMALL_FILES || total > SMALL_LINES, files, path: path.clone(), is_ambiguous, skipped,
+        },
+        rules: Rules {},
+    }
+}
+
+fn nothing(what: str) -> Found { .Not { text: "Nothing to review${what}", is_error: false } }
+
+/// What is not in the default branch yet, or not pushed on the default branch itself, with what is
+/// not committed. `path` limits it.
+fn open_work(root: str, path: str, is_ambiguous: bool) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let place = find_place(root)?
+    let inside = if path.is_empty() { "" } else { " in ${path}" }
+    let suffix = if path.is_empty() { "" } else { " -- ${quoted_path(path)}" }
+    let base = "HEAD"
+    let commits = ""
+    if place.has_commits && place.on_default && !place.pushed.is_empty() {
+        let count = std.num.parse_u64(ask_git(root, ["rev-list", "--count", "${place.pushed}..HEAD"])? ?? "0") ?? 0
+        if count > 0 {
+            base = place.pushed.clone()
+            commits = "${count_text(count, "commit")} not pushed yet on ${place.branch}"
+        }
+    } else if place.has_commits && !place.on_default && !place.default.is_empty() {
+        let count = std.num.parse_u64(ask_git(root, ["rev-list", "--count", "${place.default}..HEAD"])? ?? "0") ?? 0
+        if count > 0 {
+            base = ask_git(root, ["merge-base", place.default.clone(), "HEAD"])? ?? place.default
+            commits = "${count_text(count, "commit")} on ${if place.branch.is_empty() { "HEAD" } else { place.branch.clone() }} not in ${place.default}"
+        }
+    }
+    let from: Option<Vec<str>> = if place.has_commits { .Some([base.clone()]) } else { .None }
+    let change = read_change(root, from, path, true)?
+    if change.files.is_empty() {
+        return nothing(if path.is_empty() { "." } else { " for ${path}${if is_ambiguous { " (read as a path, though it is also a git ref)" } else { "" }}: it has no file changes." })
+    }
+    let head: Option<Vec<str>> = if place.has_commits { .Some(["HEAD"]) } else { .None }
+    let has_open = commits.is_empty() || !read_change(root, head, path, true)?.files.is_empty()
+    let label = "${commits}${if !commits.is_empty() && has_open { " and " } else { "" }}${if has_open { "uncommitted changes" } else { "" }}${inside}"
+    let command = if place.has_commits { "git diff --relative ${base}${suffix}" } else { "git diff --relative --cached${suffix}; git diff --relative${suffix}" }
+    make_target(root, change, label, command, path, is_ambiguous)
+}
+
+/// Commits from one to another.
+struct Range {
+    from: str,
+    dots: str,
+    to: str,
+}
+
+/// A range such as `main..HEAD`, or `.None`.
+fn split_range(text: str) -> Option<Range> {
+    let at = text.find("..") ?? return .None
+    let dots = if text[at..].starts_with("...") { "..." } else { ".." }
+    let left = text[0..at].clone()
+    let right = text[at + dots.len()..].clone()
+    if (left.is_empty() && right.is_empty()) || right.contains("..") {
+        return .None
+    }
+    .Some(Range { from: if left.is_empty() { "HEAD" } else { left }, dots: dots.clone(), to: if right.is_empty() { "HEAD" } else { right } })
+}
+
+fn unknown(name: str) -> Found { .Not { text: "Unknown git ref, range or path: ${name}. /review help explains the targets.", is_error: true } }
+
+fn range_target(root: str, wanted: Range) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let range = "${wanted.from}${wanted.dots}${wanted.to}"
+    if commit_of(root, wanted.from)?.is_none() || commit_of(root, wanted.to)?.is_none() {
+        return unknown(range)
+    }
+    let change = read_change(root, .Some([range.clone()]), "", false)?
+    if change.files.is_empty() {
+        return nothing(" for ${range}: it has no file changes.")
+    }
+    make_target(root, change, "the range ${range}", "git diff --relative ${range}", "", false)
+}
+
+fn commit_target(root: str, name: str) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let parent = commit_of(root, "${name}^")? ?? EMPTY_TREE
+    let change = read_change(root, .Some([parent.clone(), name.clone()]), "", false)?
+    if change.files.is_empty() {
+        return nothing(" for ${name}: the commit has no file changes.")
+    }
+    let subject = ask_git(root, ["log", "-1", "--format=%h %s", name.clone()])? ?? name
+    make_target(root, change, "commit ${subject}", "git diff --relative ${parent} ${name}", "", false)
+}
+
+/// The rules of the project where the change has not touched them.
+fn read_rules(root: str, target: Target) -> Rules needs { std.sys.Process } fails { GitTrouble } {
+    let place = find_place(root)?
+    let source = if place.on_default { if place.pushed.is_empty() { "HEAD" } else { place.pushed.clone() } } else if place.default.is_empty() { "HEAD" } else { place.default.clone() }
+    let prefix = ask_git(root, ["rev-parse", "--show-prefix"])? ?? ""
+    let texts: Vec<str> = []
+    for name in ["AGENTS.md", "REVIEW.md"] {
+        let text = ask_git(root, ["show", "${source}:${prefix}${name}"])? ?? ""
+        texts.push(text[0..text.floor_char_boundary(std.num.min(MAX_RULES, text.len()))].clone())
+    }
+    let is_changed = target.files.contains("REVIEW.md") || target.skipped.any({ item => item.file == "REVIEW.md" })
+    Rules { agents: texts[0].clone(), review: texts[1].clone(), source, is_changed }
+}
+
+/// Finds the change `wanted` names. Empty for all open work.
+pub fn find_target(root: str, wanted: str) -> Found needs { std.sys.Fs, std.sys.Process } {
+    let result = try {
+        if ask_git(root, ["rev-parse", "--is-inside-work-tree"])? != .Some("true") {
+            return .Not { text: "/review needs a git repository. ${root} is not inside one.", is_error: true }
+        }
+        let name = wanted.trim().clone()
+        let found = if name.is_empty() {
+            open_work(root, "", false)?
+        } else if name == "uncommitted" {
+            let has_commits = is_there(root, "HEAD")?
+            let head: Option<Vec<str>> = if has_commits { .Some(["HEAD"]) } else { .None }
+            let change = read_change(root, head, "", true)?
+            if change.files.is_empty() {
+                nothing(": there are no uncommitted changes.")
+            } else {
+                make_target(root, change, "uncommitted changes", if has_commits { "git diff --relative HEAD" } else { "git diff --relative --cached; git diff --relative" }, "", false)
+            }
+        } else if split_range(name) is .Some(range) {
+            range_target(root, range)?
+        } else {
+            let is_commit = commit_of(root, name)?.is_some()
+            if gambit.files.exists(gambit.paths.resolve(root, name)) {
+                open_work(root, name, is_commit)?
+            } else if !name.starts_with("-") && (is_there(root, "refs/heads/${name}")? || is_there(root, "refs/remotes/${name}")?) {
+                range_target(root, Range { from: name, dots: "...", to: "HEAD" })?
+            } else if is_commit {
+                commit_target(root, name)?
+            } else {
+                unknown(name)
+            }
+        }
+        if found is .Ready { target, .. } { Found.Ready { target: target.clone(), rules: read_rules(root, target)? } } else { found }
+    } catch {
+        GitTrouble { message } => Found.Not { text: "Could not read the change to review: ${message}", is_error: true },
+    }
+    result
+}

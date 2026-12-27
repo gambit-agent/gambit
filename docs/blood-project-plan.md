@@ -34,6 +34,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.hooks` | Commands from `hooks.json` that run at certain points, and what their answers mean | `regex` |
 | `gambit.teams` | Who is in a team, its tasks, and who gets what next | |
 | `gambit.loops` | Prompts that come again: times as people write them, and what each step changes | |
+| `gambit.review` | What a review looks at, what its agents are told, and what becomes of their findings | the `git` program |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
@@ -99,7 +100,7 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
-- [ ] Commands: `/connect /context /cost /diff /mcp /goal /swarm /review /workflow /fork /tree /redo`
+- [ ] Commands: `/connect /context /cost /diff /mcp /goal /swarm /workflow /fork /tree /redo`
 
 ### Around it
 
@@ -108,17 +109,16 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] `--agent`, `--mcp-config`, `--image`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
-- [ ] `/review`
+- [x] `/review [fix] [deep] [all] [target]`. Partly: a slash command file named `review` cannot replace it yet, because those are missing
 - [ ] ACP server (`jsonrpc`), trajectory export
 - [ ] One `gambit` program, installers, `gambit update`, release workflow
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order
 
-1. `/review` and goals.
-2. Providers, MCP, web tools.
-3. The rest of the UI.
-4. ACP, trajectories, installers, cutover.
+1. Providers, MCP, web tools.
+2. Goals, the rest of the UI.
+3. ACP, trajectories, installers, cutover.
 
 ## Decisions on packages
 

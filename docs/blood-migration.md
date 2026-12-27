@@ -462,3 +462,18 @@ Where the notes above disagree with it, it is right.
 - When two windows have the same conversation open, the first to write down a run does it.
 - **Checked** on Windows 11 against OpenRouter: `/loop 1m` with a check, whose second run started
   because the file it prints had changed.
+
+### Reviews (2026-12-27)
+
+- **New package:** `gambit.review`: finding the change through the `git` program, the prompts, merging
+  and judging findings, and the report. The TypeScript version runs a review as a workflow script;
+  here it is a task on the board that starts reviewers and checkers. So it can go on in the
+  background when a message comes, and is listed, stopped and saved like other work.
+- Agents whose answer a program reads give it through a tool with a JSON Schema, and are asked again
+  when they do not.
+- `/review` works in both front ends and in loops. After `/review fix` another agent checks the fixes.
+- **Checked** on Windows 11 against OpenRouter with two bugs planted: `/review fix` with `-p` found,
+  confirmed and fixed both, and had the fixes checked, in 37 seconds. In the terminal UI a message
+  sent meanwhile was answered at once, and the report followed.
+- After these four parts 239 tests pass; `blood check` and `blood lint` are clean. Not run on Linux
+  or macOS.

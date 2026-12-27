@@ -234,7 +234,7 @@ fn run_turn(
     ready.agent.window = current_window(controls)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     let outcome = provide { gambit.agent.Model.Live, Screen(desk, ready, session) } {
-        gambit.agent.run_prompt(ready.agent, .Some(board), history, prompt)
+        gambit.agent.run_turn(ready.agent, board, history, prompt, start.review)
     }
     tell(line, Msg.TurnDone {
         context: outcome.context_tokens,
@@ -393,7 +393,7 @@ fn run_loop(
         return messages
     }
     tell(line, Msg.LoopRun { label: run.label.clone(), prompt: run.prompt.clone() })
-    let start = gambit.launch.start_run(ready, run) catch {
+    let start = gambit.launch.start_run(ready, session, current_mode(desk.controls), run) catch {
         gambit.tools.ToolError { message } => {
             board.end_run(run.id, .Failed)
             tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(message.clone()), interrupted: false })
@@ -401,6 +401,12 @@ fn run_loop(
         }
     }
     match start {
+        .Say { text, is_error } => {
+            board.end_run(run.id, if is_error { .Failed } else { .Done })
+            tell(line, Msg.Note { text: text.clone() })
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+            messages
+        }
         .Compact(focus) => {
             let shorter = compact(desk, board, mut ready, session, messages, focus)
             board.end_run(run.id, if is_stopping(desk.controls) { .Interrupted } else { .Done })
@@ -476,6 +482,19 @@ pub fn work(
                 messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_team(ready, goal), source).0
                 source = ""
             }
+            .Review(argument) => match gambit.launch.start_review(ready, session, argument, current_mode(controls)) {
+                .Turn(start) => {
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Say { text, is_error } => {
+                    let error: Option<str> = if is_error { .Some(text.clone()) } else { .None }
+                    if !is_error {
+                        tell(line, Msg.Note { text: text.clone() })
+                    }
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
+                }
+            },
             .Loop(argument) => {
                 messages = answer_loop(desk, board, mut ready, session, std.mem.take(mut messages), argument, source)
             }

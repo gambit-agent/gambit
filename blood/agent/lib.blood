@@ -164,6 +164,8 @@ pub struct AgentConfig {
     pub can_ask: bool = false,
     /// Role of the agent that runs, or empty.
     pub role: str = "",
+    /// The tool it has to give its final answer with, when a program reads it.
+    pub answer: Option<gambit.providers.ToolDef> = .None,
     /// The team it is in, or empty.
     pub team: str = "",
     /// Commands of the user that run at certain points.
@@ -384,6 +386,11 @@ pub fn run_prompt(
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
     }
+    if cfg.answer is .Some(tool) {
+        tools.push(tool.clone())
+    }
+    let given: Option<str> = .None
+    let reminders: u64 = 0
     let limits = SkillLimits {}
     if cfg.active is .Some(active) {
         limits.add(active)
@@ -443,6 +450,15 @@ pub fn run_prompt(
             if Frontend.stopped() {
                 break
             }
+            if cfg.answer.is_some() {
+                reminders += 1
+                if reminders > 2 {
+                    error = .Some("it gave no answer that can be read")
+                    break
+                }
+                messages.push(gambit.providers.user_message("Give your answer by calling ${ANSWER_TOOL} now."))
+                continue
+            }
             // Something arrived during the last step.
             if board is .Some(shared) && shared.has_mail(cfg.me) {
                 continue
@@ -478,6 +494,10 @@ pub fn run_prompt(
         let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
         let preamble = extract_tool_preamble(said, shows_thinking)
         for call in calls {
+            if cfg.answer.is_some() && call.function.name == ANSWER_TOOL && (try std.json.Value.parse(call.function.arguments)).is_ok() {
+                given = .Some(call.function.arguments.clone())
+                continue
+            }
             Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
             let (output, status) = run_call(cfg, board, call, mut limits)
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
@@ -485,8 +505,11 @@ pub fn run_prompt(
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
+        if given.is_some() {
+            break
+        }
     }
-    RunOutcome { text: std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
+    RunOutcome { text: given ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
 /// About how many tokens the system prompt and the tools take in every request.

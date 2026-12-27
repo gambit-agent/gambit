@@ -1,0 +1,136 @@
+namespace gambit.review
+
+priv fn found(file: str, line: u64, problem: str, kind: Kind = .important, security: bool = false) -> Finding {
+    Finding { file: file.clone(), line: .Some(line), kind, security, problem: problem.clone(), input: "always", proof: "ran it", reviewers: ["Reviewer 1"] }
+}
+
+priv fn answer(name: str, findings: Vec<Finding>) -> Answer { Answer { reviewer: name.clone(), ok: true, findings: findings.clone() } }
+
+priv fn plan() -> Plan { Plan { target: Target { label: "uncommitted changes", diff_command: "git diff --relative HEAD", files: ["a.ts"], changed_lines: 3, large: false } } }
+
+priv fn judged(text: str) -> Checks {
+    let checks = Checks {}
+    checks.add(["F1", "F2", "F3"], text)
+    checks
+}
+
+test "answers are read as far as they can be" {
+    let read = read_answer("R", "{\"findings\":[{\"file\":\"src\\\\a.ts\",\"line\":\"12\",\"kind\":\"minor\",\"security\":true,\"problem\":\"p\",\"input\":\"i\",\"proof\":\"x\"},{\"file\":\"b.ts\"}]}")
+    assert read.ok && read.unreadable == 1 && read.findings[0].file == "src/a.ts" && read.findings[0].line == .Some(12u64)
+    assert read.findings[0].kind == Kind.minor && read.findings[0].security
+    assert !read_answer("R", "I found nothing.").ok && read_answer("R", "{\"findings\":[]}").ok
+}
+
+test "the same problem found twice is one finding" {
+    let one = found("a.ts", 10, "Division by zero when the list is empty")
+    let two = Finding { reviewers: ["Reviewer 2"], ..found("./a.ts", 13, "Empty list causes a division by zero", .important, true) }
+    let other = found("a.ts", 90, "Division by zero when the list is empty", .minor)
+    let merged = merge_answers([answer("Reviewer 1", [one, other]), answer("Reviewer 2", [two])])
+    assert merged.len() == 2 && merged[0].security && merged[0].reviewers == ["Reviewer 1", "Reviewer 2"]
+    let many: Vec<Finding> = []
+    for i in 0..7u64 {
+        many.push(found(if i % 2 == 0 { "a.ts" } else { "b.ts" }, i * 20 + 1, "p${i}"))
+    }
+    assert group_for_check(many) == [[0u64, 2, 4, 6], [1u64, 3, 5]]
+}
+
+test "refuted findings are dropped and undecided ones marked" {
+    let findings: Vec<Finding> = [found("b.ts", 5, "first thing broken"), found("a.ts", 1, "second thing broken", .minor), found("a.ts", 2, "third thing broken")]
+    let checks = judged("{\"verdicts\":[{\"id\":\"F1\",\"verdict\":\"confirmed\",\"reason\":\"r\"},{\"id\":\"F2\",\"verdict\":\"confirmed\",\"reason\":\"r\"},{\"id\":\"F3\",\"verdict\":\"refuted\",\"reason\":\"r\"}]}")
+    let result = conclude(plan(), [answer("Reviewer 1", findings)], findings, checks, [], "")
+    assert result.complete && result.refuted == 1 && result.findings.len() == 1 && result.notShown.len() == 1 && result.to_fix().len() == 1
+    let text = result.text()
+    assert text.starts_with("Review of uncommitted changes: complete.\n\nFindings, most serious first:\n- first thing broken (b.ts:5) (important)\n  When: always")
+    assert text.contains("Also found: 1 minor finding (not shown") && text.contains("1 finding refuted by the check") && result.summary() == "1 finding · 1 refuted · complete"
+    // Shown before in this conversation: named, but not reported again, unless it is to be fixed.
+    let again = Plan { seen: [result.findings[0].key()], ..plan() }
+    let next = conclude(again, [answer("Reviewer 1", findings)], findings, checks, [], "")
+    assert next.findings.is_empty() && next.alreadySeen.len() == 1 && next.text().contains("Nothing new was found.")
+    assert conclude(Plan { fix: true, ..again.clone() }, [], findings, checks, [], "").findings.len() == 1
+    assert conclude(Plan { show_all: true, ..plan() }, [], findings, checks, [], "").findings.len() == 2
+}
+
+test "a review that did not get to its end never says that all is well" {
+    let failed = conclude(plan(), [Answer { reviewer: "Reviewer 1" }], [], Checks {}, [], "")
+    assert !failed.complete && failed.incompleteReason.contains("Reviewer 1") && !failed.text().contains("No problems")
+    let one: Vec<Finding> = [found("a.ts", 1, "x broken")]
+    let unchecked = conclude(plan(), [answer("Reviewer 1", one)], one, judged("sorry"), ["b.ts"], "")
+    assert !unchecked.complete && unchecked.findings[0].verdict == Verdict.undecided && unchecked.to_fix().is_empty()
+    assert unchecked.text().contains("[undecided: The check agent failed") && unchecked.text().contains("while the review ran (not checked; who changed them is unknown): b.ts.")
+    assert !conclude(plan(), [answer("Reviewer 1", [])], [], Checks {}, [], "The review was interrupted before it finished.").complete
+    assert conclude(plan(), [answer("Reviewer 1", [])], [], Checks {}, [], "").text().contains("No problems were found.")
+    let same: Vec<Finding> = [found("a.ts", 1, "alpha wrong"), found("b.ts", 1, "beta wrong", .minor, true)]
+    let twins = judged("{\"verdicts\":[{\"id\":\"F1\",\"verdict\":\"confirmed\",\"reason\":\"\"},{\"id\":\"F2\",\"verdict\":\"confirmed\",\"reason\":\"\",\"sameAs\":\"F1\"}]}")
+    let merged = conclude(plan(), [], same, twins, [], "")
+    assert merged.findings.len() == 1 && merged.findings[0].security
+}
+
+test "the words after /review" {
+    assert read_request("") == Request {}
+    assert read_request("fix deep src/a b") == Request { fix: true, deep: true, target: "src/a b" }
+    assert read_request("all main") == Request { show_all: true, target: "main" } && read_request("help").help
+    assert read_request("fixture") == Request { target: "fixture" }
+}
+
+test "fixes are read, and what is missing is not taken for fixed" {
+    let findings: Vec<Finding> = [found("a.ts", 1, "x"), found("b.ts", 2, "y")]
+    let read = read_verification(findings, "{\"results\":[{\"id\":\"F1\",\"status\":\"fixed\",\"reason\":\"gone\"}],\"broke\":\"the build\"}", "")
+    assert !read.complete && read.results[0].status == FixStatus.fixed && read.results[1].status == FixStatus.not_fixed && read.broke == "the build"
+    assert read_verification(findings, "", "it was stopped").incompleteReason == "The check stopped before finishing: it was stopped."
+}
+
+test "files nobody reads are left out" {
+    assert skip_reason("web/package-lock.json", false, "") == "lock file" && skip_reason("Cargo.lock", false, "") == "lock file"
+    assert skip_reason("dist/app.js", false, "") == "generated code" && skip_reason("src/build/x.ts", false, "").is_empty()
+    assert skip_reason("a.ts", false, "// Code generated by x. DO NOT EDIT.\n") == "generated code" && skip_reason("a.ts", false, "const s = 'generated, do not edit'").is_empty()
+    assert skip_reason("logo.png", true, "") == "binary file"
+}
+
+priv fn git(root: str, args: Vec<str>) needs { std.sys.Process } fails { GitTrouble } {
+    let all: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    all.append_move(args.clone())
+    let _ = read_git(root, all)?
+}
+
+test "the change is found in a real repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let put = gambit.paths.join(root, "src")
+        assert find_target(root, "") is .Not { is_error: true, .. }
+        git(root, ["init", "-q", "-b", "main"])?
+        gambit.files.save(gambit.paths.join(put, "a.ts"), "one\ntwo\n")?
+        gambit.files.save(gambit.paths.join(root, "AGENTS.md"), "Rule one")?
+        git(root, ["add", "."])?
+        git(root, ["commit", "-qm", "first"])?
+        assert find_target(root, "") == Found.Not { text: "Nothing to review.", is_error: false }
+        assert find_target(root, "nowhere") is .Not { is_error: true, .. }
+        git(root, ["checkout", "-qb", "work"])?
+        gambit.files.save(gambit.paths.join(put, "a.ts"), "one\n2\n")?
+        gambit.files.save(gambit.paths.join(root, "AGENTS.md"), "Rule none")?
+        git(root, ["commit", "-qam", "second"])?
+        gambit.files.save(gambit.paths.join(put, "new.ts"), "x\ny\nz\n")?
+        gambit.files.save(gambit.paths.join(root, "bun.lock"), "lock")?
+
+        let .Ready { target, rules } = find_target(root, "") else { assert false; return }
+        assert target.label == "1 commit on work not in main and uncommitted changes" && target.files == ["AGENTS.md", "src/a.ts", "src/new.ts"]
+        assert target.new_files == ["src/new.ts"] && target.large && target.skipped == [Skipped { file: "bun.lock", reason: "lock file" }]
+        // A change cannot weaken its own review.
+        assert rules.agents == "Rule one" && rules.source == "main"
+        let .Ready { target: part, .. } = find_target(root, "src") else { assert false; return }
+        assert part.label.ends_with(" in src") && part.files == ["src/a.ts", "src/new.ts"] && part.diff_command.ends_with(" -- src")
+        let .Ready { target: open, .. } = find_target(root, "uncommitted") else { assert false; return }
+        assert open.files == ["src/new.ts"] && open.diff_command == "git diff --relative HEAD"
+        let .Ready { target: branch, .. } = find_target(root, "main") else { assert false; return }
+        assert branch.label == "the range main...HEAD" && branch.files == ["AGENTS.md", "src/a.ts"] && branch.changed_lines == 4
+        let .Ready { target: commit, .. } = find_target(root, "HEAD~1") else { assert false; return }
+        assert commit.label.ends_with(" first") && commit.files.len() == 2
+
+        let before = snapshot(root)
+        assert before.is_some() && changed_since(root, before).is_empty()
+        gambit.files.save(gambit.paths.join(put, "new.ts"), "changed")?
+        gambit.files.save(gambit.paths.join(root, "b.ts"), "more")?
+        assert changed_since(root, before) == ["b.ts", "src/new.ts"]
+    }
+}
