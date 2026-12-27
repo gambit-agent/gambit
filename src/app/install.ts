@@ -5,7 +5,7 @@ import path from 'node:path'
 import { getEnv } from '../lib/env'
 import { output, type OutputWriter } from './output'
 
-interface InstallOptions {
+export interface InstallOptions {
   target?: string
   installDir?: string
   noModifyPath: boolean
@@ -37,7 +37,7 @@ function parseInstallArgs(args: string[]): InstallOptions {
   return options
 }
 
-function resolveBinDir(options: InstallOptions): string {
+export function resolveBinDir(options: InstallOptions): string {
   if (options.installDir) {
     return options.installDir
   }
@@ -50,7 +50,7 @@ function resolveBinDir(options: InstallOptions): string {
   return path.join(homedir(), '.local', 'bin')
 }
 
-function isOnPath(dir: string): boolean {
+export function isOnPath(dir: string): boolean {
   const rawPath = getEnv('PATH') ?? ''
   const separator = process.platform === 'win32' ? ';' : ':'
   return rawPath.split(separator).some((entry) => path.resolve(entry) === path.resolve(dir))
@@ -72,7 +72,7 @@ async function addPathCommand(configFile: string, command: string, binDir: strin
   return true
 }
 
-async function configurePath(binDir: string, options: InstallOptions, out: OutputWriter): Promise<void> {
+export async function configurePath(binDir: string, options: InstallOptions, out: OutputWriter): Promise<void> {
   if (options.noModifyPath || isOnPath(binDir) || process.platform === 'win32') {
     return
   }

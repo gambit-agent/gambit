@@ -57,7 +57,7 @@ Headless behavior:
 ## Install and Update
 
 - `gambit install [--install-dir <dir>] [--no-modify-path] [target]` copies the running binary to `~/.local/bin` (or `GAMBIT_BIN_DIR`, `XDG_BIN_HOME`, or `--install-dir`), names it `gambit`/`gambit.exe`, and adds it to PATH in shell config unless `--no-modify-path` or Windows.
-- `gambit update [latest|VERSION]` (also `--version VERSION`) `[--install-dir <dir>] [--no-modify-path] [--help]` updates from GitHub Releases; `stable` is accepted as an alias for `latest`. On Unix it downloads and runs the installer script (`GAMBIT_INSTALL_REF`, default `main`); on Windows it runs a generated PowerShell updater (`pwsh` when installed, else `powershell`). `GAMBIT_REPO` (default `gambit-agent/gambit`) and `GAMBIT_BIN_DIR` also apply.
+- `gambit update [latest|VERSION]` (also `--version VERSION`) `[--install-dir <dir>] [--no-modify-path] [--help]` updates from GitHub Releases; `stable` is accepted as an alias for `latest`. It shows the progress, downloads only the parts that differ from the installed binary, checks the SHA256 and replaces the binary where it is, also while Gambit runs. Open windows keep their version until they are restarted. `GAMBIT_REPO` (default `gambit-agent/gambit`) and `GAMBIT_BIN_DIR` also apply.
 
 ## Environment Variables
 
