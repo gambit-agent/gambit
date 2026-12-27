@@ -12,13 +12,13 @@ const MAX_REPORT: u64 = 4_000
 /// How long to wait before looking again whether something happened.
 const LOOK_AGAIN_NS: u64 = 50_000_000
 
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show, Copy, std.Json)
 pub enum TaskKind {
     Command,
     Agent,
 }
 
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show, Copy, std.Json)
 pub enum TaskStatus {
     /// Waits for others of its batch.
     Waiting,
@@ -41,7 +41,7 @@ pub fn TaskStatus.word(status: TaskStatus) -> str {
 pub fn TaskStatus.is_over(status: TaskStatus) -> bool { status is .Completed | .Failed | .Cancelled }
 
 /// One piece of work, as others see it.
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct Task {
     pub id: str,
     pub kind: TaskKind,
@@ -57,6 +57,8 @@ pub struct Task {
     pub role: str = "",
     /// Model of an agent.
     pub model: str = "",
+    /// When it first started, in nanoseconds since 1970.
+    pub created: i64 = 0,
     /// On the monotonic clock; 0 when that has not happened.
     pub started: u64 = 0,
     pub finished: u64 = 0,
@@ -84,11 +86,15 @@ pub enum Letter {
 pub struct AgentWork {
     pub role: gambit.roles.Role,
     pub prompt: str,
+    /// The first one it was given.
+    pub first: str = "",
     pub isolated: bool,
     /// What it works with; `me` and `workspace` are filled in when it starts.
     pub config: AgentConfig,
     /// What it knew when it was stopped or finished before.
     pub history: Vec<gambit.providers.Message> = [],
+    /// What it knew is only in its files, from an earlier run of Gambit.
+    pub asleep: bool = false,
     pub tree: Option<gambit.roles.Worktree> = .None,
     /// Agents of a batch that run at the same time, and the batch's name.
     pub batch: str = "",
@@ -97,7 +103,7 @@ pub struct AgentWork {
 
 @derive(std.Eq, std.Show)
 pub enum Work {
-    Command { workspace: gambit.tools.Workspace, command: gambit.tools.Command },
+    Command { workspace: gambit.tools.Workspace, command: gambit.tools.Command, data_dir: str },
     Agent { work: AgentWork },
 }
 
@@ -123,6 +129,10 @@ pub struct BoardState {
     session: str = "",
     /// Answers to calls that nobody has taken yet.
     answers: Vec<(u64, Response)> = [],
+    /// Work that was cut off when Gambit was closed, and the model does not know of yet.
+    cut_off: Vec<u64> = [],
+    /// Gambit is about to end.
+    closing: bool = false,
 }
 
 pub fn BoardState.new() -> BoardState { BoardState {} }
@@ -524,6 +534,15 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
 
 fn Board.is_stopped(board: Board, number: u64) -> bool {
     board.state.with { mut state => if find_number(state, number) is .Some(i) { state.entries[i].stop } else { true } }
+}
+
+/// Notes when work first started.
+fn Board.note_created(board: Board, number: u64, now: i64) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) && state.entries[i].task.created == 0 {
+            state.entries[i].task.created = now
+        }
+    }
 }
 
 fn Board.note_progress(board: Board, number: u64, text: str) {

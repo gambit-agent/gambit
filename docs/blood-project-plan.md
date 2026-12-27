@@ -52,7 +52,7 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] `webFetch`, `webSearch` (`http`, `html`)
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
 - [ ] `slashCommand` and commands from `.gambit/commands`
-- [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Partly: agents and tasks live in memory, so they are gone after a restart
+- [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
 - [ ] MCP tools, also on demand. Blood's `mcp` package is a server; the client side goes on `jsonrpc`
 - [ ] `workflow`. Put off until the rest is done; scripts are JavaScript today
 

@@ -1,0 +1,213 @@
+/// Keeping agents and background commands with their conversation, so that they are still there
+/// when it is opened again: `conversations/<id>/tasks/<task>/task.json`, and what an agent said and
+/// did in `transcript.jsonl` beside it.
+namespace gambit.agent
+
+/// Whoever writes down what agents say and do. All of it goes into the agent's own folder.
+pub shareable service Archive {
+    /// Saves what an agent was told. Answers with what went wrong.
+    fn told(folder: str, prompt: str) -> Option<str> from {};
+    /// Saves what an event adds.
+    fn note(folder: str, event: Event) -> Option<str> from {};
+    /// What an agent knew when it was last at work.
+    fn recall(folder: str) -> Vec<gambit.providers.Message> from {};
+}
+
+/// Keeps nothing, for tests.
+pub layer Archive.Nothing: Archive {
+    fn told(folder: str, prompt: str) -> Option<str> { .None }
+    fn note(folder: str, event: Event) -> Option<str> { .None }
+    fn recall(folder: str) -> Vec<gambit.providers.Message> { [] }
+}
+
+/// An agent without what belongs to the running program, such as keys.
+@derive(std.Eq, std.Show, std.Json)
+struct SavedAgent {
+    role: gambit.roles.Role,
+    prompt: str,
+    isolated: bool = false,
+    tree: Option<gambit.roles.Worktree> = .None,
+    root: str,
+    model: str,
+    effort: Option<str> = .None,
+    depth: u64 = 1,
+    max_steps: u64 = DEFAULT_MAX_STEPS,
+    tools: Vec<str> = [],
+    bounds: Vec<Vec<gambit.tools.Active>> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SavedTask {
+    pub task: Task,
+    /// How long it ran. Times of the task itself mean nothing to another run of Gambit.
+    ran_ns: u64 = 0,
+    output: str = "",
+    agent: Option<SavedAgent> = .None,
+}
+
+fn tasks_folder(data_dir: str, session: str) -> str {
+    gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "tasks")
+}
+
+/// Where a task is kept.
+pub fn task_folder(data_dir: str, session: str, id: str) -> str { gambit.paths.join(tasks_folder(data_dir, session), id) }
+
+fn lock_path(folder: str) -> str { gambit.paths.join(folder, "lock") }
+
+/// Where an agent is kept. Empty when nothing is.
+fn home_of(work: AgentWork, task: Task) -> str {
+    if work.config.data_dir.is_empty() || task.session.is_empty() { "" } else { task_folder(work.config.data_dir, task.session, task.id) }
+}
+
+fn saved_agent(work: AgentWork) -> SavedAgent {
+    let cfg = work.config
+    SavedAgent {
+        role: work.role.clone(),
+        prompt: work.first.clone(),
+        isolated: work.isolated,
+        tree: work.tree.clone(),
+        root: cfg.workspace.root.clone(),
+        model: cfg.model.clone(),
+        effort: cfg.reasoning_effort.clone(),
+        depth: cfg.depth,
+        max_steps: cfg.max_steps,
+        tools: (cfg.tools ?? []).clone(),
+        bounds: cfg.bounds.clone(),
+    }
+}
+
+/// Writes down how a task is now. What Gambit's own end cuts off stays marked as running.
+fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
+    let found: Option<(Task, Work, str)> = board.state.with { mut state =>
+        let .Some(i) = find_number(state, number) else { return .None }
+        if state.closing && state.entries[i].task.status.is_over() {
+            return .None
+        }
+        .Some((state.entries[i].task.clone(), state.entries[i].work.clone(), state.entries[i].output.clone()))
+    }
+    let .Some((task, work, output)) = found else { return }
+    let (folder, agent): (str, Option<SavedAgent>) = match work {
+        .Agent(assigned) => (home_of(assigned, task), .Some(saved_agent(assigned))),
+        // One that was waited for is in the conversation already.
+        .Command { data_dir, .. } => (if task.background && !data_dir.is_empty() { task_folder(data_dir, task.session, task.id) } else { "" }, .None),
+    }
+    if folder.is_empty() {
+        return
+    }
+    let end = if task.finished > 0 { task.finished } else { std.perf.now_ns() }
+    let ran = if task.started > 0 && end > task.started { end - task.started } else { 0 }
+    let saved = SavedTask { task: Task { started: 0, finished: 0, ..task.clone() }, ran_ns: ran, output, agent }
+    if (try gambit.files.save(gambit.paths.join(folder, "task.json"), "${std.json.encode(saved)}\n")) is .Err(error) {
+        tell_news(board, task.id, Event.Warning { text: "This task could not be saved: ${std.text.show(error.kind)}" })
+    }
+}
+
+/// The tasks of a conversation, oldest first.
+pub fn saved_tasks(data_dir: str, session: str) -> Vec<SavedTask> needs { std.sys.Fs } {
+    let folder = tasks_folder(data_dir, session)
+    let out: Vec<SavedTask> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let text = gambit.files.read(gambit.paths.join(gambit.paths.join(folder, entry.name), "task.json")) ?? continue
+        // A damaged one must not keep the conversation from being opened.
+        let saved = std.json.decode<SavedTask>(text) ?? continue
+        if saved.task.id == entry.name && saved.task.session == session {
+            out.push(saved)
+        }
+    }
+    out.sort_by { a, b => a.task.created.cmp(b.task.created) }
+    out
+}
+
+/// Whether another Gambit is working on a task.
+fn is_held(folder: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.try_lock_path(lock_path(folder)) {
+        .Ok(got) => match move got {
+            .Some(lock) => {
+                std.sys.Fs.Lock.release(move lock)
+                false
+            }
+            .None => true,
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Puts the saved tasks of a conversation back on the board. `base` is what agents work with now.
+pub fn Board.restore(board: Board, base: AgentConfig, saved: Vec<SavedTask>) needs { std.sys.Fs } {
+    for one in saved {
+        let was_cut_off = !one.task.status.is_over()
+        if board.task(one.task.id).is_some() || (was_cut_off && is_held(task_folder(base.data_dir, one.task.session, one.task.id))) {
+            continue
+        }
+        let task = Task {
+            started: if one.ran_ns > 0 { 1 } else { 0 },
+            finished: 1 + one.ran_ns,
+            status: if was_cut_off { .Cancelled } else { one.task.status },
+            progress: if was_cut_off { "Stopped when Gambit was closed" } else { one.task.progress.clone() },
+            ..one.task.clone()
+        }
+        let work: Work = match one.agent {
+            .Some(agent) => {
+                let workspace = gambit.tools.Workspace { root: agent.root.clone(), ..base.workspace.clone() }
+                let config = AgentConfig {
+                    workspace,
+                    me: task.id.clone(),
+                    depth: agent.depth,
+                    window: 0,
+                    model: agent.model.clone(),
+                    reasoning_effort: agent.effort.clone(),
+                    max_steps: agent.max_steps,
+                    tools: .Some(agent.tools.clone()),
+                    bounds: agent.bounds.clone(),
+                    role: agent.role.name.clone(),
+                    active: .None,
+                    session: task.session.clone(),
+                    ..base.clone()
+                }
+                Work.Agent(AgentWork { role: agent.role.clone(), prompt: agent.prompt.clone(), first: agent.prompt.clone(), isolated: agent.isolated, tree: agent.tree.clone(), config, asleep: true })
+            }
+            .None => Work.Command { workspace: base.workspace.clone(), command: gambit.tools.Command { text: task.title.clone(), folder: base.workspace.root.clone(), timeout_ms: .None }, data_dir: base.data_dir.clone() },
+        }
+        board.state.with { mut state =>
+            let number = state.next
+            state.next += 1
+            if was_cut_off {
+                state.cut_off.push(number)
+            }
+            state.entries.push(Entry { number, task: task.clone(), work: work.clone(), reads: false, output: one.output.clone() })
+        }
+    }
+    board.changed.notify_all()
+}
+
+/// What was at work when Gambit was closed, a line each, for the model. Told only once.
+pub fn Board.take_cut_off(board: Board, session: str) -> Vec<str> needs { std.sys.Fs } {
+    let numbers: Vec<u64> = board.state.with { mut state => std.mem.take(mut state.cut_off) }
+    let tasks: Vec<Task> = []
+    for number in numbers {
+        let .Some((task, _)) = board.work_of(number) else { continue }
+        if task.session != session {
+            continue
+        }
+        board.save(number)
+        tasks.push(task.clone())
+    }
+    cut_off_lines(tasks)
+}
+
+/// Agents of agents are their affair.
+fn cut_off_lines(tasks: Vec<Task>) -> Vec<str> { tasks.filter({ task => task.started_by.is_empty() }).map { task => "- \"${task.title}\" (${name_of(task.kind)} task ${task.id})" } }
+
+/// The same for a conversation that is not on a board yet.
+pub fn cut_off_in(data_dir: str, session: str) -> Vec<str> needs { std.sys.Fs } {
+    let tasks: Vec<Task> = []
+    for one in saved_tasks(data_dir, session) {
+        if !one.task.status.is_over() && !is_held(task_folder(data_dir, session, one.task.id)) {
+            tasks.push(one.task.clone())
+        }
+    }
+    cut_off_lines(tasks)
+}
+
+/// Says that Gambit is about to end: what it cuts off is not saved as finished.
+pub fn Board.close(board: Board) { board.state.with { mut state => state.closing = true } }

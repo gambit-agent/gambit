@@ -429,3 +429,14 @@ Where the notes above disagree with it, it is right.
   and notes, a plan rejected, changed, approved and carried out, hooks that add context, stop a
   command and note a question, trusting and not trusting a folder by key and by mouse. 206 tests pass.
   Not run on Linux or macOS.
+
+### Agents that survive a restart (2026-12-27)
+
+- Agents and background commands are kept in `conversations/<id>/tasks/<task>/`: what they are in
+  `task.json`, and what an agent said and did in `transcript.jsonl`, in the format of conversations.
+  Keys are not saved. The TypeScript version keeps its tasks elsewhere, so neither shows the other's.
+- What was at work when Gambit closed is marked as stopped, and the model is told with the next
+  prompt. `sendMessage`, or writing to the agent in the terminal UI, has it go on with all it knew.
+- A running agent holds a lock that ends with the program, so a second window leaves it alone.
+- **Checked** on Windows 11 against OpenRouter: closed while an agent ran `sleep 25`, opened again,
+  its transcript read, and a fact asked for that only the agent had been told.

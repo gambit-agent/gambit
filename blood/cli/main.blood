@@ -78,6 +78,7 @@ fn run_with_agents(
     move history: Vec<gambit.providers.Message>,
     prompt: str,
 ) -> gambit.agent.RunOutcome needs {
+    gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,
     std.sys.Fs,
@@ -101,8 +102,11 @@ fn run_with_agents(
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, news, asks) }
         let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, news, asks }) }
         let board = gambit.agent.Board { state, queue, changed, trees, news, asks }
-        board.open(session.id)
+        ready.open_board(board, session)
+        // The prompt says it already.
+        let _ = board.take_cut_off(session.id)
         let outcome = run_turns(ready, settings, session, board, history, prompt)
+        board.close()
         board.stop_all(session.id)
         std.sync.Channel.close(queue)
         std.tasks.Task.join_ok(move dispatcher)
@@ -121,6 +125,7 @@ fn run_with_agents(
 
 /// Runs the prompt. Failures come back as the message to print.
 fn execute(options: Options) -> u8 needs {
+    gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,
     std.sys.Fs,
@@ -182,7 +187,7 @@ fn execute(options: Options) -> u8 needs {
         .Turn(start) => {
             let history = gambit.session.to_messages(records)
             let source = if history.is_empty() { "startup" } else { "resume" }
-            let begun = gambit.launch.begin_turn(ready, session, start, gambit.launch.Moment { mode: settings.mode, source }, { => false })?
+            let begun = gambit.launch.begin_turn(ready, session, start, gambit.launch.Moment { mode: settings.mode, source, cut_off: gambit.agent.cut_off_in(ready.data_dir, session.id) }, { => false })?
             for text in begun.warnings {
                 std.sys.Stdio.eprintln("Warning: ${text}")
             }
@@ -239,7 +244,7 @@ fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, gambit.session.AgentFiles } {
         try {
             let options = cli.parse<Options>(std.os.args())?
             execute(options)?
