@@ -60,6 +60,19 @@ test('formats interactive help with built-in and custom slash commands', () => {
   expect(help).toContain('/skill opentui - Build terminal user interfaces [project]')
 })
 
+test('lists the built-in review command, unless a custom review hides it', () => {
+  const builtIn = formatInteractiveHelp([], '', [])
+  expect(builtIn).toContain('/review [fix] [deep] [all] [target] - Review a change with independent agents, prove findings, check them, then report or fix.')
+
+  const custom = formatInteractiveHelp(
+    [command({ id: 'review', name: 'review', description: 'My own review.' })],
+    '',
+    [],
+  )
+  expect(custom).toContain('/review - My own review. [project]')
+  expect(custom).not.toContain('Review a change with independent agents')
+})
+
 test('formats unknown slash command guidance without using the error panel', () => {
   const message = formatUnknownSlashCommandMessage('helo', [
     command({ id: 'mcp', name: 'mcp' }),

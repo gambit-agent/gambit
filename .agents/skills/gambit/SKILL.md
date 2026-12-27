@@ -22,7 +22,7 @@ Gambit is an interactive terminal coding agent built with Bun, TypeScript, and O
 |---|---|
 | Binary | `gambit`; `gambit --help`, `gambit --version` |
 | Modes | interactive TUI (default), headless `-p <prompt>`, `gambit acp`, `gambit install`, `gambit update` |
-| Built-in agents | `default`, `explorer`, `worker` (custom agents are markdown files) |
+| Built-in agents | `default`, `explorer`, `reviewer`, `worker` (custom agents are markdown files) |
 | Permission modes | `Normal`, `Plan`, `Auto-accept`, `Accept-edits` (headless flag spells it `acceptEdits`) |
 | Interactive default mode | `Auto-accept` in a trusted folder, `Normal` otherwise |
 | User data | `~/.gambit` (override with `GAMBIT_DATA_HOME`); config at `~/.gambit/config.json` |

@@ -214,7 +214,7 @@ export class TeamRunner {
 
   private async complete(active: ActiveTeam, id: string, by: string, result?: string): Promise<string> {
     const { team, runs } = active
-    const task = team.assertCanFinish(id, by)
+    const task = team.claimForCompletion(id, by)
     const agent = runs.get(by)?.taskId
     const { blocked } = await this.dependencies.hooks.announce('TaskCompleted', {
       sessionID: active.sessionId,

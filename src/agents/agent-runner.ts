@@ -16,6 +16,7 @@ import { unwrapToolCall } from '../tools/on-demand-tools'
 import { ToolRestriction } from '../tools/tool-restriction'
 import { type AgentToolAccess, getAgentToolAccess } from './agent-access'
 import { buildAgentInstructions } from './agent-instructions'
+import { PROJECT_DOC_SEPARATOR } from '../lib/projectDocs'
 import type { AgentMailbox } from './agent-mailbox'
 import type { AgentDefinition } from './agent-types'
 import { formatHookContext, getUnfinishedWork } from '../hooks/command-hooks'
@@ -130,8 +131,13 @@ export class AgentRunner {
     })
 
     // Compose the ephemeral system prompt for this agent run.
+    // A reviewer gets the project rules from the default branch in its prompt;
+    // workspace project docs would let a change weaken its own review.
+    const baseSystemPrompt = definition.id === 'reviewer'
+      ? (options.baseSystemPrompt.split(PROJECT_DOC_SEPARATOR)[0] ?? '')
+      : options.baseSystemPrompt
     const systemPrompt = [
-      options.baseSystemPrompt,
+      baseSystemPrompt,
       await buildAgentInstructions(definition),
       describeModel(options.modelId),
     ]

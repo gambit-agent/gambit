@@ -236,6 +236,15 @@ export class ConversationStore {
     this.refreshSnapshot()
   }
 
+  /** Update a message in memory and rewrite the transcript so a resume sees the change. */
+  async rewriteMessage(id: string, patch: Partial<ConversationMessage>): Promise<boolean> {
+    if (!this.messages.some((message) => message.id === id)) return false
+    this.messages = this.messages.map((message) => (message.id === id ? { ...message, ...patch } : message))
+    this.refreshSnapshot()
+    await this.persistMessageSnapshot(this.messages)
+    return true
+  }
+
   removeMessage(id: string): void {
     this.messages = this.messages.filter((message) => message.id !== id)
     this.refreshSnapshot()

@@ -80,6 +80,20 @@ test('lists moved colon commands as slash built-ins', () => {
   expect(matches.map((match) => match.label)).toContain('/mcp')
 })
 
+test('lists the built-in review command and lets a custom review win', () => {
+  const builtIn = getSlashCompletionMatchesFromCatalog('review', 'command', [], [])
+  expect(builtIn.map((match) => match.label)).toContain('/review [fix] [deep] [all] [target]')
+
+  const custom = getSlashCompletionMatchesFromCatalog(
+    'review',
+    'command',
+    [command({ id: 'review', name: 'review', description: 'My own review.' })],
+    [],
+  )
+  expect(custom.map((match) => match.label)).toContain('/review')
+  expect(custom.map((match) => match.description).join(' ')).not.toContain('independent agents')
+})
+
 test('replaces a slash token with a skill trigger command', () => {
   const completion = findActiveSlashCompletion('/opentui', '/opentui'.length)
   expect(completion).not.toBeNull()

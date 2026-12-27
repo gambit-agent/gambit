@@ -11,7 +11,7 @@ Agent files are `*.md` files directly inside these directories, in precedence or
 
 - Only direct `*.md` children are scanned, and a file without frontmatter is ignored (so a README next to agents is harmless). `~/.gambit/agents/` also holds per-run subdirectories (`<runId>/transcript.jsonl`, `output.md`, `messages.json`, `agent.json`); those are not agent definitions.
 - The scan is cached for 5 seconds; `/agents` and resolving an agent by name re-scan fresh.
-- Built-in agents: `default`, `explorer`, `worker`. A custom file cannot use one of those names.
+- Built-in agents: `default`, `explorer`, `reviewer`, `worker`. A custom file cannot use one of those names.
 - `/agents` lists built-ins and custom agents with scope, tools/limits, file path, and notes about ignored settings. `--agent <name>` starts the conversation as that agent (its instructions, tools, model). Agents are also delegated to by name in messages and via the agent tools.
 
 ## File format
@@ -20,7 +20,7 @@ YAML-like frontmatter between `---` lines (keys parsed at top level; block scala
 
 ```markdown
 ---
-name: reviewer
+name: auditor
 description: Reviews changes for bugs, regressions, and missing tests. Use after code edits.
 tools: read, grep, glob, bash
 disallowedTools: edit, write, patchFile
@@ -37,7 +37,7 @@ Do not modify files.
 
 | Field | Required | Behavior |
 |---|---|---|
-| `name` | No | Defaults to the file name without `.md`. Must match `^[A-Za-z0-9][\w.:-]{0,63}$` and not be `default`, `explorer`, or `worker`. Invalid names skip the file with a warning. |
+| `name` | No | Defaults to the file name without `.md`. Must match `^[A-Za-z0-9][\w.:-]{0,63}$` and not be `default`, `explorer`, `reviewer`, or `worker`. Invalid names skip the file with a warning. |
 | `description` | **Yes** | How the model knows when to use the agent. Literal `\n` and whitespace collapse to spaces. Missing description skips the file. |
 | `tools` | No | Comma/space-separated list (or `[a, b]`), default `*` (all agent tools). Names are Gambit tool ids or Claude Code/alias names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `WebFetch`, `WebSearch`, `Agent`, `Skill`, ...). MCP entries such as `mcp__server__tool` or `mcp__server__*` are allowed. Only `Bash(...)` supports a command limit, for example `Bash(git diff:*)`; a limit on any other tool is dropped with a note. A tool name not available to agents (`Team` tools, for example) is noted and ignored. |
 | `disallowedTools` | No | Comma/space-separated list of tools to remove completely. A limit is ignored with a note (a whole tool is removed, not part of it). |
@@ -55,8 +55,9 @@ Settings that are recognized as unsupported and have no effect (a note is shown 
 Agent tool ids: `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `webFetch`, `webSearch`, `bash`, `slashCommand`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `waitForTasks`, `cancelTask`, `spawnAgent`, `runAgents`, `sendMessage`, `workflow`, `writeMemory`, `activateSkill`, `askUserQuestion`.
 
 - Read-only agent tools (used by `explorer` and `permissionMode: plan`): `read`, `glob`, `grep`, `webFetch`, `webSearch`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `waitForTasks`.
+- Reviewer tools (`reviewer`): `read`, `glob`, `grep`, `bash`, `webFetch`, `webSearch`, task tools. No file-editing tools, slash commands or MCP tools; temporary files belong outside the repository.
 - When `bash`, `spawnAgent`, or `runAgents` are available, the task tools (`readTaskOutput`, `listTasks`, `getTaskStatus`, `waitForTasks`, `cancelTask`) are added automatically so background work can be followed up.
-- Built-ins: `default` has all agent tools plus everything else; `explorer` is read-only; `worker` has file edit/write/bash/web/delegation/skill tools (no `workflow` or `writeMemory`) plus MCP tools (`mcp__*`).
+- Built-ins: `default` has all agent tools plus everything else; `explorer` is read-only; `reviewer` reads and runs commands to prove findings without editing files; `worker` has file edit/write/bash/web/delegation/skill tools (no `workflow` or `writeMemory`) plus MCP tools (`mcp__*`).
 - Unknown or unsupported entries never grant extra access; they remove or omit the tool and add a note.
 
 ### Notes on edits

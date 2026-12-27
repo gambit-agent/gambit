@@ -16,7 +16,7 @@ test('entries with attachments are not steerable', () => {
 })
 
 test('commands wait for the turn to end instead of reaching the model as words', () => {
-  for (const value of ['/goal ship it', '/swarm find the bug', '!npm test', '# always use tabs', '  /model']) {
+  for (const value of ['/goal ship it', '/swarm find the bug', '/review fix', '!npm test', '# always use tabs', '  /model']) {
     expect(isSteerable({ value })).toBe(false)
   }
   for (const value of ['use and/or here', 'what about item #3?', 'wait!', '@reviewer check it', '@src/a.ts is wrong']) {
