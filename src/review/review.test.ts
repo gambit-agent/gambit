@@ -831,14 +831,8 @@ test('an interrupted review keeps the findings that were finished and marks the 
         proof: 'Proof path.',
       }],
     }), 'Done.'],
-    'Reviewer 2': [async () => {
-      await new Promise<void>((resolve) => {
-        if (controller.signal.aborted) resolve()
-        else controller.signal.addEventListener('abort', () => resolve(), { once: true })
-      })
-      return { fails: 'aborted' }
-    }],
-    'Reviewer 3': [async () => {
+    // A small change gets one reviewer, so the check is what is still at work.
+    'Checker 1': [async () => {
       await new Promise<void>((resolve) => {
         if (controller.signal.aborted) resolve()
         else controller.signal.addEventListener('abort', () => resolve(), { once: true })
