@@ -1,7 +1,9 @@
 namespace gambit.tui
 
 priv fn state() -> AppState {
-    new_state(Setup { model: "deepseek/deepseek-chat", effort: .Some("high"), mode: .Normal, session: "0fa4a5c1", place: "~/dev/x", overhead: 1_100 })
+    let s = new_state(Setup { model: "deepseek/deepseek-chat", effort: .Some("high"), mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    apply_msg(mut s, .Overhead(1_100))
+    s
 }
 
 priv fn screen(mut s: AppState, cols: u16, rows: u16) -> str {
@@ -174,7 +176,7 @@ test "the command menu filters, completes and runs" {
     let s = state()
     s.input.set_text("/")
     let menu = screen(mut s, 90, 30)
-    assert menu.contains("/ — 8 commands") && menu.contains("/help  command · Show commands and keys") && menu.contains("/themes")
+    assert menu.contains("/ — 10 commands") && menu.contains("/help  command · Show commands and keys") && menu.contains("/themes")
     s.input.set_text("/pe")
     let _ = press(mut s, terminal.KEY_TAB)
     assert s.input.text() == "/permissions"
@@ -183,6 +185,35 @@ test "the command menu filters, completes and runs" {
     assert enter(mut s, "/quit") is .Quit
     let _ = enter(mut s, "/bogus x")
     assert last(s).text.starts_with("Unknown command /bogus")
+}
+
+test "notes, memories and skills" {
+    let s = state()
+    let _ = enter(mut s, "# always use tabs")
+    assert s.jobs == [Job.Remember("always use tabs")] && last(s).text == "# always use tabs" && !s.busy
+    let _ = enter(mut s, "#")
+    assert s.jobs.len() == 1 && last(s).text == "Usage: # <memory entry>"
+    s.jobs = []
+    let _ = enter(mut s, "/memory")
+    let _ = enter(mut s, "/memory forget Commit language")
+    assert s.jobs == [Job.ListMemories, Job.Forget("Commit language")]
+    let _ = enter(mut s, "/memory lose x")
+    assert s.jobs.len() == 2 && last(s).text == MEMORY_USAGE
+    s.jobs = []
+    let _ = enter(mut s, "/skill")
+    assert s.jobs.is_empty() && last(s).text.starts_with("Usage: /skill")
+    let _ = enter(mut s, "/skill tidy the imports")
+    assert s.jobs == [Job.RunSkill { name: "tidy", task: "the imports" }] && s.busy && last(s).text == "/skill tidy the imports"
+    let _ = enter(mut s, "/skill tidy")
+    assert s.jobs.len() == 1
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .Some("Skill not found: tidy."), interrupted: false })
+    assert !s.busy && last(s).kind == BlockKind.Failure && s.context == 1_100
+
+    let save = Call { name: "writeMemory", arguments: "{\"type\":\"feedback\",\"name\":\"Tabs\",\"description\":\"Use tabs\",\"content\":\"x\"}" }
+    assert question_for(save) == "Remember (feedback) Tabs: Use tabs"
+    let rows = call_rows(Call { status: .Some(.Completed), ..save }, 0)
+    assert rows[0].text() == "• Saved feedback memory" && rows[1].text() == "  └ Use tabs"
+    assert call_rows(ran("activateSkill", "{\"name\":\"tidy\"}", "", .Completed), 0)[0].text() == "• Activated skill tidy"
 }
 
 test "Escape and Ctrl+C stop a turn, and a second Ctrl+C soon after quits" {

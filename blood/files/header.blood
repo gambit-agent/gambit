@@ -1,0 +1,149 @@
+/// Files that start with a YAML header between `---` lines, such as skills and memories.
+namespace gambit.files
+
+/// One header entry. A list is kept as its items.
+struct Field {
+    name: str,
+    values: Vec<str>,
+}
+
+pub struct Document {
+    fields: Vec<Field>,
+    pub has_header: bool,
+    /// Everything after the header.
+    pub body: str,
+}
+
+/// The text of `name`, with list items separated by commas. Empty when it is missing. An entry of
+/// the header itself comes before one inside another, such as `type` below `metadata`.
+pub fn Document.get(doc: Document, name: str) -> str {
+    for field in doc.fields {
+        if field.name == name {
+            return std.text.join(field.values, ", ").trim().clone()
+        }
+    }
+    ""
+}
+
+/// Adds the entries of a map. Those of maps inside it go to `inner`, under their own names.
+fn read_map(doc: yaml.Doc, map: yaml.NodeId, mut out: Vec<Field>, mut inner: Vec<Field>) {
+    // Keys and values take turns.
+    let next = doc.first_child(map)
+    while next is .Some(key) {
+        let .Some(value) = doc.next_child(map, key) else { return }
+        next = doc.next_child(map, value)
+        let .Some(name) = doc.as_str(key) else { continue }
+        let values: Vec<str> = []
+        match doc.kind(value) {
+            .Seq => for i in 0..doc.child_count(value) {
+                if doc.at(value, i) is .Some(item) && doc.as_str(item) is .Some(text) {
+                    values.push(text.clone())
+                }
+            },
+            .Map => {
+                let deeper: Vec<Field> = []
+                read_map(doc, value, mut inner, mut deeper)
+                inner.append_move(deeper)
+            }
+            _ => if !doc.is_null(value) && doc.as_str(value) is .Some(text) {
+                values.push(text.clone())
+            },
+        }
+        out.push(Field { name: name.clone(), values })
+    }
+}
+
+fn read_yaml(header: str) -> Vec<Field> fails { yaml.Error } {
+    let doc = yaml.parse(header)?
+    let out: Vec<Field> = []
+    let inner: Vec<Field> = []
+    if doc.root_id() is .Some(root) && doc.kind(root) is .Map {
+        read_map(doc, root, mut out, mut inner)
+    }
+    out.append_move(inner)
+    out
+}
+
+/// `text` without one pair of quotes around it.
+fn unquote(text: str) -> str {
+    let quoted = text.len() >= 2 && ((text.starts_with("\"") && text.ends_with("\"")) || (text.starts_with("'") && text.ends_with("'")))
+    if quoted { text[1..text.len() - 1].clone() } else { text.clone() }
+}
+
+/// A header YAML refuses, read line by line. Common in the wild: `description: Use when: ...`.
+fn read_plainly(header: Vec<str>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for line in header {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("#") {
+            continue
+        }
+        if text.starts_with("- ") && !out.is_empty() {
+            let item = text[2..].trim().clone()
+            out[out.len() - 1].values.push(unquote(item))
+            continue
+        }
+        // Indented lines belong to the entry above.
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !out.is_empty() {
+                let last = out.len() - 1
+                let before = std.text.join(out[last].values, " ")
+                out[last].values = ["${before} ${text}".trim().clone()]
+            }
+            continue
+        }
+        if (try text.find(":")) is .Ok(at) && at > 0 {
+            let value = text[at + 1..].trim().clone()
+            let is_block = value == "|" || value == ">" || value == "|-" || value == ">-"
+            out.push(Field { name: text[0..at].trim().clone(), values: if value.is_empty() || is_block { [] } else { [unquote(value)] } })
+        }
+    }
+    out
+}
+
+/// Splits a file into its header and the rest. Never fails: people write these by hand.
+pub fn parse(text: str) -> Document {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let end: u64 = 0
+    if lines[0].trim_end() == "---" {
+        for i in 1..lines.len() {
+            if lines[i].trim() == "---" {
+                end = i
+                break
+            }
+        }
+    }
+    if end == 0 {
+        return Document { fields: [], has_header: false, body: text.clone() }
+    }
+    let header: Vec<str> = lines.slice(1, end)
+    let fields = try { read_yaml(std.text.join(header, "\n"))? } catch {
+        yaml.Error { .. } => read_plainly(header)
+    }
+    Document { fields, has_header: true, body: std.text.join(lines.slice(end + 1, lines.len()), "\n") }
+}
+
+/// Splits a list of tools on commas and spaces, keeping `Bash(git add:*)` whole.
+pub fn split_tools(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let entry = ""
+    let depth: u64 = 0
+    for c in text.chars() {
+        if depth == 0 && (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '[' || c == ']') {
+            if !entry.is_empty() {
+                out.push(unquote(std.mem.take(mut entry)))
+            }
+            continue
+        }
+        if c == '(' {
+            depth += 1
+        } else if c == ')' && depth > 0 {
+            depth -= 1
+        }
+        entry.push_char(c)
+    }
+    if !entry.is_empty() {
+        out.push(unquote(entry))
+    }
+    out
+}

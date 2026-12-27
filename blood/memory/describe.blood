@@ -1,0 +1,68 @@
+/// Memories as the model and the user read them.
+namespace gambit.memory
+
+/// Most that memories add to every request, about 4,000 tokens.
+const BUDGET: u64 = 16_000
+const MAX_DESCRIPTION: u64 = 300
+const MORE_IN_FILE: str = " (more in file)"
+
+/// How to use memories. Part of every system prompt.
+pub const POLICY: str = """
+# Memory
+You have persistent memory across sessions. Everything saved for this project is listed under "Saved memories", when there is any.
+- When the user asks you to remember something, save it with `writeMemory` right away. When they ask you to forget something, use `deleteMemory`.
+- Also save, without being asked, corrections and preferences that will matter in later sessions. Do not save what the code, git history or project docs already record, or details of the current task only.
+- Types: `user` (who they are) and `feedback` (how they want you to work) apply in every project; `project` (goals, constraints, decisions) and `reference` (where to find things) apply in this project only.
+- Before saving, check the list: reuse the exact name to update a memory instead of adding a near-duplicate, and delete ones that turn out to be wrong.
+"""
+
+/// One memory in one line.
+pub fn Memory.line(memory: Memory) -> str {
+    "- **${memory.name}** (${memory.kind.name()}, ${memory.file}): ${gambit.files.shorten(memory.description, MAX_DESCRIPTION)}"
+}
+
+fn has_more(memory: Memory) -> bool {
+    memory.description.len() > MAX_DESCRIPTION || gambit.files.one_line(memory.content) != memory.description
+}
+
+/// The memories for the system prompt. All are listed, so that following one never depends on how
+/// a request is worded; standing ones are included in full while they fit.
+///
+/// The text depends on nothing but the memories: any other change would cost the provider's cache.
+pub fn Store.describe(store: Store, memories: Vec<Memory>) -> str {
+    if memories.is_empty() {
+        return ""
+    }
+    let ordered: Vec<Memory> = memories.filter { memory => memory.kind.is_global() }
+    ordered.append_move(memories.filter { memory => !memory.kind.is_global() })
+    let left = BUDGET
+    let shown: u64 = 0
+    let lines: Vec<str> = []
+    for memory in ordered {
+        let line = memory.line()
+        let size = line.len() + (if has_more(memory) { MORE_IN_FILE.len() } else { 0 }) + 1
+        if size > left {
+            break
+        }
+        left -= size
+        shown += 1
+        lines.push(line)
+    }
+    for i in 0..shown {
+        let memory = ordered[i]
+        if !has_more(memory) {
+            continue
+        }
+        let body = "  ${memory.content.replace("\n", "\n  ")}"
+        if memory.kind.is_global() && body.len() < left {
+            left -= body.len() + 1
+            lines[i] = "${lines[i]}\n${body}"
+        } else {
+            lines[i] = "${lines[i]}${MORE_IN_FILE}"
+        }
+    }
+    if shown < ordered.len() {
+        lines.push("(${ordered.len() - shown} more not listed; see MEMORY.md in that directory.)")
+    }
+    "## Saved memories\nFollow `user` and `feedback` memories as standing instructions unless the current request says otherwise. `project` and `reference` memories record what was true when saved; verify them before relying on details.\nFiles are in ${store.dir}. Use `read` on the full path when an entry marked \"more in file\" is relevant.\n\n${std.text.join(lines, "\n")}"
+}

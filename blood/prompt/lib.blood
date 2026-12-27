@@ -1,0 +1,125 @@
+/// The system prompt: built-in instructions, what the workspace adds, memories and environment.
+namespace gambit.prompt
+
+const WORKSPACE_FILE: str = "system.prompt.md"
+const WORKSPACE_HEADER: str = "## Workspace system prompt additions (from system.prompt.md)\n\nThe workspace provides the following additional system prompt instructions. They supplement the built-in instructions above."
+const DOC_SEPARATOR: str = "\n\n--- project-doc ---\n\n"
+
+/// Which project documents are read, and how much of them.
+@derive(std.Eq, std.Show)
+pub struct DocLimits {
+    pub max_bytes: u64 = 64_000,
+    /// Names looked for in folders without an `AGENTS.md`.
+    pub other_names: Vec<str> = [],
+}
+
+/// Whether a workspace file is a copy of the built-in prompt, perhaps of another version: the
+/// repository of Gambit has one.
+fn is_copy(text: str) -> bool {
+    text.trim() == BUILTIN.trim() || (text.starts_with(ORIGINAL_START) && text.len() < ORIGINAL_LENGTH + ORIGINAL_LENGTH / 10)
+}
+
+/// The built-in prompt with the workspace's `system.prompt.md`, which adds to it, or replaces it
+/// when its header says `mode: replace`.
+fn base(root: str) -> str needs { std.sys.Fs } {
+    let own = BUILTIN.trim()
+    let doc = gambit.files.parse((gambit.files.read(gambit.paths.join(root, WORKSPACE_FILE)) ?? "").trim())
+    let text = doc.body.trim()
+    if text.is_empty() {
+        return own.clone()
+    }
+    if std.text.lower(doc.get("mode")) == "replace" {
+        return text.clone()
+    }
+    if is_copy(text) { own.clone() } else { "${own}\n\n${WORKSPACE_HEADER}\n\n${text}" }
+}
+
+/// The folders from the top of the repository down to `root`.
+fn folders_down_to(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let here = std.path.normalize_in(flavor, std.sys.Fs.resolve(root) ?? root.clone())
+    let top = gambit.paths.project_root(here)
+    let out: Vec<str> = [here.clone()]
+    let current = here
+    while !gambit.paths.same(current, top) {
+        let up = std.path.parent_in(flavor, current) ?? break
+        out.push(up.clone())
+        current = up
+    }
+    out.reverse()
+    out
+}
+
+/// `AGENTS.md` of every folder on the way to `root`, the general ones first.
+pub fn project_docs(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
+    let left = limits.max_bytes
+    let parts: Vec<str> = []
+    let names: Vec<str> = ["AGENTS.md"]
+    for name in limits.other_names {
+        names.push(name.clone())
+    }
+    for folder in folders_down_to(root) {
+        for name in names {
+            let path = gambit.paths.join(folder, name)
+            if !gambit.files.exists(path) {
+                continue
+            }
+            let text = gambit.files.read(path) ?? ""
+            let kept = text[0..text.floor_char_boundary(std.num.min(left, text.len()))].clone()
+            if !kept.trim().is_empty() {
+                left -= kept.len()
+                parts.push(kept)
+            }
+            // One file per folder.
+            break
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// The instructions that come from files: built in, of the workspace, and of the project.
+pub fn instructions(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
+    let docs = project_docs(root, limits)
+    if docs.is_empty() { base(root) } else { "${base(root)}${DOC_SEPARATOR}${docs}" }
+}
+
+/// Everything the model is told up front. Kept by whoever runs a conversation, so that the text
+/// stays the same from turn to turn and the provider can cache it.
+@derive(std.Eq, std.Show)
+pub struct Briefing {
+    pub root: str,
+    pub version: str,
+    pub memory: gambit.memory.Store,
+    pub instructions: str,
+    /// Text the user adds for this run.
+    pub additions: Vec<str> = [],
+    /// What `describe_environment` said, and on which day.
+    environment: str = "",
+    day: str = "",
+}
+
+pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits) -> Briefing needs { std.sys.Fs } {
+    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions: instructions(root, limits) }
+}
+
+/// Looks at the environment again before the next turn. For when another conversation is opened.
+pub fn Briefing.refresh(mut briefing: Briefing) { briefing.day = "" }
+
+/// The system prompt for a turn. Memories are read every time, so that one saved or edited
+/// anywhere counts at once.
+pub fn Briefing.text(mut briefing: Briefing, model: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let today = local_day()
+    if briefing.day != today {
+        briefing.environment = describe_environment(briefing.root, today)
+        briefing.day = today
+    }
+    let parts: Vec<str> = [briefing.instructions.clone()]
+    for text in briefing.additions {
+        parts.push(text.clone())
+    }
+    parts.push(gambit.memory.POLICY.trim().clone())
+    parts.push(briefing.memory.describe(briefing.memory.list()))
+    parts.push(briefing.environment.clone())
+    parts.push("You are Gambit ${briefing.version}, running on the model `${model}`. If asked, say so; there is no need to look it up.")
+    std.text.join(parts.filter { part => !part.trim().is_empty() }, "\n\n")
+}

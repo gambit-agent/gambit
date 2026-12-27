@@ -1,0 +1,104 @@
+namespace gambit.memory
+
+priv fn store_of(project: str) -> Store { Store { dir: "/data/memory", project: project.clone() } }
+
+priv fn contents(memories: Vec<Memory>) -> Vec<str> { memories.map { memory => memory.content.clone() } }
+
+priv fn memory(name: str, kind: Kind, description: str, content: str) -> Memory {
+    Memory { file: "${slug(name)}.md", name: name.clone(), description: description.clone(), kind, updated: "2026-01-01", content: content.clone() }
+}
+
+test "saves a memory, lists it in the index, and replaces it by name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = store_of("/a")
+        let (first, is_new) = store.save(.feedback, "Commit language", "Write commits in Spanish", "Spanish.")?
+        assert is_new && first.file == "commit-language.md"
+        assert std.sys.Fs.read_text("/data/memory/MEMORY.md")?.contains("- [Commit language](commit-language.md) (feedback) — Write commits in Spanish")
+        let (_, again) = store.save(.feedback, "commit  LANGUAGE", "Write commits in French", "French.")?
+        assert !again && contents(store.list()) == ["French."]
+        assert (try store.save(.user, " ", "d", "c")).is_err()
+    }
+}
+
+test "preferences apply everywhere, project memories where they were saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (a, b) = (store_of("/a"), store_of("/b"))
+        let _ = a.save(.user, "Name", "Is called Ana", "Ana")?
+        let _ = a.save(.project, "Target", "Fly", "A deploys to Fly")?
+        let _ = b.save(.project, "Target", "AWS", "B deploys to AWS")?
+        assert a.list().len() == 2 && contents(a.list()).contains("A deploys to Fly")
+        assert b.list().len() == 2 && contents(b.list()).contains("B deploys to AWS")
+        // Forgetting B's cannot reach A's of the same name.
+        assert b.remove("Target")?.is_some() && b.remove("Target")?.is_none()
+        assert contents(a.list()).contains("A deploys to Fly")
+        assert a.remove("name.md")?.is_some() && b.list().is_empty()
+    }
+}
+
+test "names that map to the same file, or to the index, are kept apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = store_of("/a")
+        let names: Vec<str> = ["Memory", "memory!", "日本語で返信", "🚀", "\"quoted\"", "a: b #c", "it's \"x\": y", "- dash", "C:\\x: y"]
+        for name in names {
+            let _ = store.save(.feedback, name, "${name} described", name)?
+        }
+        let saved = store.list()
+        assert saved.len() == names.len()
+        for name in names {
+            if !saved.any({ memory => memory.name == name && memory.description == "${name} described" }) {
+                let _ = dbg(name.clone())
+                assert false
+            }
+        }
+        assert slug("Memory") == "memory" && slug("日本語で返信") == "日本語で返信" && slug("🚀") == "note" && slug(" a--B ") == "a-b"
+    }
+}
+
+test "memories people write by hand count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/memory/sub.md")?
+        std.sys.write_text("/data/memory/tabs.md", "# Always indent with tabs\n\nNever spaces.\n")?
+        std.sys.write_text("/data/memory/nested.md", "---\nname: Nested\ndescription: d\nmetadata:\n  type: user\n---\nbody\n")?
+        std.sys.write_text("/data/memory/empty.md", "")?
+        let saved = store_of("/a").list()
+        assert saved.len() == 2
+        assert saved.any { memory => memory.name == "tabs" && memory.description == "Always indent with tabs" && memory.kind == Kind.feedback }
+        assert saved.any { memory => memory.name == "Nested" && memory.kind == Kind.user }
+    }
+}
+
+test "notes that share their first words do not overwrite each other" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let store = store_of("/a")
+        let first = store.add_note("Always run the tests before you push to main")?
+        let second = store.add_note("Always run the tests before you tag a release")?
+        let repeated = store.add_note("Always run the tests before you push to main")?
+        assert second.file != first.file && repeated.file == first.file && store.list().len() == 2
+        assert (try store.add_note("  ")).is_err()
+    }
+}
+
+test "standing instructions are listed in full, the rest on demand" {
+    let store = store_of("/a")
+    assert store.describe([]) == ""
+    let text = store.describe([
+        memory("Deploys", .project, "Deploys go to Fly", "Deploys go to Fly.\nRegion: mad"),
+        memory("Commit language", .feedback, "Write commits in Spanish", "Write commits in Spanish"),
+        memory("Style", .feedback, "How to answer", "Be terse.\nNo recaps."),
+    ])
+    assert text.contains("- **Commit language** (feedback, commit-language.md): Write commits in Spanish\n")
+    assert text.contains("How to answer\n  Be terse.\n  No recaps.")
+    assert text.contains("Deploys go to Fly (more in file)") && !text.contains("Region: mad")
+    assert text.find("Commit language")? < text.find("Deploys")?
+}
+
+test "many memories stay within the budget and say what is left out" {
+    let store = store_of("/a")
+    assert store.describe([memory("Huge", .user, "Too long to inline", "x".repeat(BUDGET))]).contains("Too long to inline (more in file)")
+    let many: Vec<Memory> = []
+    for i in 0..400u64 {
+        many.push(memory("Memory ${i}", .user, "d".repeat(100), "d".repeat(100)))
+    }
+    let text = store.describe(many)
+    assert text.len() < BUDGET + 1_000 && text.contains(" more not listed; see MEMORY.md")
+}

@@ -2,7 +2,7 @@
 ///
 /// Each tool's arguments are one struct in `args.blood`. Its fields parse the call, and its doc
 /// comments become the JSON Schema the model reads, so the two cannot disagree. The work is in
-/// `files.blood`, `search.blood`, `patch_tool.blood` and `shell.blood`.
+/// `files.blood`, `search.blood`, `patch_tool.blood`, `shell.blood` and `knowledge.blood`.
 namespace gambit.tools
 
 /// Longest result sent to the model.
@@ -17,6 +17,10 @@ pub struct Workspace {
     pub bash: str = "bash",
     /// Other folders that may be read, such as installed skills and saved memories.
     pub readable: Vec<str> = [],
+    /// Saved memories. Without a store the model has no tools for them.
+    pub memory: Option<gambit.memory.Store> = .None,
+    /// Where skills are installed.
+    pub shelves: Vec<gambit.skills.Shelf> = [],
 }
 
 /// What the model gets back from a call.
@@ -24,6 +28,8 @@ pub struct Workspace {
 pub struct ToolResult {
     pub text: str,
     pub ok: bool,
+    /// The skill the call activated.
+    pub active: Option<Active> = .None,
 }
 
 /// Why a call did nothing; `message` tells the model what to do differently.
@@ -36,9 +42,9 @@ fn def<T: std.JsonSchema>(name: str, description: str) -> gambit.providers.ToolD
     gambit.providers.tool_def(name.clone(), description.clone(), T.json_schema().encode())
 }
 
-/// Tool definitions sent with every request.
-pub fn tool_defs() -> Vec<gambit.providers.ToolDef> {
-    [
+/// Tool definitions sent with every request. Skills are looked up each time.
+pub fn tool_defs(ws: Workspace) -> Vec<gambit.providers.ToolDef> needs { std.sys.Fs } {
+    let out: Vec<gambit.providers.ToolDef> = [
         def<ReadArgs>("read", "Read a file or directory with line-numbered, paged output using path, offset, and limit."),
         def<WriteArgs>("write", "Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes."),
         def<EditArgs>("edit", "Replace exact text in an existing workspace file using oldString and newString."),
@@ -47,6 +53,15 @@ pub fn tool_defs() -> Vec<gambit.providers.ToolDef> {
         def<GrepArgs>("grep", "Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names."),
         def<PatchArgs>("patchFile", "Apply a git-style unified diff in the workspace. Supports single-file or multi-file update/create/delete/rename patches; omit path for multi-file patches. Do not use apply_patch formatted patches."),
     ]
+    if ws.memory.is_some() {
+        out.push(def<WriteMemoryArgs>("writeMemory", "Save a memory that is loaded in every later session. Use it whenever the user asks you to remember something, and for non-derivable preferences, corrections and project context that will matter later. Reusing the name of a saved memory replaces it."))
+        out.push(def<DeleteMemoryArgs>("deleteMemory", "Forget a saved memory. Use it when the user asks you to forget something or a memory turns out to be wrong."))
+    }
+    let skills = gambit.skills.installed(ws.shelves)
+    if !skills.is_empty() {
+        out.push(def<ActivateSkillArgs>("activateSkill", gambit.skills.catalog(skills)))
+    }
+    out
 }
 
 /// The id a tool goes by today. Saved conversations and prompts may hold an older one.
@@ -73,6 +88,7 @@ fn parse_args<T: std.Json>(arguments: str) -> T fails { ToolError } {
 fn dispatch(ws: Workspace, name: str, arguments: str, visible: |str| -> bool, stopped: || -> bool) -> str needs {
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Clock,
 } fails { ToolError } {
     match canonical_id(name) {
         "read" => read_path(ws, parse_args<ReadArgs>(arguments)?)?,
@@ -82,6 +98,8 @@ fn dispatch(ws: Workspace, name: str, arguments: str, visible: |str| -> bool, st
         "glob" => find_files(ws, parse_args<GlobArgs>(arguments)?, visible)?,
         "grep" => search_files(ws, parse_args<GrepArgs>(arguments)?, visible)?,
         "patchFile" => apply_patch(ws, parse_args<PatchArgs>(arguments)?)?,
+        "writeMemory" => write_memory(ws, parse_args<WriteMemoryArgs>(arguments)?)?,
+        "deleteMemory" => delete_memory(ws, parse_args<DeleteMemoryArgs>(arguments)?)?,
         _ => fail ToolError { message: "Unknown tool \"${name}\". Available tools: read, write, edit, bash, glob, grep, patchFile." },
     }
 }
@@ -91,7 +109,14 @@ fn dispatch(ws: Workspace, name: str, arguments: str, visible: |str| -> bool, st
 pub fn execute(ws: Workspace, name: str, arguments: str, visible: |str| -> bool, stopped: || -> bool) -> ToolResult needs {
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Clock,
 } {
+    if name == "activateSkill" {
+        let done = try { activate(ws, parse_args<ActivateSkillArgs>(arguments)?.name)? } catch {
+            ToolError { message } => return ToolResult { text: message.clone(), ok: false }
+        }
+        return ToolResult { text: done.0, ok: true, active: .Some(done.1) }
+    }
     match try dispatch(ws, name, arguments, visible, stopped) {
         .Ok(text) => ToolResult { text, ok: true },
         .Err(error) => ToolResult { text: error.message.clone(), ok: false },

@@ -364,3 +364,13 @@ Where the notes above disagree with it, it is right.
 - **Checked** with the compiled programs on Windows 11, against OpenRouter and in a pseudo-terminal:
   tools, `--continue`, `/resume`, permission questions, stopping a reply and a running command.
   103 tests pass; `blood check` and `blood lint` are clean. Not run on Linux or macOS.
+
+### System prompt, memories and skills (2026-12-27)
+
+- **New packages:** `gambit.files`, `gambit.memory`, `gambit.skills`, `gambit.prompt`.
+- The model now gets the project's `AGENTS.md`, the workspace's `system.prompt.md`, saved memories,
+  the date, platform and git state. The text stays the same between turns so that it can be cached.
+- New tools `writeMemory`, `deleteMemory` and `activateSkill`; `/memory`, `/skill` and `# note` in
+  the terminal UI. The `allowed-tools` of a skill limits the rest of the turn.
+- **Checked** with the compiled programs on Windows 11 against OpenRouter: project instructions
+  followed, a skill's limit enforced, a memory saved in one run and used in the next. 145 tests pass.

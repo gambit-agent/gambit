@@ -20,9 +20,13 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | Package | Job | Built on |
 |---|---|---|
 | `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
+| `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
 | `gambit.providers` | OpenRouter client | `http`, `std.Json` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
+| `gambit.memory` | Saved memories, and how the model is told | |
+| `gambit.skills` | Installed skills and their instructions | |
+| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services | |
 | `gambit.session` | Saved conversations | `std.Uuid` |
@@ -41,7 +45,8 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `bash`: time limit, stops when the user stops. Partly: no `background`
 - [ ] `updateTodos`, `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
 - [ ] `webFetch`, `webSearch` (`http`, `html`)
-- [ ] `writeMemory`, `deleteMemory`, `activateSkill`, `slashCommand`
+- [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
+- [ ] `slashCommand` and commands from `.gambit/commands`
 - [ ] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `cancelTask`
 - [ ] MCP tools, also on demand. Blood's `mcp` package is a server; the client side goes on `jsonrpc`
 - [ ] `workflow`. Scripts are JavaScript today; needs a decision
@@ -51,7 +56,8 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Saving, `--continue`, `--resume`, conversations of either version
 - [x] Permission modes, rules of the user and the project, `--allowed-tools`, trusted folders (read only)
 - [x] Step limit, `--max-cost`
-- [ ] System prompt: project docs (`AGENTS.md`), memories, skills, environment. Today a fixed text
+- [x] System prompt: `system.prompt.md` of the workspace, `AGENTS.md`, memories, skills, environment
+- [ ] Built-in skills `gambit` and `gambit-config`. They describe the TypeScript version, so they move with the cutover
 - [ ] Turn context, next steps, goals
 - [ ] Compaction and summaries. Long conversations fail when the model's window is full
 - [ ] Undo and redo of file changes, fork, tree
@@ -81,7 +87,8 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Trust question
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [ ] Messages to a running turn
-- [ ] Commands: `/connect /compact /context /cost /diff /memory /hooks /agents /mcp /team /goal /swarm /review /workflow /loop /skill /sidebar /fork /tree /redo`
+- [x] `/memory`, `/skill`, and `# note` to save a memory
+- [ ] Commands: `/connect /compact /context /cost /diff /hooks /agents /mcp /team /goal /swarm /review /workflow /loop /sidebar /fork /tree /redo`
 
 ### Around it
 
@@ -94,8 +101,8 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Order
 
-1. System prompt with project docs, memories and skills, then compaction: without them long or
-   real work is worse than in the TypeScript version.
+1. `@file` mentions and `!` commands, then compaction: without it long work is worse than in the
+   TypeScript version.
 2. Plan mode, questions and todos; hooks.
 3. Background tasks, then agents; teams, loops, `/review` and goals build on them.
 4. Providers, MCP, web tools.
@@ -107,6 +114,11 @@ Done means it works and is tested. Partly says what is missing.
 - `diff.apply_unified` is not used for `patchFile`: it trusts the line counts in hunk headers, which
   models often get wrong. `edit` and previews do use `diff`.
 - `walk` and `regex` replace the `bgrep` program for `glob` and `grep`; nothing has to be installed.
+- `git` (the package) reads branches, but the status for the system prompt comes from the `git`
+  program. The package does not apply line-ending settings, so on Windows it reports untouched files
+  as changed. It also ignores the global ignore file and refuses some clones.
+- `yaml` refuses headers such as `description: Use when: ...`, which skills often have. Those are
+  read line by line instead.
 - No package reads shell commands, so `gambit.permissions` has a small reader of its own.
 
 - `tui.run` has no hook for painting a canvas, so the welcome scene is drawn as rows of text.
@@ -118,6 +130,8 @@ Done means it works and is tested. Partly says what is missing.
   `--permission-mode` used to fall back to allowing everything.
 - Plan mode and Accept-edits count fewer commands as harmless: settings in front of a command
   (`GIT_EXTERNAL_DIFF=x git diff`), `sed` beyond printing lines, `sort -ofile`, `hostname name`.
+- The built-in prompt (`blood/prompt/builtin.blood`) only describes what this version can do. Extend
+  it with each feature, from `system.prompt.md`.
 - Images in older conversations are left out when they are continued.
 - Rules for tools that are not ported yet (`WebFetch`, `Agent`, MCP) are read but have nothing to
   apply to. Their limits must be ported together with the tools.

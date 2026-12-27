@@ -63,8 +63,11 @@ layer Screen(
         }
     }
 
-    fn authorize(call: gambit.providers.ToolCall) -> gambit.agent.Verdict {
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> gambit.agent.Verdict {
         let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+        if ready.judge.outside_limits(limits, facts) is .Some(reason) {
+            return .Deny(reason.clone())
+        }
         match gambit.permissions.decide(current_mode(controls), ready.judge.ruling(facts), facts) {
             .Allow => .Allow,
             .Deny(reason) => .Deny(reason.clone()),
@@ -162,6 +165,96 @@ fn describe_rules(ready: gambit.launch.Ready) -> str needs { std.sys.Fs } {
     }
 }
 
+fn describe_memories(store: gambit.memory.Store) -> str needs { std.sys.Fs } {
+    let memories = store.list()
+    if memories.is_empty() {
+        return "No memories saved yet. ${MEMORY_USAGE}"
+    }
+    let lines: Vec<str> = memories.map { memory => memory.line().replace("**", "") }
+    "Saved memories (${store.dir}):\n\n${std.text.join(lines, "\n")}\n\n${MEMORY_USAGE}"
+}
+
+/// Saves a note the user typed after `#`, and what was answered, in the conversation.
+fn remember(line: Line, store: gambit.memory.Store, session: gambit.session.Session, note: str) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    try {
+        session.add_user("# ${note}")?
+        let memory = store.add_note(note)?
+        let said = "Saved memory: ${memory.name} (applies in every project; /memory lists what is saved)"
+        tell(line, Msg.Note { text: said.clone() })
+        session.add_notice(said)?
+    } catch {
+        gambit.memory.MemoryError { message } => tell(line, Msg.Fault { text: message.clone() }),
+        gambit.session.SessionError { message } => tell(line, Msg.Fault { text: message.clone() }),
+    }
+}
+
+/// What a turn starts with.
+struct Start {
+    prompt: str,
+    /// Instructions the user does not see.
+    hidden: Option<str> = .None,
+    active: Option<gambit.tools.Active> = .None,
+}
+
+/// Reads the skill the user asked for.
+fn skill_start(ready: gambit.launch.Ready, name: str, task: str) -> Start needs { std.sys.Fs } fails { gambit.tools.ToolError } {
+    let (text, active) = gambit.tools.activate(ready.agent.workspace, name)?
+    let rest = if task.is_empty() { "Acknowledge that the skill is ready to use." } else { "User task: ${task}" }
+    Start { prompt: "Use the installed skill \"${active.skill}\" for this task.\n\n${rest}", hidden: .Some(text), active: .Some(active) }
+}
+
+/// Runs one turn and tells the UI how it ended. Answers with the conversation after it.
+fn run_turn(
+    line: Line,
+    controls: Controls,
+    answers: std.sync.Channel<Reply>,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    start: Start,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let history = messages
+    try {
+        if start.hidden is .Some(text) {
+            session.add_hidden(text)?
+            history.push(gambit.providers.user_message(text.clone()))
+        }
+        session.add_user(start.prompt)?
+    } catch {
+        gambit.session.SessionError { message } => tell(line, Msg.Fault { text: message.clone() })
+    }
+    ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
+    ready.agent.active = start.active.clone()
+    tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
+    let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
+        gambit.agent.run_prompt(ready.agent, history, start.prompt.clone())
+    }
+    tell(line, Msg.TurnDone {
+        context: outcome.context_tokens,
+        cost: outcome.usage.cost,
+        error: outcome.error.clone(),
+        interrupted: outcome.interrupted,
+    })
+    // The turn may have changed it.
+    tell(line, Msg.Branch { name: branch_of(ready.agent.workspace.root) })
+    outcome.messages.clone()
+}
+
 /// Takes jobs until the UI closes the channel. Owns the open conversation.
 pub fn work(
     requests: std.sync.Channel<Job>,
@@ -188,28 +281,32 @@ pub fn work(
     let session = first.clone()
     let messages = gambit.session.to_messages(history)
     let root = ready.agent.workspace.root.clone()
+    ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
+    tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     loop {
         let job = requests.recv() catch {
             std.sync.ChannelClosed { .. } => return
         }
         match job {
             .Run(prompt) => {
-                session.add_user(prompt) catch {
-                    error => tell(line, Msg.Fault { text: error.message.clone() })
-                }
-                let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
-                    gambit.agent.run_prompt(ready.agent, std.mem.take(mut messages), prompt)
-                }
-                messages = outcome.messages.clone()
-                tell(line, Msg.TurnDone {
-                    context: outcome.context_tokens,
-                    cost: outcome.usage.cost,
-                    error: outcome.error.clone(),
-                    interrupted: outcome.interrupted,
-                })
-                // The turn may have changed it.
-                tell(line, Msg.Branch { name: branch_of(root) })
+                messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), Start { prompt: prompt.clone() })
             }
+            .RunSkill { name, task } => match try skill_start(ready, name, task) {
+                .Ok(start) => messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), start),
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Remember(note) => {
+                messages.push(gambit.providers.user_message("# ${note}"))
+                remember(line, ready.briefing.memory, session, note)
+            }
+            .ListMemories => tell(line, Msg.Note { text: describe_memories(ready.briefing.memory) }),
+            .Forget(name) => match try ready.briefing.memory.remove(name) {
+                .Ok(gone) => match gone {
+                    .Some(memory) => tell(line, Msg.Note { text: "Forgot memory: ${memory.name}" }),
+                    .None => tell(line, Msg.Fault { text: "No saved memory is named \"${name}\". Use /memory to list them." }),
+                },
+                .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+            },
             .SetModel { id, effort } => {
                 ready.agent.model = id.clone()
                 ready.agent.reasoning_effort = effort.clone()
@@ -234,6 +331,7 @@ pub fn work(
                         tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records) })
                         messages = gambit.session.to_messages(records)
                         session = opened.clone()
+                        ready.briefing.refresh()
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
@@ -244,6 +342,7 @@ pub fn work(
                         tell(line, Msg.Opened { id: started.id.clone(), blocks: [] })
                         messages = []
                         session = started.clone()
+                        ready.briefing.refresh()
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }

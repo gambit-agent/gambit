@@ -1,0 +1,174 @@
+/// Agent Skills: folders with a `SKILL.md`, in the project or in the user's home.
+namespace gambit.skills
+
+/// Most the list of skills adds to every request.
+const CATALOG_BUDGET: u64 = 8_000
+const MAX_RESOURCES: u64 = 100
+const MAX_DEPTH: u64 = 4
+
+const INTRO: str = "Activate an installed Agent Skill when a task matches its catalog description. Skills are discovered from `.gambit/skills/` and `.agents/skills/` at the project and user scope. Call this with the exact `name` listed below. The tool returns the skill's SKILL.md instructions and bundled resource paths to read only as needed."
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Scope {
+    Project,
+    User,
+}
+
+pub fn Scope.name(scope: Scope) -> str { if scope is .Project { "project" } else { "user" } }
+
+/// A folder that holds skills.
+@derive(std.Eq, std.Show)
+pub struct Shelf {
+    pub dir: str,
+    pub scope: Scope,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Skill {
+    pub name: str,
+    /// When to use it, for the list.
+    pub description: str,
+    pub scope: Scope,
+    /// Its folder.
+    pub dir: str,
+    pub body: str,
+    pub compatibility: str = "",
+    /// The only tools a turn may use once the skill is active. Empty for no limit.
+    pub allowed_tools: Vec<str> = [],
+}
+
+/// Why a skill cannot be used.
+@derive(std.Eq, std.Show)
+pub struct SkillError {
+    pub message: str,
+}
+
+/// Where skills are looked for, the most specific first.
+pub fn shelves(root: str, data_dir: str, home: Option<str>) -> Vec<Shelf> {
+    let out: Vec<Shelf> = [
+        Shelf { dir: gambit.paths.resolve(root, ".gambit/skills"), scope: .Project },
+        Shelf { dir: gambit.paths.resolve(root, ".agents/skills"), scope: .Project },
+        Shelf { dir: gambit.paths.join(data_dir, "skills"), scope: .User },
+    ]
+    if home is .Some(folder) {
+        out.push(Shelf { dir: gambit.paths.resolve(folder, ".agents/skills"), scope: .User })
+    }
+    out
+}
+
+fn parse_skill(text: str, folder: str, dir: str, scope: Scope) -> Option<Skill> {
+    let doc = gambit.files.parse(text)
+    let description = gambit.files.one_line(doc.get("description"))
+    if description.is_empty() {
+        return .None
+    }
+    let name = doc.get("name")
+    .Some(Skill {
+        name: if name.is_empty() { folder.clone() } else { name },
+        description,
+        scope,
+        dir: dir.clone(),
+        body: doc.body.trim().clone(),
+        compatibility: doc.get("compatibility"),
+        allowed_tools: gambit.files.split_tools(doc.get("allowed-tools")),
+    })
+}
+
+/// The skills that can be used, by name. One on an earlier shelf hides others of its name.
+pub fn installed(shelves: Vec<Shelf>) -> Vec<Skill> needs { std.sys.Fs } {
+    let out: Vec<Skill> = []
+    for shelf in shelves {
+        let folders = std.sys.Fs.list(shelf.dir) ?? []
+        folders.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        for entry in folders {
+            let dir = gambit.paths.join(shelf.dir, entry.name)
+            let .Some(text) = gambit.files.read(gambit.paths.join(dir, "SKILL.md")) else { continue }
+            if parse_skill(text, entry.name, dir, shelf.scope) is .Some(skill) && !out.any({ other => other.name == skill.name }) {
+                out.push(skill)
+            }
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// What the model reads to choose a skill. Ends early when the list gets too long.
+pub fn catalog(skills: Vec<Skill>) -> str {
+    let out = "${INTRO}\nAvailable skills:"
+    for i in 0..skills.len() {
+        let line = "\n- ${skills[i].name} (${skills[i].scope.name()}) — ${skills[i].description}"
+        if out.len() + line.len() > CATALOG_BUDGET {
+            let left = skills.len() - i
+            return "${out}\n… (${left} more ${if left == 1 { "skill" } else { "skills" }})"
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// The skill called `name`, or which ones there are.
+pub fn find(skills: Vec<Skill>, name: str) -> Skill fails { SkillError } {
+    let wanted = name.trim()
+    if wanted.is_empty() {
+        fail SkillError { message: "Skill name cannot be empty." }
+    }
+    for skill in skills {
+        if skill.name == wanted {
+            return skill.clone()
+        }
+    }
+    let names: Vec<str> = skills.map { skill => skill.name.clone() }
+    fail SkillError { message: "Skill not found: ${wanted}. Available skills: ${if names.is_empty() { "(none)" } else { std.text.join(names, ", ") }}" }
+}
+
+/// Files that come with a skill, from its folder.
+fn collect(dir: str, prefix: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        if out.len() >= MAX_RESOURCES {
+            return
+        }
+        let path = "${prefix}${entry.name}"
+        if entry.name.starts_with(".") || path == "SKILL.md" {
+            continue
+        }
+        match entry.kind {
+            .Dir => if depth < MAX_DEPTH && entry.name != "node_modules" {
+                collect(gambit.paths.join(dir, entry.name), "${path}/", depth + 1, mut out)
+            },
+            .File => out.push(path),
+            _ => (),
+        }
+    }
+}
+
+fn escape(text: str) -> str { text.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// The skill as the model gets it: its instructions, where it is, and what comes with it.
+pub fn Skill.instructions(skill: Skill) -> str needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect(skill.dir, "", 0, mut files)
+    let lines: Vec<str> = ["<skill_content name=\"${escape(skill.name)}\" scope=\"${skill.scope.name()}\">"]
+    if !skill.compatibility.is_empty() {
+        lines.push("Compatibility: ${skill.compatibility}\n")
+    }
+    if !skill.allowed_tools.is_empty() {
+        lines.push("Allowed tools for the rest of this turn: ${std.text.join(skill.allowed_tools, ", ")}\n")
+    }
+    lines.push(if skill.body.is_empty() { "(empty skill body)" } else { skill.body.clone() })
+    lines.push("\nSkill directory: ${skill.dir}")
+    lines.push("Files referenced by this skill use paths relative to the skill directory. Use the `read` tool with the full absolute path when loading them. Skill scripts may be run with `bash` by absolute path after inspecting them.")
+    if !files.is_empty() {
+        lines.push("\n<skill_resources>")
+        for file in files {
+            lines.push("  <file>${escape(file)}</file>")
+        }
+        if files.len() >= MAX_RESOURCES {
+            lines.push("  <!-- resource listing truncated -->")
+        }
+        lines.push("</skill_resources>")
+    }
+    lines.push("</skill_content>")
+    std.text.join(lines, "\n")
+}

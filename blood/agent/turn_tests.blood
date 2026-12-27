@@ -33,8 +33,41 @@ layer Frontend.Print: Frontend needs { std.sys.Stdio } {
         }
         std.sys.Stdio.write_out("${line}\n") ?? ()
     }
-    fn authorize(call: gambit.providers.ToolCall) -> Verdict {
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict {
         if call.function.name == "bash" { .Deny("no commands") } else { .Allow }
+    }
+    fn may_read(path: str) -> bool { true }
+    fn stopped() -> bool { false }
+}
+
+/// Activates a skill, then runs two commands.
+layer Model.Skilled: Model {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let (name, arguments) = match request.messages.len() {
+            2 => ("activateSkill", "{\"name\":\"tidy\"}"),
+            4 => ("bash", "{\"command\":\"ls\"}"),
+            6 => ("activateSkill", "{\"name\":\"free\"}"),
+            8 => ("bash", "{\"command\":\"ls\"}"),
+            _ => ("", ""),
+        }
+        let calls: Vec<gambit.providers.ToolCall> = []
+        if !name.is_empty() {
+            calls.push(gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } })
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+}
+
+/// Refuses every call and prints the limits it was asked with.
+layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict {
+        let names: Vec<str> = limits.map { limit => limit.skill.clone() }
+        std.sys.Stdio.write_out("${call.function.name} [${std.text.join(names, ",")}]\n") ?? ()
+        if call.function.name == "bash" { .Deny("no") } else { .Allow }
     }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { false }
@@ -43,7 +76,7 @@ layer Frontend.Print: Frontend needs { std.sys.Stdio } {
 /// A user who stopped the turn before it began.
 layer Frontend.Impatient: Frontend {
     fn show(event: Event) {}
-    fn authorize(call: gambit.providers.ToolCall) -> Verdict { .Allow }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict { .Allow }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { true }
 }
@@ -53,7 +86,7 @@ priv fn config(model: str) -> AgentConfig {
 }
 
 test "a turn runs tools until the model answers" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/a.txt", "hello")?
         let outcome = run_prompt(config("m"), [], "look")
@@ -67,7 +100,7 @@ test "a turn runs tools until the model answers" {
 }
 
 test "a turn that fails or never ends says why" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
         std.sys.Fs.make_dir_all("/w")?
         assert run_prompt(config("broken"), [], "look").error == .Some("provider answered 500: down")
         let endless = run_prompt(config("endless"), [], "look")
@@ -80,8 +113,23 @@ test "a turn that fails or never ends says why" {
 }
 
 test "a stopped turn asks nothing" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Model.Script, Frontend.Impatient } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Model.Script, Frontend.Impatient } {
         let outcome = run_prompt(config("m"), [], "look")
         assert outcome.interrupted && outcome.steps == 0 && outcome.messages.len() == 1
+    }
+}
+
+test "a skill limits the rest of the turn until one without a limit is used" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Skilled, Frontend.Limits } {
+        gambit.files.save("/w/.agents/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: d\nallowed-tools: Read\n---\nx")?
+        gambit.files.save("/w/.agents/skills/free/SKILL.md", "---\nname: free\ndescription: d\n---\nx")?
+        let cfg = AgentConfig {
+            workspace: gambit.tools.Workspace { root: "/w", shelves: gambit.skills.shelves("/w", "/data", .None) }, model: "m", api_key: "k", max_steps: 9,
+        }
+        assert run_prompt(cfg, [], "go").error.is_none()
+        let started = AgentConfig { active: .Some(gambit.tools.Active { skill: "own", allowed: ["Read"] }), ..cfg }
+        assert run_prompt(started, [], "go").error.is_none()
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        assert shown == "activateSkill []\nbash [tidy]\nactivateSkill [tidy]\nbash []\nactivateSkill [own]\nbash [own,tidy]\nactivateSkill [own,tidy]\nbash []\n"
     }
 }

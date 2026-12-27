@@ -10,11 +10,13 @@ pub struct SlashCommand {
     pub description: str,
 }
 
-const COMMANDS: [(str, str); 8] = [
+const COMMANDS: [(str, str); 10] = [
     ("/help", "Show commands and keys"),
     ("/clear", "Start a new conversation"),
     ("/model", "Choose a model"),
     ("/resume", "Open a saved conversation"),
+    ("/skill", "Use a skill: /skill <name> [task]"),
+    ("/memory", "Show saved memories: /memory [forget <name>]"),
     ("/permissions", "Show the rules that apply here"),
     ("/mode", "Change what Gambit may do without asking"),
     ("/themes", "Choose the colours"),
@@ -26,7 +28,10 @@ Enter  send                      Ctrl+J  new line
 Up / Down  earlier prompts       PageUp / PageDown  scroll
 Esc  stop                        Ctrl+C  stop, twice to exit
 Shift+Tab  permission mode       Ctrl+O  show what tools did
+# note  save a memory
 """
+
+pub const MEMORY_USAGE: str = "Usage: /memory, or /memory forget <name>. Start a message with # to save one."
 
 /// True while the input is a slash-command name being typed.
 pub fn menu_open(text: str) -> bool { text.starts_with("/") && !text.contains(" ") }
@@ -228,16 +233,58 @@ pub fn submit(mut s: AppState) -> tui.Action {
         return .Redraw
     }
     s.input.clear()
+    show_input(mut s, text)
+    if text.starts_with("#") {
+        let note = text[1..].trim().clone()
+        if note.is_empty() {
+            fault(mut s, "Usage: # <memory entry>")
+        } else {
+            s.jobs.push(.Remember(note))
+        }
+        return .Redraw
+    }
+    begin_turn(mut s, .Run(text))
+    .Redraw
+}
+
+/// Puts what the user sent into the conversation and the prompt history.
+fn show_input(mut s: AppState, text: str) {
     s.blocks.push(Block { kind: .User, text: text.clone() })
-    s.busy = true
-    s.busy_since = s.now
     s.follow = true
     s.history_pos = .None
     if s.input_history.is_empty() || s.input_history[s.input_history.len() - 1] != text {
         s.input_history.push(text.clone())
     }
-    s.jobs.push(.Run(text))
-    .Redraw
+}
+
+fn begin_turn(mut s: AppState, move job: Job) {
+    s.busy = true
+    s.busy_since = s.now
+    s.jobs.push(job)
+}
+
+/// `/skill <name> [task]`
+fn start_skill(mut s: AppState, command: str, argument: str) {
+    if argument.is_empty() {
+        notice(mut s, "Usage: /skill <name> [task]")
+    } else if s.busy {
+        notice(mut s, "Stop the current turn first (Esc).")
+    } else {
+        let at = argument.find(" ") ?? argument.len()
+        show_input(mut s, command)
+        begin_turn(mut s, .RunSkill { name: argument[0..at].clone(), task: argument[at..].trim().clone() })
+    }
+}
+
+/// `/memory [forget <name>]`
+fn manage_memories(mut s: AppState, argument: str) {
+    if argument.is_empty() || argument == "list" {
+        s.jobs.push(.ListMemories)
+    } else if argument.starts_with("forget ") {
+        s.jobs.push(.Forget(argument[7..].trim().clone()))
+    } else {
+        notice(mut s, MEMORY_USAGE)
+    }
 }
 
 fn run_command(mut s: AppState, command: str) -> tui.Action {
@@ -255,6 +302,8 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
         }
         "/model" => if argument.is_empty() { open_picker(mut s, .Model) } else { choose_model(mut s, argument) },
         "/themes" => open_picker(mut s, .Theme),
+        "/skill" => start_skill(mut s, command, argument),
+        "/memory" => manage_memories(mut s, argument),
         "/permissions" => s.jobs.push(.ListRules),
         "/mode" => {
             let mode: Option<gambit.permissions.Mode> = if argument.is_empty() { .Some(s.mode.next()) } else { gambit.permissions.Mode.parse(argument) }

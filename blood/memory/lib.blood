@@ -1,0 +1,277 @@
+/// Saved memories: files in `~/.gambit/memory` that both versions of Gambit and people edit.
+namespace gambit.memory
+
+const INDEX: str = "MEMORY.md"
+const MAX_SLUG: u64 = 80
+/// Words, letters and description length for a note that comes without a name.
+const NOTE_WORDS: u64 = 6
+const NOTE_NAME: u64 = 60
+const NOTE_DESCRIPTION: u64 = 200
+
+/// What a memory is about. The names are the ones in the files and in tool calls.
+@derive(std.Eq, std.Show, Copy, std.Json, std.JsonSchema)
+pub enum Kind {
+    user,
+    feedback,
+    project,
+    reference,
+}
+
+pub fn Kind.name(kind: Kind) -> str {
+    match kind {
+        .user => "user",
+        .feedback => "feedback",
+        .project => "project",
+        .reference => "reference",
+    }
+}
+
+/// Who someone is and how they want to work holds in every project. The rest holds where it was
+/// learned.
+pub fn Kind.is_global(kind: Kind) -> bool { kind is .user | .feedback }
+
+fn read_kind(name: str) -> Kind {
+    match name {
+        "user" => .user,
+        "project" => .project,
+        "reference" => .reference,
+        _ => .feedback,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Memory {
+    pub file: str,
+    pub name: str,
+    pub description: str,
+    pub kind: Kind,
+    /// Day of the last change.
+    pub updated: str,
+    /// Top folder of the project it belongs to. Empty when it applies everywhere.
+    pub project: str = "",
+    pub content: str,
+}
+
+/// Why nothing was saved or forgotten.
+@derive(std.Eq, std.Show)
+pub struct MemoryError {
+    pub message: str,
+}
+
+/// The memories of one project, with those that apply everywhere.
+@derive(std.Eq, std.Show)
+pub struct Store {
+    /// `~/.gambit/memory`.
+    pub dir: str,
+    pub project: str,
+}
+
+pub fn Store.new(data_dir: str, root: str) -> Store needs { std.sys.Fs } {
+    Store { dir: gambit.paths.join(data_dir, "memory"), project: gambit.paths.project_root(root) }
+}
+
+fn is_same_name(left: str, right: str) -> bool {
+    std.text.lower(gambit.files.one_line(left)) == std.text.lower(gambit.files.one_line(right))
+}
+
+/// File name for a memory, without its ending. Letters of any script stay.
+pub fn slug(name: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.lower(name).chars() {
+        if !std.text.is_alphanumeric(c) {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap {
+            out.push("-")
+            gap = false
+        }
+        out.push_char(c)
+    }
+    let cut = out[0..out.floor_char_boundary(std.num.min(MAX_SLUG, out.len()))].clone()
+    let kept = if cut.ends_with("-") { cut[0..cut.len() - 1].clone() } else { cut }
+    if kept.is_empty() { "note" } else { kept }
+}
+
+fn day(time: std.time.Timestamp) -> str { std.time.format_date(std.time.utc(time).date) }
+
+fn first_of(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+/// Reads one file. What its header leaves out is worked out, so that a plain note counts too.
+fn parse_memory(file: str, text: str, changed: str) -> Option<Memory> {
+    let doc = gambit.files.parse(text)
+    let content = doc.body.trim().clone()
+    let description = doc.get("description")
+    if description.is_empty() {
+        for line in content.lines() {
+            let start = line.skip_bytes(0, { b => b == 35u8 || b == 62u8 || b == 42u8 || b == 45u8 || b == 32u8 })
+            description = gambit.files.one_line(line[start..])
+            if !description.is_empty() {
+                break
+            }
+        }
+    }
+    if description.is_empty() {
+        return .None
+    }
+    .Some(Memory {
+        file: file.clone(),
+        name: first_of(doc.get("name"), file[0..file.len() - 3].clone()),
+        kind: read_kind(doc.get("type")),
+        updated: first_of(doc.get("updated"), changed),
+        project: doc.get("project"),
+        content: first_of(content, description),
+        description,
+    })
+}
+
+/// Every memory of every project, newest first, in an order that does not change by itself.
+fn scan(store: Store) -> Vec<Memory> needs { std.sys.Fs } {
+    let out: Vec<Memory> = []
+    for entry in std.sys.Fs.list(store.dir) ?? [] {
+        let is_note = entry.name.ends_with(".md") && std.text.lower(entry.name) != std.text.lower(INDEX)
+        if !is_note || !(entry.kind is .File) {
+            continue
+        }
+        let path = gambit.paths.join(store.dir, entry.name)
+        // One that disappears meanwhile or cannot be read does not hide the others.
+        let .Some(text) = gambit.files.read(path) else { continue }
+        let changed = match try std.sys.Fs.stat(path) {
+            .Ok(stat) => day(stat.modified),
+            .Err(_) => continue,
+        }
+        if parse_memory(entry.name, text, changed) is .Some(memory) {
+            out.push(memory)
+        }
+    }
+    out.sort_by { a, b =>
+        match std.text.cmp(b.updated, a.updated) {
+            .Equal => std.text.cmp(a.file, b.file),
+            order => order,
+        }
+    }
+    out
+}
+
+fn applies(store: Store, memory: Memory) -> bool { memory.project.is_empty() || gambit.paths.same(memory.project, store.project) }
+
+/// The memories that apply here.
+pub fn Store.list(store: Store) -> Vec<Memory> needs { std.sys.Fs } { scan(store).filter { memory => applies(store, memory) } }
+
+/// A header value that YAML and the TypeScript version, which only takes quotes off, read alike.
+fn header_value(text: str) -> str {
+    let line = gambit.files.one_line(text)
+    let letters = line.chars()
+    let starts_plain = if letters.next() is .Some(first) { std.text.is_alphanumeric(first) } else { false }
+    if starts_plain && !line.contains(": ") && !line.contains(" #") && !line.ends_with(":") {
+        return line
+    }
+    if line.contains("\"") || line.contains("\\") { "'${line.replace("'", "''")}'" } else { "\"${line}\"" }
+}
+
+fn render(memory: Memory) -> str {
+    let project = if memory.project.is_empty() { "" } else { "project: ${header_value(memory.project)}\n" }
+    "---\nname: ${header_value(memory.name)}\ndescription: ${header_value(memory.description)}\ntype: ${memory.kind.name()}\nupdated: ${memory.updated}\n${project}---\n\n${memory.content.trim()}\n"
+}
+
+/// Writes the list people can read. Gambit itself reads the files.
+fn write_index(store: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = ["# Memory index", ""]
+    for memory in scan(store) {
+        let place = if memory.project.is_empty() { "" } else { ", ${memory.project}" }
+        lines.push("- [${memory.name}](${memory.file}) (${memory.kind.name()}${place}) — ${memory.description}")
+    }
+    if lines.len() == 2 {
+        lines.push("No memories saved yet.")
+    }
+    gambit.files.save(gambit.paths.join(store.dir, INDEX), "${std.text.join(lines, "\n")}\n")?
+}
+
+fn free_file(all: Vec<Memory>, name: str) -> str {
+    let base = slug(name)
+    let file = "${base}.md"
+    let number: u64 = 2
+    // Compared without case, as Windows and macOS do: `memory.md` is the index.
+    while std.text.lower(file) == std.text.lower(INDEX) || all.any({ memory => std.text.lower(memory.file) == std.text.lower(file) }) {
+        file = "${base}-${number}.md"
+        number += 1
+    }
+    file
+}
+
+/// Saves a memory, or replaces the one that has this name here. Answers whether it is new.
+pub fn Store.save(store: Store, kind: Kind, name: str, description: str, content: str) -> (Memory, bool) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { MemoryError } {
+    let title = gambit.files.one_line(name)
+    let line = gambit.files.one_line(description)
+    if title.is_empty() || line.is_empty() || content.trim().is_empty() {
+        fail MemoryError { message: "A memory needs a name, a description and content." }
+    }
+    let all = scan(store)
+    let old: Option<str> = .None
+    for memory in all {
+        if old.is_none() && applies(store, memory) && is_same_name(memory.name, title) {
+            old = .Some(memory.file.clone())
+        }
+    }
+    let memory = Memory {
+        file: (old ?? free_file(all, title)).clone(),
+        name: title,
+        description: line,
+        kind,
+        updated: day(std.sys.Clock.wall()),
+        project: if kind.is_global() { "" } else { store.project.clone() },
+        content: content.trim().clone(),
+    }
+    try {
+        gambit.files.save(gambit.paths.join(store.dir, memory.file), render(memory))?
+        write_index(store)?
+    } catch {
+        std.sys.IoError { kind: why, .. } => fail MemoryError { message: "Could not save the memory in ${store.dir}: ${std.text.show(why)}" }
+    }
+    (memory, old.is_none())
+}
+
+/// Saves a free note, named after its first words. One that starts like another is kept beside it.
+pub fn Store.add_note(store: Store, note: str) -> Memory needs { std.sys.Fs, std.sys.Clock } fails { MemoryError } {
+    let content = note.trim().clone()
+    let words = content.split_whitespace()
+    let start = std.text.join(words.slice(0, std.num.min(NOTE_WORDS, words.len())), " ")
+    let base = start[0..start.floor_char_boundary(std.num.min(NOTE_NAME, start.len()))].trim_end().clone()
+    let all = store.list()
+    let name = base.clone()
+    let number: u64 = 2
+    while all.any({ memory => is_same_name(memory.name, name) && memory.content != content }) {
+        name = "${base} (${number})"
+        number += 1
+    }
+    store.save(.feedback, name, gambit.files.shorten(gambit.files.one_line(content), NOTE_DESCRIPTION), content)?.0
+}
+
+/// Forgets the memory with this name or file name. `.None` when there is none.
+pub fn Store.remove(store: Store, name: str) -> Option<Memory> needs { std.sys.Fs } fails { MemoryError } {
+    let all = store.list()
+    let found: Option<Memory> = .None
+    for memory in all {
+        if found.is_none() && is_same_name(memory.name, name) {
+            found = .Some(memory.clone())
+        }
+    }
+    for memory in all {
+        if found.is_none() && (is_same_name(memory.file, name) || is_same_name(memory.file, "${name}.md")) {
+            found = .Some(memory.clone())
+        }
+    }
+    if found is .Some(memory) {
+        try {
+            std.sys.Fs.remove(gambit.paths.join(store.dir, memory.file))?
+            write_index(store)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail MemoryError { message: "Could not forget \"${memory.name}\": ${std.text.show(kind)}" }
+        }
+    }
+    found
+}

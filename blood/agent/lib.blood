@@ -11,10 +11,6 @@ const DOLLAR: str = "$"
 /// Result given to the model for calls that never ran because the user stopped the turn.
 pub const CANCELLED_RESULT: str = "[tool cancelled before completion]"
 
-pub const DEFAULT_SYSTEM_PROMPT: str = """
-You are Gambit, a terminal coding agent. You help the user with software tasks in the current workspace by reading files, editing them and running commands. Use the tools for file and shell work instead of guessing. Start every reply with what you found or changed, be concise, and end with the next step the user can take. Never invent work that was not asked for.
-"""
-
 /// How a tool call ended.
 @derive(std.Eq, std.Show, Copy)
 pub enum ToolStatus {
@@ -49,8 +45,9 @@ pub enum Verdict {
 /// Whoever shows the turn and speaks for the user.
 pub service Frontend {
     fn show(event: Event);
-    /// Decides about one call. May wait for the user.
-    fn authorize(call: gambit.providers.ToolCall) -> Verdict;
+    /// Decides about one call. May wait for the user. `limits` are the skills that leave the turn
+    /// only some tools; a call has to fit one of them, unless there are none.
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict;
     /// Whether searches may show a file, given its path from the workspace root.
     fn may_read(path: str) -> bool;
     /// Whether the user asked to stop.
@@ -96,7 +93,7 @@ pub struct AgentConfig {
     pub api_key: str,
     pub base_url: str = "https://openrouter.ai/api/v1",
     pub max_steps: u64 = DEFAULT_MAX_STEPS,
-    pub system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    pub system_prompt: str = "",
     /// Whether the front end shows thinking traces. When it does, a step with
     /// reasoning is never folded into a tool preamble.
     pub show_reasoning: bool = false,
@@ -106,6 +103,8 @@ pub struct AgentConfig {
     pub tools: Option<Vec<str>> = .None,
     /// US dollars this run may cost.
     pub max_cost: Option<f64> = .None,
+    /// The skill the user started this turn with.
+    pub active: Option<gambit.tools.Active> = .None,
 }
 
 /// Result of one run: the final answer plus what it cost.
@@ -123,16 +122,32 @@ pub struct RunOutcome {
     pub messages: Vec<gambit.providers.Message>,
 }
 
+/// The skills used in a turn.
+struct SkillLimits {
+    active: Vec<gambit.tools.Active> = [],
+    /// One of them sets no limit, so the model may use everything.
+    lifted: bool = false,
+}
+
+fn SkillLimits.add(mut limits: SkillLimits, active: gambit.tools.Active) {
+    if active.allowed.is_empty() {
+        limits.lifted = true
+    } else {
+        limits.active.push(active.clone())
+    }
+}
+
 /// Runs one call the model asked for, if it may run.
-fn run_call(cfg: AgentConfig, call: gambit.providers.ToolCall) -> (str, ToolStatus) needs {
+fn run_call(cfg: AgentConfig, call: gambit.providers.ToolCall, mut limits: SkillLimits) -> (str, ToolStatus) needs {
     Frontend,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Clock,
 } {
     if Frontend.stopped() {
         return (CANCELLED_RESULT, .Cancelled)
     }
-    if Frontend.authorize(call) is .Deny(reason) {
+    if Frontend.authorize(call, if limits.lifted { [] } else { limits.active.clone() }) is .Deny(reason) {
         return (reason.clone(), .Failed)
     }
     // The user may have stopped the turn instead of answering.
@@ -146,6 +161,9 @@ fn run_call(cfg: AgentConfig, call: gambit.providers.ToolCall) -> (str, ToolStat
         { path => Frontend.may_read(path) },
         { => Frontend.stopped() },
     )
+    if result.active is .Some(active) {
+        limits.add(active)
+    }
     (result.text.clone(), if result.ok { .Completed } else { .Failed })
 }
 
@@ -155,7 +173,7 @@ pub fn run_prompt(
     cfg: AgentConfig,
     move history: Vec<gambit.providers.Message>,
     move prompt: str,
-) -> RunOutcome needs { Frontend, Model, std.sys.Fs, std.sys.Process } {
+) -> RunOutcome needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let messages = history
     messages.push(gambit.providers.user_message(move prompt))
     let usage = gambit.providers.Usage {}
@@ -163,9 +181,13 @@ pub fn run_prompt(
     let steps: u64 = 0
     let text = ""
     let error: Option<str> = .None
-    let tools = gambit.tools.tool_defs()
+    let tools = gambit.tools.tool_defs(cfg.workspace)
     if cfg.tools is .Some(offered) {
         tools.retain { tool => offered.contains(tool.function.name) }
+    }
+    let limits = SkillLimits {}
+    if cfg.active is .Some(active) {
+        limits.add(active)
     }
     let provider = gambit.providers.ProviderConfig {
         base_url: cfg.base_url.clone(),
@@ -219,7 +241,7 @@ pub fn run_prompt(
         let preamble = extract_tool_preamble(said, shows_thinking)
         for call in calls {
             Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-            let (output, status) = run_call(cfg, call)
+            let (output, status) = run_call(cfg, call, mut limits)
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
             Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output, status })
             // Only the first call of a step has the step's text as its reason.
@@ -230,8 +252,8 @@ pub fn run_prompt(
 }
 
 /// About how many tokens the system prompt and the tools take in every request.
-pub fn request_overhead(cfg: AgentConfig) -> u64 {
-    (cfg.system_prompt.len() + std.json.encode(gambit.tools.tool_defs()).len()) / 4
+pub fn request_overhead(cfg: AgentConfig) -> u64 needs { std.sys.Fs } {
+    (cfg.system_prompt.len() + std.json.encode(gambit.tools.tool_defs(cfg.workspace)).len()) / 4
 }
 
 pub fn format_chat_error(error: gambit.providers.ChatError) -> str {
