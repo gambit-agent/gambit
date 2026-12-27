@@ -13,11 +13,17 @@ export function TaskPanel({ tasks, goalActive = false }: TaskPanelProps) {
     return null
   }
 
-  const queued = tasks.filter(task => task.status === 'pending').length
-  const running = tasks.length - queued
+  const waiting = tasks.filter(task => task.status === 'pending')
+  const loops = waiting.filter(task => task.kind === 'loop').length
+  const queued = waiting.length - loops
+  const running = tasks.length - waiting.length
   const textContent = tasks.length === 0
     ? 'Goal (Ctrl+B)'
-    : `${running} running${queued ? ` · ${queued} queued` : ''} (Ctrl+B)`
+    : `${[
+        (running > 0 || loops === 0 || queued > 0) && `${running} running`,
+        queued > 0 && `${queued} queued`,
+        loops > 0 && `${loops} loop${loops === 1 ? '' : 's'}`,
+      ].filter(Boolean).join(' · ')} (Ctrl+B)`
 
   return (
     <box flexDirection="row" gap={layout.panelGap} paddingLeft={2}>

@@ -46,6 +46,8 @@ export interface ConversationMessage {
     todos?: TodoItem[]
     /** Images supplied with a user message. */
     attachments?: ImageAttachment[]
+    /** Who sent a user message that the user did not write, such as a loop. */
+    sentBy?: string
     /** Marks a user message injected into a turn that was already running. */
     steering?: boolean
     /** Time, permission mode and outside changes when the user sent this message. */

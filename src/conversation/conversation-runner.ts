@@ -691,7 +691,7 @@ export class ConversationRunner {
       await this.finishTurn()
       return turn
     } catch (error) {
-      this.dependencies.agentReports?.pause()
+      this.dependencies.agentReports?.pause(options.signal?.aborted ? 'interrupted' : 'failed')
       // Tools that already executed had real side effects: persist their
       // messages so the on-disk transcript matches what actually happened,
       // even though the assistant segments of the failed turn are dropped.

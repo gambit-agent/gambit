@@ -22,8 +22,9 @@ export function getRunningTasks(tasks: readonly TaskRecord[], conversationId: st
 
 /** One line per task: what it is, how long it has run and what it did last. */
 export function describeRunningTask(task: TaskRecord, now: number = Date.now()): string {
-  const state = task.startedAt ? `running ${formatDuration(Math.max(0, now - Date.parse(task.startedAt)))}` : 'queued'
   const progress = task.progressSummary?.replace(/\s+/g, ' ').trim().slice(0, MAX_PROGRESS_CHARS)
+  if (task.kind === 'loop') return `- "${task.title}" (loop, task ${task.id})${progress ? `: ${progress}` : ''}`
+  const state = task.startedAt ? `running ${formatDuration(Math.max(0, now - Date.parse(task.startedAt)))}` : 'queued'
   return `- "${task.title}" (${task.kind} task ${task.id}, ${state})${progress ? `: ${progress}` : ''}`
 }
 

@@ -61,6 +61,19 @@ Outside a team, an agent can only message agents it started. Otherwise a read-on
 
 A background result goes to the agent that started the work if that agent is still working, and to the conversation otherwise. Nothing is reported while someone waits for the task with `waitForTasks`. In the conversation a report is written to the transcript at once, and [AgentReports](../src/conversation/agent-reports.ts) tracks what the model has not seen: a running turn takes it at its next step, and the TUI starts a turn when idle.
 
+## Loops
+
+A loop decides when a conversation goes on, and nothing else. [LoopRunner](../src/loops/loop-runner.ts) has the clock; the rest is what background work already uses:
+
+- **It is a task.** Kind `loop`, in the background, with its state in the task's metadata. So the sidebar, Ctrl+B, `listTasks`, `cancelTask`, the list of running work in each message and the summary after compaction know it without special code. There is no second list of schedules.
+- **Its runs are idle turns.** [useIdleTurn](../src/repl/hooks/useIdleTurn.ts) starts a turn when the conversation is idle: for reports first, then for a loop that is due. The user's queue comes before both. After an interruption both wait for the user; after a failed turn, such as a lost connection, only the reports do.
+- **A run is a message.** It goes the way of a typed one (`prepareLoopRun` in [turn-input.ts](../src/app/turn-input.ts)), so commands and hooks work. A hidden note says that a schedule sent it, and `sentBy` labels it in the conversation.
+- **The check** runs with the light process runner of hooks. It is allowed like a `bash` call when the loop is made, and `deny` rules and Plan mode are looked at again each time. The model is woken when the output changed, or once when the check fails three times in a row.
+- **Who wrote the prompt matters.** The user's works as if typed. One from the model cannot mention files with `@`, which would count as the user's permission to read them, and can only be a command that starts work, never one such as `/permissions`.
+- **Going on.** The state has `isOpen` until the loop has ended for good. Leaving the conversation or Gambit cancels the task but leaves it open, and opening the conversation takes it up again. The task store lets only one of two windows do that.
+
+For something that ends by itself, such as a build, a background command is better than a loop: it reports when it ends.
+
 ## Staying available
 
 A turn reads new messages between steps, so a tool that waits for something would hold them up. Tools that can wait long (`bash`, `workflow`, `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `webFetch`, `webSearch`) take `onInterrupt` from the tool context, which comes from an [InterruptSource](../src/lib/interrupts.ts). When a message arrives, the wait ends and the work is detached: it no longer follows the turn's abort signal, and it is reported when it ends. A new tool that can wait long should do the same.

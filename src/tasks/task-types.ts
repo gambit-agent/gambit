@@ -1,6 +1,7 @@
 import type { ProcessOwner } from '../lib/process-owner'
 
-export type TaskKind = 'shell' | 'agent' | 'workflow'
+/** A `loop` waits for its next time and then wakes the conversation; it does no work itself. */
+export type TaskKind = 'shell' | 'agent' | 'workflow' | 'loop'
 
 export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
 

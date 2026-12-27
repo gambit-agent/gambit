@@ -447,3 +447,12 @@ test('what an agent started follows it and is not counted as another job', () =>
   expect(countActivity([...active, ...recent])).toMatchObject({ running: 2, done: 0 })
   expect(countActivity([active[0]!])).toMatchObject({ running: 1 })
 })
+
+test('a waiting loop shows when it runs next and is not counted as queued work', () => {
+  const now = Date.parse('2026-12-26T12:00:00.000Z')
+  const loop = createTask({
+    id: 'l', kind: 'loop', status: 'pending', metadata: { loop: { prompt: 'look', nextRunAt: '2026-12-26T12:04:30.000Z' } },
+  })
+  expect(formatTaskElapsed(loop, now)).toBe('in 4m30s')
+  expect(countActivity([loop])).toMatchObject({ pending: 0, running: 0 })
+})

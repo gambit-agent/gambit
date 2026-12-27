@@ -45,7 +45,7 @@ import { useClipboardSelection } from './hooks/useClipboardSelection'
 import { useComposerTextarea } from './hooks/useComposerTextarea'
 import { useConversationAutoScroll } from './hooks/useConversationAutoScroll'
 import type { TaskRecord } from '../tasks/task-types'
-import { useAgentReportTurn } from './hooks/useAgentReportTurn'
+import { useIdleTurn } from './hooks/useIdleTurn'
 import { useFollowUpDrain } from './hooks/useFollowUpDrain'
 import { useConnectProvider } from './hooks/useConnectProvider'
 import { useMentionCompletion } from './hooks/useMentionCompletion'
@@ -389,8 +389,10 @@ export function ReplScreen({ launchOptions }: ReplScreenProps) {
     submit: interactive.submitFollowUp,
   })
 
-  useAgentReportTurn({
+  useIdleTurn({
     reports: runtime.agentReports,
+    loops: runtime.loopRunner,
+    conversationId: conversation.conversationId,
     ready: conversation.status === 'idle' && interactive.followUpQueue.length === 0 && !sessionInitializing,
     continueConversation: interactive.continueConversation,
   })

@@ -30,15 +30,14 @@ export interface NextPromptTriggerInput {
 
 /**
  * Agents, teams and workflows hold suggestions back while they are at work.
- * A shell command left running all day, such as a dev server or file watcher,
- * does not.
+ * What stays all day, such as a dev server, a file watcher or a loop, does not.
  */
 export function hasRunningBackgroundWork(
   tasks: readonly TaskRecord[],
   hasTeam: boolean,
 ): boolean {
   return hasTeam || tasks.some(
-    ({ kind, status }) => kind !== 'shell' && (status === 'running' || status === 'pending'),
+    ({ kind, status }) => kind !== 'shell' && kind !== 'loop' && (status === 'running' || status === 'pending'),
   )
 }
 

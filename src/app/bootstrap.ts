@@ -33,6 +33,7 @@ import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { TaskRuntime } from '../tasks/task-runtime'
 import type { TaskRecord } from '../tasks/task-types'
 import { describeTeam } from '../teams/team'
+import { LoopRunner } from '../loops/loop-runner'
 import { TeamRunner } from '../teams/team-runner'
 import { getPlanFilePath, readPlan } from '../plans/plan-store'
 import { MOVED_TO_BACKGROUND } from '../tools/builtins/command-tools'
@@ -66,6 +67,8 @@ export interface ConversationRuntimeServices {
   /** Results of background agents the model has not seen yet. */
   agentReports: AgentReports
   teamRunner: TeamRunner
+  /** Wakes the conversation at certain times. */
+  loopRunner: LoopRunner
   /** What the model is told with each message; see `turn-context.ts`. */
   turnContext: TurnContext
   /** What conversations cost. */
@@ -327,7 +330,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     // Work an agent started is reported to it while it is still there.
     const { startedBy } = task.metadata ?? {}
     const others = getRunningTasks(taskRuntime.getSnapshot().tasks, conversationStore.conversationId)
-      .filter(({ id }) => id !== task.id)
+      .filter(({ id, kind }) => id !== task.id && kind !== 'loop')
     if (
       typeof startedBy === 'string'
       && agentTaskRunner.deliver(startedBy, formatRuntimeNotice(formatJobReport(task, output)))
@@ -351,6 +354,15 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       if (sessionId !== conversationStore.conversationId) return
       void appendRuntimeNotice(conversationStore, text, { agentReport: kind, reportTitle: title })
       agentReports.add(text)
+    },
+  })
+  const loopRunner = new LoopRunner({
+    tasks: taskRuntime,
+    permissions: permissionEngine,
+    workspaceRoot: runtimeRoot,
+    tell: (sessionId, title, text) => {
+      if (sessionId !== conversationStore.conversationId) return
+      void appendRuntimeNotice(conversationStore, `${title}\n\n${text}`, { agentReport: 'message', reportTitle: title })
     },
   })
   if (!options.deferConversationInitialization) {
@@ -377,6 +389,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
       ...createToolContext(options),
       agentTaskRunner,
       teamRunner,
+      loopRunner,
       onInterrupt: steering.onInterrupt,
       sessionId: conversationStore.getSnapshot().conversationId,
     }),
@@ -414,6 +427,7 @@ export async function bootstrapAppRuntime(options: BootstrapAppRuntimeOptions = 
     shellTaskRunner,
     agentTaskRunner,
     teamRunner,
+    loopRunner,
     resetConversation: async () => {
       agentReports.startTurn()
       return conversationStore.startNewConversation()

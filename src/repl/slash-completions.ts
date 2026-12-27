@@ -50,6 +50,7 @@ export const builtInSlashCommands: BuiltInSlashCommand[] = [
   { name: 'mcp', description: 'Open MCP server management.' },
   { name: 'review', argumentHint: '[fix] [deep] [all] [target]', description: 'Review a change with independent agents, prove findings, check them, then report or fix.' },
   { name: 'team', argumentHint: '<goal>', description: 'Work on a goal with several agents that share tasks and write to each other.' },
+  { name: 'loop', argumentHint: '[<interval>] <prompt>', description: 'Repeat a prompt or command, such as every 10 minutes; without a prompt, list the loops.' },
   { name: 'compact', argumentHint: '[focus]', description: 'Summarize older messages to free up context, optionally focusing on a topic.' },
   { name: 'agents', description: 'List the agents available for delegation, with their limits.' },
   { name: 'permissions', argumentHint: '[allow|ask|deny|remove <rule>]', description: 'List or change what may run without asking, and what never may.' },

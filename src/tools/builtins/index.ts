@@ -12,6 +12,7 @@ import { createFileTools } from './file-tools'
 import { createMemoryTools } from './memory-tool'
 import { createActivateSkillTool } from './skill-tool'
 import { createTaskTools } from './task-tools'
+import { createLoopTool } from './loop-tool'
 import { createTeamTools } from './team-tools'
 import { createTodoTool } from './todo-tool'
 import { createWebTools } from './web-tools'
@@ -41,6 +42,7 @@ export async function createBuiltInToolDefinitions(
     ...createWebTools(),
     ...createWorkflowTool(customAgents),
     ...createReviewTools(),
+    createLoopTool(),
     ...createMemoryTools(),
     enterPlanModeTool,
     exitPlanModeTool,

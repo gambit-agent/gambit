@@ -35,6 +35,7 @@ On new and resumed sessions Gambit publishes `available_commands_update` contain
 | `/model [model-id]` | Shows or changes the active model |
 | `/clear`, `/reset` | Clears the conversation while keeping the ACP session identity |
 | `/connect`, `/resume`, `/themes`, `/mcp`, `/fork` | Advertised for catalog parity; return ACP-specific guidance because their UI or session ownership belongs to the TUI or client |
+| `/loop` | Says that loops need the TUI |
 | Other built-ins (`/goal`, `/workflow`, `/skill`, `/compact`, `/tree`, `/permissions`, `/hooks`, `/context`, `/cost`, `/agents`, `/memory`, `/team`, `/swarm`, `/review`, `/redo`) and custom commands | Use the shared headless command path; commands that produce prompts continue as a normal model turn |
 
 Command files added while a session is open are picked up when a session is created or resumed; open a new thread or resume the session after adding commands.

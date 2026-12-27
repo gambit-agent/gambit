@@ -3,8 +3,10 @@ import type { Dispatch, SetStateAction } from 'react'
 
 import type { AppRuntime } from '../../app/bootstrap'
 import { AGENT_REPORT_TURN,
+  prepareLoopRun,
   prepareTurnInput,
   runPreparedTurn,
+  type PreparedLocalInput,
   type PreparedRunInput,
   type PreparedTurnInput,
 } from '../../app/turn-input'
@@ -100,11 +102,9 @@ export function useReplSubmit({
   )
 
   const runTurn = useCallback(
-    async (input: PreparedRunInput, signal: AbortSignal, attachments: ImageAttachment[]) => {
+    async (input: PreparedRunInput, signal: AbortSignal, attachments: ImageAttachment[]): Promise<boolean> => {
       const runConfig = getRunConfig(input.sessionRun?.kind === 'goal' ? 'running a goal' : 'chatting')
-      if (!runConfig) {
-        return
-      }
+      if (!runConfig) return false
 
       try {
         await runPreparedTurn(runtime, input, {
@@ -116,8 +116,10 @@ export function useReplSubmit({
           showReasoning: true,
           signal,
         })
+        return true
       } catch {
         // Error already surfaced via conversationStore.setError by the runner.
+        return false
       }
     },
     [getRunConfig, providerSlug, reasoningEffort, runtime],
@@ -126,14 +128,44 @@ export function useReplSubmit({
   return useCallback(
     async (
       value: string,
-      { signal, attachments, continuation }: {
+      { signal, attachments, continuation, dueLoop }: {
         signal: AbortSignal
         attachments: ImageAttachment[]
         continuation?: boolean
+        dueLoop?: string
       },
     ) => {
+      const model = { modelId: modelId?.trim() || undefined, apiKey: apiKey.trim(), providerSlug, signal }
+      const showLocal = async (prepared: PreparedLocalInput) => {
+        if (prepared.isError && prepared.delivery !== 'transcript') {
+          runtime.conversationStore.setError(prepared.output)
+        } else if (prepared.output && prepared.delivery !== 'recorded') {
+          await pushSystemMessage(runtime, prepared.output, { contextBreakdown: prepared.contextBreakdown })
+        }
+      }
+
       if (continuation) {
         await runTurn(AGENT_REPORT_TURN, signal, [])
+        return
+      }
+      if (dueLoop) {
+        const run = runtime.loopRunner.begin(dueLoop)
+        // Stopped at the last moment.
+        if (!run) return
+        let hasWorked = false
+        try {
+          const prepared = await prepareLoopRun(runtime, run, model)
+          if (prepared.kind === 'run') {
+            hasWorked = await runTurn(prepared, signal, [])
+          } else {
+            await showLocal(prepared)
+            hasWorked = !prepared.isError
+          }
+        } catch (error) {
+          runtime.conversationStore.setError(describeError(error))
+        } finally {
+          runtime.loopRunner.end(dueLoop, signal.aborted ? 'interrupted' : hasWorked ? 'done' : 'failed')
+        }
         return
       }
       const routed = routeInput(value)
@@ -217,12 +249,7 @@ export function useReplSubmit({
 
       let prepared: PreparedTurnInput
       try {
-        prepared = await prepareTurnInput(runtime, value, {
-          modelId: modelId?.trim() || undefined,
-          apiKey: apiKey.trim(),
-          providerSlug,
-          signal,
-        })
+        prepared = await prepareTurnInput(runtime, value, model)
       } catch (error) {
         runtime.conversationStore.setError(describeError(error))
         return
@@ -230,10 +257,8 @@ export function useReplSubmit({
 
       if (prepared.kind === 'run') {
         await runTurn(prepared, signal, attachments)
-      } else if (prepared.isError && prepared.delivery !== 'transcript') {
-        runtime.conversationStore.setError(prepared.output)
-      } else if (prepared.output && prepared.delivery !== 'recorded') {
-        await pushSystemMessage(runtime, prepared.output, { contextBreakdown: prepared.contextBreakdown })
+      } else {
+        await showLocal(prepared)
       }
     },
     [

@@ -89,6 +89,7 @@ project commands from `.gambit/commands` and user commands from `~/.gambit/comma
 | `/goal`, `/swarm`, `/workflow`, `/team`, `/skill` | Use the shared command path in `src/app/turn-input.ts`; commands that produce prompts continue through the normal model turn. |
 | `/compact`, `/tree`, `/agents`, `/hooks`, `/permissions`, `/memory`, `/context`, `/cost`, `/redo` | Use the shared command path and return text only. |
 | Project/user custom commands | Expand and execute through the same command and hook machinery as headless mode. |
+| `/loop` | Says that loops need the TUI. Nothing would start their turns here. |
 | `/connect`, `/resume`, `/themes`, `/mcp`, `/fork` | Are advertised for catalog parity and return ACP-specific guidance because their interactive UI or session ownership belongs to Gambit TUI or the client. |
 | `/diff`, `/sidebar` | Are advertised for catalog parity but are interactive-TUI only; with no project/user command of the same name they fall through to the shared command path, which answers with the unknown-command message. |
 

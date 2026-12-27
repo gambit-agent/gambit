@@ -34,6 +34,8 @@ import { formatUnknownSlashCommandMessage } from '../repl/help'
 import { routeInput } from '../repl/input-router'
 import { describeRunningTask, getRunningTasks } from '../tasks/running-tasks'
 import { describeTeam } from '../teams/team'
+import { prepareLoopInput } from '../loops/loop-command'
+import type { LoopRun } from '../loops/loop-runner'
 import { prepareTeamInput } from '../teams/team-command'
 import { prepareReviewInput } from '../review/review-command'
 import type { ReviewPlan } from '../review/review-types'
@@ -51,8 +53,8 @@ import { describeContext } from './context-report'
 import { runCostCommand } from './cost-report'
 import type { ContextBreakdown } from '../conversation/context-breakdown'
 
-/** Tools that wait for an answer only the interactive TUI can collect. */
-export const INTERACTIVE_ONLY_TOOL_IDS = ['askUserQuestion'] as const
+/** Tools that need what only the interactive TUI has: a user to ask, and a process that stays. */
+export const INTERACTIVE_ONLY_TOOL_IDS = ['askUserQuestion', 'schedule'] as const
 
 export interface PreparedRunInput {
   kind: 'run'
@@ -66,6 +68,8 @@ export interface PreparedRunInput {
   toolLimit?: RunConversationTurnOptions['toolLimit']
   /** Continue from what the conversation already holds; there is no new user message. */
   continuation?: boolean
+  /** Who sent the prompt, when the user did not. */
+  sentBy?: string
 }
 
 /** Runs a turn because background agents reported back. */
@@ -218,6 +222,8 @@ export async function prepareTurnInput(
     }
   }
 
+  if (routed.name === 'loop') return prepareLoopInput(runtime, routed.argument, routed.raw)
+
   if (routed.name === 'workflow') {
     return prepareWorkflowInput(runtime, routed.argument)
   }
@@ -288,6 +294,18 @@ export async function prepareTurnInput(
   })
   await runtime.hookManager.emit({ type: 'command.executed', sessionID, data: command })
   return { kind: 'run', prompt, command, toolLimit: buildToolLimit(execution.command, execution.allowedTools) }
+}
+
+/** Prepare a run of a loop. The user's prompt works as if typed; what the model wrote does not get to mention files. */
+export async function prepareLoopRun(
+  runtime: AppRuntime,
+  run: LoopRun,
+  model: Parameters<typeof prepareTurnInput>[2],
+): Promise<PreparedTurnInput> {
+  const isTyped = run.author === 'user' || run.prompt.startsWith('/')
+  const prepared: PreparedTurnInput = isTyped ? await prepareTurnInput(runtime, run.prompt, model) : { kind: 'run', prompt: run.prompt }
+  if (prepared.kind === 'local') return prepared
+  return { ...prepared, sentBy: run.label, hiddenContext: [run.context, prepared.hiddenContext].filter(Boolean).join('\n\n') }
 }
 
 /** Prepare a message for a turn that is already running. */
@@ -564,6 +582,7 @@ export async function runPreparedTurn(
         metadata: {
           attachments: attachments?.length ? attachments : undefined,
           sessionRun: input.sessionRun,
+          sentBy: input.sentBy,
           turnContext: [team && describeTeam(team.getSnapshot()), await runtime.turnContext.describe(
             runtime.conversationStore.getSnapshot().conversationId,
             runtime.permissionEngine.getSnapshot().mode,

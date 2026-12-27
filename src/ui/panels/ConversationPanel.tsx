@@ -557,6 +557,7 @@ const ConversationMessageItem = memo(function ConversationMessageItem({
             hasResponse={Boolean(response.trim())}
           />
         ) : null}
+        {isUser && message.metadata?.sentBy ? <text selectable={false} fg={theme.infoFg}>{message.metadata.sentBy}</text> : null}
         {isUser && response ? <UserText content={response} transcriptMode={transcriptMode} /> : null}
         {!isUser && response ? (
           <Markdown

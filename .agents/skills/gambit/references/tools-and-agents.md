@@ -37,6 +37,7 @@ Legacy tool ids are still accepted and canonicalized: `readFile` -> `read`, `glo
 | `spawnAgent` | Delegate one task to an agent role; returns output or a background task id |
 | `runAgents` | Run a batch of independent agents concurrently (up to 20; default concurrency 4, range 1-16) |
 | `sendMessage` | Message an agent you started: a working agent reads it before its next step; a finished/failed/cancelled agent resumes with its saved context |
+| `schedule` | Get a prompt later (`in`, `at`) or repeatedly (`every`), optionally only when the output of a `check` command changed (on-demand tool, TUI only) |
 | `startTeam` | Start a team of 2-8 members sharing tasks and messaging each other (on-demand tool) |
 | `teamTasks` | List/add/complete/release/stop the team's tasks (on-demand tool) |
 | `messageTeam` | Write to a team member by name (on-demand tool) |
@@ -122,6 +123,18 @@ Claude Code agent files load as-is. `hooks`, `mcpServers`, `memory`, and `backgr
 `gambit --agent <name>` runs the whole conversation as that agent: its instructions, tools, model, effort, skills, and max turns apply. Footer shows its name. It works with `-p`, `-c`, and `-r` (the choice is not saved with the conversation; pass it again on resume). `isolation` has no effect with `--agent`. Commands you type yourself with `!` are not limited by the agent's tools. `/model` still changes the model.
 
 `@name` in a message tells the model to delegate to that agent (built-in `@explorer`, `@worker`, `@reviewer`, or custom agents). A template or file with the same name takes precedence; `@agent-<name>` always means the agent. The model is told the role and, if an earlier agent of that role ran in this session, its task id so it can continue it with `sendMessage`.
+
+## Loops
+
+`/loop <interval> <prompt>` or the `schedule` tool. Loops need the interactive TUI and run while Gambit is open.
+
+- Intervals: 1 minute to 7 days, such as `5m`, `1h30m`, or `every 2 hours` at the start or end. `/loop <command>` without an interval runs every 10 minutes.
+- A check (`` /loop 5m `gh pr list` review what is new ``) runs without the model. The model starts when its output changed, or when it failed three times in a row. It passes permission rules, hooks and mode like `bash`.
+- A run starts when the conversation is idle; the user's messages go first; missed runs are made up for once.
+- A loop ends with `/loop stop`, `cancelTask`, `x` in Activity, `Esc` during its run, three failed runs in a row, or after 7 days. At most 20 per conversation.
+- Loops go on when their conversation is opened again (`gambit -c`, `/resume`). To run without Gambit open, use cron or Task Scheduler with `gambit -p`.
+- To wait for one thing that ends by itself, use a background command instead: it reports when it ends.
+- The model cannot schedule commands that change settings, such as `/permissions`; the user can only repeat commands that start work.
 
 ## Teams
 

@@ -15,6 +15,8 @@ runtime.permissionEngine.setMode(runtime.workspaceTrusted ? DEFAULT_INTERACTIVE_
 runtime.usage.onLimit = askAtSpendingLimit(runtime)
 
 onShutdown(async () => {
+  // Loops go on when the conversation is opened again; everything else ends here.
+  await runtime.loopRunner.close()
   await Promise.all([runtime.taskRuntime.stopAll(), runtime.conversationRunner.waitForTurn()])
   await runtime.usage.flush()
 })

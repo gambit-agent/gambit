@@ -6,6 +6,7 @@ import type { PermissionEngine } from '../permissions/permission-engine'
 import type { QuestionEngine } from '../questions/question-engine'
 import type { ShellTaskRunner } from '../tasks/shell-task-runner'
 import type { HookManager } from '../hooks/plugin-hooks'
+import type { LoopRunner } from '../loops/loop-runner'
 import type { TaskRuntime } from '../tasks/task-runtime'
 import type { TeamRunner } from '../teams/team-runner'
 import type { OnInterrupt } from '../lib/interrupts'
@@ -38,6 +39,8 @@ export interface ToolExecutionContext {
   agentTaskRunner?: AgentTaskRunner
   /** Absent for agents, which cannot start teams. */
   teamRunner?: TeamRunner
+  /** Absent for agents, which end with their task. */
+  loopRunner?: LoopRunner
   hookManager?: HookManager
   /** Remembers files as they were before a change, for rewinding. */
   fileHistory?: FileHistory

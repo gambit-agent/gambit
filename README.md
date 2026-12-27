@@ -256,6 +256,24 @@ A team is for work whose parts depend on each other: a feature with an API, a pa
 - A `TaskCompleted` [hook](docs/hooks.md) can refuse a task until, for example, its tests pass.
 - A team costs as much as all its members together. For independent work, plain agents are cheaper. It does not survive a restart.
 
+### Loops
+
+`/loop` repeats a prompt while Gambit is open:
+
+```
+/loop 10m look at the build and fix what broke
+/loop 5m `gh pr list --json number,headRefOid` review what is new
+/loop watch the deployment and tell me when it is through
+```
+
+- The first form runs the prompt now and then every 10 minutes. The prompt can be a command, such as `/review`.
+- The second runs only the command every 5 minutes. The model starts when the output of the command has changed, and sees what it was before. Quiet times cost nothing.
+- In the third the model chooses when to look again, and whether a command can do the waiting. You can also ask in your own words: "remind me at 15:00 to call Ana", "look at the build every 10 minutes".
+- A run starts when the conversation is idle, so your messages come first. A run that was missed is made up for once.
+- The sidebar shows when each loop runs next. `/loop` lists them, `/loop stop` ends them, and so does **Ctrl+B** and `x`. **Esc** during a run ends its loop. A loop also ends when three runs fail in a row, and after 7 days.
+- Loops stop with Gambit and go on when you open their conversation again. For something that has to run without Gambit, let `cron` or the Windows Task Scheduler call `gambit -p`.
+- A command that a loop runs goes through your permission rules, hooks and mode like any other, and a new `deny` rule ends it.
+
 For custom batches, `runAgents` accepts up to 20 assignments. The per-batch concurrency limit defaults to 4 and accepts 1–16. Set `background: true` to get ordered task IDs immediately. Use `waitForTasks` with `mode: "any"` to collect finished IDs as they arrive, remove those IDs from the next wait, and fetch results with `readTaskOutput`. Omitting the mode waits for all. Set `isolation: "worktree"` on an agent to give it its own git worktree, created from the last commit, so parallel edits cannot collide; its result says how to review the changes and bring them over. Background jobs live in the running Gambit process. Workers share files, so give each worker distinct paths.
 
 Workflow scripts can filter results and feed one tool into another without an intermediate model round trip. For example, the model can pass this script to `workflow`.
@@ -409,6 +427,7 @@ Default registered tools (see `src/tools/builtins/index.ts`):
 - `spawnAgent` — delegate to a local subagent (`default`, `explorer`, `reviewer`, `worker`, or a [custom agent](#custom-agents)).
 - `runAgents` — launch and collect a batch, or return task IDs for background work.
 - `sendMessage` — steer a working agent, or have a finished one continue.
+- `schedule` — get a prompt later or repeatedly; see [loops](#loops).
 - `startTeam`, `teamTasks`, `messageTeam` — run an [agent team](#agent-teams) that shares a task list and messages.
 - `askUserQuestion` — ask the user multiple-choice questions during execution.
 - `workflow` — execute a deterministic JavaScript workflow with `callTool()`, `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, `args`, and a rough `budget`.

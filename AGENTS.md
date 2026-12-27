@@ -13,6 +13,7 @@ Source lives in `src/` organized by feature:
 - `conversation/` - Conversation state and runner
 - `hooks/` - Hooks: commands from `hooks.json`, and plugins
 - `lib/` - Shared utilities
+- `loops/` - Loops: prompts that run again at certain times
 - `memory/` - Typed memory persistence
 - `permissions/` - Permission system
 - `plans/` - Plan mode storage
