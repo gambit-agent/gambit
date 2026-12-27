@@ -1,0 +1,143 @@
+# Migrating Gambit to Blood
+
+Gambit (Bun + TypeScript, 534 files, ~83.5k lines, 74 React components) is being
+rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.25 on branch
+`blood/rewrite`, developed in the `gambit-blood` worktree.
+
+This is a staged rewrite, not a port: Blood has no JS/TS runtime, no React and
+no LLM SDK. Every phase has to stand on its own and stay runnable.
+
+## Why Blood
+
+- Native compiled binary: no Bun runtime, fast start, single file.
+- Structural guarantees gambit currently hand-rolls or tests for: ownership and
+  linear types, declared `needs`/`fails` effects, capability caps per package
+  (`Dep.caps`) instead of ad-hoc permission plumbing, and `pkg/tui` for the
+  terminal UI.
+- Batteries: `pkg/http` (HTTP/1.1+2, SSE, WS), `pkg/mcp`, `pkg/jsonrpc`,
+  `pkg/grammar`, `pkg/tui`, `pkg/md`, `pkg/regex`, `pkg/syntax`, `pkg/fuzzy`,
+  `pkg/schedule` (retry/backoff).
+
+## Risks and kill criteria
+
+- Blood is **pre-alpha**: no backward compatibility before 1.0. Expect to
+  rewrite on compiler bumps (`blood rewrite`, `blood guide upgrading`).
+- Blood's crypto and TLS are **unaudited**. Gambit sends the user's API key to
+  model providers over TLS. Acceptable for a dev-stage rewrite, not for a
+  shipped default until that changes.
+- No LLM provider client exists in the Blood ecosystem. We write and own the
+  OpenRouter / Anthropic / OpenAI wire clients (SSE + tool calls).
+- No ACP, no `ai`-SDK, no zod: schemas become Blood structs with
+  `@derive(std.Json)`; tool input validation uses Blood's type system plus
+  explicit checks.
+- **Kill criteria for the spike**: if the provider stream cannot be consumed
+  incrementally with `pkg/http` SSE, or a compiled binary cannot run tools with
+  the caps model without ugly workarounds, stop and reconsider before phase 2.
+
+## Layout (in the repo root, replacing `src/` over time)
+
+```
+workspace.blood            members: ["blood/*"]; grants for transitive caps
+blood/providers/           gambit.providers - provider wire clients (SSE, tools)
+blood/agent/               gambit.agent     - turn loop, transcript, tool registry, tools
+blood/cli/                 gambit.cli       - entry point: launch options, headless runner
+blood/tui/                 gambit.tui       - terminal UI on pkg/tui (phase 4)
+blood/session/             gambit.session   - conversation persistence, model selection
+blood/permissions/         gambit.permissions - rules, modes, gates
+blood/hooks/               gambit.hooks
+blood/mcp/                 gambit.mcp       - MCP bridge (pkg/mcp)
+blood/acp/                 gambit.acp       - ACP server (pkg/jsonrpc)
+```
+
+Package names carry the `gambit.` prefix so they never collide with Blood's own
+packages (`http`, `tui`, `regex`, ...).
+
+## Module map (TS -> Blood)
+
+| TS today | lines | Blood target | phase |
+|---|---|---|---|
+| `lib/model.ts`, providers, `lib/streaming/*` | ~6k | `blood/providers` | 1 |
+| `conversation/runner`, transcript types, tool preamble | ~5k | `blood/agent` | 1 |
+| `tools/*` (read/write/edit/bash first) | 8k | `blood/agent/tools`, later `blood/tools` | 1-2 |
+| `app/launch-options`, `app/headless-runner`, `app/output` | ~2k | `blood/cli` | 1 |
+| `app/bootstrap`, config paths (`~/.gambit`, `.gambit`) | ~2k | `blood/config` | 2 |
+| `permissions/*` | 2.2k | `blood/permissions` | 2 |
+| `memory/*`, `session/*` | 3.2k | `blood/session`, `blood/memory` | 2 |
+| `conversation/compaction`, `summarizer` | ~1.5k | `blood/agent` | 2 |
+| `hooks/*` | 1k | `blood/hooks` | 2 |
+| `tools/mcp*`, `lib/mcp-config` | ~1k | `blood/mcp` | 2 |
+| `tasks/*`, `agents/*`, `teams/*` | ~6k | `blood/tasks`, `blood/agents`, `blood/teams` | 3 |
+| `workflows/*`, `loops/*`, `review/*` | ~6.6k | `blood/workflows`, `blood/loops`, `blood/review` | 3 |
+| `acp/*`, `trajectory/*` | 2k | `blood/acp`, `blood/trajectory` | 3 |
+| `ui/*`, `repl/*`, `App.tsx` | 23k | `blood/tui` on `pkg/tui` | 4 |
+| `scripts/*`, `install*`, `bin/*` | - | Blood build scripts + release | 5 |
+
+Notes on the translation:
+
+- `zod` schemas -> structs + `@derive(std.Json)` + validator functions.
+- `ai` SDK `streamText` -> our `gambit.providers` client over `pkg/http` SSE.
+- `@opentui/react` components -> `pkg/tui` retained-frame widgets
+  (`tui.Runtime`, `View<Msg>`, `draw`/`on` functions).
+- `PermissionEngine` -> `blood/permissions` with the same four modes
+  (`Normal`, `Plan`, `Auto-accept`, `Accept-edits`).
+- Runtime data stays in `~/.gambit/`, project customization in `.gambit/`.
+
+## Phases
+
+### Phase 1 - headless core (in progress)
+
+Deliverable: `blood run gambit.cli.main -- -p "prompt"` answers a prompt with
+real tools against OpenRouter, streaming to stdout.
+
+1. `gambit.providers`: OpenRouter chat-completions client, SSE streaming,
+   message + tool-call types, usage totals.
+2. `gambit.agent`: transcript, tool registry, tool loop (model step -> tool
+   calls -> results -> model step), one system prompt, tools `read_file`,
+   `write_file`, `edit_file`, `bash`.
+3. `gambit.cli`: launch options (`-p/--prompt`, `--output-format text|json`,
+   `--permission-mode`, `--allowed-tools`, `--max-cost`, `--verbose`), env
+   config (`OPENROUTER_API_KEY`, `GAMBIT_MODEL`), exit codes.
+
+Exit criteria: a compiled binary completes a multi-step tool task on a real
+repo, and `blood check` + `blood test` pass.
+
+### Phase 2 - headless parity
+
+Config/bootstrap (`~/.gambit`, `.gambit`, trusted folders), system prompt
+assembly (memories, goal, next steps, environment), session transcripts and
+resume, compaction, permission engine + rules, hooks, memory store, MCP bridge,
+`stream-json` events, cost accounting.
+
+Exit criteria: every `-p` flag of the TS runner behaves the same; behavior
+compared side by side on a task corpus.
+
+### Phase 3 - delegation and orchestration
+
+Background tasks, subagents (`runAgents`/`spawnAgent`/`waitForTasks`), teams,
+workflows, loops, `/review`, trajectory export, ACP server.
+
+### Phase 4 - TUI
+
+`blood/tui` on `pkg/tui`: REPL screen, streaming markdown, tool preambles,
+pickers, sidebar, plan mode, permission prompts, questions.
+
+Exit criteria: daily-driver parity; the TS TUI is frozen at this point.
+
+### Phase 5 - cutover
+
+Remove `src/` and the Bun toolchain; Blood owns `bin/gambit`, `install*`,
+`Makefile`, release workflow. Binary size and startup benchmarked against the
+Bun build.
+
+## Working in this worktree
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood check                 # finish gate part 1
+blood lint                  # finish gate part 2
+blood test                  # inner loop: edit, test
+blood run gambit.cli.main -- --help
+```
+
+Skill/reference: `~/.gambit/skills/blood` (`SKILL.md`, `references/`) and
+`blood guide <topic>`.
