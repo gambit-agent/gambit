@@ -57,7 +57,6 @@ $env:GAMBIT_BIN_DIR = "$HOME\bin"; .\install.ps1
 - `GAMBIT_REPO` — `owner/repo` to download from (default: `gambit-agent/gambit`).
 - `GAMBIT_BIN_DIR` — install directory (default: `~/.local/bin` on Unix, `$HOME\.local\bin` on Windows; `XDG_BIN_HOME` is used on Unix when set).
 - `VERSION` — release version when no positional version or `--version`/`-Version` is passed.
-- `GAMBIT_INSTALL_REF` — git ref `gambit update` fetches the Bash installer script from on Unix (default: `main`).
 
 ## Update
 
@@ -75,7 +74,7 @@ gambit update 0.21.0
 
 `gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release.
 
-On Windows, `gambit update` runs its own PowerShell updater: it waits for the running `gambit.exe` to exit, downloads `manifest.json` and `gambit-windows-x64.exe`, verifies the SHA256, then replaces the binary and updates PATH. On WSL, it uses the Bash installer and installs the Linux binary inside WSL.
+It shows its progress, downloads only the parts that differ from the installed version (usually about 10 MB), verifies the SHA256 and replaces the binary where it is, also while Gambit is open. When the connection drops, it goes on where it was. On WSL it updates the Linux binary inside WSL.
 
 Supported release targets:
 

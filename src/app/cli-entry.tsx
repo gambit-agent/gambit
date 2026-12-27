@@ -1,3 +1,5 @@
+import path from 'node:path'
+
 import { parseLaunchOptions } from './launch-options'
 import { output, type OutputWriter } from './output'
 import { installRuntimeWarningGuard } from './runtime-warnings'
@@ -88,6 +90,11 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
   // captured instead of printed over the TUI. See runtime-warnings.ts.
   const disposeRuntimeWarnings = installRuntimeWarningGuard()
   process.once('exit', disposeRuntimeWarnings)
+
+  if (process.platform === 'win32') {
+    const { removeReplacedBinaries } = await import('./update')
+    void removeReplacedBinaries(path.dirname(process.execPath))
+  }
 
   const { createCliRenderer } = await import('@opentui/core')
   const { createRoot } = await import('@opentui/react')
