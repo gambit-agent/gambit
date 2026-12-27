@@ -16,10 +16,12 @@ import {
 const DEFAULT_TASK_OUTPUT_READ_BYTES = 64 * 1024
 const MAX_TASK_OUTPUT_READ_BYTES = 256 * 1024
 
-function inSession(context: ToolExecutionContext, id: string): boolean {
-  return !context.sessionId || Boolean(context.taskRuntime?.getSnapshot().tasks.some(
-    task => task.id === id && task.sessionId === context.sessionId,
-  ))
+async function inSession(context: ToolExecutionContext, id: string): Promise<boolean> {
+  const { sessionId, taskRuntime } = context
+  if (!sessionId) return true
+  // An old task is archived: no longer listed, but still there.
+  const task = taskRuntime?.getSnapshot().tasks.find((listed) => listed.id === id) ?? await taskRuntime?.getTask(id)
+  return task?.sessionId === sessionId
 }
 
 export function createTaskTools(): AnyToolDefinition[] {
@@ -33,7 +35,7 @@ export function createTaskTools(): AnyToolDefinition[] {
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('readTaskOutput', context.input, result, context.artifactPath),
     execute: async ({ taskId, maxBytes }, context) => {
-      if (!inSession(context, taskId)) throw new Error(`Task not found: ${taskId}`)
+      if (!await inSession(context, taskId)) throw new Error(`Task not found: ${taskId}`)
       const boundedMaxBytes = Math.min(maxBytes ?? DEFAULT_TASK_OUTPUT_READ_BYTES, MAX_TASK_OUTPUT_READ_BYTES)
       const result = await readTaskOutputTailResult(taskId, boundedMaxBytes)
       if (!result.truncated) {
@@ -68,7 +70,7 @@ export function createTaskTools(): AnyToolDefinition[] {
     summarize: (result, context) =>
       summarizeBuiltInToolCompletion('getTaskStatus', context.input, result, context.artifactPath),
     execute: async ({ taskId }, context) => {
-      if (!inSession(context, taskId)) return `Task not found: ${taskId}`
+      if (!await inSession(context, taskId)) return `Task not found: ${taskId}`
       const task = await context.taskRuntime?.getTask(taskId)
       return task ? summarizeTask(task) : `Task not found: ${taskId}`
     },
@@ -92,7 +94,7 @@ export function createTaskTools(): AnyToolDefinition[] {
         throw new Error('Task runtime is not configured.')
       }
       for (const id of taskIds) {
-        if (!inSession(context, id)) throw new Error(`Task not found: ${id}`)
+        if (!await inSession(context, id)) throw new Error(`Task not found: ${id}`)
       }
       const interrupted = new AbortController()
       const stopListening = context.onInterrupt?.(() => interrupted.abort())
@@ -106,7 +108,8 @@ export function createTaskTools(): AnyToolDefinition[] {
       } catch (error) {
         if (!interrupted.signal.aborted || context.signal?.aborted) throw error
         await context.taskRuntime.waitForFinishing(taskIds)
-        const tasks = context.taskRuntime.getSnapshot().tasks.filter(({ id }) => taskIds.includes(id))
+        const { taskRuntime } = context
+        const tasks = (await Promise.all([...new Set(taskIds)].map((id) => taskRuntime.getTask(id)))).filter((task) => task !== null)
         return {
           note: `${getInterruptNote(context)} What is still running is reported to you when it finishes.`,
           tasks: tasks.map(summarizeTask),
@@ -129,7 +132,7 @@ export function createTaskTools(): AnyToolDefinition[] {
       if (!context.taskRuntime) {
         throw new Error('Task runtime is not configured.')
       }
-      if (!inSession(context, taskId)) return `Task not found: ${taskId}`
+      if (!await inSession(context, taskId)) return `Task not found: ${taskId}`
       const task = await context.taskRuntime.cancelTask(taskId)
       return task ? summarizeTask(task) : `Task not found: ${taskId}`
     },
