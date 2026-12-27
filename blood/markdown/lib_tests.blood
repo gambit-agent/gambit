@@ -1,41 +1,69 @@
 namespace gambit.markdown
 
-test "strip_inline removes markers and keeps link text and url" {
-    assert strip_inline("**bold** and `code` and *it*") == "bold and code and it"
-    assert strip_inline("see [docs](https://example.test) and ~~old~~") == "see docs (https://example.test) and old"
-    assert strip_inline("keep snake_case names") == "keep snake_case names"
-    assert strip_inline("`**literal**`") == "literal"
+priv fn texts(source: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in render(source, cols) {
+        out.push(line.text().trim_end().clone())
+    }
+    out
 }
 
-test "render draws headings, lists, code, quotes and paragraphs" {
-    let src = "# Title\n\n- one\n- two\n\n```sh\necho hi\n```\n\n> quoted\n1. first\n2. second\n\n**bold** text"
-    let lines = render(src, 40u64)
-    let kinds: Vec<LineKind> = []
-    let texts: Vec<str> = []
-    for l in lines {
-        kinds.push(l.kind)
-        texts.push(l.text.clone())
+/// The first span that holds `text`.
+priv fn find(source: str, text: str) -> Span fails { std.NotFound } {
+    for line in render(source, 80) {
+        for span in line.spans {
+            if span.text.contains(text) {
+                return span.clone()
+            }
+        }
     }
-    let _ = dbg(texts.clone())
-    assert kinds[0] == .Heading
-    assert texts[0] == "Title"
-    assert texts[2] == "• one"
-    assert kinds[2] == .Bullet
-    assert texts[3] == "• two"
-    assert kinds[5] == .CodeBlock
-    assert texts[5] == "  echo hi"
-    assert kinds[7] == .Quote
-    assert texts[7] == "│ quoted"
-    assert texts[8] == "1. first"
-    assert texts[9] == "2. second"
-    assert texts[11] == "bold text"
-    assert kinds[11] == .Text
+    fail std.NotFound {}
 }
 
-test "wrapped lines fit the requested width" {
-    let lines = wrap_lines("alpha beta gamma delta epsilon zeta eta theta", 10u64)
-    assert lines.len() > 1u64
-    for line in lines {
-        assert std.text.str_width(line) <= 10u64
+test "blocks stand apart and items do not" {
+    let source = "# Title\nintro\n\n- one\n- two\n  - deep\n\n3. third\n4. fourth\n\n> quoted\n\nend"
+    let got = texts(source, 40)
+    assert got == ["Title", "", "intro", "", "• one", "• two", "  • deep", "", "3. third", "4. fourth", "", "│ quoted", "", "end"]
+}
+
+test "inline styles" {
+    let source = "**bold** and `code` and *it* ~~gone~~ [docs](https://x.dev/a) <https://y.dev> keep snake_case"
+    assert find(source, "bold")? == Span { text: "bold", tint: .Strong, bold: true }
+    assert find(source, "code")? == Span { text: "code", tint: .CodeInline }
+    assert find(source, "it")?.italic && find(source, "gone")?.strike
+    assert find(source, "docs")? == Span { text: "docs", tint: .Link, underline: true }
+    assert find(source, "https://x.dev")? == Span { text: " <https://x.dev/a>", tint: .Address }
+    assert find(source, "snake_case")?.tint == Tint.Body
+    // An address that says the same as its label is not repeated.
+    assert texts("[x.dev/a](https://x.dev/a/)", 80) == ["x.dev/a"]
+}
+
+test "code keeps its lines and gets colours" {
+    let source = "```ts\nconst a = 'x' // why\n\n  b()\n```"
+    assert texts(source, 60) == ["│ ts", "│ const a = 'x' // why", "│", "│   b()"]
+    assert find(source, "const")?.tint == Tint.Keyword && find(source, "why")?.tint == Tint.Comment
+    for line in render(source, 60) {
+        assert line.code
     }
+    let patch = "```diff\n-old\n+new\n```"
+    assert find(patch, "old")?.tint == Tint.Removed && find(patch, "new")?.tint == Tint.Added
+}
+
+test "tables line up, or become lists when they are too wide" {
+    let source = "| Name | Size |\n|---|---|\n| a.txt | 12 |\n| longer.txt | 3 |"
+    assert texts(source, 60) == ["Name        Size", "──────────  ────", "a.txt       12", "longer.txt  3"]
+    assert texts(source, 14)[0] == "│ Name: a.txt"
+}
+
+test "rows fit the width, and text without spaces still ends" {
+    let source = "alpha beta gamma delta epsilon\n\n- zeta eta theta iota kappa\n\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for text in texts(source, 12) {
+        assert width_of(text) <= 12
+    }
+    assert wrap_text("a\n\nb", 5) == ["a", "", "b"]
+}
+
+test "half a reply is still laid out" {
+    assert texts("Look:\n\n```sh\nnpm te", 40) == ["Look:", "", "│ sh", "│ npm te"]
+    assert texts("**not clo", 40) == ["**not clo"]
 }

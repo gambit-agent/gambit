@@ -1,0 +1,293 @@
+/// Keys, slash commands and pickers. Everything here only changes `AppState`.
+namespace gambit.tui
+
+/// A second Ctrl+C within this time quits.
+const QUIT_WINDOW_NS: u64 = 800_000_000
+
+@derive(std.Eq, std.Show)
+pub struct SlashCommand {
+    pub name: str,
+    pub description: str,
+}
+
+const COMMANDS: [(str, str); 8] = [
+    ("/help", "Show commands and keys"),
+    ("/clear", "Start a new conversation"),
+    ("/model", "Choose a model"),
+    ("/resume", "Open a saved conversation"),
+    ("/permissions", "Show the rules that apply here"),
+    ("/mode", "Change what Gambit may do without asking"),
+    ("/themes", "Choose the colours"),
+    ("/quit", "Exit Gambit"),
+]
+
+const KEYS_HELP: str = """
+Enter  send                      Ctrl+J  new line
+Up / Down  earlier prompts       PageUp / PageDown  scroll
+Esc  stop                        Ctrl+C  stop, twice to exit
+Shift+Tab  permission mode       Ctrl+O  show what tools did
+"""
+
+/// True while the input is a slash-command name being typed.
+pub fn menu_open(text: str) -> bool { text.starts_with("/") && !text.contains(" ") }
+
+/// Commands whose name starts with what was typed.
+pub fn menu_items(text: str) -> Vec<SlashCommand> {
+    let out: Vec<SlashCommand> = []
+    for (name, description) in COMMANDS {
+        if name.starts_with(text) {
+            out.push(SlashCommand { name: name.clone(), description: description.clone() })
+        }
+    }
+    out
+}
+
+/// The row after moving by one in a list that wraps around.
+fn moved(index: u64, count: u64, down: bool) -> u64 {
+    let at = index % count
+    if down { (at + 1) % count } else { (at + count - 1) % count }
+}
+
+fn is_ctrl(ev: tui.KeyEvent, code: u32) -> bool { ev.code == code && (ev.mods & terminal.MOD_CTRL) != 0 }
+
+fn stop_turn(mut s: AppState) {
+    s.stopping = true
+    // Whoever stops the turn does not want its pending call either.
+    if s.question.is_some() {
+        answer(mut s, .Deny)
+    }
+}
+
+fn answer(mut s: AppState, reply: Reply) {
+    s.question = .None
+    s.reply = .Some(reply)
+}
+
+fn change_mode(mut s: AppState, mode: gambit.permissions.Mode) {
+    s.mode = mode
+    // A question the new mode would not have asked is settled. One asked by a rule stays.
+    if mode is .AutoAccept && s.question is .Some(question) && question.because.is_none() {
+        answer(mut s, .Allow)
+    }
+}
+
+/// Whether a second Ctrl+C would quit.
+pub fn exit_pending(s: AppState) -> bool {
+    match s.ctrl_c_at {
+        .Some(at) => s.now >= at && s.now - at < QUIT_WINDOW_NS,
+        .None => false,
+    }
+}
+
+/// Handles one key.
+pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
+    // Some terminals also say when a key is let go, and count Caps Lock and Num Lock as modifiers.
+    if raw.kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    let ev = tui.KeyEvent { mods: raw.mods & ~(terminal.MOD_CAPS_LOCK | terminal.MOD_NUM_LOCK), ..raw }
+    if is_ctrl(ev, 'c') {
+        if exit_pending(s) {
+            return .Quit
+        }
+        s.ctrl_c_at = .Some(s.now)
+        if s.busy {
+            stop_turn(mut s)
+        }
+        return .Redraw
+    }
+    if ev.code == terminal.KEY_TAB && (ev.mods & terminal.MOD_SHIFT) != 0 {
+        change_mode(mut s, s.mode.next())
+        return .Redraw
+    }
+    if s.question.is_some() {
+        question_key(mut s, ev)
+        return .Redraw
+    }
+    if s.picker is .Some(kind) {
+        picker_key(mut s, kind, ev)
+        return .Redraw
+    }
+    if is_ctrl(ev, 'o') {
+        s.open_all = !s.open_all
+        return .Redraw
+    }
+    if is_ctrl(ev, terminal.KEY_HOME) || is_ctrl(ev, terminal.KEY_END) {
+        s.follow = ev.code == terminal.KEY_END
+        s.scroll = 0
+        return .Redraw
+    }
+    if ev.code == terminal.KEY_ESCAPE && s.busy {
+        stop_turn(mut s)
+        return .Redraw
+    }
+    if ev.code == terminal.KEY_PAGE_UP || ev.code == terminal.KEY_PAGE_DOWN {
+        scroll_page(mut s, ev.code == terminal.KEY_PAGE_DOWN)
+        return .Redraw
+    }
+    composer_key(mut s, ev)
+}
+
+fn question_key(mut s: AppState, ev: tui.KeyEvent) {
+    let can_always = if s.question is .Some(question) { question.always.is_some() } else { false }
+    if ev.code == 'y' || ev.code == 'Y' {
+        answer(mut s, .Allow)
+    } else if (ev.code == 'a' || ev.code == 'A') && can_always {
+        answer(mut s, .Always)
+    } else if ev.code == 'n' || ev.code == 'N' || ev.code == terminal.KEY_ESCAPE {
+        answer(mut s, .Deny)
+    }
+}
+
+fn scroll_page(mut s: AppState, down: bool) {
+    let page = std.num.max(s.viewport, 1)
+    let last = if s.total_lines > s.viewport { s.total_lines - s.viewport } else { 0 }
+    let at = s.scroll.to_u64()
+    let next = if down { std.num.min(at + page, last) } else if at > page { at - page } else { 0 }
+    s.scroll = next.to_u32()
+    s.follow = down && next == last
+}
+
+fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
+    let text = s.input.text().clone()
+    let items: Vec<SlashCommand> = if menu_open(text) { menu_items(text) } else { [] }
+    if !items.is_empty() {
+        let picked = items[s.menu_index % items.len()].name.clone()
+        if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
+            s.menu_index = moved(s.menu_index, items.len(), ev.code == terminal.KEY_DOWN)
+            return .Redraw
+        }
+        if ev.code == terminal.KEY_TAB {
+            s.input.set_text(picked)
+            return .Redraw
+        }
+        if ev.code == terminal.KEY_ENTER {
+            s.input.set_text(picked)
+            return submit(mut s)
+        }
+    }
+    if ev.code == terminal.KEY_ENTER {
+        // Terminals send Ctrl+J as Enter with Ctrl.
+        if ev.mods == 0 {
+            return submit(mut s)
+        }
+        let _ = s.input.insert("\n")
+        return .Redraw
+    }
+    let (_, line) = s.input.cursor_coords()
+    if ev.code == terminal.KEY_UP && line == 0 || ev.code == terminal.KEY_DOWN && line + 1 >= s.input.line_count() {
+        browse_history(mut s, ev.code == terminal.KEY_DOWN)
+        return .Redraw
+    }
+    match s.input.handle_key(ev) {
+        .Changed => {
+            s.menu_index = 0
+            s.history_pos = .None
+        }
+        .Submit => return submit(mut s),
+        .Cancel => {
+            s.input.clear()
+            s.history_pos = .None
+        }
+        .None => (),
+    }
+    .Redraw
+}
+
+/// Walks the prompts sent before. Past the latest comes back the unsent draft.
+fn browse_history(mut s: AppState, down: bool) {
+    let count = s.input_history.len()
+    let next: Option<u64> = match s.history_pos {
+        .None => {
+            if down || count == 0 {
+                return
+            }
+            s.history_draft = s.input.text().clone()
+            .Some(count - 1)
+        }
+        .Some(at) => if down { if at + 1 < count { .Some(at + 1) } else { .None } } else { .Some(if at > 0 { at - 1 } else { 0 }) },
+    }
+    s.history_pos = next
+    let text = if next is .Some(at) { s.input_history[at].clone() } else { s.history_draft.clone() }
+    s.input.set_text(text)
+}
+
+/// Sends what is in the composer, or runs it as a command.
+pub fn submit(mut s: AppState) -> tui.Action {
+    let text = s.input.text().trim().clone()
+    if text.is_empty() {
+        return .Redraw
+    }
+    if text.starts_with("/") {
+        s.input.clear()
+        s.menu_index = 0
+        return run_command(mut s, text)
+    }
+    if s.busy {
+        notice(mut s, "A turn is still running. Press Esc to stop it.")
+        return .Redraw
+    }
+    s.input.clear()
+    s.blocks.push(Block { kind: .User, text: text.clone() })
+    s.busy = true
+    s.busy_since = s.now
+    s.follow = true
+    s.history_pos = .None
+    if s.input_history.is_empty() || s.input_history[s.input_history.len() - 1] != text {
+        s.input_history.push(text.clone())
+    }
+    s.jobs.push(.Run(text))
+    .Redraw
+}
+
+fn run_command(mut s: AppState, command: str) -> tui.Action {
+    let at = command.find(" ") ?? command.len()
+    let name = command[0..at].clone()
+    let argument = command[at..].trim().clone()
+    match name {
+        "/quit" | "/exit" => return .Quit,
+        "/help" => {
+            let lines: Vec<str> = []
+            for (known, description) in COMMANDS {
+                lines.push("${known}  ${description}")
+            }
+            notice(mut s, "${std.text.join(lines, "\n")}\n\n${KEYS_HELP}")
+        }
+        "/model" => if argument.is_empty() { open_picker(mut s, .Model) } else { choose_model(mut s, argument) },
+        "/themes" => open_picker(mut s, .Theme),
+        "/permissions" => s.jobs.push(.ListRules),
+        "/mode" => {
+            let mode: Option<gambit.permissions.Mode> = if argument.is_empty() { .Some(s.mode.next()) } else { gambit.permissions.Mode.parse(argument) }
+            if mode is .Some(chosen) {
+                change_mode(mut s, chosen)
+                notice(mut s, "Permission mode: ${chosen.label()}")
+            } else {
+                notice(mut s, "Modes are Normal, Plan, Auto-accept and acceptEdits.")
+            }
+        }
+        "/clear" | "/reset" | "/new" | "/resume" => {
+            if s.busy {
+                notice(mut s, "Stop the current turn first (Esc).")
+            } else if name == "/resume" {
+                open_picker(mut s, .Session)
+            } else {
+                s.jobs.push(.NewSession)
+            }
+        }
+        _ => notice(mut s, "Unknown command ${name}. Try /help."),
+    }
+    .Redraw
+}
+
+/// Puts pasted text where it is being typed.
+pub fn paste(mut s: AppState, text: str) {
+    if s.question.is_some() {
+        return
+    }
+    if s.picker.is_some() {
+        let _ = s.picker_query.paste(text)
+        s.picker_index = 0
+    } else {
+        let _ = s.input.paste(text)
+    }
+}

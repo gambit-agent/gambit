@@ -1,0 +1,254 @@
+/// The task that runs turns and everything else that waits: files, network and the user's answers.
+namespace gambit.tui
+
+/// What both threads look at while a turn runs.
+pub struct Controls {
+    pub stop: std.sync.Atomic<bool>,
+    pub mode: std.sync.Atomic<u8>,
+}
+
+const MODES: [gambit.permissions.Mode; 4] = [
+    gambit.permissions.Mode.Normal, gambit.permissions.Mode.Plan, gambit.permissions.Mode.AutoAccept, gambit.permissions.Mode.AcceptEdits,
+]
+
+pub fn mode_number(mode: gambit.permissions.Mode) -> u8 {
+    for i in 0..MODES.len() {
+        if MODES[i] == mode {
+            return i.to_u8()
+        }
+    }
+    0
+}
+
+pub fn Controls.new(mode: gambit.permissions.Mode) -> Controls {
+    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)) }
+}
+
+fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.mode.load(.Acquire).to_u64()] }
+
+fn is_stopping(controls: Controls) -> bool { controls.stop.load(.Acquire) }
+
+/// The way back to the UI.
+@derive(Copy)
+pub struct Line {
+    pub inbox: view std.sync.Sink<Msg>,
+    pub waker: terminal.Waker,
+}
+
+fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
+    let _ = line.inbox.try_send(move msg)
+    let _ = line.waker.wake()
+}
+
+/// Shows a turn in the UI, saves it, and asks the user.
+layer Screen(
+    line: view Line,
+    controls: view Controls,
+    answers: view std.sync.Channel<Reply>,
+    ready: view gambit.launch.Ready,
+    session: view gambit.session.Session,
+): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn show(event: gambit.agent.Event) {
+        session.add_event(event) catch {
+            error => tell(line, Msg.Fault { text: error.message.clone() })
+        }
+        match event {
+            .Text(text) => tell(line, Msg.TextDelta { text: text.clone() }),
+            .Reasoning(text) => tell(line, Msg.ReasoningDelta { text: text.clone() }),
+            .Said(_) => (),
+            .ToolStart { call, preamble } => tell(line, Msg.ToolStart {
+                call: Call { name: call.function.name.clone(), arguments: call.function.arguments.clone(), preamble: preamble.clone() },
+            }),
+            .ToolEnd { output, status, .. } => tell(line, Msg.ToolEnd { output: output.clone(), status }),
+        }
+    }
+
+    fn authorize(call: gambit.providers.ToolCall) -> gambit.agent.Verdict {
+        let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+        match gambit.permissions.decide(current_mode(controls), ready.judge.ruling(facts), facts) {
+            .Allow => .Allow,
+            .Deny(reason) => .Deny(reason.clone()),
+            .Ask { always, because } => {
+                // An answer nobody waited for must not count for this question.
+                while answers.try_recv().is_ok() {}
+                let shown = Call { name: call.function.name.clone(), arguments: call.function.arguments.clone() }
+                tell(line, Msg.Ask { question: Question {
+                    subject: question_for(shown),
+                    always: always.clone(),
+                    because: because.clone(),
+                    change: gambit.tools.preview(ready.agent.workspace, call.function.name, call.function.arguments),
+                } })
+                // Closing the UI closes the channel, which denies.
+                let reply = answers.recv() ?? Reply.Deny
+                if reply is .Always && always is .Some(rule) {
+                    ready.judge.store.add(.Allow, rule, false) catch {
+                        error => tell(line, Msg.Fault { text: error.message.clone() })
+                    }
+                }
+                if reply is .Deny { .Deny("The user denied permission for ${facts.tool}.") } else { .Allow }
+            }
+        }
+    }
+
+    fn may_read(path: str) -> bool { ready.judge.may_read(path) }
+
+    fn stopped() -> bool { is_stopping(controls) }
+}
+
+/// A point in time where the user is: the date with the time, and the time alone.
+pub fn local_time(time: std.time.Timestamp) -> (str, str) needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(time) ?? 0
+    let local = std.time.utc(std.time.Timestamp { ns: time.ns + offset * 1_000_000_000 })
+    let clock = clock_text(local.time.hour.to_u64(), local.time.minute.to_u64())
+    ("${std.time.format_civil(local, "%b %d")}, ${clock}", clock)
+}
+
+/// A saved time as the user reads it, or as it was saved when it makes no sense.
+fn local_text(saved: str) -> str needs { std.sys.Clock } {
+    let time = std.time.parse_rfc3339(saved) ?? return saved.clone()
+    local_time(time).0
+}
+
+/// The branch checked out in `root`. Empty outside a repository, `?` when it cannot be read.
+pub fn branch_of(root: str) -> str needs { std.sys.Fs } {
+    let name: Option<str> = try { git.refs.head_branch(git.discover(root)?)? } catch {
+        std.sys.IoError { .. } => .None,
+        error => .Some(if error is .NotARepo { "" } else { "?" }),
+    }
+    name ?? ""
+}
+
+fn tell_models(line: Line, ready: gambit.launch.Ready) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    match try gambit.providers.list_models(ready.agent.base_url, ready.agent.api_key) {
+        .Ok(models) => tell(line, Msg.Models { models }),
+        .Err(error) => tell(line, Msg.NoModels { reason: gambit.agent.format_chat_error(error) }),
+    }
+}
+
+/// Loads the model list once at the start, beside the worker, so that no prompt waits for it.
+pub fn load_models(inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    tell_models(Line { inbox, waker }, ready)
+}
+
+fn describe_rules(ready: gambit.launch.Ready) -> str needs { std.sys.Fs } {
+    match try ready.judge.store.load() {
+        .Err(error) => error.message.clone(),
+        .Ok(loaded) => {
+            let lines: Vec<str> = loaded.problems.clone()
+            for rule in loaded.rules {
+                let from = match rule.source {
+                    .Everywhere => "everywhere",
+                    .Here => "this project",
+                    .Project => ".gambit/permissions.json",
+                }
+                lines.push("${rule.action.key()}  ${rule.text}  (${from})")
+            }
+            if lines.is_empty() { "No permission rules apply here." } else { std.text.join(lines, "\n") }
+        }
+    }
+}
+
+/// Takes jobs until the UI closes the channel. Owns the open conversation.
+pub fn work(
+    requests: std.sync.Channel<Job>,
+    answers: std.sync.Channel<Reply>,
+    inbox: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    controls: Controls,
+    settings: gambit.launch.Ready,
+    first: gambit.session.Session,
+    history: Vec<gambit.session.Record>,
+) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let line = Line { inbox, waker }
+    let ready = settings.clone()
+    let session = first.clone()
+    let messages = gambit.session.to_messages(history)
+    let root = ready.agent.workspace.root.clone()
+    loop {
+        let job = requests.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        match job {
+            .Run(prompt) => {
+                session.add_user(prompt) catch {
+                    error => tell(line, Msg.Fault { text: error.message.clone() })
+                }
+                let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
+                    gambit.agent.run_prompt(ready.agent, std.mem.take(mut messages), prompt)
+                }
+                messages = outcome.messages.clone()
+                tell(line, Msg.TurnDone {
+                    context: outcome.context_tokens,
+                    cost: outcome.usage.cost,
+                    error: outcome.error.clone(),
+                    interrupted: outcome.interrupted,
+                })
+                // The turn may have changed it.
+                tell(line, Msg.Branch { name: branch_of(root) })
+            }
+            .SetModel { id, effort } => {
+                ready.agent.model = id.clone()
+                ready.agent.reasoning_effort = effort.clone()
+                if !gambit.config.write_model_selection(ready.data_dir, id, effort) {
+                    tell(line, Msg.Fault { text: "Could not save the model choice." })
+                }
+            }
+            .SetTheme(id) => if !gambit.config.write_theme(ready.data_dir, id) {
+                tell(line, Msg.Fault { text: "Could not save the theme in config.json." })
+            },
+            .ListModels => tell_models(line, ready),
+            .ListSessions => {
+                let items: Vec<Choice> = []
+                for summary in gambit.session.list(ready.data_dir, root, true) {
+                    items.push(Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${summary.id[0..8]} · updated ${local_text(summary.updated)} · ${summary.messages} msgs" })
+                }
+                tell(line, Msg.Sessions { items })
+            }
+            .OpenSession(id) => {
+                match try gambit.launch.open_session(ready, .Id(id.clone())) {
+                    .Ok((opened, records)) => {
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records) })
+                        messages = gambit.session.to_messages(records)
+                        session = opened.clone()
+                    }
+                    .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+                }
+            }
+            .NewSession => {
+                match try gambit.session.start(ready.data_dir, root) {
+                    .Ok(started) => {
+                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [] })
+                        messages = []
+                        session = started.clone()
+                    }
+                    .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+                }
+            }
+            .ListRules => tell(line, Msg.Note { text: describe_rules(ready) }),
+        }
+    }
+}

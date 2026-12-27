@@ -1,0 +1,350 @@
+namespace gambit.tui
+
+priv fn state() -> AppState {
+    new_state(Setup { model: "deepseek/deepseek-chat", effort: .Some("high"), mode: .Normal, session: "0fa4a5c1", place: "~/dev/x", overhead: 1_100 })
+}
+
+priv fn screen(mut s: AppState, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+priv fn press(mut s: AppState, code: u32) -> tui.Action { handle_key(mut s, tui.KeyEvent { code }) }
+
+priv fn type_text(mut s: AppState, text: str) {
+    for key in text.chars() {
+        let _ = press(mut s, key)
+    }
+}
+
+priv fn enter(mut s: AppState, text: str) -> tui.Action {
+    s.input.set_text(text.clone())
+    press(mut s, terminal.KEY_ENTER)
+}
+
+priv fn last(s: AppState) -> Block { s.blocks[s.blocks.len() - 1].clone() }
+
+priv fn done(interrupted: bool) -> Msg { Msg.TurnDone { context: 12_400, cost: 0.001, error: .None, interrupted } }
+
+priv fn ran(name: str, arguments: str, output: str, status: gambit.agent.ToolStatus) -> Call {
+    Call { name: name.clone(), arguments: arguments.clone(), output: output.clone(), status: .Some(status) }
+}
+
+priv fn model(id: str, name: str, reasoning: bool) -> gambit.providers.ModelInfo {
+    gambit.providers.ModelInfo { id: id.clone(), name: name.clone(), context_length: 1_000_000, input_price: .Some(0.000004), output_price: .Some(0.00002), reasoning }
+}
+
+const EDITED: str = "Edited src/a.ts.\n\nDiff:\n```diff\ndiff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,3 @@\n one\n-const a = 1\n+const a = 2\n three\n```"
+
+test "an empty conversation shows the welcome screen" {
+    let s = state()
+    let text = screen(mut s, 150, 40)
+    assert text.contains("GAMBIT | v") && text.contains("~/dev/x")
+    assert text.contains("█▄█ █▀█ █ ▀ █ █▄█ █  █") && text.contains("What are we working on?") && text.contains("Shift+Tab  how much Gambit may do")
+    assert text.contains("› Ask anything") && text.contains("Normal · ? · 0fa4a5 · idle") && text.contains("deepseek-chat.high")
+    // It also fits where there is hardly room.
+    assert screen(mut s, 40, 12).contains("Ask anything")
+    let _ = screen(mut s, 10, 5)
+}
+
+test "messages look like the original" {
+    let s = state()
+    let _ = enter(mut s, "hi")
+    assert s.busy && s.jobs == [Job.Run("hi")] && s.input.is_empty()
+    apply_msg(mut s, .TextDelta("**Hey**! What "))
+    apply_msg(mut s, .TextDelta("can I do?"))
+    apply_msg(mut s, done(false))
+    let lines = screen(mut s, 60, 20).lines()
+    assert lines[3].trim_end() == " │" && lines[4].trim_end() == " │  hi" && lines[5].trim_end() == " │"
+    assert lines[7].trim_end() == "    Hey! What can I do?"
+}
+
+test "the status line shows the turn, the window and the cost" {
+    let s = state()
+    apply_msg(mut s, .Models([model("deepseek/deepseek-chat", "DeepSeek", true)]))
+    apply_msg(mut s, .Branch("main"))
+    assert screen(mut s, 90, 12).contains("deepseek-chat.high 1.1k/1.0M")
+    s.blocks.push(Block { kind: .User, text: "x" })
+    apply_msg(mut s, done(false))
+    let text = screen(mut s, 90, 12)
+    assert text.contains("Normal · main · 0fa4a5 · idle") && text.contains("12.4k/1.0M  $0.0010")
+    assert duration_text(59_000_000_000) == "59s" && duration_text(3_661_000_000_000) == "1h 1m 1s"
+    assert clock_text(0, 5) == "12:05 AM" && clock_text(13, 30) == "01:30 PM"
+}
+
+test "finished calls fold into one line, and Ctrl+O opens them" {
+    let s = state()
+    s.blocks = [
+        Block { kind: .User, text: "go" },
+        Block { kind: .Reasoning, text: "hm" },
+        Block { kind: .Tool, call: .Some(ran("bash", "{\"command\":\"ls -a\"}", "exit_code: 0\n\nstdout:\na.ts\nb.ts\n\n\nstderr: <empty>", .Completed)) },
+        Block { kind: .Tool, call: .Some(ran("bash", "{\"command\":\"pwd\"}", "exit_code: 0\n\nstdout:\n/w\n\n\nstderr: <empty>", .Completed)) },
+        Block { kind: .Tool, call: .Some(ran("read", "{\"path\":\"a.ts\"}", "<path>a.ts</path>\n<content>\n1: let x\n\n(End of file - total 1 lines)\n</content>", .Completed)) },
+    ]
+    let folded = screen(mut s, 70, 40)
+    assert folded.contains("    + 2 commands, 1 thought, 1 read") && !folded.contains("b.ts")
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'o', mods: terminal.MOD_CTRL })
+    let open = screen(mut s, 70, 60)
+    assert open.contains(" │  $ ls -a") && open.contains(" │  b.ts") && open.contains(" │  let x") && open.contains("Reasoning summary")
+    assert !open.contains("exit_code") && !open.contains("End of file")
+}
+
+test "calls that matter stay in view" {
+    let failed = Call { preamble: .Some("Run the tests"), ..ran("bash", "{\"command\":\"npm test\"}", "exit_code: 2\n\nstdout: <empty>\n\nstderr:\nboom\n", .Completed) }
+    assert call_rows(failed, 0)[0].text() == "• Exit 2 · Ran npm test"
+    assert call_rows(failed, 0)[1].text() == "  └ Run the tests"
+    let denied = ran("write", "{\"path\":\"a\",\"content\":\"\"}", "The user denied permission for write.", .Failed)
+    assert call_rows(denied, 0)[0].text() == "• write failed a" && call_rows(denied, 0)[1].text() == "  └ The user denied permission for write."
+    let running = Call { name: "grep", arguments: "{\"pattern\":\"x y\"}" }
+    assert call_rows(running, 0)[0].text() == "- • Explored" && call_rows(running, 1)[0].text() == "\\ • Explored"
+    assert call_rows(running, 0)[1].text() == "  └ Searched x y"
+    assert call_rows(ran("bash", "{\"command\":\"ls\"}", "", .Cancelled), 0)[0].text() == "• Ran ls (cancelled)"
+}
+
+test "edits show what changed" {
+    let rows = call_rows(ran("edit", "{\"path\":\"src/a.ts\"}", EDITED, .Completed), 0)
+    assert rows[0].text() == "• Edited src/a.ts (+1 -1)"
+    assert rows[1].text() == "  1   one" && rows[2].text() == "  2 - const a = 1" && rows[3].text() == "  2 + const a = 2" && rows[4].text() == "  3   three"
+    assert rows[2].ground == .Some(Ink.ErrorGround) && rows[3].ground == .Some(Ink.SuccessGround)
+    let made = call_rows(ran("write", "{\"path\":\"n.md\",\"content\":\"a\\nb\\n\"}", "Wrote 4 bytes to new file n.md.", .Completed), 0)
+    assert made[0].text() == "• Created n.md (+2 -0)" && made[2].text() == "  2 + b"
+    let long: str = ""
+    for i in 0..30 {
+        long.push("+line ${i}\n")
+    }
+    let cut = change_rows("--- /dev/null\n+++ b/x\n@@ -0,0 +1,30 @@\n${long}", 14)
+    assert cut.len() == 15 && cut[14].text() == "    … 16 more changed lines · Ctrl+O shows more"
+}
+
+test "a reason stands with its call, not as a reply of its own" {
+    let s = state()
+    apply_msg(mut s, .TextDelta("Run the tests"))
+    apply_msg(mut s, .ToolStart(Call { name: "bash", arguments: "{\"command\":\"npm test\"}", preamble: .Some("Run the tests") }))
+    assert s.blocks.len() == 1
+    apply_msg(mut s, .ToolEnd { output: "exit_code: 0", status: .Completed })
+    assert screen(mut s, 60, 14).contains("+ 1 command")
+}
+
+test "long messages are folded, and what text could do to the terminal is not done" {
+    let s = state()
+    let long: str = ""
+    for i in 0..40 {
+        long.push("row ${i}\n")
+    }
+    s.blocks = [Block { kind: .User, text: long }]
+    let text = screen(mut s, 60, 40)
+    assert text.contains("row 7") && !text.contains("row 8") && text.contains("▾ 32 more lines")
+    s.blocks = [Block { kind: .Assistant, text: "a\x1b]0;evil\x07b" }]
+    assert !screen(mut s, 60, 12).contains("\x1b")
+}
+
+test "failures are shown" {
+    let s = state()
+    s.busy = true
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .Some("provider answered 401"), interrupted: false })
+    assert !s.busy && screen(mut s, 60, 12).contains("│  Error: provider answered 401")
+}
+
+test "a message can have several lines, and earlier ones come back with the arrows" {
+    let s = state()
+    type_text(mut s, "one")
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL })
+    type_text(mut s, "more")
+    assert s.input.text() == "one\nmore" && s.jobs.is_empty()
+    // Up first moves to the line above.
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.text() == "one\nmore"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs == [Job.Run("one\nmore")]
+    let _ = enter(mut s, "two")
+    assert s.jobs.len() == 1 && s.input.text() == "two"
+    apply_msg(mut s, done(false))
+    let _ = press(mut s, terminal.KEY_ENTER)
+    s.input.set_text("draft")
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.text() == "two"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert s.input.text() == "draft"
+    paste(mut s, " a\nb")
+    assert s.input.text() == "draft a\nb"
+}
+
+test "the command menu filters, completes and runs" {
+    let s = state()
+    s.input.set_text("/")
+    let menu = screen(mut s, 90, 30)
+    assert menu.contains("/ — 8 commands") && menu.contains("/help  command · Show commands and keys") && menu.contains("/themes")
+    s.input.set_text("/pe")
+    let _ = press(mut s, terminal.KEY_TAB)
+    assert s.input.text() == "/permissions"
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs == [Job.ListRules]
+    assert enter(mut s, "/quit") is .Quit
+    let _ = enter(mut s, "/bogus x")
+    assert last(s).text.starts_with("Unknown command /bogus")
+}
+
+test "Escape and Ctrl+C stop a turn, and a second Ctrl+C soon after quits" {
+    let ctrl_c = tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }
+    let s = state()
+    let _ = enter(mut s, "go")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.stopping && screen(mut s, 60, 12).contains("stopping")
+    apply_msg(mut s, done(true))
+    assert !s.stopping && last(s).text == "Interrupted. Tell Gambit what to do instead."
+    s.now = 5_000_000_000
+    assert !(handle_key(mut s, ctrl_c) is .Quit)
+    s.now = 7_000_000_000
+    assert !(handle_key(mut s, ctrl_c) is .Quit)
+    s.now = 7_300_000_000
+    assert handle_key(mut s, ctrl_c) is .Quit
+}
+
+test "a question is answered with one key and shows what would change" {
+    let s = state()
+    let question = Question { subject: "Edit file: a.txt", always: .Some("Edit"), change: .Some("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n") }
+    let answers: Vec<(u32, Reply)> = [('y', Reply.Allow), ('a', Reply.Always), ('n', Reply.Deny), (terminal.KEY_ESCAPE, Reply.Deny)]
+    for (key, reply) in answers {
+        apply_msg(mut s, .Ask(question.clone()))
+        let text = screen(mut s, 100, 34)
+        assert text.contains("Permission Required") && text.contains("Edit file: a.txt") && text.contains("1 + new") && text.contains("A always allow in this project: Edit")
+        let _ = press(mut s, 'x')
+        assert s.question.is_some() && s.reply.is_none()
+        let _ = press(mut s, key)
+        assert s.question.is_none() && s.reply == .Some(reply)
+        s.reply = .None
+    }
+    // Without a safe rule there is no "always".
+    apply_msg(mut s, .Ask(Question { subject: "Execute shell command: rm x && ls" }))
+    let _ = press(mut s, 'a')
+    assert s.question.is_some()
+    // Pasting must not answer or type behind it.
+    paste(mut s, "y")
+    assert s.question.is_some() && s.input.is_empty()
+}
+
+test "changing to Auto-accept settles a question, unless a rule asked it" {
+    let back_tab = tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }
+    for (because, settled) in [(Option<str>.None, true), (Option<str>.Some("Bash(git push:*)"), false)] {
+        let s = state()
+        s.mode = .Plan
+        apply_msg(mut s, .Ask(Question { subject: "x", because: because.clone() }))
+        let _ = handle_key(mut s, back_tab)
+        assert s.mode == gambit.permissions.Mode.AutoAccept && s.question.is_none() == settled
+    }
+}
+
+test "the model picker describes models, and asks how hard one should think" {
+    let s = state()
+    let _ = enter(mut s, "/model")
+    assert s.jobs == [Job.ListModels] && screen(mut s, 100, 40).contains("Loading models…")
+    apply_msg(mut s, .NoModels("provider answered 401"))
+    assert screen(mut s, 100, 40).contains("Failed to load models: provider answered 401")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    s.jobs.clear()
+    let _ = enter(mut s, "/model")
+    apply_msg(mut s, .Models([model("a/plain", "A: Plain", false), model("a/plain:free", "A: Plain (free)", false), model("b/think", "B: Think", true)]))
+    let text = screen(mut s, 100, 40)
+    assert text.contains("▶ [OR] A: Plain") && text.contains("OpenRouter routed catalog · pricing input $4/M · output $20/M")
+    type_text(mut s, "a/plain")
+    assert picker_rows(s).len() == 2 && picker_rows(s)[0].label == "[OR] A: Plain"
+    s.picker_query.clear()
+    type_text(mut s, "reasoning")
+    assert picker_rows(s).len() == 1
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.picker == .Some(PickerKind.Effort) && screen(mut s, 100, 40).contains("Reasoning effort")
+    let _ = press(mut s, terminal.KEY_RIGHT)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.model == "b/think" && s.effort == .Some("xhigh") && s.jobs[1] == Job.SetModel { id: "b/think", effort: .Some("xhigh") }
+    let _ = enter(mut s, "/model a/plain")
+    assert s.effort.is_none() && s.jobs[2] == Job.SetModel { id: "a/plain", effort: .None }
+    assert price_text(0.0000001) == "$0.10/M" && price_text(0.00000132) == "$1.32/M" && price_text(0.0) == "$0/M" && price_text(0.0000011) == "$1.1/M"
+}
+
+test "a theme is tried on while choosing, and Escape goes back" {
+    let s = state()
+    let _ = enter(mut s, "/themes")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert s.theme == 1 && screen(mut s, 90, 40).contains("▶ Gambit Light")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.theme == 0 && s.jobs.is_empty()
+    let _ = enter(mut s, "/themes")
+    type_text(mut s, "drac")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert THEMES[s.theme].id == "dracula" && s.jobs == [Job.SetTheme("dracula")]
+    assert theme_index("no-such-theme") == 0
+}
+
+test "a saved conversation opens from the picker" {
+    let s = state()
+    let _ = enter(mut s, "/resume")
+    apply_msg(mut s, .Sessions([Choice { id: "1", label: "Fix the parser", detail: "1f0c · updated 2026-12-01 10:00 · 4 msgs" }]))
+    assert screen(mut s, 100, 34).contains("▶ Fix the parser")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs[1] == Job.OpenSession("1")
+    let call = gambit.session.Metadata { toolName: .Some("edit"), toolPreamble: .Some("Fixing it"), toolArgs: .Some(std.json.Value.parse("{\"path\":\"src/a.ts\"}")?), toolResult: .Some(std.json.Value.Str { value: EDITED.clone() }) }
+    apply_msg(mut s, .Opened { id: "77aa88bb", blocks: blocks_of([
+        gambit.session.Record { role: "user", content: "change it" },
+        gambit.session.Record { role: "assistant", content: "Fixing it" },
+        gambit.session.Record { role: "tool", content: "Edit", metadata: .Some(call) },
+        gambit.session.Record { role: "assistant", content: "Reasoning:\nhm\n\nChanged.", metadata: .Some(gambit.session.Metadata { reasoningText: .Some("hm") }) },
+        gambit.session.Record { role: "user", content: "secret", hidden: .Some(true) },
+    ]) })
+    let text = screen(mut s, 70, 30)
+    assert s.blocks.len() == 4 && text.contains("  └ Fixing it")
+    assert text.contains("change it") && text.contains("• Edited src/a.ts (+1 -1)") && text.contains("Changed.") && !text.contains("secret") && text.contains("77aa88")
+}
+
+test "pages scroll, and the end follows new text" {
+    let s = state()
+    for i in 0..30 {
+        notice(mut s, "line ${i}")
+    }
+    let _ = screen(mut s, 50, 16)
+    let bottom = s.scroll
+    let _ = press(mut s, terminal.KEY_PAGE_UP)
+    assert !s.follow && s.scroll < bottom && screen(mut s, 50, 16).contains("To the latest")
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_END, mods: terminal.MOD_CTRL })
+    let text = screen(mut s, 50, 16)
+    assert s.follow && s.scroll == bottom && text.contains("line 29") && !text.contains("To the latest")
+}
+
+/// Presses and releases a key, as terminals with the Kitty protocol and Windows report it.
+priv fn tap(mut s: AppState, code: u32) -> tui.Action {
+    let action = handle_key(mut s, tui.KeyEvent { code, kind: terminal.KEY_PRESS })
+    let released = handle_key(mut s, tui.KeyEvent { code, kind: terminal.KEY_RELEASE })
+    assert released is .None
+    action
+}
+
+test "letting go of a key does nothing" {
+    let s = state()
+    s.input.set_text("/")
+    let _ = tap(mut s, terminal.KEY_DOWN)
+    assert s.menu_index == 1
+    s.input.set_text("/themes")
+    let _ = tap(mut s, terminal.KEY_ENTER)
+    assert s.picker == .Some(PickerKind.Theme)
+    let _ = tap(mut s, terminal.KEY_DOWN)
+    assert s.theme == 1
+    // Holding a key down repeats it.
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_DOWN, kind: terminal.KEY_REPEAT })
+    assert s.theme == 2
+    let _ = tap(mut s, terminal.KEY_ENTER)
+    assert s.picker.is_none() && s.jobs == [Job.SetTheme("github-dark")]
+    // One Ctrl+C must not count as two and quit.
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert !(handle_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_RELEASE }) is .Quit)
+}
+
+test "Num Lock and Caps Lock change nothing" {
+    let s = state()
+    type_text(mut s, "hi")
+    let locks = terminal.MOD_NUM_LOCK | terminal.MOD_CAPS_LOCK
+    // Ctrl+J, as terminals send it that can tell it from Enter.
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'j', mods: terminal.MOD_CTRL | locks })
+    assert s.input.text() == "hi\n"
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_ENTER, mods: locks })
+    assert s.jobs == [Job.Run("hi")]
+}

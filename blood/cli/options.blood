@@ -1,0 +1,107 @@
+/// The command line of `gambit`.
+namespace gambit.cli
+
+/// Terminal coding agent.
+@derive(cli.Command)
+@cli.Command(name: "gambit", version: "0.27.0-blood.1", after_help: """
+Settings come from .env in the working directory, ~/.gambit/config.json and
+~/.gambit/model-selection.json. Environment variables: OPENROUTER_API_KEY,
+OPENROUTER_BASE_URL, GAMBIT_MODEL or OPENROUTER_MODEL, GAMBIT_DATA_HOME (instead
+of ~/.gambit) and WORKSPACE_ROOT (instead of the working directory).
+""")
+pub struct Options {
+    @cli.Command(short: "p", alias: "print", value_name: "TEXT", allow_hyphen_values: true, help: "Prompt to run")
+    pub prompt: Option<str>,
+    @cli.Command(positional: true, value_name: "PROMPT", help: "Prompt to run, without -p")
+    pub words: Option<str>,
+    @cli.Command(short: "c", long: "continue", help: "Go on with the latest conversation of this project")
+    pub latest: bool,
+    @cli.Command(short: "r", value_name: "ID", conflicts: "latest", help: "Go on with a saved conversation")
+    pub resume: Option<str>,
+    @cli.Command(last_wins: true, value_name: "ID", help: "Model to use instead of the saved choice")
+    pub model: Option<str>,
+    @cli.Command(last_wins: true, value_name: "FORMAT", default: "text", help: "text, json (one result line) or stream-json (one line per event)")
+    pub output_format: str,
+    @cli.Command(help: "Same as --output-format stream-json")
+    pub events: bool,
+    @cli.Command(help: "Show thinking and token usage; with stream-json, also tool calls")
+    pub verbose: bool,
+    @cli.Command(help: "With --verbose and stream-json, show text as it arrives")
+    pub include_partial_messages: bool,
+    @cli.Command(last_wins: true, value_name: "MODE", default: "Auto-accept", help: "Normal, Plan, Auto-accept or acceptEdits. What would be asked is denied")
+    pub permission_mode: str,
+    @cli.Command(alias: "allowedTools", delimiter: ",", value_name: "LIST", help: "Only these tools, such as Read,Grep,Bash(git log:*)")
+    pub allowed_tools: Vec<str>,
+    @cli.Command(last_wins: true, value_name: "TEXT", allow_hyphen_values: true, help: "Replace the system prompt")
+    pub system_prompt: Option<str>,
+    @cli.Command(value_name: "TEXT", allow_hyphen_values: true, help: "Add to the system prompt")
+    pub append_system_prompt: Vec<str>,
+    @cli.Command(value_name: "FILE", help: "Add a file to the system prompt")
+    pub append_system_prompt_file: Vec<str>,
+    @cli.Command(last_wins: true, value_name: "USD", help: "Stop when the run has cost this much")
+    pub max_cost: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "Most model steps for the prompt (default 32)")
+    pub max_steps: Option<u64>,
+    @cli.Command(help: "Trust this folder for the run, so its own allow rules count")
+    pub trust: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Format {
+    Text,
+    Json,
+    Stream,
+}
+
+/// The options could not be used together or as given.
+@derive(std.Eq, std.Show)
+pub struct BadOption {
+    pub message: str,
+}
+
+pub fn Options.format(options: Options) -> Format fails { BadOption } {
+    if options.events {
+        return .Stream
+    }
+    match options.output_format {
+        "text" => .Text,
+        "json" => .Json,
+        "stream-json" => .Stream,
+        _ => fail BadOption { message: "--output-format must be text, json or stream-json." },
+    }
+}
+
+pub fn Options.mode(options: Options) -> gambit.permissions.Mode fails { BadOption } {
+    match gambit.permissions.Mode.parse(options.permission_mode) {
+        .Some(mode) => mode,
+        // Falling back to the default would allow everything.
+        .None => fail BadOption { message: "--permission-mode must be Normal, Plan, Auto-accept or acceptEdits." },
+    }
+}
+
+/// `--max-cost` in dollars. An amount that cannot be read must not mean no limit.
+pub fn Options.spending_limit(options: Options) -> Option<f64> fails { BadOption } {
+    let .Some(text) = options.max_cost else { return .None }
+    let digits = if text.trim().starts_with("$") { text.trim()[1..].clone() } else { text.trim().clone() }
+    let amount = std.num.parse_f64(digits) ?? 0.0
+    if amount.is_nan() || amount <= 0.0 {
+        fail BadOption { message: "--max-cost requires an amount in US dollars, such as 0.50." }
+    }
+    .Some(amount)
+}
+
+pub fn Options.text(options: Options) -> str fails { BadOption } {
+    let given = if options.prompt.is_some() { options.prompt.clone() } else { options.words.clone() }
+    let prompt = (given ?? "").trim().clone()
+    if prompt.is_empty() {
+        fail BadOption { message: "--prompt/-p requires a non-empty prompt." }
+    }
+    prompt
+}
+
+pub fn Options.start(options: Options) -> gambit.launch.Start {
+    if options.resume is .Some(id) {
+        return .Id(id.clone())
+    }
+    if options.latest { .Latest } else { .New }
+}

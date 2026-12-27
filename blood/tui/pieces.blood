@@ -1,0 +1,146 @@
+/// Chess pieces as points on their surface, for drawing with dots.
+namespace gambit.tui
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ChessPiece {
+    Pawn,
+    Rook,
+    King,
+}
+
+/// A point on a surface and the direction the surface faces there. A piece is 1 high, around 0.
+@derive(Copy)
+pub struct SurfacePoint {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+}
+
+const PI: f32 = 3.1415927
+
+/// Outlines from the foot to the top, as radius and height. All pieces share the foot.
+const FOOT: [(f32, f32); 7] = [(0.0, 0.0), (0.29, 0.0), (0.31, 0.02), (0.31, 0.07), (0.27, 0.1), (0.27, 0.12), (0.23, 0.15)]
+const PAWN: [(f32, f32); 8] = [(0.17, 0.22), (0.13, 0.31), (0.11, 0.42), (0.1, 0.54), (0.12, 0.6), (0.2, 0.625), (0.205, 0.645), (0.18, 0.665)]
+const ROOK: [(f32, f32); 11] = [
+    (0.185, 0.21), (0.16, 0.32), (0.15, 0.46), (0.155, 0.6), (0.18, 0.66), (0.235, 0.7), (0.24, 0.72), (0.24, 0.86), (0.165, 0.86), (0.165, 0.8), (0.0, 0.8),
+]
+const KING: [(f32, f32); 13] = [
+    (0.165, 0.21), (0.125, 0.32), (0.105, 0.45), (0.105, 0.55), (0.175, 0.575), (0.18, 0.59), (0.13, 0.61), (0.135, 0.63), (0.18, 0.79), (0.175, 0.81),
+    (0.1, 0.845), (0.035, 0.86), (0.0, 0.86),
+]
+const CROWN: [(f32, f32); 4] = [(0.24, 0.86), (0.24, 0.98), (0.165, 0.98), (0.165, 0.86)]
+
+/// Teeth of the rook, and the share of the circle each one fills.
+const TEETH: f32 = 6.0
+const TOOTH: f32 = 0.62
+
+fn steps_for(length: f32, spacing: f32) -> u64 { std.num.max((length / spacing).ceil().to_u64(), 1) }
+
+/// Turns an outline around the axis. With `toothed`, leaves gaps between the teeth.
+fn revolve(mut out: Vec<SurfacePoint>, outline: [(f32, f32)], spacing: f32, toothed: bool) {
+    for i in 1..outline.len() {
+        let (r0, h0) = outline[i - 1]
+        let (r1, h1) = outline[i]
+        let length = std.f32.sqrt((r1 - r0) * (r1 - r0) + (h1 - h0) * (h1 - h0))
+        let steps = steps_for(length, spacing)
+        let outwards = (h1 - h0) / length
+        let upwards = (r0 - r1) / length
+        for step in 0..steps {
+            let share = (step.to_f32() + 0.5) / steps.to_f32()
+            let radius = r0 + (r1 - r0) * share
+            let height = h0 + (h1 - h0) * share
+            let around = steps_for(2.0 * PI * radius, spacing)
+            for turn in 0..around {
+                let part = turn.to_f32() / around.to_f32()
+                let at = part * TEETH
+                if toothed && at - std.f32.floor(at) >= TOOTH {
+                    continue
+                }
+                let (z, x) = std.f32.sin_cos(2.0 * PI * part)
+                out.push(SurfacePoint { x: radius * x, y: height - 0.5, z: radius * z, nx: outwards * x, ny: upwards, nz: outwards * z })
+            }
+        }
+    }
+}
+
+/// A flat rectangle around a centre, spanned by two half edges at right angles.
+fn face(mut out: Vec<SurfacePoint>, centre: (f32, f32, f32), right: (f32, f32, f32), up: (f32, f32, f32), spacing: f32) {
+    let right_length = std.f32.sqrt(right.0 * right.0 + right.1 * right.1 + right.2 * right.2)
+    let up_length = std.f32.sqrt(up.0 * up.0 + up.1 * up.1 + up.2 * up.2)
+    let area = right_length * up_length
+    let nx = (right.1 * up.2 - right.2 * up.1) / area
+    let ny = (right.2 * up.0 - right.0 * up.2) / area
+    let nz = (right.0 * up.1 - right.1 * up.0) / area
+    let columns = steps_for(2.0 * right_length, spacing)
+    let rows = steps_for(2.0 * up_length, spacing)
+    for row in 0..rows {
+        for column in 0..columns {
+            let u = (column.to_f32() + 0.5) / columns.to_f32() * 2.0 - 1.0
+            let v = (row.to_f32() + 0.5) / rows.to_f32() * 2.0 - 1.0
+            out.push(SurfacePoint {
+                x: centre.0 + right.0 * u + up.0 * v,
+                y: centre.1 + right.1 * u + up.1 * v - 0.5,
+                z: centre.2 + right.2 * u + up.2 * v,
+                nx, ny, nz,
+            })
+        }
+    }
+}
+
+/// A box by its centre and half sizes.
+fn block(mut out: Vec<SurfacePoint>, y: f32, width: f32, height: f32, depth: f32, spacing: f32) {
+    let sides: [f32; 2] = [1.0, -1.0]
+    for side in sides {
+        face(mut out, (side * width, y, 0.0), (0.0, 0.0, 0.0 - side * depth), (0.0, height, 0.0), spacing)
+        face(mut out, (0.0, y, side * depth), (side * width, 0.0, 0.0), (0.0, height, 0.0), spacing)
+        face(mut out, (0.0, y + side * height, 0.0), (width, 0.0, 0.0), (0.0, 0.0, 0.0 - side * depth), spacing)
+    }
+}
+
+/// The points of a piece, `spacing` apart.
+pub fn piece_points(piece: ChessPiece, spacing: f32) -> Vec<SurfacePoint> {
+    let out: Vec<SurfacePoint> = []
+    let outline: Vec<(f32, f32)> = []
+    for point in FOOT {
+        outline.push(point)
+    }
+    match piece {
+        .Pawn => {
+            for point in PAWN {
+                outline.push(point)
+            }
+            // The head is a ball.
+            for i in 0..17u64 {
+                let angle = -1.05 + (PI / 2.0 + 1.05) * i.to_f32() / 16.0
+                let (up, across) = std.f32.sin_cos(angle)
+                outline.push((std.num.max(0.0, 0.175 * across), 0.825 + 0.175 * up))
+            }
+        }
+        .Rook => for point in ROOK {
+            outline.push(point)
+        },
+        .King => for point in KING {
+            outline.push(point)
+        },
+    }
+    revolve(mut out, outline, spacing, false)
+    if piece is .Rook {
+        revolve(mut out, CROWN, spacing, true)
+        for tooth in 0..6u64 {
+            // The two sides of each tooth.
+            let sides: [(f32, f32); 2] = [(0.0, -1.0), (TOOTH, 1.0)]
+            for (share, side) in sides {
+                let (z, x) = std.f32.sin_cos((tooth.to_f32() + share) * 2.0 * PI / TEETH)
+                face(mut out, (0.2025 * x, 0.92, 0.2025 * z), (side * 0.0375 * x, 0.0, side * 0.0375 * z), (0.0, 0.06, 0.0), spacing)
+            }
+        }
+    }
+    if piece is .King {
+        block(mut out, 0.93, 0.024, 0.07, 0.024, spacing)
+        block(mut out, 0.94, 0.065, 0.022, 0.024, spacing)
+    }
+    out
+}

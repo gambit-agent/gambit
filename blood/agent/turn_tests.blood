@@ -1,0 +1,87 @@
+namespace gambit.agent
+
+/// Reads `a.txt` and tries to run a command, then answers with what it was told.
+layer Model.Script: Model {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1]
+        if provider.model == "broken" {
+            fail gambit.providers.ChatError.Status { status: 500, detail: "down" }
+        }
+        let message = if last.role == "user" || provider.model == "endless" {
+            gambit.providers.assistant_message(.Some("Checking the file"), [
+                gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } },
+                gambit.providers.ToolCall { id: "2", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"ls\"}" } },
+            ])
+        } else {
+            gambit.providers.assistant_message(.Some("told: ${last.content ?? ""}"), [])
+        }
+        gambit.providers.Turn { message, usage: gambit.providers.Usage { total_tokens: 10, cost: 0.5 }, finish_reason: .None, model: .None, reasoning: "" }
+    }
+}
+
+/// Prints what it is shown and allows everything but commands.
+layer Frontend.Print: Frontend needs { std.sys.Stdio } {
+    fn show(event: Event) {
+        let line = match event {
+            .Said(text) => "said ${text}",
+            .ToolStart { call, preamble } => "start ${call.function.name} ${preamble ?? "-"}",
+            .ToolEnd { call, status, .. } => "end ${call.function.name} ${std.text.show(status)}",
+            _ => "",
+        }
+        std.sys.Stdio.write_out("${line}\n") ?? ()
+    }
+    fn authorize(call: gambit.providers.ToolCall) -> Verdict {
+        if call.function.name == "bash" { .Deny("no commands") } else { .Allow }
+    }
+    fn may_read(path: str) -> bool { true }
+    fn stopped() -> bool { false }
+}
+
+/// A user who stopped the turn before it began.
+layer Frontend.Impatient: Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall) -> Verdict { .Allow }
+    fn may_read(path: str) -> bool { true }
+    fn stopped() -> bool { true }
+}
+
+priv fn config(model: str) -> AgentConfig {
+    AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: model.clone(), api_key: "k", max_steps: 3 }
+}
+
+test "a turn runs tools until the model answers" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "hello")?
+        let outcome = run_prompt(config("m"), [], "look")
+        assert outcome.text == "told: no commands" && outcome.steps == 2 && outcome.error.is_none()
+        assert outcome.usage.cost == 1.0
+        assert outcome.messages.len() == 5
+        assert outcome.messages[2].tool_call_id == .Some("1") && (outcome.messages[2].content ?? "").contains("1: hello")
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        assert shown == "said Checking the file\nstart read Checking the file\nend read ToolStatus.Completed\nstart bash -\nend bash ToolStatus.Failed\nsaid told: no commands\n"
+    }
+}
+
+test "a turn that fails or never ends says why" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert run_prompt(config("broken"), [], "look").error == .Some("provider answered 500: down")
+        let endless = run_prompt(config("endless"), [], "look")
+        assert endless.error == .Some("step limit reached (3 steps)")
+        let costly = run_prompt(AgentConfig { max_cost: .Some(0.75), ..config("endless") }, [], "look")
+        assert costly.steps == 2 && costly.error == .Some("spending limit of $0.75 reached")
+        // Every call has its result, so the conversation can go on.
+        assert endless.messages[endless.messages.len() - 1].role == "tool"
+    }
+}
+
+test "a stopped turn asks nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Model.Script, Frontend.Impatient } {
+        let outcome = run_prompt(config("m"), [], "look")
+        assert outcome.interrupted && outcome.steps == 0 && outcome.messages.len() == 1
+    }
+}

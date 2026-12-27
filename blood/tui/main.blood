@@ -1,183 +1,56 @@
-/// `gambit` terminal UI (Blood rewrite).
-///
-/// A full-screen `pkg/tui` app: streaming transcript, tool lines with their
-/// preamble reason, input box, status bar, and a background agent worker that
-/// streams over a channel and wakes the loop through `terminal.WakeChannel`.
+/// The full-screen terminal UI: a host loop that draws and reads keys, and a worker task that runs
+/// turns and answers over channels.
 namespace gambit.tui
 
-const VERSION: str = "0.26.0-blood.1"
-
-const USAGE: str = """
-gambit - terminal coding agent (Blood TUI)
-
-usage:
-  gambit [--model MODEL]
-  gambit --help
-  gambit --version
-
-keys:
-  Enter       send the prompt
-  PageUp      scroll the transcript up
-  PageDown    scroll the transcript down
-  Ctrl+C      quit
-  /help       commands (/model, /clear, /quit)
-
-config:
-  reads .env in the working directory, ~/.gambit/config.json and
-  ~/.gambit/model-selection.json (same sources and precedence as the CLI).
-"""
-
-fn parse_model_flag(args: Vec<str>) -> Option<str> {
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        if arg == "--model" && i + 1 < args.len() {
-            return Option.Some(args[i + 1].trim().clone())
-        }
-        if arg.starts_with("--model=") {
-            let value = arg[8..].trim()
-            if !value.is_empty() {
-                return Option.Some(value.clone())
-            }
-        }
-        i += 1
-    }
-    Option.None
-}
-
-fn has_flag(args: Vec<str>, want: str) -> bool {
-    for arg in args {
-        if arg == want {
-            return true
-        }
-    }
-    false
-}
-
-/// Background task: takes prompts from `requests`, runs the agent turn, and
-/// streams `Msg`s to the UI through `inbox`, waking the loop after each one.
-fn agent_worker(
-    requests: std.sync.Channel<Job>,
-    inbox: std.sync.Sink<Msg>,
-    waker: terminal.Waker,
-    cfg: gambit.agent.AgentConfig,
-) needs {
-    terminal.TermWakeSys,
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-    std.sys.Fs,
-    std.sys.Process,
-} {
-    loop {
-        let next: Option<Job> = try {
-            Option.Some(requests.recv()?)
-        } catch {
-            std.sync.ChannelClosed { .. } => Option.None
-        }
-        let .Some(job) = next else { break }
-        match job {
-            .ListModels => {
-                let ids = gambit.providers.list_models(cfg.base_url, cfg.api_key)
-                let _ = inbox.try_send(Msg.ModelsList { ids })
-                let _ = waker.wake()
-            }
-            .Run { request } => {
-                let turn_cfg = cfg.clone()
-                turn_cfg.model = request.model.clone()
-                let outcome = gambit.agent.run_prompt(turn_cfg, request.seed, request.prompt, |ev| {
-                    let msg: Msg = match ev {
-                        gambit.agent.Event.Text { text } => Msg.TextDelta { text: text.clone() },
-                        gambit.agent.Event.Reasoning { text } => Msg.ReasoningDelta { text: text.clone() },
-                        gambit.agent.Event.ToolStart { name, preamble, .. } => Msg.ToolStart { name: name.clone(), preamble: preamble.clone() },
-                        gambit.agent.Event.ToolEnd { name, output, .. } => Msg.ToolEnd { name: name.clone(), output: output.clone() },
-                    }
-                    let _ = inbox.try_send(move msg)
-                    let _ = waker.wake()
-                })
-                let done = Msg.TurnDone {
-                    text: outcome.text.clone(),
-                    messages: outcome.messages.clone(),
-                    tokens: outcome.usage.total_tokens,
-                    cost: outcome.usage.cost,
-                    steps: outcome.steps,
-                    error: outcome.error.clone(),
-                }
-                let _ = inbox.try_send(move done)
-                let _ = waker.wake()
-            }
-        }
-    }
-}
-
-pub fn on_event(
+/// Hands what the state wants done to the worker.
+fn pass_on(
     mut s: AppState,
-    ev: terminal.Event,
-    req_sink: std.sync.Sink<Job>,
-    waker: terminal.Waker,
-) -> tui.Action needs { terminal.TermWakeSys, std.sys.Fs } {
-    if ev is .Key { code, mods, kind, .. } {
-        let key = tui.KeyEvent { code, mods, kind }
-        match handle_key(mut s, key) {
-            .Scroll => tui.Action.Redraw,
-            .Redraw => tui.Action.Redraw,
-            .Ignore => tui.Action.None,
-            .PickModel => {
-                let items = picker_filtered(s)
-                if items.len() > 0u64 {
-                    let picked = items[s.picker_index % items.len()].clone()
-                    apply_model_choice(mut s, picked)
-                    let _ = gambit.config.write_model_selection(s.gambit_dir, s.model, s.reasoning_effort)
-                }
-                tui.Action.Redraw
-            }
-            .Submit => {
-                let before_model = s.model.clone()
-                let result = prepare_submit(mut s)
-                let action = match result {
-                    .Quit => tui.Action.Quit,
-                    .Nothing => tui.Action.Redraw,
-                    .Handled => tui.Action.Redraw,
-                    .Send { request } => {
-                        match req_sink.try_send(Job.Run { request }) {
-                            .Ok(_) => {
-                                let _ = waker.wake()
-                            }
-                            .Err(_) => worker_lost(mut s)
-                        }
-                        tui.Action.Redraw
-                    }
-                }
-                if s.model != before_model {
-                    let _ = gambit.config.write_model_selection(s.gambit_dir, s.model, s.reasoning_effort)
-                }
-                if s.picker_loading {
-                    match req_sink.try_send(Job.ListModels) {
-                        .Ok(_) => {
-                            let _ = waker.wake()
-                        }
-                        .Err(_) => picker_failed(mut s)
-                    }
-                    s.picker_loading = false
-                }
-                action
-            }
+    controls: Controls,
+    requests: std.sync.Sink<Job>,
+    answers: std.sync.Sink<Reply>,
+) {
+    controls.mode.store(mode_number(s.mode), .Release)
+    controls.stop.store(s.stopping, .Release)
+    if s.reply is .Some(reply) {
+        let _ = answers.try_send(reply)
+        s.reply = .None
+    }
+    for job in std.mem.take(mut s.jobs) {
+        if requests.try_send(job.clone()).is_err() {
+            s.busy = false
+            fault(mut s, "The agent worker stopped; restart gambit.")
         }
-    } else {
-        tui.Action.None
     }
 }
 
-fn run_tui() -> u8 needs {
-    std.sys.Stdio,
+/// The date and time in the header. Read once a second.
+fn read_clock(mut s: AppState, now: u64) needs { std.sys.Clock } {
+    if !s.clock.is_empty() && now / 1_000_000_000 == s.now / 1_000_000_000 {
+        return
+    }
+    let (date, time) = local_time(std.sys.Clock.wall())
+    s.clock = date
+    s.time = time
+}
+
+/// A folder as the header shows it: from the home folder when it is inside.
+fn place_text(root: str) -> str needs { std.sys.Env } {
+    let .Some(home) = gambit.paths.home_dir() else { return root.clone() }
+    if gambit.paths.same(home, root) {
+        return "~"
+    }
+    let shown = gambit.paths.display(home, root)
+    if gambit.paths.is_absolute(shown) { root.clone() } else { "~/${shown}" }
+}
+
+fn run_tui(options: Options) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Process,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
     http.Tls,
     http.HostLookup,
     std.tasks.Tasks,
@@ -186,77 +59,96 @@ fn run_tui() -> u8 needs {
     terminal.TermWakeSys,
     std.os.Libc,
     std.os.ExitCleanup,
-} {
-    let args = std.os.args()
-    if has_flag(args, "--help") || has_flag(args, "-h") {
-        std.sys.Stdio.write_out(USAGE) ?? ()
-        return 0u8
+} fails { gambit.launch.LaunchError, gambit.session.SessionError } {
+    let .Some(mode) = gambit.permissions.Mode.parse(options.permission_mode) else {
+        fail gambit.launch.LaunchError { message: "--permission-mode must be Normal, Plan, Auto-accept or acceptEdits." }
     }
-    if has_flag(args, "--version") {
-        std.sys.Stdio.write_out("gambit ${VERSION}\n") ?? ()
-        return 0u8
+    let ready = gambit.launch.prepare(options.model, false)?
+    let wanted = options.resume ?? ""
+    let start: gambit.launch.Start = if options.latest { .Latest } else if wanted.is_empty() { .New } else { .Id(wanted.clone()) }
+    let (session, records) = gambit.launch.open_session(ready, start)?
+    let pieces: [ChessPiece; 3] = [.Pawn, .Rook, .King]
+    let state = new_state(Setup {
+        model: ready.agent.model.clone(),
+        effort: ready.agent.reasoning_effort.clone(),
+        mode,
+        theme: theme_index(ready.theme ?? ""),
+        show_thinking: ready.agent.show_reasoning,
+        session: session.id.clone(),
+        place: place_text(ready.agent.workspace.root),
+        overhead: gambit.agent.request_overhead(ready.agent),
+        piece: pieces[std.perf.now_ns() / 1_000 % 3],
+    })
+    state.blocks = blocks_of(records)
+    state.branch = branch_of(ready.agent.workspace.root)
+    if options.resume is .Some(id) && id.is_empty() {
+        open_picker(mut state, .Session)
     }
-    let cwd = std.sys.Env.var("PWD") ?? "."
-    let model_flag = parse_model_flag(args)
-    let cli_cfg = match try gambit.config.load_config(cwd, model_flag, false) {
-        .Ok(cfg) => cfg,
-        .Err(err) => {
-            std.sys.Stdio.eprintln("Error: failed to load configuration: ${std.text.show(err)}")
-            return 1u8
-        }
-    }
-    let api_key = cli_cfg.api_key ?? ""
-    if api_key.trim().is_empty() {
-        std.sys.Stdio.eprintln("Error: an OpenRouter API key is required. Set OPENROUTER_API_KEY, add it to .env, or connect openrouter in ~/.gambit/config.json.")
-        return 1u8
-    }
-    let model = cli_cfg.model ?? ""
-    if model.trim().is_empty() {
-        std.sys.Stdio.eprintln("Error: no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL, add it to .env, or pass --model.")
-        return 1u8
-    }
-    let model_name = model.trim().clone()
-    let cfg = gambit.agent.AgentConfig {
-        workspace_root: cli_cfg.workspace_root.clone(),
-        model: model_name.clone(),
-        api_key: api_key.trim().clone(),
-        base_url: cli_cfg.base_url.clone(),
-        show_reasoning: cli_cfg.show_reasoning,
-        reasoning_effort: cli_cfg.reasoning_effort.clone(),
-    }
-    let run_config = tui.RunConfig { title: "Gambit", tick_ms: 100u64 }
-    let rt = tui.Runtime.new<Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_config)
+
+    let run_config = tui.RunConfig { title: "Gambit", tick_ms: 100 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
-    let inbox = std.sync.Channel.new<Msg>(0u64)
+    let inbox = std.sync.Channel.new<Msg>(0)
     let inbox_sink = inbox.sink()
-    let requests = std.sync.Channel.new<Job>(0u64)
-    let req_sink = requests.sink()
-    let state = new_state(model_name, cli_cfg.gambit_dir.clone(), cli_cfg.reasoning_effort.clone())
-    let rc: i32 = 0i32
+    let requests = std.sync.Channel.new<Job>(0)
+    let request_sink = requests.sink()
+    let answers = std.sync.Channel.new<Reply>(0)
+    let answer_sink = answers.sink()
+    let controls = Controls.new(mode)
+    pass_on(mut state, controls, request_sink, answer_sink)
+    // Outlives the scope: a cancelled worker may still use it until the scope has ended.
+    let waker = wake.waker()
+    let rc: i32 = 0
     scope {
-        let waker = wake.waker()
-        let worker_waker = wake.waker()
         let worker = fork {
-            agent_worker(requests, inbox_sink, worker_waker, cfg)
+            work(requests, answers, inbox_sink, waker, controls, ready, session, records)
+        }
+        let loader = fork {
+            load_models(inbox_sink, waker, ready)
         }
         rc = tui.run(mut rt, mut state, run_config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, mut v => {
+                read_clock(mut s, v.now())
+                draw(mut s, mut v)
+            } },
             { mut s, move msg => {
                 apply_msg(mut s, move msg)
+                pass_on(mut s, controls, request_sink, answer_sink)
                 tui.Action.Redraw
             } },
-            { mut s, ev, _ => on_event(mut s, ev, req_sink, waker) },
+            { mut s, ev, bytes => {
+                let action = match ev {
+                    .Key { code, mods, kind, .. } => handle_key(mut s, tui.KeyEvent { code, mods, kind }),
+                    .Paste(span) => {
+                        paste(mut s, std.text.from_utf8_lossy(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+                        tui.Action.Redraw
+                    }
+                    .Focus(gained) => {
+                        s.focused = gained
+                        tui.Action.Redraw
+                    }
+                    _ => tui.Action.None,
+                }
+                pass_on(mut s, controls, request_sink, answer_sink)
+                action
+            } },
         )
+        // Quitting does not wait for the model: cancelling ends its network calls too.
+        controls.stop.store(true, .Release)
+        std.sync.Channel.close(answers)
         std.sync.Channel.close(requests)
-        let _ = std.tasks.Task.join(move worker)
+        std.tasks.Task.cancel(move loader)
+        std.tasks.Task.cancel(move worker)
     }
     std.sync.Channel.close(inbox)
     let _ = std.sync.Channel.into_vec<Msg>(move inbox)
     let _ = std.sync.Channel.into_vec<Job>(move requests)
+    let _ = std.sync.Channel.into_vec<Reply>(move answers)
     std.sync.Sink.release<Msg>(move inbox_sink)
-    std.sync.Sink.release<Job>(move req_sink)
-    if rc == 0i32 { 0u8 } else { 1u8 }
+    std.sync.Sink.release<Job>(move request_sink)
+    std.sync.Sink.release<Reply>(move answer_sink)
+    if rc == 0 { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {
@@ -271,6 +163,19 @@ pub fn main() -> u8 {
         http.DnsLookup,
         http.tls.Live,
     } {
-        run_tui()
+        try {
+            let options = cli.parse<Options>(std.os.args())?
+            run_tui(options)?
+        } catch {
+            gambit.launch.LaunchError { message } => {
+                std.sys.Stdio.eprintln("Error: ${message}")
+                1
+            }
+            gambit.session.SessionError { message } => {
+                std.sys.Stdio.eprintln("Error: ${message}")
+                1
+            }
+            usage => cli.report(usage),
+        }
     }
 }

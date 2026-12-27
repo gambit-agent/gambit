@@ -1,0 +1,96 @@
+namespace gambit.session
+
+bundle Machine = { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live }
+
+priv fn call(id: str, name: str, arguments: str) -> gambit.providers.ToolCall {
+    gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } }
+}
+
+test "a turn is saved as it happens and comes back as the model saw it" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        assert !std.sys.Fs.exists("/data/conversations")?
+        let read = call("c1", "read", "{\"path\":\"a.txt\"}")
+        let list = call("c2", "bash", "{\"command\":\"ls\"}")
+        session.add_user("what is in a.txt?")?
+        session.add_event(.Text { text: "Look" })?
+        session.add_event(.Said { text: "Looking" })?
+        session.add_event(.ToolEnd { call: read.clone(), preamble: .Some("Looking"), output: "1: hi", status: .Completed })?
+        session.add_event(.ToolEnd { call: list.clone(), preamble: .None, output: "", status: .Cancelled })?
+        session.add_event(.Said { text: "It says hi." })?
+
+        let messages = to_messages(open("/data", "/repo", session.id)?.records()?)
+        assert messages == [
+            gambit.providers.user_message("what is in a.txt?"),
+            gambit.providers.assistant_message(.Some("Looking"), [read, list]),
+            gambit.providers.tool_message("c1", "1: hi"),
+            gambit.providers.tool_message("c2", "[tool cancelled before completion]"),
+            gambit.providers.assistant_message(.Some("It says hi."), []),
+        ]
+    }
+}
+
+test "transcripts of the TypeScript version can be continued" {
+    let id = "0b0f6d0e-6f0a-4c57-9d53-0a4d0d6b7a11"
+    let lines = r#"{"kind":"message","id":"1","role":"user","content":"hi","timestamp":"2026-04-01T10:00:00.000Z","metadata":{"turnContext":"Mode: Plan"}}
+{"kind":"turn","id":"t","userInput":"hi"}
+{"kind":"message","id":"2","role":"assistant","content":"Reasoning:\nhmm\n\nSure","timestamp":"2026-04-01T10:00:01.000Z","metadata":{"reasoningText":"hmm","reasoningTokens":4}}
+{"kind":"message","id":"3","role":"tool","content":"Read a.txt","timestamp":"2026-04-01T10:00:02.000Z","metadata":{"toolCallId":"c","toolName":"readFile","toolArgs":{"path":"a.txt"}}}
+{"kind":"message","id":"4","role":"tool","content":"Waited","timestamp":"2026-04-01T10:00:03.000Z","metadata":{"toolCallId":"d","toolName":"waitForTasks","toolArgs":{},"toolResult":[{"id":"x"}],"toolStatus":"completed"}}
+{"kind":"message","id":"5","role":"system","content":"/help output","timestamp":"2026-04-01T10:00:04.000Z","metadata":{"localOutput":true}}
+{"kind":"message","id":"6","role":"system","content":"It failed","timestamp":"2026-04-01T10:00:05.000Z","metadata":{"runtimeNotice":true}}
+{"kind":"message","id":"7","role":"assis"#
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/data/conversations/${id}")?
+        std.sys.write_text("/data/conversations/${id}/transcript.jsonl", lines)?
+        let messages = to_messages(open("/data", "/repo", id)?.records()?)
+        assert messages.len() == 5
+        assert messages[0].content == .Some("hi\n\n<turn_context>\nMode: Plan\n</turn_context>")
+        assert messages[1].content == .Some("Sure") && messages[1].tool_calls.len() == 2
+        assert messages[1].tool_calls[0].function == gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" }
+        assert (messages[2].content ?? "").starts_with("[tool output not persisted")
+        assert messages[3].content == .Some("[{\"id\":\"x\"}]")
+        assert messages[4].role == "user" && (messages[4].content ?? "").ends_with("It failed")
+    }
+}
+
+test "the list shows this project's conversations, latest first" {
+    provide { Machine } {
+        for (id, project, time, text) in [
+            ("a", "/repo", "2026-01-01T00:00:00.000Z", "first\n  question"),
+            ("b", "/repo", "2026-01-03T00:00:00Z", "second"),
+            ("c", "/other", "2026-01-04T00:00:00Z", "elsewhere"),
+            ("d", "", "2026-01-02T00:00:00Z", "old"),
+        ] {
+            std.sys.Fs.make_dir_all("/data/conversations/${id}")?
+            let meta = if project.is_empty() { "{}" } else { "{\"createdAt\":\"\",\"project\":\"${project}\"}" }
+            std.sys.write_text("/data/conversations/${id}/meta.json", meta)?
+            let line = std.json.encode(Record { id: "1", role: "user", content: text.clone(), timestamp: time.clone() })
+            std.sys.write_text("/data/conversations/${id}/transcript.jsonl", "${line}\n")?
+        }
+        std.sys.Fs.make_dir_all("/data/conversations/empty")?
+        let own = list("/data", "/repo", false)
+        assert own.len() == 2 && own[0].title == "second" && own[1].title == "first question"
+        let all = list("/data", "/repo", true)
+        assert all.len() == 3 && all[1].title == "old"
+        assert list("/nowhere", "/repo", true).is_empty()
+    }
+}
+
+test "only ids open conversations" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/data/conversations")?
+        for id in ["../../etc", "", "0b0f6d0e-6f0a-4c57-9d53-0a4d0d6b7a11"] {
+            assert (try open("/data", "/repo", id)).is_err()
+        }
+    }
+}
+
+test "long results are cut before saving" {
+    let long: str = ""
+    for _ in 0..2_000 {
+        long.push("0123456789")
+    }
+    assert saved_result(long).ends_with("[truncated for persistence]") && saved_result(long).len() < 16_500
+}

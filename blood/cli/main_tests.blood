@@ -1,92 +1,59 @@
 namespace gambit.cli
 
-test "parse_args reads prompt, model and flags" {
-    let opts = parse_args(["-p", "hi", "--model", "m", "--max-steps", "5", "--verbose"])
-    assert opts.prompt == .Some("hi")
-    assert opts.model == .Some("m")
-    assert opts.max_steps == .Some(5)
-    assert opts.verbose
-    assert opts.output_format == "text"
+priv fn parse(args: Vec<str>) -> Options fails { cli.Usage } { cli.parse<Options>(args)? }
+
+test "options read as documented" {
+    let options = parse(["-p", "- list files", "--model=m", "--max-steps", "5", "--verbose", "-c", "--allowed-tools", "Read,Bash(git log:*)"])?
+    assert options.text()? == "- list files"
+    assert options.model == .Some("m") && options.max_steps == .Some(5) && options.verbose
+    assert options.start() == gambit.launch.Start.Latest
+    assert options.allowed_tools == ["Read", "Bash(git log:*)"]
+    assert options.format()? == Format.Text && options.mode()? == gambit.permissions.Mode.AutoAccept
+    assert parse(["hello"])?.text()? == "hello"
+    assert parse(["x", "--resume", "id"])?.start() == gambit.launch.Start.Id("id")
 }
 
-test "parse_args reads both output-format spellings" {
-    let a = parse_args(["-p", "hi", "--output-format", "json"])
-    assert a.output_format == "json"
-    let b = parse_args(["-p", "hi", "--output-format=json"])
-    assert b.output_format == "json"
-    let c = parse_args(["-p", "hi", "--output-format", "text"])
-    assert c.output_format == "text"
-}
-
-test "parse_args ignores an unknown output format" {
-    let opts = parse_args(["-p", "hi", "--output-format", "yaml"])
-    assert opts.output_format == "text"
-    let eq = parse_args(["-p", "hi", "--output-format=yaml"])
-    assert eq.output_format == "text"
-}
-
-test "parse_args reads long prompt and model forms" {
-    let opts = parse_args(["--prompt=hello world", "--model=openrouter/x", "--max-steps=bad"])
-    assert opts.prompt == .Some("hello world")
-    assert opts.model == .Some("openrouter/x")
-    assert opts.max_steps.is_none()
-}
-
-test "parse_args takes a bare prompt and flags" {
-    let opts = parse_args(["hello", "--help"])
-    assert opts.prompt == .Some("hello")
-    assert opts.help
-    let version = parse_args(["--version"])
-    assert version.version
-}
-
-test "result event encodes the TypeScript result shape" {
-    let event = ResultEvent {
-        kind: "result",
-        session_id: "s1",
-        result: "done",
-        is_error: false,
-        error: Option.None,
-        duration_ms: 42,
-        num_turns: 1,
-        model: "m",
-        total_cost_usd: 0.0025,
-        cost_is_estimated: false,
-        usage: ResultUsage {
-            input_tokens: 10,
-            cache_read_input_tokens: 0,
-            cache_creation_input_tokens: 0,
-            output_tokens: 5,
-        },
+test "options that make no sense are refused, not ignored" {
+    assert (try parse(["-p", "x", "--nope"])).is_err()
+    assert (try parse(["--output-format", "yaml"])?.format()).is_err()
+    // Ignoring a mode that is misspelled would allow everything.
+    assert (try parse(["--permission-mode", "plan"])?.mode()).is_err()
+    assert (try parse(["-p", " "])?.text()).is_err()
+    for amount in ["0", "-1", "abc", "nan"] {
+        assert (try parse(["--max-cost=${amount}"])?.spending_limit()).is_err()
     }
-    let json = std.json.encode(event)
-    let _ = dbg(json.clone())
-    assert json.starts_with("{\"type\":\"result\",\"session_id\":\"s1\",\"result\":\"done\",\"is_error\":false,")
-    assert !json.contains("\"error\"")
-    assert json.contains("\"duration_ms\":42,\"num_turns\":1,\"model\":\"m\"")
-    assert json.contains("\"total_cost_usd\":0.0025,\"cost_is_estimated\":false")
-    assert json.contains("\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":5}")
+    assert parse(["--max-cost", "$0.50"])?.spending_limit()? == .Some(0.5)
+    assert parse(["--events"])?.format()? == Format.Stream
 }
 
-test "result event carries the error message when it failed" {
-    let event = ResultEvent {
-        kind: "result",
-        session_id: "s2",
-        result: "",
-        is_error: true,
-        error: Option.Some("boom"),
-        duration_ms: 7,
-        num_turns: 1,
-        model: "m",
-        total_cost_usd: 0.0,
-        cost_is_estimated: false,
-        usage: ResultUsage {
-            input_tokens: 0,
-            cache_read_input_tokens: 0,
-            cache_creation_input_tokens: 0,
-            output_tokens: 0,
-        },
+test "JSON lines keep the names and order scripts rely on" {
+    let result = ResultEvent {
+        session_id: "s", result: "done", is_error: false, error: .None, duration_ms: 42, model: "m", total_cost_usd: 0.0025,
+        usage: ResultUsage { input_tokens: 10, output_tokens: 5 },
     }
-    let json = std.json.encode(event)
-    assert json.contains("\"is_error\":true,\"error\":\"boom\"")
+    assert std.json.encode(result) == "{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"done\",\"is_error\":false,\"duration_ms\":42,\"num_turns\":1,\"model\":\"m\",\"total_cost_usd\":0.0025,\"cost_is_estimated\":false,\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":5}}"
+    let init = InitEvent { session_id: "s", model: "m", cwd: "/w", permission_mode: "Plan", tools: .None }
+    assert std.json.encode(init) == "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"model\":\"m\",\"provider\":null,\"cwd\":\"/w\",\"permission_mode\":\"Plan\",\"agent\":null,\"tools\":null}"
+}
+
+test "a run without a user denies what would be asked" {
+    let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
+    let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
+    let bash = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"npm test\"}" } }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let settings = RunSettings { format: .Text, verbose: false, partial: false, mode: .Normal, allowed: [] }
+        provide { Headless(settings, judge, session) } {
+            assert gambit.agent.Frontend.authorize(bash) is .Deny(_)
+            gambit.agent.Frontend.show(gambit.agent.Event.Said { text: "hi" })
+        }
+        assert std.sys.Fs.read_text("/data/conversations/s/transcript.jsonl")?.contains("\"content\":\"hi\"")
+        let free = RunSettings { mode: .AutoAccept, ..settings }
+        provide { Headless(free, judge, session) } {
+            assert gambit.agent.Frontend.authorize(bash) == gambit.agent.Verdict.Allow
+        }
+        let listed = RunSettings { mode: .AutoAccept, allowed: ["Read"], ..settings }
+        provide { Headless(listed, judge, session) } {
+            assert gambit.agent.Frontend.authorize(bash) is .Deny(_)
+        }
+    }
 }

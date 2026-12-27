@@ -1,0 +1,145 @@
+/// `patchFile`: every change of a patch, or none of them.
+namespace gambit.tools
+
+/// One file before and after. `.None` means it does not exist.
+struct Change {
+    target: Target,
+    before: Option<str>,
+    after: Option<str>,
+}
+
+fn current_text(target: Target) -> Option<str> needs { std.sys.Fs } fails { ToolError } {
+    if file_exists(target.path) { .Some(read_text(target)?) } else { .None }
+}
+
+/// The files a patch changes, as it names them. Permission rules look at these.
+pub fn patch_targets(args: PatchArgs) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in split_patch(args.patch) {
+        for path in [file.old_path.clone(), file.new_path.clone()] {
+            if path is .Some(name) && !out.contains(name) {
+                out.push(name.clone())
+            }
+        }
+    }
+    if out.is_empty() && args.path is .Some(path) {
+        out.push(path.clone())
+    }
+    out
+}
+
+/// What one section of the patch does, as changes and a line for the model.
+fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs { std.sys.Fs } fails { ToolError } {
+    match (file.old_path.clone(), file.new_path.clone()) {
+        (.Some(old), .None) => {
+            let target = writable(ws, old)?
+            let before = current_text(target)?
+            if before.is_none() {
+                fail ToolError { message: "Cannot delete non-existent file: ${target.display}" }
+            }
+            let line = "Deleted ${target.display} via patch."
+            changes.push(Change { target, before, after: .None })
+            line
+        }
+        (.None, .Some(new)) => {
+            let target = writable(ws, new)?
+            if file_exists(target.path) {
+                fail ToolError { message: "Cannot create ${target.display}: file already exists." }
+            }
+            let line = "Created ${target.display} via patch."
+            changes.push(Change { target, before: .None, after: .Some(patch_text("", file.text)?) })
+            line
+        }
+        (.Some(old), .Some(new)) => {
+            let from = writable(ws, old)?
+            let to = writable(ws, new)?
+            let .Some(before) = current_text(from)? else {
+                fail ToolError { message: "Base file not found: ${from.display}" }
+            }
+            let after = patch_text(before, file.text)?
+            if from.path == to.path {
+                let line = "Updated ${to.display} via patch."
+                changes.push(Change { target: to, before: .Some(before), after: .Some(after) })
+                return line
+            }
+            // Only a change of case leaves the new name standing for the old file.
+            if file_exists(to.path) && !gambit.paths.same(from.path, to.path) {
+                fail ToolError { message: "Cannot move ${from.display} to ${to.display}: file already exists." }
+            }
+            let line = "Moved ${from.display} -> ${to.display} via patch."
+            changes.push(Change { target: from, before: .Some(before), after: .None })
+            changes.push(Change { target: to, before: .None, after: .Some(after) })
+            line
+        }
+        (.None, .None) => fail ToolError { message: "Patch missing target path for deletion." }
+    }
+}
+
+fn put(path: str, text: Option<str>) -> bool needs { std.sys.Fs } {
+    try {
+        match text {
+            .Some(content) => save_text(path, content)?,
+            .None => std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?,
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Makes the changes in order. When one fails, puts the earlier ones back.
+fn commit(changes: Vec<Change>) needs { std.sys.Fs } fails { ToolError } {
+    for i in 0..changes.len() {
+        if put(changes[i].target.path, changes[i].after) {
+            continue
+        }
+        let stuck: Vec<str> = []
+        for back in 0..i {
+            let change = changes[i - 1 - back]
+            if !put(change.target.path, change.before) {
+                stuck.push(change.target.display.clone())
+            }
+        }
+        let rest = if stuck.is_empty() { "No files were changed." } else { "Could not restore: ${std.text.join(stuck, ", ")}." }
+        fail ToolError { message: "Failed to apply patch: could not change ${changes[i].target.display}. ${rest}" }
+    }
+}
+
+fn apply_patch(ws: Workspace, args: PatchArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    if args.patch.is_empty() {
+        fail ToolError { message: "Parameter \"patch\" must be a non-empty string." }
+    }
+    let only: Option<Target> = match args.path {
+        .Some(path) => if path.trim().is_empty() { .None } else { .Some(writable(ws, path)?) },
+        .None => .None,
+    }
+    let files = split_patch(args.patch)
+    if files.is_empty() {
+        let .Some(target) = only else {
+            fail ToolError { message: "Unable to determine patch target. Provide a path parameter." }
+        }
+        let before = current_text(target)?
+        let verb = if before.is_some() { "Updated" } else { "Created" }
+        save(target, patch_text(before ?? "", args.patch)?)?
+        return "${verb} ${target.display} via patch."
+    }
+    if only is .Some(target) {
+        if files.len() > 1 {
+            fail ToolError { message: "Patch modifies multiple files. Omit the path parameter to allow this." }
+        }
+        for name in patch_targets(args) {
+            if writable(ws, name)?.path == target.path {
+                break
+            }
+        } else {
+            fail ToolError { message: "Patch modifies ${std.text.join(patch_targets(args), ", ")} but expected ${target.display}." }
+        }
+    }
+    let changes: Vec<Change> = []
+    let report: Vec<str> = []
+    for file in files {
+        report.push(plan(ws, file, mut changes)?)
+    }
+    commit(changes)?
+    std.text.join(report, "\n")
+}

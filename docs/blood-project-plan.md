@@ -1,100 +1,136 @@
-# Gambit Blood rewrite: project plan
+# Gambit in Blood: plan and parity checklist
 
-Status as of 2026-12-27. Branch `blood/rewrite` (worktree `../gambit-blood`),
-targeting a full rewrite of Gambit (Bun + TypeScript, 534 files, ~83.5k lines,
-74 React components) in [Blood](https://github.com/anomalyco/blood) 0.0.25.
+Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
+repository is well-organized [Blood](https://github.com/anomalyco/blood). Branch `blood/rewrite`,
+Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
-Detailed decision log and per-slice notes live in
-[`docs/blood-migration.md`](blood-migration.md).
+## Rules
 
-## Done so far
+1. **Build on Blood's packages.** Before porting a module, look in `std` and the first-party
+   packages (`rg -i WORD` in the installed skill's `pkg.sig`). Write code only for what is Gambit's
+   own, and note here when a package was looked at and does not fit.
+2. **Port behaviour, not code.** The TypeScript tests say what must hold; carry their cases over.
+3. **Share the files.** Conversations, settings, rules and trusted folders in `~/.gambit` stay
+   readable and writable by both versions until the cutover.
+4. **Everything outside a package is a service**, so that tests run without network, disk or
+   terminal.
 
-Workspace: `workspace.blood` (members `blood/*`) with seven packages, one job
-each. 4.9k lines of Blood, 72 tests passing, `blood check` and `blood lint`
-clean, two compiled binaries.
+## Packages
 
-| Package | Dir | Job | State |
-|---|---|---|---|
-| `gambit.config` | `blood/config` | `.env` + `~/.gambit` config merge, `write_model_selection` | done |
-| `gambit.providers` | `blood/providers` | OpenRouter wire types, SSE chat step, `list_models` | done (OpenRouter only) |
-| `gambit.tools` | `blood/tools` | read, write, edit, bash, glob, grep, patchFile + diff engine | done |
-| `gambit.agent` | `blood/agent` | turn loop, streaming events, tool preambles | done (single agent, no persistence) |
-| `gambit.markdown` | `blood/markdown` | Markdown to styled wrapped lines | done (lightweight own renderer) |
-| `gambit.cli` | `blood/cli` | headless binary | done: `-p`, `--model`, `--max-steps`, `--output-format text\|json`, `--verbose` |
-| `gambit.tui` | `blood/tui` | full-screen TUI binary | slice 1 done: transcript, tools, reasoning, input, status, menu, history, model picker |
+| Package | Job | Built on |
+|---|---|---|
+| `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
+| `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
+| `gambit.providers` | OpenRouter client | `http`, `std.Json` |
+| `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
+| `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
+| `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services | |
+| `gambit.session` | Saved conversations | `std.Uuid` |
+| `gambit.launch` | Startup shared by both front ends | |
+| `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
+| `gambit.cli` | `gambit -p` | `cli` derive |
+| `gambit.tui` | Terminal UI, in the design of the TypeScript version | `tui`, `fuzzy`, `diff`, `git` |
 
-Verified live against OpenRouter with the compiled binaries (`out/gambit` 1.94 MB
-and `out/gambit-tui` 2.6 MB); the Bun build is 131 MB.
+## Parity checklist
 
-Environment notes:
-- `blood` and `bgrep` live in `~/.blood/bin`; the skill is `~/.gambit/skills/blood`.
-- `glob`/`grep` shell out to `bgrep` (Blood's ripgrep replacement); tests skip
-  themselves when `bgrep` is missing.
-- Build: `blood build gambit.cli.main -o out/gambit` and
-  `blood build gambit.tui.main -o out/gambit-tui`.
+Done means it works and is tested. Partly says what is missing.
 
-## Next steps, in order
+### Tools
 
-### 1. TUI: sessions and overlays
-- Session persistence: save transcripts under `$GAMBIT_DATA_HOME/conversations/`
-  as JSONL (`gambit.session` package), `--continue` / `--resume` for both
-  front ends, `/resume` picker overlay, `/new`.
-- Permission overlay: `gambit.permissions` package (modes `Normal`, `Plan`,
-  `Auto-accept`, `Accept-edits`; rules from `~/.gambit` and `.gambit`), wired
-  into the tool pipeline before `write`/`edit`/`bash`; TUI shows allow/deny
-  prompt, headless `-p` defaults to Auto-accept.
-- `AskUserQuestion` and plan-approval overlays.
+- [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`, confined to the workspace
+- [x] `bash`: time limit, stops when the user stops. Partly: no `background`
+- [ ] `updateTodos`, `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
+- [ ] `webFetch`, `webSearch` (`http`, `html`)
+- [ ] `writeMemory`, `deleteMemory`, `activateSkill`, `slashCommand`
+- [ ] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `cancelTask`
+- [ ] MCP tools, also on demand. Blood's `mcp` package is a server; the client side goes on `jsonrpc`
+- [ ] `workflow`. Scripts are JavaScript today; needs a decision
 
-### 2. Headless parity (phase 2)
-- Launch options: `--continue`, `--resume`, `--permission-mode`,
-  `--allowed-tools`, `--max-cost`, `--system-prompt`, `--append-system-prompt`,
-  `--output-format stream-json` (`system`/`user`/`stream_event`/`tool_use`/
-  `tool_result`/`assistant`/`result` events).
-- System prompt assembly: `AGENTS.md`/project doc, memories (`gambit.memory`),
-  goal, next steps, environment block; compaction and summarizer.
-- Hooks (`hooks.json` + plugins), trusted folders prompt.
+### Conversation
 
-### 3. Orchestration (phase 3)
-- Background tasks (`gambit.tasks`), subagents (`runAgents`/`spawnAgent`/
-  `waitForTasks`), teams, workflows, loops, `/review`.
-- MCP bridge on `pkg/mcp` (`gambit.mcp`), ACP server on `pkg/jsonrpc`
-  (`gambit.acp`), ATIF trajectory export (`gambit.trajectory`).
+- [x] Saving, `--continue`, `--resume`, conversations of either version
+- [x] Permission modes, rules of the user and the project, `--allowed-tools`, trusted folders (read only)
+- [x] Step limit, `--max-cost`
+- [ ] System prompt: project docs (`AGENTS.md`), memories, skills, environment. Today a fixed text
+- [ ] Turn context, next steps, goals
+- [ ] Compaction and summaries. Long conversations fail when the model's window is full
+- [ ] Undo and redo of file changes, fork, tree
+- [ ] Usage records, `/cost`, `/context`, spending limits per conversation
+- [ ] Images
+- [ ] Hooks and plugins. Plugins are JavaScript; needs a decision
 
-### 4. TUI parity (phase 4)
-- Composer: multiline, `@file` mentions and completion, slash-command args
-  (`/model <id>` exists), command palette (`pkg/fuzzy`).
-- Transcript: real syntax highlighting (`pkg/syntax`), diff view for edits,
-  and a markdown renderer over `pkg/md`'s event stream replacing the
-  lightweight one.
-- Sidebar (context usage, tasks, todos), task drawer, session picker, theme
-  switching (`~/.gambit/config.json` `theme`), trust prompt, welcome screen.
-- Parity audit against the Bun TUI keyboard shortcuts (README "Keyboard
-  shortcuts") and a side-by-side run corpus.
+### Providers
 
-### 5. Cutover
-- Remove `src/`, Bun toolchain, `bin/gambit.js`; Blood owns `install*`, `Makefile`,
-  release workflow. `gambit` becomes the Blood binary (cli + tui in one
-  executable or two subcommands).
-- Benchmark binary size and startup against the Bun build; update CHANGELOG,
-  README, AGENTS.md.
+- [x] OpenRouter with a saved key
+- [ ] Retry after network errors (`schedule`)
+- [ ] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.ai, `/connect`
 
-## Known gaps / risks
-- Blood is pre-alpha (no back-compat before 1.0) and its TLS/crypto are
-  unaudited; model provider calls use them.
-- Direct providers (OpenAI/Anthropic/ChatGPT OAuth/LM Studio/Z.ai) are not
-  ported; only OpenRouter chat completions.
-- `std.sys.cwd()` needs the raw `std.sys.FsSys` extern service, which a package
-  without `ffi` cannot receive from `std.sys.Host`; both front ends read `PWD`.
-- TUI package needs `ffi: Ffi {}` and the terminal host layers in `main`.
-- `pkg/tui` moves with the compiler; expect small rewrites on version bumps.
+### Terminal UI
 
-## Verification commands
+- [x] Streaming transcript, tool lines, thinking, command menu, prompt history
+- [x] Model and conversation pickers, permission questions with the change shown
+- [x] Esc and Ctrl+C stop a turn or a running command; Shift+Tab changes the mode
+- [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 13 themes with `/themes`
+- [x] Welcome screen with the turning chess piece
+- [x] Highlighted code, Markdown with tables
+- [x] Multi-line composer and pasting. Partly: long pastes are not folded into `[Pasted text]`
+- [ ] `@file` mentions, `!` commands, Ctrl+R search, Ctrl+S stash. Add their tips to the welcome screen with them
+- [ ] Mouse: clicking folded lines, selecting and copying text
+- [ ] Sidebar, activity panel, task drawer, change viewer (Ctrl+G)
+- [ ] Diagrams (`mermaid`), side-by-side changes
+- [ ] Trust question
+- [ ] Thinking is not saved, so it is missing when a conversation is opened again
+- [ ] Messages to a running turn
+- [ ] Commands: `/connect /compact /context /cost /diff /memory /hooks /agents /mcp /team /goal /swarm /review /workflow /loop /skill /sidebar /fork /tree /redo`
+
+### Around it
+
+- [x] `-p` with `text`, `json` and `stream-json`
+- [ ] `--agent`, `--mcp-config`, `--image`, waiting for background agents
+- [ ] Background tasks, agents, teams, loops (`schedule`), `/review` (`git`)
+- [ ] ACP server (`jsonrpc`), trajectory export
+- [ ] One `gambit` program, installers, `gambit update`, release workflow
+- [ ] Remove `src/` and the Bun toolchain
+
+## Order
+
+1. System prompt with project docs, memories and skills, then compaction: without them long or
+   real work is worse than in the TypeScript version.
+2. Plan mode, questions and todos; hooks.
+3. Background tasks, then agents; teams, loops, `/review` and goals build on them.
+4. Providers, MCP, web tools.
+5. The rest of the UI.
+6. ACP, trajectories, installers, cutover.
+
+## Decisions on packages
+
+- `diff.apply_unified` is not used for `patchFile`: it trusts the line counts in hunk headers, which
+  models often get wrong. `edit` and previews do use `diff`.
+- `walk` and `regex` replace the `bgrep` program for `glob` and `grep`; nothing has to be installed.
+- No package reads shell commands, so `gambit.permissions` has a small reader of its own.
+
+- `tui.run` has no hook for painting a canvas, so the welcome scene is drawn as rows of text.
+- `blood/tui/themes.blood` was generated from `src/ui/theme.ts`. Change it by hand from now on.
+
+## Known differences from the TypeScript version
+
+- Unknown options and misspelled values are errors instead of being ignored: a misspelled
+  `--permission-mode` used to fall back to allowing everything.
+- Plan mode and Accept-edits count fewer commands as harmless: settings in front of a command
+  (`GIT_EXTERNAL_DIFF=x git diff`), `sed` beyond printing lines, `sort -ofile`, `hostname name`.
+- Images in older conversations are left out when they are continued.
+- Rules for tools that are not ported yet (`WebFetch`, `Agent`, MCP) are read but have nothing to
+  apply to. Their limits must be ported together with the tools.
+- Blood's TLS is unaudited, and it carries the API key. This has to change before Blood ships by
+  default.
+
+## Checking
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood check
-blood lint
 blood test
+blood check && blood lint
 blood build gambit.cli.main -o out/gambit
 blood build gambit.tui.main -o out/gambit-tui
 ```
+
+Commands on one store cancel each other. To run several at once, give each its own: `blood --db DIR ...`.

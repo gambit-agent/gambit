@@ -1,0 +1,228 @@
+/// The picture behind the start screen: a chess piece turning in the light, and stars.
+///
+/// It is drawn with braille characters, which have 2 by 4 dots each, so a cell has one brightness
+/// and eight dots that are there or not.
+namespace gambit.tui
+
+/// Bits of a braille character by row and column.
+const DOT_BITS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]]
+const FIRST_BRAILLE: u32 = 0x2800
+/// Spreads the dots of darker areas evenly, in sixteenths.
+const DITHER: [[f32; 4]; 4] = [[0.5, 8.5, 2.5, 10.5], [12.5, 4.5, 14.5, 6.5], [3.5, 11.5, 1.5, 9.5], [15.5, 7.5, 13.5, 5.5]]
+
+/// Brightness steps. Few enough that most cells stay as they are from one frame to the next.
+pub const LEVELS: u64 = 24
+
+/// Below this size the text needs the room.
+const MIN_PIECE_COLUMNS: u64 = 110
+const MIN_PIECE_ROWS: u64 = 20
+const CELLS_PER_STAR: u64 = 26
+/// From the middle to the end of the text, for the room next to it.
+const HALF_TEXT_COLUMNS: f32 = 27.0
+/// Depth of a dot nothing was drawn on.
+const NOTHING: f32 = -1000.0
+
+/// Cells that must stay free.
+@derive(std.Eq, std.Show, Copy)
+pub struct Area {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+@derive(Copy)
+struct Star {
+    x: f32,
+    y: f32,
+    speed: f32,
+    brightness: f32,
+    phase: f32,
+}
+
+/// One cell: a character, and its brightness from 1 to `LEVELS`, or 0 when it is empty.
+@derive(std.Eq, std.Show, Copy)
+pub struct SceneCell {
+    pub char: u32 = 32,
+    pub level: u8 = 0,
+}
+
+pub struct Scene {
+    pub columns: u64,
+    pub rows: u64,
+    pub cells: Vec<SceneCell>,
+    light: Vec<f32>,
+    depth: Vec<f32>,
+    stars: Vec<Star>,
+    points: Vec<SurfacePoint>,
+    /// Height of the piece, in dots.
+    size: f32,
+    centre_x: f32,
+}
+
+/// The same stars every time, without a pattern to see.
+@overflow(wrap)
+fn next_random(mut seed: u32) -> f32 {
+    seed = seed * 1_664_525u32 + 1_013_904_223u32
+    seed.to_f32() / 4_294_967_296.0
+}
+
+pub fn Scene.new(columns: u64, rows: u64, piece: ChessPiece) -> Scene {
+    let dots = columns * 2 * rows * 4
+    let seed: u32 = 20_261_226
+    let stars: Vec<Star> = []
+    for _ in 0..columns * rows / CELLS_PER_STAR {
+        let depth = next_random(mut seed)
+        let x = next_random(mut seed)
+        let y = next_random(mut seed)
+        stars.push(Star { x, y, speed: 0.2 + depth * 0.9, brightness: 0.16 + depth * depth * 0.4, phase: next_random(mut seed) * PI * 2.0 })
+    }
+    let dot_rows = (rows * 4).to_f32()
+    let room = std.num.max(0.0, columns.to_f32() / 2.0 - HALF_TEXT_COLUMNS) * 2.0
+    let size = std.num.min(dot_rows * 0.98, std.num.max(room * 1.5, dot_rows * 0.6))
+    let fits = columns >= MIN_PIECE_COLUMNS && rows >= MIN_PIECE_ROWS
+    Scene {
+        columns,
+        rows,
+        cells: Vec.filled<SceneCell>(columns * rows, SceneCell {}),
+        light: Vec.filled<f32>(dots, 0.0),
+        depth: Vec.filled<f32>(dots, NOTHING),
+        stars,
+        points: if fits { piece_points(piece, 0.8 / size) } else { [] },
+        size,
+        centre_x: (columns * 2).to_f32() - std.num.max(room * 0.48, size * 0.2),
+    }
+}
+
+fn smooth_step(value: f32) -> f32 {
+    let v = std.num.min(1.0, std.num.max(0.0, value))
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// How far `at` is outside `from..from + length`.
+fn distance(at: u64, from: u64, length: u64) -> f32 {
+    if at < from { (from - at).to_f32() } else if at >= from + length { (at + 1 - from - length).to_f32() } else { 0.0 }
+}
+
+/// 0 on the text, rising to 1 further away from it.
+fn clearance(text: Area, x: u64, y: u64) -> f32 {
+    let across = distance(x, text.x, text.width) / 14.0
+    let down = distance(y, text.y, text.height) / 5.0
+    smooth_step(std.f32.sqrt(across * across + down * down) - 0.12)
+}
+
+fn power(base: f32, exponent: u64) -> f32 {
+    let out: f32 = 1.0
+    for _ in 0..exponent {
+        out *= base
+    }
+    out
+}
+
+fn draw_piece(mut s: Scene, seconds: f32) {
+    let width = s.columns * 2
+    let height = s.rows * 4
+    // Turn around its own axis, tilt towards the viewer, then lean to the side.
+    let (a, b) = std.f32.sin_cos(seconds * 0.4)
+    let (c, d) = std.f32.sin_cos(0.4 + std.f32.sin(seconds * 0.23) * 0.12)
+    let (e, f) = std.f32.sin_cos(0.27 + std.f32.sin(seconds * 0.17) * 0.1)
+    let xx = b * f + a * c * e
+    let xy = d * e
+    let xz = a * f - b * c * e
+    let yx = a * c * f - b * e
+    let yy = d * f
+    let yz = 0.0 - b * c * f - a * e
+    let zx = 0.0 - a * d
+    let zy = c
+    let zz = b * d
+    // The light wanders, so that the shine moves over the piece.
+    let (light_up, light_across) = std.f32.sin_cos(2.35 + std.f32.sin(seconds * 0.31) * 0.55)
+    let lx = light_across * 0.75
+    let ly = light_up * 0.75
+    let lz: f32 = 0.66
+    // Halfway between the light and the viewer, which is where it shines.
+    let half = std.f32.sqrt(lx * lx + ly * ly + (lz + 1.0) * (lz + 1.0))
+    let centre_y = height.to_f32() * 0.5
+    for p in s.points {
+        let facing = p.nx * zx + p.ny * zy + p.nz * zz
+        if facing <= 0.0 {
+            continue
+        }
+        let x = std.f32.round(s.centre_x + (p.x * xx + p.y * xy + p.z * xz) * s.size)
+        let y = std.f32.round(centre_y - (p.x * yx + p.y * yy + p.z * yz) * s.size)
+        if x < 0.0 || y < 0.0 || x >= width.to_f32() || y >= height.to_f32() {
+            continue
+        }
+        let at = y.to_u64() * width + x.to_u64()
+        let near = p.x * zx + p.y * zy + p.z * zz
+        if near <= s.depth[at] {
+            continue
+        }
+        s.depth[at] = near
+        let nx = p.nx * xx + p.ny * xy + p.nz * xz
+        let ny = p.nx * yx + p.ny * yy + p.nz * yz
+        let diffuse = std.num.max(0.0, nx * lx + ny * ly + facing * lz)
+        let shine = power(std.num.max(0.0, (nx * lx + ny * ly + facing * (lz + 1.0)) / half), 26)
+        s.light[at] = std.num.min(1.0, 0.05 + diffuse * diffuse * 0.42 + shine * 0.75 + power(1.0 - facing, 3) * 0.16)
+    }
+}
+
+/// `value` brought into `0..size`.
+fn wrapped(value: f32, size: f32) -> u64 {
+    let turns = std.f32.floor(value / size)
+    std.num.min(std.f32.floor(value - turns * size), size - 1.0).to_u64()
+}
+
+fn draw_stars(mut s: Scene, seconds: f32) {
+    let width = s.columns * 2
+    for star in s.stars {
+        let x = wrapped(star.x * width.to_f32() - seconds * star.speed, width.to_f32())
+        let y = wrapped(star.y * (s.rows * 4).to_f32() + seconds * star.speed * 0.35, (s.rows * 4).to_f32())
+        let at = y * width + x
+        if s.depth[at] == NOTHING {
+            s.light[at] = star.brightness * (0.75 + 0.25 * std.f32.sin(seconds * 1.3 + star.phase))
+        }
+    }
+}
+
+/// Draws the scene as it is after `seconds` into `cells`. `text` stays free.
+pub fn Scene.paint(mut s: Scene, seconds: f32, text: Area) {
+    for i in 0..s.light.len() {
+        s.light[i] = 0.0
+        s.depth[i] = NOTHING
+    }
+    draw_piece(mut s, seconds)
+    draw_stars(mut s, seconds)
+    let width = s.columns * 2
+    for row in 0..s.rows {
+        for column in 0..s.columns {
+            let clear = clearance(text, column, row)
+            let bits: u32 = 0
+            let sum: f32 = 0.0
+            let count: f32 = 0.0
+            if clear > 0.0 {
+                for y in 0..4u64 {
+                    for x in 0..2u64 {
+                        let dot_x = column * 2 + x
+                        let dot_y = row * 4 + y
+                        let at = dot_y * width + dot_x
+                        let light = s.light[at] * clear
+                        // Stars are single dots, which dithering would switch on and off.
+                        let least = if s.depth[at] == NOTHING { 0.05 } else { DITHER[dot_y % 4][dot_x % 4] / 16.0 * 0.42 }
+                        if light > least {
+                            bits |= DOT_BITS[y][x]
+                            sum += light
+                            count += 1.0
+                        }
+                    }
+                }
+            }
+            s.cells[row * s.columns + column] = if bits == 0 {
+                SceneCell {}
+            } else {
+                let level = std.num.min(1.0, sum / count) * LEVELS.to_f32()
+                SceneCell { char: FIRST_BRAILLE + bits, level: std.num.max(1, level.ceil().to_u8()) }
+            }
+        }
+    }
+}

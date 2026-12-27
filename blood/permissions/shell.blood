@@ -1,0 +1,215 @@
+/// Reading shell commands, once, for every question asked about them.
+///
+/// This is not a sandbox: a script can still do what a rule forbids typing.
+namespace gambit.permissions
+
+@derive(std.Eq, std.Show)
+pub enum Piece {
+    /// A word without its quotes.
+    Word(str),
+    /// Something that ends a simple command, such as `;`, `|` or a newline.
+    End,
+    /// A redirection, such as `>` or `>&1`. Its target, if it has one, is the next word.
+    Redirect(str),
+}
+
+/// A command split the way a shell would.
+@derive(std.Eq, std.Show)
+pub struct Reading {
+    pub pieces: Vec<Piece>,
+    /// False when only running it tells what it does: substitutions, heredocs, groups, background
+    /// jobs, or quotes that do not close. `pieces` then still holds every command that can be seen.
+    pub plain: bool,
+}
+
+fn end_word(mut pieces: Vec<Piece>, mut word: str, mut in_word: bool) {
+    if in_word {
+        pieces.push(.Word(std.mem.take(mut word)))
+    }
+    in_word = false
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+fn is_number(text: str) -> bool {
+    for c in text.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    !text.is_empty()
+}
+
+pub fn read_command(source: str) -> Reading {
+    let pieces: Vec<Piece> = []
+    let plain = true
+    let word: str = ""
+    let in_word = false
+    let quote: u8 = 0
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        let c = source.byte(i)
+        let next: u8 = if i + 1 < n { source.byte(i + 1) } else { 0 }
+        // A whole character, so that words stay valid text.
+        let width: u64 = 1
+        while i + width < n && !source.is_char_boundary(i + width) {
+            width += 1
+        }
+        if quote != '\'' && (c == '`' || (c == '$' && next == '(')) {
+            // What runs inside a substitution runs, wherever it stands.
+            plain = false
+            end_word(mut pieces, mut word, mut in_word)
+            pieces.push(.End)
+            quote = 0
+            i += if c == '`' { 1 } else { 2 }
+            continue
+        }
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else if c == '\\' && quote == '"' && (next == '"' || next == '\\' || next == '$' || next == '`') {
+                word.push(source[i + 1..i + 2])
+                i += 1
+            } else {
+                word.push(source[i..i + width])
+            }
+            i += width
+            continue
+        }
+        if c == '\'' || c == '"' {
+            // `$'..'` has escapes of its own.
+            if i > 0 && source.byte(i - 1) == '$' {
+                plain = false
+            }
+            quote = c
+            in_word = true
+            i += 1
+        } else if c == '\\' {
+            i += 1
+            if i >= n {
+                plain = false
+                break
+            }
+            width = 1
+            while i + width < n && !source.is_char_boundary(i + width) {
+                width += 1
+            }
+            // A backslash at the end of a line continues it.
+            if source.byte(i) != '\n' {
+                word.push(source[i..i + width])
+                in_word = true
+            }
+            i += width
+        } else if is_blank(c) {
+            end_word(mut pieces, mut word, mut in_word)
+            i += 1
+        } else if c == '>' || c == '<' || (c == '&' && next == '>') {
+            // `2>` names the stream; the 2 is not an argument.
+            if in_word && is_number(word) {
+                word = ""
+                in_word = false
+            }
+            end_word(mut pieces, mut word, mut in_word)
+            let from = i
+            while i < n && (source.byte(i) == '>' || source.byte(i) == '<' || source.byte(i) == '&' || source.byte(i) == '|') {
+                i += 1
+            }
+            if source.byte(i - 1) == '&' {
+                while i < n && source.byte(i) >= '0' && source.byte(i) <= '9' {
+                    i += 1
+                }
+            }
+            let op: view str = source[from..i]
+            if op.starts_with("<<") || (i < n && source.byte(i) == '(') {
+                plain = false
+            }
+            pieces.push(.Redirect(op.to_owned()))
+        } else if c == ';' || c == '|' || c == '&' || c == '\n' || c == '(' || c == ')' {
+            end_word(mut pieces, mut word, mut in_word)
+            let double = (c == '|' || c == '&') && next == c
+            // A single `&` leaves a job running; parentheses start a shell or define a function.
+            if (c == '&' && !double) || c == '(' || c == ')' {
+                plain = false
+            }
+            pieces.push(.End)
+            i += if double { 2 } else { 1 }
+        } else if (c == '{' || c == '}') && !in_word && (next == 0 || next == ';' || next == '\n' || is_blank(next)) {
+            plain = false
+            pieces.push(.End)
+            i += 1
+        } else {
+            word.push(source[i..i + width])
+            in_word = true
+            i += width
+        }
+    }
+    if quote != 0 {
+        plain = false
+    }
+    end_word(mut pieces, mut word, mut in_word)
+    Reading { pieces, plain }
+}
+
+/// The words of each simple command, without redirections.
+pub fn simple_commands(reading: Reading) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [[]]
+    let is_target = false
+    for piece in reading.pieces {
+        match piece {
+            .Word(text) => {
+                if !is_target {
+                    out[out.len() - 1].push(text.clone())
+                }
+                is_target = false
+            }
+            .End => {
+                out.push([])
+                is_target = false
+            }
+            .Redirect(op) => is_target = !op.contains("&") || op == "&>" || op == "&>>",
+        }
+    }
+    out.retain { words => !words.is_empty() }
+    out
+}
+
+/// One simple command: nothing chained, redirected or worked out by the shell.
+pub fn is_single(source: str) -> bool {
+    let reading = read_command(source.trim())
+    if !reading.plain || reading.pieces.is_empty() {
+        return false
+    }
+    for piece in reading.pieces {
+        if !(piece is .Word(_)) {
+            return false
+        }
+    }
+    true
+}
+
+/// The program a word starts, without its folder and Windows extension.
+pub fn program_name(word: str) -> str {
+    let parts = word.replace("\\", "/").split("/")
+    let name = std.text.lower(parts[parts.len() - 1])
+    for ending in [".exe", ".cmd", ".bat"] {
+        if name.ends_with(ending) {
+            return name[0..name.len() - ending.len()].clone()
+        }
+    }
+    name
+}
+
+/// Whether a word is a setting before a command, such as `CI=1`.
+pub fn is_assignment(word: str) -> bool {
+    let at = word.find("=") ?? 0
+    if at == 0 || (word.byte(0) >= '0' && word.byte(0) <= '9') {
+        return false
+    }
+    for c in word[0..at].chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+    }
+    true
+}

@@ -1,0 +1,262 @@
+/// The conversation as rows.
+namespace gambit.tui
+
+/// Room beside messages: a bar and two cells, which line up with those that have a bar.
+const INSET: u64 = 3
+/// Longer messages of the user are folded, so that a pasted log does not fill the screen.
+const FOLD_ABOVE: u64 = 14
+const FOLDED_ROWS: u64 = 8
+
+fn ink_of(tint: gambit.markdown.Tint) -> Ink {
+    match tint {
+        .Body => .Body,
+        .Strong => .Strong,
+        .CodeInline => .CodeInline,
+        .Link => .Link,
+        .Address => .LinkAddress,
+        .Title => .Strong,
+        .Heading => .Heading,
+        .Bullet => .Bullet,
+        .Muted => .Muted,
+        .Rule => .Divider,
+        .QuoteBar => .QuoteBorder,
+        .CodeBar => .CodeBorder,
+        .Code => .Code,
+        .Keyword => .Tool,
+        .Number => .Warning,
+        .Literal => .Success,
+        .Comment => .Muted,
+        .Name => .CodeAccent,
+        .Type => .Info,
+        .Added => .Added,
+        .Removed => .Removed,
+        .Info => .Info,
+    }
+}
+
+fn piece_of(span: gambit.markdown.Span) -> Piece {
+    Piece {
+        text: span.text.clone(),
+        ink: ink_of(span.tint),
+        ground: if span.tint == gambit.markdown.Tint.CodeInline { .Some(.CodeInlineGround) } else { .None },
+        bold: span.bold,
+        italic: span.italic,
+        underline: span.underline,
+        strike: span.strike,
+    }
+}
+
+/// Rows moved in from the edges. A background covers only what is between them.
+fn inset(rows: Vec<Row>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for row in rows {
+        let pieces: Vec<Piece> = [Piece { text: blanks(INSET) }]
+        let used: u64 = 0
+        for piece in fit(row.pieces, cols) {
+            used += gambit.markdown.width_of(piece.text)
+            pieces.push(Piece { ground: if piece.ground.is_some() { piece.ground } else { row.ground }, ..piece.clone() })
+        }
+        if row.ground.is_some() && used < cols {
+            pieces.push(Piece { text: blanks(cols - used), ground: row.ground })
+        }
+        out.push(Row { pieces })
+    }
+    out
+}
+
+fn plain_rows(text: str, ink: Ink, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in gambit.markdown.wrap_text(text.trim_end().replace("\t", "    "), cols) {
+        out.push(Row { pieces: [Piece { text: line.clone(), ink }] })
+    }
+    out
+}
+
+fn user_rows(text: str, cols: u64, open: bool) -> Vec<Row> {
+    // Shown as typed: a log or code would be mangled when read as Markdown.
+    let body = plain_rows(text, .User, cols)
+    if !open && body.len() > FOLD_ABOVE {
+        let hidden = body.len() - FOLDED_ROWS
+        body.truncate(FOLDED_ROWS)
+        body.push(Row { pieces: [Piece { text: "▾ ${hidden} more lines", ink: .Muted }] })
+    }
+    let bar = Piece { text: "│", ink: .Accent }
+    let out: Vec<Row> = [Row { pieces: [bar.clone()], ground: .Some(.UserGround) }]
+    for row in body {
+        let pieces: Vec<Piece> = [bar.clone(), Piece { text: "  " }]
+        for piece in row.pieces {
+            pieces.push(piece.clone())
+        }
+        out.push(Row { pieces, ground: .Some(.UserGround) })
+    }
+    out.push(Row { pieces: [bar], ground: .Some(.UserGround) })
+    out
+}
+
+fn markdown_rows(text: str, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in gambit.markdown.render(text, cols) {
+        let pieces: Vec<Piece> = []
+        for span in line.spans {
+            pieces.push(piece_of(span))
+        }
+        out.push(Row { pieces, ground: if line.code { .Some(.CodeGround) } else { .None } })
+    }
+    out
+}
+
+/// One block as rows of `cols` columns.
+fn block_rows(block: Block, cols: u64, open: bool, frame: u64) -> Vec<Row> {
+    let room = if cols > INSET * 2 + 10 { cols - INSET * 2 } else { 10 }
+    match block.kind {
+        .User => user_rows(block.text, room, open),
+        .Assistant => {
+            let rows = markdown_rows(block.text, room)
+            if !block.time.is_empty() {
+                rows.push(Row { pieces: [Piece { text: block.time.clone(), ink: .Status }] })
+            }
+            inset(rows, room)
+        }
+        .Reasoning => {
+            let rows: Vec<Row> = [Row { pieces: [Piece { text: if block.streaming { "▾ Thinking" } else { "▾ Reasoning summary" }, ink: .Reasoning }] }]
+            for row in plain_rows(block.text, .Muted, room - 2) {
+                rows.push(Row { pieces: [Piece { text: "  " }, row.pieces[0].clone()] })
+            }
+            inset(rows, room)
+        }
+        .Tool => match block.call {
+            .Some(call) => if open && call.status.is_some() { open_call_rows(call, cols) } else { inset(call_rows(call, frame), room) },
+            .None => [],
+        },
+        .Notice => inset(plain_rows(block.text, .Muted, room), room),
+        .Failure => {
+            let rows = plain_rows("Error: ${block.text}", .Error, room)
+            let out: Vec<Row> = []
+            for row in rows {
+                out.push(Row { pieces: [Piece { text: "│  ", ink: .Error }, row.pieces[0].clone()], ground: .Some(.Panel) })
+            }
+            out
+        }
+    }
+}
+
+/// What the rows of a block depend on besides the block itself.
+@derive(std.Eq, Copy)
+struct LaidKey {
+    cols: u64 = 0,
+    size: u64 = 0,
+    flags: u64 = 0,
+    frame: u64 = 0,
+}
+
+/// Rows of a block, kept until something about it changes.
+pub struct Laid {
+    key: LaidKey = LaidKey {},
+    rows: Vec<Row> = [],
+}
+
+/// One thing on the screen: a block, or a line that stands for several calls.
+enum Item {
+    One { index: u64 },
+    Summary { text: str },
+}
+
+/// Groups finished calls. Thoughts that are not shown are counted with the calls after them.
+fn items_of(s: AppState) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let names: Vec<str> = []
+    let thoughts: u64 = 0
+    let grouped: u64 = 0
+    for i in 0..s.blocks.len() {
+        let block = s.blocks[i]
+        if block.kind == BlockKind.Reasoning && !s.show_thinking && !s.open_all {
+            thoughts += 1
+            continue
+        }
+        if !s.open_all && block.call is .Some(call) && is_quiet(call) {
+            names.push(call.name.clone())
+            grouped += thoughts
+            thoughts = 0
+            continue
+        }
+        if !names.is_empty() {
+            out.push(.Summary(summarize_calls(names, grouped)))
+            names.clear()
+            grouped = 0
+        }
+        thoughts = 0
+        out.push(.One(i))
+    }
+    if !names.is_empty() {
+        out.push(.Summary(summarize_calls(names, grouped)))
+    }
+    out
+}
+
+/// The rows of the conversation that are in view. Also notes how many there are in all.
+pub fn visible_rows(mut s: AppState, cols: u64, viewport: u64, frame: u64) -> Vec<Row> {
+    s.laid.truncate(s.blocks.len())
+    while s.laid.len() < s.blocks.len() {
+        s.laid.push(Laid {})
+    }
+    let items = items_of(s)
+    let total: u64 = 0
+    for item in items {
+        if total > 0 {
+            total += 1
+        }
+        match item {
+            .Summary(_) => total += 1,
+            .One(i) => {
+                let block = s.blocks[i]
+                let (size, moving) = match block.call {
+                    .Some(call) => (call.output.len(), call.status.is_none()),
+                    .None => (block.text.len() + block.time.len(), false),
+                }
+                let flags: u64 = (if s.open_all { 1 } else { 0 }) + (if block.streaming { 2 } else { 0 }) + (if moving { 4 } else { 0 })
+                let key = LaidKey { cols, size, flags, frame: if moving { frame } else { 0 } }
+                if s.laid[i].key != key {
+                    s.laid[i] = Laid { key, rows: block_rows(block, cols, s.open_all, frame) }
+                }
+                total += s.laid[i].rows.len()
+            }
+        }
+    }
+    s.total_lines = total
+    s.viewport = viewport
+    let last = if total > viewport { total - viewport } else { 0 }
+    if s.follow || s.scroll.to_u64() > last {
+        s.scroll = last.to_u32()
+    }
+    let from = s.scroll.to_u64()
+    let out: Vec<Row> = []
+    let at: u64 = 0
+    for item in items {
+        if at > 0 {
+            if at >= from && out.len() < viewport {
+                out.push(Row {})
+            }
+            at += 1
+        }
+        match item {
+            .Summary(text) => {
+                if at >= from && out.len() < viewport {
+                    out.push(Row { pieces: [Piece { text: "${blanks(INSET)}+ ${text}", ink: .Muted }] })
+                }
+                at += 1
+            }
+            .One(i) => {
+                for row in s.laid[i].rows {
+                    if at >= from && out.len() < viewport {
+                        out.push(row.clone())
+                    }
+                    at += 1
+                }
+            }
+        }
+        if out.len() >= viewport {
+            break
+        }
+    }
+    out
+}

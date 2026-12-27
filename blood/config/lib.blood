@@ -39,6 +39,8 @@ pub struct CliConfig {
     pub model: Option<str>,
     pub reasoning_effort: Option<str>,
     pub show_reasoning: bool,
+    /// Id of the colour theme.
+    pub theme: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -58,6 +60,7 @@ pub struct UserConfigFile {
     pub providers: Option<ProvidersFile> = .None,
     pub showThinking: Option<bool> = .None,
     pub show_thinking: Option<bool> = .None,
+    pub theme: Option<str> = .None,
 }
 
 /// `~/.gambit/model-selection.json`, written by the TUI's `/model`.
@@ -77,9 +80,35 @@ pub fn write_model_selection(gambit_dir: str, model_id: str, reasoning_effort: O
         providerSlug: Option.None,
     }
     let json = std.json.encode(selection)
-    let path = std.path.join(gambit_dir, "model-selection.json")
+    let path = gambit.paths.join(gambit_dir, "model-selection.json")
     let _ = try { std.sys.Fs.make_dir_all(gambit_dir)?; true } catch { std.sys.IoError { .. } => false }
     try { std.sys.write_text(path, "${json}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Saves the colour theme in `config.json` and leaves everything else in it as it is. False when
+/// that is not possible: the file also holds the user's keys, so one that cannot be read is not
+/// replaced.
+pub fn write_theme(gambit_dir: str, theme: str) -> bool needs { std.sys.Fs } {
+    let path = gambit.paths.join(gambit_dir, "config.json")
+    try {
+        let old = if std.sys.Fs.exists(path)? { std.json.Value.parse(std.sys.Fs.read_text(path)?)? } else { std.json.object().finish() }
+        let .Object { keys, values } = old else { return false }
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if keys.get(i) != "theme" {
+                out.push(keys.get(i), values.get(i).clone())
+            }
+        }
+        out.push("theme", std.json.Value.Str { value: theme.clone() })
+        let text = std.json.format_pretty(out.finish().encode())?
+        std.sys.Fs.make_dir_all(gambit_dir)?
+        std.sys.write_text(path, "${text}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
 }
 
 /// Trimmed non-empty string, or `.None`.
@@ -128,22 +157,6 @@ pub fn parse_selection(text: Option<str>) -> SelectionFile {
     parsed
 }
 
-/// Resolves a possibly relative path from the environment against `base`.
-fn resolve_path_from(base: str, move value: str) -> str {
-    if value.starts_with("/") {
-        value
-    } else {
-        std.path.join(base, value)
-    }
-}
-
-fn resolve_from(base: str, value: Option<str>) -> str {
-    match clean(value) {
-        .Some(v) => resolve_path_from(base, v),
-        .None => base.clone()
-    }
-}
-
 /// Reads `.env`, process environment, `~/.gambit/config.json` and
 /// `~/.gambit/model-selection.json` and merges them into one `CliConfig`.
 ///
@@ -155,7 +168,7 @@ pub fn load_config(
     verbose: bool,
 ) -> CliConfig needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
     let env = config.Loader.new()
-        .with_dotenv_file(std.path.join(cwd, ".env"), true)
+        .with_dotenv_file(gambit.paths.join(cwd, ".env"), true)
         .with_env_keys(ENV_KEYS)
         .finish()?
     assemble_config(env, cwd, model_flag, verbose)
@@ -169,12 +182,10 @@ pub fn assemble_config(
     model_flag: Option<str>,
     verbose: bool,
 ) -> CliConfig needs { std.sys.Fs, std.sys.Env } {
-    let workspace_root = resolve_from(cwd, env_value(env, "WORKSPACE_ROOT"))
-    let home = std.sys.Env.var("HOME") ?? ""
-    let default_gambit_dir = if home.is_empty() { ".gambit" } else { std.path.join(home, ".gambit") }
+    let workspace_root = gambit.paths.resolve(cwd, env_value(env, "WORKSPACE_ROOT") ?? ".")
     let gambit_dir = match env_value(env, "GAMBIT_DATA_HOME") {
-        .Some(v) => resolve_path_from(cwd, v),
-        .None => default_gambit_dir
+        .Some(dir) => gambit.paths.resolve(cwd, dir),
+        .None => gambit.paths.resolve(gambit.paths.home_dir() ?? cwd.clone(), ".gambit"),
     }
     assemble_with_dir(env, workspace_root, gambit_dir, model_flag, verbose)
 }
@@ -188,8 +199,8 @@ pub fn assemble_with_dir(
     model_flag: Option<str>,
     verbose: bool,
 ) -> CliConfig needs { std.sys.Fs } {
-    let user_text = read_optional_text(std.path.join(gambit_dir, "config.json"))
-    let selection_text = read_optional_text(std.path.join(gambit_dir, "model-selection.json"))
+    let user_text = read_optional_text(gambit.paths.join(gambit_dir, "config.json"))
+    let selection_text = read_optional_text(gambit.paths.join(gambit_dir, "model-selection.json"))
     merge_config(env, workspace_root.clone(), gambit_dir.clone(), user_text, selection_text, model_flag, verbose)
 }
 
@@ -267,5 +278,6 @@ pub fn merge_config(
         model,
         reasoning_effort,
         show_reasoning: verbose || thinking,
+        theme: clean(user.theme),
     }
 }

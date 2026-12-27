@@ -1,0 +1,131 @@
+/// `bash`: the one tool that starts another program.
+namespace gambit.tools
+
+/// Most output kept from one stream. The rest is read, so the command does not block, and dropped.
+const MAX_STREAM_BYTES: u64 = 1_000_000
+
+/// How long to wait for output before looking whether to stop.
+const POLL_NS: u64 = 25_000_000
+
+/// Polls without output, after the command itself ended, until its streams count as finished. A
+/// server started with `&` holds them open.
+const QUIET_POLLS: u64 = 8
+
+/// Exit code reported for a command that ran out of time, as `timeout` does.
+const TIMEOUT_CODE: i64 = 124
+
+struct ShellOutput {
+    code: i64,
+    stdout: std.bytes.Bytes,
+    stderr: std.bytes.Bytes,
+    timed_out: bool = false,
+}
+
+fn exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+/// One pipe of a running command.
+struct Stream {
+    kept: std.bytes.Bytes,
+    open: bool = true,
+}
+
+/// Notes how a read went. Answers whether anything came.
+fn after_read(mut stream: Stream, read: Result<u64, std.sys.IoError>) -> bool {
+    let count: u64 = match read {
+        .Ok(count) => {
+            stream.open = count > 0
+            count
+        }
+        .Err(error) => {
+            // Out of time only means nothing has come yet.
+            stream.open = error.kind is .TimedOut | .WouldBlock
+            0
+        }
+    }
+    if stream.kept.len() > MAX_STREAM_BYTES {
+        stream.kept.truncate(MAX_STREAM_BYTES)
+    }
+    count > 0
+}
+
+/// Runs a command to its end, its time limit, or until `stopped` says so. Stopping it stops what
+/// it started, too.
+fn run_watched(cmd: std.sys.Command, limit_ns: Option<u64>, stopped: || -> bool) -> ShellOutput needs {
+    std.sys.Process,
+} fails { std.sys.IoError, ToolError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options)?
+    let stdout = Stream { kept: std.bytes.Bytes.new() }
+    let stderr = Stream { kept: std.bytes.Bytes.new() }
+    let started = std.perf.now_ns()
+    let exit: Option<std.sys.Exit> = .None
+    let quiet: u64 = 0
+    loop {
+        if stopped() {
+            std.sys.IoChild.abort(move child)
+            fail ToolError { message: "[command stopped by the user]" }
+        }
+        if limit_ns is .Some(limit) && std.perf.now_ns() - started >= limit {
+            std.sys.IoChild.abort(move child)
+            return ShellOutput { code: TIMEOUT_CODE, stdout: stdout.kept, stderr: stderr.kept, timed_out: true }
+        }
+        let heard = false
+        if stdout.open {
+            let read = try child.read_stdout_within(mut stdout.kept, POLL_NS)
+            heard = after_read(mut stdout, read)
+        }
+        // Wait on this one only when the other is done, so that neither holds up the other.
+        if stderr.open {
+            let read = try child.read_stderr_within(mut stderr.kept, if stdout.open { 1_000_000 } else { POLL_NS })
+            heard = after_read(mut stderr, read) || heard
+        }
+        if exit.is_none() {
+            exit = child.try_wait() ?? .None
+        }
+        quiet = if heard { 0 } else { quiet + 1 }
+        if (!stdout.open && !stderr.open) || (exit.is_some() && quiet >= QUIET_POLLS) {
+            break
+        }
+    }
+    let status = match exit {
+        .Some(status) => {
+            std.sys.IoChild.abort(move child)
+            status
+        }
+        .None => std.sys.IoChild.wait(move child)?,
+    }
+    ShellOutput { code: exit_code(status), stdout: stdout.kept, stderr: stderr.kept }
+}
+
+fn section(label: str, bytes: std.bytes.Bytes) -> str {
+    if bytes.is_empty() { "${label}: <empty>" } else { "${label}:\n${clip(std.text.from_utf8_lossy(bytes), MAX_RESULT_CHARS)}" }
+}
+
+/// A command that ran is a result, whatever its exit code: the model reads the code.
+fn run_bash(ws: Workspace, args: BashArgs, stopped: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let command = args.command.trim()
+    if command.is_empty() {
+        fail ToolError { message: "No command provided." }
+    }
+    let folder = (args.workdir ?? "").trim()
+    let cwd = if folder.is_empty() { ws.root.clone() } else { writable(ws, folder)?.path }
+    let cmd = std.sys.command(ws.bash)
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, cwd)
+    let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(ms * 1_000_000) } else { .None }
+    let out = run_watched(cmd, limit, stopped) catch {
+        std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },
+        _ => ?
+    }
+    if out.timed_out {
+        out.stdout.push_str("\n(command timed out after ${args.timeoutMs ?? 0} ms)")
+    }
+    "exit_code: ${out.code}\n\n${section("stdout", out.stdout)}\n\n${section("stderr", out.stderr)}"
+}

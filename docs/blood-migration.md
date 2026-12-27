@@ -345,3 +345,22 @@ overlays, sidebar and task drawer, diff views, theme switching.
 
 Next in phase 1: `--permission-mode` scaffolding and a `-p` parity check
 against the Bun binary on the same prompts.
+
+### Rebuilt on Blood's packages (2026-12-27)
+
+The code so far followed the TypeScript closely. From here on it builds on Blood's own packages,
+and the layout, checklist and order of work live in [`blood-project-plan.md`](blood-project-plan.md).
+Where the notes above disagree with it, it is right.
+
+- **Windows works.** Paths with a drive are absolute, home comes from `USERPROFILE`, the working
+  folder does not need `PWD`, and `bash` is the one that comes with Git instead of WSL's.
+- **New packages:** `gambit.paths`, `gambit.session`, `gambit.permissions`, `gambit.launch`.
+- **Tools** are typed structs that also give the JSON Schema. `glob` and `grep` search in-process.
+  Fixed on the way: tools could read and write outside the workspace, patches turned Windows line
+  endings into Unix ones, new files were private to the user on Linux and macOS, links to files
+  could not be read, and a running command could not be stopped.
+- **The turn loop** reaches the front end and the model through services and is tested with a
+  scripted model. The system prompt was defined but never sent; now it is.
+- **Checked** with the compiled programs on Windows 11, against OpenRouter and in a pseudo-terminal:
+  tools, `--continue`, `/resume`, permission questions, stopping a reply and a running command.
+  103 tests pass; `blood check` and `blood lint` are clean. Not run on Linux or macOS.

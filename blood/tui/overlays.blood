@@ -1,0 +1,155 @@
+/// The dialogs over the conversation: pickers and permission questions.
+namespace gambit.tui
+
+/// How dark the screen behind a dialog gets.
+const BACKDROP: u8 = 150
+
+/// `left` and `right` at the two ends of a row.
+fn draw_ends(mut v: tui.View<Msg>, theme: u64, left: Vec<Piece>, right: Vec<Piece>) {
+    v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4) }) { mut v =>
+        draw_pieces(mut v, theme, left)
+        v.spacer(.Fill, .fixed(1))
+        draw_pieces(mut v, theme, right)
+    }
+}
+
+fn key_hints(hints: Vec<(str, str)>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for (key, action) in hints {
+        if !out.is_empty() {
+            out.push(Piece { text: "  " })
+        }
+        out.push(Piece { text: key.clone(), ink: .User, bold: true })
+        out.push(Piece { text: " ${action}", ink: .Status, dim: true })
+    }
+    out
+}
+
+/// Entries of a picker around the selected one, two rows each.
+fn choice_rows(rows: Vec<Choice>, selected: u64, most: u64, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let first = if selected >= most { selected - most + 1 } else { 0 }
+    for i in first..std.num.min(first + most, rows.len()) {
+        let here = i == selected
+        let ground: Option<Ink> = if here { .Some(.SelectedGround) } else { .None }
+        let label = Piece { text: "${if here { " ▶ " } else { "   " }}${rows[i].label}", ink: if here { .Selected } else { .Status } }
+        out.push(Row { pieces: fit([label], cols), ground })
+        if !rows[i].detail.is_empty() {
+            out.push(Row { pieces: fit([Piece { text: "   ${rows[i].detail}", ink: .Description }], cols), ground })
+        }
+    }
+    out
+}
+
+fn draw_picker(mut s: AppState, mut v: tui.View<Msg>, kind: PickerKind, width: u64, height: u64) {
+    let theme = s.theme
+    let (title, hint, loading, wanted): (str, str, str, u64) = match kind {
+        .Model => ("Select model", "Search by model, provider, or feature", "Loading models…", 88),
+        .Effort => ("Model options", "", "", 60),
+        .Session => ("Resume Conversation", "Search saved conversations", "Loading saved conversations…", 92),
+        .Theme => ("Select theme", "Search themes", "", 60),
+    }
+    let popup = std.num.min(wanted, if width > 4 { width - 2 } else { width })
+    let top = std.num.max(1, height / 4)
+    let rows = picker_rows(s)
+    let selected = if rows.is_empty() { 0 } else { s.picker_index % rows.len() }
+    let chrome: u64 = if kind == PickerKind.Model { 12 } else { 10 }
+    let room = if height > top + chrome { height - top - chrome } else { 2 }
+    // Most entries take two rows.
+    let most = std.num.max(1, std.num.min(room, 14) / (if kind == PickerKind.Theme { 1 } else { 2 }))
+    let ground = color(theme, .Panel)
+    v.overlay("picker", tui.Overlay {
+        width: .fixed(popup.to_u16()),
+        anchor: .TopCenter,
+        offset_y: top.to_i16(),
+        background: ground,
+        backdrop_alpha: BACKDROP,
+        padding: .y(1),
+    }) { mut v =>
+        draw_ends(mut v, theme, [Piece { text: title, ink: .Accent, bold: true }], [Piece { text: "esc", ink: .Status, dim: true }])
+        if kind == PickerKind.Effort {
+            draw_row(mut v, theme, Row { pieces: [Piece { text: "    Model · ${s.pending_model}", ink: .Status, dim: true }] })
+            draw_row(mut v, theme, Row {})
+            draw_row(mut v, theme, Row { pieces: [Piece { text: "    Reasoning effort", ink: .Status, dim: true }] })
+            let efforts: Vec<Piece> = [Piece { text: "    " }]
+            for i in 0..rows.len() {
+                efforts.push(Piece { text: rows[i].label.clone(), ink: .Accent, bold: i == selected, dim: i != selected, underline: i == selected })
+                efforts.push(Piece { text: "  " })
+            }
+            draw_row(mut v, theme, Row { pieces: efforts })
+            draw_row(mut v, theme, Row {})
+            draw_ends(mut v, theme, key_hints([("Enter", "apply"), ("←→", "effort")]), key_hints([("Esc", "close")]))
+            return
+        }
+        draw_row(mut v, theme, Row {})
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4) }) { mut v =>
+            tui.text_input_themed(mut v, "picker-query", mut s.picker_query, hint, tui.TextInputOptions {
+                width: .Fill,
+                height: .fixed(1),
+                foreground: color(theme, .User),
+                background: ground,
+                placeholder_color: color(theme, .Status),
+            })
+        }
+        draw_row(mut v, theme, Row {})
+        if !s.picker_error.is_empty() {
+            for line in gambit.markdown.wrap_text(s.picker_error, if popup > 8 { popup - 8 } else { 1 }) {
+                draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${line}", ink: .Error }] })
+            }
+        } else if s.picker_loading || rows.is_empty() {
+            let empty = if s.picker_loading { loading } else { "Nothing matches the current filter." }
+            draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${empty}", ink: .Status, dim: true }] })
+        } else {
+            if kind == PickerKind.Model {
+                draw_row(mut v, theme, Row { pieces: [Piece { text: "    [OR]", ink: .Accent, dim: true }, Piece { text: " OpenRouter", ink: .Status, dim: true }] })
+                draw_row(mut v, theme, Row {})
+            }
+            v.col(tui.Box { width: .Fill, height: .Hug, padding: .x(1) }) { mut v =>
+                for row in choice_rows(rows, selected, most, if popup > 2 { popup - 2 } else { 1 }) {
+                    draw_row(mut v, theme, row)
+                }
+            }
+        }
+        draw_row(mut v, theme, Row {})
+        draw_ends(mut v, theme, key_hints([("Enter", "select"), ("↑↓", "move")]), key_hints([("Esc", "close")]))
+    }
+}
+
+fn draw_question(theme: u64, question: Question, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let wanted: u64 = if question.change.is_some() { 130 } else { 90 }
+    let popup = std.num.min(wanted, if width > 8 { width - 4 } else { width })
+    let cols = if popup > 6 { popup - 6 } else { 1 }
+    v.overlay("question", tui.Overlay {
+        width: .fixed(popup.to_u16()),
+        background: color(theme, .Header),
+        border: .LeftThick,
+        border_color: color(theme, .Warning),
+        backdrop_alpha: BACKDROP,
+        padding: .xy(2, 1),
+        gap: 1,
+    }) { mut v =>
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "Permission Required", ink: .Accent, bold: true }] })
+        // The whole command is shown: what is cut off could be what matters.
+        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            for line in gambit.markdown.wrap_text(question.subject, cols) {
+                draw_row(mut v, theme, Row { pieces: [Piece { text: line.clone(), ink: .User }] })
+            }
+        }
+        if question.change is .Some(change) {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                for row in change_rows(change, if height > 18 { height - 14 } else { 4 }) {
+                    draw_row(mut v, theme, Row { pieces: fit(row.pieces, cols), ground: row.ground })
+                }
+            }
+        }
+        if question.because is .Some(rule) {
+            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "Asked because of your rules: ${rule}", ink: .Status }], cols) })
+        }
+        if question.always is .Some(rule) {
+            draw_row(mut v, theme, Row { pieces: fit([
+                Piece { text: "A", ink: .Heading, bold: true }, Piece { text: " always allow in this project: ", ink: .Muted }, Piece { text: rule.clone(), ink: .User },
+            ], cols) })
+        }
+        draw_row(mut v, theme, Row { pieces: key_hints([("Y", "allow"), ("N", "deny"), ("Shift+Tab", "change mode")]) })
+    }
+}

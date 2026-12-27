@@ -1,10 +1,9 @@
-/// Transcript model, messages and pure state transitions for the Gambit TUI.
+/// What the terminal UI knows, and how messages from the worker change it.
 ///
-/// Everything in this file is free of terminal I/O so it can be tested with
-/// `tui.TestApp` and plain unit tests.
+/// Nothing here or in `keys.blood` touches the disk, the network or the terminal. What the UI
+/// wants done goes into `AppState.jobs`, which the host loop hands to the worker.
 namespace gambit.tui
 
-/// What a transcript block is; it picks the label and colours of the block.
 @derive(std.Eq, std.Show, Copy)
 pub enum BlockKind {
     User,
@@ -19,655 +18,352 @@ pub enum BlockKind {
 @derive(std.Eq, std.Show)
 pub struct Block {
     pub kind: BlockKind,
-    /// Heading shown above the body (`You`, `Gambit`, a tool name, ...).
-    pub label: str,
-    /// Body text; streaming blocks grow as deltas arrive.
-    pub text: str,
-    /// One-line reason for a tool call (its preamble), or a short note.
-    pub detail: str,
+    /// Body; streaming blocks grow as deltas arrive.
+    pub text: str = "",
+    /// The tool call this block is, for `.Tool`.
+    pub call: Option<Call> = .None,
+    /// When an answer ended, shown below it.
+    pub time: str = "",
     /// True while deltas still append to this block.
-    pub streaming: bool,
+    pub streaming: bool = false,
 }
 
-/// One prompt handed from the UI thread to the agent worker task.
-@derive(std.Eq, std.Show)
-pub struct TurnRequest {
-    pub prompt: str,
-    /// Conversation transcript so far, so a session continues across turns.
-    pub seed: Vec<gambit.providers.Message>,
-    /// Model to use for this turn; the picker can change it between turns.
-    pub model: str,
-}
-
-/// One job sent from the UI thread to the agent worker task.
+/// Work for the agent worker.
 @derive(std.Eq, std.Show)
 pub enum Job {
-    Run { request: TurnRequest },
+    Run { prompt: str },
+    /// Use a model from now on, and remember it.
+    SetModel { id: str, effort: Option<str> },
+    SetTheme { id: str },
     ListModels,
+    ListSessions,
+    OpenSession { id: str },
+    NewSession,
+    ListRules,
 }
 
-/// Messages delivered to the TUI loop by the agent worker task.
+/// The user's answer to a permission question.
+@derive(std.Eq, std.Show, Copy)
+pub enum Reply {
+    Allow,
+    /// Allow, and add the suggested rule.
+    Always,
+    Deny,
+}
+
+/// One entry of a picker.
+@derive(std.Eq, std.Show)
+pub struct Choice {
+    pub id: str,
+    pub label: str,
+    /// Second line, below the label.
+    pub detail: str = "",
+}
+
+/// A tool call waiting for the user.
+@derive(std.Eq, std.Show)
+pub struct Question {
+    pub subject: str,
+    /// Rule that "always" would add, when one is safe to offer.
+    pub always: Option<str> = .None,
+    /// Rule that asked.
+    pub because: Option<str> = .None,
+    /// What a file change would do, as a unified diff.
+    pub change: Option<str> = .None,
+}
+
+/// News from the agent worker.
 @derive(std.Eq, std.Show)
 pub enum Msg {
     TextDelta { text: str },
     ReasoningDelta { text: str },
-    ToolStart { name: str, preamble: Option<str> },
-    ToolEnd { name: str, output: str },
-    TurnDone {
-        text: str,
-        messages: Vec<gambit.providers.Message>,
-        tokens: u64,
-        cost: f64,
-        steps: u64,
-        error: Option<str>,
-    },
-    /// Model ids listed by the provider's `/models` endpoint.
-    ModelsList { ids: Vec<str> },
+    ToolStart { call: Call },
+    ToolEnd { output: str, status: gambit.agent.ToolStatus },
+    TurnDone { context: u64, cost: f64, error: Option<str>, interrupted: bool },
+    Ask { question: Question },
+    /// What the provider offers.
+    Models { models: Vec<gambit.providers.ModelInfo> },
+    NoModels { reason: str },
+    Sessions { items: Vec<Choice> },
+    /// Another conversation is open now.
+    Opened { id: str, blocks: Vec<Block> },
+    Branch { name: str },
+    Note { text: str },
+    Fault { text: str },
 }
 
-/// Outcome of a key press that reached the app (not handled by a widget).
 @derive(std.Eq, std.Show, Copy)
-pub enum KeyOutcome {
-    Ignore,
-    Redraw,
-    Scroll,
-    Submit,
-    PickModel,
+pub enum PickerKind {
+    Model,
+    /// How hard the chosen model should think.
+    Effort,
+    Session,
+    Theme,
 }
 
-/// What to do after the user pressed Enter in the input box.
-@derive(std.Eq, std.Show)
-pub enum SubmitResult {
-    /// Nothing was submitted (empty input).
-    Nothing,
-    /// A slash command asked the app to exit.
-    Quit,
-    /// A slash command was handled locally.
-    Handled,
-    /// The prompt is ready to send to the agent worker.
-    Send { request: TurnRequest },
-}
-
-/// One entry of the slash-command menu.
-@derive(std.Eq, std.Show)
-pub struct SlashCommand {
-    pub name: str,
-    pub description: str,
-}
-
-/// Every slash command the composer offers.
-pub fn slash_commands() -> Vec<SlashCommand> {
-    let out: Vec<SlashCommand> = []
-    out.push(SlashCommand { name: "/help", description: "show commands" })
-    out.push(SlashCommand { name: "/model", description: "show the current model" })
-    out.push(SlashCommand { name: "/clear", description: "clear the transcript and history" })
-    out.push(SlashCommand { name: "/quit", description: "exit gambit" })
-    out
-}
-
-/// True while the input is a slash-command name being typed (no space yet).
-pub fn menu_open(text: str) -> bool {
-    let t = text.trim_start()
-    t.starts_with("/") && !t.contains(" ")
-}
-
-/// Commands whose name starts with the typed prefix.
-pub fn menu_items(text: str) -> Vec<SlashCommand> {
-    let prefix = text.trim_start().clone()
-    let out: Vec<SlashCommand> = []
-    for cmd in slash_commands() {
-        if cmd.name.starts_with(prefix) {
-            out.push(SlashCommand { name: cmd.name.clone(), description: cmd.description.clone() })
-        }
-    }
-    out
-}
-
-/// Full UI state owned by `tui.run`.
-pub struct AppState {
-    pub blocks: Vec<Block>,
-    pub input: tui.TextInputState,
-    pub history: Vec<gambit.providers.Message>,
-    pub busy: bool,
+/// What a session starts with.
+pub struct Setup {
     pub model: str,
-    pub tokens: u64,
-    pub cost: f64,
-    pub turns: u64,
-    /// Top visible wrapped line of the transcript.
-    pub scroll: u32,
+    pub effort: Option<str> = .None,
+    pub mode: gambit.permissions.Mode = .AutoAccept,
+    pub theme: u64 = 0,
+    pub show_thinking: bool = false,
+    pub session: str = "",
+    /// Folder shown in the header.
+    pub place: str = "",
+    /// Tokens the system prompt and the tools take in every request.
+    pub overhead: u64 = 0,
+    pub piece: ChessPiece = .Pawn,
+}
+
+/// Everything `draw` needs. Owned by `tui.run`.
+pub struct AppState {
+    pub blocks: Vec<Block> = [],
+    pub input: tui.TextInputState,
+    pub model: str,
+    pub effort: Option<str>,
+    pub mode: gambit.permissions.Mode,
+    pub theme: u64,
+    pub show_thinking: bool,
+    pub session: str,
+    pub place: str,
+    pub branch: str = "",
+    pub overhead: u64,
+    /// Tokens in the model's window.
+    pub context: u64,
+    pub cost: f64 = 0.0,
+    /// Date and time for the header, and the time alone.
+    pub clock: str = "",
+    pub time: str = "",
+    /// Monotonic nanoseconds at the last draw.
+    pub now: u64 = 0,
+
+    pub busy: bool = false,
+    pub busy_since: u64 = 0,
+    /// The user asked to stop, and the worker has not finished yet.
+    pub stopping: bool = false,
+    /// Work not yet handed to the worker, oldest first.
+    pub jobs: Vec<Job> = [],
+    pub question: Option<Question> = .None,
+    /// Answer to `question`, for the host loop to pass on.
+    pub reply: Option<Reply> = .None,
+    /// When Ctrl+C was last pressed; a second press soon after quits.
+    pub ctrl_c_at: Option<u64> = .None,
+
+    /// Top visible line of the transcript.
+    pub scroll: u32 = 0,
     /// Follow the tail while new content arrives.
-    pub follow: bool,
+    pub follow: bool = true,
     /// Measured by the last draw; used for scrolling.
-    pub total_lines: u64,
-    pub viewport: u64,
-    /// Streaming block indices.
-    pub open_text: Option<u64>,
-    pub open_reasoning: Option<u64>,
-    pub open_tool: Option<u64>,
+    pub total_lines: u64 = 0,
+    pub viewport: u64 = 24,
+    /// Show every call with its output.
+    pub open_all: bool = false,
+    pub laid: Vec<Laid> = [],
+
     /// Selected row of the slash-command menu.
-    pub menu_index: u64,
-    /// `~/.gambit`-style data directory where the model choice is persisted.
-    pub gambit_dir: str,
-    /// Reasoning effort kept when writing `model-selection.json`.
-    pub reasoning_effort: Option<str>,
-    /// Prompts submitted in this session, oldest first (Up/Down history).
-    pub input_history: Vec<str>,
-    /// Row of `input_history` shown in the composer, or None for the draft.
-    pub history_pos: Option<u64>,
-    /// Text that was in the composer before browsing history.
-    pub history_draft: str,
-    /// Model picker overlay (opened by `/model`).
-    pub picker_open: bool,
-    /// True while the model list request is outstanding.
-    pub picker_loading: bool,
+    pub menu_index: u64 = 0,
+    /// Prompts submitted in this session, oldest first.
+    pub input_history: Vec<str> = [],
+    /// Row of `input_history` in the composer, or `.None` for the draft.
+    pub history_pos: Option<u64> = .None,
+    pub history_draft: str = "",
+
+    pub models: Vec<gambit.providers.ModelInfo> = [],
+    pub picker: Option<PickerKind> = .None,
+    pub picker_loading: bool = false,
+    /// Why the entries could not be loaded.
+    pub picker_error: str = "",
     pub picker_query: tui.TextInputState,
-    pub picker_items: Vec<str>,
-    pub picker_index: u64,
+    pub picker_items: Vec<Choice> = [],
+    pub picker_index: u64 = 0,
+    /// Model waiting for its effort.
+    pub pending_model: str = "",
+    /// Theme to go back to when the picker is closed without choosing.
+    pub theme_before: u64 = 0,
+
+    pub piece: ChessPiece,
+    pub scene: Option<Scene> = .None,
+    pub scene_seconds: f32 = 6.0,
+    /// Whether the terminal is in front. Nobody watches a picture behind other windows.
+    pub focused: bool = true,
 }
 
-pub const HELP_TEXT: str = "/help  show commands\n/model show the current model\n/clear clear the transcript and history\n/quit  exit gambit"
-
-/// Model presets shown in the picker before the provider list arrives.
-pub fn default_models() -> Vec<str> {
-    let out: Vec<str> = []
-    out.push("qwen/qwen3.6-plus")
-    out.push("deepseek/deepseek-v4.1-flash-1214")
-    out.push("openai/gpt-4o-mini")
-    out.push("anthropic/claude-3.5-haiku")
-    out
-}
-
-fn list_contains(items: Vec<str>, value: str) -> bool {
-    for item in items {
-        if item == value {
-            return true
-        }
-    }
-    false
-}
-
-pub fn new_state(move model: str, move gambit_dir: str, reasoning_effort: Option<str>) -> AppState {
-    let blocks: Vec<Block> = []
-    blocks.push(Block {
-        kind: .Notice,
-        label: "Gambit",
-        text: "Type a prompt and press Enter. /help lists commands.",
-        detail: "",
-        streaming: false,
-    })
+pub fn new_state(move setup: Setup) -> AppState {
     AppState {
-        blocks,
-        input: tui.TextInputState.single_line(),
-        history: [],
-        busy: false,
-        model,
-        tokens: 0u64,
-        cost: 0.0,
-        turns: 0u64,
-        scroll: 0u32,
-        follow: true,
-        total_lines: 0u64,
-        viewport: 24u64,
-        open_text: Option.None,
-        open_reasoning: Option.None,
-        open_tool: Option.None,
-        menu_index: 0u64,
-        gambit_dir,
-        reasoning_effort: reasoning_effort.clone(),
-        input_history: [],
-        history_pos: Option.None,
-        history_draft: "",
-        picker_open: false,
-        picker_loading: false,
+        input: tui.TextInputState.multiline(),
         picker_query: tui.TextInputState.single_line(),
-        picker_items: [],
-        picker_index: 0u64,
+        model: setup.model.clone(),
+        effort: setup.effort.clone(),
+        mode: setup.mode,
+        theme: setup.theme,
+        show_thinking: setup.show_thinking,
+        session: setup.session.clone(),
+        place: setup.place.clone(),
+        overhead: setup.overhead,
+        context: setup.overhead,
+        piece: setup.piece,
     }
 }
 
-/// Opens the model picker with the current model first and presets behind it.
-pub fn open_picker(mut s: AppState) {
-    let items: Vec<str> = []
-    items.push(s.model.clone())
-    for preset in default_models() {
-        if preset != s.model {
-            items.push(preset.clone())
-        }
+pub fn notice(mut s: AppState, text: str) { s.blocks.push(Block { kind: .Notice, text: text.clone() }) }
+
+pub fn fault(mut s: AppState, text: str) { s.blocks.push(Block { kind: .Failure, text: text.clone() }) }
+
+/// Ends the block that deltas were appended to.
+fn settle(mut s: AppState) {
+    if !s.blocks.is_empty() {
+        s.blocks[s.blocks.len() - 1].streaming = false
     }
-    s.picker_items = items
-    s.picker_query.clear()
-    s.picker_index = 0u64
-    s.picker_open = true
-    s.picker_loading = true
 }
 
-/// Picker rows matching the filter text (case-insensitive substring).
-pub fn picker_filtered(s: AppState) -> Vec<str> {
-    let query = std.text.lower(s.picker_query.text().trim().clone())
-    let out: Vec<str> = []
-    if query.is_empty() {
-        for item in s.picker_items {
-            out.push(item.clone())
-        }
-        return out
+/// Appends to the last block when it is still open and of this kind, or starts one.
+fn stream(mut s: AppState, kind: BlockKind, text: str) {
+    if text.is_empty() {
+        return
     }
-    for item in s.picker_items {
-        if std.text.lower(item).contains(query) {
-            out.push(item.clone())
+    let open = !s.blocks.is_empty() && s.blocks[s.blocks.len() - 1].streaming && s.blocks[s.blocks.len() - 1].kind == kind
+    if !open {
+        settle(mut s)
+        s.blocks.push(Block { kind, streaming: true })
+    }
+    s.blocks[s.blocks.len() - 1].text.push(text)
+}
+
+fn start_call(mut s: AppState, call: Call) {
+    settle(mut s)
+    if call.preamble is .Some(reason) && !s.blocks.is_empty() {
+        // The reason is shown with the call instead of as a reply of its own.
+        let last = s.blocks.len() - 1
+        if s.blocks[last].kind == BlockKind.Assistant && s.blocks[last].text.trim() == reason {
+            s.blocks.truncate(last)
         }
+    }
+    s.blocks.push(Block { kind: .Tool, call: .Some(call.clone()) })
+}
+
+fn end_call(mut s: AppState, output: str, status: gambit.agent.ToolStatus) {
+    if s.blocks.is_empty() {
+        return
+    }
+    let last = s.blocks.len() - 1
+    if s.blocks[last].call is .Some(call) {
+        s.blocks[last].call = .Some(Call { output: output.clone(), status: .Some(status), ..call.clone() })
+    }
+}
+
+/// The answer shows when it ended, unless thinking came before it.
+fn stamp_answer(mut s: AppState) {
+    let count = s.blocks.len()
+    if count == 0 || s.blocks[count - 1].kind != BlockKind.Assistant {
+        return
+    }
+    if count == 1 || s.blocks[count - 2].kind != BlockKind.Reasoning {
+        s.blocks[count - 1].time = s.time.clone()
+    }
+}
+
+/// Applies one message from the worker.
+pub fn apply_msg(mut s: AppState, move msg: Msg) {
+    match msg {
+        .TextDelta(text) => stream(mut s, .Assistant, text),
+        .ReasoningDelta(text) => stream(mut s, .Reasoning, text),
+        .ToolStart(call) => start_call(mut s, call),
+        .ToolEnd { output, status } => end_call(mut s, output, status),
+        .TurnDone { context, cost, error, interrupted } => {
+            settle(mut s)
+            s.busy = false
+            s.stopping = false
+            s.question = .None
+            s.context = std.num.max(context, s.overhead)
+            s.cost += cost
+            if interrupted {
+                notice(mut s, "Interrupted. Tell Gambit what to do instead.")
+            } else if error is .Some(message) {
+                fault(mut s, message)
+            } else {
+                stamp_answer(mut s)
+            }
+        }
+        .Ask(question) => s.question = .Some(question.clone()),
+        .Models(models) => {
+            s.models = models.clone()
+            if s.picker == .Some(PickerKind.Model) {
+                s.picker_loading = false
+                s.picker_items = model_choices(s)
+            }
+        }
+        .NoModels(reason) => {
+            // Only of interest to someone who is choosing one.
+            if s.picker == .Some(PickerKind.Model) {
+                s.picker_loading = false
+                s.picker_error = "Failed to load models: ${reason}"
+            }
+        }
+        .Sessions(items) => {
+            if s.picker == .Some(PickerKind.Session) {
+                s.picker_loading = false
+                s.picker_items = items.clone()
+            }
+        }
+        .Opened { id, blocks } => {
+            s.session = id.clone()
+            s.blocks = blocks.clone()
+            s.laid = []
+            s.context = s.overhead
+            s.cost = 0.0
+            s.follow = true
+        }
+        .Branch(name) => s.branch = name.clone(),
+        .Note(text) => notice(mut s, text),
+        .Fault(text) => fault(mut s, text),
+    }
+}
+
+/// A saved conversation as it is shown.
+pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for record in records {
+        if record.hidden ?? false {
+            continue
+        }
+        let data = record.metadata ?? gambit.session.Metadata {}
+        let thinking = (data.reasoningText ?? "").trim().clone()
+        if !thinking.is_empty() {
+            out.push(Block { kind: .Reasoning, text: thinking })
+        }
+        if record.role == "tool" {
+            let status: gambit.agent.ToolStatus = match data.toolStatus ?? "completed" {
+                "failed" => .Failed,
+                "cancelled" => .Cancelled,
+                _ => .Completed,
+            }
+            // Shown with the call instead.
+            if data.toolPreamble is .Some(reason) && !out.is_empty() {
+                let last = out.len() - 1
+                if out[last].kind == BlockKind.Assistant && out[last].text.trim() == reason {
+                    out.truncate(last)
+                }
+            }
+            out.push(Block { kind: .Tool, call: .Some(Call {
+                name: (data.toolName ?? "tool").clone(),
+                arguments: gambit.session.arguments_text(data),
+                preamble: data.toolPreamble.clone(),
+                output: gambit.session.replayed_result(data),
+                status: .Some(status),
+            }) })
+            continue
+        }
+        let text = gambit.session.spoken_text(record)
+        if text.trim().is_empty() {
+            continue
+        }
+        let kind: BlockKind = match record.role {
+            "user" => .User,
+            "assistant" => .Assistant,
+            _ => .Notice,
+        }
+        out.push(Block { kind, text })
     }
     out
-}
-
-/// Applies a chosen model: updates the state, closes the picker and notes it.
-pub fn apply_model_choice(mut s: AppState, move model: str) {
-    let chosen = model.trim().clone()
-    s.model = chosen.clone()
-    s.picker_open = false
-    s.picker_loading = false
-    notice(mut s, "model set to ${chosen}")
-}
-
-/// Marks a failed model list request and keeps the presets visible.
-pub fn picker_failed(mut s: AppState) {
-    s.picker_loading = false
-    notice(mut s, "could not list models from the provider; showing presets")
-}
-
-fn push_block(mut s: AppState, move block: Block) -> u64 {
-    let idx = s.blocks.len()
-    s.blocks.push(move block)
-    idx
-}
-
-fn close_open(mut s: AppState) {
-    let i: u64 = 0
-    while i < s.blocks.len() {
-        if s.blocks[i].streaming {
-            s.blocks[i].streaming = false
-        }
-        i += 1
-    }
-    s.open_text = Option.None
-    s.open_reasoning = Option.None
-    s.open_tool = Option.None
-}
-
-fn notice(mut s: AppState, move text: str) {
-    let _ = push_block(mut s, Block { kind: .Notice, label: "Gambit", text, detail: "", streaming: false })
-}
-
-/// First line of a tool result, clipped for the one-line tool detail.
-pub fn summarize_tool_output(output: str) -> str {
-    let text = output.trim()
-    if text.is_empty() {
-        return "done"
-    }
-    let lines = text.split("\n")
-    let first = lines[0].clone()
-    let trimmed = first.trim().clone()
-    if trimmed.is_empty() {
-        "done"
-    } else if trimmed.len() > 120u64 {
-        let cut = trimmed.floor_char_boundary(120u64)
-        "${trimmed[0..cut]}..."
-    } else {
-        trimmed
-    }
-}
-
-/// Applies one worker or UI message to the state.
-pub fn apply_msg(mut s: AppState, move msg: Msg) {
-    match move msg {
-        Msg.TextDelta { text } => {
-            if text.is_empty() {
-                return
-            }
-            let idx: u64 = match s.open_text {
-                .Some(i) => i,
-                .None => {
-                    if s.open_reasoning.is_some() || s.open_tool.is_some() {
-                        close_open(mut s)
-                    }
-                    let i = push_block(mut s, Block {
-                        kind: .Assistant,
-                        label: "Gambit",
-                        text: "",
-                        detail: "",
-                        streaming: true,
-                    })
-                    s.open_text = Option.Some(i)
-                    i
-                }
-            }
-            s.blocks[idx].text.push(text)
-        }
-        Msg.ReasoningDelta { text } => {
-            if text.is_empty() {
-                return
-            }
-            let idx: u64 = match s.open_reasoning {
-                .Some(i) => i,
-                .None => {
-                    if s.open_text.is_some() || s.open_tool.is_some() {
-                        close_open(mut s)
-                    }
-                    let i = push_block(mut s, Block {
-                        kind: .Reasoning,
-                        label: "Thinking",
-                        text: "",
-                        detail: "",
-                        streaming: true,
-                    })
-                    s.open_reasoning = Option.Some(i)
-                    i
-                }
-            }
-            s.blocks[idx].text.push(text)
-        }
-        Msg.ToolStart { name, preamble } => {
-            close_open(mut s)
-            let detail = match preamble {
-                .Some(p) => p,
-                .None => ""
-            }
-            let i = push_block(mut s, Block {
-                kind: .Tool,
-                label: name,
-                text: "",
-                detail,
-                streaming: true,
-            })
-            s.open_tool = Option.Some(i)
-        }
-        Msg.ToolEnd { name, output } => {
-            let _ = name
-            let summary = summarize_tool_output(output)
-            match s.open_tool {
-                .Some(i) => {
-                    s.blocks[i].text = summary
-                    s.blocks[i].streaming = false
-                }
-                .None => {
-                    let _ = push_block(mut s, Block {
-                        kind: .Tool,
-                        label: "tool",
-                        text: summary,
-                        detail: "",
-                        streaming: false,
-                    })
-                }
-            }
-            s.open_tool = Option.None
-        }
-        Msg.ModelsList { ids } => {
-            if s.picker_open {
-                s.picker_loading = false
-                let merged: Vec<str> = []
-                if s.picker_items.len() > 0u64 {
-                    merged.push(s.picker_items[0u64].clone())
-                }
-                for id in ids {
-                    if !list_contains(merged, id) {
-                        merged.push(id.clone())
-                    }
-                }
-                if merged.len() > 0u64 {
-                    s.picker_items = merged
-                }
-                s.picker_index = 0u64
-            }
-        }
-        Msg.TurnDone { text, messages, tokens, cost, steps, error } => {
-            let _ = text
-            let _ = steps
-            close_open(mut s)
-            s.busy = false
-            s.history = messages
-            s.tokens += tokens
-            s.cost += cost
-            s.turns += 1u64
-            match error {
-                .Some(message) => {
-                    let _ = push_block(mut s, Block {
-                        kind: .Failure,
-                        label: "Error",
-                        text: message,
-                        detail: "",
-                        streaming: false,
-                    })
-                }
-                .None => ()
-            }
-        }
-    }
-}
-
-/// Handles a key that no widget claimed: PageUp/PageDown scroll the transcript,
-/// everything else goes to the input box.
-pub fn handle_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
-    if s.picker_open {
-        return handle_picker_key(mut s, ev)
-    }
-    if ev.code == terminal.KEY_PAGE_UP {
-        s.follow = false
-        let page = if s.viewport > 0u64 { s.viewport } else { 1u64 }
-        let cur = s.scroll.to_u64()
-        s.scroll = (if cur > page { cur - page } else { 0u64 }).to_u32()
-        return .Scroll
-    }
-    if ev.code == terminal.KEY_PAGE_DOWN {
-        let page = if s.viewport > 0u64 { s.viewport } else { 1u64 }
-        let cur = s.scroll.to_u64() + page
-        let max_scroll = if s.total_lines > s.viewport { s.total_lines - s.viewport } else { 0u64 }
-        let next = if cur > max_scroll { max_scroll } else { cur }
-        s.scroll = next.to_u32()
-        s.follow = next >= max_scroll
-        return .Scroll
-    }
-    let text = s.input.text().clone()
-    if menu_open(text) {
-        let items = menu_items(text)
-        if items.len() > 0u64 {
-            let len = items.len()
-            if ev.code == terminal.KEY_UP {
-                s.menu_index = if s.menu_index % len > 0u64 { (s.menu_index % len) - 1u64 } else { len - 1u64 }
-                return .Redraw
-            }
-            if ev.code == terminal.KEY_DOWN {
-                s.menu_index = (s.menu_index % len + 1u64) % len
-                return .Redraw
-            }
-            if ev.code == terminal.KEY_TAB {
-                let name = items[s.menu_index % len].name.clone()
-                s.input.set_text(name)
-                return .Redraw
-            }
-            if ev.code == terminal.KEY_ENTER {
-                let name = items[s.menu_index % len].name.clone()
-                s.input.set_text(name)
-                return .Submit
-            }
-        }
-    }
-    if ev.code == terminal.KEY_UP && s.input_history.len() > 0u64 {
-        let len = s.input_history.len()
-        match s.history_pos {
-            .None => {
-                s.history_draft = s.input.text().clone()
-                s.history_pos = Option.Some(len - 1u64)
-                s.input.set_text(s.input_history[len - 1u64].clone())
-            }
-            .Some(pos) => {
-                if pos > 0u64 {
-                    s.history_pos = Option.Some(pos - 1u64)
-                    s.input.set_text(s.input_history[pos - 1u64].clone())
-                }
-            }
-        }
-        return .Redraw
-    }
-    if ev.code == terminal.KEY_DOWN {
-        match s.history_pos {
-            .Some(pos) => {
-                let len = s.input_history.len()
-                if pos + 1u64 < len {
-                    s.history_pos = Option.Some(pos + 1u64)
-                    s.input.set_text(s.input_history[pos + 1u64].clone())
-                } else {
-                    s.history_pos = Option.None
-                    s.input.set_text(s.history_draft.clone())
-                }
-                return .Redraw
-            }
-            .None => ()
-        }
-    }
-    match s.input.handle_key(ev) {
-        tui.InputAction.Changed => {
-            s.menu_index = 0u64
-            s.history_pos = Option.None
-            .Redraw
-        }
-        tui.InputAction.Submit => .Submit,
-        tui.InputAction.Cancel => {
-            s.input.clear()
-            s.menu_index = 0u64
-            s.history_pos = Option.None
-            .Redraw
-        }
-        tui.InputAction.None => .Ignore,
-    }
-}
-
-/// Keys while the model picker overlay is open.
-fn handle_picker_key(mut s: AppState, ev: tui.KeyEvent) -> KeyOutcome {
-    if ev.code == terminal.KEY_ESCAPE {
-        s.picker_open = false
-        s.picker_loading = false
-        return .Redraw
-    }
-    let items = picker_filtered(s)
-    if items.len() > 0u64 {
-        let len = items.len()
-        if ev.code == terminal.KEY_UP {
-            s.picker_index = if s.picker_index % len > 0u64 { (s.picker_index % len) - 1u64 } else { len - 1u64 }
-            return .Redraw
-        }
-        if ev.code == terminal.KEY_DOWN {
-            s.picker_index = (s.picker_index % len + 1u64) % len
-            return .Redraw
-        }
-        if ev.code == terminal.KEY_ENTER {
-            return .PickModel
-        }
-    }
-    match s.picker_query.handle_key(ev) {
-        tui.InputAction.Changed => {
-            s.picker_index = 0u64
-            .Redraw
-        }
-        tui.InputAction.Cancel => {
-            s.picker_open = false
-            s.picker_loading = false
-            .Redraw
-        }
-        tui.InputAction.None => .Ignore,
-        tui.InputAction.Submit => .Ignore,
-    }
-}
-
-/// First whitespace-separated word of `text`.
-fn first_word(text: str) -> str {
-    let parts = text.trim().split(" ")
-    parts[0].clone()
-}
-
-/// Runs a slash command against the state.
-pub fn handle_slash(mut s: AppState, command: str) -> SubmitResult {
-    let name = first_word(command)
-    if name == "/quit" || name == "/exit" {
-        return SubmitResult.Quit
-    }
-    if name == "/clear" {
-        s.blocks.clear()
-        s.history.clear()
-        s.busy = false
-        s.tokens = 0u64
-        s.cost = 0.0
-        s.turns = 0u64
-        s.open_text = Option.None
-        s.open_reasoning = Option.None
-        s.open_tool = Option.None
-        s.scroll = 0u32
-        s.follow = true
-        notice(mut s, "Cleared.")
-        return SubmitResult.Handled
-    }
-    if name == "/help" {
-        notice(mut s, HELP_TEXT.clone())
-        return SubmitResult.Handled
-    }
-    if name == "/model" {
-        let args = command.trim()[name.len()..].trim().clone()
-        if args.is_empty() {
-            open_picker(mut s)
-        } else {
-            apply_model_choice(mut s, args)
-        }
-        return SubmitResult.Handled
-    }
-    notice(mut s, "unknown command ${name}. Try /help.")
-    SubmitResult.Handled
-}
-
-/// Turns the current input into a transcript block and a request for the
-/// worker, or handles it as a slash command.
-pub fn prepare_submit(mut s: AppState) -> SubmitResult {
-    let text = s.input.text().trim().clone()
-    if text.is_empty() {
-        return SubmitResult.Nothing
-    }
-    if text.starts_with("/") {
-        s.input.clear()
-        s.menu_index = 0u64
-        return handle_slash(mut s, text)
-    }
-    if s.busy {
-        notice(mut s, "A turn is already running; wait for it to finish.")
-        return SubmitResult.Handled
-    }
-    s.input.clear()
-    s.menu_index = 0u64
-    close_open(mut s)
-    let _ = push_block(mut s, Block {
-        kind: .User,
-        label: "You",
-        text: text.clone(),
-        detail: "",
-        streaming: false,
-    })
-    s.busy = true
-    s.open_text = Option.None
-    s.follow = true
-    let repeat = s.input_history.len() > 0u64 && s.input_history[s.input_history.len() - 1u64] == text
-    if !repeat {
-        s.input_history.push(text.clone())
-    }
-    s.history_pos = Option.None
-    s.history_draft = ""
-    let request = TurnRequest { prompt: text, seed: s.history.clone(), model: s.model.clone() }
-    SubmitResult.Send { request }
-}
-
-/// Marks the turn failed when the agent worker could not accept a request.
-pub fn worker_lost(mut s: AppState) {
-    s.busy = false
-    let _ = push_block(mut s, Block {
-        kind: .Failure,
-        label: "Error",
-        text: "The agent worker stopped; restart gambit.",
-        detail: "",
-        streaming: false,
-    })
 }

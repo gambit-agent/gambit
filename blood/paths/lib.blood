@@ -1,0 +1,128 @@
+/// Paths as the host writes them.
+///
+/// `std.path`'s short names follow POSIX rules on every host, so `C:\src` would count as relative.
+/// Everything here takes the host's rules, and has an `_in` form that takes a flavor so both kinds
+/// can be tested anywhere.
+namespace gambit.paths
+
+const GIT_BASH: str = "usr/bin/bash.exe"
+
+/// `path` with `/` between its parts, the form shown to the model and matched by globs.
+pub fn to_slash_in(flavor: std.path.PathFlavor, path: str) -> str {
+    match flavor {
+        .Windows => path.replace("\\", "/"),
+        .Posix => path.clone(),
+    }
+}
+
+pub fn to_slash(path: str) -> str { to_slash_in(std.path.host_flavor(), path) }
+
+pub fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// `path` as seen from the folder `base`, without `.` and `..` parts.
+pub fn resolve_in(flavor: std.path.PathFlavor, base: str, path: str) -> str {
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, path))
+}
+
+pub fn resolve(base: str, path: str) -> str { resolve_in(std.path.host_flavor(), base, path) }
+
+pub fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+
+/// Whether `path` is the folder `dir` or inside it. Compares text only: resolve links first when
+/// the answer protects something.
+pub fn contains_in(flavor: std.path.PathFlavor, dir: str, path: str) -> bool {
+    same_in(flavor, dir, path) || std.path.is_under_in(flavor, std.path.normalize_in(flavor, path), std.path.normalize_in(flavor, dir))
+}
+
+pub fn contains(dir: str, path: str) -> bool { contains_in(std.path.host_flavor(), dir, path) }
+
+/// Whether two paths name the same place. Windows ignores case.
+pub fn same_in(flavor: std.path.PathFlavor, left: str, right: str) -> bool {
+    let a = to_slash_in(flavor, std.path.normalize_in(flavor, left))
+    let b = to_slash_in(flavor, std.path.normalize_in(flavor, right))
+    match flavor {
+        .Windows => std.text.lower(a) == std.text.lower(b),
+        .Posix => a == b,
+    }
+}
+
+pub fn same(left: str, right: str) -> bool { same_in(std.path.host_flavor(), left, right) }
+
+/// How `path` is shown: from `root` when it is inside it, otherwise in full. Always with `/`.
+pub fn display_in(flavor: std.path.PathFlavor, root: str, path: str) -> str {
+    let full = resolve_in(flavor, root, path)
+    if same_in(flavor, root, full) {
+        return "."
+    }
+    let shown = to_slash_in(flavor, full)
+    if contains_in(flavor, root, full) {
+        // Cut by length: `relative_in` would treat `Work` and `work` as different on Windows.
+        let base = to_slash_in(flavor, std.path.normalize_in(flavor, root))
+        let from = if base.ends_with("/") { base.len() } else { base.len() + 1 }
+        return shown[from..].clone()
+    }
+    shown
+}
+
+pub fn display(root: str, path: str) -> str { display_in(std.path.host_flavor(), root, path) }
+
+/// The folder the program runs in. `PWD` is not used: Windows shells do not set it.
+pub fn working_dir() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+}
+
+/// The user's home folder, or `.None` when the environment names none.
+pub fn home_dir_in(flavor: std.path.PathFlavor) -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME")
+    match flavor {
+        .Windows => match std.sys.Env.var_non_empty("USERPROFILE") {
+            .Some(profile) => .Some(profile),
+            .None => home,
+        },
+        .Posix => home,
+    }
+}
+
+pub fn home_dir() -> Option<str> needs { std.sys.Env } { home_dir_in(std.path.host_flavor()) }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The top folder of the repository `start` is in, or `start` itself outside one.
+pub fn project_root(start: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let origin = std.path.normalize_in(flavor, start)
+    let current = origin.clone()
+    loop {
+        if exists(join(current, ".git")) {
+            return current
+        }
+        let up = std.path.parent_in(flavor, current) ?? current.clone()
+        if up == current || up.is_empty() {
+            return origin
+        }
+        current = up
+    }
+}
+
+/// The `bash` to run commands with. On Windows, a plain `bash` is usually the WSL launcher in
+/// System32, which sees another file system, so prefer the one that comes with Git.
+pub fn bash_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) {
+        return "bash"
+    }
+    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        if dir.is_empty() || !exists(join(dir, "git.exe")) {
+            continue
+        }
+        // `Git/cmd/git.exe` and `Git/bin/git.exe` are one folder down, `Git/mingw64/bin` is two.
+        for up in ["..", "../.."] {
+            let candidate = resolve(join(dir, up), GIT_BASH)
+            if exists(candidate) {
+                return candidate
+            }
+        }
+    }
+    "bash"
+}

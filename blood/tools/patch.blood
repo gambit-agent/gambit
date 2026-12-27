@@ -1,415 +1,233 @@
-/// Unified diff parsing and application for the `patchFile` tool.
+/// Reading and applying the unified diffs a model writes.
 ///
-/// Mirrors `src/lib/diff.ts`: splits multi-file patches (with or without
-/// `diff --git` headers), tolerates trailing-whitespace mismatches, searches
-/// +/-15 lines around each hunk's expected start, and rejects unexpected
-/// `---`/`+++` targets. `patch_file_tool` stages every change in memory first
-/// and rolls back if a write fails.
+/// `diff.apply_unified` is not used here because it trusts each hunk's line counts, which models
+/// often get wrong, and would treat the lines past the count as text outside the patch. This
+/// reader takes every line up to the next header, looks for a hunk up to 15 lines from where it
+/// says it is, and ignores differences in trailing spaces.
 namespace gambit.tools
 
-/// A patch that could not be parsed or applied; `message` is what the model sees.
-@derive(std.Eq, std.Show)
-pub struct PatchError {
-    pub message: str,
-}
+/// How far from its stated line a hunk may be.
+const MAX_SHIFT: u64 = 15
 
-/// One file section of a unified diff, normalized to its wire paths.
+/// One file section of a unified diff. A path is `.None` for `/dev/null`.
 @derive(std.Eq, std.Show)
 pub struct FilePatch {
-    pub patch_text: str,
-    pub raw_old: Option<str>,
-    pub raw_new: Option<str>,
+    pub text: str,
     pub old_path: Option<str>,
     pub new_path: Option<str>,
 }
 
-/// One line of a hunk: `0` context, `1` delete, `2` add.
 @derive(std.Eq, std.Show)
-pub struct HunkOp {
-    pub kind: u8,
-    pub payload: str,
+pub enum HunkLine {
+    Keep(str),
+    Delete(str),
+    Add(str),
 }
 
 /// One hunk with its 0-based expected start line in the source file.
 @derive(std.Eq, std.Show)
 pub struct Hunk {
-    pub expected_start: u64,
-    pub ops: Vec<HunkOp>,
+    pub start: u64,
+    pub lines: Vec<HunkLine>,
 }
 
-/// A file change computed in memory before anything is written.
-/// `content` of `.None` marks a file that ends up deleted.
-pub struct StagedChange {
-    pub path: str,
-    pub display: str,
-    pub content: Option<str>,
+fn is_file_header(line: str) -> bool {
+    line.starts_with("--- ") || line.starts_with("+++ ")
 }
-
-const OP_CONTEXT: u8 = 0
-const OP_DELETE: u8 = 1
-const OP_ADD: u8 = 2
 
 fn is_patch_marker(line: str) -> bool {
-    let t = line.trim()
-    t == "*** Begin Patch" || t == "*** End Patch"
+    let text = line.trim()
+    text == "*** Begin Patch" || text == "*** End Patch"
 }
 
-fn is_diff_header_or_hunk(line: str) -> bool {
-    line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ")
-}
-
-/// Drop leftover apply_patch markers before the first header/hunk and after the last hunk.
-pub fn without_patch_markers(move lines: Vec<str>) -> Vec<str> {
-    let first: i64 = -1
-    let i: u64 = 0
-    while i < lines.len() {
-        if is_diff_header_or_hunk(lines[i]) {
-            first = i.to_i64()
-            break
-        }
-        i += 1
-    }
-    if first < 0 {
-        return lines
-    }
-    let drop = Vec.filled<bool>(lines.len(), false)
-    let j: u64 = 0
-    let first_u = first.to_u64()
-    while j < first_u {
-        if is_patch_marker(lines[j]) {
-            drop[j] = true
-        }
-        j += 1
-    }
-    let k: i64 = lines.len().to_i64() - 1i64
-    while k >= 0i64 {
-        let idx = k.to_u64()
-        if lines[idx].trim().is_empty() {
-            k -= 1i64
-            continue
-        }
-        if is_patch_marker(lines[idx]) {
-            drop[idx] = true
-            k -= 1i64
-            continue
-        }
-        break
+/// The lines of a patch, without `\r` and without apply_patch markers around it.
+fn patch_lines(patch: str) -> Vec<str> {
+    let lines = patch.replace("\r", "").split("\n")
+    let last = lines.len()
+    while last > 0 && (lines[last - 1].trim().is_empty() || is_patch_marker(lines[last - 1])) {
+        last -= 1
     }
     let out: Vec<str> = []
-    let n: u64 = 0
-    while n < lines.len() {
-        if !drop[n] {
-            out.push(lines[n].clone())
+    let started = false
+    for i in 0..last {
+        started = started || lines[i].starts_with("diff --git ") || is_file_header(lines[i]) || lines[i].starts_with("@@ ")
+        if started || !is_patch_marker(lines[i]) {
+            out.push(lines[i].clone())
         }
-        n += 1
     }
     out
 }
 
-/// Normalizes a `---`/`+++` path: forward slashes, no leading `./`, no `a/` or `b/` prefix.
-pub fn normalize_patch_path(raw: Option<str>) -> Option<str> {
-    let value = match raw {
-        .Some(v) => v,
-        .None => return Option.None
-    }
-    let slashes = value.replace("\\", "/")
-    let trimmed = slashes.trim_end().trim_start().clone()
-    let stripped = if trimmed.starts_with("./") { trimmed[2..].clone() } else { trimmed }
-    if stripped.is_empty() || stripped == "/dev/null" {
-        return Option.None
-    }
-    if stripped.starts_with("a/") || stripped.starts_with("b/") {
-        return Option.Some(stripped[2..].clone())
-    }
-    Option.Some(stripped)
-}
-
-/// The path a `--- ` or `+++ ` header names, before any tab-separated timestamp.
-fn header_path(line: str) -> str {
+/// The path of a `--- ` or `+++ ` header without `a/`, `b/`, `./` or a timestamp.
+fn header_path(line: str) -> Option<str> {
     let rest = line[4..].clone()
-    let raw = try {
-        rest[0..rest.find("\t")?].clone()
-    } catch {
-        std.NotFound { .. } => rest.clone()
-    }
-    raw.trim_end().trim_start().clone()
+    let path = rest.split("\t")[0].trim().replace("\\", "/")
+    let bare = if path.starts_with("./") || path.starts_with("a/") || path.starts_with("b/") { path[2..].clone() } else { path }
+    if bare.is_empty() || bare == "/dev/null" { .None } else { .Some(bare) }
 }
 
-/// Splits a patch into one `FilePatch` per file (or one bare-hunk patch).
-pub fn split_unified_diff(patch: str) -> Vec<FilePatch> {
-    let raw_lines = patch.replace("\r", "")
-    let lines = without_patch_markers(raw_lines.split("\n"))
-    let patches: Vec<FilePatch> = []
-    let buffer: Vec<str> = []
-    let raw_old: Option<str> = Option.None
-    let raw_new: Option<str> = Option.None
-    let recording = false
-    let i: u64 = 0
-    while i < lines.len() {
+/// Splits a patch into one section per file. A patch with hunks only has none.
+pub fn split_patch(patch: str) -> Vec<FilePatch> {
+    let sections: Vec<Vec<str>> = []
+    let has_header = false
+    let lines = patch_lines(patch)
+    for i in 0..lines.len() {
         let line = lines[i].clone()
-        if line.starts_with("diff --git ") {
-            if recording {
-                let old_path = normalize_patch_path(raw_old)
-                let new_path = normalize_patch_path(raw_new)
-                let taken_old = std.mem.take(mut raw_old)
-                let taken_new = std.mem.take(mut raw_new)
-                let text = std.text.join(buffer, "\n")
-                buffer.clear()
-                patches.push(FilePatch {
-                    patch_text: text,
-                    raw_old: taken_old,
-                    raw_new: taken_new,
-                    old_path,
-                    new_path,
-                })
-                recording = false
-            }
-            buffer.push(line.clone())
-            recording = true
-            i += 1
-            continue
+        // A file starts at `diff --git`, or at a second `---` with its `+++`. A lone `--- x` is a
+        // deleted line that reads `-- x`.
+        let is_header = line.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ")
+        let is_next = line.starts_with("diff --git ") || (is_header && has_header)
+        if is_next || sections.is_empty() {
+            sections.push([])
+            has_header = false
         }
-        if !recording {
-            if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ") {
-                buffer.push(line.clone())
-                recording = true
-            } else {
-                i += 1
-                continue
-            }
-        } else {
-            buffer.push(line.clone())
-        }
-        if line.starts_with("--- ") {
-            raw_old = Option.Some(header_path(line))
-        } else if line.starts_with("+++ ") {
-            raw_new = Option.Some(header_path(line))
-        }
-        i += 1
-    }
-    if recording {
-        let old_path = normalize_patch_path(raw_old)
-        let new_path = normalize_patch_path(raw_new)
-        let text = std.text.join(buffer, "\n")
-        patches.push(FilePatch {
-            patch_text: text,
-            raw_old,
-            raw_new,
-            old_path,
-            new_path,
-        })
+        has_header = has_header || line.starts_with("+++ ")
+        sections[sections.len() - 1].push(line)
     }
     let out: Vec<FilePatch> = []
-    for p in patches {
-        if p.raw_old.is_some() || p.raw_new.is_some() {
-            out.push(FilePatch {
-                patch_text: p.patch_text.clone(),
-                raw_old: p.raw_old.clone(),
-                raw_new: p.raw_new.clone(),
-                old_path: p.old_path.clone(),
-                new_path: p.new_path.clone(),
-            })
+    for lines in sections {
+        let old_path: Option<str> = .None
+        let new_path: Option<str> = .None
+        let named = false
+        let in_hunk = false
+        for line in lines {
+            in_hunk = in_hunk || line.starts_with("@@ ")
+            if in_hunk || !is_file_header(line) {
+                continue
+            }
+            named = true
+            if line.starts_with("--- ") { old_path = header_path(line) } else { new_path = header_path(line) }
+        }
+        if named {
+            out.push(FilePatch { text: std.text.join(lines, "\n"), old_path, new_path })
         }
     }
     out
 }
 
-/// Reads the 1-based old-file start line from an `@@ -N[,M] +... @@` header.
-fn parse_hunk_start(line: str) -> Option<u64> {
-    if !line.starts_with("@@ -") {
-        return Option.None
-    }
-    let rest = line[4..].clone()
-    let digits = rest
-    let value: u64 = 0
-    let count: u64 = 0
-    for c in digits.chars() {
-        if c >= 48u32 && c <= 57u32 {
-            value = value * 10u64 + (c - 48u32).to_u64()
-            count += 1
-        } else {
-            break
+/// The 1-based old start line of an `@@ -N[,M] +... @@` header.
+fn hunk_start(line: str) -> u64 fails { ToolError } {
+    let digits: str = ""
+    if line.starts_with("@@ -") {
+        for c in line[4..].chars() {
+            if c < '0' || c > '9' {
+                break
+            }
+            digits.push_u64((c - '0').to_u64())
         }
     }
-    if count == 0u64 {
-        Option.None
-    } else {
-        Option.Some(value)
+    std.num.parse_u64(digits) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ToolError { message: "Invalid hunk header: ${line}" }
     }
 }
 
-fn parse_hunks(lines: Vec<str>) -> Vec<Hunk> fails { PatchError } {
+fn parse_hunks(patch: str) -> Vec<Hunk> fails { ToolError } {
     let hunks: Vec<Hunk> = []
-    let current: Vec<HunkOp> = []
-    let has_current = false
-    let expected_start: u64 = 0
-    let i: u64 = 0
-    while i < lines.len() {
-        let line = lines[i].clone()
-        i += 1
-        if line.is_empty() {
-            continue
-        }
-        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
-            continue
-        }
+    for line in patch_lines(patch) {
         if line.starts_with("@@ ") {
-            if has_current {
-                hunks.push(Hunk { expected_start, ops: std.mem.take(mut current) })
-                current.clear()
-            }
-            let start = match parse_hunk_start(line) {
-                .Some(s) => s,
-                .None => fail PatchError { message: "Invalid hunk header: ${line}" }
-            }
-            expected_start = if start > 0u64 { start - 1u64 } else { 0u64 }
-            has_current = true
-        } else if has_current {
-            if line.starts_with("\\ No newline") {
-                continue
-            }
-            let marker = line.byte(0)
-            let payload = line[1..].clone()
-            if marker == 32u8 {
-                current.push(HunkOp { kind: OP_CONTEXT, payload })
-            } else if marker == 45u8 {
-                current.push(HunkOp { kind: OP_DELETE, payload })
-            } else if marker == 43u8 {
-                current.push(HunkOp { kind: OP_ADD, payload })
-            } else {
-                fail PatchError { message: "Unsupported patch line: ${line}" }
-            }
+            let start = hunk_start(line)?
+            hunks.push(Hunk { start: if start > 0 { start - 1 } else { 0 }, lines: [] })
+            continue
         }
-    }
-    if has_current {
-        hunks.push(Hunk { expected_start, ops: current })
+        // Before the first hunk stand headers, and an empty line is one a model dropped a space from.
+        if hunks.is_empty() || line.is_empty() || line.starts_with("\\ No newline") {
+            continue
+        }
+        let rest = line[line.floor_char_boundary(1)..].clone()
+        let parsed: HunkLine = match line.byte(0) {
+            ' ' => .Keep(rest),
+            '-' => .Delete(rest),
+            '+' => .Add(rest),
+            _ => fail ToolError { message: "Unsupported patch line: ${line}" },
+        }
+        hunks[hunks.len() - 1].lines.push(parsed)
     }
     hunks
 }
 
-fn lines_match(expected: str, actual: str) -> bool {
-    expected == actual || expected.trim_end() == actual.trim_end()
-}
-
-fn hunk_signature(hunk: Hunk) -> Vec<str> {
-    let sig: Vec<str> = []
-    for op in hunk.ops {
-        if op.kind == OP_CONTEXT || op.kind == OP_DELETE {
-            sig.push(op.payload.clone())
+/// The lines a hunk expects to find.
+fn expected_lines(hunk: Hunk) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in hunk.lines {
+        match line {
+            .Keep(text) => out.push(text.clone()),
+            .Delete(text) => out.push(text.clone()),
+            .Add(_) => (),
         }
     }
-    sig
+    out
 }
 
-/// Finds where a hunk's context/deletion lines match, searching 0, +1..+15, -1..-15.
-/// Returns -1 when nothing matches.
-fn find_hunk_offset(source: Vec<str>, start: u64, sig: Vec<str>) -> i64 {
-    if sig.is_empty() {
-        return std.num.min(start, source.len()).to_i64()
+fn stands_at(source: Vec<str>, at: u64, expected: Vec<str>) -> bool {
+    if at + expected.len() > source.len() {
+        return false
     }
-    let source_len = source.len().to_i64()
-    let sig_len = sig.len().to_i64()
-    let d: i64 = 0i64
-    loop {
-        if d > 15i64 {
-            return -1i64
-        }
-        let forward = start.to_i64() + d
-        if forward >= 0i64 && forward < source_len && forward + sig_len <= source_len {
-            if hunk_matches(source, forward.to_u64(), sig) {
-                return forward
-            }
-        }
-        if d > 0i64 {
-            let back = start.to_i64() - d
-            if back >= 0i64 && back < source_len && back + sig_len <= source_len {
-                if hunk_matches(source, back.to_u64(), sig) {
-                    return back
-                }
-            }
-        }
-        d += 1i64
-    }
-    -1i64
-}
-
-fn hunk_matches(source: Vec<str>, at: u64, sig: Vec<str>) -> bool {
-    let s: u64 = 0
-    while s < sig.len() {
-        if !lines_match(sig[s], source[at + s]) {
+    for i in 0..expected.len() {
+        if source[at + i].trim_end() != expected[i].trim_end() {
             return false
         }
-        s += 1
     }
     true
 }
 
-fn signature_label(sig: Vec<str>) -> str {
-    let head: Vec<str> = []
-    let n = std.num.min(sig.len(), 3u64)
-    let i: u64 = 0
-    while i < n {
-        head.push("\"${sig[i]}\"")
-        i += 1
+/// Where a hunk belongs: its stated line, or the nearest place its text stands.
+fn find_hunk(source: Vec<str>, start: u64, expected: Vec<str>) -> Option<u64> {
+    if expected.is_empty() {
+        return .Some(std.num.min(start, source.len()))
     }
-    "[${std.text.join(head, ",")}]"
+    for shift in 0..=MAX_SHIFT {
+        if stands_at(source, start + shift, expected) {
+            return .Some(start + shift)
+        }
+        if shift <= start && stands_at(source, start - shift, expected) {
+            return .Some(start - shift)
+        }
+    }
+    .None
 }
 
-fn split_base_lines(base: str) -> Vec<str> {
-    if base.is_empty() {
-        return []
-    }
-    let normalized = base.replace("\r", "")
-    normalized.split("\n")
-}
-
-/// Applies a unified diff to `base` and returns the new file text.
-/// Supports multi-hunk patches and tolerates trailing-whitespace mismatches.
-pub fn apply_unified_diff(base: str, diff: str) -> str fails { PatchError } {
-    let source_lines = split_base_lines(base)
-    let normalized = diff.replace("\r", "")
-    let patch_lines = without_patch_markers(normalized.split("\n"))
-    let hunks = parse_hunks(patch_lines)?
-    let output: Vec<str> = []
-    let source_index: u64 = 0
-    let h: u64 = 0
-    while h < hunks.len() {
-        let expected_start = hunks[h].expected_start
-        let ops = hunks[h].ops.clone()
-        let sig = hunk_signature(Hunk { expected_start, ops: ops.clone() })
-        let found = find_hunk_offset(source_lines, expected_start, sig)
-        if found < 0i64 {
-            fail PatchError {
-                message: "Context mismatch while applying patch near line ${std.text.show(expected_start + 1u64)}. Tried offsets -15 to +15 around expected position. Context signature starts with: ${signature_label(sig)}",
+/// Applies a patch for one file to `base`. Untouched lines stay byte for byte, and added ones get
+/// the line ending the file uses.
+pub fn patch_text(base: str, patch: str) -> str fails { ToolError } {
+    let source: Vec<str> = if base.is_empty() { [] } else { base.split("\n") }
+    let ending = if base.contains("\r\n") { "\r" } else { "" }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for hunk in parse_hunks(patch)? {
+        let expected = expected_lines(hunk)
+        let .Some(found) = find_hunk(source, hunk.start, expected) else {
+            let quoted: Vec<str> = []
+            for i in 0..std.num.min(expected.len(), 3) {
+                quoted.push("\"${expected[i]}\"")
+            }
+            fail ToolError {
+                message: "Context mismatch while applying patch near line ${hunk.start + 1}. Tried offsets -${MAX_SHIFT} to +${MAX_SHIFT} around expected position. Context signature starts with: [${std.text.join(quoted, ",")}]",
             }
         }
-        let actual = found.to_u64()
-        if actual < source_index {
-            fail PatchError {
-                message: "Patch hunk at line ${std.text.show(actual + 1u64)} overlaps with a previously applied hunk. Current position in source is ${std.text.show(source_index + 1u64)}.",
-            }
+        if found < at {
+            fail ToolError { message: "Patch hunk at line ${found + 1} overlaps with a previously applied hunk. Current position in source is ${at + 1}." }
         }
-        while source_index < actual {
-            output.push(source_lines[source_index].clone())
-            source_index += 1
+        for i in at..found {
+            out.push(source[i].clone())
         }
-        for op in ops {
-            if op.kind == OP_CONTEXT {
-                if source_index < source_lines.len() {
-                    output.push(source_lines[source_index].clone())
+        at = found
+        for line in hunk.lines {
+            match line {
+                .Keep(_) => {
+                    out.push(source[at].clone())
+                    at += 1
                 }
-                source_index += 1
-            } else if op.kind == OP_DELETE {
-                source_index += 1
-            } else if op.kind == OP_ADD {
-                output.push(op.payload.clone())
+                .Delete(_) => at += 1,
+                .Add(text) => out.push("${text}${ending}"),
             }
         }
-        h += 1
     }
-    while source_index < source_lines.len() {
-        output.push(source_lines[source_index].clone())
-        source_index += 1
+    for i in at..source.len() {
+        out.push(source[i].clone())
     }
-    std.text.join(output, "\n")
+    // A new file's patch has no line after its last newline to carry over.
+    if base.is_empty() && !out.is_empty() && !patch.contains("\\ No newline") {
+        out.push("")
+    }
+    std.text.join(out, "\n")
 }

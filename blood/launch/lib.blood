@@ -1,0 +1,85 @@
+/// Starting up, the same way for the headless runner and the terminal UI.
+namespace gambit.launch
+
+pub const VERSION: str = "0.27.0-blood.1"
+
+/// Everything a front end needs to run turns.
+pub struct Ready {
+    pub agent: gambit.agent.AgentConfig,
+    pub judge: gambit.permissions.Judge,
+    /// `~/.gambit`.
+    pub data_dir: str,
+    pub theme: Option<str>,
+}
+
+/// Why Gambit cannot start; `message` tells the user what to do.
+@derive(std.Eq, std.Show)
+pub struct LaunchError {
+    pub message: str,
+}
+
+/// Reads the configuration and finds the workspace, its rules and the shell.
+pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+    let settings = gambit.config.load_config(gambit.paths.working_dir(), model, show_reasoning) catch {
+        error => fail LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
+    }
+    let api_key = (settings.api_key ?? "").trim().clone()
+    if api_key.is_empty() {
+        fail LaunchError { message: "an OpenRouter API key is required. Set OPENROUTER_API_KEY, add it to .env, or connect openrouter in ~/.gambit/config.json." }
+    }
+    let name = (settings.model ?? "").trim().clone()
+    if name.is_empty() {
+        fail LaunchError { message: "no model selected. Set GAMBIT_MODEL/OPENROUTER_MODEL, add it to .env, or pass --model." }
+    }
+    let workspace = gambit.tools.Workspace {
+        root: settings.workspace_root.clone(),
+        bash: gambit.paths.bash_program(),
+        readable: [gambit.paths.join(settings.gambit_dir, "skills"), gambit.paths.join(settings.gambit_dir, "memory")],
+    }
+    Ready {
+        agent: gambit.agent.AgentConfig {
+            workspace,
+            model: name,
+            api_key,
+            base_url: settings.base_url.clone(),
+            show_reasoning: settings.show_reasoning,
+            reasoning_effort: settings.reasoning_effort.clone(),
+        },
+        judge: gambit.permissions.Judge.new(settings.gambit_dir, settings.workspace_root),
+        data_dir: settings.gambit_dir.clone(),
+        theme: settings.theme.clone(),
+    }
+}
+
+/// Which conversation to work in.
+@derive(std.Eq, std.Show)
+pub enum Start {
+    New,
+    /// The latest one of this project, or a new one when there is none.
+    Latest,
+    Id(str),
+}
+
+/// Opens the conversation and what was said in it so far.
+pub fn open_session(ready: Ready, start: Start) -> (gambit.session.Session, Vec<gambit.session.Record>) needs {
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.session.SessionError } {
+    let root = ready.agent.workspace.root
+    let id: Option<str> = match start {
+        .New => .None,
+        .Id(id) => .Some(id.clone()),
+        .Latest => match gambit.session.list(ready.data_dir, root, false).get_view(0) {
+            .Some(latest) => .Some(latest.id.clone()),
+            .None => .None,
+        },
+    }
+    match id {
+        .None => (gambit.session.start(ready.data_dir, root)?, []),
+        .Some(id) => {
+            let session = gambit.session.open(ready.data_dir, root, id)?
+            let records = session.records()?
+            (session, records)
+        }
+    }
+}

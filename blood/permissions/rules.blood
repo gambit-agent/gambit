@@ -1,0 +1,211 @@
+/// Rules of the user and the project, such as `Bash(git push:*)`, which speak before the mode does.
+namespace gambit.permissions
+
+/// Rules and commands a repository shares, from its top folder. The agent must not quietly change them.
+pub const PROJECT_RULES: str = ".gambit/permissions.json"
+pub const PROJECT_HOOKS: str = ".gambit/hooks.json"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Action {
+    Deny,
+    Ask,
+    Allow,
+}
+
+/// In the order they are looked at: a rule that stops beats one that allows.
+const ACTIONS: [Action; 3] = [Action.Deny, Action.Ask, Action.Allow]
+
+/// Where a rule comes from. Two are the user's own; `Project` is shared through the repository.
+@derive(std.Eq, std.Show, Copy)
+pub enum Source {
+    Everywhere,
+    Here,
+    Project,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Rule {
+    pub action: Action,
+    /// As written.
+    pub text: str,
+    pub source: Source,
+}
+
+/// What the rules say about a call, and which one said it.
+@derive(std.Eq, std.Show)
+pub struct Ruling {
+    pub action: Action,
+    pub rule: str,
+}
+
+pub fn Action.key(action: Action) -> str {
+    match action {
+        .Deny => "deny",
+        .Ask => "ask",
+        .Allow => "allow",
+    }
+}
+
+/// Splits `Tool(limit)`. `*` and nothing are no limit.
+fn split_rule(text: str) -> (str, Option<str>) {
+    let whole = text.trim()
+    let at = whole.find("(") ?? return (whole.clone(), .None)
+    if !whole.ends_with(")") {
+        return (whole.clone(), .None)
+    }
+    let limit = whole[at + 1..whole.len() - 1].trim().clone()
+    (whole[0..at].clone(), if limit.is_empty() || limit == "*" { .None } else { .Some(limit) })
+}
+
+/// The tools a rule's name stands for. Whoever forbids editing does not mean only `edit`.
+fn rule_tools(name: str) -> Vec<str> {
+    match std.text.lower(name) {
+        "edit" | "write" | "patch" | "multiedit" | "patchfile" | "editfile" | "writefile" => ["edit", "write", "patchFile"],
+        "read" | "readfile" => ["read", "grep", "glob"],
+        "glob" | "globfiles" => ["glob"],
+        "grep" | "search" | "grepfiles" | "searchfiles" => ["grep"],
+        "bash" | "shell" | "exec" | "executeshell" => ["bash"],
+        "webfetch" => ["webFetch"],
+        "websearch" => ["webSearch"],
+        "agent" | "task" | "spawnagent" | "runagents" => ["spawnAgent", "runAgents", "startTeam"],
+        _ => [name.clone()],
+    }
+}
+
+/// Why a rule cannot be used, or `.None`.
+pub fn explain_invalid(text: str) -> Option<str> {
+    let (name, limit) = split_rule(text)
+    if name.trim().is_empty() || name.contains("(") || name.contains(")") {
+        return .Some("is not of the form Tool or Tool(limit)")
+    }
+    if limit.is_none() {
+        return .None
+    }
+    for tool in rule_tools(name) {
+        if !one_of(tool, ["bash", "read", "grep", "glob", "edit", "write", "patchFile", "webFetch", "spawnAgent", "runAgents", "startTeam"]) {
+            return .Some("has a limit in parentheses, which only commands, files, agents and WebFetch support")
+        }
+    }
+    .None
+}
+
+/// Folders a path rule is measured from.
+pub struct Place {
+    pub root: str,
+    pub home: Option<str>,
+}
+
+/// Only Linux tells `.ENV` from `.env`.
+fn parse_glob(text: str) -> walk.Glob {
+    if std.os.target() is .Linux { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
+}
+
+/// Whether a path rule names `target`. A pattern without a slash matches the name in any folder,
+/// as in a `.gitignore`. Others start at the project, at `~/` or at the root of the disk. A folder
+/// covers what is in it.
+pub fn matches_path(place: Place, pattern: str, target: str) -> bool needs { std.sys.Fs } {
+    if pattern.trim().is_empty() {
+        return false
+    }
+    let written = gambit.paths.to_slash(pattern.trim())
+    let expanded = written.clone()
+    if written.starts_with("./") {
+        expanded = written[2..].clone()
+    } else if written.starts_with("~/") && place.home is .Some(home) {
+        let below = written[2..].clone()
+        expanded = gambit.paths.to_slash(gambit.paths.join(home, below))
+    }
+    let base = expanded.clone()
+    for ending in ["/**", "/"] {
+        if base.len() > ending.len() && base.ends_with(ending) {
+            base = base[0..base.len() - ending.len()].clone()
+        }
+    }
+    let absolute = gambit.paths.is_absolute(expanded)
+    // `secrets/` names a folder anywhere, `src/lib` and `src/**` one place.
+    let anchored = absolute || written[0..written.len() - 1].contains("/")
+    // A leading slash ties a glob to where the path starts.
+    let glob = if anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
+    let itself = parse_glob(glob)
+    let inside_it = parse_glob("${glob}/**")
+
+    let full = gambit.paths.resolve(place.root, target)
+    // A link to a forbidden file is that file.
+    let real = std.sys.Fs.resolve(full) ?? full.clone()
+    let real_root = std.sys.Fs.resolve(place.root) ?? place.root.clone()
+    for (root, path) in [(place.root.clone(), full), (real_root, real)] {
+        let inside = gambit.paths.contains(root, path)
+        // Outside the project, only names and absolute paths can match.
+        if !absolute && anchored && !inside {
+            continue
+        }
+        let name = if absolute || !inside { gambit.paths.to_slash(path) } else { gambit.paths.display(root, path) }
+        let from_start = if name.starts_with("/") { name[1..].clone() } else { name }
+        if itself.matches(from_start, .File) || inside_it.matches(from_start, .File) {
+            return true
+        }
+    }
+    false
+}
+
+fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool needs { std.sys.Fs } {
+    let (name, limit) = split_rule(rule.text)
+    let tools = rule_tools(name)
+    let named = one_of(call.tool, tools) || (name.starts_with("mcp__") && call.tool.starts_with("${name}__"))
+    if !named {
+        return false
+    }
+    let .Some(argument) = limit else { return true }
+    let stops = rule.action != Action.Allow
+    if call.tool == "bash" {
+        return if stops { may_run(argument, call.command) } else { is_covered(argument, call.command) }
+    }
+    // Something is stopped when any part of it is, and allowed only when all of it is.
+    for path in call.paths {
+        if matches_path(place, argument, path) == stops {
+            return stops
+        }
+    }
+    !stops && !call.paths.is_empty()
+}
+
+/// What the rules say about a call, or `.None` when they say nothing.
+pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) -> Option<Ruling> needs { std.sys.Fs } {
+    for action in ACTIONS {
+        if action == Action.Ask && is_file_change(call.tool) {
+            for path in call.paths {
+                if matches_path(place, PROJECT_RULES, path) || matches_path(place, PROJECT_HOOKS, path) {
+                    return .Some(Ruling { action, rule: "changes to permission rules and hooks" })
+                }
+            }
+        }
+        for rule in rules {
+            if rule.action == action && rule_matches(place, rule, call) {
+                return .Some(Ruling { action, rule: rule.text.clone() })
+            }
+        }
+    }
+    .None
+}
+
+/// Whether searches may show a file: no rule keeps it from being read.
+pub fn may_read(place: Place, rules: Vec<Rule>, path: str) -> bool needs { std.sys.Fs } {
+    for rule in rules {
+        let (name, limit) = split_rule(rule.text)
+        if rule.action == Action.Deny && limit is .Some(pattern) && one_of("read", rule_tools(name)) && matches_path(place, pattern, path) {
+            return false
+        }
+    }
+    true
+}
+
+/// The rule "always allow" would add for a call, or `.None` when none is safe to offer.
+pub fn suggest(call: gambit.tools.CallFacts) -> Option<str> {
+    if call.tool == "bash" {
+        return match suggest_command(call.command) {
+            .Some(command) => .Some("Bash(${command})"),
+            .None => .None,
+        }
+    }
+    if is_file_change(call.tool) { .Some("Edit") } else { .None }
+}

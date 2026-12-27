@@ -1,0 +1,200 @@
+/// Saved conversations: `~/.gambit/conversations/<id>/transcript.jsonl`, one record per line, with
+/// the project each belongs to in `meta.json` beside it.
+namespace gambit.session
+
+/// A conversation could not be saved or read.
+@derive(std.Eq, std.Show)
+pub struct SessionError {
+    pub message: str,
+}
+
+/// An open conversation. Records are added as they happen, so a crash loses nothing said before.
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub id: str,
+    /// `~/.gambit`.
+    pub data_dir: str,
+    /// Top folder of the project it belongs to.
+    pub project: str,
+}
+
+/// One entry of the list of conversations.
+@derive(std.Eq, std.Show)
+pub struct Summary {
+    pub id: str,
+    pub title: str,
+    /// When something was last said, as RFC 3339.
+    pub updated: str,
+    pub messages: u64,
+}
+
+@derive(std.Json)
+struct Meta {
+    @std.Json(omit_empty)
+    forkedFrom: Option<str> = .None,
+    @std.Json(omit_empty)
+    forkPointMessageId: Option<str> = .None,
+    createdAt: str = "",
+    @std.Json(omit_empty)
+    project: Option<str> = .None,
+}
+
+fn conversations_dir(data_dir: str) -> str { gambit.paths.join(data_dir, "conversations") }
+
+fn folder(session: Session) -> str { gambit.paths.join(conversations_dir(session.data_dir), session.id) }
+
+fn failure(what: str, error: std.sys.IoError) -> SessionError {
+    SessionError { message: "${what}: ${std.text.show(error.kind)}" }
+}
+
+/// Whether text is a conversation's id. Ids become folder names, so nothing else may pass.
+pub fn is_id(text: str) -> bool { (try std.Uuid.parse(text)).is_ok() }
+
+/// A new conversation. Nothing is written until something is said.
+pub fn start(data_dir: str, root: str) -> Session needs { std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let id = std.Uuid.v4() catch {
+        errno => fail SessionError { message: "Cannot name a conversation: ${std.text.show(errno)}" }
+    }
+    Session { id: id.text(), data_dir: data_dir.clone(), project: gambit.paths.project_root(root) }
+}
+
+fn save_meta(session: Session) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = gambit.paths.join(folder(session), "meta.json")
+    if std.sys.Fs.exists(path)? {
+        return
+    }
+    let meta = Meta { createdAt: std.time.format_rfc3339(std.sys.Clock.wall()), project: .Some(session.project.clone()) }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(meta)}\n"))?
+}
+
+fn append(session: Session, record: Record) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    try {
+        std.sys.Fs.make_dir_all(folder(session))?
+        save_meta(session)?
+        let fd = std.sys.Fs.open(gambit.paths.join(folder(session), "transcript.jsonl"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(record)}\n"))?
+    } catch {
+        error => fail failure("Could not save the conversation", error)
+    }
+}
+
+/// Saves what the user said.
+pub fn Session.add_user(session: Session, text: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { SessionError } {
+    let record = new_record("user", text, .None) catch {
+        errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+    }
+    append(session, record)?
+}
+
+/// Saves what an event adds to the conversation, if anything.
+pub fn Session.add_event(session: Session, event: gambit.agent.Event) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { SessionError } {
+    let made = record_of(event) catch {
+        errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+    }
+    if made is .Some(record) {
+        append(session, record)?
+    }
+}
+
+fn read_records(path: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut bytes)?
+    let text = std.text.from_utf8_lossy(bytes)
+    let out: Vec<Record> = []
+    for line in text.lines() {
+        // One damaged line, such as a half-written last one, must not lose the others.
+        let parsed: Option<Record> = try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(record) && record.kind != "turn" && !record.role.is_empty() {
+            out.push(record.clone())
+        }
+    }
+    out
+}
+
+/// Everything said in a conversation, oldest first.
+pub fn Session.records(session: Session) -> Vec<Record> needs { std.sys.Fs } fails { SessionError } {
+    read_records(gambit.paths.join(folder(session), "transcript.jsonl")) catch {
+        error => fail failure("Could not read conversation ${session.id}", error)
+    }
+}
+
+/// Opens a saved conversation by its id.
+pub fn open(data_dir: str, root: str, id: str) -> Session needs { std.sys.Fs } fails { SessionError } {
+    let session = Session { id: std.text.lower(id.trim()), data_dir: data_dir.clone(), project: gambit.paths.project_root(root) }
+    if !is_id(session.id) || session.records()?.is_empty() {
+        fail SessionError { message: "Conversation \"${id}\" was not found." }
+    }
+    session
+}
+
+fn snippet(text: str, max: u64) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    let line = std.text.join(words, " ")
+    if line.len() <= max { line } else { "${line[0..line.floor_char_boundary(max - 1)].trim_end()}…" }
+}
+
+fn summarize(id: str, records: Vec<Record>) -> Option<Summary> {
+    let title: str = ""
+    let updated: str = ""
+    let count: u64 = 0
+    for record in records {
+        if record.content.trim().is_empty() || (record.hidden ?? false) {
+            continue
+        }
+        count += 1
+        updated = record.timestamp.clone()
+        if title.is_empty() && record.role == "user" {
+            title = snippet(record.content, 80)
+        }
+    }
+    if count == 0 {
+        return .None
+    }
+    let name = if title.is_empty() { "Session ${id[0..id.floor_char_boundary(8)]}" } else { title }
+    .Some(Summary { id: id.clone(), title: name, updated, messages: count })
+}
+
+/// Conversations of the project `root` is in, latest first. `unassigned` adds old ones that do not
+/// say where they belong, for when the user picks one.
+pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { std.sys.Fs } {
+    let project = gambit.paths.project_root(root)
+    let dir = conversations_dir(data_dir)
+    let out: Vec<Summary> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let place = gambit.paths.join(dir, entry.name)
+        // The project is checked first: most transcripts then need not be read at all.
+        let text = std.sys.Fs.read_text(gambit.paths.join(place, "meta.json")) ?? "{}"
+        let meta = std.json.decode<Meta>(text) ?? Meta {}
+        let belongs = match meta.project {
+            .Some(folder) => gambit.paths.same(folder, project),
+            .None => unassigned,
+        }
+        if !belongs {
+            continue
+        }
+        let records = read_records(gambit.paths.join(place, "transcript.jsonl")) ?? []
+        if summarize(entry.name, records) is .Some(summary) {
+            out.push(summary)
+        }
+    }
+    // RFC 3339 times in UTC sort as text.
+    out.sort_by { a, b => b.updated.cmp(a.updated) }
+    out
+}

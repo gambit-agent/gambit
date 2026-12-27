@@ -1,0 +1,184 @@
+/// What can be chosen in the dialogs, and what choosing does.
+namespace gambit.tui
+
+/// Efforts OpenRouter takes, from least to most.
+const EFFORTS: [str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+/// Dollars per million tokens, as short as it can be said.
+fn price_text(per_token: f64) -> str {
+    let price = per_token * 1_000_000.0
+    let text = std.text.fmt_f64_fixed(price, if price < 1.0 { 4 } else { 2 })
+    if text.contains(".") {
+        while text.ends_with("0") && !(price < 1.0 && price > 0.0 && text.len() <= 4) {
+            text = text[0..text.len() - 1].clone()
+        }
+        if text.ends_with(".") {
+            text = text[0..text.len() - 1].clone()
+        }
+    }
+    "${DOLLAR}${text}/M"
+}
+
+/// Literal dollar sign for text with values in it.
+const DOLLAR: str = "$"
+
+fn describe_model(s: AppState, model: gambit.providers.ModelInfo) -> str {
+    let parts: Vec<str> = ["OpenRouter routed catalog"]
+    let prices: Vec<str> = []
+    if model.input_price is .Some(price) {
+        prices.push("input ${price_text(price)}")
+    }
+    if model.output_price is .Some(price) {
+        prices.push("output ${price_text(price)}")
+    }
+    if !prices.is_empty() {
+        parts.push("pricing ${std.text.join(prices, " · ")}")
+    }
+    if model.reasoning {
+        parts.push("features reasoning")
+    }
+    if model.id == s.model {
+        parts.push(if s.effort is .Some(effort) { "current, effort ${effort}" } else { "current" })
+    }
+    if model.id != model.name {
+        parts.push("id ${model.id}")
+    }
+    std.text.join(parts, " · ")
+}
+
+fn model_choices(s: AppState) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for model in s.models {
+        out.push(Choice { id: model.id.clone(), label: "[OR] ${model.name}", detail: describe_model(s, model) })
+    }
+    out
+}
+
+pub fn open_picker(mut s: AppState, kind: PickerKind) {
+    s.picker = .Some(kind)
+    s.picker_index = 0
+    s.picker_loading = false
+    s.picker_error = ""
+    s.picker_query.clear()
+    s.picker_items = []
+    match kind {
+        .Model => {
+            s.picker_items = model_choices(s)
+            // Asked for once at the start; this is for when that failed.
+            if s.models.is_empty() {
+                s.picker_loading = true
+                s.jobs.push(.ListModels)
+            }
+        }
+        .Session => {
+            s.picker_loading = true
+            s.jobs.push(.ListSessions)
+        }
+        .Theme => {
+            s.theme_before = s.theme
+            for theme in THEMES {
+                s.picker_items.push(Choice { id: theme.id.clone(), label: theme.name.clone() })
+            }
+            s.picker_index = s.theme
+        }
+        .Effort => {
+            s.picker_index = 3
+            for i in 0..EFFORTS.len() {
+                s.picker_items.push(Choice { id: EFFORTS[i].clone(), label: EFFORTS[i].clone() })
+                if s.effort == .Some(EFFORTS[i]) {
+                    s.picker_index = i
+                }
+            }
+        }
+    }
+}
+
+/// Entries that contain every word typed, in their own order: `x` stays before `x:free`.
+pub fn picker_rows(s: AppState) -> Vec<Choice> {
+    let query = s.picker_query.text().trim()
+    if query.is_empty() {
+        return s.picker_items.clone()
+    }
+    let texts: Vec<str> = []
+    for item in s.picker_items {
+        texts.push("${item.label} ${item.detail}")
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let found: Vec<u64> = []
+    for row in matcher.rank_lines(query, texts, texts.len(), .Exact) {
+        found.push(row.index)
+    }
+    found.sort()
+    let out: Vec<Choice> = []
+    for i in found {
+        out.push(s.picker_items[i].clone())
+    }
+    out
+}
+
+fn use_model(mut s: AppState, id: str, effort: Option<str>) {
+    s.model = id.clone()
+    s.effort = effort.clone()
+    s.jobs.push(.SetModel { id: id.clone(), effort: effort.clone() })
+}
+
+/// Chooses a model by id. One that can think asks how hard first.
+pub fn choose_model(mut s: AppState, id: str) {
+    for model in s.models {
+        if model.id == id && model.reasoning {
+            s.pending_model = id.clone()
+            return open_picker(mut s, .Effort)
+        }
+    }
+    use_model(mut s, id, .None)
+}
+
+fn choose(mut s: AppState, kind: PickerKind, id: str) {
+    s.picker = .None
+    match kind {
+        .Model => choose_model(mut s, id),
+        .Effort => {
+            let model = s.pending_model.clone()
+            use_model(mut s, model, .Some(id.clone()))
+        }
+        .Session => s.jobs.push(.OpenSession(id.clone())),
+        .Theme => {
+            s.theme = theme_index(id)
+            s.jobs.push(.SetTheme(id.clone()))
+        }
+    }
+}
+
+fn close_picker(mut s: AppState) {
+    if s.picker == .Some(PickerKind.Theme) {
+        s.theme = s.theme_before
+    }
+    s.picker = .None
+}
+
+fn picker_key(mut s: AppState, kind: PickerKind, ev: tui.KeyEvent) {
+    let rows = picker_rows(s)
+    let sideways = kind == PickerKind.Effort
+    let down = ev.code == terminal.KEY_DOWN || is_ctrl(ev, 'n') || (sideways && ev.code == terminal.KEY_RIGHT)
+    let up = ev.code == terminal.KEY_UP || is_ctrl(ev, 'p') || (sideways && ev.code == terminal.KEY_LEFT)
+    if ev.code == terminal.KEY_ESCAPE {
+        return close_picker(mut s)
+    }
+    if down || up {
+        if !rows.is_empty() {
+            s.picker_index = moved(s.picker_index, rows.len(), down)
+        }
+    } else if ev.code == terminal.KEY_ENTER {
+        if !rows.is_empty() {
+            choose(mut s, kind, rows[s.picker_index % rows.len()].id)
+        }
+        return
+    } else if !sideways && s.picker_query.handle_key(ev) is .Changed {
+        s.picker_index = 0
+        rows = picker_rows(s)
+    }
+    // A theme is tried on while it is looked at.
+    if kind == PickerKind.Theme && !rows.is_empty() {
+        s.theme = theme_index(rows[s.picker_index % rows.len()].id)
+    }
+}

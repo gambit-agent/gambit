@@ -1,96 +1,97 @@
-/// The agent turn loop and its built-in tools.
+/// One conversation turn: ask the model, run the tools it calls, repeat until it answers in text.
 ///
-/// Phase 1 of the Blood rewrite: one conversation turn that streams a model
-/// step, runs the tool calls it asks for (`read`, `write`, `edit`, `bash`), and
-/// loops until the model answers in text. Tool output formats mirror the
-/// TypeScript implementation in `src/tools/builtins/` so transcripts stay
-/// comparable during the migration.
+/// The turn reaches everything outside itself through two services. `Frontend` is whoever shows
+/// the turn and speaks for the user; `Model` is whoever answers. Tests replace both.
 namespace gambit.agent
-
 
 pub const DEFAULT_MAX_STEPS: u64 = 32
 
-/// Longest assistant text still treated as a tool call's stated reason.
-const MAX_PREAMBLE_CHARS: u64 = 200
+const DOLLAR: str = "$"
 
-/// Progress surfaced to a front end during one run.
-@derive(std.Eq, std.Show)
-pub enum Event {
-    /// Assistant text delta.
-    Text { text: str }
-    /// Reasoning delta (thinking traces).
-    Reasoning { text: str }
-    /// A tool call is about to run. `preamble` is the model's one-line reason
-    /// from the assistant text right before the call, when it qualifies.
-    ToolStart { id: str, name: str, arguments: str, preamble: Option<str> }
-    /// The tool returned; `output` is the text the model sees as its result.
-    ToolEnd { id: str, name: str, output: str }
-}
-
-/// Markdown structure (headings, lists, quotes, fences) is never a preamble.
-fn is_structured_prefix(text: str) -> bool {
-    if text.starts_with("```") || text.starts_with(">") {
-        return true
-    }
-    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
-        return true
-    }
-    if text.starts_with("#") {
-        let hashes: u64 = 0
-        while hashes < text.len() && hashes < 7u64 && text.byte(hashes) == 35u8 {
-            hashes += 1
-        }
-        if hashes >= 1u64 && hashes <= 6u64 && hashes < text.len() && is_space_byte(text.byte(hashes)) {
-            return true
-        }
-    }
-    let digits: u64 = 0
-    while digits < text.len() && is_digit_byte(text.byte(digits)) {
-        digits += 1
-    }
-    if digits > 0u64 && digits + 1u64 < text.len() {
-        let marker = text.byte(digits)
-        if (marker == 46u8 || marker == 41u8) && is_space_byte(text.byte(digits + 1u64)) {
-            return true
-        }
-    }
-    false
-}
-
-fn is_space_byte(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
-}
-
-fn is_digit_byte(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
-}
-
-/// Reads the assistant text that ran immediately before a tool call as that
-/// call's stated reason. Deliberately conservative: anything that fails these
-/// checks stays ordinary prose. Matches `extractToolPreamble` in
-/// `src/conversation/tool-preamble.ts`.
-pub fn extract_tool_preamble(text: str, has_reasoning: bool) -> Option<str> {
-    if has_reasoning {
-        return Option.None
-    }
-    let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.len() > MAX_PREAMBLE_CHARS {
-        return Option.None
-    }
-    if trimmed.contains("\n") || is_structured_prefix(trimmed) {
-        return Option.None
-    }
-    Option.Some(trimmed.clone())
-}
+/// Result given to the model for calls that never ran because the user stopped the turn.
+pub const CANCELLED_RESULT: str = "[tool cancelled before completion]"
 
 pub const DEFAULT_SYSTEM_PROMPT: str = """
 You are Gambit, a terminal coding agent. You help the user with software tasks in the current workspace by reading files, editing them and running commands. Use the tools for file and shell work instead of guessing. Start every reply with what you found or changed, be concise, and end with the next step the user can take. Never invent work that was not asked for.
 """
 
+/// How a tool call ended.
+@derive(std.Eq, std.Show, Copy)
+pub enum ToolStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Progress of a turn, in order.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    /// More assistant text.
+    Text { text: str }
+    /// More of the model's thinking.
+    Reasoning { text: str }
+    /// The model finished a step with this text, which now belongs to the conversation.
+    Said { text: str }
+    /// A tool call is about to run. `preamble` is the model's one-line reason, when it gave one.
+    ToolStart { call: gambit.providers.ToolCall, preamble: Option<str> }
+    /// The tool returned; `output` is what the model sees.
+    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus }
+}
+
+/// Whether a tool call may run.
+@derive(std.Eq, std.Show)
+pub enum Verdict {
+    Allow,
+    /// `reason` is what the model is told.
+    Deny { reason: str },
+}
+
+/// Whoever shows the turn and speaks for the user.
+pub service Frontend {
+    fn show(event: Event);
+    /// Decides about one call. May wait for the user.
+    fn authorize(call: gambit.providers.ToolCall) -> Verdict;
+    /// Whether searches may show a file, given its path from the workspace root.
+    fn may_read(path: str) -> bool;
+    /// Whether the user asked to stop.
+    fn stopped() -> bool;
+}
+
+/// Whoever answers. One call is one model step; text is shown while it arrives.
+pub service Model {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError };
+}
+
+/// The configured provider, over the network.
+pub layer Model.Live: Model needs {
+    Frontend,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    fn step(
+        provider: gambit.providers.ProviderConfig,
+        request: gambit.providers.ChatRequest,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        gambit.providers.stream_chat(provider, request.clone(), { event =>
+            match event {
+                .Text(text) => Frontend.show(Event.Text { text: text.clone() }),
+                .Reasoning(text) => Frontend.show(Event.Reasoning { text: text.clone() }),
+            }
+            !Frontend.stopped()
+        })?
+    }
+}
+
 /// Configuration for one agent run.
 @derive(std.Eq, std.Show)
 pub struct AgentConfig {
-    pub workspace_root: str,
+    pub workspace: gambit.tools.Workspace,
     pub model: str,
     pub api_key: str,
     pub base_url: str = "https://openrouter.ai/api/v1",
@@ -101,6 +102,10 @@ pub struct AgentConfig {
     pub show_reasoning: bool = false,
     /// OpenRouter reasoning effort for this run (from `model-selection.json`).
     pub reasoning_effort: Option<str> = .None,
+    /// Ids of the only tools to offer, or `.None` for all.
+    pub tools: Option<Vec<str>> = .None,
+    /// US dollars this run may cost.
+    pub max_cost: Option<f64> = .None,
 }
 
 /// Result of one run: the final answer plus what it cost.
@@ -108,108 +113,132 @@ pub struct AgentConfig {
 pub struct RunOutcome {
     pub text: str,
     pub usage: gambit.providers.Usage,
+    /// Tokens of the last request and its answer: how full the model's window is.
+    pub context_tokens: u64,
     pub steps: u64,
     pub error: Option<str>,
-    /// Full transcript, ready to be saved or continued.
+    /// The user stopped the turn before the model finished.
+    pub interrupted: bool,
+    /// The conversation after this turn, without the system prompt.
     pub messages: Vec<gambit.providers.Message>,
 }
 
-/// Runs one user prompt to completion: stream a step, run its tool calls, repeat
-/// until the model answers in text or `max_steps` runs out.
-pub fn run_prompt(
-    cfg: AgentConfig,
-    move seed: Vec<gambit.providers.Message>,
-    move prompt: str,
-    on_event: |Event| -> (),
-) -> RunOutcome needs {
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
+/// Runs one call the model asked for, if it may run.
+fn run_call(cfg: AgentConfig, call: gambit.providers.ToolCall) -> (str, ToolStatus) needs {
+    Frontend,
     std.sys.Fs,
     std.sys.Process,
 } {
-    let messages = seed
+    if Frontend.stopped() {
+        return (CANCELLED_RESULT, .Cancelled)
+    }
+    if Frontend.authorize(call) is .Deny(reason) {
+        return (reason.clone(), .Failed)
+    }
+    // The user may have stopped the turn instead of answering.
+    if Frontend.stopped() {
+        return (CANCELLED_RESULT, .Cancelled)
+    }
+    let result = gambit.tools.execute(
+        cfg.workspace,
+        call.function.name,
+        call.function.arguments,
+        { path => Frontend.may_read(path) },
+        { => Frontend.stopped() },
+    )
+    (result.text.clone(), if result.ok { .Completed } else { .Failed })
+}
+
+/// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
+/// out. `history` is the conversation so far, without the system prompt.
+pub fn run_prompt(
+    cfg: AgentConfig,
+    move history: Vec<gambit.providers.Message>,
+    move prompt: str,
+) -> RunOutcome needs { Frontend, Model, std.sys.Fs, std.sys.Process } {
+    let messages = history
     messages.push(gambit.providers.user_message(move prompt))
-    let total = gambit.providers.Usage {}
+    let usage = gambit.providers.Usage {}
+    let context_tokens: u64 = 0
     let steps: u64 = 0
-    let final_text = ""
+    let text = ""
     let error: Option<str> = .None
-    let defs = gambit.tools.tool_defs()
-    let reasoning = gambit.providers.reasoning_for(cfg.reasoning_effort)
-    let root = cfg.workspace_root.clone()
-    loop {
+    let tools = gambit.tools.tool_defs()
+    if cfg.tools is .Some(offered) {
+        tools.retain { tool => offered.contains(tool.function.name) }
+    }
+    let provider = gambit.providers.ProviderConfig {
+        base_url: cfg.base_url.clone(),
+        api_key: cfg.api_key.clone(),
+        model: cfg.model.clone(),
+    }
+    while !Frontend.stopped() {
         if steps >= cfg.max_steps {
-            error = .Some("step limit reached (${std.text.show(cfg.max_steps)} steps)")
+            error = .Some("step limit reached (${cfg.max_steps} steps)")
+            break
+        }
+        if cfg.max_cost is .Some(limit) && usage.cost >= limit {
+            error = .Some("spending limit of ${DOLLAR}${std.text.fmt_f64_fixed(limit, 2)} reached")
             break
         }
         steps += 1
+        let sent: Vec<gambit.providers.Message> = [gambit.providers.system_message(cfg.system_prompt.clone())]
+        for message in messages {
+            sent.push(message.clone())
+        }
         let request = gambit.providers.ChatRequest {
             model: cfg.model.clone(),
-            messages: messages.clone(),
+            messages: sent,
             stream: true,
-            tools: defs.clone(),
-            reasoning: reasoning.clone(),
+            tools: tools.clone(),
+            reasoning: gambit.providers.reasoning_for(cfg.reasoning_effort),
         }
-        let pcfg = gambit.providers.ProviderConfig {
-            base_url: cfg.base_url.clone(),
-            api_key: cfg.api_key.clone(),
-            model: cfg.model.clone(),
-        }
-        let turn = match try gambit.providers.stream_chat(pcfg, move request, |ev| {
-            match ev {
-                gambit.providers.Event.Text { text } => on_event(Event.Text { text: text.clone() }),
-                gambit.providers.Event.Reasoning { text } => on_event(Event.Reasoning { text: text.clone() }),
-            }
-            true
-        }) {
+        let turn = match try Model.step(provider, request) {
             .Ok(turn) => turn,
-            .Err(err) => {
-                error = .Some(format_chat_error(err))
+            .Err(failure) => {
+                error = .Some(format_chat_error(failure))
                 break
             }
         }
-        total = gambit.providers.usage_add(total, turn.usage)
-        messages.push(turn.message.clone())
-        let calls = turn.message.tool_calls
+        usage = gambit.providers.usage_add(usage, turn.usage)
+        context_tokens = turn.usage.total_tokens
+        let said = (turn.message.content ?? "").clone()
+        // A stopped stream may hold half a tool call, so only its text is kept.
+        let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
+        if !said.is_empty() {
+            Frontend.show(Event.Said { text: said.clone() })
+        }
+        if !said.is_empty() || !calls.is_empty() {
+            messages.push(gambit.providers.assistant_message(turn.message.content.clone(), calls.clone()))
+        }
         if calls.is_empty() {
-            final_text = turn.message.content ?? ""
+            text = said
             break
         }
-        // The step's text is the first tool call's stated reason, when it reads
-        // as a one-line note rather than prose (see extract_tool_preamble).
-        let preamble: Option<str> = match turn.message.content {
-            .Some(text) => extract_tool_preamble(text, cfg.show_reasoning && !turn.reasoning.trim().is_empty()),
-            .None => Option.None
-        }
-        let first = true
+        let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
+        let preamble = extract_tool_preamble(said, shows_thinking)
         for call in calls {
-            let call_preamble: Option<str> = if first { preamble.clone() } else { Option.None }
-            first = false
-            on_event(Event.ToolStart {
-                id: call.id.clone(),
-                name: call.function.name.clone(),
-                arguments: call.function.arguments.clone(),
-                preamble: call_preamble,
-            })
-            let output = gambit.tools.execute_tool(call.function.name.clone(), call.function.arguments.clone(), root)
-            on_event(Event.ToolEnd {
-                id: call.id.clone(),
-                name: call.function.name.clone(),
-                output: output.clone(),
-            })
-            messages.push(gambit.providers.tool_message(call.id.clone(), output))
+            Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
+            let (output, status) = run_call(cfg, call)
+            messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
+            Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output, status })
+            // Only the first call of a step has the step's text as its reason.
+            preamble = .None
         }
     }
-    RunOutcome { text: final_text, usage: total, steps, error, messages }
+    RunOutcome { text, usage, context_tokens, steps, error, interrupted: Frontend.stopped(), messages }
 }
 
-pub fn format_chat_error(err: gambit.providers.ChatError) -> str {
-    match err {
-        gambit.providers.ChatError.Http { detail } => "request failed: ${detail}",
-        gambit.providers.ChatError.Status { status, detail } => "provider answered ${std.text.show(status)}: ${detail}",
-        gambit.providers.ChatError.BadStream { detail } => "bad stream: ${detail}",
-        gambit.providers.ChatError.InvalidHeader { detail } => "invalid header: ${detail}",
+/// About how many tokens the system prompt and the tools take in every request.
+pub fn request_overhead(cfg: AgentConfig) -> u64 {
+    (cfg.system_prompt.len() + std.json.encode(gambit.tools.tool_defs()).len()) / 4
+}
+
+pub fn format_chat_error(error: gambit.providers.ChatError) -> str {
+    match error {
+        .Http(detail) => "request failed: ${detail}",
+        .Status { status, detail } => "provider answered ${status}: ${detail}",
+        .BadStream(detail) => "bad stream: ${detail}",
+        .InvalidHeader(detail) => "invalid header: ${detail}",
     }
 }

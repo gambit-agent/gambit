@@ -1,0 +1,169 @@
+/// Which commands only look. Plan mode runs these without asking, so everything not known to be
+/// harmless counts as a change.
+namespace gambit.permissions
+
+/// Programs that cannot write or run anything, whatever their arguments.
+const HARMLESS: [str; 41] = [
+    "[", "basename", "cat", "cd", "cmp", "comm", "cut", "df", "diff", "dirname", "du", "echo", "false", "fold", "grep", "head",
+    "id", "jq", "ls", "md5sum", "nl", "od", "printenv", "printf", "pwd", "readlink", "realpath", "sha1sum", "sha256sum",
+    "sha512sum", "stat", "strings", "tail", "test", "tr", "true", "type", "uname", "wc", "which",
+    "whoami",
+]
+
+/// Programs that are harmless without these arguments. One that ends in `=` or is a single letter
+/// also matches with its value attached, as in `-ofile`.
+const HARMFUL_ARGUMENTS: [(str, [str; 10]); 6] = [
+    ("date", ["-s", "--set", "--set=", "", "", "", "", "", "", ""]),
+    ("file", ["-C", "--compile", "", "", "", "", "", "", "", ""]),
+    ("find", ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf", ""]),
+    ("rg", ["--pre", "--pre=", "--pre-glob", "--pre-glob=", "--hostname-bin", "--hostname-bin=", "-z", "--search-zip", "", ""]),
+    ("sort", ["-o", "--output", "--output=", "--compress-program", "--compress-program=", "-T", "--temporary-directory", "--temporary-directory=", "", ""]),
+    ("tree", ["-o", "-R", "", "", "", "", "", "", "", ""]),
+]
+
+const GIT_READS: [str; 24] = [
+    "blame", "cat-file", "check-attr", "check-ignore", "cherry", "count-objects", "describe", "diff", "diff-files", "diff-index",
+    "diff-tree", "for-each-ref", "grep", "log", "ls-files", "ls-tree", "merge-base", "name-rev", "rev-list", "rev-parse", "shortlog",
+    "show", "show-ref", "status",
+]
+
+/// Options of `git branch` and `git tag` that only choose what is listed.
+const GIT_LIST_OPTIONS: [str; 17] = [
+    "-a", "-l", "-r", "-v", "-vv", "--all", "--contains", "--format", "--ignore-case", "--list", "--merged", "--no-merged",
+    "--points-at", "--remotes", "--show-current", "--sort", "--verbose",
+]
+
+/// The ones above that take the next word as their value.
+const GIT_VALUE_OPTIONS: [str; 6] = ["--contains", "--format", "--merged", "--no-merged", "--points-at", "--sort"]
+
+fn one_of(word: str, list: [str]) -> bool {
+    for item in list {
+        if item == word {
+            return true
+        }
+    }
+    false
+}
+
+fn has_argument(args: [str], harmful: [str]) -> bool {
+    for arg in args {
+        for bad in harmful {
+            if bad.is_empty() {
+                continue
+            }
+            let takes_attached = bad.ends_with("=") || bad.len() == 2
+            if arg == bad || (takes_attached && arg.starts_with(bad)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `git branch` and `git tag` list with these arguments; a plain name would create one.
+fn only_lists(args: [str]) -> bool {
+    let skip = false
+    let listing = false
+    for arg in args {
+        if skip {
+            skip = false
+            continue
+        }
+        let name = arg.split("=")[0].clone()
+        if !one_of(name, GIT_LIST_OPTIONS) {
+            // `--list 'v1*'` takes patterns.
+            if listing && !arg.starts_with("-") {
+                continue
+            }
+            return false
+        }
+        listing = listing || name == "-l" || name == "--list"
+        skip = one_of(arg, GIT_VALUE_OPTIONS)
+    }
+    true
+}
+
+fn git_reads(args: [str]) -> bool {
+    if args.is_empty() || has_argument(args, ["--output", "--output=", "--ext-diff", "--textconv", "--open-files-in-pager", "--open-files-in-pager=", "-O"]) {
+        return false
+    }
+    let rest = args[1..]
+    let action = if rest.is_empty() { "" } else { rest[0].clone() }
+    match args[0] {
+        "branch" => only_lists(rest),
+        "tag" => only_lists(rest),
+        "remote" => one_of(action, ["", "-v", "--verbose", "show", "get-url"]),
+        "config" => one_of(action, ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]),
+        "stash" => one_of(action, ["list", "show"]),
+        "worktree" => action == "list",
+        "submodule" => one_of(action, ["status", "summary"]),
+        "reflog" => one_of(action, ["", "show"]),
+        _ => one_of(args[0], GIT_READS),
+    }
+}
+
+/// `sed` only prints: `-n` and a script like `10,20p`. Its scripts can write files and run programs.
+fn sed_prints(args: [str]) -> bool {
+    if args.len() < 2 || args[0] != "-n" || !args[1].ends_with("p") {
+        return false
+    }
+    for c in args[1][0..args[1].len() - 1].chars() {
+        if !((c >= '0' && c <= '9') || c == ',' || c == '$') {
+            return false
+        }
+    }
+    for arg in args[2..] {
+        if arg.starts_with("-") {
+            return false
+        }
+    }
+    true
+}
+
+fn command_reads(words: [str]) -> bool {
+    let program = program_name(words[0])
+    let args = words[1..]
+    if one_of(program, HARMLESS) {
+        return true
+    }
+    for (name, harmful) in HARMFUL_ARGUMENTS {
+        if name == program {
+            return !has_argument(args, harmful)
+        }
+    }
+    match program {
+        "git" => git_reads(args),
+        "sed" => sed_prints(args),
+        // With a second name, `uniq` writes to it, and `hostname` sets it.
+        "uniq" => args.len() <= 1,
+        "hostname" => args.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether a command is certain not to change anything.
+pub fn is_read_only(command: str) -> bool {
+    let reading = read_command(command.trim())
+    if !reading.plain {
+        return false
+    }
+    let count = reading.pieces.len()
+    for i in 0..count {
+        if reading.pieces[i] is .Redirect(op) {
+            let target = if i + 1 < count && reading.pieces[i + 1] is .Word(word) { word.clone() } else { "" }
+            let to_stream = op.starts_with(">&") && op.len() > 2
+            let to_nowhere = target == "/dev/null" && (op == ">" || op == ">>" || op == "&>" || op == "&>>")
+            if !to_stream && !to_nowhere && !(op == "<" && !target.is_empty()) {
+                return false
+            }
+        }
+    }
+    let commands = simple_commands(reading)
+    for words in commands {
+        // Settings can make a harmless program run another, as `GIT_EXTERNAL_DIFF` does.
+        if is_assignment(words[0]) || !command_reads(words) {
+            return false
+        }
+    }
+    !commands.is_empty()
+}

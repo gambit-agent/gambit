@@ -1,0 +1,93 @@
+namespace gambit.permissions
+
+priv fn check_all(commands: Vec<str>, expected: bool, question: |str| -> bool) {
+    for command in commands {
+        let answer = question(command)
+        if answer != expected {
+            let _ = dbg(command.clone())
+        }
+        assert answer == expected
+    }
+}
+
+test "commands that only look are read-only" {
+    check_all([
+        "ls", "ls -la src", "cat package.json", "head -n 20 src/index.tsx", "tail -f log.txt", "grep -rn \"foo\" src",
+        "rg \"bar\" src --glob \"*.ts\"", "git status", "git log --oneline -10", "git diff HEAD~1", "git show HEAD:src/index.ts",
+        "git branch --show-current", "git branch", "git branch -a --sort=-committerdate", "git tag --list", "git tag -l 'v1*'", "git remote -v",
+        "git config --get user.email", "git stash list", "find src -name \"*.ts\" | sort", "wc -l src/**/*.ts", "ls 2>/dev/null",
+        "ls 2>&1 | head", "cat < in.txt", "sed -n '10,20p' a.txt", "cd src && ls",
+    ], true, { command => is_read_only(command) })
+}
+
+test "commands that change, run or reach something are not read-only" {
+    check_all([
+        "", "rm -rf .", "touch file.txt", "npm install", "git add .", "git commit -m \"change\"", "git checkout main", "git reset --hard",
+        "git log --output=out.txt", "git diff --ext-diff", "git branch new-branch", "git branch -D old", "git branch --set-upstream-to=x", "git tag v1.0.0",
+        "git stash", "git -c alias.x=!sh x", "sed -i \"s/a/b/\" file.txt", "sed -n 'w out' a", "sed 's/a/b/e' a", "find . -delete", "find . -exec rm {} ;",
+        "echo hi > file.txt", "echo hi >> file.txt", "echo hi >| f", "echo hi &> f", "echo hi >&f", "ls && rm file.txt", "ls; touch x", "cat $(evil)",
+        "echo \"$(evil)\"", "echo `evil`", "ls &", "curl https://example.com", "cat <<EOF\nx\nEOF", "(ls)", "sort -o out in", "sort -oout in", "uniq a b",
+        "hostname evil", "date -s now", "GIT_EXTERNAL_DIFF=evil git diff", "rg --pre evil x", "ls 'unclosed", "echo $'\\''; rm x",
+    ], false, { command => is_read_only(command) })
+}
+
+test "allowing covers one simple command only" {
+    let add: Vec<str> = ["git add", "git add .", "git  add a.ts b.ts", "git add \"a b.ts\"", "git add 'a; b'"]
+    check_all(add.clone(), true, { command => is_covered("git add:*", command) })
+    check_all(add, true, { command => is_covered("git add *", command) })
+    check_all([
+        "git added", "git addx .", "git add . && rm -rf /", "git add . | sh", "git add $(rm x)", "git add `rm x`", "git add . > ~/.bashrc",
+        "git add .\nrm x", "sudo git add .", "X=1 git add .", "git -c alias.add=!sh add", "git add . & rm x", "git add \\'; rm x", "git add <(rm x)",
+    ], false, { command => is_covered("git add:*", command) })
+    assert is_covered("npm test", "npm test") && !is_covered("npm test", "npm test -- --watch")
+    assert is_covered("npm run test*", "npm run test:unit")
+    assert !is_covered("a.b", "axb")
+}
+
+test "stopping finds the command wherever it runs" {
+    check_all([
+        "git push", "git push origin main", "git -C dir push", "git --no-pager -c a=b push -f", "cd x && git push", "true; git push", "ls | git push",
+        "git status\ngit push", "(git push)", "{ git push; }", "echo $(git push)", "echo \"$(git push)\"", "echo `git push`", "GIT_X=1 git push",
+        "sudo -u me git push", "env A=1 git push", "timeout 10 git push", "bash -c \"git push\"", "sh -lc 'cd x && git push'", "eval \"git push\"",
+        "/usr/bin/git push", "\"git\" push", "g\\it push", "git 'push'", "git \\\n push", "if true; then git push; fi", "C:/Git/bin/git.exe push",
+        "bash -c \"sudo bash -c 'git push'\"", "echo a | xargs git push", "git push&", "git >log push", "2>/dev/null git push",
+    ], true, { command => may_run("git push:*", command) })
+    assert may_run("git push", "git push --force")
+    assert may_run("rm -rf:*", "sudo rm -v -rf x")
+    assert may_run("npm publish*", "npm publish")
+}
+
+test "stopping does not hit commands that only mention the words" {
+    check_all([
+        "git status", "git commit -m \"git push later\"", "echo git push", "grep -r 'git push' .", "git log --grep push", "cat push", "git stash push",
+        "gitk push", "npm run git", "git pushx",
+    ], false, { command => may_run("git push:*", command) })
+}
+
+test "commands built to be endless are stopped" {
+    let sudo: str = ""
+    for _ in 0..500 {
+        sudo.push("sudo ")
+    }
+    assert may_run("git push:*", "${sudo}ls")
+    let options: str = "git "
+    for _ in 0..400 {
+        options.push("-c x ")
+    }
+    assert !may_run("git push:*", "${options}status")
+}
+
+test "a suggested rule is no wider than the user can foresee" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("npm test", .Some("npm test:*")), ("npm run lint -- --fix", .Some("npm run lint:*")), ("git status --short", .Some("git status:*")),
+        ("bun test src", .Some("bun test:*")), ("git push origin main", .Some("git push origin main")), ("rm -rf dist", .Some("rm -rf dist")),
+        ("bun script.ts", .Some("bun script.ts")), ("node a.js", .Some("node a.js")), ("git -C x status", .Some("git -C x status")),
+        ("gh pr merge 1", .Some("gh pr merge 1")), ("npm test && rm x", .None), ("ls *.ts", .None), ("echo $(x)", .None), ("", .None),
+    ]
+    for (command, rule) in cases {
+        assert suggest_command(command) == rule
+        if rule is .Some(text) {
+            assert is_covered(text, command)
+        }
+    }
+}

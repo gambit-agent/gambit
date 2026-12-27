@@ -1,0 +1,195 @@
+/// Comparing a command with a rule such as `git push:*`.
+///
+/// Letting something run needs certainty, so `is_covered` accepts one simple command only.
+/// Stopping something must not be easy to miss, so `may_run` looks through chains, wrappers and
+/// nested shells.
+namespace gambit.permissions
+
+/// Run what follows them, after options and settings of their own.
+const WRAPPERS: [str; 23] = [
+    "!", "builtin", "command", "do", "doas", "elif", "else", "env", "exec", "if", "nice", "nohup", "setsid", "stdbuf", "sudo", "then",
+    "time", "timeout", "until", "watch", "while", "xargs", "busybox",
+]
+
+/// Run text given to them as an argument.
+const SHELLS: [str; 14] = ["bash", "cmd", "dash", "eval", "fish", "ksh", "powershell", "pwsh", "sh", "ssh", "su", "wsl", "zsh", "ash"]
+
+/// Steps a search may take. Giving up counts as a match.
+const SEARCH_BUDGET: u64 = 2_000
+
+/// Commands whose second word says what they do.
+const SUBCOMMAND_TOOLS: [str; 16] = [
+    "bun", "cargo", "deno", "docker", "dotnet", "gh", "git", "go", "kubectl", "make", "npm", "pip", "pnpm", "poetry", "uv", "yarn",
+]
+
+/// Second words after which the third says what runs.
+const RUNNERS: [str; 4] = ["compose", "exec", "run", "x"]
+
+/// Hard to take back, so only the exact command is ever remembered.
+const CAREFUL: [str; 16] = [
+    "docker rm", "docker rmi", "docker system", "docker volume", "gh", "git branch", "git checkout", "git clean", "git push",
+    "git rebase", "git reset", "git restore", "git stash", "kubectl apply", "kubectl delete", "npm publish",
+]
+
+/// Whether `text` is `pattern`, where `*` stands for anything.
+pub fn wildcard(pattern: str, text: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 {
+        return pattern == text
+    }
+    let last = parts[parts.len() - 1].clone()
+    if !text.starts_with(parts[0]) || !text.ends_with(last) || text.len() < parts[0].len() + last.len() {
+        return false
+    }
+    let at = parts[0].len()
+    let end = text.len() - last.len()
+    for i in 1..parts.len() - 1 {
+        let found = text[at..end].find(parts[i]) ?? return false
+        at += found + parts[i].len()
+    }
+    true
+}
+
+fn one_space(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\n", " ").replace("\t", " ").split(" ") {
+        if !word.trim().is_empty() {
+            words.push(word.trim())
+        }
+    }
+    std.text.join(words, " ")
+}
+
+/// A rule's command. `git add:*` and `git add *` are open: more arguments may follow.
+fn parse_pattern(pattern: str) -> (str, bool) {
+    let text = pattern.trim()
+    let open = text.ends_with(":*") || text.ends_with(" *")
+    (one_space(if open { text[0..text.len() - 2].clone() } else { text }), open)
+}
+
+/// Whether a rule that allows covers all of `command`.
+pub fn is_covered(pattern: str, command: str) -> bool {
+    if !is_single(command) {
+        return false
+    }
+    let (text, open) = parse_pattern(pattern)
+    let given = one_space(command)
+    wildcard(text, given) || (open && wildcard("${text} *", given))
+}
+
+/// Whether `words` start with the pattern, skipping options it does not mention: `git -C dir push`.
+fn starts_with_words(pattern: [str], words: [str]) -> bool {
+    // Positions where the next word of the pattern may stand.
+    let open = Vec.filled<bool>(words.len() + 3, false)
+    open[0] = true
+    for wanted in pattern {
+        let next = Vec.filled<bool>(words.len() + 3, false)
+        let any = false
+        for i in 0..words.len() {
+            if !open[i] {
+                continue
+            }
+            if wildcard(wanted, words[i]) {
+                next[i + 1] = true
+                any = true
+            }
+            // An option may have a value of its own.
+            if words[i].starts_with("-") {
+                open[i + 1] = true
+                open[i + 2] = true
+            }
+        }
+        if !any {
+            return false
+        }
+        open = next
+    }
+    true
+}
+
+fn runs_in_text(pattern: [str], source: str, mut budget: u64) -> bool {
+    for words in simple_commands(read_command(source)) {
+        if runs_in_words(pattern, words, mut budget) {
+            return true
+        }
+    }
+    budget == 0
+}
+
+fn runs_in_words(pattern: [str], words: [str], mut budget: u64) -> bool {
+    if budget == 0 {
+        return true
+    }
+    budget -= 1
+    let start: u64 = 0
+    while start < words.len() && is_assignment(words[start]) {
+        start += 1
+    }
+    if start == words.len() {
+        return false
+    }
+    let program = program_name(words[start])
+    let args = words[start + 1..]
+    if wildcard(std.text.lower(pattern[0]), program) && starts_with_words(pattern[1..], args) {
+        return true
+    }
+    if one_of(program, SHELLS) {
+        for arg in args {
+            if runs_in_text(pattern, arg, mut budget) {
+                return true
+            }
+        }
+        return runs_in_text(pattern, std.text.join(args.to_vec(), " "), mut budget)
+    }
+    if one_of(program, WRAPPERS) {
+        // Which words belong to the wrapper is its own business, so try from each.
+        for i in 0..args.len() {
+            if runs_in_words(pattern, args[i..], mut budget) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether running `command` might run what the pattern names.
+pub fn may_run(pattern: str, command: str) -> bool {
+    let (text, _) = parse_pattern(pattern)
+    let words = text.split(" ")
+    if text.is_empty() || words[0] == "*" {
+        return true
+    }
+    let budget = SEARCH_BUDGET
+    runs_in_text(words, command, mut budget)
+}
+
+fn is_plain_name(word: str) -> bool {
+    for c in word.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' || c == '.') {
+            return false
+        }
+    }
+    !word.is_empty() && !word.starts_with("-")
+}
+
+/// The rule "always allow" would save for a command, or `.None` when none is safe to offer.
+pub fn suggest_command(command: str) -> Option<str> {
+    let text = one_space(command)
+    // The rule syntax could not tell these apart from its own characters.
+    if !is_single(command) || text.contains("*") || text.contains("(") || text.contains(")") || text.ends_with(":") {
+        return .None
+    }
+    let words = text.split(" ")
+    if words.len() < 2 || !one_of(words[0], SUBCOMMAND_TOOLS) || !is_plain_name(words[1]) || words[1].contains(".") {
+        return .Some(text)
+    }
+    for careful in CAREFUL {
+        if text.starts_with("${careful} ") || text == careful {
+            return .Some(text)
+        }
+    }
+    if !one_of(words[1], RUNNERS) {
+        return .Some("${words[0]} ${words[1]}:*")
+    }
+    if words.len() > 2 && is_plain_name(words[2]) { .Some("${words[0]} ${words[1]} ${words[2]}:*") } else { .Some(text) }
+}

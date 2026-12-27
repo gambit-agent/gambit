@@ -1,0 +1,192 @@
+/// `read`, `write` and `edit`, and the rules for which paths they may touch.
+namespace gambit.tools
+
+const MAX_LINE_CHARS: u64 = 2_000
+const DEFAULT_READ_LIMIT: u64 = 2_000
+
+/// A path a tool may use.
+pub struct Target {
+    /// Full path on disk.
+    pub path: str,
+    /// How results name it.
+    pub display: str,
+}
+
+/// Whether `path` is inside `dir`, also after following links: a link inside the workspace must
+/// not lead out of it.
+fn really_inside(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    if !gambit.paths.contains(dir, path) {
+        return false
+    }
+    try {
+        gambit.paths.contains(std.sys.Fs.resolve(dir)?, std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The file `path` names, when the workspace holds it.
+pub fn writable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
+    let name = path.trim()
+    if name.is_empty() {
+        fail ToolError { message: "Parameter \"path\" must be a non-empty string." }
+    }
+    let full = gambit.paths.resolve(ws.root, name)
+    if !really_inside(ws.root, full) {
+        fail ToolError { message: "Access denied: path escapes workspace root." }
+    }
+    Target { display: gambit.paths.display(ws.root, full), path: full }
+}
+
+/// Like `writable`, but also allows the folders that may only be read.
+pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() {
+        fail ToolError { message: "Parameter \"path\" must be a non-empty string." }
+    }
+    let full = gambit.paths.resolve(ws.root, path.trim())
+    for dir in ws.readable {
+        if really_inside(dir, full) {
+            return Target { display: gambit.paths.to_slash(full), path: full }
+        }
+    }
+    writable(ws, path) catch {
+        ToolError { .. } => fail ToolError { message: "Access denied: path escapes workspace root, installed skill directories, and saved memories." }
+    }
+}
+
+/// One page of `rows`, as `(from, to)` positions. Fails when it starts after the last one.
+fn page(total: u64, offset: Option<u64>, limit: Option<u64>, display: str, what: str) -> (u64, u64) fails { ToolError } {
+    let first = std.num.max(offset ?? 1, 1)
+    let start = first - 1
+    if start > total || (start == total && total > 0) {
+        fail ToolError { message: "Offset ${first} is out of range for ${display} (${total} ${what})." }
+    }
+    let size = std.num.max(limit ?? DEFAULT_READ_LIMIT, 1)
+    (start, if size < total - start { start + size } else { total })
+}
+
+fn list_folder(target: Target, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let listed = std.sys.Fs.list(target.path) catch {
+        std.sys.IoError { .. } => fail ToolError { message: "Cannot list ${target.display}." }
+    }
+    let names: Vec<str> = []
+    for entry in listed {
+        names.push(if entry.kind is .Dir { "${entry.name}/" } else { entry.name.clone() })
+    }
+    names.sort()
+    let total = names.len()
+    let (from, to) = page(total, args.offset, args.limit, target.display, "entries")?
+    let footer = if to < total {
+        "(Showing entries ${from + 1}-${to} of ${total}. Use offset=${to + 1} to continue.)"
+    } else {
+        "(End of directory - total ${total} entries)"
+    }
+    let body = std.text.join(names.slice(from, to), "\n")
+    "<path>${target.display}</path>\n<type>directory</type>\n<entries>\n${body}\n\n${footer}\n</entries>"
+}
+
+fn clip_line(line: str) -> str {
+    if line.len() <= MAX_LINE_CHARS {
+        return line.clone()
+    }
+    "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}... (line truncated to ${MAX_LINE_CHARS} chars)"
+}
+
+fn read_path(ws: Workspace, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let target = readable(ws, args.path)?
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path)) catch {
+        std.sys.IoError { .. } => fail ToolError { message: "File not found: ${target.display}" }
+    }
+    if stat.kind is .Dir {
+        return list_folder(target, args)?
+    }
+    if !(stat.kind is .File) {
+        fail ToolError { message: "Path is not a regular file: ${target.display}" }
+    }
+    let lines = read_text(target)?.lines()
+    let total = lines.len()
+    let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
+    let rows: Vec<str> = []
+    for i in from..to {
+        rows.push("${i + 1}: ${clip_line(lines[i])}")
+    }
+    let footer = if to < total {
+        "(Showing lines ${from + 1}-${to} of ${total}. Use offset=${to + 1} to continue.)"
+    } else {
+        "(End of file - total ${total} lines)"
+    }
+    let body = std.text.join(rows, "\n")
+    clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>", MAX_RESULT_CHARS)
+}
+
+fn read_text(target: Target) -> str needs { std.sys.Fs } fails { ToolError } {
+    std.sys.Fs.read_text(target.path) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .NotFound { "File not found" } else { "Cannot read file" }
+            fail ToolError { message: "${why}: ${target.display}" }
+        }
+        std.Malformed { .. } => fail ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" }
+    }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Saves `text`. Replacing a file is atomic and keeps its permissions; a new one gets the usual
+/// ones (`Fs.write` would make it private to the user), and its folders are created.
+pub fn save_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_exists(path) {
+        // Write through a link instead of replacing it with a file.
+        return std.sys.write_text(std.sys.Fs.resolve(path)?, text)?
+    }
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !folder.is_empty() {
+        std.sys.Fs.make_dir_all(folder)?
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+fn save(target: Target, text: str) needs { std.sys.Fs } fails { ToolError } {
+    save_text(target.path, text) catch {
+        std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot write ${target.display}: ${std.text.show(kind)}" }
+    }
+}
+
+fn write_file(ws: Workspace, args: WriteArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let target = writable(ws, args.path)?
+    let before = current_text(target)?
+    save(target, args.content)?
+    match before {
+        .Some(old) => with_change("Wrote ${args.content.len()} bytes to ${target.display}.", target, old, args.content),
+        .None => "Wrote ${args.content.len()} bytes to new file ${target.display}.",
+    }
+}
+
+/// Matches like the exact text would, but forgives typographic quotes and trailing spaces, and
+/// keeps the file's line endings.
+fn edit_file(ws: Workspace, args: EditArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    if args.oldString == args.newString {
+        fail ToolError { message: "No changes to apply: oldString and newString are identical." }
+    }
+    if args.oldString.is_empty() {
+        fail ToolError { message: "oldString must not be empty. Use write for full-file creation or replacement." }
+    }
+    let target = writable(ws, args.path)?
+    let content = read_text(target)?
+    let all = args.replaceAll ?? false
+    let found = diff.edit_matches(content, args.oldString).spans.len()
+    if found == 0 {
+        fail ToolError { message: "Could not find oldString in the file. Re-read the file and provide exact text." }
+    }
+    if found > 1 && !all {
+        fail ToolError { message: "Found multiple matches for oldString. Provide more surrounding context or set replaceAll." }
+    }
+    let updated = diff.edit_apply(content, args.oldString, args.newString, all).to_str() catch {
+        std.Malformed { .. } => fail ToolError { message: "Cannot edit ${target.display}: the result is not valid UTF-8" }
+    }
+    save(target, updated)?
+    with_change("Edited ${target.display}.", target, content, updated)
+}

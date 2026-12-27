@@ -345,67 +345,88 @@ pub fn turn_from(move acc: Accum) -> Turn {
     }
 }
 
-/// Parses model ids out of a `/models` response body: `data[].id`.
-pub fn parse_model_ids(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let doc = std.json.Cursor.new(text)
-    let data: Option<std.json.Cursor> = try { doc.get_field("data")? } catch { std.json.Bad { .. } => Option.None }
-    match data {
-        .None => (),
-        .Some(arr) => {
-            let it = arr
-            loop {
-                let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => Option.None }
-                let .Some(elem) = next else { break }
-                let id: Option<str> = try { elem.opt_str("id")? } catch { std.json.Bad { .. } => Option.None }
-                match id {
-                    .Some(value) => {
-                        if !value.is_empty() {
-                            out.push(value)
-                        }
-                    }
-                    .None => ()
-                }
-            }
-        }
+@derive(std.Json)
+struct PricingEntry {
+    prompt: Option<std.json.Value> = .None,
+    completion: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+struct ModelEntry {
+    id: str = "",
+    name: Option<str> = .None,
+    context_length: Option<u64> = .None,
+    pricing: Option<PricingEntry> = .None,
+    supported_parameters: Option<Vec<str>> = .None,
+}
+
+/// A model the provider offers.
+@derive(std.Eq, std.Show)
+pub struct ModelInfo {
+    pub id: str,
+    pub name: str,
+    /// Tokens it can take in; 0 when unknown.
+    pub context_length: u64 = 0,
+    /// US dollars per token.
+    pub input_price: Option<f64> = .None,
+    pub output_price: Option<f64> = .None,
+    pub reasoning: bool = false,
+}
+
+/// Prices come as text or as numbers.
+fn read_price(value: Option<std.json.Value>) -> Option<f64> {
+    let .Some(given) = value else { return .None }
+    if given.as_f64() is .Some(number) {
+        return .Some(number)
     }
+    let text = given.as_str() ?? return .None
+    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Reads a `/models` response, ordered by id. Entries that make no sense are left out.
+pub fn parse_models(text: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let entries = std.json.Cursor.new(text).get_field("data") ?? return out
+    let .Some(list) = entries else { return out }
+    let rest = list
+    loop {
+        let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
+        let .Some(element) = next else { break }
+        let entry = element.decode<ModelEntry>() ?? ModelEntry {}
+        if entry.id.is_empty() {
+            continue
+        }
+        let parameters = entry.supported_parameters ?? []
+        let pricing = entry.pricing ?? PricingEntry {}
+        out.push(ModelInfo {
+            id: entry.id.clone(),
+            name: (entry.name ?? entry.id).clone(),
+            context_length: entry.context_length ?? 0,
+            input_price: read_price(pricing.prompt),
+            output_price: read_price(pricing.completion),
+            reasoning: parameters.contains("reasoning") || parameters.contains("include_reasoning"),
+        })
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }
 
-/// Lists chat model ids from the OpenAI-compatible `/models` endpoint.
-/// Returns an empty list when the provider cannot be reached or refuses the key.
-pub fn list_models(base_url: str, api_key: str) -> Vec<str> needs {
+/// The models of the OpenAI-compatible `/models` endpoint.
+pub fn list_models(base_url: str, api_key: str) -> Vec<ModelInfo> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
-} {
+} fails { ChatError } {
     let request = http.ClientRequest.get("${base_url}/models")
-    let header_ok = true
     request.headers.set("Authorization", "Bearer ${api_key}") catch {
-        err => {
-            let why = std.text.show(err)
-            let _ = why
-            header_ok = false
-        }
+        _ => fail ChatError.InvalidHeader { detail: "api key rejected as a header value" }
     }
-    if !header_ok {
-        return []
+    let body = http.get_text(request, http.StreamConfig {}) catch {
+        err => fail ChatError.Http { detail: err.describe() }
     }
-    let body: Option<str> = try {
-        Option.Some(http.get_text(request, http.StreamConfig {})?)
-    } catch {
-        err => {
-            let reason = err.describe()
-            let _ = reason
-            Option.None
-        }
-    }
-    match body {
-        .Some(text) => parse_model_ids(text),
-        .None => []
-    }
+    parse_models(body)
 }
 
 /// Streams one chat-completions step. `on_event` sees text and reasoning deltas;

@@ -1,0 +1,155 @@
+/// Styled rows, and putting them on the screen in the colours of a theme.
+namespace gambit.tui
+
+/// Text in one style.
+@derive(std.Eq, std.Show)
+pub struct Piece {
+    pub text: str,
+    pub ink: Ink = .Body,
+    pub ground: Option<Ink> = .None,
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub strike: bool = false,
+}
+
+/// One row of the screen.
+@derive(std.Eq, std.Show)
+pub struct Row {
+    pub pieces: Vec<Piece> = [],
+    /// Background over the whole width.
+    pub ground: Option<Ink> = .None,
+}
+
+pub fn Row.text(row: Row) -> str {
+    let out: str = ""
+    for piece in row.pieces {
+        out.push(piece.text)
+    }
+    out
+}
+
+/// The number of a theme, or of the first one when no theme has this id.
+pub fn theme_index(id: str) -> u64 {
+    for i in 0..THEMES.len() {
+        if THEMES[i].id == id {
+            return i
+        }
+    }
+    0
+}
+
+fn hex_of(theme: u64, ink: Ink) -> u32 {
+    for i in 0..INKS.len() {
+        if INKS[i] == ink {
+            return THEMES[theme].colors[i]
+        }
+    }
+    0
+}
+
+pub fn color(theme: u64, ink: Ink) -> tui.Color { tui.Color.hex(hex_of(theme, ink)) }
+
+/// A colour between two, `share` of the way.
+pub fn blend(from: u32, to: u32, share: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = ((from >> shift) & 255).to_f32()
+        let b = ((to >> shift) & 255).to_f32()
+        out |= std.f32.round(a + (b - a) * share).to_u32() << shift
+    }
+    out
+}
+
+fn pen(theme: u64, ink: Ink) -> tui.InkPen { tui.InkPen { foreground: color(theme, ink) } }
+
+/// The theme for the toolkit's own widgets.
+pub fn widget_theme(base: tui.Theme, theme: u64) -> tui.Theme {
+    tui.Theme {
+        sunken: color(theme, .Background),
+        base: color(theme, .Background),
+        raised: color(theme, .Header),
+        overlay: color(theme, .Panel),
+        selected: color(theme, .SelectedGround),
+        text: pen(theme, .Body),
+        title: pen(theme, .Heading),
+        quiet: pen(theme, .Muted),
+        faint: pen(theme, .Status),
+        accent: pen(theme, .Accent),
+        link: pen(theme, .Link),
+        ok: pen(theme, .Success),
+        warn: pen(theme, .Warning),
+        danger: pen(theme, .Error),
+        border: color(theme, .Border),
+        border_focus: color(theme, .Accent),
+        ..base.clone()
+    }
+}
+
+/// Text without what could steer the terminal: replies and tool output are not to be trusted.
+fn safe(text: str) -> str { if terminal.has_term_hazard(text) { terminal.sanitize(text) } else { text.clone() } }
+
+fn style_of(theme: u64, piece: Piece) -> tui.Style {
+    tui.Style {
+        foreground: color(theme, piece.ink),
+        background: if piece.ground is .Some(ground) { color(theme, ground) } else { tui.Color {} },
+        bold: piece.bold,
+        dim: piece.dim,
+        italic: piece.italic,
+        underline: piece.underline,
+        strike: piece.strike,
+    }
+}
+
+/// Text that hugs its content.
+pub fn draw_pieces(mut v: tui.View<Msg>, theme: u64, pieces: Vec<Piece>) {
+    v.rich(tui.TextOptions {}) { mut v =>
+        for piece in pieces {
+            v.span(safe(piece.text), style_of(theme, piece))
+        }
+    }
+}
+
+/// A row over the whole width.
+pub fn draw_row(mut v: tui.View<Msg>, theme: u64, row: Row) {
+    let ground = if row.ground is .Some(ink) { color(theme, ink) } else { tui.Color {} }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: ground, clip: true }) { mut v =>
+        if row.pieces.is_empty() {
+            v.text(" ", tui.TextOptions { background: ground })
+        } else {
+            v.rich(tui.TextOptions { background: ground, width: .Fill }) { mut v =>
+                for piece in row.pieces {
+                    v.span(safe(piece.text), style_of(theme, piece))
+                }
+            }
+        }
+    }
+}
+
+/// Pieces cut to a width, with an ellipsis when something is missing.
+pub fn fit(pieces: Vec<Piece>, cols: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let left = cols
+    for piece in pieces {
+        let width = gambit.markdown.width_of(piece.text)
+        if width <= left {
+            out.push(piece.clone())
+            left -= width
+            continue
+        }
+        if left > 0 {
+            out.push(Piece { text: ui.tokens.fit(piece.text, left, .Right), ..piece.clone() })
+        }
+        return out
+    }
+    out
+}
+
+pub fn blanks(count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(" ")
+    }
+    out
+}

@@ -1,0 +1,70 @@
+namespace gambit.paths
+
+test "Windows paths with a drive are absolute and keep their drive" {
+    assert resolve_in(.Windows, "C:\\work", "D:/other/x.txt").contains("D:")
+    assert to_slash_in(.Windows, resolve_in(.Windows, "C:\\work", "src/../a.txt")) == "C:/work/a.txt"
+}
+
+test "POSIX paths resolve from the base unless absolute" {
+    assert resolve_in(.Posix, "/work", "src/a.txt") == "/work/src/a.txt"
+    assert resolve_in(.Posix, "/work", "/etc/hosts") == "/etc/hosts"
+    assert resolve_in(.Posix, "/work", "../x") == "/x"
+}
+
+test "display shortens paths inside the root and leaves others whole" {
+    assert display_in(.Windows, "C:\\work", "C:\\work\\src\\a.txt") == "src/a.txt"
+    assert display_in(.Windows, "C:\\work", "c:/WORK/src/a.txt") == "src/a.txt"
+    assert display_in(.Windows, "C:\\work", "./src/a.txt") == "src/a.txt"
+    assert display_in(.Windows, "C:\\work", "C:\\workshop\\a.txt") == "C:/workshop/a.txt"
+    assert display_in(.Posix, "/work", "src/a.txt") == "src/a.txt"
+    assert display_in(.Posix, "/work", "../b.txt") == "/b.txt"
+    assert display_in(.Posix, "/work", ".") == "."
+}
+
+test "a folder does not contain its look-alike neighbour" {
+    assert contains_in(.Posix, "/work", "/work/a")
+    assert contains_in(.Posix, "/work", "/work")
+    assert !contains_in(.Posix, "/work", "/workshop")
+    assert !contains_in(.Posix, "/work", "/work/../etc")
+}
+
+test "Windows compares paths without case, POSIX with" {
+    assert same_in(.Windows, "C:\\Work\\", "c:/work")
+    assert !same_in(.Posix, "/Work", "/work")
+}
+
+test "home comes from USERPROFILE on Windows and HOME elsewhere" {
+    let both = std.sys.EnvMap.from([("HOME", "/c/Users/u"), ("USERPROFILE", "C:\\Users\\u")])?
+    provide { std.sys.Env.Fixed(both) } {
+        assert home_dir_in(.Windows) == .Some("C:\\Users\\u")
+        assert home_dir_in(.Posix) == .Some("/c/Users/u")
+    }
+    let only_home = std.sys.EnvMap.from([("HOME", "C:/Users/u")])?
+    provide { std.sys.Env.Fixed(only_home) } {
+        assert home_dir_in(.Windows) == .Some("C:/Users/u")
+    }
+    provide { std.sys.Env.Empty } {
+        assert home_dir_in(.Posix).is_none()
+    }
+}
+
+test "the project is the nearest folder with .git" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/a/b")?
+        std.sys.Fs.make_dir_all("/plain/a")?
+        assert to_slash(project_root("/repo/a/b")) == "/repo"
+        assert to_slash(project_root("/plain/a")) == "/plain/a"
+    }
+}
+
+test "the bash program runs in the same file system as Gambit" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command(bash_program())
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "uname -s")
+        let out = std.sys.Process.run_status(cmd)?
+        // WSL answers Linux on a Windows host.
+        assert !(std.os.target() is .Windows) || !out.stdout.contains("Linux")
+    }
+}
