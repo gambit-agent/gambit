@@ -1,0 +1,86 @@
+/// A git worktree for an agent, so that parallel edits cannot collide.
+namespace gambit.roles
+
+const MAX_LISTED: u64 = 30
+
+@derive(std.Eq, std.Show)
+pub struct Worktree {
+    /// Checkout the agent works in.
+    pub path: str,
+    /// The workspace in it. Differs when Gambit was opened in a folder of the repository.
+    pub root: str,
+    pub branch: str,
+    /// Commit it started from.
+    pub base: str,
+    pub repository: str,
+}
+
+/// Why there is no worktree.
+@derive(std.Eq, std.Show)
+pub struct WorktreeError {
+    pub message: str,
+}
+
+fn git(folder: str, args: Vec<str>) -> str needs { std.sys.Process } fails { WorktreeError } {
+    let cmd = std.sys.command("git")
+    for text in args {
+        std.sys.arg(mut cmd, text)
+    }
+    std.sys.in_dir(mut cmd, folder)
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail WorktreeError { message: "git cannot be started: ${std.text.show(kind)}" }
+    }
+    if !(output.status is .Code(0)) {
+        let said = output.stderr.trim()
+        fail WorktreeError { message: if said.is_empty() { "git ${args[0]} failed" } else { said.clone() } }
+    }
+    output.stdout.trim_end().clone()
+}
+
+/// Checks out the last commit for the agent `id`. Not to be called twice at once: git locks.
+pub fn create_worktree(root: str, data_dir: str, id: str) -> Worktree needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    let (top, base) = try { (git(root, ["rev-parse", "--show-toplevel"])?, git(root, ["rev-parse", "--verify", "HEAD"])?) } catch {
+        error => fail WorktreeError { message: "isolation \"worktree\" needs a git repository with at least one commit: ${error.message}" }
+    }
+    let short = id[0..id.floor_char_boundary(std.num.min(8, id.len()))].clone()
+    let branch = "gambit/agent-${short}"
+    let folder = gambit.paths.join(data_dir, "worktrees")
+    let parts = gambit.paths.to_slash(top).split("/")
+    let name = parts[parts.len() - 1].clone()
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, .. } => fail WorktreeError { message: "Cannot create ${folder}: ${std.text.show(kind)}" }
+    }
+    let path = gambit.paths.join(folder, "${name}-${short}")
+    let _ = git(top, ["worktree", "add", "-b", branch.clone(), path.clone(), base.clone()])?
+    // Links are followed in what git reports, but perhaps not in the workspace.
+    let inner = gambit.paths.display(std.sys.Fs.resolve(top) ?? top.clone(), std.sys.Fs.resolve(root) ?? root.clone())
+    let inside = if inner == "." { path.clone() } else { gambit.paths.resolve(path, inner) }
+    // A folder git does not track is missing in a fresh checkout.
+    std.sys.Fs.make_dir_all(inside) ?? ()
+    Worktree { path, root: inside, branch, base, repository: top }
+}
+
+/// Removes the worktree when nothing changed in it. Otherwise it stays, and the answer tells where
+/// the changes are and how to bring them over.
+pub fn finish_worktree(tree: Worktree) -> Option<str> needs { std.sys.Process } fails { WorktreeError } {
+    // Staging makes new files part of the difference.
+    let _ = git(tree.path, ["add", "--all"])?
+    let changed = git(tree.path, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", tree.base.clone()])?
+    if changed.is_empty() && git(tree.path, ["rev-parse", "HEAD"])? == tree.base {
+        let _ = git(tree.repository, ["worktree", "remove", "--force", tree.path.clone()])?
+        let _ = git(tree.repository, ["branch", "-D", tree.branch.clone()])?
+        return .None
+    }
+    let files = changed.lines()
+    let shown: Vec<str> = files.slice(0, std.num.min(files.len(), MAX_LISTED)).map { file => "- ${file}" }
+    if files.len() > MAX_LISTED {
+        shown.push("- and ${files.len() - MAX_LISTED} more")
+    }
+    let place = gambit.paths.to_slash(tree.path)
+    .Some("[The agent worked in an isolated git worktree. Its changes are NOT in your workspace yet.]\nWorktree: ${tree.path} (branch ${tree.branch}, all changes staged)\nChanged files:\n${std.text.join(shown, "\n")}\nReview: git -C \"${place}\" diff --cached ${tree.base}\nBring over (from the repository root): git -C \"${place}\" diff --cached --binary ${tree.base} | git apply\nClean up afterwards: git worktree remove --force \"${place}\" && git branch -D ${tree.branch}")
+}
+
+/// What the agent is told about where it works.
+pub fn Worktree.describe(tree: Worktree) -> str {
+    "## Isolated worktree\n\nYou work in your own git worktree: ${tree.root} (branch ${tree.branch}). This replaces the working directory and branch given above.\nEvery built-in tool already uses it, so use relative paths, and never reach into the original checkout by absolute path.\nIt was created from the last commit. Uncommitted changes and ignored files such as installed dependencies are not here; install what you need.\nYou do not need to commit. Your changes are handed to the agent that started you."
+}

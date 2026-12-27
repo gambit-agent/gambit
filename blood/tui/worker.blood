@@ -42,11 +42,61 @@ fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
     let _ = line.waker.wake()
 }
 
+/// Decides about a call, for the conversation or an agent called `who`, and asks the user when the
+/// rules and the mode do not say.
+fn judge_call(
+    line: Line,
+    controls: Controls,
+    answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
+    ready: gambit.launch.Ready,
+    who: str,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+) -> gambit.agent.Verdict needs { terminal.TermWakeSys, std.sys.Fs } {
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    if ready.judge.outside_bounds(limits, facts) is .Some(reason) {
+        return .Deny(reason.clone())
+    }
+    match gambit.permissions.decide(current_mode(controls), ready.judge.ruling(facts), facts) {
+        .Allow => .Allow,
+        .Deny(reason) => .Deny(reason.clone()),
+        .Ask { always, because } => {
+            // One question at a time, whoever asks.
+            while !asking.acquire_timeout(1, std.time.millis(100)) {
+                if answers.is_closed() {
+                    return .Deny("Gambit is closing.")
+                }
+            }
+            defer asking.release(1)
+            // An answer nobody waited for must not count for this question.
+            while answers.try_recv().is_ok() {}
+            let shown = Call { name: call.function.name.clone(), arguments: call.function.arguments.clone() }
+            tell(line, Msg.Ask { question: Question {
+                who: who.clone(),
+                subject: question_for(shown),
+                always: always.clone(),
+                because: because.clone(),
+                change: gambit.tools.preview(ready.agent.workspace, call.function.name, call.function.arguments),
+            } })
+            // Closing the UI closes the channel, which denies.
+            let reply = answers.recv() ?? Reply.Deny
+            if reply is .Always && always is .Some(rule) {
+                ready.judge.store.add(.Allow, rule, false) catch {
+                    error => tell(line, Msg.Fault { text: error.message.clone() })
+                }
+            }
+            if reply is .Deny { .Deny("The user denied permission for ${facts.tool}.") } else { .Allow }
+        }
+    }
+}
+
 /// Shows a turn in the UI, saves it, and asks the user.
 layer Screen(
     line: view Line,
     controls: view Controls,
     answers: view std.sync.Channel<Reply>,
+    asking: view std.sync.Semaphore,
     ready: view gambit.launch.Ready,
     session: view gambit.session.Session,
 ): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -64,42 +114,44 @@ layer Screen(
             .ToolEnd { output, status, .. } => tell(line, Msg.ToolEnd { output: output.clone(), status }),
             .Compacting => tell(line, Msg.Compacting),
             .Compacted { saving, .. } => tell(line, Msg.Note { text: saving.text() }),
+            .Heard(letter) => tell(line, Msg.Heard { letter: letter.clone() }),
+            .Spent { usage, context } => tell(line, Msg.Spent { usage, context }),
         }
     }
 
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> gambit.agent.Verdict {
-        let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
-        if ready.judge.outside_limits(limits, facts) is .Some(reason) {
-            return .Deny(reason.clone())
-        }
-        match gambit.permissions.decide(current_mode(controls), ready.judge.ruling(facts), facts) {
-            .Allow => .Allow,
-            .Deny(reason) => .Deny(reason.clone()),
-            .Ask { always, because } => {
-                // An answer nobody waited for must not count for this question.
-                while answers.try_recv().is_ok() {}
-                let shown = Call { name: call.function.name.clone(), arguments: call.function.arguments.clone() }
-                tell(line, Msg.Ask { question: Question {
-                    subject: question_for(shown),
-                    always: always.clone(),
-                    because: because.clone(),
-                    change: gambit.tools.preview(ready.agent.workspace, call.function.name, call.function.arguments),
-                } })
-                // Closing the UI closes the channel, which denies.
-                let reply = answers.recv() ?? Reply.Deny
-                if reply is .Always && always is .Some(rule) {
-                    ready.judge.store.add(.Allow, rule, false) catch {
-                        error => tell(line, Msg.Fault { text: error.message.clone() })
-                    }
-                }
-                if reply is .Deny { .Deny("The user denied permission for ${facts.tool}.") } else { .Allow }
-            }
-        }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> gambit.agent.Verdict {
+        judge_call(line, controls, answers, asking, ready, "", call, limits)
     }
 
     fn may_read(path: str) -> bool { ready.judge.may_read(path) }
 
     fn stopped() -> bool { is_stopping(controls) }
+}
+
+/// Shows what agents do until the channel is closed.
+pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let line = Line { inbox, waker }
+    loop {
+        let item = news.recv() catch { std.sync.ChannelClosed { .. } => return }
+        tell(line, Msg.Agent { id: item.id.clone(), event: item.event.clone() })
+    }
+}
+
+/// Answers the calls of agents, asking the user when it has to, until the channel is closed.
+pub fn answer_agents(
+    board: gambit.agent.Board,
+    answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
+    inbox: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    controls: Controls,
+    ready: gambit.launch.Ready,
+) needs { terminal.TermWakeSys, std.sys.Fs } {
+    let line = Line { inbox, waker }
+    loop {
+        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        board.answer(ask.ticket, judge_call(line, controls, answers, asking, ready, ask.who, ask.call, ask.limits))
+    }
 }
 
 /// A point in time where the user is: the date with the time, and the time alone.
@@ -171,6 +223,8 @@ fn run_turn(
     line: Line,
     controls: Controls,
     answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
+    board: gambit.agent.Board,
     mut ready: gambit.launch.Ready,
     session: gambit.session.Session,
     move messages: Vec<gambit.providers.Message>,
@@ -190,20 +244,23 @@ fn run_turn(
         tell(line, Msg.Attached { files: start.files.clone() })
     }
     let history = messages
-    match try gambit.launch.save_start(session, start) {
-        .Ok(before) => history.append_move(before),
-        .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+    if !start.prompt.is_empty() {
+        match try gambit.launch.save_start(session, start) {
+            .Ok(before) => history.append_move(before),
+            .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+        }
     }
-    ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
+    ready.brief(session.id)
     ready.agent.active = start.active.clone()
     ready.agent.window = controls.window.load(.Acquire)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
-    let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
-        gambit.agent.run_prompt(ready.agent, history, start.prompt.clone())
+    let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, asking, ready, session) } {
+        gambit.agent.run_prompt(ready.agent, .Some(board), history, start.prompt.clone())
     }
     tell(line, Msg.TurnDone {
         context: outcome.context_tokens,
-        cost: outcome.usage.cost,
+        // Counted step by step already.
+        cost: 0.0,
         error: outcome.error.clone(),
         interrupted: outcome.interrupted,
     })
@@ -216,6 +273,7 @@ fn compact(
     line: Line,
     controls: Controls,
     answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
     mut ready: gambit.launch.Ready,
     session: gambit.session.Session,
     move messages: Vec<gambit.providers.Message>,
@@ -231,7 +289,7 @@ fn compact(
     std.sys.Fs,
 } {
     ready.agent.window = controls.window.load(.Acquire)
-    let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, ready, session) } {
+    let outcome = provide { gambit.agent.Model.Live, Screen(line, controls, answers, asking, ready, session) } {
         gambit.agent.compact_now(ready.agent, messages, focus)
     }
     if !outcome.done && !is_stopping(controls) {
@@ -281,9 +339,11 @@ fn run_own_command(line: Line, controls: Controls, ready: gambit.launch.Ready, s
 pub fn work(
     requests: std.sync.Channel<Job>,
     answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
     inbox: std.sync.Sink<Msg>,
     waker: terminal.Waker,
     controls: Controls,
+    board: gambit.agent.Board,
     settings: gambit.launch.Ready,
     first: gambit.session.Session,
     history: Vec<gambit.session.Record>,
@@ -303,7 +363,8 @@ pub fn work(
     let session = first.clone()
     let messages = gambit.session.to_messages(history)
     let root = ready.agent.workspace.root.clone()
-    ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
+    ready.brief(session.id)
+    board.open(session.id)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     loop {
         let job = requests.recv() catch {
@@ -311,13 +372,16 @@ pub fn work(
         }
         match job {
             .Run(prompt) => {
-                messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), gambit.launch.start_prompt(ready, prompt))
+                messages = run_turn(line, controls, answers, asking, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_prompt(ready, prompt))
+            }
+            .Continue => {
+                messages = run_turn(line, controls, answers, asking, board, mut ready, session, std.mem.take(mut messages), gambit.launch.TurnStart { prompt: "" })
             }
             .RunSkill { name, task } => match try gambit.launch.start_skill(ready, name, task) {
-                .Ok(start) => messages = run_turn(line, controls, answers, mut ready, session, std.mem.take(mut messages), start),
+                .Ok(start) => messages = run_turn(line, controls, answers, asking, board, mut ready, session, std.mem.take(mut messages), start),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
-            .Compact(focus) => messages = compact(line, controls, answers, mut ready, session, std.mem.take(mut messages), focus),
+            .Compact(focus) => messages = compact(line, controls, answers, asking, mut ready, session, std.mem.take(mut messages), focus),
             .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
@@ -341,6 +405,10 @@ pub fn work(
             .SetTheme(id) => if !gambit.config.write_theme(ready.data_dir, id) {
                 tell(line, Msg.Fault { text: "Could not save the theme in config.json." })
             },
+            .SetSidebar(on) => if !gambit.config.write_sidebar(ready.data_dir, on) {
+                tell(line, Msg.Fault { text: "Could not save the choice in config.json." })
+            },
+            .ListRoles => tell(line, Msg.Note { text: gambit.launch.describe_agents(ready) }),
             .ListModels => tell_models(line, ready),
             .ListSessions => {
                 let items: Vec<Choice> = []
@@ -356,6 +424,7 @@ pub fn work(
                         tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages) })
                         session = opened.clone()
                         ready.briefing.refresh()
+                        board.open(session.id)
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
@@ -367,6 +436,7 @@ pub fn work(
                         messages = []
                         session = started.clone()
                         ready.briefing.refresh()
+                        board.open(session.id)
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }

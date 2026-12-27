@@ -1,0 +1,572 @@
+/// The work going on beside the conversation: agents and commands, their messages and results.
+///
+/// Everybody works on one board: the conversation, the agents it started, the ones those started,
+/// and the user interface, each in a task of its own. Whoever puts work on it does not run it;
+/// `dispatch` does.
+namespace gambit.agent
+
+/// Most output of a command that is kept while it runs; older output is dropped.
+const MAX_LIVE_OUTPUT: u64 = 200_000
+/// Longest result told without being asked for.
+const MAX_REPORT: u64 = 4_000
+/// How long to wait before looking again whether something happened.
+const LOOK_AGAIN_NS: u64 = 50_000_000
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TaskKind {
+    Command,
+    Agent,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TaskStatus {
+    /// Waits for others of its batch.
+    Waiting,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub fn TaskStatus.word(status: TaskStatus) -> str {
+    match status {
+        .Waiting => "pending",
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn TaskStatus.is_over(status: TaskStatus) -> bool { status is .Completed | .Failed | .Cancelled }
+
+/// One piece of work, as others see it.
+@derive(std.Eq, std.Show)
+pub struct Task {
+    pub id: str,
+    pub kind: TaskKind,
+    pub title: str,
+    pub status: TaskStatus,
+    /// Nobody waits for it, so its result is reported.
+    pub background: bool,
+    /// Conversation it belongs to.
+    pub session: str,
+    /// Agent that started it. Empty for the conversation itself.
+    pub started_by: str = "",
+    /// Role of an agent.
+    pub role: str = "",
+    /// Model of an agent.
+    pub model: str = "",
+    /// On the monotonic clock; 0 when that has not happened.
+    pub started: u64 = 0,
+    pub finished: u64 = 0,
+    /// What it is doing, in one line.
+    pub progress: str = "",
+    pub error: str = "",
+    pub usage: gambit.providers.Usage = gambit.providers.Usage {},
+}
+
+/// Something to read for whoever works.
+@derive(std.Eq, std.Show)
+pub enum Letter {
+    /// From the user.
+    User { text: str },
+    /// From the agent that started this one.
+    Starter { text: str },
+    /// What came out of work in the background.
+    Report { title: str, text: str, ok: bool },
+}
+
+/// An agent's assignment.
+@derive(std.Eq, std.Show)
+pub struct AgentWork {
+    pub role: gambit.roles.Role,
+    pub prompt: str,
+    pub isolated: bool,
+    /// What it works with; `me` and `workspace` are filled in when it starts.
+    pub config: AgentConfig,
+    /// What it knew when it was stopped or finished before.
+    pub history: Vec<gambit.providers.Message> = [],
+    pub tree: Option<gambit.roles.Worktree> = .None,
+    /// Agents of a batch that run at the same time, and the batch's name.
+    pub batch: str = "",
+    pub width: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Work {
+    Command { workspace: gambit.tools.Workspace, command: gambit.tools.Command },
+    Agent { work: AgentWork },
+}
+
+struct Entry {
+    number: u64,
+    task: Task,
+    work: Work,
+    mail: Vec<Letter> = [],
+    /// Whether it still reads its mail.
+    reads: bool = true,
+    stop: bool = false,
+    output: str = "",
+    /// How many wait for it.
+    awaited: u64 = 0,
+}
+
+pub struct BoardState {
+    entries: Vec<Entry> = [],
+    next: u64 = 1,
+    /// For the conversation itself.
+    mail: Vec<Letter> = [],
+    /// The conversation that is open. Reports for others are not kept.
+    session: str = "",
+    /// Answers to calls that nobody has taken yet.
+    answers: Vec<(u64, Verdict)> = [],
+}
+
+pub fn BoardState.new() -> BoardState { BoardState {} }
+
+/// The parts of the board. Whoever starts Gambit owns them.
+@derive(Copy)
+pub struct Board {
+    pub state: view std.sync.Mutex<BoardState>,
+    pub queue: view std.sync.Channel<u64>,
+    pub changed: view std.sync.WaitFlag,
+    /// Held while git changes the list of worktrees.
+    pub trees: view std.sync.Mutex<u64>,
+    /// What agents do, for whoever shows it. Closed when nobody does.
+    pub news: view std.sync.Channel<News>,
+    /// Calls of agents that wait for `answer`.
+    pub asks: view std.sync.Channel<Ask>,
+}
+
+/// Something an agent did.
+@derive(std.Eq, std.Show)
+pub struct News {
+    pub id: str,
+    pub event: Event,
+}
+
+/// A call an agent wants to make.
+@derive(std.Eq, std.Show)
+pub struct Ask {
+    pub ticket: u64,
+    /// Title of the agent.
+    pub who: str,
+    pub call: gambit.providers.ToolCall,
+    pub limits: Vec<Vec<gambit.tools.Active>>,
+}
+
+fn find_entry(state: BoardState, id: str) -> Option<u64> {
+    for i in 0..state.entries.len() {
+        if state.entries[i].task.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_number(state: BoardState, number: u64) -> Option<u64> {
+    for i in 0..state.entries.len() {
+        if state.entries[i].number == number {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Puts work on the board.
+pub fn Board.add(board: Board, task: Task, work: Work) {
+    let number = board.state.with { mut state =>
+        let number = state.next
+        state.next += 1
+        state.entries.push(Entry { number, task: task.clone(), work: work.clone(), reads: task.kind == TaskKind.Agent })
+        number
+    }
+    let _ = board.queue.try_send(number)
+    board.changed.notify_all()
+}
+
+/// Says which conversation is open now.
+pub fn Board.open(board: Board, session: str) {
+    board.state.with { mut state =>
+        state.session = session.clone()
+        state.mail = []
+    }
+}
+
+/// The work of a conversation, oldest first.
+pub fn Board.tasks(board: Board, session: str) -> Vec<Task> {
+    board.state.with { mut state =>
+        let out: Vec<Task> = []
+        for entry in state.entries {
+            if entry.task.session == session {
+                out.push(entry.task.clone())
+            }
+        }
+        out
+    }
+}
+
+pub fn Board.task(board: Board, id: str) -> Option<Task> {
+    board.state.with { mut state =>
+        match find_entry(state, id) {
+            .Some(i) => .Some(state.entries[i].task.clone()),
+            .None => .None,
+        }
+    }
+}
+
+pub fn Board.output(board: Board, id: str) -> str {
+    board.state.with { mut state =>
+        match find_entry(state, id) {
+            .Some(i) => state.entries[i].output.clone(),
+            .None => "",
+        }
+    }
+}
+
+/// Stops work and everything it started.
+pub fn Board.stop(board: Board, id: str) {
+    board.state.with { mut state =>
+        let ids: Vec<str> = [id.clone()]
+        let at: u64 = 0
+        while at < ids.len() {
+            for i in 0..state.entries.len() {
+                if state.entries[i].task.id == ids[at] {
+                    state.entries[i].stop = true
+                } else if state.entries[i].task.started_by == ids[at] {
+                    ids.push(state.entries[i].task.id.clone())
+                }
+            }
+            at += 1
+        }
+    }
+    board.changed.notify_all()
+}
+
+/// Stops all work of a conversation.
+pub fn Board.stop_all(board: Board, session: str) {
+    for task in board.tasks(session) {
+        if !task.status.is_over() {
+            board.stop(task.id)
+        }
+    }
+}
+
+/// Leaves a letter for an agent, or for the conversation when `id` is empty. False when the agent
+/// no longer reads.
+pub fn Board.post(board: Board, id: str, letter: Letter) -> bool {
+    let taken = board.state.with { mut state =>
+        if id.is_empty() {
+            state.mail.push(letter.clone())
+            return true
+        }
+        let .Some(i) = find_entry(state, id) else { return false }
+        if state.entries[i].reads {
+            state.entries[i].mail.push(letter.clone())
+        }
+        state.entries[i].reads
+    }
+    board.changed.notify_all()
+    taken
+}
+
+/// The letters for an agent, or for the conversation.
+pub fn Board.take(board: Board, id: str) -> Vec<Letter> {
+    board.state.with { mut state =>
+        if id.is_empty() {
+            return std.mem.take(mut state.mail)
+        }
+        match find_entry(state, id) {
+            .Some(i) => std.mem.take(mut state.entries[i].mail),
+            .None => [],
+        }
+    }
+}
+
+pub fn Board.has_mail(board: Board, id: str) -> bool {
+    board.state.with { mut state =>
+        if id.is_empty() {
+            return !state.mail.is_empty()
+        }
+        match find_entry(state, id) {
+            .Some(i) => !state.entries[i].mail.is_empty(),
+            .None => false,
+        }
+    }
+}
+
+/// Says that an agent is about to finish. False when it still has letters to read: a letter is
+/// either read or refused, never taken and then lost.
+fn Board.leave(board: Board, id: str) -> bool {
+    board.state.with { mut state =>
+        let .Some(i) = find_entry(state, id) else { return true }
+        if state.entries[i].mail.is_empty() {
+            state.entries[i].reads = false
+        }
+        !state.entries[i].reads
+    }
+}
+
+/// Counts someone who waits, or stops counting them.
+fn Board.await_task(board: Board, id: str, waiting: bool) {
+    board.state.with { mut state =>
+        if find_entry(state, id) is .Some(i) {
+            let count = state.entries[i].awaited
+            state.entries[i].awaited = if waiting { count + 1 } else { count - std.num.min(count, 1) }
+        }
+    }
+}
+
+/// Lets work go on without whoever waits for it. False when it is over already.
+fn Board.detach(board: Board, id: str) -> bool {
+    board.state.with { mut state =>
+        let .Some(i) = find_entry(state, id) else { return false }
+        if state.entries[i].task.status.is_over() {
+            return false
+        }
+        state.entries[i].task.background = true
+        true
+    }
+}
+
+/// Takes a finished command off the board. Those someone waited for would only pile up.
+fn Board.forget(board: Board, id: str) { board.state.with { mut state => state.entries.retain { entry => entry.task.id != id } } }
+
+/// Waits a moment, or until something on the board changes.
+pub fn Board.pause(board: Board) { let _ = board.changed.wait_timeout(LOOK_AGAIN_NS) }
+
+/// Puts a finished agent back to work with `prompt`. False when it is not finished.
+fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
+    let number: Option<u64> = board.state.with { mut state =>
+        let .Some(i) = find_entry(state, id) else { return .None }
+        if !state.entries[i].task.status.is_over() {
+            return .None
+        }
+        let .Agent(old) = state.entries[i].work.clone() else { return .None }
+        let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
+        let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
+        state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+        state.entries[i].reads = true
+        state.entries[i].stop = false
+        state.entries[i].task = Task { status: .Waiting, background, finished: 0, error: "", progress: "Continuing after a message", ..state.entries[i].task.clone() }
+        .Some(state.entries[i].number)
+    }
+    let .Some(found) = number else { return false }
+    let _ = board.queue.try_send(found)
+    board.changed.notify_all()
+    true
+}
+
+/// Writes to an agent as the user. One that is finished goes on.
+pub fn Board.write_to(board: Board, id: str, text: str) -> bool {
+    let letter = Letter.User { text: text.clone() }
+    // It may finish between the two, or start again.
+    for _ in 0..3 {
+        if board.post(id, letter) || board.reopen(id, letter_text(letter), true) {
+            return true
+        }
+        board.pause()
+    }
+    false
+}
+
+fn name_of(kind: TaskKind) -> str { if kind is .Agent { "agent" } else { "command" } }
+
+/// What whoever started background work is told when it ends.
+fn report_of(task: Task, output: str, others: Vec<Task>) -> str {
+    let text = output.trim()
+    let shown = if text.len() <= MAX_REPORT {
+        text.clone()
+    } else if task.kind is .Command {
+        // A command says what went wrong at the end, an agent what matters at the start.
+        "[shortened; readTaskOutput has all ${text.len()} characters]\n${text[text.floor_char_boundary(text.len() - MAX_REPORT)..]}"
+    } else {
+        "${text[0..text.floor_char_boundary(MAX_REPORT)]}\n[shortened; readTaskOutput has all ${text.len()} characters]"
+    }
+    let name = "Background ${name_of(task.kind)} \"${task.title}\""
+    let parts: Vec<str> = []
+    if task.error.is_empty() {
+        parts.push("${name} finished (task ${task.id}).")
+        parts.push("Its result:\n\n${if shown.is_empty() { "(no output)" } else { shown }}")
+    } else {
+        parts.push("${name} failed: ${task.error}${if task.kind is .Agent { "\nIts work may be incomplete" } else { "" }} (task ${task.id}).")
+        if !shown.is_empty() {
+            parts.push("Its output:\n\n${shown}")
+        }
+    }
+    let still: Vec<str> = []
+    for other in others {
+        if other.id != task.id && !other.status.is_over() && other.started_by == task.started_by {
+            still.push("\"${other.title}\" (task ${other.id})")
+        }
+    }
+    if !still.is_empty() {
+        parts.push("Still working: ${std.text.join(still, ", ")}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Ends work: notes the result, and reports it when nobody waits for it. Both at once, so that
+/// nobody finds it over without its report.
+fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, error: str, now: u64) {
+    board.state.with { mut state =>
+        let .Some(i) = find_number(state, number) else { return }
+        let was_stopped = state.entries[i].stop
+        let task = Task {
+            status: if was_stopped { .Cancelled } else { status },
+            error: if was_stopped { "" } else { error.clone() },
+            finished: now,
+            ..state.entries[i].task.clone()
+        }
+        state.entries[i].task = task.clone()
+        state.entries[i].output = output.clone()
+        state.entries[i].reads = false
+        // What was cancelled on request is no news.
+        if !task.background || state.entries[i].awaited > 0 || was_stopped {
+            return
+        }
+        let others: Vec<Task> = []
+        for entry in state.entries {
+            if entry.task.session == task.session {
+                others.push(entry.task.clone())
+            }
+        }
+        let report = Letter.Report { title: task.title.clone(), text: report_of(task, output, others), ok: task.error.is_empty() }
+        // An agent that is gone cannot use it, but the conversation can.
+        if find_entry(state, task.started_by) is .Some(starter) && state.entries[starter].reads {
+            state.entries[starter].mail.push(report)
+        } else if task.session == state.session {
+            state.mail.push(report)
+        }
+    }
+    board.changed.notify_all()
+}
+
+/// Marks work as running, once there is room in its batch. False when it was stopped before.
+fn Board.begin(board: Board, number: u64, now: u64) -> bool {
+    loop {
+        let answer: Option<bool> = board.state.with { mut state =>
+            let .Some(i) = find_number(state, number) else { return .Some(false) }
+            if state.entries[i].stop {
+                return .Some(false)
+            }
+            if state.entries[i].work is .Agent(work) && !work.batch.is_empty() {
+                let running: u64 = 0
+                for entry in state.entries {
+                    if entry.work is .Agent(other) && other.batch == work.batch && entry.task.status is .Running {
+                        running += 1
+                    }
+                }
+                if running >= work.width {
+                    return .None
+                }
+            }
+            state.entries[i].task.status = .Running
+            state.entries[i].task.started = now
+            .Some(true)
+        }
+        if answer is .Some(may_run) {
+            board.changed.notify_all()
+            return may_run
+        }
+        board.pause()
+    }
+}
+
+/// Answers an agent that asked.
+pub fn Board.answer(board: Board, ticket: u64, verdict: Verdict) {
+    board.state.with { mut state => state.answers.push((ticket, verdict.clone())) }
+    board.changed.notify_all()
+}
+
+/// Asks the front end whether an agent may make a call.
+fn Board.ask(board: Board, number: u64, who: str, call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict {
+    let ticket = board.state.with { mut state =>
+        state.next += 1
+        state.next
+    }
+    if board.asks.try_send(Ask { ticket, who: who.clone(), call: call.clone(), limits: limits.clone() }).is_err() {
+        return .Deny("Nobody can answer any more.")
+    }
+    while !board.is_stopped(number) {
+        let found: Option<Verdict> = board.state.with { mut state =>
+            for i in 0..state.answers.len() {
+                if state.answers[i].0 == ticket {
+                    let verdict = state.answers[i].1.clone()
+                    state.answers.retain { answer => answer.0 != ticket }
+                    return .Some(verdict)
+                }
+            }
+            .None
+        }
+        if found is .Some(verdict) {
+            return verdict.clone()
+        }
+        board.pause()
+    }
+    .Deny(CANCELLED_RESULT.clone())
+}
+
+fn Board.is_stopped(board: Board, number: u64) -> bool {
+    board.state.with { mut state => if find_number(state, number) is .Some(i) { state.entries[i].stop } else { true } }
+}
+
+fn Board.note_progress(board: Board, number: u64, text: str) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            state.entries[i].task.progress = text.clone()
+        }
+    }
+}
+
+fn Board.note_usage(board: Board, number: u64, usage: gambit.providers.Usage) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            state.entries[i].task.usage = gambit.providers.usage_add(state.entries[i].task.usage, usage)
+        }
+    }
+}
+
+fn Board.add_output(board: Board, number: u64, bytes: [u8]) {
+    if bytes.len() == 0 {
+        return
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            state.entries[i].output.push(text)
+            let size = state.entries[i].output.len()
+            if size > MAX_LIVE_OUTPUT {
+                state.entries[i].output = state.entries[i].output[state.entries[i].output.floor_char_boundary(size - MAX_LIVE_OUTPUT / 2)..].clone()
+            }
+        }
+    }
+}
+
+fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {
+    board.state.with { mut state =>
+        match find_number(state, number) {
+            .Some(i) => .Some((state.entries[i].task.clone(), state.entries[i].work.clone())),
+            .None => .None,
+        }
+    }
+}
+
+/// Keeps what an agent knows, so that a later message can go on from it.
+fn Board.remember(board: Board, number: u64, work: AgentWork) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            state.entries[i].work = .Agent(work.clone())
+        }
+    }
+}
+
+/// A letter as the model reads it.
+pub fn letter_text(letter: Letter) -> str {
+    match letter {
+        .User(text) => text.clone(),
+        .Starter(text) => "[Message from the agent that started you. Take it into account now.]\n\n${text}",
+        .Report { text, .. } => "[Gambit status notice, not written by the user]\n${text}",
+    }
+}

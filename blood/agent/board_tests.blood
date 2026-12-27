@@ -1,0 +1,115 @@
+namespace gambit.agent
+
+priv fn task(id: str, started_by: str, background: bool) -> Task {
+    Task { id: id.clone(), kind: .Agent, title: "job ${id}", status: .Waiting, background, session: "s", started_by: started_by.clone(), role: "worker" }
+}
+
+priv fn seen(board: Board, id: str) -> Task { board.task(id) ?? task("missing", "", false) }
+
+priv fn work(batch: str, width: u64) -> Work {
+    let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", api_key: "k", session: "s" }
+    let role = gambit.roles.built_in()[3].clone()
+    Work.Agent(AgentWork { role, prompt: "do it", isolated: false, config, batch: batch.clone(), width })
+}
+
+/// Runs `body` with an empty board nobody works on.
+priv fn with_board(body: |Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = std.sync.WaitFlag.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let news = std.sync.Channel.new<News>(0)
+    let asks = std.sync.Channel.new<Ask>(0)
+    let board = Board { state, queue, changed, trees, news, asks }
+    board.open("s")
+    body(board)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    std.sync.WaitFlag.close(move changed)
+    true
+}
+
+test "what ends in the background is reported to whoever started it" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        board.add(task("b", "a", true), work("", 0))
+        board.add(task("c", "", false), work("", 0))
+        for number in 1..=3u64 {
+            assert board.begin(number, 10)
+        }
+        board.finish(2, .Completed, "found it", "", 20)
+        assert !board.has_mail("") && board.has_mail("a")
+        let letters = board.take("a")
+        assert letter_text(letters[0]).contains("Background agent \"job b\" finished (task b).\n\nIts result:\n\nfound it")
+        // Someone waits for this one.
+        board.finish(3, .Completed, "x", "", 20)
+        assert !board.has_mail("")
+        board.finish(1, .Failed, "", "it broke", 30)
+        let .Report { text, ok, .. } = board.take("")[0].clone() else { assert false; return }
+        assert !ok && text.contains("failed: it broke") && seen(board, "a").finished == 30
+    })
+    assert ran
+}
+
+test "a letter is read or refused, never lost" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        let _ = board.begin(1, 1)
+        assert board.post("a", Letter.Starter { text: "hurry" })
+        assert !board.leave("a") && board.take("a").len() == 1
+        assert board.leave("a") && !board.post("a", Letter.Starter { text: "too late" })
+        board.finish(1, .Completed, "done", "", 2)
+        // It goes on with what it knows.
+        assert board.write_to("a", "one more thing")
+        let task = seen(board, "a")
+        assert task.status == TaskStatus.Waiting && task.background
+        let .Some((_, again)) = board.work_of(1) else { assert false; return }
+        assert again is .Agent(_) && board.post("a", Letter.User { text: "and this" })
+        assert !board.write_to("nobody", "x")
+    })
+    assert ran
+}
+
+test "stopping reaches what was started, and is no news" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        board.add(task("b", "a", true), work("", 0))
+        board.add(task("c", "b", true), work("", 0))
+        board.add(task("d", "", true), work("", 0))
+        for number in 1..=4u64 {
+            let _ = board.begin(number, 1)
+        }
+        board.stop("a")
+        assert board.is_stopped(1) && board.is_stopped(2) && board.is_stopped(3) && !board.is_stopped(4)
+        board.finish(1, .Completed, "part", "", 2)
+        assert seen(board, "a").status == TaskStatus.Cancelled && !board.has_mail("")
+    })
+    assert ran
+}
+
+test "a batch runs only so many at once" {
+    let ran = with_board({ board =>
+        for id in ["a", "b", "c"] {
+            board.add(task(id, "", false), work("batch", 2))
+        }
+        assert board.begin(1, 1) && board.begin(2, 1)
+        // The third would wait, so it is stopped instead.
+        board.stop("c")
+        assert !board.begin(3, 1)
+        board.finish(1, .Completed, "", "", 2)
+        assert seen(board, "b").status == TaskStatus.Running
+    })
+    assert ran
+}
+
+test "long results are shortened where they matter least" {
+    let command = Task { kind: .Command, ..task("a", "", true) }
+    let long = "START${"x".repeat(9_000)}END"
+    assert report_of(command, long, []).contains("xEND") && !report_of(command, long, []).contains("START")
+    assert report_of(task("a", "", true), long, []).contains("STARTx") && !report_of(task("a", "", true), long, []).contains("END")
+    let running = Task { status: .Running, ..task("b", "", true) }
+    assert report_of(task("a", "", true), "ok", [running]).ends_with("Still working: \"job b\" (task b)")
+}

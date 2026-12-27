@@ -4,7 +4,9 @@
 /// the turn and speaks for the user; `Model` is whoever answers. Tests replace both.
 namespace gambit.agent
 
-pub const DEFAULT_MAX_STEPS: u64 = 32
+pub const DEFAULT_MAX_STEPS: u64 = 200
+/// How deep agents may start agents.
+pub const DEFAULT_MAX_DEPTH: u64 = 5
 
 const DOLLAR: str = "$"
 
@@ -36,6 +38,10 @@ pub enum Event {
     Compacting,
     /// `summary` now stands for all messages but the last `kept` and the request being worked on.
     Compacted { summary: str, kept: u64, saving: Saving }
+    /// Something arrived while the turn was running, and the model reads it now.
+    Heard { letter: Letter }
+    /// What a step cost. `context` is how full the model's window is.
+    Spent { usage: gambit.providers.Usage, context: u64 }
 }
 
 /// Whether a tool call may run.
@@ -49,9 +55,9 @@ pub enum Verdict {
 /// Whoever shows the turn and speaks for the user.
 pub service Frontend {
     fn show(event: Event);
-    /// Decides about one call. May wait for the user. `limits` are the skills that leave the turn
-    /// only some tools; a call has to fit one of them, unless there are none.
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict;
+    /// Decides about one call. May wait for the user. Each of `limits` leaves only some tools: a call
+    /// has to fit one entry of every one of them.
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict;
     /// Whether searches may show a file, given its path from the workspace root.
     fn may_read(path: str) -> bool;
     /// Whether the user asked to stop.
@@ -129,6 +135,26 @@ pub struct AgentConfig {
     pub compaction_model: Option<str> = .None,
     /// The skill the user started this turn with.
     pub active: Option<gambit.tools.Active> = .None,
+    /// The conversation all this is about.
+    pub session: str = "",
+    /// Task of the agent that runs, or empty for the conversation itself.
+    pub me: str = "",
+    /// How many agents are between this one and the conversation, and how many may be.
+    pub depth: u64 = 0,
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+    /// Limits that hold whatever skills are used.
+    pub bounds: Vec<Vec<gambit.tools.Active>> = [],
+    /// Where roles of agents are looked for.
+    pub roles: Vec<gambit.roles.Shelf> = [],
+    /// `~/.gambit`.
+    pub data_dir: str = "",
+    /// Tells which files searches of agents may show.
+    pub judge: Option<gambit.permissions.Judge> = .None,
+    /// What agents are told first, and what reviewers are.
+    pub agent_prompt: str = "",
+    pub review_prompt: str = "",
+    /// Nobody goes on after this turn, so results have to be waited for.
+    pub ends_with_turn: bool = false,
 }
 
 /// Result of one run: the final answer plus what it cost.
@@ -140,6 +166,8 @@ pub struct RunOutcome {
     pub context_tokens: u64,
     pub steps: u64,
     pub error: Option<str>,
+    /// It ended because of `max_steps`.
+    pub cut_off: bool = false,
     /// The user stopped the turn before the model finished.
     pub interrupted: bool,
     /// The conversation after this turn, without the system prompt.
@@ -162,21 +190,30 @@ fn SkillLimits.add(mut limits: SkillLimits, active: gambit.tools.Active) {
 }
 
 /// Runs one call the model asked for, if it may run.
-fn run_call(cfg: AgentConfig, call: gambit.providers.ToolCall, mut limits: SkillLimits) -> (str, ToolStatus) needs {
+fn run_call(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.ToolCall, mut limits: SkillLimits) -> (str, ToolStatus) needs {
     Frontend,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
 } {
     if Frontend.stopped() {
         return (CANCELLED_RESULT, .Cancelled)
     }
-    if Frontend.authorize(call, if limits.lifted { [] } else { limits.active.clone() }) is .Deny(reason) {
+    let active: Vec<gambit.tools.Active> = if limits.lifted { [] } else { limits.active.clone() }
+    let bounds = cfg.bounds.clone()
+    if !active.is_empty() {
+        bounds.push(active.clone())
+    }
+    if Frontend.authorize(call, bounds) is .Deny(reason) {
         return (reason.clone(), .Failed)
     }
     // The user may have stopped the turn instead of answering.
     if Frontend.stopped() {
         return (CANCELLED_RESULT, .Cancelled)
+    }
+    if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments) is .Some(done) {
+        return (done.text.clone(), if done.ok { .Completed } else if Frontend.stopped() { .Cancelled } else { .Failed })
     }
     let result = gambit.tools.execute(
         cfg.workspace,
@@ -191,21 +228,48 @@ fn run_call(cfg: AgentConfig, call: gambit.providers.ToolCall, mut limits: Skill
     (result.text.clone(), if result.ok { .Completed } else { .Failed })
 }
 
+/// The letters that wait for this turn, as messages.
+fn read_mail(cfg: AgentConfig, board: Option<Board>, mut messages: Vec<gambit.providers.Message>) -> bool needs { Frontend } {
+    let .Some(shared) = board else { return false }
+    let letters = shared.take(cfg.me)
+    for letter in letters {
+        Frontend.show(Event.Heard { letter: letter.clone() })
+        messages.push(gambit.providers.user_message(letter_text(letter)))
+    }
+    !letters.is_empty()
+}
+
+/// Whether nothing is left to read, so that the turn can end.
+fn may_leave(cfg: AgentConfig, board: Option<Board>) -> bool {
+    match board {
+        .Some(shared) => if cfg.me.is_empty() { !shared.has_mail("") } else { shared.leave(cfg.me) },
+        .None => true,
+    }
+}
+
 /// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
-/// out. `history` is the conversation so far, without the system prompt.
+/// out. `history` is the conversation so far, without the system prompt. An empty prompt goes on
+/// with the letters on the board.
 pub fn run_prompt(
     cfg: AgentConfig,
+    board: Option<Board>,
     move history: Vec<gambit.providers.Message>,
     move prompt: str,
-) -> RunOutcome needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> RunOutcome needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
-    messages.push(gambit.providers.user_message(move prompt))
+    if !prompt.is_empty() {
+        messages.push(gambit.providers.user_message(move prompt))
+    }
     let usage = gambit.providers.Usage {}
     let context_tokens: u64 = 0
     let steps: u64 = 0
-    let text = ""
+    let answers: Vec<str> = []
     let error: Option<str> = .None
+    let cut_off = false
     let tools = gambit.tools.tool_defs(cfg.workspace)
+    if board.is_some() {
+        tools.append_move(delegation_defs(cfg))
+    }
     if cfg.tools is .Some(offered) {
         tools.retain { tool => offered.contains(tool.function.name) }
     }
@@ -217,6 +281,7 @@ pub fn run_prompt(
     let room = Room { window: cfg.window, overhead: overhead_of(cfg, tools) }
     while !Frontend.stopped() {
         if steps >= cfg.max_steps {
+            cut_off = true
             error = .Some("step limit reached (${cfg.max_steps} steps)")
             break
         }
@@ -225,6 +290,7 @@ pub fn run_prompt(
             break
         }
         steps += 1
+        let _ = read_mail(cfg, board, mut messages)
         messages = room.fit(cfg, std.mem.take(mut messages), steps, context_tokens, mut usage)
         if Frontend.stopped() {
             break
@@ -249,6 +315,7 @@ pub fn run_prompt(
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         context_tokens = turn.usage.total_tokens
+        Frontend.show(Event.Spent { usage: turn.usage, context: context_tokens })
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
@@ -259,21 +326,27 @@ pub fn run_prompt(
             messages.push(gambit.providers.assistant_message(turn.message.content.clone(), calls.clone()))
         }
         if calls.is_empty() {
-            text = said
-            break
+            if !said.is_empty() {
+                answers.push(said)
+            }
+            if Frontend.stopped() || may_leave(cfg, board) {
+                break
+            }
+            // Something arrived during the last step.
+            continue
         }
         let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
         let preamble = extract_tool_preamble(said, shows_thinking)
         for call in calls {
             Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-            let (output, status) = run_call(cfg, call, mut limits)
+            let (output, status) = run_call(cfg, board, call, mut limits)
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
             Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output, status })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
     }
-    RunOutcome { text, usage, context_tokens, steps, error, interrupted: Frontend.stopped(), messages }
+    RunOutcome { text: std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
 /// About how many tokens the system prompt and the tools take in every request.

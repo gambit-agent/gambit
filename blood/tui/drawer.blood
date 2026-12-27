@@ -1,0 +1,331 @@
+/// The activity drawer: all agents and commands of the conversation, and what the selected one does.
+namespace gambit.tui
+
+/// Which tasks the drawer lists.
+@derive(std.Eq, std.Show, Copy)
+pub enum Filter {
+    All,
+    Running,
+    Done,
+    Failed,
+}
+
+const FILTERS: [(Filter, str); 4] = [(Filter.All, "all"), (Filter.Running, "running"), (Filter.Done, "done"), (Filter.Failed, "failed")]
+const KIND_COLUMNS: u64 = 9
+/// Lines of what an agent did and of output shown for the selected task.
+const LIVE_ROWS: u64 = 8
+
+@derive(std.Eq, std.Show)
+pub struct Drawer {
+    pub index: u64 = 0,
+    pub filter: Filter = .All,
+    /// What the selected task has printed or answered.
+    pub output: str = "",
+    /// Show more of the output instead of what the agent did.
+    pub wide_output: bool = false,
+}
+
+pub fn open_drawer(mut s: AppState) {
+    s.drawer = .Some(Drawer {})
+    // The agent on the screen stays selected.
+    if s.zoom is .Some(id) {
+        let rows = drawer_tasks(s)
+        for i in 0..rows.len() {
+            if rows[i].id == id {
+                s.drawer = .Some(Drawer { index: i })
+            }
+        }
+    }
+}
+
+fn is_listed(filter: Filter, status: gambit.agent.TaskStatus) -> bool {
+    match filter {
+        .All => true,
+        .Running => !status.is_over(),
+        .Done => status is .Completed,
+        .Failed => status is .Failed | .Cancelled,
+    }
+}
+
+fn add_with_children(tasks: Vec<gambit.agent.Task>, id: str, mut out: Vec<gambit.agent.Task>) {
+    for task in tasks {
+        if task.started_by == id {
+            out.push(task.clone())
+            add_with_children(tasks, task.id, mut out)
+        }
+    }
+}
+
+/// The tasks in the order they are listed: what runs, then what ran last. What an agent started
+/// follows it.
+fn drawer_tasks(s: AppState) -> Vec<gambit.agent.Task> {
+    let filter = if s.drawer is .Some(drawer) { drawer.filter } else { Filter.All }
+    let out: Vec<gambit.agent.Task> = []
+    for active in [true, false] {
+        let group = s.tasks.filter { task => !task.status.is_over() == active && is_listed(filter, task.status) }
+        if !active {
+            group.reverse()
+        }
+        for task in group {
+            // Children are added below their parent, if that is listed here too.
+            if !group.any({ other => other.id == task.started_by }) {
+                out.push(task.clone())
+                add_with_children(group, task.id, mut out)
+            }
+        }
+    }
+    out
+}
+
+fn drawer_key(mut s: AppState, ev: tui.KeyEvent) {
+    let .Some(drawer) = s.drawer.clone() else { return }
+    let rows = drawer_tasks(s)
+    let selected: Option<gambit.agent.Task> = if rows.is_empty() { .None } else { .Some(rows[drawer.index % rows.len()].clone()) }
+    if ev.code == terminal.KEY_ESCAPE || is_ctrl(ev, 'b') || ev.code == 'q' {
+        s.drawer = .None
+        return
+    }
+    let down = ev.code == terminal.KEY_DOWN || ev.code == 'j' || is_ctrl(ev, 'n')
+    let up = ev.code == terminal.KEY_UP || ev.code == 'k' || is_ctrl(ev, 'p')
+    if down || up {
+        if !rows.is_empty() {
+            s.drawer = .Some(Drawer { index: moved(drawer.index, rows.len(), down), ..drawer })
+        }
+        return
+    }
+    if ev.code == 'f' {
+        let next: Filter = match drawer.filter {
+            .All => .Running,
+            .Running => .Done,
+            .Done => .Failed,
+            .Failed => .All,
+        }
+        s.drawer = .Some(Drawer { filter: next })
+        return
+    }
+    if ev.code == 'o' {
+        s.drawer = .Some(Drawer { wide_output: !drawer.wide_output, ..drawer })
+        return
+    }
+    let .Some(task) = selected else { return }
+    if ev.code == 'x' && !task.status.is_over() {
+        s.stops.push(task.id.clone())
+    } else if ev.code == 'c' && !drawer.output.is_empty() {
+        s.chores.push(.Copy(drawer.output.clone()))
+        s.copied_at = .Some(s.now)
+    } else if ev.code == terminal.KEY_ENTER && task.kind == gambit.agent.TaskKind.Agent {
+        s.drawer = .None
+        show_agent(mut s, .Some(task.id.clone()))
+    }
+}
+
+/// Two rows for a task: what it is, and what it is doing.
+priv fn task_rows(task: gambit.agent.Task, selected: bool, nested: bool, now: u64, frame: u64, cols: u64) -> Vec<Row> {
+    let (mark, ink) = status_mark(task.status, frame)
+    let kind = if task.kind is .Agent { "AGENT" } else { "SHELL" }
+    let indent = if nested { "  └" } else { "" }
+    let elapsed = elapsed_text(task, now)
+    let ground: Option<Ink> = if selected { .Some(.SelectedGround) } else { .None }
+    let edge = Piece { text: if selected { "▌" } else { " " }, ink: .Accent }
+    let used = 1 + indent.len() + 3 + KIND_COLUMNS + elapsed.len() + 2
+    let name = Piece { text: gambit.files.one_line(task.title), ink: if selected { .Selected } else if task.status.is_over() { .Muted } else { .Body }, bold: selected }
+    let shown = fit([name], if cols > used + 6 { cols - used } else { 6 })
+    let wide: u64 = 0
+    for piece in shown {
+        wide += gambit.markdown.width_of(piece.text)
+    }
+    let pieces: Vec<Piece> = [edge.clone(), Piece { text: indent.clone(), ink: .Status }, Piece { text: " ${mark} ", ink }, Piece { text: "${kind}${blanks(KIND_COLUMNS - kind.len())}", ink: .Status }]
+    pieces.append_move(shown)
+    let left = 1 + gambit.markdown.width_of(indent) + 3 + KIND_COLUMNS + wide
+    pieces.push(Piece { text: "${blanks(if cols > left + elapsed.len() + 1 { cols - left - elapsed.len() - 1 } else { 1 })}${elapsed}", ink: if selected { .Accent } else { .Status } })
+    let out: Vec<Row> = [Row { pieces, ground }]
+    let doing = if task.error.is_empty() { task.progress.clone() } else { task.error.clone() }
+    if !doing.is_empty() && (!task.status.is_over() || !task.error.is_empty()) {
+        let below: Vec<Piece> = [edge, Piece { text: "${blanks(4 + gambit.markdown.width_of(indent))}${gambit.files.one_line(doing)}", ink: if task.error.is_empty() { .Muted } else { .Error } }]
+        out.push(Row { pieces: fit(below, cols - 1), ground })
+    }
+    out
+}
+
+fn heading_row(label: str, cols: u64) -> Row {
+    let line = if cols > label.len() + 2 { cols - label.len() - 2 } else { 0 }
+    Row { pieces: [Piece { text: label.clone(), ink: .Status, bold: true }, Piece { text: " ${"─".repeat(line)}", ink: .Border }] }
+}
+
+/// The last things an agent said and did, a line each.
+fn live_rows(s: AppState, id: str, cols: u64) -> Vec<Row> {
+    let lines: Vec<Row> = []
+    let blocks: Vec<Block> = []
+    if s.zoom == .Some(id.clone()) {
+        blocks = s.blocks.clone()
+    }
+    for view in s.views {
+        if view.id == id {
+            blocks = view.blocks.clone()
+        }
+    }
+    let from = if blocks.len() > LIVE_ROWS { blocks.len() - LIVE_ROWS } else { 0 }
+    for i in from..blocks.len() {
+        let block = blocks[i]
+        let (mark, label, ink, text): (str, str, Ink, str) = match block.kind {
+            .User => ("›", "prompt", .User, block.text.clone()),
+            .Assistant => ("•", "answer", .Accent, block.text.clone()),
+            .Reasoning => ("·", "thought", .Status, block.text.clone()),
+            .Tool => if block.call is .Some(call) { ("→", call.name.clone(), .Info, subject_of(call)) } else { continue },
+            .Failure => ("✗", "error", .Error, block.text.clone()),
+            .Notice | .Report => ("·", "event", .Status, block.text.lines()[0].clone()),
+        }
+        let name = ui.tokens.fit(label, 9, .Right)
+        let padded = "${name}${blanks(10 - std.num.min(10, gambit.markdown.width_of(name)))}"
+        lines.push(Row { pieces: fit([Piece { text: "${mark} ", ink, bold: true }, Piece { text: padded, ink: .Status }, Piece { text: gambit.files.one_line(text) }], cols) })
+    }
+    lines
+}
+
+/// What is known about the selected task.
+fn detail_rows(s: AppState, task: gambit.agent.Task, drawer: Drawer, frame: u64, cols: u64, most: u64) -> Vec<Row> {
+    let (mark, ink) = status_mark(task.status, frame)
+    let out: Vec<Row> = [ends(Piece { text: gambit.files.one_line(task.title), ink: .Heading, bold: true }, [Piece { text: "${mark} ${std.text.upper(task.status.word())}", ink, bold: true }], cols)]
+    let parts: Vec<str> = [if task.kind is .Agent { "agent" } else { "shell" }, task.id[0..std.num.min(8, task.id.len())].clone()]
+    parts.push(if task.started == 0 { "not started" } else if task.finished > 0 { "ran ${elapsed_text(task, s.now)}" } else { "started ${elapsed_text(task, s.now)} ago" })
+    for more in [task.role.clone(), short_name(task.model), if task.usage.cost > 0.0 { cost_text(task.usage.cost) } else { "" }] {
+        if !more.is_empty() {
+            parts.push(more.clone())
+        }
+    }
+    out.push(Row { pieces: fit([Piece { text: std.text.join(parts, " · "), ink: .Status }], cols) })
+    if !task.error.is_empty() {
+        out.push(Row {})
+        for line in gambit.markdown.wrap_text(task.error, cols) {
+            out.push(Row { pieces: [Piece { text: line.clone(), ink: .Error }] })
+        }
+    }
+    if task.kind is .Agent && !drawer.wide_output {
+        let live = live_rows(s, task.id, cols)
+        if !live.is_empty() {
+            out.push(Row {})
+            out.push(heading_row("LIVE", cols))
+            out.append_move(live)
+        }
+    }
+    let lines: Vec<str> = []
+    for line in drawer.output.lines() {
+        if !line.trim().is_empty() {
+            lines.push(line.replace("\t", "    ").clone())
+        }
+    }
+    let room = if most > out.len() + 2 { most - out.len() - 2 } else { 0 }
+    if !lines.is_empty() && room > 0 {
+        out.push(Row {})
+        out.push(heading_row("OUTPUT", cols))
+        let count = std.num.min(lines.len(), if drawer.wide_output { room } else { std.num.min(room, LIVE_ROWS) })
+        for i in lines.len() - count..lines.len() {
+            out.push(Row { pieces: fit([Piece { text: lines[i].clone(), ink: .Muted }], cols) })
+        }
+    }
+    out.truncate(std.num.min(out.len(), most))
+    out
+}
+
+fn count_status(s: AppState, wanted: gambit.agent.TaskStatus) -> u64 { s.tasks.filter({ task => task.status == wanted }).len() }
+
+fn draw_drawer(s: AppState, drawer: Drawer, mut v: tui.View<Msg>, width: u64, height: u64, frame: u64) {
+    let theme = s.theme
+    let popup = std.num.min(150, if width > 8 { width - 6 } else { width })
+    let inner = if popup > 4 { popup - 4 } else { 1 }
+    let tasks = drawer_tasks(s)
+    let body = std.num.min(std.num.max(tasks.len() * 2 + 8, 16), if height > 12 { height - 10 } else { 4 })
+    let wide = inner >= 90
+    let left = if wide { std.num.max(34, inner * 42 / 100) } else { inner }
+    let right = if wide { inner - left - 3 } else { inner }
+    let selected = if tasks.is_empty() { 0 } else { drawer.index % tasks.len() }
+
+    // The list, scrolled so that the selected task is in view.
+    let list: Vec<Row> = []
+    let at: u64 = 0
+    let was_active = true
+    for i in 0..tasks.len() {
+        let is_active = !tasks[i].status.is_over()
+        if i == 0 || is_active != was_active {
+            if i > 0 {
+                list.push(Row {})
+            }
+            list.push(heading_row(if is_active { "ACTIVE" } else { "RECENT" }, left - 1))
+            was_active = is_active
+        }
+        if i == selected {
+            at = list.len()
+        }
+        let nested = tasks.any({ other => other.id == tasks[i].started_by })
+        list.append_move(task_rows(tasks[i], i == selected, nested, s.now, frame, left))
+    }
+    let list_rows = if wide { body } else { body / 2 }
+    let from = if at + 2 > list_rows { at + 2 - list_rows } else { 0 }
+    let details: Vec<Row> = if tasks.is_empty() {
+        [
+            heading_row("NOTHING HERE", right), Row {},
+            Row { pieces: fit([Piece { text: if drawer.filter is .All { "Agents and background commands show up here." } else { "No task matches this filter. Press f to change it." }, ink: .Muted }], right) },
+        ]
+    } else {
+        detail_rows(s, tasks[selected], drawer, frame, right, if wide { body } else { body - list_rows })
+    }
+
+    v.overlay("drawer", tui.Overlay {
+        width: .fixed(popup.to_u16()),
+        background: color(theme, .Background),
+        border: .Rounded,
+        border_color: color(theme, .Border),
+        backdrop_alpha: BACKDROP,
+        padding: .x(1),
+    }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            draw_pieces(mut v, theme, [
+                Piece { text: "ACTIVITY  ", ink: .Accent, bold: true },
+                Piece { text: "${tui.kit.spinner_glyph(frame)} ${count_status(s, .Running)} running", ink: .Accent },
+                Piece { text: "   ○ ${count_status(s, .Waiting)} queued", ink: .Info },
+                Piece { text: "   ✓ ${count_status(s, .Completed)} done", ink: .Success },
+                Piece { text: "   ✗ ${count_status(s, .Failed)} failed", ink: .Error },
+            ])
+            v.spacer(.Fill, .fixed(1))
+            let tabs: Vec<Piece> = []
+            for (filter, name) in FILTERS {
+                tabs.push(if filter == drawer.filter { Piece { text: " ${name} ", ink: .Panel, ground: .Some(.Accent), bold: true } } else { Piece { text: " ${name} ", ink: .Status } })
+            }
+            draw_pieces(mut v, theme, tabs)
+        }
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "─".repeat(inner), ink: .Border }] })
+        if wide {
+            for i in 0..body {
+                let pieces: Vec<Piece> = []
+                let used: u64 = 0
+                if from + i < list.len() {
+                    let row = list[from + i]
+                    for piece in fit(row.pieces, left) {
+                        used += gambit.markdown.width_of(piece.text)
+                        pieces.push(Piece { ground: if piece.ground.is_some() { piece.ground } else { row.ground }, ..piece.clone() })
+                    }
+                    if row.ground.is_some() && used < left {
+                        pieces.push(Piece { text: blanks(left - used), ground: row.ground })
+                        used = left
+                    }
+                }
+                pieces.push(Piece { text: "${blanks(left - std.num.min(used, left))} │ ", ink: .Border })
+                if i < details.len() {
+                    for piece in details[i].pieces {
+                        pieces.push(piece.clone())
+                    }
+                }
+                draw_row(mut v, theme, Row { pieces })
+            }
+        } else {
+            for i in 0..list_rows {
+                draw_row(mut v, theme, if from + i < list.len() { Row { pieces: fit(list[from + i].pieces, inner), ground: list[from + i].ground } } else { Row {} })
+            }
+            for i in 0..body - list_rows {
+                draw_row(mut v, theme, if i < details.len() { details[i].clone() } else { Row {} })
+            }
+        }
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "─".repeat(inner), ink: .Border }] })
+        draw_row(mut v, theme, Row { pieces: key_hints([("↑↓", "select"), ("Enter", "open agent"), ("x", "stop"), ("o", "output"), ("c", "copy"), ("f", "filter"), ("Esc", "close")]) })
+    }
+}

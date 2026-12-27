@@ -5,6 +5,7 @@ namespace gambit.cli
 fn apply_prompt_options(options: Options, mut briefing: gambit.prompt.Briefing) needs { std.sys.Fs } fails { BadOption } {
     if options.system_prompt is .Some(text) {
         briefing.instructions = text.trim().clone()
+        briefing.docs = ""
     }
     for text in options.append_system_prompt {
         briefing.additions.push(text.clone())
@@ -16,8 +17,111 @@ fn apply_prompt_options(options: Options, mut briefing: gambit.prompt.Briefing) 
     }
 }
 
+/// Runs turns until neither the model nor its agents have anything left to do.
+fn run_turns(
+    ready: gambit.launch.Ready,
+    settings: RunSettings,
+    session: gambit.session.Session,
+    board: gambit.agent.Board,
+    move history: Vec<gambit.providers.Message>,
+    prompt: str,
+) -> gambit.agent.RunOutcome needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+} {
+    provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
+        let outcome = gambit.agent.run_prompt(ready.agent, .Some(board), history, prompt.clone())
+        let told = false
+        while outcome.error.is_none() {
+            if board.has_mail("") {
+                let next = gambit.agent.run_prompt(ready.agent, .Some(board), outcome.messages.clone(), "")
+                outcome = gambit.agent.RunOutcome {
+                    text: std.text.join([outcome.text.clone(), next.text.clone()], "\n\n").trim().clone(),
+                    usage: gambit.providers.usage_add(outcome.usage, next.usage),
+                    steps: outcome.steps + next.steps,
+                    ..next
+                }
+                told = false
+                continue
+            }
+            let running: u64 = 0
+            for task in board.tasks(session.id) {
+                if task.kind == gambit.agent.TaskKind.Agent && !task.status.is_over() {
+                    running += 1
+                }
+            }
+            if running == 0 && !board.has_mail("") {
+                break
+            }
+            if !told {
+                std.sys.Stdio.eprintln("\n[waiting for ${running} background ${if running == 1 { "agent" } else { "agents" }}]")
+                told = true
+            }
+            board.pause()
+        }
+        outcome
+    }
+}
+
+/// Runs the prompt with a board beside it, for agents and commands in the background.
+fn run_with_agents(
+    ready: gambit.launch.Ready,
+    settings: RunSettings,
+    session: gambit.session.Session,
+    move history: Vec<gambit.providers.Message>,
+    prompt: str,
+) -> gambit.agent.RunOutcome needs {
+    std.tasks.Tasks,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+} {
+    let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = std.sync.WaitFlag.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    // Nobody watches the agents here.
+    std.sync.Channel.close(news)
+    let outcome = scope {
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, news, asks) }
+        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, news, asks }) }
+        let board = gambit.agent.Board { state, queue, changed, trees, news, asks }
+        board.open(session.id)
+        let outcome = run_turns(ready, settings, session, board, history, prompt)
+        board.stop_all(session.id)
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move dispatcher)
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move clerk)
+        outcome
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    std.sync.WaitFlag.close(move changed)
+    outcome
+}
+
 /// Runs the prompt. Failures come back as the message to print.
 fn execute(options: Options) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Env,
@@ -34,7 +138,6 @@ fn execute(options: Options) -> u8 needs {
     let ready = gambit.launch.prepare(options.model, options.verbose)?
     ready.judge.store.trusted = ready.judge.store.trusted || options.trust
     apply_prompt_options(options, mut ready.briefing)?
-    ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
     ready.agent.max_steps = options.max_steps ?? gambit.agent.DEFAULT_MAX_STEPS
     ready.agent.max_cost = options.spending_limit()?
     if !options.allowed_tools.is_empty() {
@@ -48,6 +151,8 @@ fn execute(options: Options) -> u8 needs {
         allowed: options.allowed_tools.clone(),
     }
     let (session, records) = gambit.launch.open_session(ready, options.start())?
+    ready.brief(session.id)
+    ready.agent.ends_with_turn = true
     if format is .Stream {
         print_line(InitEvent {
             session_id: session.id.clone(),
@@ -71,9 +176,7 @@ fn execute(options: Options) -> u8 needs {
             let history = gambit.session.to_messages(records)
             history.append_move(gambit.launch.save_start(session, start)?)
             ready.agent.active = start.active.clone()
-            provide { gambit.agent.Model.Live, Headless(settings, ready.judge, session) } {
-                gambit.agent.run_prompt(ready.agent, history, start.prompt.clone())
-            }
+            run_with_agents(ready, settings, session, history, start.prompt)
         }
     }
     report(settings, session.id, ready.agent.model, outcome, (std.sys.Clock.now() - started) / 1_000_000)
@@ -124,7 +227,7 @@ fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         try {
             let options = cli.parse<Options>(std.os.args())?
             execute(options)?

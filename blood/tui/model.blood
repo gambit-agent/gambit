@@ -12,6 +12,8 @@ pub enum BlockKind {
     Tool,
     Notice,
     Failure,
+    /// Background work that ended.
+    Report,
 }
 
 /// One block in the conversation view.
@@ -38,6 +40,8 @@ pub struct Block {
 @derive(std.Eq, std.Show)
 pub enum Job {
     Run { prompt: str },
+    /// Go on with what arrived on the board.
+    Continue,
     /// Run a prompt with the instructions of a skill.
     RunSkill { name: str, task: str },
     /// Run a command of the user.
@@ -49,11 +53,13 @@ pub enum Job {
     /// Use a model from now on, and remember it.
     SetModel { id: str, effort: Option<str> },
     SetTheme { id: str },
+    SetSidebar { on: bool },
     ListModels,
     ListSessions,
     OpenSession { id: str },
     NewSession,
     ListRules,
+    ListRoles,
     /// Summarize older messages.
     Compact { focus: str },
 }
@@ -86,6 +92,8 @@ pub struct Choice {
 /// A tool call waiting for the user.
 @derive(std.Eq, std.Show)
 pub struct Question {
+    /// The agent that asks. Empty for the conversation itself.
+    pub who: str = "",
     pub subject: str,
     /// Rule that "always" would add, when one is safe to offer.
     pub always: Option<str> = .None,
@@ -112,6 +120,11 @@ pub enum Msg {
     /// Another conversation is open now.
     Opened { id: str, blocks: Vec<Block>, tokens: u64 },
     Branch { name: str },
+    /// Something an agent did.
+    Agent { id: str, event: gambit.agent.Event },
+    /// The model reads something that arrived during the turn.
+    Heard { letter: gambit.agent.Letter },
+    Spent { usage: gambit.providers.Usage, context: u64 },
     /// Older messages are being summarized.
     Compacting,
     /// Tokens that the system prompt and the tools take in every request.
@@ -140,6 +153,7 @@ pub struct Setup {
     pub mode: gambit.permissions.Mode = .AutoAccept,
     pub theme: u64 = 0,
     pub show_thinking: bool = false,
+    pub sidebar: bool = true,
     pub session: str = "",
     /// Folder shown in the header.
     pub place: str = "",
@@ -217,6 +231,29 @@ pub struct AppState {
     pub history_pos: Option<u64> = .None,
     pub history_draft: str = "",
 
+    /// Agents and commands of this conversation, as they are now.
+    pub tasks: Vec<gambit.agent.Task> = [],
+    /// What agents have said and done.
+    pub views: Vec<View> = [],
+    /// The agent whose conversation is shown, and the main one meanwhile.
+    pub zoom: Option<str> = .None,
+    pub parked: Vec<Block> = [],
+    /// Messages for a running turn that the model has not read yet.
+    pub waiting: Vec<str> = [],
+    /// Not yet handed on: the agent, or nothing for the conversation, and the text.
+    pub letters: Vec<(str, str)> = [],
+    pub has_mail: bool = false,
+    /// Work to stop, not yet handed on.
+    pub stops: Vec<str> = [],
+    /// The user stopped the last turn, so results alone do not start another.
+    pub paused: bool = false,
+    pub drawer: Option<Drawer> = .None,
+    pub sidebar: bool = true,
+    pub todos: Vec<gambit.tools.Todo> = [],
+    pub changes: Vec<Changed> = [],
+    /// Tokens the conversation itself has used.
+    pub used: gambit.providers.Usage = gambit.providers.Usage {},
+
     pub models: Vec<gambit.providers.ModelInfo> = [],
     pub picker: Option<PickerKind> = .None,
     pub picker_loading: bool = false,
@@ -246,82 +283,96 @@ pub fn new_state(move setup: Setup) -> AppState {
         mode: setup.mode,
         theme: setup.theme,
         show_thinking: setup.show_thinking,
+        sidebar: setup.sidebar,
         session: setup.session.clone(),
         place: setup.place.clone(),
         piece: setup.piece,
     }
 }
 
-pub fn notice(mut s: AppState, text: str) { s.blocks.push(Block { kind: .Notice, text: text.clone() }) }
+pub fn notice(mut s: AppState, text: str) { change(mut s, "", { mut blocks => blocks.push(Block { kind: .Notice, text: text.clone() }) }) }
 
-pub fn fault(mut s: AppState, text: str) { s.blocks.push(Block { kind: .Failure, text: text.clone() }) }
+pub fn fault(mut s: AppState, text: str) { change(mut s, "", { mut blocks => blocks.push(Block { kind: .Failure, text: text.clone() }) }) }
 
 /// Ends the block that deltas were appended to.
-fn settle(mut s: AppState) {
-    if !s.blocks.is_empty() {
-        s.blocks[s.blocks.len() - 1].streaming = false
+fn settle(mut blocks: Vec<Block>) {
+    if !blocks.is_empty() {
+        blocks[blocks.len() - 1].streaming = false
     }
 }
 
 /// Appends to the last block when it is still open and of this kind, or starts one.
-fn stream(mut s: AppState, kind: BlockKind, text: str) {
+fn stream(mut blocks: Vec<Block>, kind: BlockKind, text: str) {
     if text.is_empty() {
         return
     }
-    let open = !s.blocks.is_empty() && s.blocks[s.blocks.len() - 1].streaming && s.blocks[s.blocks.len() - 1].kind == kind
+    let open = !blocks.is_empty() && blocks[blocks.len() - 1].streaming && blocks[blocks.len() - 1].kind == kind
     if !open {
-        settle(mut s)
-        s.blocks.push(Block { kind, streaming: true })
+        settle(mut blocks)
+        blocks.push(Block { kind, streaming: true })
     }
-    s.blocks[s.blocks.len() - 1].text.push(text)
+    blocks[blocks.len() - 1].text.push(text)
 }
 
-fn start_call(mut s: AppState, call: Call) {
-    settle(mut s)
-    if call.preamble is .Some(reason) && !s.blocks.is_empty() {
+fn start_call(mut blocks: Vec<Block>, call: Call) {
+    settle(mut blocks)
+    if call.preamble is .Some(reason) && !blocks.is_empty() {
         // The reason is shown with the call instead of as a reply of its own.
-        let last = s.blocks.len() - 1
-        if s.blocks[last].kind == BlockKind.Assistant && s.blocks[last].text.trim() == reason {
-            s.blocks.truncate(last)
+        let last = blocks.len() - 1
+        if blocks[last].kind == BlockKind.Assistant && blocks[last].text.trim() == reason {
+            blocks.truncate(last)
         }
     }
-    s.blocks.push(Block { kind: .Tool, call: .Some(call.clone()) })
+    blocks.push(Block { kind: .Tool, call: .Some(call.clone()) })
 }
 
-fn end_call(mut s: AppState, output: str, status: gambit.agent.ToolStatus) {
-    if s.blocks.is_empty() {
-        return
+/// Ends the call that runs, and answers with it.
+fn end_call(mut blocks: Vec<Block>, output: str, status: gambit.agent.ToolStatus) -> Option<Call> {
+    if blocks.is_empty() {
+        return .None
     }
-    let last = s.blocks.len() - 1
-    if s.blocks[last].call is .Some(call) {
-        s.blocks[last].call = .Some(Call { output: output.clone(), status: .Some(status), ..call.clone() })
-    }
+    let last = blocks.len() - 1
+    let .Some(call) = blocks[last].call.clone() else { return .None }
+    let ended = Call { output: output.clone(), status: .Some(status), ..call }
+    blocks[last].call = .Some(ended.clone())
+    .Some(ended)
 }
 
 /// The answer shows when it ended, unless thinking came before it.
 fn stamp_answer(mut s: AppState) {
-    let count = s.blocks.len()
-    if count == 0 || s.blocks[count - 1].kind != BlockKind.Assistant {
-        return
-    }
-    if count == 1 || s.blocks[count - 2].kind != BlockKind.Reasoning {
-        s.blocks[count - 1].time = s.time.clone()
-    }
+    let time = s.time.clone()
+    change(mut s, "", { mut blocks =>
+        let count = blocks.len()
+        if count == 0 || blocks[count - 1].kind != BlockKind.Assistant {
+            return
+        }
+        if count == 1 || blocks[count - 2].kind != BlockKind.Reasoning {
+            blocks[count - 1].time = time.clone()
+        }
+    })
 }
 
 /// Applies one message from the worker.
 pub fn apply_msg(mut s: AppState, move msg: Msg) {
     match msg {
-        .TextDelta(text) => stream(mut s, .Assistant, text),
-        .ReasoningDelta(text) => stream(mut s, .Reasoning, text),
-        .ToolStart(call) => start_call(mut s, call),
-        .ToolEnd { output, status } => end_call(mut s, output, status),
+        .TextDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Assistant, text) }),
+        .ReasoningDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Reasoning, text) }),
+        .ToolStart(call) => change(mut s, "", { mut blocks => start_call(mut blocks, call) }),
+        .ToolEnd { output, status } => finish_call(mut s, "", output, status),
+        .Agent { id, event } => apply_agent_event(mut s, id, event),
+        .Heard(letter) => hear(mut s, letter),
+        .Spent { usage, context } => {
+            s.used = gambit.providers.usage_add(s.used, usage)
+            s.cost += usage.cost
+            s.context = std.num.max(context, s.overhead)
+        }
         .TurnDone { context, cost, error, interrupted } => {
-            settle(mut s)
+            change(mut s, "", { mut blocks => settle(mut blocks) })
             s.busy = false
             s.stopping = false
             s.compacting = false
-            s.question = .None
+            // Results wait until the user goes on, unless the turn ended by itself.
+            s.paused = interrupted || error.is_some()
             if context > 0 {
                 s.context = std.num.max(context, s.overhead)
             }
@@ -357,7 +408,13 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         }
         .Opened { id, blocks, tokens } => {
             s.session = id.clone()
+            s.zoom = .None
+            s.views = []
+            s.waiting = []
+            s.changes = []
+            s.used = gambit.providers.Usage {}
             s.blocks = blocks.clone()
+            s.todos = todos_of(blocks)
             s.laid = []
             s.selection = .None
             s.context = s.overhead + tokens
@@ -376,16 +433,18 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.mention = .None
         }
         .Attached(files) => {
-            for i in 0..s.blocks.len() {
-                let at = s.blocks.len() - 1 - i
-                if s.blocks[at].kind == BlockKind.User {
-                    s.blocks[at].files = files.clone()
-                    break
+            change(mut s, "", { mut blocks =>
+                for i in 0..blocks.len() {
+                    let at = blocks.len() - 1 - i
+                    if blocks[at].kind == BlockKind.User {
+                        blocks[at].files = files.clone()
+                        break
+                    }
                 }
-            }
+            })
         }
         .Note(text) => {
-            settle(mut s)
+            change(mut s, "", { mut blocks => settle(mut blocks) })
             s.compacting = false
             notice(mut s, text)
         }
@@ -438,6 +497,11 @@ pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
         if record.role == "user" {
             let sent = gambit.mentions.split_attached(text)
             out.push(Block { kind: .User, text: sent.content, files: sent.files })
+            continue
+        }
+        if data.runtimeNotice ?? false {
+            let ok = !text.starts_with("Background ") || !text.lines()[0].contains(" failed: ")
+            out.push(Block { kind: .Report, text, time: if ok { "" } else { "failed" } })
             continue
         }
         let kind: BlockKind = match record.role {

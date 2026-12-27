@@ -1,0 +1,65 @@
+namespace gambit.roles
+
+priv fn role(text: str) -> Role fails { std.NotFound } { parse_role(text, "x.md", Shelf { dir: "/w", scope: "project" }) ?? fail std.NotFound {} }
+
+test "agent files of Claude Code load as they are" {
+    let one = role("---\nname: db\ndescription: Use this when: tables change\\nor not\ntools: Read, Bash(psql:*), Grep, Skill, Nope\nmodel: sonnet\nmaxTurns: 5\nskills: [sql, \"notes\"]\nisolation: worktree\nmemory: user\n---\nBe careful.\n")?
+    assert one.name == "db" && one.description == "Use this when: tables change or not" && one.instructions == "Be careful."
+    assert one.tools == ["read", "grep", "bash", "readTaskOutput", "listTasks", "getTaskStatus", "waitForTasks", "cancelTask", "activateSkill"]
+    assert one.rules == ["Read", "Bash(psql:*)", "Grep", "Skill"] && one.model.is_none() && one.max_turns == .Some(5)
+    assert one.skills == ["sql", "notes"] && one.isolated && one.notes.len() == 2
+}
+
+test "a file never grants more than it says" {
+    let plan = role("---\ndescription: d\npermissionMode: plan\n---\n")?
+    assert plan.name == "x" && !plan.tools.contains("bash") && !plan.tools.contains("edit") && plan.tools.contains("read")
+    let less = role("---\ndescription: d\ndisallowedTools: Bash(rm:*), Write\n---\n")?
+    assert !less.tools.contains("bash") && !less.tools.contains("write") && !less.tools.contains("patchFile") && less.tools.contains("edit")
+    let limited = role("---\ndescription: d\ntools: Read(src/**), Edit\n---\n")?
+    assert !limited.tools.contains("read") && limited.tools == ["edit", "patchFile"] && limited.rules.is_empty()
+}
+
+test "what is no agent is left out" {
+    for text in ["# Read me", "---\nname: a\n---\n", "---\nname: worker\ndescription: d\n---\n", "---\nname: \"../x\"\ndescription: d\n---\n"] {
+        assert parse_role(text, "x.md", Shelf { dir: "/", scope: "user" }).is_none()
+    }
+}
+
+test "the project's roles hide the user's" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/w/.claude/agents/a.md", "---\ndescription: from the project\n---\n")?
+        gambit.files.save("/data/agents/a.md", "---\ndescription: from the user\n---\n")?
+        gambit.files.save("/data/agents/b.md", "---\ndescription: second\n---\n")?
+        std.sys.Fs.make_dir_all("/data/agents/run-1")?
+        let roles = custom(shelves("/w", "/data", .None))
+        assert roles.len() == 2 && roles[0].description == "from the project" && roles[1].scope == "user"
+        assert catalog(roles).ends_with("\n- a: from the project\n- b: second") && catalog([]) == ""
+        assert find(roles, "b").is_ok() && find(roles, "explorer").is_ok()
+        assert find(roles, "z") == .Err("Unknown agent role: z. Available: default, explorer, reviewer, worker, a, b")
+        assert describe(roles).contains("- a [project] - from the project")
+    }
+}
+
+test "a worktree goes away unless something changed in it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = gambit.paths.join(temp.path(), "repo")
+        std.sys.Fs.make_dir_all(gambit.paths.join(repo, "sub"))?
+        let data = gambit.paths.join(temp.path(), "data")
+        assert (try create_worktree(repo, data, "aaaaaaaa-1")).is_err()
+        let _ = git(repo, ["init", "-q"])?
+        gambit.files.save(gambit.paths.join(repo, "a.txt"), "one\n")?
+        let _ = git(repo, ["add", "."])?
+        let _ = git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "first"])?
+
+        let tree = create_worktree(gambit.paths.join(repo, "sub"), data, "aaaaaaaa-1")?
+        assert tree.branch == "gambit/agent-aaaaaaaa" && gambit.paths.to_slash(tree.root).ends_with("/sub")
+        assert finish_worktree(tree)?.is_none() && !gambit.files.exists(tree.path)
+
+        let kept = create_worktree(repo, data, "bbbbbbbb-1")?
+        gambit.files.save(gambit.paths.join(kept.root, "new.txt"), "x")?
+        let note = finish_worktree(kept)? ?? ""
+        assert note.contains("- new.txt\n") && note.contains("git apply") && gambit.files.exists(kept.path)
+    }
+}

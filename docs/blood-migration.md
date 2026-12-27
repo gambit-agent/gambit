@@ -392,3 +392,19 @@ Where the notes above disagree with it, it is right.
 - **Checked** on Windows 11 against OpenRouter: a model with a window of 41k tokens read 38k tokens
   of files, was compacted once from 33k to 7k, and still knew what it had read before. `/compact` in
   the terminal UI, then going on with `gambit -c -p`. 163 tests pass.
+
+### Mouse, agents and the sidebar (2026-12-27)
+
+- **Mouse.** Its events arrived but were ignored, and the terminal cannot select text while a program
+  listens to them. The wheel, a scrollbar, folding by click and copying by dragging work now.
+- **The board.** Agents and commands run beside the conversation, each in a task of its own. Whoever
+  wants work done puts it on the board; `dispatch` runs it. Results, messages and permission
+  questions travel over it. The end of a job and its report are one step: apart, a run could end
+  between them and lose the report.
+- **New package:** `gambit.roles`. Agent files of Claude Code load as they are.
+- **Terminal UI:** sidebar, activity drawer (Ctrl+B), the conversation of each agent, messages to a
+  running turn. A message also ends the wait for a command or an agent, which goes on in the
+  background.
+- **Checked** in the compiled programs on Windows 11 against OpenRouter: agents in a batch, in the
+  background and in a worktree, a question of an agent in Normal mode, going on with a finished
+  agent, a message during `sleep 25`, quitting while a command runs. 184 tests pass.

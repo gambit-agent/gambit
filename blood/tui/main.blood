@@ -9,6 +9,7 @@ fn pass_on(
     requests: std.sync.Sink<Job>,
     answers: std.sync.Sink<Reply>,
     chores: std.sync.Sink<Chore>,
+    board: gambit.agent.Board,
 ) {
     controls.mode.store(mode_number(s.mode), .Release)
     controls.stop.store(s.stopping, .Release)
@@ -16,6 +17,16 @@ fn pass_on(
     if s.reply is .Some(reply) {
         let _ = answers.try_send(reply)
         s.reply = .None
+    }
+    for (id, text) in std.mem.take(mut s.letters) {
+        if id.is_empty() {
+            let _ = board.post("", gambit.agent.Letter.User { text: text.clone() })
+        } else if !board.write_to(id, text) {
+            fault(mut s, "The agent cannot be reached any more.")
+        }
+    }
+    for id in std.mem.take(mut s.stops) {
+        board.stop(id)
     }
     for chore in std.mem.take(mut s.chores) {
         let _ = chores.try_send(chore.clone())
@@ -79,6 +90,7 @@ fn run_tui(options: Options) -> u8 needs {
         mode,
         theme: theme_index(ready.theme ?? ""),
         show_thinking: ready.agent.show_reasoning,
+        sidebar: ready.sidebar,
         session: session.id.clone(),
         place: place_text(ready.agent.workspace.root),
         piece: pieces[std.perf.now_ns() / 1_000 % 3],
@@ -103,13 +115,26 @@ fn run_tui(options: Options) -> u8 needs {
     let chores = std.sync.Channel.new<Chore>(0)
     let chore_sink = chores.sink()
     let controls = Controls.new(mode)
-    pass_on(mut state, controls, request_sink, answer_sink, chore_sink)
+    let asking = std.sync.Semaphore.new(1)
+    let state_of_board = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = std.sync.WaitFlag.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks }
+    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, board)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
     let rc: i32 = 0
     scope {
         let worker = fork {
-            work(requests, answers, inbox_sink, waker, controls, ready, session, records)
+            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks }, ready, session, records)
+        }
+        let dispatcher = fork { gambit.agent.dispatch(state_of_board, queue, changed, trees, news, asks) }
+        let watcher = fork { watch_agents(news, inbox_sink, waker) }
+        let clerk = fork {
+            answer_agents(gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks }, answers, asking, inbox_sink, waker, controls, ready)
         }
         let loader = fork {
             assist(chores, inbox_sink, waker, ready)
@@ -117,11 +142,13 @@ fn run_tui(options: Options) -> u8 needs {
         rc = tui.run(mut rt, mut state, run_config, wake, inbox,
             { mut s, mut v => {
                 read_clock(mut s, v.now())
+                look_at_board(mut s, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, board)
                 draw(mut s, mut v)
             } },
             { mut s, move msg => {
                 apply_msg(mut s, move msg)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, board)
                 tui.Action.Redraw
             } },
             { mut s, ev, bytes => {
@@ -138,23 +165,36 @@ fn run_tui(options: Options) -> u8 needs {
                     }
                     _ => tui.Action.None,
                 }
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, board)
                 action
             } },
         )
         // Quitting does not wait for the model: cancelling ends its network calls too.
         controls.stop.store(true, .Release)
+        board.stop_all(state.session)
         std.sync.Channel.close(answers)
         std.sync.Channel.close(requests)
         std.sync.Channel.close(chores)
+        std.sync.Channel.close(queue)
+        std.sync.Channel.close(news)
+        std.sync.Channel.close(asks)
         std.tasks.Task.cancel(move loader)
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move dispatcher)
+        std.tasks.Task.cancel(move watcher)
+        std.tasks.Task.cancel(move clerk)
     }
     std.sync.Channel.close(inbox)
     let _ = std.sync.Channel.into_vec<Msg>(move inbox)
     let _ = std.sync.Channel.into_vec<Job>(move requests)
     let _ = std.sync.Channel.into_vec<Reply>(move answers)
     let _ = std.sync.Channel.into_vec<Chore>(move chores)
+    let _ = std.sync.Channel.into_vec<u64>(move queue)
+    let _ = std.sync.Mutex.into_inner(move state_of_board)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    std.sync.WaitFlag.close(move changed)
+    let _ = std.sync.Channel.into_vec<gambit.agent.News>(move news)
+    let _ = std.sync.Channel.into_vec<gambit.agent.Ask>(move asks)
     std.sync.Sink.release<Msg>(move inbox_sink)
     std.sync.Sink.release<Job>(move request_sink)
     std.sync.Sink.release<Reply>(move answer_sink)

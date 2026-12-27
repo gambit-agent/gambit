@@ -14,6 +14,35 @@ pub struct RunSettings {
     pub allowed: Vec<str>,
 }
 
+/// Decides for a user who is not there: what would be asked is denied.
+fn judge_call(
+    settings: RunSettings,
+    judge: gambit.permissions.Judge,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+) -> gambit.agent.Verdict needs { std.sys.Fs } {
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    if !settings.allowed.is_empty() && !judge.is_listed(settings.allowed, facts) {
+        return .Deny("${facts.tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(settings.allowed, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining.")
+    }
+    if judge.outside_bounds(limits, facts) is .Some(reason) {
+        return .Deny(reason.clone())
+    }
+    match gambit.permissions.decide(settings.mode, judge.ruling(facts), facts) {
+        .Allow => .Allow,
+        .Deny(reason) => .Deny(reason.clone()),
+        .Ask { .. } => .Deny("Permission denied for ${facts.tool}: it needs the user's approval, and nobody can answer in this run."),
+    }
+}
+
+/// Answers the agents of the run until the channel is closed.
+fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board) needs { std.sys.Fs } {
+    loop {
+        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        board.answer(ask.ticket, judge_call(settings, judge, ask.call, ask.limits))
+    }
+}
+
 /// Prints the turn, saves it, and answers for a user who is not there: what would be asked is
 /// denied.
 pub layer Headless(
@@ -32,19 +61,8 @@ pub layer Headless(
         }
     }
 
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> gambit.agent.Verdict {
-        let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
-        if !settings.allowed.is_empty() && !judge.is_listed(settings.allowed, facts) {
-            return .Deny("${facts.tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(settings.allowed, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining.")
-        }
-        if judge.outside_limits(limits, facts) is .Some(reason) {
-            return .Deny(reason.clone())
-        }
-        match gambit.permissions.decide(settings.mode, judge.ruling(facts), facts) {
-            .Allow => .Allow,
-            .Deny(reason) => .Deny(reason.clone()),
-            .Ask { .. } => .Deny("Permission denied for ${facts.tool}: it needs the user's approval, and nobody can answer in this run."),
-        }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> gambit.agent.Verdict {
+        judge_call(settings, judge, call, limits)
     }
 
     fn may_read(path: str) -> bool { judge.may_read(path) }

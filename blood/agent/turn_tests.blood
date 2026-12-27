@@ -31,11 +31,11 @@ layer Frontend.Print: Frontend needs { std.sys.Stdio } {
             .Said(text) => "said ${text}",
             .ToolStart { call, preamble } => "start ${call.function.name} ${preamble ?? "-"}",
             .ToolEnd { call, status, .. } => "end ${call.function.name} ${std.text.show(status)}",
-            _ => "",
+            _ => return,
         }
         std.sys.Stdio.write_out("${line}\n") ?? ()
     }
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict {
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict {
         if call.function.name == "bash" { .Deny("no commands") } else { .Allow }
     }
     fn may_read(path: str) -> bool { true }
@@ -79,7 +79,7 @@ layer Frontend.Room: Frontend needs { std.sys.Stdio } {
             std.sys.Stdio.write_out("${saving.text()}\n") ?? ()
         }
     }
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict { .Allow }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict { .Allow }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { false }
 }
@@ -110,8 +110,13 @@ layer Model.Skilled: Model {
 /// Refuses every call and prints the limits it was asked with.
 layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
     fn show(event: Event) {}
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict {
-        let names: Vec<str> = limits.map { limit => limit.skill.clone() }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict {
+        let names: Vec<str> = []
+        for list in limits {
+            for limit in list {
+                names.push(limit.source.clone())
+            }
+        }
         std.sys.Stdio.write_out("${call.function.name} [${std.text.join(names, ",")}]\n") ?? ()
         if call.function.name == "bash" { .Deny("no") } else { .Allow }
     }
@@ -122,7 +127,7 @@ layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
 /// A user who stopped the turn before it began.
 layer Frontend.Impatient: Frontend {
     fn show(event: Event) {}
-    fn authorize(call: gambit.providers.ToolCall, limits: Vec<gambit.tools.Active>) -> Verdict { .Allow }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>) -> Verdict { .Allow }
     fn may_read(path: str) -> bool { true }
     fn stopped() -> bool { true }
 }
@@ -132,10 +137,10 @@ priv fn config(model: str) -> AgentConfig {
 }
 
 test "a turn runs tools until the model answers" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/a.txt", "hello")?
-        let outcome = run_prompt(config("m"), [], "look")
+        let outcome = run_prompt(config("m"), .None, [], "look")
         assert outcome.text == "told: no commands" && outcome.steps == 2 && outcome.error.is_none()
         assert outcome.usage.cost == 1.0
         assert outcome.messages.len() == 5
@@ -146,12 +151,12 @@ test "a turn runs tools until the model answers" {
 }
 
 test "a turn that fails or never ends says why" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
         std.sys.Fs.make_dir_all("/w")?
-        assert run_prompt(config("broken"), [], "look").error == .Some("provider answered 500: down")
-        let endless = run_prompt(config("endless"), [], "look")
+        assert run_prompt(config("broken"), .None, [], "look").error == .Some("provider answered 500: down")
+        let endless = run_prompt(config("endless"), .None, [], "look")
         assert endless.error == .Some("step limit reached (3 steps)")
-        let costly = run_prompt(AgentConfig { max_cost: .Some(0.75), ..config("endless") }, [], "look")
+        let costly = run_prompt(AgentConfig { max_cost: .Some(0.75), ..config("endless") }, .None, [], "look")
         assert costly.steps == 2 && costly.error == .Some("spending limit of $0.75 reached")
         // Every call has its result, so the conversation can go on.
         assert endless.messages[endless.messages.len() - 1].role == "tool"
@@ -159,34 +164,34 @@ test "a turn that fails or never ends says why" {
 }
 
 test "a stopped turn asks nothing" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Model.Script, Frontend.Impatient } {
-        let outcome = run_prompt(config("m"), [], "look")
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Model.Script, Frontend.Impatient } {
+        let outcome = run_prompt(config("m"), .None, [], "look")
         assert outcome.interrupted && outcome.steps == 0 && outcome.messages.len() == 1
     }
 }
 
 test "a skill limits the rest of the turn until one without a limit is used" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Skilled, Frontend.Limits } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Skilled, Frontend.Limits } {
         gambit.files.save("/w/.agents/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: d\nallowed-tools: Read\n---\nx")?
         gambit.files.save("/w/.agents/skills/free/SKILL.md", "---\nname: free\ndescription: d\n---\nx")?
         let cfg = AgentConfig {
             workspace: gambit.tools.Workspace { root: "/w", shelves: gambit.skills.shelves("/w", "/data", .None) }, model: "m", api_key: "k", max_steps: 9,
         }
-        assert run_prompt(cfg, [], "go").error.is_none()
-        let started = AgentConfig { active: .Some(gambit.tools.Active { skill: "own", allowed: ["Read"] }), ..cfg }
-        assert run_prompt(started, [], "go").error.is_none()
+        assert run_prompt(cfg, .None, [], "go").error.is_none()
+        let started = AgentConfig { active: .Some(gambit.tools.Active { source: "own", allowed: ["Read"] }), ..cfg }
+        assert run_prompt(started, .None, [], "go").error.is_none()
         let shown = std.sys.Stdio.Capture.stdout_text()?
-        assert shown == "activateSkill []\nbash [tidy]\nactivateSkill [tidy]\nbash []\nactivateSkill [own]\nbash [own,tidy]\nactivateSkill [own,tidy]\nbash []\n"
+        assert shown == "activateSkill []\nbash [skill \"tidy\"]\nactivateSkill [skill \"tidy\"]\nbash []\nactivateSkill [own]\nbash [own,skill \"tidy\"]\nactivateSkill [own,skill \"tidy\"]\nbash []\n"
     }
 }
 
 test "a long turn stays inside the model's window and keeps its task" {
     let notes = std.sync.Atomic.new(0u64)
     let steps = std.sync.Atomic.new(0u64)
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Small(notes, steps), Frontend.Room } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Small(notes, steps), Frontend.Room } {
         gambit.files.save("/w/a.txt", "z".repeat(1_500).replace("z", "word\n"))?
         let cfg = AgentConfig { max_steps: 99, ..config("m") }
-        let outcome = run_prompt(cfg, [], "Audit it. CONSTRAINT: read only")
+        let outcome = run_prompt(cfg, .None, [], "Audit it. CONSTRAINT: read only")
         assert outcome.error.is_none() && outcome.steps == 41
         let written = notes.load(.Relaxed)
         assert written > 1 && outcome.usage.cost == 41.0 + written.to_f64()

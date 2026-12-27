@@ -12,7 +12,7 @@ pub struct SlashCommand {
     pub description: str,
 }
 
-const COMMANDS: [(str, str); 11] = [
+const COMMANDS: [(str, str); 14] = [
     ("/help", "Show commands and keys"),
     ("/clear", "Start a new conversation"),
     ("/model", "Choose a model"),
@@ -20,6 +20,9 @@ const COMMANDS: [(str, str); 11] = [
     ("/compact", "Summarize older messages: /compact [what matters]"),
     ("/skill", "Use a skill: /skill <name> [task]"),
     ("/memory", "Show saved memories: /memory [forget <name>]"),
+    ("/tasks", "Show agents and commands (Ctrl+B)"),
+    ("/agents", "List the kinds of agents"),
+    ("/sidebar", "Show or hide the sidebar"),
     ("/permissions", "Show the rules that apply here"),
     ("/mode", "Change what Gambit may do without asking"),
     ("/themes", "Choose the colours"),
@@ -30,7 +33,7 @@ const KEYS_HELP: str = """
 Enter  send                      Ctrl+J  new line
 Up / Down  earlier prompts       PageUp / PageDown  scroll
 Wheel  scroll                    Drag  copy text
-Click  open or fold
+Click  open or fold              Ctrl+B  agents and commands
 Esc  stop                        Ctrl+C  stop, twice to exit
 Shift+Tab  permission mode       Ctrl+O  show what tools did
 # note  save a memory           ! command  run it yourself
@@ -61,8 +64,8 @@ fn is_ctrl(ev: tui.KeyEvent, code: u32) -> bool { ev.code == code && (ev.mods & 
 
 fn stop_turn(mut s: AppState) {
     s.stopping = true
-    // Whoever stops the turn does not want its pending call either.
-    if s.question.is_some() {
+    // Whoever stops the turn does not want its pending call either. An agent's is another matter.
+    if s.question is .Some(question) && question.who.is_empty() {
         answer(mut s, .Deny)
     }
 }
@@ -117,6 +120,14 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         picker_key(mut s, kind, ev)
         return .Redraw
     }
+    if s.drawer.is_some() {
+        drawer_key(mut s, ev)
+        return .Redraw
+    }
+    if is_ctrl(ev, 'b') {
+        open_drawer(mut s)
+        return .Redraw
+    }
     if is_ctrl(ev, 'o') {
         s.open_all = !s.open_all
         return .Redraw
@@ -128,6 +139,10 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
     }
     refresh_mention(mut s)
     if !s.mention_items.is_empty() && mention_key(mut s, ev) {
+        return .Redraw
+    }
+    if ev.code == terminal.KEY_ESCAPE && s.zoom.is_some() {
+        show_agent(mut s, .None)
         return .Redraw
     }
     if ev.code == terminal.KEY_ESCAPE && s.busy {
@@ -269,16 +284,28 @@ pub fn submit(mut s: AppState) -> tui.Action {
     if text.is_empty() {
         return .Redraw
     }
+    if s.zoom is .Some(id) && !text.starts_with("/") {
+        s.input.clear()
+        write_to_agent(mut s, id, text)
+        return .Redraw
+    }
     if text.starts_with("/") {
         s.input.clear()
         s.menu_index = 0
         return run_command(mut s, text)
     }
-    if s.busy {
+    if s.busy && (text.starts_with("!") || text.starts_with("#")) {
         notice(mut s, "A turn is still running. Press Esc to stop it.")
         return .Redraw
     }
     s.input.clear()
+    if s.busy {
+        // The model reads it before its next step.
+        s.waiting.push(text.clone())
+        s.letters.push(("", text.clone()))
+        remember_input(mut s, text)
+        return .Redraw
+    }
     show_input(mut s, text)
     if text.starts_with("#") {
         let note = text[1..].trim().clone()
@@ -306,6 +333,10 @@ pub fn submit(mut s: AppState) -> tui.Action {
 fn show_input(mut s: AppState, text: str) {
     s.blocks.push(Block { kind: .User, text: text.clone() })
     s.follow = true
+    remember_input(mut s, text)
+}
+
+fn remember_input(mut s: AppState, text: str) {
     s.history_pos = .None
     if s.input_history.is_empty() || s.input_history[s.input_history.len() - 1] != text {
         s.input_history.push(text.clone())
@@ -315,6 +346,7 @@ fn show_input(mut s: AppState, text: str) {
 fn begin_turn(mut s: AppState, move job: Job) {
     s.busy = true
     s.busy_since = s.now
+    s.paused = false
     s.jobs.push(job)
 }
 
@@ -345,6 +377,8 @@ fn manage_memories(mut s: AppState, argument: str) {
 fn run_command(mut s: AppState, command: str) -> tui.Action {
     let at = command.find(" ") ?? command.len()
     let name = command[0..at].clone()
+    // Commands are about the conversation itself.
+    show_agent(mut s, .None)
     let argument = command[at..].trim().clone()
     match name {
         "/quit" | "/exit" => return .Quit,
@@ -364,6 +398,12 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
         },
         "/skill" => start_skill(mut s, command, argument),
         "/memory" => manage_memories(mut s, argument),
+        "/tasks" => open_drawer(mut s),
+        "/agents" => s.jobs.push(.ListRoles),
+        "/sidebar" => {
+            s.sidebar = !s.sidebar
+            s.jobs.push(.SetSidebar(s.sidebar))
+        }
         "/permissions" => s.jobs.push(.ListRules),
         "/mode" => {
             let mode: Option<gambit.permissions.Mode> = if argument.is_empty() { .Some(s.mode.next()) } else { gambit.permissions.Mode.parse(argument) }

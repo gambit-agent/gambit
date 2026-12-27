@@ -77,12 +77,6 @@ pub fn project_docs(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
     std.text.join(parts, "\n\n")
 }
 
-/// The instructions that come from files: built in, of the workspace, and of the project.
-pub fn instructions(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
-    let docs = project_docs(root, limits)
-    if docs.is_empty() { base(root) } else { "${base(root)}${DOC_SEPARATOR}${docs}" }
-}
-
 /// Everything the model is told up front. Kept by whoever runs a conversation, so that the text
 /// stays the same from turn to turn and the provider can cache it.
 @derive(std.Eq, std.Show)
@@ -90,7 +84,10 @@ pub struct Briefing {
     pub root: str,
     pub version: str,
     pub memory: gambit.memory.Store,
+    /// Built-in instructions with those of the workspace.
     pub instructions: str,
+    /// Documents of the project.
+    pub docs: str,
     /// Text the user adds for this run.
     pub additions: Vec<str> = [],
     /// What `describe_environment` said, and on which day.
@@ -99,21 +96,42 @@ pub struct Briefing {
 }
 
 pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits) -> Briefing needs { std.sys.Fs } {
-    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions: instructions(root, limits) }
+    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions: base(root), docs: project_docs(root, limits) }
 }
 
 /// Looks at the environment again before the next turn. For when another conversation is opened.
 pub fn Briefing.refresh(mut briefing: Briefing) { briefing.day = "" }
 
-/// The system prompt for a turn. Memories are read every time, so that one saved or edited
-/// anywhere counts at once.
-pub fn Briefing.text(mut briefing: Briefing, model: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Describes the environment unless that was done today.
+fn Briefing.look_around(mut briefing: Briefing) needs { std.sys.Process, std.sys.Clock } {
     let today = local_day()
     if briefing.day != today {
         briefing.environment = describe_environment(briefing.root, today)
         briefing.day = today
     }
-    let parts: Vec<str> = [briefing.instructions.clone()]
+}
+
+/// The instructions with the project's documents.
+fn Briefing.guidance(briefing: Briefing) -> str {
+    if briefing.docs.is_empty() { briefing.instructions.clone() } else { "${briefing.instructions}${DOC_SEPARATOR}${briefing.docs}" }
+}
+
+/// What agents are told before their own instructions, with or without the project's documents.
+pub fn Briefing.agent_text(mut briefing: Briefing, with_docs: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    briefing.look_around()
+    let parts: Vec<str> = [
+        if with_docs { briefing.guidance() } else { briefing.instructions.clone() },
+        briefing.memory.describe(briefing.memory.list()),
+        briefing.environment.clone(),
+    ]
+    std.text.join(parts.filter { part => !part.trim().is_empty() }, "\n\n")
+}
+
+/// The system prompt for a turn. Memories are read every time, so that one saved or edited
+/// anywhere counts at once.
+pub fn Briefing.text(mut briefing: Briefing, model: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    briefing.look_around()
+    let parts: Vec<str> = [briefing.guidance()]
     for text in briefing.additions {
         parts.push(text.clone())
     }

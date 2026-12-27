@@ -30,7 +30,8 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.compaction` | Summarizing older messages | |
-| `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services | |
+| `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
+| `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.launch` | Startup and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
@@ -44,14 +45,15 @@ Done means it works and is tested. Partly says what is missing.
 ### Tools
 
 - [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`, confined to the workspace
-- [x] `bash`: time limit, stops when the user stops. Partly: no `background`
-- [ ] `updateTodos`, `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
+- [x] `bash`: time limit, stops when the user stops, `background`
+- [x] `updateTodos`
+- [ ] `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
 - [ ] `webFetch`, `webSearch` (`http`, `html`)
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
 - [ ] `slashCommand` and commands from `.gambit/commands`
-- [ ] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `cancelTask`
+- [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Partly: agents and tasks live in memory, so they are gone after a restart
 - [ ] MCP tools, also on demand. Blood's `mcp` package is a server; the client side goes on `jsonrpc`
-- [ ] `workflow`. Scripts are JavaScript today; needs a decision
+- [ ] `workflow`. Put off until the rest is done; scripts are JavaScript today
 
 ### Conversation
 
@@ -84,28 +86,30 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Multi-line composer and pasting. Partly: long pastes are not folded into `[Pasted text]`
 - [x] `@file` mentions with suggestions, `!` commands. Partly: no `@agent`, no prompt templates
 - [ ] Ctrl+R search, Ctrl+S stash
-- [ ] Mouse: clicking folded lines, selecting and copying text
-- [ ] Sidebar, activity panel, task drawer, change viewer (Ctrl+G)
+- [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Partly: no clicks in dialogs, and copying over SSH needs OSC 52
+- [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B); the conversation of an agent
+- [ ] Change viewer (Ctrl+G), goal and team in the sidebar, search in the drawer
 - [ ] Diagrams (`mermaid`), side-by-side changes
 - [ ] Trust question
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
-- [ ] Messages to a running turn
-- [x] `/compact`, `/memory`, `/skill`, and `# note` to save a memory
-- [ ] Commands: `/connect /context /cost /diff /hooks /agents /mcp /team /goal /swarm /review /workflow /loop /sidebar /fork /tree /redo`
+- [x] Messages to a running turn. Partly: a waiting one cannot be edited
+- [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, and `# note` to save a memory
+- [ ] Commands: `/connect /context /cost /diff /hooks /mcp /team /goal /swarm /review /workflow /loop /fork /tree /redo`
 
 ### Around it
 
 - [x] `-p` with `text`, `json` and `stream-json`
-- [ ] `--agent`, `--mcp-config`, `--image`, waiting for background agents
-- [ ] Background tasks, agents, teams, loops (`schedule`), `/review` (`git`)
+- [x] `-p` waits for background agents and goes on with their results
+- [ ] `--agent`, `--mcp-config`, `--image`
+- [ ] Teams, loops (`schedule`), `/review` (`git`)
 - [ ] ACP server (`jsonrpc`), trajectory export
 - [ ] One `gambit` program, installers, `gambit update`, release workflow
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order
 
-1. Plan mode, questions and todos; hooks.
-2. Background tasks, then agents; teams, loops, `/review` and goals build on them.
+1. Plan mode and questions; hooks.
+2. Keeping agents over a restart; teams, loops, `/review` and goals.
 3. Providers, MCP, web tools.
 4. The rest of the UI.
 5. ACP, trajectories, installers, cutover.
@@ -127,6 +131,7 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Known differences from the TypeScript version
 
+- The changes in the sidebar add up what each edit did instead of comparing files.
 - `@` suggests what git would track instead of skipping a fixed list of folders. Names with spaces or
   brackets work too: `@"my notes.txt"`, `@app/[id]/page.tsx`.
 - Compaction adds the summary to the conversation's file instead of removing the older messages from
