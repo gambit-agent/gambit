@@ -25,7 +25,7 @@
 | `args` | A list: the command is then started directly, without a shell |
 | `shell` | `bash` or `powershell` |
 | `if` | Only for tool events: a permission rule the call has to fit |
-| `timeout` | Seconds. Otherwise 600, and 30 for `SessionStart`, `UserPromptSubmit` and `Notification` |
+| `timeout` | Seconds. Otherwise 600, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd` |
 | `async` | `true`: nobody waits for it, so it can change nothing |
 | `onFailure` | `"block"`: a failure counts as a no |
 | `type` | Only `"command"` |
@@ -42,19 +42,28 @@
 | `PostToolUse`, `PostToolUseFailure` | The tool | A note for the model |
 | `Notification` | `permission_prompt` or `question` | A note |
 | `Stop` | | The model goes on, 8 times at most |
-| `SubagentStart` | The agent | A note |
+| `StopFailure` | `error`, see below | Nothing |
+| `SubagentStart` | The agent | The agent does not start |
 | `SubagentStop` | The agent | The agent goes on |
+| `SubagentStopFailure` | The agent | Nothing |
+| `PreModel` | The model | The request is not sent, and the turn ends |
+| `PostModel` | The model | Nothing |
+| `PreCompact` | `manual` or `auto` | The conversation is not summarized |
+| `PostCompact` | `manual` or `auto` | A note for the model |
 | `TaskCompleted` | | The team's task stays open |
+| `SessionEnd` | `clear`, `resume`, `prompt_input_exit` or `other` | Nothing |
+
+`StopFailure` and `SubagentStopFailure` hear of a turn or an agent without an answer. `error` is `rate_limit`, `server_error`, `authentication_failed`, `billing_error`, `invalid_request`, `model_not_found`, `limit`, `blocked`, `interrupted` or `unknown`; `error_details` says more.
 
 ## What a hook gets
 
-JSON on standard input: `session_id`, `transcript_path`, `cwd`, `permission_mode` (`default`, `plan`, `acceptEdits` or `bypassPermissions`), `hook_event_name`, inside an agent `agent_id` and `agent_type`, and for tools `tool_name` (as in Claude Code), `gambit_tool` and `tool_input` (paths also as `file_path`, edits also as `old_string` and `new_string`). Events add what they are about, such as `prompt`, `tool_response`, `error`, `source` or `last_assistant_message`. `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` hold the folder.
+JSON on standard input: `session_id`, `transcript_path`, `cwd`, `permission_mode` (`default`, `plan`, `acceptEdits` or `bypassPermissions`), `hook_event_name`, inside an agent `agent_id` and `agent_type`, and for tools `tool_name` (as in Claude Code), `gambit_tool` and `tool_input` (paths also as `file_path`, edits also as `old_string` and `new_string`). Events add what they are about, such as `prompt`, `tool_response`, `error`, `source` or `last_assistant_message`; `PreModel` has `model`, `effort`, `context_tokens` and `turn_cost_usd`, and `PostModel` has `usage` with tokens and `cost_usd`. `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` hold the folder.
 
 ## What it answers
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Go on. For `SessionStart` and `UserPromptSubmit`, what it prints is a note for the model |
+| 0 | Go on. For `SessionStart` and `UserPromptSubmit`, what it prints is a note for the model, for `PreCompact` one for the summary |
 | 2 | No. The reason is on stderr |
 | Anything else, or out of time | A failure: reported and passed over, unless `onFailure` is `"block"` |
 
@@ -63,6 +72,8 @@ Or JSON on standard output:
 - `{"decision": "block", "reason": "..."}` is a no.
 - `hookSpecificOutput.permissionDecision`: `allow`, `ask` or `deny`, with `permissionDecisionReason` (`PreToolUse`). `allow` never comes before the user's own rules or Plan mode.
 - `hookSpecificOutput.updatedInput`: other arguments for the call (`PreToolUse`).
+- `hookSpecificOutput.updatedToolOutput`: a text instead of a tool's result, or of an agent's answer (`PostToolUse`, `PostToolUseFailure`, `SubagentStop`).
+- `hookSpecificOutput.updatedModel`, `updatedEffort`: another model, or how hard it thinks (`PreModel`).
 - `additionalContext`, also in `hookSpecificOutput`: a note for the model.
 - `{"continue": false}`: `Stop` and `SubagentStop` finish whatever other hooks want; `UserPromptSubmit` holds the message back.
 - `systemMessage`: a warning for the user.

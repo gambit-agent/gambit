@@ -44,12 +44,13 @@ Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in
 - `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation.
 - `memory/` — memories as Markdown files; `MEMORY.md` there is a generated list.
 - `plans/` — plans of Plan mode.
-- `commands/`, `skills/`, `prompts/`, `agents/` — your own additions.
+- `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — your own additions.
 - `builtin-skills/<version>/` — files of the built-in skills, written by Gambit.
 - `hooks.json`, `mcp-servers.json`, `permission-rules.json`, `trusted-folders.json`, `model-selection.json` — hooks, MCP servers, permission rules, trusted folders and the chosen model.
 - `usage/` — costs by day.
 - `sessions/` — earlier prompts.
 - `worktrees/` — git worktrees of agents.
+- `plugin-data/` — what plugins keep, a file for each.
 - `cache/`, `tmp/` — lists of models, and files on their way.
 
-Project-level `.gambit/` holds customization only: `skills/`, `agents/`, `commands/`, `prompts/`, `hooks.json`, and `permissions.json`. Commit what the whole team should have, such as `permissions.json` or `agents/`, and ignore the rest.
+Project-level `.gambit/` holds customization only: `skills/`, `agents/`, `commands/`, `prompts/`, `plugins/`, `hooks.json`, and `permissions.json`. Commit what the whole team should have, such as `permissions.json` or `agents/`, and ignore the rest.

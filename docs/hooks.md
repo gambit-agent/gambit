@@ -71,16 +71,35 @@ Format each file after a change:
 | `SessionStart` | Before the first message of a conversation | `startup`, `resume` or `clear` | Add context |
 | `UserPromptSubmit` | You send a message, also while Gambit works | | Hold it back, add context |
 | `PreToolUse` | Before a tool call, ahead of permission prompts | The tool | Block, ask, allow, change the arguments, add context |
-| `PostToolUse` | After a call that worked | The tool | Add context |
-| `PostToolUseFailure` | After a call that failed. Not for refused calls | The tool | Add context |
+| `PostToolUse` | After a call that worked | The tool | Replace the result, add context |
+| `PostToolUseFailure` | After a call that failed. Not for refused calls | The tool | Replace the result, add context |
+| `PreModel` | Before each request to the model | The model | Stop it, choose another model or effort, add context |
+| `PostModel` | After each request, also a failed one | The model | Nothing |
+| `PreCompact` | Before older messages are summarized | `manual` or `auto` | Hold it back, say what the summary has to keep |
+| `PostCompact` | After that | `manual` or `auto` | Add context |
 | `Notification` | Gambit waits for you | `permission_prompt` or `question` | Nothing |
 | `Stop` | The reply is finished. Not after an interruption or an error | | Send it back to work |
-| `SubagentStart` | An agent starts | The agent's name | Add context |
-| `SubagentStop` | An agent is finished, or a member of a team has nothing to do | The agent's name | Send it back to work |
+| `StopFailure` | A message ended without a reply: an error, a limit, a hook, or you stopped it | The kind of failure | Nothing |
+| `SubagentStart` | An agent starts, also one of a workflow, team or review | The agent's name | Stop it, add context |
+| `SubagentStop` | An agent is finished, or a member of a team has nothing to do | The agent's name | Send it back to work, replace its answer |
+| `SubagentStopFailure` | An agent ended without an answer | The agent's name | Nothing |
 | `TaskCompleted` | A task of a team is completed, by its member or by the conversation for it | | Refuse it, with what is missing |
+| `SessionEnd` | You close Gambit, or another conversation takes the place of one in which you sent a message | `clear`, `resume`, `prompt_input_exit` or `other` | Nothing |
 
 Hooks for tools also run for the calls of agents and workflows. After a Stop hook
 has sent the model back 8 times for one message, Gambit finishes anyway.
+
+- **Replaced results** are what the model reads, what you see and what is saved with
+  the conversation. A second hook gets what the first one made of a result. Files a
+  command wrote stay as they are.
+- **Notes of `PreModel`** stay in the conversation, because taking them out again
+  would cost what the provider has cached. Another model has nothing cached yet, so
+  switching back and forth makes requests dearer.
+- **A held-back automatic compaction** is asked about again with the next request.
+  If the conversation gets too long meanwhile, the provider refuses it.
+- **Kinds of failure:** `rate_limit`, `server_error`, `authentication_failed`,
+  `billing_error`, `invalid_request`, `model_not_found`, `limit` (steps or money),
+  `blocked` (by a hook), `interrupted` (by you) and `unknown`.
 
 ## Settings of a hook
 
@@ -90,14 +109,14 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 | `shell` | `powershell` runs it there instead. |
 | `args` | A list. Starts `command` directly with these arguments, without a shell. |
 | `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
-| `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit` and `Notification`. |
+| `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd`. |
 | `async` | `true` does not wait for it. It cannot change anything then. |
 | `onFailure` | `block` counts a crash or timeout as a no, on events that can refuse the request. By default, and on events that cannot block, Gambit warns you and goes on. |
 
 A `matcher` made of names, such as `Edit|Write`, has to fit exactly; `mcp__github`
-covers the whole server. With other characters it is a regular expression. Tools
+covers the whole server, also when the model calls it through `call-mcp-tool`. With other characters it is a regular expression. Tools
 go by their names in Gambit and in Claude Code. Without a matcher a hook always
-runs. All hooks for something run at the same time.
+runs. Several hooks for one event run one after the other.
 
 ## What a hook gets and gives
 
@@ -125,7 +144,18 @@ Depending on the event there are also `tool_response`, `error`, `prompt`,
 `hidden_context`, `source`, `message` and `notification_type`,
 `last_assistant_message`, `stop_hook_active` and `background_tasks`, and for
 `TaskCompleted` `task_id`, `task_subject`, `task_description`,
-`teammate_name` and `team_name`. In an agent there are `agent_id` and
+`teammate_name` and `team_name`. The others:
+
+| Event | Fields |
+|---|---|
+| `PreModel` | `purpose` (`step` or `summary`), `model`, `effort`, `step`, `context_tokens`, `turn_cost_usd` (without agents) |
+| `PostModel` | `purpose`, `model`, `duration_ms`, and `usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`), `assistant_message` and the number of `tool_calls`, or `error` and `error_details` |
+| `PreCompact`, `PostCompact` | `trigger`, and `custom_instructions` or `compact_summary` |
+| `SubagentStart` | `description`, `prompt`, `model` |
+| `StopFailure`, `SubagentStopFailure` | `error`, `error_details`, `last_assistant_message` |
+| `SessionEnd` | `reason` |
+
+In an agent there are `agent_id` and
 `agent_type`. File tools have their path as `path` and as `file_path`.
 `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` are the project folder.
 
@@ -139,7 +169,7 @@ in `hidden_context`.
 It answers with its exit code:
 
 - **0** goes on. For `SessionStart` and `UserPromptSubmit`, what it prints is
-  added to the message.
+  added to the message, and for `PreCompact` to the request for the summary.
 - **2** says no, and what it prints to standard error is the reason. After a
   call, that text is added to the result.
 - **Anything else** is a failure: Gambit shows a warning and goes on.
@@ -164,9 +194,15 @@ For more, it can print a JSON object instead:
 - `{ "continue": false }` lets a reply end even if another Stop hook wants more,
   and holds back a message. It has no effect on other events.
 - `systemMessage` is shown to you.
+- `hookSpecificOutput.updatedToolOutput` is a text that takes the place of a tool's
+  result, or of an agent's answer with `SubagentStop`.
+- `hookSpecificOutput.updatedModel` and `updatedEffort` choose another model, as
+  `/model` names it, and how hard it thinks (`PreModel`).
 
 ## Not supported
 
 Other events of Claude Code, hooks of the types `http`, `prompt`, `agent` and
-`mcp_tool`, hooks in agent files, and replacing a tool's output. Gambit names
-what it leaves out when it starts.
+`mcp_tool`, and hooks in agent files. Gambit names what it leaves out when it
+starts. `PreModel`, `PostModel` and `SubagentStopFailure` are Gambit's own, and
+unlike in Claude Code, `SubagentStart` can stop an agent and `StopFailure` also
+hears of turns that you or a limit ended.

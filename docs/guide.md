@@ -41,7 +41,7 @@ Type `/` for the list.
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
-| `/agents`, `/hooks`, `/mcp` | Show what is set up. They change nothing |
+| `/agents`, `/hooks`, `/plugins`, `/mcp` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
 

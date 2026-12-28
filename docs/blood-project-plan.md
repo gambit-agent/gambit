@@ -51,7 +51,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context` with all parts of the original, spending limits per conversation or for all
 - [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Partly: drawn with half blocks only, no Kitty or Sixel graphics, and no AVIF
 - [x] Hooks from `hooks.json`, all events. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
-- [x] JavaScript plugins: dropped (decided 2026-12-28). Plugins come later, in Lua or in Blood
+- [x] Plugins, in Lua: events, tools and commands (`gambit.plugins`). JavaScript plugins were dropped (decided 2026-12-28)
 
 ### Providers
 
@@ -99,8 +99,7 @@ Done means it works and is tested. Partly says what is missing.
 ## Next
 
 1. A first pre-release, `0.27.0-blood.1`, and more use on macOS and Linux.
-2. Plugins, in Lua first.
-3. Sharp images (Kitty and Sixel), AVIF.
+2. Sharp images (Kitty and Sixel), AVIF.
 
 ## Decisions on packages
 

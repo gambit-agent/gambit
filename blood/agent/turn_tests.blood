@@ -322,3 +322,72 @@ test "hooks change calls, add notes and keep the model at work" {
         }
     }
 }
+
+/// Writes down what a plugin hears, in the order it hears it.
+const DIARY: str = """
+local function note(text) store.update("diary", function(old) return (old or "") .. text .. ";" end) end
+plugin.on("PreModel", function(event)
+  note("ask " .. event.purpose .. " " .. event.model .. " " .. event.step)
+  if event.model == "costly" then return { model = "m", effort = "low", context = event.step == 1 and "Be brief." or nil } end
+  if event.turn_cost_usd >= 0.5 and event.model == "endless" then return { block = "Enough." } end
+end)
+plugin.on("PostModel", function(event) note("got " .. event.model .. " " .. (event.error or event.usage.cost_usd)) end)
+plugin.on("StopFailure", function(event) note("failed " .. event.error) end)
+plugin.on("SubagentStopFailure", "worker", function(event) note("agent failed " .. event.error) end)
+plugin.on("SubagentStop", function(event) return { result = "checked: " .. event.last_assistant_message } end)
+plugin.on("PostToolUse", "Read", function(event) return { result = "nothing to see" } end)
+"""
+
+/// The diary since it was last read.
+priv fn diary(cfg: AgentConfig) -> str needs { std.sys.Fs } {
+    let file = cfg.hooks.plugins[0].store_file(cfg.hooks.data_dir)
+    let text = gambit.files.read(file) ?? ""
+    std.sys.Fs.remove(file) ?? ()
+    if (try std.json.Value.parse(text)) is .Ok(kept) && kept.get_view("diary") is .Some(found) { (found.as_str() ?? "").clone() } else { "" }
+}
+
+test "plugins hear of requests and failures, and choose the model, the answer and what a tool said" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script, Frontend.Thrifty } {
+        gambit.files.save("/w/a.txt", "hello")?
+        let .Ok(plugin) = gambit.plugins.read("diary", "diary.lua", DIARY) else { assert false; return }
+        let hooks = gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }
+        let cfg = AgentConfig { hooks, ..config("costly") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.error.is_none() && diary(cfg) == "ask step costly 1;got m 0.5;ask step costly 2;got m 0.5;"
+        // The note stays in the conversation, and the model reads what the plugin made of the file.
+        assert (outcome.messages[1].content ?? "") == "<hook_context>\nBe brief.\n</hook_context>"
+        assert outcome.messages[3].content == .Some("nothing to see")
+        let stopped = run_prompt(AgentConfig { model: "endless", ..cfg.clone() }, .None, [], "look")
+        assert stopped.error == .Some("A hook stopped the request to the model: Enough.") && stopped.steps == 2
+        assert diary(cfg) == "ask step endless 1;got endless 0.5;ask step endless 2;failed blocked;"
+        assert run_prompt(AgentConfig { model: "broken", ..cfg.clone() }, .None, [], "look").error.is_some()
+        assert diary(cfg) == "ask step broken 1;got broken server_error;failed server_error;"
+        let agent = AgentConfig { me: "t", role: "worker", ..cfg.clone() }
+        assert run_prompt(AgentConfig { model: "m", ..agent.clone() }, .None, [], "look").text.starts_with("checked: told: ")
+        let _ = diary(cfg)
+        let _ = run_prompt(AgentConfig { model: "endless", max_steps: 0, ..agent }, .None, [], "look")
+        assert diary(cfg) == "agent failed limit;"
+        let _ = provide { Frontend.Impatient } { run_prompt(cfg, .None, [], "look") }
+        assert diary(cfg) == "failed interrupted;"
+    }
+}
+
+test "plugins say what a summary has to keep, hold it back and add to it" {
+    let notes = std.sync.Atomic.new(0u64)
+    let steps = std.sync.Atomic.new(40u64)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Small(notes, steps), Frontend.Room } {
+        let code = "plugin.on('PreCompact', 'manual', function(event) if event.custom_instructions == 'no' then return { block = 'Not now.' } end return 'Keep the ticket.' end)\nplugin.on('PostCompact', function(event) return { context = 'Ticket 12, ' .. event.trigger } end)"
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", code) else { assert false; return }
+        let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..config("m") }
+        let long: Vec<gambit.providers.Message> = []
+        for i in 0..15u64 {
+            long.push(gambit.providers.user_message("question ${i} ${"q".repeat(400)}"))
+            long.push(gambit.providers.assistant_message(.Some("answer ${"a".repeat(400)}"), []))
+        }
+        let held = compact_now(cfg, .None, long.clone(), "no")
+        assert !held.done && held.held_back == .Some("Not now.") && held.messages.len() == 30 && notes.load(.Relaxed) == 0
+        let done = compact_now(cfg, .None, long, "tests")
+        assert done.done && done.messages[done.messages.len() - 1].content == .Some("<hook_context>\nTicket 12, manual\n</hook_context>")
+        assert notes.load(.Relaxed) == 1
+    }
+}

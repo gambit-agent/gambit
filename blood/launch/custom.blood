@@ -1,14 +1,35 @@
 /// Commands, templates and agents that people name in a message.
 namespace gambit.launch
 
-/// Whether there is a command file for what was typed, such as `/review` or `/git/commit`.
-pub fn has_command(ready: Ready, name: str) -> bool needs { std.sys.Fs } { (try gambit.tools.find_command(ready.agent.workspace, name)).is_ok() }
+/// The commands of files and plugins. A file hides a plugin's command of the same name.
+pub fn own_commands(ready: Ready) -> Vec<gambit.commands.Command> needs { std.sys.Fs } {
+    let out = gambit.commands.installed(ready.agent.workspace.commands)
+    for plugin in ready.agent.hooks.plugins {
+        for command in plugin.commands {
+            if !out.any({ other => other.id == command.name }) {
+                out.push(gambit.commands.Command { id: command.name.clone(), name: command.name.clone(), scope: "plugin ${plugin.name}", description: command.description.clone(), by_user_only: true, body: "" })
+            }
+        }
+    }
+    out
+}
 
-/// Starts a turn with a command file. The user sees what they typed; the model gets the content.
+/// Whether a file or a plugin has the command that was typed, such as `/review` or `/git/commit`.
+pub fn has_command(ready: Ready, name: str) -> bool needs { std.sys.Fs } {
+    (try gambit.tools.find_command(ready.agent.workspace, name)).is_ok() || gambit.plugins.find_command(ready.agent.hooks.plugins, name).is_some()
+}
+
+/// Starts a turn with one of these. The user sees what they typed; the model gets the content.
 pub fn start_command(ready: Ready, name: str, argument: str, stopped: || -> bool) -> TurnStart needs { std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError } {
+    let shown = if argument.trim().is_empty() { name.clone() } else { "${name} ${argument.trim()}" }
+    if (try gambit.tools.find_command(ready.agent.workspace, name)).is_err() && ready.agent.hooks.expand_command(name, argument.trim(), stopped) is .Some(made) {
+        return match made {
+            .Ok(text) => TurnStart { prompt: shown, hidden: .Some(text.clone()) },
+            .Err(why) => fail gambit.tools.ToolError { message: why.clone() },
+        }
+    }
     let (text, active) = gambit.tools.run_command_file(ready.agent.workspace, name, argument, stopped)?
     let start = start_prompt(ready, text)
-    let shown = if argument.trim().is_empty() { name.clone() } else { "${name} ${argument.trim()}" }
     TurnStart { prompt: shown, hidden: .Some(start.prompt), active: .Some(active), files: start.files }
 }
 

@@ -31,6 +31,8 @@ struct Room {
     last: Option<u64> = .None,
     rapid: u64 = 0,
     given_up: bool = false,
+    /// The user knows that a hook keeps the conversation from being shortened.
+    is_held: bool = false,
 }
 
 fn window_of(model: str) -> u64 needs { Model } {
@@ -94,7 +96,15 @@ fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.pr
     std.text.join(parts, "\n\n")
 }
 
-/// Replaces older messages with a summary and tells the front end. `.None` when nothing was done.
+/// What came of shortening a conversation.
+struct Shortened {
+    /// `.None` when nothing was done.
+    messages: Option<Vec<gambit.providers.Message>> = .None,
+    /// Why a hook did not want it.
+    held_back: Option<str> = .None,
+}
+
+/// Replaces older messages with a summary and tells the front end.
 fn summarize(
     cfg: AgentConfig,
     board: Option<Board>,
@@ -104,27 +114,48 @@ fn summarize(
     now: bool,
     focus: str,
     mut usage: gambit.providers.Usage,
-) -> Option<Vec<gambit.providers.Message>> needs { Frontend, Model, std.sys.Fs, std.sys.Clock } {
+) -> Shortened needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let spent = usage
+    let held_back: Option<str> = .None
+    let trigger = if now { "manual" } else { "auto" }
     let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages), { request =>
-        Frontend.show(Event.Compacting)
-        let model = (cfg.compaction_model ?? cfg.model).clone()
-        // Another model may take in less than the one of the conversation.
-        let size = if model == cfg.model { window } else { window_of(model) }
-        match try Model.step(gambit.compaction.note_request(request, model, size), false) {
-            .Ok(turn) => {
-                spent = gambit.providers.usage_add(spent, turn.usage)
-                spend(cfg, board, .Summary, model, turn.usage, 0)
-                turn.message.content.clone()
+        let before = run_hooks(cfg, gambit.hooks.Occasion {
+            event: "PreCompact", subject: trigger.clone(),
+            data: [("trigger", gambit.hooks.text_value(trigger)), ("custom_instructions", gambit.hooks.text_value(focus))],
+        })
+        held_back = before.blocked.clone()
+        if held_back.is_some() { .None } else {
+            Frontend.show(Event.Compacting)
+            let wishes: Vec<str> = [request.focus.trim().clone()]
+            wishes.append_move(before.context.clone())
+            let model = (cfg.compaction_model ?? cfg.model).clone()
+            let plan = plan_request(AgentConfig { model, model_host: if cfg.compaction_model.is_none() { cfg.model_host.clone() } else { .None }, reasoning_effort: .None, ..cfg.clone() }, "summary", 0, spent.cost, { => gambit.compaction.count_tokens(messages) })
+            if plan.refused.is_some() { .None } else {
+                // Another model may take in less than the one of the conversation.
+                let size = if plan.model == cfg.model { window } else { window_of(plan.model) }
+                let asked = std.perf.now_ns()
+                let wanted = gambit.compaction.note_request(gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, plan.model, size)
+                let answer = try Model.step(gambit.providers.ChatRequest { effort: plan.effort.clone(), ..wanted }, false)
+                tell_answer(cfg, "summary", plan.model, answer, std.perf.now_ns() - asked)
+                match answer {
+                    .Ok(turn) => {
+                        spent = gambit.providers.usage_add(spent, turn.usage)
+                        spend(cfg, board, .Summary, plan.model, turn.usage, 0)
+                        turn.message.content.clone()
+                    }
+                    .Err(_) => .None,
+                }
             }
-            .Err(_) => .None,
         }
     })
     usage = spent
-    let .Some(compacted) = done else { return .None }
+    if held_back.is_some() {
+        return Shortened { held_back }
+    }
+    let .Some(compacted) = done else { return Shortened {} }
     // Whoever stops the note does not want to trade the conversation for a plain one.
     if Frontend.stopped() {
-        return .None
+        return Shortened {}
     }
     if compacted.summarized > 0 {
         Frontend.show(Event.Compacted {
@@ -136,32 +167,43 @@ fn summarize(
                 after: gambit.compaction.count_tokens(compacted.messages),
             },
         })
+        let after = run_hooks(cfg, gambit.hooks.Occasion {
+            event: "PostCompact", subject: trigger.clone(),
+            data: [("trigger", gambit.hooks.text_value(trigger)), ("compact_summary", gambit.hooks.text_value(compacted.summary))],
+        })
+        if !after.context.is_empty() {
+            compacted.messages.push(hear_hook(gambit.hooks.context_text(after.context)))
+        }
     }
-    .Some(compacted.messages)
+    Shortened { messages: .Some(compacted.messages) }
 }
 
-/// The conversation to send with step `step`: as it is while it fits, or compacted. `reported` is
-/// what the provider counted for the step before, or 0.
+/// The conversation to send to `model` with step `step`: as it is while it fits, or compacted.
+/// `reported` is what the provider counted for the step before, or 0.
 fn Room.fit(
     mut room: Room,
     cfg: AgentConfig,
     board: Option<Board>,
+    model: str,
     move messages: Vec<gambit.providers.Message>,
     step: u64,
     reported: u64,
     mut usage: gambit.providers.Usage,
-) -> Vec<gambit.providers.Message> needs { Frontend, Model, std.sys.Fs, std.sys.Clock } {
+) -> Vec<gambit.providers.Message> needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let estimated = room.overhead + gambit.compaction.count_tokens(messages)
     // Right after a compaction the provider's count still has what was removed.
     let counted = if room.last is .Some(last) && last + 1 == step { 0 } else { reported }
     let size = std.num.max(estimated, counted)
-    if room.given_up || (room.window == 0 && size < ASK_ABOVE) {
+    // A hook may send single steps to a model that takes in more or less.
+    let is_usual = model == cfg.model
+    if room.given_up || ((room.window == 0 || !is_usual) && size < ASK_ABOVE) {
         return messages
     }
-    if room.window == 0 {
-        room.window = window_of(cfg.model)
+    if is_usual && room.window == 0 {
+        room.window = window_of(model)
     }
-    let limit = room.window * FULL_AT / 100
+    let window = if is_usual { room.window } else { window_of(model) }
+    let limit = window * FULL_AT / 100
     if size < limit {
         return messages
     }
@@ -174,7 +216,12 @@ fn Room.fit(
     let left = std.num.max(limit / 4, limit - std.num.min(room.overhead, limit))
     // Where the provider counts more than the estimate, allow less.
     let allowed = if counted > estimated { left * estimated / counted } else { left }
-    match summarize(cfg, board, room.window, messages, allowed, false, "", mut usage) {
+    let done = summarize(cfg, board, window, messages, allowed, false, "", mut usage)
+    if done.held_back is .Some(why) && !room.is_held {
+        room.is_held = true
+        Frontend.show(Event.Warning { text: "The conversation is almost too long for the model, but a hook keeps it from being compacted: ${why}" })
+    }
+    match done.messages {
         .Some(shorter) => {
             room.last = .Some(step)
             shorter
@@ -190,6 +237,8 @@ pub struct CompactOutcome {
     pub usage: gambit.providers.Usage,
     /// False when there was nothing to remove, or the user stopped it.
     pub done: bool,
+    /// Why a hook did not want it.
+    pub held_back: Option<str> = .None,
 }
 
 /// Compacts a conversation now, however full the window is.
@@ -197,15 +246,17 @@ pub fn compact_now(cfg: AgentConfig, board: Option<Board>, move messages: Vec<ga
     Frontend,
     Model,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
 } {
     let usage = gambit.providers.Usage {}
     let window = if cfg.window == 0 { window_of(cfg.model) } else { cfg.window }
     let limit = window * FULL_AT / 100
     let left = std.num.max(limit / 4, limit - std.num.min(request_overhead(cfg), limit))
-    match summarize(cfg, board, window, messages, left, true, focus, mut usage) {
+    let done = summarize(cfg, board, window, messages, left, true, focus, mut usage)
+    match done.messages {
         .Some(shorter) => CompactOutcome { messages: shorter, usage, done: true },
-        .None => CompactOutcome { messages, usage, done: false },
+        .None => CompactOutcome { messages, usage, done: false, held_back: done.held_back },
     }
 }
 

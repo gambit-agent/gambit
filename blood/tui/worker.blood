@@ -11,6 +11,8 @@ pub struct Controls {
     pub window: std.sync.Atomic<u64>,
     /// The user chose to stop at the spending limit. Nobody asks again until they send something.
     pub halted: std.sync.Atomic<bool>,
+    /// A turn has begun in the open conversation, so its end is of interest to hooks.
+    pub begun: std.sync.Atomic<bool>,
 }
 
 const MODES: [gambit.permissions.Mode; 4] = [
@@ -27,7 +29,7 @@ pub fn mode_number(mode: gambit.permissions.Mode) -> u8 {
 }
 
 pub fn Controls.new(mode: gambit.permissions.Mode) -> Controls {
-    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64), halted: std.sync.Atomic.new(false) }
+    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64), halted: std.sync.Atomic.new(false), begun: std.sync.Atomic.new(false) }
 }
 
 fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.mode.load(.Acquire).to_u64()] }
@@ -42,6 +44,11 @@ fn mode_before_plan(controls: Controls) -> gambit.permissions.Mode { MODES[contr
 fn is_halted(controls: Controls) -> bool { controls.halted.load(.Acquire) }
 
 fn set_halted(controls: Controls, on: bool) { controls.halted.store(on, .Release) }
+
+fn note_begun(controls: Controls) { controls.begun.store(true, .Release) }
+
+/// Whether a turn has begun, asked once for each conversation.
+fn take_begun(controls: Controls) -> bool { controls.begun.swap(false, .AcqRel) }
 
 fn is_stopping(controls: Controls) -> bool { controls.stop.load(.Acquire) }
 
@@ -190,6 +197,7 @@ fn run_turn(
                 return (history, .Failed)
             }
         }
+        note_begun(controls)
         for text in begun.warnings {
             tell(line, Msg.Warn { text: text.clone() })
         }
@@ -243,7 +251,7 @@ fn compact(
         gambit.agent.compact_now(ready.agent, .Some(board), messages, focus)
     }
     if !outcome.done && !is_stopping(controls) {
-        tell(line, Msg.Note { text: gambit.launch.NOTHING_TO_COMPACT.clone() })
+        tell(line, Msg.Note { text: gambit.launch.not_compacted(outcome) })
     }
     tell(line, Msg.TurnDone {
         context: gambit.agent.request_overhead(ready.agent) + gambit.compaction.count_tokens(outcome.messages),
@@ -262,7 +270,7 @@ fn look_around(line: Line, root: str) needs { terminal.TermWakeSys, std.sys.Fs }
 
 /// Tells the UI which command files and agents there are.
 pub fn tell_known(line: Line, ready: gambit.launch.Ready) needs { terminal.TermWakeSys, std.sys.Fs } {
-    let commands: Vec<SlashCommand> = gambit.commands.installed(ready.agent.workspace.commands).map { command =>
+    let commands: Vec<SlashCommand> = gambit.launch.own_commands(ready).map { command =>
         SlashCommand { name: "/${command.id}", description: "${command.description}${if command.hint.is_empty() { "" } else { " ${command.hint}" }} (${command.scope})" }
     }
     tell(line, Msg.Known { commands, agents: gambit.launch.mentionable(ready).map { role => (role.name.clone(), role.description.clone()) } })
@@ -410,6 +418,15 @@ fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Se
     messages
 }
 
+/// Tells the hooks that another conversation takes the place of `session`.
+fn leave(line: Line, controls: Controls, ready: gambit.launch.Ready, session: gambit.session.Session, reason: str) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    if take_begun(controls) {
+        for text in gambit.launch.end_session(ready, session, current_mode(controls), reason) {
+            tell(line, Msg.Warn { text: text.clone() })
+        }
+    }
+}
+
 /// Takes jobs until the UI closes the channel. Owns the open conversation.
 pub fn work(
     requests: std.sync.Channel<Job>,
@@ -446,6 +463,9 @@ pub fn work(
     ready.brief(session, current_mode(controls))
     for problem in ready.agent.hooks.problems {
         tell(line, Msg.Warn { text: "hooks: ${problem}" })
+    }
+    for problem in ready.agent.hooks.plugin_problems {
+        tell(line, Msg.Warn { text: "plugins: ${problem}" })
     }
     ready.open_board(board, session)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
@@ -600,6 +620,7 @@ pub fn work(
             .OpenSession(id) => {
                 match try gambit.launch.open_session(ready, .Id(id.clone())) {
                     .Ok((opened, records)) => {
+                        leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
                         tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
                         session = opened.clone()
@@ -614,6 +635,7 @@ pub fn work(
             .NewSession => {
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
+                        leave(line, controls, ready, session, "clear")
                         tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
                         messages = []
                         session = started.clone()
@@ -627,6 +649,7 @@ pub fn work(
             }
             .ListServers => tell(line, Msg.Note { text: gambit.launch.describe_servers(ready, board.mcp) }),
             .ListHooks => tell(line, Msg.Note { text: gambit.launch.describe_hooks(ready) }),
+            .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
         }
     }
 }

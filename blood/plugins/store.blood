@@ -1,0 +1,84 @@
+/// What plugins keep between calls: a JSON file for each, in `~/.gambit/plugin-data/`.
+namespace gambit.plugins
+
+/// Letters that one plugin can keep. The whole file is read and written each time.
+const MAX_KEPT: u64 = 1_000_000
+
+@derive(std.Json)
+struct StoreAsked {
+    /// `get`, `set`, or `swap`, which only sets what still has this `mark`.
+    op: str,
+    key: str,
+    value: Option<std.json.Value> = .None,
+    mark: str = "",
+}
+
+/// Where a plugin keeps its things. Plugins of two projects may have the same name.
+pub fn Plugin.store_file(plugin: Plugin, data_dir: str) -> str {
+    let name = if plugin.project.is_empty() { plugin.name.clone() } else { "${plugin.name}-${std.hash.fnv1a(std.bytes.of_str(plugin.project))}" }
+    gambit.paths.join(gambit.paths.join(data_dir, "plugin-data"), "${name}.json")
+}
+
+fn failure(why: str) -> gambit.script.Reply { gambit.script.Reply { ok: false, text: why.clone() } }
+
+fn kept_in(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if !std.sys.Fs.exists(file)? {
+        return std.json.object().finish()
+    }
+    std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+}
+
+fn mark_of(value: std.json.Value) -> str { "${std.hash.fnv1a(std.bytes.of_str(value.encode()))}" }
+
+fn serve(file: str, asked: StoreAsked) -> gambit.script.Reply needs { std.sys.Fs } {
+    let all = kept_in(file) catch {
+        std.sys.IoError { kind, .. } => return failure("${file} cannot be read: ${std.text.show(kind)}")
+        std.json.Bad { .. } | std.Malformed { .. } => return failure("${file} cannot be read: it is not JSON. Repair it or delete it")
+    }
+    let before = field(all, asked.key)
+    let told = std.json.object()
+    if asked.op == "get" {
+        told.push("value", before)
+        told.push("mark", std.json.Value.Str { value: mark_of(before) })
+        return gambit.script.Reply { ok: true, text: told.finish().encode() }
+    }
+    let is_same = asked.op == "set" || mark_of(before) == asked.mark
+    told.push("done", std.json.Value.Bool { value: is_same })
+    if is_same {
+        let after = std.json.object()
+        if all is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys.get(i) != asked.key {
+                    after.push(keys.get(i), values.get(i).clone())
+                }
+            }
+        }
+        if asked.value is .Some(value) && !value.is_null() {
+            after.push(asked.key, value)
+        }
+        let text = after.finish().encode()
+        if text.len() > MAX_KEPT {
+            return failure("a plugin can keep ${MAX_KEPT} letters at most")
+        }
+        gambit.files.save(file, text) catch {
+            std.sys.IoError { kind, .. } => return failure("${file} cannot be written: ${std.text.show(kind)}")
+        }
+    }
+    gambit.script.Reply { ok: true, text: told.finish().encode() }
+}
+
+/// Answers what `store` in a plugin asks for. Many agents, and other windows of Gambit, may use
+/// the same file at the same time.
+pub fn keep(file: str, arguments: str) -> gambit.script.Reply needs { std.sys.Fs } {
+    let asked = std.json.decode<StoreAsked>(arguments) catch { bad => return failure(bad.format()) }
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), file) ?? "") ?? ()
+    match try std.sys.Fs.lock_path(file) {
+        .Ok(lock) => {
+            let reply = serve(file, asked)
+            std.sys.Fs.Lock.release(move lock)
+            reply
+        }
+        // Not every disk has locks.
+        .Err(_) => serve(file, asked),
+    }
+}
