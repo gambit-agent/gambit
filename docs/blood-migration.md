@@ -530,3 +530,22 @@ Where the notes above disagree with it, it is right.
 - Different from before: a message sent while a page loads is read when the page is there, and reading
   on in a long page loads it again.
 - **Checked** on Windows 11: pages of Bun, Wikipedia and Hacker News, an image, and a search.
+
+### MCP (2026-12-27)
+
+- **New package:** `gambit.mcp`, with the wire format from Blood's `jsonrpc`. A hub keeps the
+  connections for the conversation and its agents. Each server that is a program has a task that
+  listens to it; servers on the network are asked by whoever needs them.
+- A server is first asked with `server/discover`, which those of 2026-07-28 answer, and otherwise
+  greeted the older way. Tasks, requests that have to be sent again and changed lists of tools work.
+- `findTools` and `useTool` stand in for tools that would take too much of every request, with the
+  limits of the TypeScript version. The rest of Gambit sees the real tool. Loading tools for teams is
+  on demand as well now.
+- Agents get the servers' tools as before: `default` and `worker` all of them, custom agents what
+  they list, `explorer` and `reviewer` none, and nobody more than whoever started them.
+- Different from before: `list-mcp-servers` and `/mcp` say how each server stands and why one failed;
+  arguments are checked by the server alone; `mcp-servers.json` can only be read by its owner on Unix.
+- **Checked** on Windows 11 with the repository's two test servers, one over HTTP with a key and one
+  started through a `.cmd` file, as `npx` is: from `-p`, from an agent and in the terminal UI.
+  No program is left running afterwards. All 285 tests pass; `blood check` and `blood lint` are clean.
+  The test with real servers is skipped where Bun or `node_modules` is missing.

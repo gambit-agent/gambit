@@ -1,0 +1,243 @@
+/// Servers that are programs, spoken to over their standard input and output, a message a line.
+namespace gambit.mcp
+
+/// Most a server's last words may take.
+const MAX_COMPLAINT: u64 = 1_500
+/// Longest message of a server.
+const MAX_LINE: u64 = 32 * 1024 * 1024
+
+struct Pipe {
+    child: std.sys.IoChild,
+    /// What came of a line that is not whole yet.
+    partial: std.bytes.Bytes,
+    complaints: std.bytes.Bytes,
+    is_open: bool = true,
+    /// Its tools are others than those last listed.
+    has_changed: bool = false,
+}
+
+/// Where a program is. On Windows some, such as npx, are scripts that only a whole path finds.
+fn find_program(name: str, variables: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let known = std.sys.EnvMap.from(variables) ?? return name.clone()
+    provide { std.sys.Env.Fixed(move known) } { std.sys.which(name, .AllowScripts) ?? name.clone() }
+}
+
+/// What `cmd.exe` has to be told to run a script with exactly these arguments. It reads its line in
+/// its own way: everything goes between quotes, a quote is written twice, and a percent sign is cut
+/// off from the name of a variable by an empty one.
+fn script_line(script: str, args: Vec<str>) -> str fails { McpError } {
+    let words: Vec<str> = ["\"${script}\""]
+    for arg in args {
+        if arg.contains("\n") || arg.contains("\r") {
+            fail failed("arguments of ${script} cannot have line breaks.")
+        }
+        // Backslashes before a quote would be taken for part of it.
+        let slashes: u64 = 0
+        while slashes < arg.len() && arg.byte(arg.len() - 1 - slashes) == '\\' {
+            slashes += 1
+        }
+        words.push("\"${arg.replace("\"", "\"\"").replace("%", "%%cd:~,%")}${"\\".repeat(slashes)}\"")
+    }
+    "/e:ON /v:OFF /d /c \"${std.text.join(words, " ")}\""
+}
+
+/// The program with its arguments, its folder and its variables. `variables` are Gambit's own.
+fn command_for(server: Server, variables: Vec<(str, str)>) -> std.sys.Command needs { std.sys.Fs } fails { McpError } {
+    let name = (server.command ?? "").trim().clone()
+    if name.is_empty() {
+        fail failed("stdio transport requires 'command'.")
+    }
+    let program = find_program(name, variables)
+    let ending = program.lower()
+    let cmd = if ending.ends_with(".cmd") || ending.ends_with(".bat") {
+        let shell = std.sys.command("cmd.exe")
+        shell.raw_win_args = .Some(script_line(program, server.args ?? [])?)
+        shell
+    } else {
+        let plain = std.sys.command(program)
+        for arg in server.args ?? [] {
+            std.sys.arg(mut plain, arg)
+        }
+        plain
+    }
+    if server.cwd is .Some(folder) && !folder.is_empty() {
+        std.sys.in_dir(mut cmd, folder)
+    }
+    let own = texts_in(server.env)
+    if !own.is_empty() {
+        let all: Vec<str> = []
+        for (key, value) in variables {
+            if !own.any({ entry => entry.0 == key }) {
+                all.push("${key}=${value}")
+            }
+        }
+        for (key, value) in own {
+            all.push("${key}=${value}")
+        }
+        cmd.env = .Some(all)
+    }
+    cmd
+}
+
+fn Pipe.send(mut pipe: Pipe, line: str) {
+    if pipe.is_open && (try pipe.child.write_all(std.bytes.of_str("${line}\n"))).is_err() {
+        pipe.is_open = false
+    }
+}
+
+/// Reads what comes within a moment, as whole messages.
+fn Pipe.hear(mut pipe: Pipe, wait_ns: u64) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    match try pipe.child.read_stdout_within(mut pipe.partial, wait_ns) {
+        .Ok(count) => pipe.is_open = pipe.is_open && count > 0,
+        .Err(error) => if !(error.kind is .TimedOut | .WouldBlock) {
+            pipe.is_open = false
+        },
+    }
+    // Read so that the program does not get stuck, and kept for when it ends.
+    let _: u64 = pipe.child.read_stderr_within(mut pipe.complaints, 1_000) ?? 0
+    if pipe.complaints.len() > 4 * MAX_COMPLAINT {
+        let last = std.text.from_utf8_lossy(pipe.complaints)
+        pipe.complaints = std.bytes.Bytes.new()
+        pipe.complaints.push_str(last[last.floor_char_boundary(last.len() - std.num.min(MAX_COMPLAINT, last.len()))..])
+    }
+    let bytes = pipe.partial.view_of()
+    let from: u64 = 0
+    for at in 0..bytes.len {
+        if bytes[at] == '\n' {
+            let line = std.text.from_utf8_lossy(bytes[from..at])
+            from = at + 1
+            if !line.trim().is_empty() {
+                out.push(read_message(line.trim()))
+            }
+        }
+    }
+    if from > 0 || bytes.len > MAX_LINE {
+        let rest = std.bytes.Bytes.new()
+        if bytes.len - from <= MAX_LINE {
+            rest.push_bytes(bytes[from..])
+        }
+        pipe.partial = rest
+    }
+    out
+}
+
+/// What the program said before it ended.
+fn Pipe.last_words(pipe: Pipe) -> str {
+    let text = std.text.from_utf8_lossy(pipe.complaints).trim().clone()
+    let start = text.floor_char_boundary(text.len() - std.num.min(MAX_COMPLAINT, text.len()))
+    if text.is_empty() { "the server ended" } else { "the server ended: ${text[start..]}" }
+}
+
+/// Asks something of its own. Replies to others that come meanwhile are passed on.
+fn Pipe.ask(mut pipe: Pipe, hub: Hub, number: u64, method: str, params: str, limit_ms: u64) -> Result<str, McpError> {
+    let ticket = new_ticket(hub)
+    pipe.send(request_line(ticket, method, params))
+    let end = now_ms() + limit_ms
+    let answer: Option<Result<str, McpError>> = .None
+    while answer.is_none() && pipe.is_open && now_ms() < end && !hub.is_stopped(number) {
+        for heard in pipe.hear(LOOK_NS) {
+            match heard {
+                .Answer { id, reply } => if id == ticket {
+                    answer = .Some(reply.clone())
+                } else {
+                    hub.deliver(number, id, reply)
+                },
+                .Asked(said) => pipe.send(said),
+                .ToolsChanged => pipe.has_changed = true,
+                .Nothing => (),
+            }
+        }
+    }
+    if answer is .Some(reply) {
+        return reply.clone()
+    }
+    Result<str, McpError>.Err(failed(if pipe.is_open { "it did not answer '${method}' within ${limit_ms / 1_000} seconds" } else { pipe.last_words() }))
+}
+
+/// Finds out which generation the server is of, and says hello.
+fn Pipe.greet(mut pipe: Pipe, hub: Hub, number: u64) -> Era fails { McpError } {
+    let known = pipe.ask(hub, number, "server/discover", dress(empty_object(), .Modern), PROBE_MS)
+    if known is .Ok(answer) && answer.contains(MODERN) {
+        return .Modern
+    }
+    let _ = pipe.ask(hub, number, "initialize", hello().encode(), START_MS)?
+    pipe.send(notice_line("notifications/initialized", .None))
+    .Legacy
+}
+
+fn Pipe.list_tools(mut pipe: Pipe, hub: Hub, number: u64, name: str, era: Era) -> Vec<RemoteTool> fails { McpError } {
+    let out: Vec<RemoteTool> = []
+    let params = empty_object()
+    for _ in 0..MAX_PAGES {
+        let page = pipe.ask(hub, number, "tools/list", dress(params, era), LIST_MS)?
+        let (tools, next) = read_tools(name, page)
+        out.append_move(tools)
+        let .Some(cursor) = next else { return out }
+        params = with_entries(empty_object(), [("cursor", .Some(text_value(cursor)))])
+    }
+    out
+}
+
+/// Starts a program and passes messages on until it ends or is no longer wanted.
+fn keep_program(hub: Hub, number: u64, server: Server, variables: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process } {
+    let cmd = command_for(server, variables) catch {
+        McpError { message } => return hub.set_state(number, .Failed(message.clone()))
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => return hub.set_state(number, .Failed("${cmd.program} cannot be started (${std.text.show(kind)})"))
+    }
+    hub.state.with { mut state => state.programs += 1 }
+    let pipe = Pipe { child, partial: std.bytes.Bytes.new(), complaints: std.bytes.Bytes.new() }
+    match try begin_program(mut pipe, hub, number, server) {
+        .Ok(era) => pass_messages(mut pipe, hub, number, server, era),
+        .Err(error) => hub.set_state(number, .Failed(error.message.clone())),
+    }
+    let Pipe { child, .. } = move pipe
+    std.sys.IoChild.abort(move child)
+    hub.state.with { mut state => state.programs -= 1 }
+    hub.changed.notify_all()
+}
+
+fn begin_program(mut pipe: Pipe, hub: Hub, number: u64, server: Server) -> Era fails { McpError } {
+    let era = pipe.greet(hub, number)?
+    hub.set_tools(number, pipe.list_tools(hub, number, server.name, era)?)
+    if era == Era.Modern {
+        // Older servers tell of changes without being asked. There is no reply to this.
+        pipe.send(request_line(new_ticket(hub), "subscriptions/listen", dress(with_entries(empty_object(), [("notifications", .Some(with_entries(empty_object(), [("toolsListChanged", .Some(.Bool(true)))])))]), era)))
+    }
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].era = era
+        }
+    }
+    hub.set_state(number, .Ready)
+    era
+}
+
+fn pass_messages(mut pipe: Pipe, hub: Hub, number: u64, server: Server, era: Era) {
+    while pipe.is_open && !hub.is_stopped(number) {
+        let letters: Vec<Outgoing> = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.take(mut state.links[i].outbox) } else { [] } }
+        for letter in letters {
+            pipe.send(letter.line)
+        }
+        for heard in pipe.hear(LOOK_NS) {
+            match heard {
+                .Answer { id, reply } => hub.deliver(number, id, reply),
+                .Asked(answer) => pipe.send(answer),
+                .ToolsChanged => pipe.has_changed = true,
+                .Nothing => (),
+            }
+        }
+        if pipe.has_changed {
+            pipe.has_changed = false
+            if (try pipe.list_tools(hub, number, server.name, era)) is .Ok(tools) {
+                hub.set_tools(number, tools)
+            }
+        }
+    }
+    if !pipe.is_open {
+        hub.set_state(number, .Failed(pipe.last_words()))
+    }
+}

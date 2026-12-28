@@ -13,6 +13,9 @@ const TASK_TOOLS: [str; 5] = ["readTaskOutput", "listTasks", "getTaskStatus", "w
 /// Cannot change anything.
 const READING_TOOLS: [str; 9] = ["read", "glob", "grep", "webFetch", "webSearch", "readTaskOutput", "listTasks", "getTaskStatus", "waitForTasks"]
 
+/// Stands for the tools of all MCP servers.
+const ALL_SERVERS: str = "mcp__*"
+
 const EFFORTS: [str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"]
 
 /// Settings of Claude Code that have no effect here.
@@ -34,7 +37,7 @@ pub struct Role {
     /// When to use it.
     pub description: str,
     pub instructions: str = "",
-    /// Ids of the only tools it has.
+    /// Ids of the only tools it has; see `offers`.
     pub tools: Vec<str>,
     /// Limits within a tool, such as `Bash(git diff:*)`. Empty for none.
     pub rules: Vec<str> = [],
@@ -52,6 +55,48 @@ pub struct Role {
     pub scope: str = "built-in",
     /// What in the file cannot be honoured.
     pub notes: Vec<str> = [],
+}
+
+/// Whether an entry such as `mcp__github` stands for a tool of a server.
+fn covers(entry: str, tool: str) -> bool { entry == ALL_SERVERS || entry == tool || tool.starts_with("${entry}__") }
+
+/// Whether a tool is among those listed. Tools of servers can be listed by server, and with a `!`
+/// in front they are taken out again.
+pub fn offers(tools: Vec<str>, tool: str) -> bool {
+    if !tool.starts_with("mcp__") {
+        return tools.contains(tool)
+    }
+    let is_there = false
+    for entry in tools {
+        if entry.starts_with("!") {
+            if covers(entry[1..].clone(), tool) {
+                return false
+            }
+        } else if entry.starts_with("mcp__") && covers(entry, tool) {
+            is_there = true
+        }
+    }
+    is_there
+}
+
+/// The tools of an agent, without those of servers that whoever starts it does not have.
+pub fn narrow(own: Option<Vec<str>>, wanted: Vec<str>) -> Vec<str> {
+    let .Some(limits) = own else { return wanted.clone() }
+    let out = wanted.filter { entry => !entry.starts_with("mcp__") }
+    for entry in wanted {
+        if entry == ALL_SERVERS {
+            out.append_move(limits.filter({ other => other.starts_with("mcp__") }))
+        } else if entry.starts_with("mcp__") {
+            if offers(limits, entry) {
+                out.push(entry.clone())
+            } else {
+                // Only some tools of that server.
+                out.append_move(limits.filter({ other => other.starts_with("${entry}__") }))
+            }
+        }
+    }
+    out.append_move(limits.filter({ other => other.starts_with("!") }))
+    out
 }
 
 fn listed(names: [str]) -> Vec<str> {
@@ -76,12 +121,17 @@ fn without(names: [str], unwanted: [str]) -> Vec<str> {
     out
 }
 
+fn with_servers(move tools: Vec<str>) -> Vec<str> {
+    tools.push(ALL_SERVERS.clone())
+    tools
+}
+
 pub fn built_in() -> Vec<Role> {
     let reviewing = listed(READING_TOOLS)
     reviewing.push("bash")
     reviewing.push("cancelTask")
     [
-        Role { name: "default", description: "General-purpose delegated agent with the broad default tool set.", tools: listed(AGENT_TOOLS) },
+        Role { name: "default", description: "General-purpose delegated agent with the broad default tool set.", tools: with_servers(listed(AGENT_TOOLS)) },
         Role { name: "explorer", description: "Read-only delegated agent for searching and summarizing the workspace and the web.", tools: listed(READING_TOOLS) },
         Role {
             name: "reviewer", description: "Reviewer that reads code and runs commands to prove findings, without changing files.",
@@ -89,7 +139,7 @@ pub fn built_in() -> Vec<Role> {
         },
         Role {
             name: "worker", description: "Delegated agent for constrained edits, shell work, and implementation checks.",
-            tools: without(AGENT_TOOLS, ["workflow", "writeMemory", "askUserQuestion"]),
+            tools: with_servers(without(AGENT_TOOLS, ["workflow", "writeMemory", "askUserQuestion"])),
         },
     ]
 }
@@ -166,8 +216,15 @@ fn read_tools(doc: gambit.files.Document, mut role: Role) {
     let has_limit = false
     let known_tools = listed(AGENT_TOOLS)
     let ids: Vec<str> = if has_all { listed(AGENT_TOOLS) } else { [] }
+    let servers: Vec<str> = if has_all { [ALL_SERVERS.clone()] } else { [] }
     for entry in wanted {
-        if entry == "*" || entry.starts_with("mcp__") {
+        if entry == "*" {
+            continue
+        }
+        if entry.starts_with("mcp__") {
+            // `mcp__github__*` is the whole server.
+            servers.push(if entry.ends_with("__*") && entry != ALL_SERVERS { entry[0..entry.len() - 3].clone() } else { entry.clone() })
+            role.rules.push(entry.clone())
             continue
         }
         let (tools, limit) = read_entry(entry)
@@ -183,6 +240,10 @@ fn read_tools(doc: gambit.files.Document, mut role: Role) {
         }
     }
     for entry in gambit.files.split_tools(doc.get("disallowedTools")) {
+        if entry.starts_with("mcp__") {
+            servers.push("!${if entry.ends_with("__*") && entry != ALL_SERVERS { entry[0..entry.len() - 3].clone() } else { entry.clone() }}")
+            continue
+        }
         let (tools, limit) = read_entry(entry)
         ids.retain { id => !tools.contains(id) }
         if !limit.is_empty() {
@@ -193,6 +254,7 @@ fn read_tools(doc: gambit.files.Document, mut role: Role) {
     if mode == "plan" {
         let reading = listed(READING_TOOLS)
         ids.retain { id => reading.contains(id) }
+        servers = []
     } else if !mode.is_empty() && mode != "default" {
         role.notes.push("permissionMode \"${mode}\" is not supported; the session's mode applies.")
     }
@@ -206,6 +268,7 @@ fn read_tools(doc: gambit.files.Document, mut role: Role) {
     }
     let order = listed(AGENT_TOOLS)
     role.tools = order.filter { id => ids.contains(id) }
+    role.tools.append_move(servers)
 }
 
 /// Claude's short names mean nothing to other providers, so an agent with one keeps the model of

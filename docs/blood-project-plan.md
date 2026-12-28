@@ -26,6 +26,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
+| `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.skills` | Installed skills and their instructions | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
@@ -60,7 +61,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
 - [ ] `slashCommand` and commands from `.gambit/commands`
 - [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
-- [ ] MCP tools, also on demand. Blood's `mcp` package is a server; the client side goes on `jsonrpc`
+- [x] MCP servers over stdio and HTTP, of both generations of the protocol, their tools also on demand, `/mcp`, `--mcp-config`. Partly: servers on the network are asked every five minutes whether their tools have changed
 - [ ] `workflow`. Put off until the rest is done; scripts are JavaScript today
 
 ### Conversation
@@ -105,13 +106,13 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
-- [ ] Commands: `/context /cost /diff /mcp /goal /swarm /workflow /fork /tree /redo`
+- [ ] Commands: `/context /cost /diff /goal /swarm /workflow /fork /tree /redo`
 
 ### Around it
 
 - [x] `-p` with `text`, `json` and `stream-json`
 - [x] `-p` waits for background agents and goes on with their results
-- [ ] `--agent`, `--mcp-config`, `--image`
+- [ ] `--agent`, `--image`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`. Partly: a slash command file named `review` cannot replace it yet, because those are missing
@@ -121,9 +122,8 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Order
 
-1. MCP.
-2. Goals, the rest of the UI.
-3. ACP, trajectories, installers, cutover.
+1. Goals, the rest of the UI.
+2. ACP, trajectories, cutover.
 
 ## Decisions on packages
 

@@ -1,0 +1,412 @@
+/// The connections to servers, shared by the conversation and its agents.
+///
+/// Each server has a link. A program behind one is started and listened to by a task of its own,
+/// which `keep_links` begins; whoever calls a tool leaves the request there and waits for the
+/// reply. Servers on the network are asked directly, once their link knows how.
+namespace gambit.mcp
+
+/// How long a server may take to begin, and how long the first turn waits for it.
+const START_MS: u64 = 30_000
+const FIRST_WAIT_MS: u64 = 5_000
+/// How long to wait for a server that may never answer a question it does not know.
+const PROBE_MS: u64 = 3_000
+const LIST_MS: u64 = 60_000
+const CALL_MS: u64 = 600_000
+/// A server that could not be reached is left alone for this long.
+const COOL_DOWN_MS: u64 = 60_000
+/// Servers on the network do not tell when their tools change.
+const LIST_AGAIN_MS: u64 = 300_000
+const LOOK_NS: u64 = 25_000_000
+const MAX_ROUNDS: u64 = 10
+const MAX_PAGES: u64 = 64
+
+@derive(std.Eq, std.Show)
+enum State {
+    Starting,
+    Ready,
+    Failed { why: str },
+}
+
+struct Outgoing {
+    ticket: u64,
+    line: str,
+}
+
+struct Link {
+    number: u64,
+    server: Server,
+    key: str,
+    state: State = .Starting,
+    era: Era = .Legacy,
+    /// Session of an older server on the network.
+    session: str = "",
+    tools: Vec<RemoteTool> = [],
+    /// Milliseconds on the clock that only goes forward.
+    since: u64,
+    outbox: Vec<Outgoing> = [],
+    replies: Vec<(u64, Result<str, McpError>)> = [],
+}
+
+pub struct HubState {
+    /// A link that is taken out of here ends.
+    links: Vec<Link> = [],
+    next: u64 = 1,
+    /// Programs that run.
+    programs: u64 = 0,
+    closing: bool = false,
+}
+
+pub fn HubState.new() -> HubState { HubState {} }
+
+/// The parts of the hub. Whoever starts Gambit owns them.
+@derive(Copy)
+pub struct Hub {
+    pub state: view std.sync.Mutex<HubState>,
+    /// Links that need a task.
+    pub queue: view std.sync.Channel<u64>,
+    pub changed: view std.sync.WaitFlag,
+}
+
+fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+fn find_link(state: HubState, number: u64) -> Option<u64> { state.links.find_index({ link => link.number == number }) }
+
+fn new_ticket(hub: Hub) -> u64 {
+    hub.state.with { mut state =>
+        state.next += 1
+        state.next
+    }
+}
+
+/// The link to a server as it is configured now. Begins one when there is none, when the
+/// configuration has changed, or when the last one failed a while ago.
+fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 {
+    let key = server.key()
+    let now = now_ms()
+    let (number, is_new) = hub.state.with { mut state =>
+        if state.links.find_index({ link => link.server.name == server.name }) is .Some(i) {
+            let is_old = state.links[i].key != key
+            let is_over = state.links[i].state is .Failed(_) && (again || now - state.links[i].since > COOL_DOWN_MS)
+            let is_stale = state.links[i].state is .Ready && !server.is_local() && now - state.links[i].since > LIST_AGAIN_MS
+            if !is_old && !is_over && !is_stale {
+                return (state.links[i].number, false)
+            }
+            let old = state.links[i].number
+            state.links.retain { link => link.number != old }
+        }
+        state.next += 1
+        state.links.push(Link { number: state.next, server: server.clone(), key: key.clone(), since: now })
+        (state.next, true)
+    }
+    if is_new {
+        let _ = hub.queue.try_send(number)
+        hub.changed.notify_all()
+    }
+    number
+}
+
+/// Ends the link to a server, so that the next use begins a new one.
+fn Hub.drop_link(hub: Hub, name: str) {
+    hub.state.with { mut state => state.links.retain { link => link.server.name != name } }
+    hub.changed.notify_all()
+}
+
+/// Ends all of them, when Gambit does.
+pub fn Hub.close(hub: Hub) {
+    hub.state.with { mut state =>
+        state.closing = true
+        state.links.clear()
+    }
+    hub.changed.notify_all()
+}
+
+/// Waits a moment for the programs to be gone, so that none is left behind.
+pub fn Hub.await_end(hub: Hub, limit_ms: u64) {
+    let end = now_ms() + limit_ms
+    while now_ms() < end && hub.state.with({ mut state => state.programs > 0 }) {
+        let _ = hub.changed.wait_timeout(LOOK_NS)
+    }
+}
+
+fn Hub.is_stopped(hub: Hub, number: u64) -> bool {
+    hub.state.with { mut state => state.closing || find_link(state, number).is_none() }
+}
+
+fn Hub.set_state(hub: Hub, number: u64, new: State) {
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].state = new.clone()
+            state.links[i].since = now_ms()
+        }
+    }
+    hub.changed.notify_all()
+}
+
+fn Hub.set_tools(hub: Hub, number: u64, tools: Vec<RemoteTool>) {
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].tools = tools.clone()
+        }
+    }
+}
+
+/// Leaves a reply for whoever waits for it.
+fn Hub.deliver(hub: Hub, number: u64, ticket: u64, reply: Result<str, McpError>) {
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].replies.push((ticket, reply.clone()))
+            // Of replies that nobody waits for any more, only some are kept.
+            let extra = state.links[i].replies.len() - std.num.min(state.links[i].replies.len(), 64)
+            if extra > 0 {
+                state.links[i].replies = state.links[i].replies.slice(extra, extra + 64)
+            }
+        }
+    }
+    hub.changed.notify_all()
+}
+
+/// How a link stands: its state, the generation of its server, and its session.
+fn Hub.look(hub: Hub, number: u64) -> (State, Era, str) {
+    hub.state.with { mut state =>
+        match find_link(state, number) {
+            .Some(i) => (state.links[i].state.clone(), state.links[i].era, state.links[i].session.clone()),
+            .None => (State.Failed("the connection was closed"), Era.Legacy, ""),
+        }
+    }
+}
+
+/// Waits until a link is ready.
+fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || -> bool) -> (Era, str) fails { McpError } {
+    let end = now_ms() + limit_ms
+    loop {
+        let (state, era, session) = hub.look(number)
+        match state {
+            .Ready => return (era, session),
+            .Failed(why) => fail failed("MCP server '${name}': ${why}"),
+            .Starting => (),
+        }
+        if stopped() {
+            fail failed("[tool cancelled before completion]")
+        }
+        if now_ms() >= end {
+            fail failed("MCP server '${name}' did not start within ${limit_ms / 1_000} seconds.")
+        }
+        let _ = hub.changed.wait_timeout(LOOK_NS)
+    }
+}
+
+/// Leaves a request for the task that listens to a program, and waits for the reply.
+fn Hub.ask_program(hub: Hub, number: u64, method: str, params: str, limit_ms: u64, stopped: || -> bool) -> str fails { McpError } {
+    let ticket = new_ticket(hub)
+    let line = request_line(ticket, method, params)
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].outbox.push(Outgoing { ticket, line: line.clone() })
+        }
+    }
+    hub.changed.notify_all()
+    let end = now_ms() + limit_ms
+    loop {
+        let reply: Option<Result<str, McpError>> = hub.state.with { mut state =>
+            let .Some(i) = find_link(state, number) else { return .Some(Result<str, McpError>.Err(failed("the connection was closed"))) }
+            for at in 0..state.links[i].replies.len() {
+                if state.links[i].replies[at].0 == ticket {
+                    let found = state.links[i].replies[at].1.clone()
+                    state.links[i].replies.retain { one => one.0 != ticket }
+                    return .Some(found)
+                }
+            }
+            if state.links[i].state is .Failed(_) {
+                return .Some(Result<str, McpError>.Err(failed("the server ended before it answered")))
+            }
+            .None
+        }
+        if reply is .Some(done) {
+            return done.clone()?
+        }
+        let is_late = now_ms() >= end
+        if is_late || stopped() {
+            // It need not go on with it.
+            let note = notice_line("notifications/cancelled", .Some("{\"requestId\":${ticket}}"))
+            hub.state.with { mut state =>
+                if find_link(state, number) is .Some(i) {
+                    state.links[i].outbox.push(Outgoing { ticket: 0, line: note.clone() })
+                }
+            }
+            fail failed(if is_late { "no answer within ${limit_ms / 1_000} seconds" } else { "[tool cancelled before completion]" })
+        }
+        let _ = hub.changed.wait_timeout(LOOK_NS)
+    }
+}
+
+/// Asks a server and answers with the result as JSON.
+fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, limit_ms: u64, stopped: || -> bool) -> str needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { McpError } {
+    let number = hub.link_to(server, true)
+    let (era, session) = hub.await_ready(number, server.name, START_MS, stopped)?
+    if server.is_local() {
+        return hub.ask_program(number, method, dress(params, era), limit_ms, stopped)?
+    }
+    let line = request_line(new_ticket(hub), method, dress(params, era))
+    post(server, Posted { line, method: method.clone(), era, session, subject: subject_of(method, params) }, limit_ms, stopped)?.0
+}
+
+@derive(std.Json)
+struct Progress {
+    resultType: Option<str> = .None,
+    requestState: Option<str> = .None,
+    inputRequests: Option<std.json.Value> = .None,
+    taskId: Option<str> = .None,
+    status: Option<str> = .None,
+    statusMessage: Option<str> = .None,
+    pollIntervalMs: Option<u64> = .None,
+    result: Option<std.json.Value> = .None,
+    error: Option<TaskFailure> = .None,
+}
+
+@derive(std.Json)
+struct TaskFailure {
+    code: Option<i64> = .None,
+    message: str = "it gave no reason",
+}
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() }) }
+
+/// Asks until the server is done: it may want the request again with a note of its own, or answer
+/// with a task that has to be looked after.
+fn Hub.request_done(hub: Hub, server: Server, method: str, params: std.json.Value, limit_ms: u64, stopped: || -> bool) -> str needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { McpError } {
+    let asked = params.clone()
+    for round in 0..MAX_ROUNDS {
+        let result = hub.request(server, method, asked, limit_ms, stopped)?
+        let progress = std.json.decode<Progress>(result) ?? Progress {}
+        match progress.resultType ?? "complete" {
+            "input_required" => {
+                if progress.inputRequests is .Some(wanted) && wanted.len() > 0 {
+                    fail failed("The server asks for input that Gambit cannot give.")
+                }
+                let .Some(note) = progress.requestState else { fail failed("The server asks for something without saying what.") }
+                asked = with_entries(params, [("requestState", .Some(text_value(note)))])
+                nap(std.num.min(100 * (round + 1), 1_000))
+            }
+            "task" => {
+                let .Some(id) = progress.taskId else { fail failed("The server started a task without a name.") }
+                return hub.follow_task(server, id, progress.pollIntervalMs ?? 1_000, limit_ms, stopped)?
+            }
+            _ => return result,
+        }
+    }
+    fail failed("The server asked for the same request too many times.")
+}
+
+/// Tells the server to stop a task. Whether it hears of it makes no difference here.
+fn Hub.cancel_task(hub: Hub, server: Server, about: std.json.Value) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let _: str = hub.request(server, "tasks/cancel", about, 2_000, { => false }) ?? ""
+}
+
+fn Hub.follow_task(hub: Hub, server: Server, id: str, pause_ms: u64, limit_ms: u64, stopped: || -> bool) -> str needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { McpError } {
+    let about = with_entries(empty_object(), [("taskId", .Some(text_value(id)))])
+    let end = now_ms() + limit_ms
+    loop {
+        let waited: u64 = 0
+        let pause = std.num.min(std.num.max(pause_ms, 10), 10_000)
+        while waited < pause && !stopped() {
+            nap(std.num.min(pause - waited, 100))
+            waited += 100
+        }
+        let why = if stopped() { "[tool cancelled before completion]" } else if now_ms() >= end { "the task did not end within ${limit_ms / 1_000} seconds" } else { "" }
+        if !why.is_empty() {
+            hub.cancel_task(server, about)
+            fail failed(why)
+        }
+        let progress = std.json.decode<Progress>(hub.request(server, "tasks/get", about, LIST_MS, stopped)?) ?? Progress {}
+        match progress.status ?? "working" {
+            "completed" => return (progress.result ?? empty_object()).encode(),
+            "failed" => {
+                let error = progress.error ?? TaskFailure {}
+                fail failed("The server's task failed: ${error.message}")
+            }
+            "cancelled" => fail failed("The server cancelled its task${if progress.statusMessage is .Some(text) { ": ${text}" } else { "." }}"),
+            "input_required" => {
+                hub.cancel_task(server, about)
+                fail failed("The server's task asks for input that Gambit cannot give. It was cancelled.")
+            }
+            _ => (),
+        }
+    }
+}
+
+/// The tools of all servers that are on. The first time it waits a moment for them to start; a
+/// server that takes longer has its tools in a later turn.
+pub fn Hub.tools(hub: Hub, file: str, stopped: || -> bool) -> Vec<RemoteTool> needs { std.sys.Fs } {
+    // What is wrong with the file is told where servers are managed.
+    let servers = read_servers(file) ?? return []
+    let numbers: Vec<u64> = []
+    for server in servers {
+        if server.is_enabled() {
+            numbers.push(hub.link_to(server, false))
+        }
+    }
+    let end = now_ms() + FIRST_WAIT_MS
+    loop {
+        let waiting = numbers.any { number => hub.look(number).0 is .Starting }
+        if !waiting || stopped() || now_ms() >= end {
+            break
+        }
+        let _ = hub.changed.wait_timeout(LOOK_NS)
+    }
+    let out: Vec<RemoteTool> = []
+    for number in numbers {
+        out.append_move(hub.state.with { mut state => if find_link(state, number) is .Some(i) && state.links[i].state is .Ready { state.links[i].tools.clone() } else { [] } })
+    }
+    out
+}
+
+/// The tools of the servers that are connected now.
+pub fn Hub.known_tools(hub: Hub) -> Vec<RemoteTool> {
+    hub.state.with { mut state =>
+        let out: Vec<RemoteTool> = []
+        for link in state.links {
+            out.append_move(link.tools.clone())
+        }
+        out
+    }
+}
+
+/// How a server stands, in a few words.
+pub fn Hub.status(hub: Hub, name: str) -> str {
+    hub.state.with { mut state =>
+        for link in state.links {
+            if link.server.name == name {
+                return match link.state {
+                    .Starting => "starting",
+                    .Ready => "connected, ${link.tools.len()} ${if link.tools.len() == 1 { "tool" } else { "tools" }}",
+                    .Failed(why) => "failed: ${why}",
+                }
+            }
+        }
+        "not started"
+    }
+}

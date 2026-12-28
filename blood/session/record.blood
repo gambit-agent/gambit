@@ -23,6 +23,9 @@ pub struct Metadata {
     pub toolStatus: Option<str> = .None,
     @std.Json(omit_empty)
     pub toolPreamble: Option<str> = .None,
+    /// The model called it through `useTool`.
+    @std.Json(omit_empty)
+    pub toolOnDemand: Option<bool> = .None,
     @std.Json(omit_empty)
     pub reasoningText: Option<str> = .None,
     @std.Json(omit_empty)
@@ -97,6 +100,7 @@ pub fn record_of(event: gambit.agent.Event) -> Option<Record> needs {
                     .Cancelled => "cancelled",
                 }),
                 toolPreamble: preamble.clone(),
+                toolOnDemand: if call.kind == gambit.providers.ON_DEMAND { .Some(true) } else { .None },
             }
             .Some(new_record("tool", "${call.function.name}: ${status_word(status)}", .Some(metadata))?)
         }
@@ -164,6 +168,18 @@ pub fn spoken_text(record: Record) -> str {
     record.content[prefix.len()..].trim_start().clone()
 }
 
+/// The call as the model made it.
+fn called_function(data: Metadata) -> gambit.providers.FunctionCall {
+    let (name, arguments) = (gambit.tools.canonical_id(data.toolName ?? "tool"), arguments_text(data))
+    if !(data.toolOnDemand ?? false) {
+        return gambit.providers.FunctionCall { name, arguments }
+    }
+    let wrapped = std.json.object()
+    wrapped.push("name", .Str(name))
+    wrapped.push("arguments", std.json.Value.parse(arguments) ?? std.json.Value.Null)
+    gambit.providers.FunctionCall { name: "useTool", arguments: wrapped.finish().encode() }
+}
+
 /// The conversation as the model sees it.
 pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
     let out: Vec<gambit.providers.Message> = []
@@ -188,7 +204,7 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
                 out[at].tool_calls.push(gambit.providers.ToolCall {
                     id: id.clone(),
                     kind: "function",
-                    function: gambit.providers.FunctionCall { name: gambit.tools.canonical_id(data.toolName ?? "tool"), arguments: arguments_text(data) },
+                    function: called_function(data),
                 })
                 out.push(gambit.providers.tool_message(id, replayed_result(data)))
             }

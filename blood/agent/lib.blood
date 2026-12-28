@@ -116,6 +116,9 @@ pub struct AgentConfig {
     /// The only host OpenRouter may use for it.
     pub model_host: Option<str> = .None,
     pub keys: gambit.accounts.Keys = gambit.accounts.Keys {},
+    /// The file with the MCP servers, and how many tokens their tools may take in every request.
+    pub mcp_file: str = "",
+    pub direct_tools: u64 = 2_000,
     pub max_steps: u64 = DEFAULT_MAX_STEPS,
     pub system_prompt: str = "",
     /// Whether the front end shows thinking traces. When it does, a step with
@@ -383,7 +386,12 @@ pub fn run_prompt(
         tools.append_move(gambit.tools.asking_defs(cfg.me.is_empty()))
     }
     if cfg.tools is .Some(offered) {
-        tools.retain { tool => offered.contains(tool.function.name) }
+        tools.retain { tool => gambit.roles.offers(offered, tool.function.name) }
+    }
+    let (direct, waiting) = split_tools(tools, cfg.direct_tools)
+    if !waiting.is_empty() {
+        tools = direct
+        tools.append_move(demand_defs(waiting))
     }
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
@@ -500,8 +508,24 @@ pub fn run_prompt(
                 given = .Some(call.function.arguments.clone())
                 continue
             }
-            Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-            let (result, status) = run_call(cfg, board, call, mut limits)
+            let real = unwrap_call(waiting, call) catch {
+                gambit.tools.ToolError { message } => {
+                    messages.push(gambit.providers.tool_message(call.id.clone(), message.clone()))
+                    Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
+                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed })
+                    preamble = .None
+                    continue
+                }
+            }
+            Frontend.show(Event.ToolStart { call: real.clone(), preamble: preamble.clone() })
+            let (result, status) = if real.function.name == FIND_TOOLS {
+                match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
+                    .Ok(args) => (plain_result(find_tools(waiting, args), true), ToolStatus.Completed),
+                    .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
+                }
+            } else {
+                run_call(cfg, board, real, mut limits)
+            }
             let output = result.text.clone()
             if result.cost > 0.0 {
                 let extra = gambit.providers.Usage { cost: result.cost }
@@ -509,7 +533,7 @@ pub fn run_prompt(
                 Frontend.show(Event.Spent { usage: extra, context: context_tokens })
             }
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
-            Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output, status })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }

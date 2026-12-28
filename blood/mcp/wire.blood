@@ -1,0 +1,154 @@
+/// Messages of the protocol, for both of its generations.
+///
+/// Since 2026-07-28 every request says for itself who asks and what they can do, and there are no
+/// sessions. Servers from before begin with `initialize`. Which one it is, is found out by asking.
+namespace gambit.mcp
+
+const MODERN: str = "2026-07-28"
+const LEGACY: str = "2025-11-25"
+const TASKS: str = "io.modelcontextprotocol/tasks"
+
+@derive(std.Eq, std.Show, Copy)
+enum Era {
+    Modern,
+    Legacy,
+}
+
+fn text_value(text: str) -> std.json.Value { .Str(text.clone()) }
+
+fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+fn client_info() -> std.json.Value { with_entries(empty_object(), [("name", .Some(text_value("gambit-agent"))), ("version", .Some(text_value("0.27.0")))]) }
+
+/// What a request has to say about itself for modern servers.
+fn envelope() -> std.json.Value {
+    let extensions = with_entries(empty_object(), [(TASKS.clone(), .Some(empty_object()))])
+    with_entries(empty_object(), [
+        ("io.modelcontextprotocol/protocolVersion", .Some(text_value(MODERN))),
+        ("io.modelcontextprotocol/clientInfo", .Some(client_info())),
+        ("io.modelcontextprotocol/clientCapabilities", .Some(with_entries(empty_object(), [("extensions", .Some(extensions))]))),
+    ])
+}
+
+fn dress(params: std.json.Value, era: Era) -> str {
+    if era == Era.Modern { with_entries(params, [("_meta", .Some(envelope()))]).encode() } else { params.encode() }
+}
+
+fn hello() -> std.json.Value {
+    with_entries(empty_object(), [("protocolVersion", .Some(text_value(LEGACY))), ("capabilities", .Some(empty_object())), ("clientInfo", .Some(client_info()))])
+}
+
+/// One request as a line. `params` is JSON.
+fn request_line(id: u64, method: str, params: str) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(.Int(id.to_i64()), method, .Some(params.clone()), mut out) ?? return ""
+    std.text.from_utf8_lossy(out)
+}
+
+fn notice_line(method: str, params: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into(method, params, mut out) ?? return ""
+    std.text.from_utf8_lossy(out)
+}
+
+/// Something a server sent.
+@derive(std.Eq, std.Show)
+enum Heard {
+    /// `reply` is the result as JSON, or what went wrong.
+    Answer { id: u64, reply: Result<str, McpError> },
+    /// Its tools have changed.
+    ToolsChanged,
+    /// It wants something of us. `answer` is what it is told.
+    Asked { answer: str },
+    Nothing,
+}
+
+fn read_message(line: str) -> Heard {
+    let doc = std.json.Cursor.new(line)
+    let method: Option<str> = doc.opt_str("method") ?? .None
+    let id_field: Option<std.json.Cursor> = doc.opt_field("id") ?? .None
+    if method is .Some(name) {
+        let .Some(id) = id_field else {
+            return if name == "notifications/tools/list_changed" { .ToolsChanged } else { .Nothing }
+        }
+        let raw = std.text.from_utf8_lossy(id.raw() ?? return .Nothing)
+        // Nothing but a sign of life is offered to servers.
+        return .Asked(if name == "ping" {
+            "{\"jsonrpc\":\"2.0\",\"id\":${raw},\"result\":{}}"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"id\":${raw},\"error\":{\"code\":-32601,\"message\":\"Gambit does not support this request\"}}"
+        })
+    }
+    let .Some(id) = id_field else { return .Nothing }
+    let number = id.as_u64() ?? return .Nothing
+    let error: Option<std.json.Cursor> = doc.opt_field("error") ?? .None
+    if error is .Some(what) {
+        let code = what.i64_or("code", 0) ?? 0
+        let message = what.str_or("message", "it gave no reason") ?? "it gave no reason"
+        return .Answer { id: number, reply: Result<str, McpError>.Err(failed("${message} (${code})")) }
+    }
+    let result: Option<std.json.Cursor> = doc.opt_field("result") ?? .None
+    let .Some(value) = result else { return .Nothing }
+    .Answer { id: number, reply: Result<str, McpError>.Ok(std.text.from_utf8_lossy(value.raw() ?? return .Nothing)) }
+}
+
+/// A tool of a server.
+@derive(std.Eq, std.Show)
+pub struct RemoteTool {
+    pub server: str,
+    /// As the server calls it.
+    pub name: str,
+    pub description: str = "",
+    /// JSON Schema of its arguments.
+    pub schema: str = "{\"type\":\"object\"}",
+}
+
+fn plain_id(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let is_plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if is_plain {
+            std.text.push_char(mut out, c)
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+/// The name of a server's tool among all tools.
+pub fn tool_id(server: str, tool: str) -> str { "mcp__${plain_id(server)}__${plain_id(tool)}" }
+
+pub fn RemoteTool.id(tool: RemoteTool) -> str { tool_id(tool.server, tool.name) }
+
+@derive(std.Json)
+struct ToolEntry {
+    name: str,
+    description: Option<str> = .None,
+    inputSchema: Option<std.json.Value> = .None,
+}
+
+/// One page of a server's tools, and where the next one begins.
+fn read_tools(server: str, result: str) -> (Vec<RemoteTool>, Option<str>) {
+    let out: Vec<RemoteTool> = []
+    let doc = std.json.Cursor.new(result)
+    let list: Option<std.json.Cursor> = doc.opt_field("tools") ?? .None
+    if list is .Some(tools) {
+        let rest = tools
+        loop {
+            let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
+            let .Some(element) = next else { break }
+            let entry = element.decode<ToolEntry>() ?? continue
+            let given = entry.inputSchema ?? empty_object()
+            // Every provider wants an object. Which dialect it is in, none wants to know.
+            let schema = with_entries(given, [("$$schema", .None), ("type", .Some(text_value("object")))])
+            out.push(RemoteTool { server: server.clone(), name: entry.name.clone(), description: entry.description ?? "", schema: schema.encode() })
+        }
+    }
+    (out, doc.opt_str("nextCursor") ?? .None)
+}
+
+pub fn RemoteTool.def(tool: RemoteTool) -> gambit.providers.ToolDef {
+    let about = if tool.description.is_empty() { "Call the '${tool.name}' tool on MCP server '${tool.server}'." } else { "[MCP ${tool.server}] ${tool.description}" }
+    gambit.providers.tool_def(tool.id(), "${about} Auto-discovered MCP tool; pass only arguments defined by its input schema.", tool.schema.clone())
+}
