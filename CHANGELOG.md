@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plugins in Lua: a file in `~/.gambit/plugins/` can react to events, give the model tools and add slash commands. `/plugins` lists them. See [docs/plugins.md](docs/plugins.md).
 - Plugins can keep things between calls and restarts, with `store`.
 - New events for hooks and plugins: `PreModel` and `PostModel` around each request to the model, `PreCompact` and `PostCompact`, `StopFailure` and `SubagentStopFailure`, and `SessionEnd`.
+- `PreConnect` and `PostConnect` for MCP servers: refuse a server, give it a fresh token, or hide some of its tools.
 - Hooks and plugins can replace the result of a tool or the answer of an agent, choose another model for a request, and stop an agent before it starts.
 
 ### Changed

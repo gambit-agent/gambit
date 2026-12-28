@@ -40,6 +40,11 @@ pub struct Outcome {
     /// The model to ask instead, and how hard it should think. Empty to leave them.
     pub model: str = "",
     pub effort: str = "",
+    /// Variables for the program of an MCP server, and headers for one on the network.
+    pub env: Vec<(str, str)> = [],
+    pub headers: Vec<(str, str)> = [],
+    /// Tools of an MCP server that nobody gets to see or call.
+    pub hidden: Vec<str> = [],
     /// Notes for the model.
     pub context: Vec<str> = [],
     /// Finish, whatever other hooks still want done.
@@ -188,13 +193,13 @@ pub struct Answer {
 /// What already happened cannot be blocked: the reason is a note about it.
 fn can_block(event: str) -> bool {
     match event {
-        "SessionStart" | "PostToolUse" | "PostToolUseFailure" | "Notification" | "PostCompact" => false,
+        "SessionStart" | "PostToolUse" | "PostToolUseFailure" | "Notification" | "PostCompact" | "PostConnect" => false,
         _ => !is_afterwards(event),
     }
 }
 
 /// Whether the model gets to read notes about an event.
-fn takes_notes(event: str) -> bool { event != "Notification" && !is_afterwards(event) }
+fn takes_notes(event: str) -> bool { event != "Notification" && !is_afterwards(event) && !is_about_server(event) }
 
 /// Whether the model has yet to read what came of it.
 fn has_result(event: str) -> bool { event == "PostToolUse" || event == "PostToolUseFailure" || event == "SubagentStop" }
@@ -206,6 +211,21 @@ fn json_in(stdout: str) -> Option<std.json.Value> {
     match try std.json.Value.parse(stdout) {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
+    }
+}
+
+/// Reads what is said about a connection. `hidden` is what the list of tools is called there.
+fn Outcome.take_connection(mut out: Outcome, event: str, said: std.json.Value, hidden: str) {
+    if event == "PreConnect" {
+        out.env = named_texts(said, "env")
+        out.headers = named_texts(said, "headers")
+    }
+    if event == "PostConnect" && field(said, hidden) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) && item.as_str() is .Some(name) {
+                out.hidden.push(name.clone())
+            }
+        }
     }
 }
 
@@ -241,6 +261,7 @@ pub fn read_answer(event: str, answer: Answer) -> Outcome {
         out.model = text_field(specific, "updatedModel").trim().clone()
         out.effort = text_field(specific, "updatedEffort").trim().clone()
     }
+    out.take_connection(event, specific, "hiddenTools")
     let decision = if event == "PreToolUse" { text_field(specific, "permissionDecision") } else { "" }
     let why = text_field(specific, "permissionDecisionReason").trim().clone()
     if decision == "ask" || decision == "allow" {
@@ -294,6 +315,9 @@ fn combine(outcomes: Vec<Outcome>) -> Outcome {
         if !one.effort.is_empty() {
             out.effort = one.effort.clone()
         }
+        out.env.append_move(one.env.clone())
+        out.headers.append_move(one.headers.clone())
+        out.hidden.append_move(one.hidden.clone())
         for text in one.context {
             out.context.push(text.clone())
         }

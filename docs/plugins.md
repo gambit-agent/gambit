@@ -54,6 +54,7 @@ What plugins often use:
 | `PreModel`, `PostModel` | Budgets, another model for some requests, records of tokens and cost |
 | `SubagentStart`, `SubagentStop` | Stop an agent before it starts; replace its answer |
 | `PreCompact`, `PostCompact` | Say what a summary has to keep, or add it again |
+| `PreConnect`, `PostConnect` | Give an MCP server a fresh token, refuse it, or hide some of its tools |
 | `Stop`, `StopFailure`, `SessionEnd` | Send the model back to work; clean up |
 
 The function returns nothing, a text as a note for the model, or a table:
@@ -65,11 +66,29 @@ The function returns nothing, a text as a note for the model, or a table:
 | `args = { … }` | `PreToolUse`: arguments to change. The others stay |
 | `result = "…"` | `PostToolUse`, `PostToolUseFailure`, `SubagentStop`: what the model reads instead |
 | `model = "…"`, `effort = "…"` | `PreModel`: the model to ask instead, as `/model` names it, and how hard it thinks |
+| `env = { … }`, `headers = { … }` | `PreConnect`: variables for the program of a server, headers for one on the network |
+| `hide = { "…" }` | `PostConnect`: tools nobody gets to see or call |
 | `context = "…"` | A note for the model |
 | `warn = "…"` | A message for the user |
 | `finish = true` | `Stop`, `SubagentStop`: finish, whatever hooks still want done |
 
 `PostModel`, `StopFailure`, `SubagentStopFailure`, `SessionEnd` and `Notification` can only return `warn`.
+
+A token that does not have to stand in `mcp-servers.json`, and a server without its dangerous tools:
+
+```lua
+plugin.on("PreConnect", "github", function()
+  return { headers = { Authorization = "Bearer " .. run("gh auth token") } }
+end)
+
+plugin.on("PostConnect", "github", function(event)
+  local hide = {}
+  for _, tool in ipairs(event.tools or {}) do
+    if tool:find("delete") then hide[#hide + 1] = tool end
+  end
+  return { hide = hide }
+end)
+```
 
 If the function fails or returns something else, Gambit warns you and goes on. So a guard with a mistake in it does not guard: try it out.
 

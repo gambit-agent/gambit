@@ -1,0 +1,45 @@
+/// What hooks have to say about connections to MCP servers.
+namespace gambit.agent
+
+layer Gate.Hooked(move hooks: gambit.hooks.Hooks): gambit.mcp.Gate needs { std.sys.Fs, std.sys.Process } {
+    fn before(hub: gambit.mcp.Hub, number: u64, server: gambit.mcp.Server) -> gambit.mcp.Entry {
+        let said = ask_about(hooks, hub, "PreConnect", server, number, [])
+        gambit.mcp.Entry { refused: said.blocked.clone(), env: said.env.clone(), headers: said.headers.clone() }
+    }
+    fn after(hub: gambit.mcp.Hub, number: u64, server: gambit.mcp.Server, tools: Vec<str>, error: str) -> Vec<str> {
+        let list = std.json.Value.parse(std.json.encode(tools)) ?? std.json.Value.Null
+        let more: Vec<(str, std.json.Value)> = if error.is_empty() { [("tools", list)] } else { [("error", gambit.hooks.text_value(error))] }
+        ask_about(hooks, hub, "PostConnect", server, number, more).hidden.clone()
+    }
+}
+
+/// Keys and tokens of the server are not told.
+fn ask_about(hooks: gambit.hooks.Hooks, hub: gambit.mcp.Hub, event: str, server: gambit.mcp.Server, number: u64, more: Vec<(str, std.json.Value)>) -> gambit.hooks.Outcome needs { std.sys.Fs, std.sys.Process } {
+    if !hooks.has(event) {
+        return gambit.hooks.Outcome {}
+    }
+    let data: Vec<(str, std.json.Value)> = [("server", gambit.hooks.text_value(server.name)), ("transport", gambit.hooks.text_value(server.type))]
+    if server.is_local() {
+        data.push(("command", gambit.hooks.text_value(server.command ?? "")))
+    } else {
+        data.push(("url", gambit.hooks.text_value(server.url ?? "")))
+    }
+    data.append_move(more.clone())
+    let said = hooks.run(.None, gambit.hooks.Occasion { event: event.clone(), subject: server.name.clone(), data }, { => hub.is_stopped(number) })
+    for text in said.warnings {
+        hub.warn(text)
+    }
+    said
+}
+
+/// Looks after the connections to servers, and asks the hooks about them. See `gambit.mcp.keep_links`.
+pub fn keep_servers(
+    state: std.sync.Mutex<gambit.mcp.HubState>,
+    queue: std.sync.Channel<u64>,
+    changed: gambit.bell.Bell,
+    variables: Vec<(str, str)>,
+    hooks: gambit.hooks.Hooks,
+) needs { std.tasks.Tasks, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs, std.sys.Process } {
+    let own = hooks.clone()
+    provide { Gate.Hooked(move own) } { gambit.mcp.keep_links(state, queue, changed, variables) }
+}

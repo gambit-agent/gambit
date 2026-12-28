@@ -1,0 +1,105 @@
+/// Who has a say in connections to servers. Hooks do; this package knows nothing of them.
+namespace gambit.mcp
+
+/// What is decided before a connection is made.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    /// Why it must not be made.
+    pub refused: Option<str> = .None,
+    /// Variables for a program, and headers for a server on the network, in the place of those of
+    /// the same name.
+    pub env: Vec<(str, str)> = [],
+    pub headers: Vec<(str, str)> = [],
+}
+
+pub service Gate {
+    /// Asked before each connection. `number` is that of the link; see `Hub.is_stopped`.
+    fn before(hub: Hub, number: u64, server: Server) -> Entry from {};
+    /// Told what tools a server has, when it is connected and when they change, or in `error` why
+    /// there is no connection. Answers with the tools that nobody gets to see or call.
+    fn after(hub: Hub, number: u64, server: Server, tools: Vec<str>, error: str) -> Vec<str> from {};
+}
+
+/// Lets everything through.
+pub layer Gate.Open: Gate {
+    fn before(hub: Hub, number: u64, server: Server) -> Entry { Entry {} }
+    fn after(hub: Hub, number: u64, server: Server, tools: Vec<str>, error: str) -> Vec<str> { [] }
+}
+
+/// `object` with `entries`, whatever the case in which the names were written before.
+fn with_texts(object: Option<std.json.Value>, entries: Vec<(str, str)>) -> Option<std.json.Value> {
+    let changes: Vec<(str, Option<std.json.Value>)> = []
+    for (name, _) in texts_in(object) {
+        if entries.any({ entry => entry.0.lower() == name.lower() }) {
+            changes.push((name.clone(), .None))
+        }
+    }
+    let cleared = with_entries(object ?? empty_object(), changes)
+    .Some(with_entries(cleared, entries.map { entry => (entry.0.clone(), Option<std.json.Value>.Some(text_value(entry.1))) }))
+}
+
+fn Entry.has_header(entry: Entry, name: str) -> bool { entry.headers.any { header => header.0.lower() == name.lower() } }
+
+/// The server with what was decided. Never saved.
+fn Server.admitted(server: Server, entry: Entry) -> Server {
+    let out = server.clone()
+    if !entry.env.is_empty() {
+        out.env = with_texts(server.env, entry.env)
+    }
+    if !entry.headers.is_empty() {
+        let auth = (server.auth ?? Auth {}).clone()
+        if entry.has_header("Authorization") {
+            auth.bearerToken = .None
+        }
+        if entry.has_header(auth.headerName ?? "X-API-Key") {
+            auth.apiKey = .None
+        }
+        auth.customHeaders = with_texts(auth.customHeaders, entry.headers)
+        out.auth = .Some(auth)
+    }
+    out
+}
+
+/// Asks before the connection of link `number`. Answers with the server to connect to, or `.None`
+/// when there must be none.
+fn Hub.ask_gate(hub: Hub, number: u64, server: Server) -> Option<Server> needs { Gate } {
+    let entry = Gate.before(hub, number, server)
+    if entry.refused is .Some(why) {
+        hub.set_state(number, .Failed("a hook does not allow the connection: ${why}"))
+        return .None
+    }
+    let admitted = server.admitted(entry)
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].server = admitted.clone()
+        }
+    }
+    .Some(admitted)
+}
+
+/// Notes the tools of a server, without those that are to be hidden.
+fn Hub.admit_tools(hub: Hub, number: u64, server: Server, tools: Vec<RemoteTool>) needs { Gate } {
+    let hidden = Gate.after(hub, number, server, tools.map({ tool => tool.name.clone() }), "")
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].tools = tools.filter { tool => !hidden.contains(tool.name) }
+            state.links[i].hidden = hidden.clone()
+        }
+    }
+}
+
+/// Notes that there is no connection, or none any more.
+fn Hub.lose(hub: Hub, number: u64, server: Server, why: str) needs { Gate } {
+    hub.set_state(number, .Failed(why.clone()))
+    if !hub.is_stopped(number) {
+        let _ = Gate.after(hub, number, server, [], why)
+    }
+}
+
+/// Whether a tool is hidden, asked of the link of its server.
+fn Hub.hides(hub: Hub, server: str, tool: str) -> bool { hub.state.with { mut state => state.links.any { link => link.server.name == server && link.hidden.contains(tool) } } }
+
+/// Leaves something for the user, who hears of it with the next turn.
+pub fn Hub.warn(hub: Hub, text: str) { hub.state.with { mut state => state.warnings.push(text.clone()) } }
+
+pub fn Hub.take_warnings(hub: Hub) -> Vec<str> { hub.state.with { mut state => std.mem.take(mut state.warnings) } }

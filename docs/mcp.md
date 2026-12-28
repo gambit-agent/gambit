@@ -199,6 +199,12 @@ are asked for when they are needed.
 - OAuth; use fixed tokens and headers
 - Serving MCP to other clients
 
+## Hooks and plugins
+
+`PreConnect` can refuse a server or give it a fresh token, and `PostConnect` can hide
+some of its tools. See [hooks](hooks.md#events) and the example for
+[plugins](plugins.md#events).
+
 ## Testing
 
 `blood test gambit.mcp` starts a small server with Bash that repeats what servers

@@ -84,6 +84,8 @@ Format each file after a change:
 | `SubagentStop` | An agent is finished, or a member of a team has nothing to do | The agent's name | Send it back to work, replace its answer |
 | `SubagentStopFailure` | An agent ended without an answer | The agent's name | Nothing |
 | `TaskCompleted` | A task of a team is completed, by its member or by the conversation for it | | Refuse it, with what is missing |
+| `PreConnect` | Before Gambit connects to an MCP server | The server's name | Keep it from connecting, give it variables or headers |
+| `PostConnect` | A server is connected, its tools change, or the connection fails or ends | The server's name | Hide tools |
 | `SessionEnd` | You close Gambit, or another conversation takes the place of one in which you sent a message | `clear`, `resume`, `prompt_input_exit` or `other` | Nothing |
 
 Hooks for tools also run for the calls of agents and workflows. After a Stop hook
@@ -97,6 +99,14 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
   switching back and forth makes requests dearer.
 - **A held-back automatic compaction** is asked about again with the next request.
   If the conversation gets too long meanwhile, the provider refuses it.
+- **Connections** are made once for all agents, and again after a change of the
+  configuration or a minute after a failure. A server on the network
+  is connected anew when it is used more than five minutes after the last time, so a
+  token should last at least that long. Programs keep the variables they started with. There is no `session_id`,
+  because a connection may outlast the conversation. A server that takes longer than
+  5 seconds to start, hooks included, has its tools in a later turn.
+- **Hidden tools** are not offered, not listed and not called. Resources and prompts
+  of the server are not affected.
 - **Kinds of failure:** `rate_limit`, `server_error`, `authentication_failed`,
   `billing_error`, `invalid_request`, `model_not_found`, `limit` (steps or money),
   `blocked` (by a hook), `interrupted` (by you) and `unknown`.
@@ -109,7 +119,7 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 | `shell` | `powershell` runs it there instead. |
 | `args` | A list. Starts `command` directly with these arguments, without a shell. |
 | `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
-| `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd`. |
+| `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel`, `PreConnect`, `PostConnect` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd`. |
 | `async` | `true` does not wait for it. It cannot change anything then. |
 | `onFailure` | `block` counts a crash or timeout as a no, on events that can refuse the request. By default, and on events that cannot block, Gambit warns you and goes on. |
 
@@ -153,6 +163,7 @@ Depending on the event there are also `tool_response`, `error`, `prompt`,
 | `PreCompact`, `PostCompact` | `trigger`, and `custom_instructions` or `compact_summary` |
 | `SubagentStart` | `description`, `prompt`, `model` |
 | `StopFailure`, `SubagentStopFailure` | `error`, `error_details`, `last_assistant_message` |
+| `PreConnect`, `PostConnect` | `server`, `transport` (`stdio` or `streamable-http`), `command` or `url`, never keys. `PostConnect` also `tools`, a list of names, or `error` |
 | `SessionEnd` | `reason` |
 
 In an agent there are `agent_id` and
@@ -198,11 +209,15 @@ For more, it can print a JSON object instead:
   result, or of an agent's answer with `SubagentStop`.
 - `hookSpecificOutput.updatedModel` and `updatedEffort` choose another model, as
   `/model` names it, and how hard it thinks (`PreModel`).
+- `hookSpecificOutput.env` and `headers` are objects with variables for the program
+  of a server and headers for one on the network (`PreConnect`). They come before
+  those in `mcp-servers.json` and are not saved.
+- `hookSpecificOutput.hiddenTools` is a list of names (`PostConnect`).
 
 ## Not supported
 
 Other events of Claude Code, hooks of the types `http`, `prompt`, `agent` and
 `mcp_tool`, and hooks in agent files. Gambit names what it leaves out when it
-starts. `PreModel`, `PostModel` and `SubagentStopFailure` are Gambit's own, and
+starts. `PreModel`, `PostModel`, `SubagentStopFailure`, `PreConnect` and `PostConnect` are Gambit's own, and
 unlike in Claude Code, `SubagentStart` can stop an agent and `StopFailure` also
 hears of turns that you or a limit ended.

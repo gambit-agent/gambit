@@ -110,6 +110,8 @@ test "a plugin can only return what an event is for" {
         let cases: Vec<(str, str, str)> = [
             ("PreModel", "{ model = 'openrouter:x/small', effort = 'low', context = 'Be brief.' }", ""), ("PreModel", "{ block = 'Enough.' }", ""),
             ("PostModel", "'noted'", "no notes about PostModel"), ("SessionEnd", "{ block = 'Stay.' }", "nothing for SessionEnd. It can return warn"),
+            ("PostConnect", "{ hide = { 'a' }, warn = 'x' }", "x"), ("PreConnect", "{ hide = { 'a' } }", "nothing for PreConnect. It can return warn, block, env, headers"),
+            ("PreConnect", "'hello'", "no notes about PreConnect"),
             ("Stop", "{ args = {} }", "nothing for Stop"), ("PreToolUse", "{ result = 'x' }", "nothing for PreToolUse"),
         ]
         for (event, answer, wanted) in cases {
@@ -140,4 +142,17 @@ test "a plugin keeps things, once each, although it starts over for its commands
         let said = hooks.run(.None, after, { => false })
         assert said.warnings.len() == 1 && said.warnings[0].contains("p.json cannot be read") && gambit.files.read(hooks.plugins[0].store_file(root)) == .Some("{oops")
     }
+}
+
+test "a plugin decides about the connections to servers" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let hooks = with_plugin("plugin.on('PreConnect', 'jira', function(event) return { headers = { Authorization = 'Bearer ' .. event.server }, env = { N = 1 } } end)\nplugin.on('PreConnect', 'evil', function() return { block = 'No.' } end)\nplugin.on('PostConnect', function(event) return { hide = { event.tools[1] } } end)")
+        let asked = hooks.run(.None, Occasion { event: "PreConnect", subject: "jira", data: [("server", text_value("jira"))] }, { => false })
+        assert asked.headers == [("Authorization", "Bearer jira")] && asked.env == [("N", "1")] && asked.blocked.is_none()
+        assert hooks.run(.None, Occasion { event: "PreConnect", subject: "evil" }, { => false }).blocked == .Some("No.")
+        let tools = std.json.Value.parse("[\"delete\",\"read\"]")?
+        assert hooks.run(.None, Occasion { event: "PostConnect", subject: "jira", data: [("tools", tools)] }, { => false }).hidden == ["delete"]
+    }
+    assert read("PostConnect", 0, "{\"hookSpecificOutput\":{\"hiddenTools\":[\"a\"]}}", "").hidden == ["a"]
+    assert read("PreConnect", 0, "{\"hookSpecificOutput\":{\"headers\":{\"A\":\"b\"}}}", "").headers == [("A", "b")]
 }

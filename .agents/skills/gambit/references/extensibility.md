@@ -23,7 +23,7 @@ plugin.command {
 }
 ```
 
-- Events and matchers are those of hooks. A function returns nothing, a text (a note for the model), or a table with `block`, `ask`, `allow`, `args`, `result`, `model`, `effort`, `context`, `warn` or `finish`, as far as the event has a use for it. If it fails, the user is warned and Gambit goes on.
+- Events and matchers are those of hooks. A function returns nothing, a text (a note for the model), or a table with `block`, `ask`, `allow`, `args`, `result`, `model`, `effort`, `env`, `headers`, `hide`, `context`, `warn` or `finish`, as far as the event has a use for it. If it fails, the user is warned and Gambit goes on.
 - Tools are called `plugin__<file>__<name>` in rules and in `tools` of agents. They use `call` and `call_all`, whose calls go through rules, hooks and the mode.
 - `run("command")` returns output, exit code and errors. It works in events and commands, not in tools, and is not checked by rules.
 - Lua 5.1 without files, network, clock and `require`. Variables do not last between calls: `store.get(key)`, `store.set(key, value)` and `store.update(key, function(old) return new end)` keep things in `~/.gambit/plugin-data/`.
