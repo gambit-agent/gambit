@@ -210,6 +210,36 @@ test "a long turn stays inside the model's window and keeps its task" {
     }
 }
 
+/// Allows everything, and never more money.
+layer Frontend.Thrifty: Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: call.function.name != LIMIT_QUESTION } }
+    fn may_read(path: str) -> bool { true }
+    fn stopped() -> bool { false }
+}
+
+test "every request goes into the books, and the user decides at the limit" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script } {
+        gambit.files.save("/w/a.txt", "hello")?
+        let cfg = AgentConfig { data_dir: "/d", session: "s", ..config("endless") }
+        let book = book_of(cfg)
+        assert book.set_limit(.Some(0.75))
+        let stopped = provide { Frontend.Thrifty } { run_prompt(cfg, .None, [], "look") }
+        assert stopped.steps == 2 && (stopped.error ?? "").starts_with("Stopped at the spending limit: $1.00 of $0.75 spent.")
+        // This user goes on, here until the steps run out.
+        let agent = provide { Frontend.Print } { run_prompt(AgentConfig { me: "t", ..cfg.clone() }, .None, [], "look") }
+        assert agent.error == .Some("step limit reached (3 steps)")
+        let entries = book.entries()
+        assert entries.len() == 5 && entries[0].source == "conversation" && entries[4].source == "agent" && entries[4].taskId == .Some("t")
+        // What the conversation cost before does not count against the run.
+        let run = AgentConfig { max_cost: .Some(0.5), spent_before: 2.5, ..cfg }
+        assert book.set_limit(.None)
+        let brief = provide { Frontend.Thrifty } { run_prompt(run, .None, [], "look") }
+        assert brief.steps == 1 && brief.error == .Some("spending limit of $0.50 reached")
+    }
+}
+
 /// Asks a question, then stops.
 layer Model.Curious(steps: view std.sync.Atomic<u64>): Model {
     fn step(

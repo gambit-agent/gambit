@@ -8,8 +8,6 @@ pub const DEFAULT_MAX_STEPS: u64 = 200
 /// How deep agents may start agents.
 pub const DEFAULT_MAX_DEPTH: u64 = 5
 
-const DOLLAR: str = "$"
-
 /// Result given to the model for calls that never ran because the user stopped the turn.
 pub const CANCELLED_RESULT: str = "[tool cancelled before completion]"
 
@@ -40,7 +38,7 @@ pub enum Event {
     Compacted { summary: str, kept: u64, saving: Saving }
     /// Something arrived while the turn was running, and the model reads it now.
     Heard { letter: Letter }
-    /// What a step cost. `context` is how full the model's window is.
+    /// What a request cost. `context` is how full the model's window is, or 0 for one that does not say.
     Spent { usage: gambit.providers.Usage, context: u64 }
     /// News for the user, such as a loop that has ended.
     Notice { text: str },
@@ -130,6 +128,8 @@ pub struct AgentConfig {
     pub tools: Option<Vec<str>> = .None,
     /// US dollars this run may cost.
     pub max_cost: Option<f64> = .None,
+    /// What the conversation had cost before this run.
+    pub spent_before: f64 = 0.0,
     /// Tokens the model takes in, or 0 to look it up when it matters.
     pub window: u64 = 0,
     /// Model that summarizes older messages, if not the one of the conversation.
@@ -356,6 +356,27 @@ fn may_leave(cfg: AgentConfig, board: Option<Board>) -> bool {
     }
 }
 
+/// The tools in every request of a run, and those that are only named there. `outside` are those of
+/// `Outside`.
+pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) needs { std.sys.Fs } {
+    let tools = gambit.tools.tool_defs(cfg.workspace)
+    tools.append_move(outside.clone())
+    if with_board {
+        tools.append_move(delegation_defs(cfg))
+    }
+    if cfg.can_ask {
+        tools.append_move(gambit.tools.asking_defs(cfg.me.is_empty()))
+    }
+    if cfg.tools is .Some(offered) {
+        tools.retain { tool => gambit.roles.offers(offered, tool.function.name) }
+    }
+    let (direct, waiting) = split_tools(tools, cfg.direct_tools)
+    if !waiting.is_empty() {
+        direct.append_move(demand_defs(waiting))
+    }
+    (direct, waiting)
+}
+
 /// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
 /// out. `history` is the conversation so far, without the system prompt. An empty prompt goes on
 /// with the letters on the board.
@@ -377,22 +398,7 @@ pub fn run_prompt(
     let error: Option<str> = .None
     let cut_off = false
     let sent_back: u64 = 0
-    let tools = gambit.tools.tool_defs(cfg.workspace)
-    tools.append_move(Outside.tools())
-    if board.is_some() {
-        tools.append_move(delegation_defs(cfg))
-    }
-    if cfg.can_ask {
-        tools.append_move(gambit.tools.asking_defs(cfg.me.is_empty()))
-    }
-    if cfg.tools is .Some(offered) {
-        tools.retain { tool => gambit.roles.offers(offered, tool.function.name) }
-    }
-    let (direct, waiting) = split_tools(tools, cfg.direct_tools)
-    if !waiting.is_empty() {
-        tools = direct
-        tools.append_move(demand_defs(waiting))
-    }
+    let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
     }
@@ -412,8 +418,11 @@ pub fn run_prompt(
             error = .Some("step limit reached (${cfg.max_steps} steps)")
             break
         }
-        if cfg.max_cost is .Some(limit) && usage.cost >= limit {
-            error = .Some("spending limit of ${DOLLAR}${std.text.fmt_f64_fixed(limit, 2)} reached")
+        if out_of_money(cfg, usage.cost) is .Some(why) {
+            error = .Some(why.clone())
+            break
+        }
+        if Frontend.stopped() {
             break
         }
         steps += 1
@@ -443,7 +452,7 @@ pub fn run_prompt(
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         context_tokens = turn.usage.total_tokens
-        Frontend.show(Event.Spent { usage: turn.usage, context: context_tokens })
+        spend(cfg, if cfg.me.is_empty() { .Conversation } else { .Agent }, cfg.model, turn.usage, context_tokens)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
@@ -530,7 +539,7 @@ pub fn run_prompt(
             if result.cost > 0.0 {
                 let extra = gambit.providers.Usage { cost: result.cost }
                 usage = gambit.providers.usage_add(usage, extra)
-                Frontend.show(Event.Spent { usage: extra, context: context_tokens })
+                spend(cfg, .Search, real.function.name, extra, context_tokens)
             }
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
             Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status })

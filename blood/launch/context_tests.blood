@@ -1,0 +1,45 @@
+namespace gambit.launch
+
+priv fn called(id: str, name: str, arguments: str) -> gambit.providers.ToolCall {
+    gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } }
+}
+
+test "a request is taken apart by what is in it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        gambit.files.save("/w/a.ts", "c".repeat(4_000))?
+        let ready = ready_in("/w")
+        ready.briefing.docs = "d".repeat(8_000)
+        let asked = gambit.mentions.expand("/w", "fix @a.ts").content
+        let messages: Vec<gambit.providers.Message> = [
+            gambit.providers.user_message(asked),
+            gambit.providers.assistant_message(.Some("a".repeat(400)), [called("1", "read", "{\"path\":\"b.ts\"}"), called("2", "grep", "{\"pattern\":\"x\"}"), called("3", "glob", "{\"pattern\":\"y\"}")]),
+            gambit.providers.tool_message("1", "r".repeat(8_000)),
+            gambit.providers.tool_message("2", "r".repeat(400)),
+            gambit.providers.tool_message("3", "r".repeat(400)),
+        ]
+        let b = measure(ready, messages, [], 0)
+        assert b.size_of(.Docs) == 2_000 && b.size_of(.Replies) == 100 && b.size_of(.Summary) == 0 && b.size_of(.Tools) > 1_000
+        assert b.size_of(.Files) >= 1_000 && b.size_of(.Files) < 1_060 && b.size_of(.Messages) < 20
+        assert b.results.map({ one => one.name.clone() }) == ["File reads", "Searches"]
+        assert b.items[0].name == "read: b.ts" && b.items.any({ one => one.name == "Attached: a.ts" })
+        assert b.window == 128_000 && b.compact_at == 108_800
+        let sum: u64 = 0
+        for (_, size) in b.parts {
+            sum += size
+        }
+        assert sum == b.used && b.report().contains("| Project docs | 2.0k | 1.6% |")
+    }
+}
+
+test "advice is given only when there is something to gain" {
+    let calm = Breakdown { parts: [(Part.Instructions, 4_000), (Part.Tools, 8_000), (Part.Messages, 500)], used: 12_500, window: 100_000, compact_at: 85_000 }
+    assert calm.advice().is_empty()
+    let full = Breakdown {
+        parts: [(Part.Docs, 9_000), (Part.Servers, 20_000), (Part.Results, 50_000)], used: 79_000, window: 100_000, compact_at: 85_000,
+        results: [Sized { name: "Commands", tokens: 50_000 }], items: [Sized { name: "bash: bun test", tokens: 45_000 }],
+    }
+    let text = std.text.join(full.advice(), "\n")
+    for part in ["Nearly full", "`/mcp`", "AGENTS.md", "above all commands", "bash: bun test"] {
+        assert text.contains(part)
+    }
+}

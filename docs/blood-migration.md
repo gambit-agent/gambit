@@ -590,3 +590,19 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - Replies end with a `**Next**` part where someone can answer. The first message it offers stands in the
   composer, and Tab or the right arrow takes it over; `"nextSteps": false` in `config.json` turns it off.
 - Opening a conversation reads its file once instead of twice.
+
+### Costs, limits and the context window (2026-12-27)
+
+- **New package:** `gambit.usage`. Every request is written to `usage.jsonl` of the conversation and to
+  a file for the day, in the form of the TypeScript version, so a continued conversation shows what it
+  has cost before. The turn loop does this in one place, `spend`, which also counts summaries: the
+  cost shown so far left them out.
+- The spending limit is checked before every request against these files. That needs no state shared
+  between agents, and also holds when two windows work in one conversation. The question at the limit
+  goes the way of the model's own questions, and everybody who waits shares one answer.
+- `--max-cost` now counts what agents spend as well.
+- `/cost` and `/context` read what is saved, so they answer while a turn runs. `/context` counts the
+  real system prompt, tools and messages; `gambit -p "/context"` prints it as Markdown.
+- Columns of Markdown tables are aligned as they say.
+- **Checked** on Windows 11 with a stand-in for OpenRouter that charges $0.40 a request: raising and
+  lifting the limit, stopping agents at it.

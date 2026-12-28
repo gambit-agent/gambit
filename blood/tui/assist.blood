@@ -77,6 +77,22 @@ fn connect_typed(line: Line, keys: gambit.accounts.Keys, about: gambit.providers
     keep_connection(line, keys, about, credential)
 }
 
+/// Takes a conversation apart as it is saved, which also works while a turn runs.
+fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, model: str, window: u64, mode: gambit.permissions.Mode) -> gambit.launch.Breakdown needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let ready = known.clone()
+    ready.agent.can_ask = true
+    ready.agent.model = model.clone()
+    let session = gambit.session.Session { id: id.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone() }
+    let records = session.records() ?? []
+    session.goal = gambit.session.goal_in(records)
+    ready.brief(session, mode)
+    gambit.launch.measure(ready, gambit.session.to_messages(records), gambit.agent.known_tools(ready.agent, .Some(hub)), window)
+}
+
 /// Asks providers what they have, once at the start and then when told to.
 pub fn look_up(lookups: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, keys: gambit.accounts.Keys) needs {
     terminal.TermWakeSys,
@@ -106,7 +122,7 @@ pub fn look_up(lookups: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, wake
 
 /// Does chores until the UI closes the channel. While someone signs in, it asks now and then
 /// whether they are done.
-pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
+pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub) needs {
     terminal.TermWakeSys,
     http.Tls,
     std.sys.Net,
@@ -150,6 +166,14 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 tell(line, Msg.AgentRead { id: id.clone(), blocks: blocks_of(records) })
             }
             .ListProviders => tell_providers(line, keys),
+            .Cost { session, argument, titles } => {
+                let (text, ok) = gambit.usage.answer_cost(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.clone() }, titles, argument)
+                tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
+            }
+            .Context { session, model, window, mode } => {
+                let chart = measure_window(ready, hub, session, model, window, mode)
+                tell(line, Msg.Page { text: chart.details(), chart: .Some(chart) })
+            }
             .Connect { provider, typed, trusting } => if gambit.providers.find_definition(provider) is .Some(about) {
                 connect_typed(line, keys, about, typed, trusting)
             },

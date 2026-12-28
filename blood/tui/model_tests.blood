@@ -400,7 +400,7 @@ test "a saved conversation opens from the picker" {
         gambit.session.Record { role: "assistant", content: "Reasoning:\nhm\n\nChanged.", metadata: .Some(gambit.session.Metadata { reasoningText: .Some("hm") }) },
         gambit.session.Record { role: "user", content: "secret", hidden: .Some(true) },
         gambit.session.Record { role: "user", content: "S", hidden: .Some(true), metadata: .Some(gambit.session.Metadata { compactionSummary: .Some(true) }) },
-    ]), tokens: 500 })
+    ]), tokens: 500, used: gambit.providers.Usage { cost: 0.5 } })
     assert s.context == 1_600 && last(s).text == "The model goes on from a summary of the messages above."
     let text = screen(mut s, 70, 30)
     assert s.blocks.len() == 5 && text.contains("  └ Fixing it")
@@ -542,4 +542,21 @@ test "the step an answer offers is taken with Tab" {
     assert s.input.text() == "run the tests" && open_offer(s).is_empty()
     let _ = press(mut s, terminal.KEY_ENTER)
     assert s.offer.is_empty() && s.busy
+}
+
+test "/cost and /context are answered while a turn runs" {
+    let s = state()
+    let _ = enter(mut s, "go")
+    s.tasks = [gambit.agent.Task { id: "a", kind: .Agent, title: "Look", status: .Running, background: true, session: "s" }]
+    let _ = enter(mut s, "/cost limit 5")
+    let _ = enter(mut s, "/context")
+    assert s.chores[0] == Chore.Cost { session: "0fa4a5c1", argument: "limit 5", titles: [("a", "Look")] }
+    assert s.chores[1] is .Context { .. } && s.jobs.len() == 1
+    let chart = gambit.launch.Breakdown { parts: [(gambit.launch.Part.Tools, 10), (gambit.launch.Part.Results, 50_000)], used: 50_010, window: 100_000, compact_at: 85_000 }
+    apply_msg(mut s, .Page { text: "| A | B |\n|:--|--:|\n| x | 1 |", chart: .Some(chart.clone()) })
+    let text = screen(mut s, 100, 40)
+    assert text.contains("Context 50.0k of 100.0k  50.0%") && text.contains("↑ summarized from 85.0k") && text.contains("■ Tool results") && text.contains("■ Free")
+    assert bar_of(chart) == [(gambit.launch.Part.Tools, 1), (gambit.launch.Part.Results, 32)]
+    let crowded = bar_of(gambit.launch.Breakdown { parts: [(gambit.launch.Part.Tools, 10), (gambit.launch.Part.Files, 10), (gambit.launch.Part.Results, 150_000)], ..chart })
+    assert crowded[0].1 == 1 && crowded[1].1 == 1 && crowded[2].1 == 62
 }

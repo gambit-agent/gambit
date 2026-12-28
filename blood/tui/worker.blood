@@ -9,6 +9,8 @@ pub struct Controls {
     pub before_plan: std.sync.Atomic<u8>,
     /// Tokens the model takes in, or 0.
     pub window: std.sync.Atomic<u64>,
+    /// The user chose to stop at the spending limit. Nobody asks again until they send something.
+    pub halted: std.sync.Atomic<bool>,
 }
 
 const MODES: [gambit.permissions.Mode; 4] = [
@@ -25,7 +27,7 @@ pub fn mode_number(mode: gambit.permissions.Mode) -> u8 {
 }
 
 pub fn Controls.new(mode: gambit.permissions.Mode) -> Controls {
-    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64) }
+    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64), halted: std.sync.Atomic.new(false) }
 }
 
 fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.mode.load(.Acquire).to_u64()] }
@@ -36,6 +38,10 @@ fn current_window(controls: Controls) -> u64 { controls.window.load(.Acquire) }
 fn keep_mode(controls: Controls) { controls.before_plan.store(controls.mode.load(.Acquire), .Release) }
 
 fn mode_before_plan(controls: Controls) -> gambit.permissions.Mode { MODES[controls.before_plan.load(.Acquire).to_u64()] }
+
+fn is_halted(controls: Controls) -> bool { controls.halted.load(.Acquire) }
+
+fn set_halted(controls: Controls, on: bool) { controls.halted.store(on, .Release) }
 
 fn is_stopping(controls: Controls) -> bool { controls.stop.load(.Acquire) }
 
@@ -176,6 +182,7 @@ fn run_turn(
     ready.brief(session, mode)
     let prompt = ""
     if !start.prompt.is_empty() {
+        set_halted(controls, false)
         let moment = gambit.launch.Moment { mode, running: board.running_lines(session.id), cut_off: board.take_cut_off(session.id), told: board.take_told(session.id), source: source.clone() }
         let begun = gambit.launch.begin_turn(ready, session, start, moment, { => is_stopping(controls) }) catch {
             gambit.session.SessionError { message } | gambit.launch.HeldBack { message } => {
@@ -237,7 +244,7 @@ fn compact(
     }
     tell(line, Msg.TurnDone {
         context: gambit.agent.request_overhead(ready.agent) + gambit.compaction.count_tokens(outcome.messages),
-        cost: outcome.usage.cost,
+        cost: 0.0,
         error: .None,
         interrupted: is_stopping(controls),
     })
@@ -518,7 +525,7 @@ pub fn work(
                 match try gambit.launch.open_session(ready, .Id(id.clone())) {
                     .Ok((opened, records)) => {
                         messages = gambit.session.to_messages(records)
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone() })
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
@@ -531,7 +538,7 @@ pub fn work(
             .NewSession => {
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
-                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "" })
+                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
                         messages = []
                         session = started.clone()
                         source = "clear"

@@ -1,0 +1,82 @@
+namespace gambit.usage
+
+bundle Machine = { std.sys.MemFs, std.sys.Clock.Fixed }
+
+priv fn spend(book: Book, purpose: Purpose, task: str, model: str, cost: f64) needs { std.sys.Fs, std.sys.Clock } {
+    let usage = gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost, cache_read: 50 }
+    assert book.record(entry_of(purpose, task, model, usage)).is_empty()
+}
+
+test "costs are kept with the conversation and by day" {
+    provide { Machine } {
+        let (a, b) = (Book { data_dir: "/d", session: "a" }, Book { data_dir: "/d", session: "b" })
+        spend(a, .Conversation, "", "m", 0.25)
+        spend(a, .Agent, "t1", "m", 0.5)
+        spend(b, .Conversation, "", "m", 2.0)
+        let entries = a.entries()
+        assert entries.len() == 2 && entries[1].source == "agent" && entries[1].taskId == .Some("t1")
+        assert sum(entries).cost == 0.75 && sum(entries).input == 200 && a.own_usage().cost == 0.25
+        assert sum_days("/d", 1).cost == 2.75 && sum_days("/d", 30).requests == 3
+        // A new conversation keeps no books yet, and tests have no place for them.
+        assert Book { data_dir: "/d", session: "c" }.entries().is_empty()
+        assert Book { data_dir: "", session: "c" }.record(entries[0]).is_empty()
+    }
+}
+
+test "a conversation stops at its limit, or at the one for all" {
+    provide { Machine } {
+        let book = Book { data_dir: "/d", session: "a" }
+        spend(book, .Conversation, "", "m", 1.0)
+        assert book.reached().is_none()
+        assert answer_cost(book, [], "limit 1 everywhere").1 && book.reached() == .Some(Reached { spent: 1.0, limit: 1.0 })
+        assert answer_cost(book, [], "limit $2,50").1 && book.reached().is_none() && book.limit() == .Some(2.5)
+        assert answer_cost(book, [], "limit off").1 && book.limit().is_none()
+        spend(book, .Conversation, "", "m", 9.0)
+        assert book.reached().is_none()
+        assert Book { data_dir: "/d", session: "b" }.limit() == .Some(1.0)
+        for wrong in ["limit", "limit x", "limt 5", "limit -1"] {
+            assert !answer_cost(book, [], wrong).1
+        }
+    }
+}
+
+test "the files are those of the TypeScript version" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/d/conversations/a")?
+        std.sys.write_text("/d/conversations/a/usage.jsonl", """
+{"at":"2026-12-26T12:00:00.000Z","source":"suggestion","input":7,"cacheRead":0,"cacheWrite":0,"output":3,"modelId":"m","costUsd":0.0042,"basis":"billed"}
+{"kind":"limit","value":5}
+{"kind":"limit","value":null}
+half a li
+""")?
+        let book = Book { data_dir: "/d", session: "a" }
+        assert book.entries().len() == 1 && book.entries()[0].costUsd == 0.0042 && book.limit().is_none()
+    }
+}
+
+test "/cost says what the money went into" {
+    provide { Machine } {
+        let book = Book { data_dir: "/d", session: "a" }
+        spend(book, .Conversation, "", "openai:gpt-9", 0.5)
+        spend(book, .Agent, "0123456789", "lmstudio:x", 0.0)
+        spend(book, .Agent, "known", "m", 0.75)
+        spend(book, .Summary, "", "openai:gpt-9", 0.0)
+        let (text, ok) = answer_cost(book, [("known", "Look | around")], "")
+        assert ok && text.starts_with("**This conversation: ~$1.25**\n\n| For | Requests |")
+        for part in ["| Agent: Look   around | 1 | 100 | 50% | 10 | $0.75 |", "| Agent: 01234567 | 1 |", "| Compaction | 1 |", "| Model |", "Subscriptions and local", "1 request has no known price and is not included.", "~$1.25 today", "No spending limit."] {
+            assert text.contains(part)
+        }
+        assert (text.find("Look")? < text.find("| Conversation")?)
+    }
+}
+
+test "amounts are read as people write them" {
+    let known: Vec<(str, f64)> = [("5", 5.0), ("$2.50", 2.5), ("2,50", 2.5), (".5", 0.5), ("3 usd", 3.0), ("1$", 1.0)]
+    for (text, amount) in known {
+        assert parse_amount(text) == .Some(amount)
+    }
+    for wrong in ["", "0", "-1", "five", "1 2", "1e9", "$"] {
+        assert parse_amount(wrong).is_none()
+    }
+    assert money(0.0) == "$0.00" && money(0.0042) == "$0.0042" && money(12.345) == "$12.35"
+}

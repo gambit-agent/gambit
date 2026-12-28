@@ -17,12 +17,29 @@ fn Desk.ask(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, mov
     std.sys.Fs,
     std.sys.Process,
 } {
-    while !desk.asking.acquire_timeout(1, std.time.millis(100)) {
-        if desk.answers.is_closed() {
-            return .None
-        }
+    if !desk.take_turn() {
+        return .None
     }
     defer desk.asking.release(1)
+    desk.put(ready, kind, message, msg)
+}
+
+/// Waits until no other question is on the screen. False when Gambit closes.
+fn Desk.take_turn(desk: Desk) -> bool {
+    while !desk.asking.acquire_timeout(1, std.time.millis(100)) {
+        if desk.answers.is_closed() {
+            return false
+        }
+    }
+    true
+}
+
+/// Shows a question to whoever has the turn to ask, and waits for the answer.
+fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, move msg: Msg) -> Option<Reply> needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     // An answer nobody waited for must not count for this question.
     while desk.answers.try_recv().is_ok() {}
     tell(desk.line, move msg)
@@ -105,6 +122,43 @@ fn Desk.review_plan(desk: Desk, ready: gambit.launch.Ready) -> gambit.tools.Tool
     said(gambit.tools.plan_approved_text(place, plan))
 }
 
+/// Asks whether to go on past the spending limit. All that wait there share one question.
+fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: str) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    let args = std.json.decode<gambit.agent.LimitArgs>(arguments) catch { std.json.Bad { .. } => return refused("Bad arguments.") }
+    let book = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: args.session.clone() }
+    if !desk.take_turn() {
+        return refused("Gambit is closing.")
+    }
+    defer desk.asking.release(1)
+    // Someone else may have asked meanwhile.
+    let .Some(reached) = book.reached() else { return said("The limit was raised.") }
+    if is_halted(desk.controls) {
+        return refused("The user stopped the work.")
+    }
+    // Twice as much can still be too little after an expensive request.
+    let next = std.num.max(reached.limit * 2.0, (reached.spent * 150.0).ceil() / 100.0)
+    let (raise, lift, stop) = ("Raise to ${gambit.usage.money(next)}", "No limit here", "Stop")
+    let question = gambit.tools.Question {
+        question: "This conversation has cost ${gambit.usage.money(reached.spent)}, and its limit is ${gambit.usage.money(reached.limit)}. Go on?",
+        header: "Spending",
+        options: [
+            gambit.tools.Choice { label: raise.clone(), description: "Continue, and ask again at the new limit." },
+            gambit.tools.Choice { label: lift.clone(), description: "Continue without a limit in this conversation." },
+            gambit.tools.Choice { label: stop.clone(), description: "Stop the current work, background agents included. Nothing done so far is lost." },
+        ],
+    }
+    let answer = match desk.put(ready, "question", question.question, Msg.AskAll { who: who.clone(), questions: [question.clone()] }) {
+        .Some(.Answers(given)) => if given.is_empty() { "" } else { given[0].value.clone() },
+        _ => "",
+    }
+    let limit: Option<f64> = if answer == raise { .Some(next) } else { gambit.usage.parse_amount(answer) }
+    if answer != lift && (limit ?? 0.0) <= reached.spent {
+        set_halted(desk.controls, true)
+        return refused("The user stopped the work.")
+    }
+    if book.set_limit(limit) { said("The user raised the limit.") } else { refused("The new limit could not be saved.") }
+}
+
 /// Runs a call that only the user can answer, or that changes the mode with their consent.
 fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
     terminal.TermWakeSys,
@@ -121,6 +175,7 @@ fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.p
             said(gambit.tools.plan_start_text(ready.agent.workspace))
         }
         "exitPlanMode" => desk.review_plan(ready),
+        "spendingLimit" => desk.at_limit(ready, who, call.function.arguments),
         _ => {
             let questions = gambit.tools.read_questions(call.function.arguments) catch {
                 error => return refused(error.message)

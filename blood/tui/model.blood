@@ -14,6 +14,8 @@ pub enum BlockKind {
     Failure,
     /// Background work that ended.
     Report,
+    /// What Gambit answered to a command, as Markdown, under the chart if there is one.
+    Page,
 }
 
 /// One block in the conversation view.
@@ -34,6 +36,8 @@ pub struct Block {
     pub flipped: bool = false,
     /// The user opened the calls that are folded into one line with this one as the first.
     pub group_open: bool = false,
+    /// What fills the model's window, for `.Page`.
+    pub chart: Option<gambit.launch.Breakdown> = .None,
 }
 
 /// Work for the agent worker.
@@ -86,6 +90,10 @@ pub enum Chore {
     /// Ask OpenRouter which hosts have one of its models.
     ListHosts { model: str },
     ListProviders,
+    /// Tell what a conversation has cost, or set its limit. `titles` are those of its tasks.
+    Cost { session: str, argument: str, titles: Vec<(str, str)> },
+    /// Tell what fills the window of the model.
+    Context { session: str, model: str, window: u64, mode: gambit.permissions.Mode },
     /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
     Connect { provider: str, typed: str, trusting: bool },
     /// Sign in on a web page.
@@ -164,7 +172,7 @@ pub enum Msg {
     SignInCode { page: str, code: str },
     Sessions { items: Vec<Choice> },
     /// Another conversation is open now.
-    Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str },
+    Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str, used: gambit.providers.Usage },
     /// What the conversation is to reach now, or nothing.
     GoalSet { goal: str },
     Branch { name: str },
@@ -184,6 +192,8 @@ pub enum Msg {
     /// Files attached to the prompt just sent.
     Attached { files: Vec<str> },
     Note { text: str },
+    /// An answer to a command, as Markdown.
+    Page { text: str, chart: Option<gambit.launch.Breakdown> },
     Fault { text: str },
 }
 
@@ -483,7 +493,9 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         .Spent { usage, context } => {
             s.used = gambit.providers.usage_add(s.used, usage)
             s.cost += usage.cost
-            s.context = std.num.max(context, s.overhead)
+            if context > 0 {
+                s.context = std.num.max(context, s.overhead)
+            }
         }
         .TurnDone { context, cost, error, interrupted } => {
             change(mut s, "", { mut blocks => settle(mut blocks) })
@@ -562,7 +574,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             }
         }
         .GoalSet(goal) => s.goal = goal.clone(),
-        .Opened { id, blocks, tokens, goal } => {
+        .Opened { id, blocks, tokens, goal, used } => {
             s.session = id.clone()
             s.goal = goal.clone()
             s.offer = ""
@@ -570,13 +582,13 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.views = []
             s.waiting = []
             s.changes = []
-            s.used = gambit.providers.Usage {}
+            s.used = used
             s.blocks = blocks.clone()
             s.todos = todos_of(blocks)
             s.laid = []
             s.selection = .None
             s.context = s.overhead + tokens
-            s.cost = 0.0
+            s.cost = used.cost
             s.follow = true
         }
         .Branch(name) => s.branch = name.clone(),
@@ -605,6 +617,14 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             change(mut s, "", { mut blocks => settle(mut blocks) })
             s.compacting = false
             notice(mut s, text)
+        }
+        .Page { text, chart } => {
+            // It may arrive in the middle of an answer.
+            change(mut s, "", { mut blocks => {
+                settle(mut blocks)
+                blocks.push(Block { kind: .Page, text: text.clone(), chart: chart.clone() })
+            } })
+            s.follow = true
         }
         .Fault(text) => fault(mut s, text),
     }

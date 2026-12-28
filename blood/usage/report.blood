@@ -1,0 +1,157 @@
+/// Amounts as people read and write them, and what `/cost` answers.
+namespace gambit.usage
+
+pub const COST_USAGE: str = "Usage: /cost, /cost limit <amount> [everywhere], or /cost limit off [everywhere]."
+const MAX_AGENTS: u64 = 8
+const DOLLAR: str = "$"
+
+pub fn money(amount: f64) -> str { "${DOLLAR}${std.text.fmt_f64_fixed(amount, if amount > 0.0 && amount < 0.01 { 4 } else { 2 })}" }
+
+fn price(totals: Totals) -> str { "${if totals.is_estimated && totals.cost > 0.0 { "~" } else { "" }}${money(totals.cost)}" }
+
+/// Reads `5`, `$2.50`, `2,50` or `3 usd`. `.None` when it is no amount.
+pub fn parse_amount(text: str) -> Option<f64> {
+    let digits = std.text.lower(text.trim()).clone()
+    if digits.starts_with("$") {
+        digits = digits[1..].trim().clone()
+    }
+    for unit in ["$", "dollars", "dollar", "usd"] {
+        if digits.ends_with(unit) {
+            digits = digits[0..digits.len() - unit.len()].trim().clone()
+            break
+        }
+    }
+    digits = digits.replace(",", ".")
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) && digits.byte(i) != '.' {
+            return .None
+        }
+    }
+    let amount = std.num.parse_f64(if digits.starts_with(".") { "0${digits}" } else { digits }) ?? 0.0
+    if amount > 0.0 { .Some(amount) } else { .None }
+}
+
+pub fn count_text(tokens: u64) -> str {
+    if tokens >= 1_000_000 {
+        return "${std.text.fmt_f64_fixed(tokens.to_f64() / 1_000_000.0, 1)}M"
+    }
+    if tokens >= 1_000 { "${std.text.fmt_f64_fixed(tokens.to_f64() / 1_000.0, 1)}k" } else { std.text.show(tokens) }
+}
+
+/// Text that is safe in a cell of a Markdown table.
+pub fn cell(text: str) -> str { text.replace("|", " ").replace("\n", " ").replace("`", " ") }
+
+/// Entries under one name.
+struct Group {
+    name: str,
+    entries: Vec<Entry>,
+}
+
+/// For sorting: the cost in billionths of a dollar.
+fn Group.rank(group: Group) -> u64 { (sum(group.entries).cost * 1_000_000_000.0).to_u64() }
+
+fn put(mut groups: Vec<Group>, name: str, entry: Entry) {
+    match groups.find_index({ group => group.name == name }) {
+        .Some(at) => groups[at].entries.push(entry.clone()),
+        .None => groups.push(Group { name: name.clone(), entries: [entry.clone()] }),
+    }
+}
+
+fn table(title: str, move groups: Vec<Group>) -> str {
+    groups.sort_by { a, b => b.rank().cmp(a.rank()) }
+    let lines: Vec<str> = ["| ${title} | Requests | Input | Cached | Output | Cost |", "|:--|--:|--:|--:|--:|--:|"]
+    for group in groups {
+        let all = sum(group.entries)
+        let cached = if all.input > 0 { "${(all.cache_read * 100 + all.input / 2) / all.input}%" } else { "-" }
+        lines.push("| ${cell(group.name)} | ${all.requests} | ${count_text(all.input)} | ${cached} | ${count_text(all.output)} | ${price(all)} |")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Tasks whose agents have a line of their own: those that cost most.
+fn dearest(entries: Vec<Entry>) -> Vec<str> {
+    let by_task: Vec<Group> = []
+    for entry in entries {
+        if entry.taskId is .Some(id) {
+            put(mut by_task, id, entry)
+        }
+    }
+    by_task.sort_by { a, b => b.rank().cmp(a.rank()) }
+    by_task.truncate(std.num.min(by_task.len(), MAX_AGENTS))
+    by_task.map { group => group.name.clone() }
+}
+
+/// What the conversation cost, by what it was for. `titles` are those of its tasks, by their ids.
+fn Book.report(book: Book, titles: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let entries = book.entries()
+    let limit = book.limit()
+    let total = sum(entries)
+    let shown = dearest(entries)
+    let by_purpose: Vec<Group> = []
+    let by_model: Vec<Group> = []
+    for entry in entries {
+        let name = match entry.source {
+            "search" => "Web searches",
+            "summary" => "Compaction",
+            "suggestion" => "Prompt suggestions",
+            "agent" => "Other agents",
+            _ => "Conversation",
+        }
+        if entry.taskId is .Some(id) && shown.contains(id) {
+            let title = match titles.find_index({ known => known.0 == id }) {
+                .Some(at) => titles[at].1.clone(),
+                .None => id[0..id.floor_char_boundary(8)].clone(),
+            }
+            name = "Agent: ${title}"
+        }
+        put(mut by_purpose, name, entry)
+        put(mut by_model, entry.modelId, entry)
+    }
+    let notes: Vec<str> = []
+    if entries.any({ entry => entry.basis == "included" }) {
+        notes.push("Subscriptions and local models count as ${DOLLAR}0.00.")
+    }
+    if total.is_estimated {
+        notes.push("Amounts with ~ are worked out from list prices.")
+    }
+    if total.unknown > 0 {
+        notes.push("${total.unknown} ${if total.unknown == 1 { "request has" } else { "requests have" }} no known price and ${if total.unknown == 1 { "is" } else { "are" }} not included.")
+    }
+    let parts: Vec<str> = ["**This conversation: ${price(total)}**${if limit is .Some(amount) { " of ${money(amount)}" } else { "" }}"]
+    if !entries.is_empty() {
+        parts.push(table("For", by_purpose))
+    }
+    if by_model.len() > 1 {
+        parts.push(table("Model", by_model))
+    }
+    parts.push("All conversations: ${price(sum_days(book.data_dir, 1))} today, ${price(sum_days(book.data_dir, 30))} in the last 30 days.")
+    if !notes.is_empty() {
+        parts.push(std.text.join(notes, " "))
+    }
+    parts.push(if limit.is_none() { "No spending limit. `/cost limit <amount>` sets one for this conversation, with `everywhere` for all." } else { "`/cost limit <amount>` changes the limit, `/cost limit off` lifts it." })
+    std.text.join(parts, "\n\n")
+}
+
+/// Does what follows `/cost`: tells the cost, or sets the limit. False when that made no sense.
+pub fn answer_cost(book: Book, titles: Vec<(str, str)>, argument: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let words = argument.trim().split(" ").filter { word => !word.is_empty() }
+    if words.is_empty() {
+        return (book.report(titles), true)
+    }
+    let everywhere = words.len() > 2 && std.text.lower(words[words.len() - 1]) == "everywhere"
+    let value = std.text.lower(std.text.join(words.slice(1, words.len() - (if everywhere { 1 } else { 0 })), " "))
+    let lifted = value == "off" || value == "none"
+    let limit: Option<f64> = if lifted { .None } else { parse_amount(value) }
+    if std.text.lower(words[0]) != "limit" || (limit.is_none() && !lifted) {
+        return (COST_USAGE.clone(), false)
+    }
+    let saved = if everywhere { set_usual_limit(book.data_dir, limit) } else { book.set_limit(limit) }
+    if !saved {
+        return ("Could not save the limit.", false)
+    }
+    let text = match limit {
+        .Some(amount) => if everywhere { "Gambit asks before going on once a conversation has cost ${money(amount)}, in every conversation without a limit of its own." } else { "Gambit asks before going on once this conversation has cost ${money(amount)}." },
+        .None => if everywhere { "No spending limit, except in conversations with one of their own." } else { "No spending limit in this conversation." },
+    }
+    (text, true)
+}
