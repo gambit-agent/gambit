@@ -1,0 +1,275 @@
+/// Reading plugins, and calling what they set up.
+///
+/// A plugin is read once, when Gambit starts, and runs afresh each time something of it is called.
+/// So many agents can use it at the same time, and a change of the file does nothing until the
+/// user starts Gambit again.
+namespace gambit.plugins
+
+/// In front of the names of tools, as in `plugin__jira__find_issue`.
+pub const TOOL_PREFIX: str = "plugin__"
+/// Where a project has its own.
+pub const PROJECT_FOLDER: str = ".gambit/plugins"
+/// Providers refuse longer names of tools.
+const MAX_NAME: u64 = 64
+
+/// An event that a plugin wants to hear of.
+@derive(std.Eq, std.Show)
+pub struct Listener {
+    pub event: str,
+    /// Which tools, agents or kinds of event it is for. Empty for all.
+    pub matcher: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct Tool {
+    /// As the plugin calls it.
+    pub name: str,
+    pub description: str,
+    /// JSON Schema.
+    pub parameters: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Command {
+    pub name: str,
+    pub description: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Plugin {
+    /// Of its file.
+    pub name: str,
+    pub file: str,
+    code: str,
+    pub listeners: Vec<Listener> = [],
+    pub tools: Vec<Tool> = [],
+    pub commands: Vec<Command> = [],
+}
+
+/// While a plugin is read, nothing may happen yet.
+layer Caller.Reading: gambit.script.Caller {
+    fn run(calls: Vec<gambit.script.Wanted>) -> Vec<gambit.script.Reply> {
+        calls.map { _ => gambit.script.Reply { ok: false, text: "this only works inside of a function that Gambit calls, not while the plugin is read" } }
+    }
+    fn stopped() -> bool { false }
+}
+
+fn field(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) {
+        .Some(found) => found.to_owned(),
+        .None => .Null,
+    }
+}
+
+fn text(value: std.json.Value, name: str) -> str { (field(value, name).as_str() ?? "").trim().clone() }
+
+fn items(value: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let list = field(value, name)
+    let out: Vec<std.json.Value> = []
+    if list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Whether models and rules can use a name.
+fn is_plain(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' {
+            return false
+        }
+    }
+    !name.is_empty() && !name.contains("__")
+}
+
+fn quoted(value: str) -> str { std.json.Value.Str { value: value.clone() }.encode() }
+
+/// The JSON Schema for what a plugin says about its parameters: a schema, or for each one its
+/// description or a schema of its own, with `optional = true` when it can be left out.
+fn schema_of(given: std.json.Value) -> Result<str, str> {
+    let .Object { keys, values } = given else { return .Ok("{\"type\":\"object\",\"properties\":{}}") }
+    if text(given, "type") == "object" && field(given, "properties").is_object() {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            // An empty table of Lua is no list.
+            if keys.get(i) != "required" || values.get(i).is_array() {
+                out.push(keys.get(i), values.get(i).clone())
+            }
+        }
+        return .Ok(out.finish().encode())
+    }
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        names.push(keys.get(i).clone())
+    }
+    // Always in the same order: tools come first in a request, and a change costs its cache.
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    let (properties, required): (Vec<str>, Vec<str>) = ([], [])
+    for name in names {
+        let about = field(given, name)
+        let is_optional = false
+        if about.as_str() is .Some(description) {
+            properties.push("${quoted(name)}:{\"type\":\"string\",\"description\":${quoted(description)}}")
+        } else if about is .Object { keys, values } {
+            let out = std.json.object()
+            if field(about, "type").is_null() {
+                out.push("type", std.json.Value.Str { value: "string" })
+            }
+            for i in 0..keys.len() {
+                if keys.get(i) == "optional" {
+                    is_optional = values.get(i).as_bool() ?? false
+                } else {
+                    out.push(keys.get(i), values.get(i).clone())
+                }
+            }
+            properties.push("${quoted(name)}:${out.finish().encode()}")
+        } else {
+            return .Err("the parameter ${name} needs a description or a table")
+        }
+        if !is_optional {
+            required.push(quoted(name))
+        }
+    }
+    .Ok("{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":[${std.text.join(required, ",")}]}")
+}
+
+/// Reads a plugin from its code, or tells what is wrong with it.
+pub fn read(name: str, file: str, code: str) -> Result<Plugin, str> {
+    if !is_plain(name) {
+        return .Err("the name of the file may only have letters, digits, - and _")
+    }
+    let plugin = Plugin { name: name.clone(), file: file.clone(), code: code.clone() }
+    let about = match provide { Caller.Reading } { gambit.script.call_function([PRELUDE.clone(), code.clone()], "__about", []) } {
+        .Ok(called) => called.value.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    for one in items(about, "listeners") {
+        let matcher = text(one, "matcher")
+        plugin.listeners.push(Listener { event: text(one, "event"), matcher: if matcher == "*" { "" } else { matcher } })
+    }
+    for one in items(about, "tools") {
+        let tool = text(one, "name")
+        if !is_plain(tool) {
+            return .Err("the name of the tool \"${tool}\" may only have letters, digits, - and _")
+        }
+        if plugin.tool_id(tool).len() > MAX_NAME {
+            return .Err("the names of the file and the tool ${tool} are too long together")
+        }
+        if text(one, "description").is_empty() {
+            return .Err("the tool ${tool} needs a description, which tells the model when to use it")
+        }
+        match schema_of(field(one, "parameters")) {
+            .Ok(parameters) => plugin.tools.push(Tool { name: tool, description: text(one, "description"), parameters }),
+            .Err(why) => return .Err("${why}, in the tool ${tool}"),
+        }
+    }
+    for one in items(about, "commands") {
+        let command = text(one, "name")
+        let shown = if command.starts_with("/") { command[1..].clone() } else { command.clone() }
+        if !is_plain(shown) || shown != command {
+            return .Err("the name of the command \"${command}\" may only have letters, digits, - and _, without a slash")
+        }
+        plugin.commands.push(Command { name: command, description: text(one, "description") })
+    }
+    if plugin.listeners.is_empty() && plugin.tools.is_empty() && plugin.commands.is_empty() {
+        return .Err("it sets up nothing: use plugin.on, plugin.tool or plugin.command")
+    }
+    .Ok(plugin)
+}
+
+/// The Lua files in a folder, by name.
+pub fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if entry.kind is .File && entry.name.ends_with(".lua") {
+            out.push(entry.name.clone())
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Reads the plugins in `folders`. One in an earlier folder hides those of its name in later ones.
+/// What cannot be used is told in `problems`.
+pub fn load(folders: Vec<str>, mut problems: Vec<str>) -> Vec<Plugin> needs { std.sys.Fs } {
+    let out: Vec<Plugin> = []
+    for folder in folders {
+        for file_name in files_in(folder) {
+            let name = file_name[0..file_name.len() - 4].clone()
+            let file = gambit.paths.join(folder, file_name)
+            if out.any({ other => other.name == name }) {
+                problems.push("${file}: there is another plugin of this name, in ${folders[0]}")
+                continue
+            }
+            let Some(code) = gambit.files.read(file) else { continue }
+            match read(name, file, code) {
+                .Ok(plugin) => out.push(plugin.clone()),
+                .Err(why) => problems.push("${file}: ${why}"),
+            }
+        }
+    }
+    out
+}
+
+/// What the model calls a tool of this plugin.
+pub fn Plugin.tool_id(plugin: Plugin, tool: str) -> str { "${TOOL_PREFIX}${plugin.name}__${tool}" }
+
+/// The plugin and its tool that `id` stands for.
+pub fn find_tool(plugins: Vec<Plugin>, id: str) -> Option<(Plugin, Tool)> {
+    for plugin in plugins {
+        for tool in plugin.tools {
+            if plugin.tool_id(tool.name) == id {
+                return .Some((plugin.clone(), tool.clone()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn find_command(plugins: Vec<Plugin>, name: str) -> Option<(Plugin, Command)> {
+    let wanted = if name.starts_with("/") { name[1..].clone() } else { name.clone() }
+    for plugin in plugins {
+        for command in plugin.commands {
+            if command.name == wanted {
+                return .Some((plugin.clone(), command.clone()))
+            }
+        }
+    }
+    .None
+}
+
+fn call(plugin: Plugin, entry: str, arguments: Vec<std.json.Value>) -> Result<gambit.script.Called, str> needs { gambit.script.Caller } {
+    gambit.script.call_function([PRELUDE.clone(), plugin.code.clone()], entry, arguments)
+}
+
+/// Tells listener `number`, counted from 0, of an event. Answers with what it returned.
+pub fn Plugin.tell(plugin: Plugin, number: u64, move event: std.json.Value) -> Result<std.json.Value, str> needs { gambit.script.Caller } {
+    match call(plugin, "__listen", [std.json.Value.from_i64(number.to_i64() + 1), event]) {
+        .Ok(called) => .Ok(field(called.value, "said")),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+/// Runs one of its tools. `arguments` is JSON.
+pub fn Plugin.use(plugin: Plugin, tool: str, arguments: str) -> gambit.script.Outcome needs { gambit.script.Caller } {
+    let given = std.json.Value.parse(if arguments.trim().is_empty() { "{}" } else { arguments }) catch {
+        bad => return gambit.script.Outcome { ok: false, text: "Invalid arguments: ${bad.format()}", calls: 0 }
+    }
+    match call(plugin, "__tool", [std.json.Value.Str { value: tool.clone() }, given]) {
+        .Ok(called) => called.outcome(),
+        .Err(why) => gambit.script.Outcome { ok: false, text: "The plugin ${plugin.name} failed: ${why}", calls: 0 },
+    }
+}
+
+/// Runs one of its commands. Answers with the message for the model.
+pub fn Plugin.command(plugin: Plugin, name: str, argument: str) -> Result<str, str> needs { gambit.script.Caller } {
+    match call(plugin, "__command", [std.json.Value.Str { value: name.clone() }, std.json.Value.Str { value: argument.clone() }]) {
+        .Ok(called) => if called.value.as_str() is .Some(said) && !said.trim().is_empty() { .Ok(said.clone()) } else { .Err("it did not return a text for the model") },
+        .Err(why) => .Err(why.clone()),
+    }
+}

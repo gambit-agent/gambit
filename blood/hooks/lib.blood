@@ -342,6 +342,29 @@ fn run_one(hooks: Hooks, hook: Hook, input: str, folder: str, stopped: || -> boo
     if hook.strict && can_block(hook.event) { Outcome { blocked: .Some("${name} ${problem}.") } } else { Outcome { warnings: ["${name} ${problem}. It was passed over."] } }
 }
 
+/// What everything that hears of something is told, as JSON.
+fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, folder: str) -> str {
+    let told = std.json.object()
+    told.push("session_id", text_value(hooks.session))
+    told.push("transcript_path", text_value(hooks.transcript))
+    told.push("permission_mode", text_value(hooks.mode))
+    told.push("cwd", text_value(folder))
+    told.push("hook_event_name", text_value(about.event))
+    if !about.agent.is_empty() {
+        told.push("agent_id", text_value(about.agent))
+        told.push("agent_type", text_value(about.role))
+    }
+    if !about.tool.is_empty() {
+        told.push("tool_name", text_value(claude_name(facts.tool)))
+        told.push("gambit_tool", text_value(facts.tool))
+        told.push("tool_input", hook_input(about.arguments))
+    }
+    for (key, value) in about.data {
+        told.push(key, value)
+    }
+    told.finish().encode()
+}
+
 /// Runs the hooks for something, one after the other.
 pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: Occasion, stopped: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let outcomes: Vec<Outcome> = []
@@ -359,27 +382,22 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
             continue
         }
         if input.is_empty() {
-            let told = std.json.object()
-            told.push("session_id", text_value(hooks.session))
-            told.push("transcript_path", text_value(hooks.transcript))
-            told.push("permission_mode", text_value(hooks.mode))
-            told.push("cwd", text_value(folder))
-            told.push("hook_event_name", text_value(about.event))
-            if !about.agent.is_empty() {
-                told.push("agent_id", text_value(about.agent))
-                told.push("agent_type", text_value(about.role))
-            }
-            if !about.tool.is_empty() {
-                told.push("tool_name", text_value(claude_name(facts.tool)))
-                told.push("gambit_tool", text_value(facts.tool))
-                told.push("tool_input", hook_input(about.arguments))
-            }
-            for (key, value) in about.data {
-                told.push(key, value)
-            }
-            input = told.finish().encode()
+            input = told_about(hooks, about, facts, folder)
         }
         outcomes.push(run_one(hooks, hook, input, folder, stopped))
+    }
+    for plugin in hooks.plugins {
+        for i in 0..plugin.listeners.len() {
+            let listener = plugin.listeners[i].clone()
+            let concerns = if about.tool.is_empty() { matches_subject(listener.matcher, about.subject) } else { matches_tool(listener.matcher, about.tool) }
+            if listener.event != about.event || !concerns || stopped() {
+                continue
+            }
+            if input.is_empty() {
+                input = told_about(hooks, about, facts, folder)
+            }
+            outcomes.push(tell_plugin(hooks, plugin, i, about.event, input, folder, stopped))
+        }
     }
     let outcome = combine(outcomes)
     if outcome.arguments is .Some(changed) {

@@ -1,0 +1,241 @@
+/// Plugins that listen to events, and what they answer.
+namespace gambit.hooks
+
+/// What a listener can return besides a text, which is a note for the model.
+const FIELDS: [str; 7] = ["block", "ask", "allow", "args", "context", "warn", "finish"]
+const FIELD_NAMES: str = "block, ask, allow, args, context, warn and finish"
+
+@derive(std.Json)
+struct ShellArgs {
+    command: str,
+}
+
+/// What a plugin is asked.
+enum Question {
+    Event { number: u64, told: std.json.Value },
+    Command { name: str, argument: str },
+}
+
+/// The answers to the commands of a plugin so far, and the one it wants next.
+struct Replay {
+    answers: Vec<gambit.script.Reply>,
+    asked: u64 = 0,
+    wanted: Option<str> = .None,
+}
+
+/// Answers `run` with what is known, and stops the plugin at the first command that has not run.
+layer Caller.Replay(state: view std.sync.Mutex<Replay>): gambit.script.Caller {
+    fn run(calls: Vec<gambit.script.Wanted>) -> Vec<gambit.script.Reply> {
+        calls.map { call =>
+            if call.name != gambit.plugins.RUN {
+                gambit.script.Reply { ok: false, text: "only a tool of a plugin can call tools; use run(\"a command\") here" }
+            } else {
+                state.with { mut now =>
+                    now.asked += 1
+                    if now.asked <= now.answers.len() {
+                        now.answers[now.asked - 1].clone()
+                    } else {
+                        now.wanted = .Some(call.arguments.clone())
+                        gambit.script.Reply { ok: false, text: "" }
+                    }
+                }
+            }
+        }
+    }
+    fn stopped() -> bool { state.with { mut now => now.wanted.is_some() } }
+}
+
+/// Runs a command of a plugin the way a hook runs: the user set it up to do so.
+fn run_for_plugin(hooks: Hooks, arguments: str, event: str, folder: str, stopped: || -> bool) -> gambit.script.Reply needs { std.sys.Fs, std.sys.Process } {
+    let args = gambit.tools.parse_args<ShellArgs>(arguments) catch { error => return gambit.script.Reply { ok: false, text: error.message.clone() } }
+    let limit = limit_of(event)
+    let hook = Hook { event: event.clone(), command: args.command.clone(), limit_ns: limit, source: "" }
+    match try start(hooks, hook, "", folder, stopped) {
+        .Ok(answer) => if answer.timed_out {
+            gambit.script.Reply { ok: false, text: "the command was stopped after ${limit / 1_000_000_000} seconds: ${args.command}" }
+        } else {
+            let out = std.json.object()
+            out.push("text", text_value(answer.stdout))
+            out.push("code", std.json.Value.from_i64(answer.code))
+            out.push("error", text_value(answer.stderr))
+            gambit.script.Reply { ok: true, text: out.finish().encode() }
+        },
+        .Err(error) => gambit.script.Reply { ok: false, text: "the command could not be started: ${error.message}" },
+    }
+}
+
+/// Asks a plugin. For each command it runs it starts over, with the answers up to there known: Lua
+/// cannot wait while the user may stop the command. Nothing in it can come out differently the
+/// second time, because it knows neither the time nor files.
+fn ask_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, question: Question, event: str, folder: str, stopped: || -> bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process } {
+    let answers: Vec<gambit.script.Reply> = []
+    loop {
+        let state = std.sync.Mutex.new(Replay { answers: answers.clone() })
+        let said = provide { Caller.Replay(state) } {
+            match question {
+                .Event { number, told } => plugin.tell(number, told.clone()),
+                .Command { name, argument } => match plugin.command(name, argument) {
+                    .Ok(text) => Result<std.json.Value, str>.Ok(text_value(text)),
+                    .Err(why) => Result<std.json.Value, str>.Err(why.clone()),
+                },
+            }
+        }
+        let .Some(wanted) = std.sync.Mutex.into_inner(move state).wanted else { return said }
+        if stopped() {
+            return .Err("was stopped")
+        }
+        answers.push(run_for_plugin(hooks, wanted, event, folder, stopped))
+    }
+}
+
+/// A text, or `true` when there is none to give.
+fn reason_in(said: std.json.Value, name: str) -> Option<str> {
+    let value = field(said, name) ?? return .None
+    if value.as_str() is .Some(text) {
+        return .Some(clip(text.trim()))
+    }
+    if value.as_bool() == .Some(true) { .Some("") } else { .None }
+}
+
+/// What the answer of a listener means, or what is wrong with it.
+fn read_said(event: str, told: std.json.Value, said: std.json.Value) -> Result<Outcome, str> {
+    let out = Outcome {}
+    if said.is_null() {
+        return .Ok(out)
+    }
+    if said.as_str() is .Some(note) {
+        if !note.trim().is_empty() {
+            out.context.push(clip(note.trim()))
+        }
+        return .Ok(out)
+    }
+    let .Object { keys, .. } = said else { return .Err("returned neither a table with names nor a text") }
+    for i in 0..keys.len() {
+        // A guard with a slip of the pen must not go unnoticed.
+        if !FIELDS.any({ known => known == keys.get(i) }) {
+            return .Err("returned \"${keys.get(i)}\", which means nothing. It can return ${FIELD_NAMES}")
+        }
+    }
+    let note = text_field(said, "context").trim().clone()
+    if !note.is_empty() {
+        out.context.push(clip(note))
+    }
+    let warning = text_field(said, "warn").trim().clone()
+    if !warning.is_empty() {
+        out.warnings.push(clip(warning))
+    }
+    if event == "PreToolUse" {
+        if reason_in(said, "ask") is .Some(why) {
+            out.asks = true
+            out.reason = why
+        } else if reason_in(said, "allow") is .Some(why) {
+            out.allows = true
+            out.reason = why
+        }
+        if field(said, "args") is .Some(changed) && changed is .Object { keys, values } {
+            // Only what changes has to be there.
+            let merged = std.json.object()
+            if field(told, "tool_input") is .Some(before) && before is .Object { keys: names, values: old } {
+                for i in 0..names.len() {
+                    if field(changed, names.get(i)).is_none() {
+                        merged.push(names.get(i), old.get(i).clone())
+                    }
+                }
+            }
+            for i in 0..keys.len() {
+                merged.push(keys.get(i), values.get(i).clone())
+            }
+            out.arguments = .Some(merged.finish().encode())
+        }
+    }
+    out.is_final = (event == "Stop" || event == "SubagentStop") && reason_in(said, "finish").is_some()
+    if reason_in(said, "block") is .Some(given) {
+        let why = if given.is_empty() { "The plugin gave no reason." } else { given }
+        if can_block(event) {
+            out.blocked = .Some(why)
+        } else {
+            out.context.push(why)
+        }
+    }
+    .Ok(out)
+}
+
+/// Tells a plugin of something that one of its listeners is for.
+fn tell_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, number: u64, event: str, input: str, folder: str, stopped: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let told = std.json.Value.parse(input) ?? std.json.Value.Null
+    let answer = ask_plugin(hooks, plugin, Question.Event { number, told: told.clone() }, event, folder, stopped)
+    if stopped() {
+        return Outcome {}
+    }
+    let problem = match answer {
+        .Ok(said) => match read_said(event, told, said) {
+            .Ok(outcome) => return outcome.clone(),
+            .Err(why) => why.clone(),
+        },
+        .Err(why) => "failed: ${why}",
+    }
+    Outcome { warnings: ["The plugin ${plugin.name} ${clip(problem)}. Its answer to ${event} was passed over."] }
+}
+
+fn is_event(name: str) -> bool { EVENTS.any { known => known == name } }
+
+/// Reads the plugins of the user, and those of the project when it is trusted.
+fn load_plugins(mut hooks: Hooks, trusted: bool) needs { std.sys.Fs } {
+    let shared = gambit.paths.resolve(gambit.paths.project_root(hooks.root), gambit.plugins.PROJECT_FOLDER)
+    let folders: Vec<str> = [gambit.paths.join(hooks.data_dir, "plugins")]
+    if trusted {
+        folders.push(shared)
+    } else if !gambit.plugins.files_in(shared).is_empty() {
+        hooks.plugin_problems.push("${shared}: not active, because this folder is not trusted")
+    }
+    for plugin in gambit.plugins.load(folders, mut hooks.plugin_problems) {
+        let wrong = ""
+        for listener in plugin.listeners {
+            if !is_event(listener.event) {
+                wrong = "there is no event \"${listener.event}\". Events: ${known_events()}"
+            } else if !is_name_list(listener.matcher) && compile(listener.matcher).is_none() {
+                wrong = "the matcher \"${listener.matcher}\" is not a valid regular expression"
+            }
+        }
+        if wrong.is_empty() {
+            hooks.plugins.push(plugin.clone())
+        } else {
+            hooks.plugin_problems.push("${plugin.file}: ${wrong}")
+        }
+    }
+}
+
+/// Answers `/plugins`.
+pub fn Hooks.describe_plugins(hooks: Hooks) -> str {
+    let lines: Vec<str> = []
+    for plugin in hooks.plugins {
+        lines.push("${plugin.name} | ${plugin.file}")
+        for command in plugin.commands {
+            lines.push("- /${command.name}${if command.description.is_empty() { "" } else { ": ${gambit.files.one_line(command.description)}" }}")
+        }
+        for tool in plugin.tools {
+            lines.push("- the tool ${plugin.tool_id(tool.name)}: ${gambit.files.shorten(gambit.files.one_line(tool.description), 100)}")
+        }
+        for listener in plugin.listeners {
+            lines.push("- on ${listener.event}${if listener.matcher.is_empty() { "" } else { " for ${listener.matcher}" }}")
+        }
+        lines.push("")
+    }
+    for problem in hooks.plugin_problems {
+        lines.push("Not active, ${problem}")
+    }
+    if hooks.plugins.is_empty() {
+        lines.push("There are no plugins.")
+    }
+    lines.push("Plugins are Lua files in ~/.gambit/plugins, or in ${gambit.plugins.PROJECT_FOLDER} for a project. Changes apply after a restart.")
+    std.text.join(lines, "\n")
+}
+
+/// What a plugin's command makes of what the user typed after it: the message for the model.
+pub fn Hooks.expand_command(hooks: Hooks, name: str, argument: str, stopped: || -> bool) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Process } {
+    let (plugin, command) = gambit.plugins.find_command(hooks.plugins, name) ?? return .None
+    .Some(match ask_plugin(hooks, plugin, Question.Command { name: command.name.clone(), argument: argument.clone() }, "/${command.name}", hooks.root, stopped) {
+        .Ok(said) => Result<str, str>.Ok((said.as_str() ?? "").clone()),
+        .Err(why) => Result<str, str>.Err("The plugin ${plugin.name} failed: ${why}"),
+    })
+}

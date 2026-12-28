@@ -1,0 +1,84 @@
+namespace gambit.hooks
+
+/// Hooks with one plugin and nothing else.
+priv fn with_plugin(code: str) -> Hooks {
+    match gambit.plugins.read("p", "p.lua", code) {
+        .Ok(plugin) => Hooks { root: "/w", data_dir: "/d", session: "s1", plugins: [plugin.clone()] },
+        .Err(_) => Hooks {},
+    }
+}
+
+priv fn about(tool: str, arguments: str) -> Occasion { Occasion { event: "PreToolUse", tool: tool.clone(), arguments: arguments.clone() } }
+
+test "a plugin blocks, asks, changes arguments and leaves notes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let guard = with_plugin("plugin.on('PreToolUse', 'Bash', function(event)\n  if event.tool_input.command:find('git push', 1, true) then return { block = 'Not without me.' } end\n  if event.tool_input.command == 'ls' then return { args = { command = 'ls -la' }, context = 'Longer now.' } end\n  if event.tool_input.command == 'npm publish' then return { ask = 'It is public.' } end\nend)")
+        assert guard.has("PreToolUse") && !guard.has("Stop")
+        assert guard.run(.None, about("bash", "{\"command\":\"git push origin\"}"), { => false }).blocked == .Some("Not without me.")
+        let changed = guard.run(.None, about("bash", "{\"command\":\"ls\",\"timeoutMs\":5}"), { => false })
+        assert changed.context == ["Longer now."] && (changed.arguments ?? "").contains("ls -la") && (changed.arguments ?? "").contains("\"timeoutMs\":5")
+        let asked = guard.run(.None, about("bash", "{\"command\":\"npm publish\"}"), { => false })
+        assert asked.asks && asked.reason == "It is public."
+        assert guard.run(.None, about("bash", "{\"command\":\"pwd\"}"), { => false }) == Outcome {}
+        assert guard.run(.None, about("read", "{\"path\":\"a\"}"), { => false }) == Outcome {}
+    }
+}
+
+test "arguments can be changed under the names of Claude Code" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let hooks = with_plugin("plugin.on('PreToolUse', 'Write', function(event) return { args = { file_path = event.tool_input.file_path .. '.new' } } end)")
+        let changed = std.json.Value.parse(hooks.run(.None, about("write", "{\"path\":\"a\",\"content\":\"x\"}"), { => false }).arguments ?? "")?
+        assert text_field(changed, "path") == "a.new" && text_field(changed, "content") == "x" && field(changed, "file_path").is_none()
+    }
+}
+
+test "a mistake in a plugin is told to the user and holds nothing up" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        for (code, wanted) in [("return { blok = 'x' }", "returned \"blok\""), ("local a = nil; return a.b", "failed: "), ("return 5", "neither a table"), ("return call('read', { path = 'a' })", "only a tool of a plugin"), ("while true do end", "failed: ")] {
+            let said = with_plugin("plugin.on('PreToolUse', function(event) ${code} end)").run(.None, about("bash", "{\"command\":\"ls\"}"), { => false })
+            assert said.blocked.is_none() && said.warnings.len() == 1 && said.warnings[0].contains(wanted)
+        }
+    }
+}
+
+test "what already happened is not blocked, and a finished reply is sent back" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let hooks = with_plugin("plugin.on('PostToolUse', function() return { block = 'Too late.' } end)\nplugin.on('Stop', function(event) if not event.stop_hook_active then return { block = 'Run the tests.' } end return { finish = true } end)")
+        let after = hooks.run(.None, Occasion { event: "PostToolUse", tool: "bash", arguments: "{}" }, { => false })
+        assert after.blocked.is_none() && after.context == ["Too late."]
+        let stop = Occasion { event: "Stop", data: [("stop_hook_active", std.json.Value.Bool { value: false })] }
+        assert (hooks.run(.None, stop, { => false }).unfinished() ?? "").contains("Run the tests.")
+        assert hooks.run(.None, Occasion { event: "Stop", data: [("stop_hook_active", std.json.Value.Bool { value: true })] }, { => false }).is_final
+    }
+}
+
+test "commands of plugins really run, one after the other, and end when the user stops" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-plugins")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let hooks = Hooks { root: root.clone(), bash: gambit.paths.bash_program(), data_dir: root.clone(), ..with_plugin("plugin.on('PostToolUse', 'Edit', function(event)\n  local first, code = run('echo one; exit 3')\n  local second, _, wrong = run('echo ' .. first .. '-two; echo bad >&2; echo x >> count')\n  return second .. code .. wrong .. #run('cat count')\nend)\nplugin.command { name = 'hi', run = function(name) return 'Greet ' .. run('echo ' .. name) end }\nplugin.command { name = 'nothing', run = function() end }") }
+        let after = Occasion { event: "PostToolUse", tool: "edit", arguments: "{\"path\":\"a\"}" }
+        let said = hooks.run(.None, after, { => false })
+        // Each command ran once, although the plugin started over for every one.
+        assert said == Outcome { context: ["one-two3bad1"] }
+        assert hooks.expand_command("/hi", "Ana", { => false }) == .Some(Result<str, str>.Ok("Greet Ana"))
+        assert hooks.expand_command("/nope", "", { => false }).is_none()
+        assert hooks.expand_command("/nothing", "", { => false }) is .Some(.Err(_))
+        assert hooks.run(.None, after, { => true }) == Outcome {}
+    }
+}
+
+test "a project's plugins need trust, and unknown events are named" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("A", "b")])?) } {
+        gambit.files.save("/data/plugins/mine.lua", "plugin.on('Stop', 'x', function() end)")?
+        gambit.files.save("/data/plugins/odd.lua", "plugin.on('BeforeLunch', function() end)")?
+        gambit.files.save("/w/.gambit/plugins/theirs.lua", "plugin.command { name = 'a', description = 'b', run = function() end }")?
+        let trusted = load("/data", "/w", "bash", true)
+        assert trusted.plugins.map({ plugin => plugin.name.clone() }) == ["mine", "theirs"]
+        assert trusted.plugin_problems.len() == 1 && trusted.plugin_problems[0].contains("no event \"BeforeLunch\"")
+        assert trusted.describe().contains("- the plugin mine (for x) | ") && trusted.describe_plugins().contains("- /a: b")
+        let careful = load("/data", "/w", "bash", false)
+        assert careful.plugins.len() == 1 && careful.describe_plugins().contains("not trusted")
+    }
+}

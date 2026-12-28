@@ -13,7 +13,7 @@ Rules, below, come before the mode. Nothing here is a sandbox: a command that ru
 
 ## Trusted folders
 
-The first time you open a repository, Gambit asks whether you trust it. Until you do, its hooks do not run and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to run the hooks of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
+The first time you open a repository, Gambit asks whether you trust it. Until you do, its hooks and plugins do not run and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to run the hooks of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
 
 ## Rules
 
@@ -35,6 +35,7 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 | `Edit(src/**)` | Every way to change files there, also `write` and `patchFile` |
 | `Read(.env)` | Reading, and results of `grep` and `glob`. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
+| `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 | `Agent`, `Agent(reviewer)` | Starting agents, or that one |
 | `WebFetch(docs.python.org)` | Loading pages of that site. `*.python.org` stands for the sites below it; deny and ask rules include those anyway. |
 | `WebSearch` | Searching the web |
@@ -44,4 +45,4 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, or use a separate account.
 - Allow rules do not apply in Plan mode where it forbids something.
 
-Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file, or the project's hooks, always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
+Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file, or the project's hooks and plugins, always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.

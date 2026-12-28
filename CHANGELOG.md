@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Plugins in Lua: a file in `~/.gambit/plugins/` can react to events, give the model tools and add slash commands. `/plugins` lists them. See [docs/plugins.md](docs/plugins.md).
+
 ### Changed
 - Gambit is rewritten in [Blood](https://github.com/anomalyco/blood). It is one program of about 13 MB instead of 180, starts faster and needs far less memory with many agents. Conversations, settings, rules and memories of earlier versions go on working.
 - Workflow scripts are written in Lua instead of JavaScript.
@@ -15,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit update` always downloads the whole program, which is now smaller than the parts were.
 
 ### Removed
-- JavaScript plugins, also those of `.opencode/plugins`. Hooks, skills, MCP servers and Lua scripts cover most of what they did.
+- JavaScript plugins, also those of `.opencode/plugins`. Plugins are written in Lua now.
 - `Alt+S`; use `/sidebar`. `Tab` no longer shows thinking; set `showThinking` in `config.json`, or press `Ctrl+O`.
 - The settings `maxDepth` and `animations`, and the variables `GAMBIT_MAX_DELEGATION_DEPTH`, `GAMBIT_MAX_AGENT_STEPS` (use `--max-steps`), `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `SKILL_CATALOG_CHAR_BUDGET`, `OPENROUTER_REFERRER` and `OPENROUTER_TITLE`.
 

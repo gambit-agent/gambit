@@ -31,6 +31,10 @@ pub struct Hook {
 
 fn is_tool_event(event: str) -> bool { event == "PreToolUse" || event == "PostToolUse" || event == "PostToolUseFailure" }
 
+fn limit_of(event: str) -> u64 {
+    if event == "SessionStart" || event == "UserPromptSubmit" || event == "Notification" { SHORT_LIMIT_NS } else { DEFAULT_LIMIT_NS }
+}
+
 /// Words and lists of them are names; anything else is a regular expression.
 fn is_name_list(matcher: str) -> bool {
     for i in 0..matcher.len() {
@@ -95,8 +99,7 @@ fn read_hook(value: std.json.Value, event: str, matcher: str, source: str) -> Re
         }
         args = .Some(texts)
     }
-    let is_short = event == "SessionStart" || event == "UserPromptSubmit" || event == "Notification"
-    let limit = if is_short { SHORT_LIMIT_NS } else { DEFAULT_LIMIT_NS }
+    let limit = limit_of(event)
     if field(value, "timeout") is .Some(given) {
         let seconds = given.as_f64() ?? 0.0
         if seconds <= 0.0 || seconds > 1_000_000.0 {
@@ -203,7 +206,11 @@ pub fn parse(text: str, source: str, mut problems: Vec<str>) -> Vec<Hook> {
 @derive(std.Eq, std.Show)
 pub struct Hooks {
     pub list: Vec<Hook> = [],
+    /// They hear of the same events. Some only have tools or commands.
+    pub plugins: Vec<gambit.plugins.Plugin> = [],
     pub problems: Vec<str> = [],
+    /// What is wrong with plugins that cannot be used.
+    pub plugin_problems: Vec<str> = [],
     /// Folder of the project.
     pub root: str = "",
     pub bash: str = "bash",
@@ -241,10 +248,13 @@ pub fn load(data_dir: str, root: str, bash: str, trusted: bool) -> Hooks needs {
     for name in ["GAMBIT_PROJECT_DIR", "CLAUDE_PROJECT_DIR"] {
         hooks.env.push("${name}=${root}")
     }
+    load_plugins(mut hooks, trusted)
     hooks
 }
 
-pub fn Hooks.has(hooks: Hooks, event: str) -> bool { hooks.list.any { hook => hook.event == event } }
+pub fn Hooks.has(hooks: Hooks, event: str) -> bool {
+    hooks.list.any({ hook => hook.event == event }) || hooks.plugins.any({ plugin => plugin.listeners.any({ listener => listener.event == event }) })
+}
 
 /// Answers `/hooks`.
 pub fn Hooks.describe(hooks: Hooks) -> str {
@@ -271,6 +281,13 @@ pub fn Hooks.describe(hooks: Hooks) -> str {
             let args: Vec<str> = hook.args ?? []
             let shown = if args.is_empty() { hook.command.clone() } else { "${hook.command} ${std.text.join(args, " ")}" }
             lines.push("- ${shown}${if limits.is_empty() { "" } else { " (${std.text.join(limits, ", ")})" }} | ${hook.source}")
+        }
+        for plugin in hooks.plugins {
+            for listener in plugin.listeners {
+                if listener.event == event {
+                    lines.push("- the plugin ${plugin.name}${if listener.matcher.is_empty() { "" } else { " (for ${listener.matcher})" }} | ${plugin.file}")
+                }
+            }
         }
         lines.push("")
     }

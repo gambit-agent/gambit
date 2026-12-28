@@ -16,7 +16,7 @@ Gambit reads and edits your code, runs commands, and hands work to other agents,
 - **Undo that includes files.** `Esc Esc` takes back your last message and what Gambit changed because of it.
 - **Reviews that check themselves.** In `/review`, fresh agents look for problems, and others try to refute what they found.
 - **Costs in view.** See what every conversation, agent and model has cost, and set a limit.
-- **Yours to shape.** Agents, commands and skills are Markdown files. Hooks, permission rules and MCP servers are JSON.
+- **Yours to shape.** Agents, commands and skills are Markdown files. Plugins are Lua, and hooks, rules and MCP servers are JSON.
 - **Not only a terminal UI.** Use it in scripts with `gambit -p`, in editors over ACP, or on pull requests in GitHub Actions.
 
 ## Install
@@ -82,6 +82,7 @@ Rules allow, ask about or forbid single commands, files, sites and tools in ever
 | [Reviewing changes](docs/review.md) | `/review`, and what its findings mean |
 | [Agent Skills](docs/skills.md) | Instructions the model loads when it needs them |
 | [Hooks](docs/hooks.md) | Your own commands before and after what Gambit does |
+| [Plugins](docs/plugins.md) | Tools, commands and reactions of your own, in Lua |
 | [MCP](docs/mcp.md) | Connecting servers with more tools |
 | [Scripts and CI](docs/headless.md) | `gambit -p` and its options |
 | [Reviewing pull requests](docs/pull-request-reviews.md) | The GitHub Actions workflow |
@@ -92,7 +93,7 @@ You can also ask Gambit. It knows its own manual: "how do I stop you from pushin
 
 ## Good to know
 
-- Version 0.27 is a rewrite of the TypeScript version. Conversations, settings, rules and memories in `~/.gambit` go on working. JavaScript plugins do not, and workflow scripts are Lua now. The [changelog](CHANGELOG.md) lists everything.
+- Version 0.27 is a rewrite of the TypeScript version. Conversations, settings, rules and memories in `~/.gambit` go on working. Plugins and workflow scripts in JavaScript do not: both are Lua now. The [changelog](CHANGELOG.md) lists everything.
 - Blood is a young language, and nobody has audited its encryption code, which protects your API keys on their way to the provider.
 - Images are drawn in coloured blocks for now.
 

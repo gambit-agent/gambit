@@ -8,6 +8,7 @@ model-selection.json       chosen model
 permission-rules.json      permission rules
 trusted-folders.json       trusted repositories
 hooks.json                 hooks for all projects
+plugins/                   plugins for all projects, Lua files
 mcp-servers.json           MCP servers
 agents/<name>.md           own agents
 commands/**/*.md           slash commands
@@ -39,6 +40,7 @@ system.prompt.md                  adds to the built-in instructions
 .gambit/skills/<name>/SKILL.md    skills
 .agents/skills/<name>/SKILL.md    skills, shared with other agents
 .gambit/hooks.json                hooks, only in a trusted repository
+.gambit/plugins/                  plugins, only in a trusted repository
 .gambit/permissions.json          permission rules
 ```
 

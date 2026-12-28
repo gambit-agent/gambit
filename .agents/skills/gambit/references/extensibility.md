@@ -2,6 +2,32 @@
 
 The skill `gambit-config` has the file formats and all paths.
 
+## Plugins
+
+One Lua file in `~/.gambit/plugins/`, or in `.gambit/plugins/` of a trusted project. `/plugins` lists them. Changes apply after a restart.
+
+```lua
+plugin.on("PreToolUse", "Bash", function(event)
+  if event.tool_input.command:find("git push", 1, true) then return { block = "Leave pushing to the user." } end
+end)
+
+plugin.tool {
+  name = "count_lines", description = "Count the lines of a file.",
+  parameters = { path = "The file", limit = { type = "integer", optional = true } },
+  run = function(args) return #lines(call("read", { path = args.path })) end,
+}
+
+plugin.command {
+  name = "standup", description = "Sum up what I did",
+  run = function(argument) return "Sum this up:\n" .. run("git log --since=yesterday --oneline") end,
+}
+```
+
+- Events and matchers are those of hooks. A function returns nothing, a text (a note for the model), or a table with `block`, `ask`, `allow`, `args`, `context`, `warn` or `finish`. If it fails, the user is warned and Gambit goes on.
+- Tools are called `plugin__<file>__<name>` in rules and in `tools` of agents. They use `call` and `call_all`, whose calls go through rules, hooks and the mode.
+- `run("command")` returns output, exit code and errors. It works in events and commands, not in tools, and is not checked by rules.
+- Lua 5.1 without files, network, clock and `require`. Variables do not last between calls.
+
 ## Skills
 
 A skill is a folder with a `SKILL.md`: instructions the model loads when a task needs them. Gambit looks in this order, and the first with a name wins:

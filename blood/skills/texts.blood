@@ -28,7 +28,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 | Start | `gambit` (terminal UI), `gambit -p "<prompt>"`, `gambit acp`, `gambit install`, `gambit update`, `gambit --version` |
 | User data | `~/.gambit`, or the folder in `GAMBIT_DATA_HOME` |
 | Settings | `~/.gambit/config.json`; there is none per project |
-| Project files | `.gambit/` (agents, commands, prompts, skills, `hooks.json`, `permissions.json`), `.agents/skills/`, `.claude/agents/`, `AGENTS.md`, `system.prompt.md` |
+| Project files | `.gambit/` (agents, commands, prompts, skills, `plugins/`, `hooks.json`, `permissions.json`), `.agents/skills/`, `.claude/agents/`, `AGENTS.md`, `system.prompt.md` |
 | Permission modes | Normal, Plan, Auto-accept, Accept-edits |
 | Mode at the start | Auto-accept in a trusted folder, otherwise Normal |
 | Built-in agents | `default`, `explorer`, `reviewer`, `worker` |
@@ -42,13 +42,13 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 | `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, undo, costs, context |
 | `references/tools-and-agents.md` | Tools, scripts, background work, agents, `@agent`, teams, workflows, loops, `/swarm`, `/review`, worktrees |
 | `references/permissions-and-hooks.md` | Permission modes, rules, trusted folders, hooks |
-| `references/extensibility.md` | Skills, own commands, templates, memory, MCP servers, project docs |
+| `references/extensibility.md` | Plugins, skills, own commands, templates, memory, MCP servers, project docs |
 | `references/acp.md` | Gambit inside editors |
 
 ## Often asked wrongly
 
 - Commands start with `/`. There is no `:` command.
-- These do not exist in this version: workflows in JavaScript (they are in Lua now), and JavaScript plugins. Say so instead of describing them.
+- These do not exist in this version: workflows in JavaScript (they are in Lua now), and plugins in JavaScript (those are in Lua now, too). Say so instead of describing them.
 - Rules are checked before the mode: `deny`, then `ask`, then `allow`. An `allow` rule never widens Plan mode. Rules are guard rails, not a sandbox.
 - Hooks and `allow` rules of a repository count only in a trusted folder. `gambit -p --trust` trusts it for one run.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. Accept-edits is chosen with `/mode acceptEdits` or `--permission-mode acceptEdits`.
@@ -145,7 +145,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The run waits for background agents and goes on with their results.
 - `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose`, `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`.
 - The exit code is 0 when it worked, otherwise not 0.
-- `/agents`, `/compact`, `/context`, `/cost`, `/goal`, `/hooks`, `/mcp`, `/memory`, `/permissions`, `/review`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
+- `/agents`, `/compact`, `/context`, `/cost`, `/goal`, `/hooks`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/review`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 
 ## Installing and updating
 
@@ -195,7 +195,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
-| `/agents`, `/hooks`, `/mcp` | Show what is set up. They change nothing |
+| `/agents`, `/hooks`, `/plugins`, `/mcp` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
 
@@ -252,6 +252,32 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
     ("gambit/references/extensibility.md", r#"# Skills, commands, memory, MCP and project docs
 
 The skill `gambit-config` has the file formats and all paths.
+
+## Plugins
+
+One Lua file in `~/.gambit/plugins/`, or in `.gambit/plugins/` of a trusted project. `/plugins` lists them. Changes apply after a restart.
+
+```lua
+plugin.on("PreToolUse", "Bash", function(event)
+  if event.tool_input.command:find("git push", 1, true) then return { block = "Leave pushing to the user." } end
+end)
+
+plugin.tool {
+  name = "count_lines", description = "Count the lines of a file.",
+  parameters = { path = "The file", limit = { type = "integer", optional = true } },
+  run = function(args) return #lines(call("read", { path = args.path })) end,
+}
+
+plugin.command {
+  name = "standup", description = "Sum up what I did",
+  run = function(argument) return "Sum this up:\n" .. run("git log --since=yesterday --oneline") end,
+}
+```
+
+- Events and matchers are those of hooks. A function returns nothing, a text (a note for the model), or a table with `block`, `ask`, `allow`, `args`, `context`, `warn` or `finish`. If it fails, the user is warned and Gambit goes on.
+- Tools are called `plugin__<file>__<name>` in rules and in `tools` of agents. They use `call` and `call_all`, whose calls go through rules, hooks and the mode.
+- `run("command")` returns output, exit code and errors. It works in events and commands, not in tools, and is not checked by rules.
+- Lua 5.1 without files, network, clock and `require`. Variables do not last between calls.
 
 ## Skills
 
@@ -322,7 +348,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 - `deny` always wins, also in Auto-accept.
 - `ask` asks in every mode; where nobody can answer, that is a no.
 - `allow` skips the question, but never widens Plan mode.
-- Changes to `.gambit/permissions.json` and `.gambit/hooks.json` are always asked about.
+- Changes to `.gambit/permissions.json`, `.gambit/hooks.json` and `.gambit/plugins/` are always asked about.
 
 | Rule | Covers |
 |---|---|
@@ -341,7 +367,7 @@ Rules are guard rails, not a sandbox: `Read(.env)` does not stop a script that r
 
 Opening a repository for the first time asks. `Y` trusts it and remembers that, `N` or `Esc` goes on without, `Ctrl+C` leaves. The answer covers the whole repository.
 
-Without trust, Gambit starts in Normal mode and ignores the project's hooks and `allow` rules. `deny` and `ask` rules still count. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
+Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules. `deny` and `ask` rules still count. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
 
 ## Hooks
 
@@ -509,6 +535,7 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 | Permission rules | `~/.gambit/permission-rules.json`, `.gambit/permissions.json` | With the next call | `/permissions allow\|ask\|deny <rule> [everywhere]`, `/permissions remove <rule>` |
 | Trusted folders | `~/.gambit/trusted-folders.json` | After a restart | The question when a folder is opened |
 | Hooks | `~/.gambit/hooks.json`, `.gambit/hooks.json` | After a restart | `/hooks` shows them |
+| Plugins | `~/.gambit/plugins/*.lua`, `.gambit/plugins/*.lua` | After a restart | `/plugins` shows them |
 | MCP servers | `~/.gambit/mcp-servers.json` | With the next message | The tools `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server` |
 | Own agents | `.gambit/agents/`, `~/.gambit/agents/` | With the next use | `/agents` shows them |
 | Slash commands, templates | `.gambit/commands/`, `.gambit/prompts/`, and the same in `~/.gambit/` | With the next use | |
@@ -726,6 +753,7 @@ model-selection.json       chosen model
 permission-rules.json      permission rules
 trusted-folders.json       trusted repositories
 hooks.json                 hooks for all projects
+plugins/                   plugins for all projects, Lua files
 mcp-servers.json           MCP servers
 agents/<name>.md           own agents
 commands/**/*.md           slash commands
@@ -757,6 +785,7 @@ system.prompt.md                  adds to the built-in instructions
 .gambit/skills/<name>/SKILL.md    skills
 .agents/skills/<name>/SKILL.md    skills, shared with other agents
 .gambit/hooks.json                hooks, only in a trusted repository
+.gambit/plugins/                  plugins, only in a trusted repository
 .gambit/permissions.json          permission rules
 ```
 

@@ -1,0 +1,68 @@
+/// The Lua that runs before a plugin and gives it `plugin` and `run`.
+namespace gambit.plugins
+
+/// What `run` asks for. No tool has such a name.
+pub const RUN: str = "__run"
+
+const PRELUDE: str = """
+local listeners, tools, commands = {}, {}, {}
+
+local function check(ok, message)
+  if not ok then error(message, 3) end
+end
+
+plugin = {}
+
+function plugin.on(event, matcher, action)
+  if action == nil then matcher, action = "", matcher end
+  check(type(event) == "string" and type(matcher) == "string" and type(action) == "function",
+    'plugin.on needs an event and a function, such as plugin.on("Stop", function(event) end)')
+  listeners[#listeners + 1] = { event = event, matcher = matcher, run = action }
+end
+
+local function add(list, what, given)
+  check(type(given) == "table" and type(given.name) == "string" and type(given.run) == "function",
+    "plugin." .. what .. " needs a table with name, description and run")
+  check(given.description == nil or type(given.description) == "string", "the description of " .. given.name .. " has to be a text")
+  check(list[given.name] == nil, "there are two of the name " .. given.name)
+  list[#list + 1] = given
+  list[given.name] = given
+end
+
+function plugin.tool(given)
+  add(tools, "tool", given)
+  check(given.parameters == nil or type(given.parameters) == "table", "the parameters of " .. given.name .. " have to be a table")
+end
+
+function plugin.command(given)
+  add(commands, "command", given)
+end
+
+function run(command)
+  if type(command) ~= "string" then error('run needs a command, such as run("git status")', 2) end
+  local reply = call_all({ { "__run", { command = command } } })[1]
+  if not reply.ok then error(reply.text, 2) end
+  local result = from_json(reply.text)
+  return result.text, result.code, result.error
+end
+
+function __about()
+  local out = { listeners = {}, tools = {}, commands = {} }
+  for i, one in ipairs(listeners) do out.listeners[i] = { event = one.event, matcher = one.matcher } end
+  for i, one in ipairs(tools) do out.tools[i] = { name = one.name, description = one.description, parameters = one.parameters } end
+  for i, one in ipairs(commands) do out.commands[i] = { name = one.name, description = one.description } end
+  return out
+end
+
+function __listen(number, event)
+  return { said = listeners[number].run(event) }
+end
+
+function __tool(name, arguments)
+  return tools[name].run(arguments)
+end
+
+function __command(name, argument)
+  return commands[name].run(argument)
+end
+"""

@@ -60,7 +60,8 @@ network.
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.compaction` | Summarizing older messages | |
 | `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
-| `gambit.hooks` | Commands from `hooks.json` that run at certain points, and what their answers mean | `regex` |
+| `gambit.hooks` | Commands from `hooks.json` and plugins that hear of certain events, and what their answers mean | `regex` |
+| `gambit.plugins` | Reading plugins, and calling their functions | `lua`, through `gambit.script` |
 | `gambit.teams` | Who is in a team, its tasks, and who gets what next | |
 | `gambit.loops` | Prompts that come again: times as people write them, and what each step changes | |
 | `gambit.review` | What a review looks at, what its agents are told, what becomes of their findings, and what changed in a repository since the last turn | the `git` program |

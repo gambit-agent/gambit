@@ -1,0 +1,39 @@
+/// Calling a function of a Lua file instead of running the file as a script. Plugins work like this.
+namespace gambit.script
+
+/// What a function came to.
+@derive(std.Eq, std.Show)
+pub struct Called {
+    pub value: std.json.Value,
+    pub printed: str,
+    pub calls: u64,
+}
+
+fn evaluate_function(sources: Vec<str>, entry: str, arguments: Vec<std.json.Value>) -> std.json.Value needs { lua.Host } fails { lua.Error } {
+    let vm = lua.Vm.new()?
+    for name in FUNCTIONS {
+        vm.register_fn(name)?
+    }
+    for source in sources {
+        let _ = vm.eval_with_host(std.bytes.of_str(source))?
+    }
+    to_json(vm.call_with_host(entry, arguments.map { one => from_json(one) })?)?
+}
+
+/// Runs `sources` one after the other in a fresh Lua and calls its global function `entry`. Fails
+/// with what went wrong. Nothing stays for the next call.
+pub fn call_function(sources: Vec<str>, entry: str, arguments: Vec<std.json.Value>) -> Result<Called, str> needs { Caller } {
+    let progress = std.sync.Mutex.new(Progress {})
+    let ended: Result<std.json.Value, lua.Error> = provide { Crew.Nobody } { provide { Functions(progress) } { try evaluate_function(sources, entry, arguments) } }
+    let done = std.sync.Mutex.into_inner(move progress)
+    match ended {
+        .Ok(value) => .Ok(Called { value, printed: done.printed.trim_end().clone(), calls: done.calls }),
+        .Err(error) => .Err(error.message.clone()),
+    }
+}
+
+/// What the model gets to read of a function's result.
+pub fn Called.outcome(called: Called) -> Outcome {
+    let last = if called.value.is_null() { "" } else if called.value.as_str() is .Some(text) { text.clone() } else { called.value.encode() }
+    outcome_of(true, last, called.printed, called.calls)
+}

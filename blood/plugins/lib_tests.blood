@@ -1,0 +1,49 @@
+namespace gambit.plugins
+
+priv fn problem_of(code: str) -> str {
+    match read("p", "p.lua", code) {
+        .Ok(_) => "",
+        .Err(why) => why.clone(),
+    }
+}
+
+test "a plugin says what it sets up, and its tools get a JSON Schema" {
+    let code = "plugin.on('PreToolUse', 'Bash', function(event) end)\nplugin.on('Stop', function() end)\nplugin.command { name = 'standup', description = 'Yesterday', run = function() return 'x' end }\nplugin.tool { name = 'find', description = 'Find issues', parameters = { text = 'Words', limit = { type = 'integer', optional = true } }, run = function() end }"
+    let .Ok(plugin) = read("jira", "/p/jira.lua", code) else { assert false; return }
+    assert plugin.listeners == [Listener { event: "PreToolUse", matcher: "Bash" }, Listener { event: "Stop" }]
+    assert plugin.commands == [Command { name: "standup", description: "Yesterday" }]
+    assert plugin.tools[0].parameters == "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\",\"description\":\"Words\"}},\"required\":[\"text\"]}"
+    assert find_tool([plugin.clone()], "plugin__jira__find").is_some() && find_tool([plugin.clone()], "plugin__jira__nope").is_none()
+    assert find_command([plugin.clone()], "/standup").is_some()
+}
+
+test "a schema of its own is kept, without a list that Lua made an object" {
+    let .Ok(plugin) = read("p", "p.lua", "plugin.tool { name = 'a', description = 'b', parameters = { type = 'object', properties = { x = { type = 'number' } }, required = {} }, run = function() end }") else { assert false; return }
+    assert plugin.tools[0].parameters.contains("\"x\":{\"type\":\"number\"}") && !plugin.tools[0].parameters.contains("required")
+}
+
+test "what is wrong with a plugin is said when it is read" {
+    let cases: Vec<(str, str)> = [
+        ("local x = ", "expected"), ("return 1", "sets up nothing"), ("plugin.on('Stop')", "needs an event and a function"),
+        ("plugin.tool { name = 'a', run = function() end }", "needs a description"), ("plugin.tool { name = 'a b', description = 'c', run = function() end }", "letters, digits"),
+        ("plugin.command { name = '/a', run = function() end }", "without a slash"), ("run('rm -rf /')", "inside of a function"),
+        ("local c = { name = 'a', run = function() end } plugin.command(c) plugin.command(c)", "two of the name a"),
+        ("plugin.tool { name = 'a', description = 'b', parameters = { x = 1 }, run = function() end }", "the parameter x needs"),
+    ]
+    for (code, wanted) in cases {
+        assert problem_of(code).contains(wanted)
+    }
+    assert read("a b", "a b.lua", "").is_err()
+}
+
+test "folders are read in order, and the first of a name counts" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/u/guard.lua", "plugin.on('Stop', function() return 'mine' end)")?
+        gambit.files.save("/u/notes.txt", "x")?
+        gambit.files.save("/w/guard.lua", "plugin.on('Stop', function() end)")?
+        gambit.files.save("/w/bad.lua", "oops(")?
+        let problems: Vec<str> = []
+        let plugins = load(["/u", "/w", "/missing"], mut problems)
+        assert plugins.len() == 1 && plugins[0].file.starts_with("/u") && problems.len() == 2
+    }
+}

@@ -24,7 +24,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 - `deny` always wins, also in Auto-accept.
 - `ask` asks in every mode; where nobody can answer, that is a no.
 - `allow` skips the question, but never widens Plan mode.
-- Changes to `.gambit/permissions.json` and `.gambit/hooks.json` are always asked about.
+- Changes to `.gambit/permissions.json`, `.gambit/hooks.json` and `.gambit/plugins/` are always asked about.
 
 | Rule | Covers |
 |---|---|
@@ -43,7 +43,7 @@ Rules are guard rails, not a sandbox: `Read(.env)` does not stop a script that r
 
 Opening a repository for the first time asks. `Y` trusts it and remembers that, `N` or `Esc` goes on without, `Ctrl+C` leaves. The answer covers the whole repository.
 
-Without trust, Gambit starts in Normal mode and ignores the project's hooks and `allow` rules. `deny` and `ask` rules still count. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
+Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules. `deny` and `ask` rules still count. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
 
 ## Hooks
 
