@@ -1,7 +1,8 @@
 # Agent Client Protocol (ACP)
 
-Gambit can run as an ACP v1 external agent for editors and other ACP clients. The
-server uses newline-delimited JSON-RPC over standard input and output.
+Gambit can work inside editors and other clients of the
+[Agent Client Protocol](https://agentclientprotocol.com/), version 1. It speaks JSON-RPC over standard
+input and output, one message per line. The server is `blood/acp/`.
 
 ## Start the server
 
@@ -9,18 +10,15 @@ server uses newline-delimited JSON-RPC over standard input and output.
 gambit acp
 ```
 
-The client supplies the absolute workspace directory when it creates, lists or
-resumes a session; the first workspace a process receives binds it. Configure
-provider credentials with Gambit's `/connect` flow before starting the ACP
-process. Model selection itself is available inside ACP clients.
+Connect a provider first with `/connect` in Gambit's terminal UI, or set its key in the environment.
+The editor names the folder when it opens a session. One process can serve several folders and several
+sessions at the same time, with one prompt at a time in each session.
 
 ## Configure Zed
 
 Open Agent Settings with `agent: open settings`, go to **External Agents**, choose
 **Add Agent**, then **Add Custom Agent**. See Zed's
-[External Agents documentation](https://zed.dev/docs/ai/external-agents) for the
-client workflow. The equivalent `settings.json` entry for an installed Gambit
-binary is:
+[External Agents documentation](https://zed.dev/docs/ai/external-agents). The same in `settings.json`:
 
 ```json
 {
@@ -35,94 +33,55 @@ binary is:
 }
 ```
 
-If Zed cannot resolve Gambit from `PATH`, use the absolute path to `gambit` or
-`gambit.exe`. For development from this repository, point `command` at Bun and use
-the absolute source entry point:
+If Zed does not find Gambit on the `PATH`, use the absolute path to `gambit` or `gambit.exe`. While
+working on Gambit, build it with `blood build gambit.app.main -o out/gambit.exe` and name that file.
 
-```json
-{
-  "agent_servers": {
-    "gambit-dev": {
-      "type": "custom",
-      "command": "C:\\path\\to\\bun.exe",
-      "args": ["run", "C:\\path\\to\\gambit\\src\\gambit.tsx", "acp"],
-      "env": {}
-    }
-  }
-}
-```
+Start the agent again and open a new thread after changing the server. In Zed, `dev: open acp logs`
+shows the messages.
 
-Restart the external-agent process and open a new Gambit thread after changing the
-server or its advertised capabilities. In Zed, `dev: open acp logs` shows the ACP
-messages exchanged with Gambit.
+## Settings of a session
 
-## Models and session configuration
+- **Model** (`model`): the models of all connected providers. Known ones are there at once, the current
+  lists follow when the providers have answered. The choice is kept for later sessions.
+- **Permission mode** (`permission-mode`): Normal, Accept edits, Auto-accept or Plan.
+- **Reasoning effort** (`reasoning-effort`): Default, or a level the model knows.
 
-Gambit exposes three ACP session configuration options:
+`/model` shows the model, and `/model <model-id>` changes it, without asking the language model.
 
-- **Model** (`id: model`, `category: model`) — loaded from the same fallback and
-  live provider catalogs as the TUI. The selected model is persisted in the user
-  data directory's `model-selection.json` (`~/.gambit`, or `GAMBIT_DATA_HOME`).
-- **Permission mode** (`id: permission-mode`, `category: mode`) — Normal,
-  Auto-accept, or Plan.
-- **Reasoning effort** (`id: reasoning-effort`, `category: thought_level`) — Default
-  or a supported Gambit reasoning level.
-
-Project plugins load only in folders you have trusted in the interactive Gambit.
-
-The model catalog is returned immediately with known models, then refreshed after
-live provider discovery. `/model` reports the current model, and
-`/model <model-id>` changes it without sending the command to the language model.
+Hooks of a project run only in folders you have trusted in the terminal UI.
 
 ## Slash commands
 
-On new and resumed sessions Gambit publishes an ACP
-`available_commands_update`. It includes the canonical built-in catalog plus
-project commands from `.gambit/commands` and user commands from `~/.gambit/commands`
-(or `GAMBIT_DATA_HOME/commands`).
+Gambit tells the editor which commands there are when a session is opened or resumed. Commands from
+`.gambit/commands` and `~/.gambit/commands` are among them.
 
-| Commands | ACP behavior |
+| Commands | In an editor |
 | --- | --- |
-| `/help` | Lists the commands advertised for the current workspace. |
-| `/model [model-id]` | Shows or changes the active model. |
-| `/clear`, `/reset` | Clears Gambit's context while retaining the ACP session identity. |
-| `/goal`, `/swarm`, `/workflow`, `/team`, `/skill` | Use the shared command path in `src/app/turn-input.ts`; commands that produce prompts continue through the normal model turn. |
-| `/compact`, `/tree`, `/agents`, `/hooks`, `/permissions`, `/memory`, `/context`, `/cost`, `/redo` | Use the shared command path and return text only. |
-| Project/user custom commands | Expand and execute through the same command and hook machinery as headless mode. |
-| `/loop` | Says that loops need the TUI. Nothing would start their turns here. |
-| `/connect`, `/resume`, `/themes`, `/mcp`, `/fork` | Are advertised for catalog parity and return ACP-specific guidance because their interactive UI or session ownership belongs to Gambit TUI or the client. |
-| `/diff`, `/sidebar` | Are advertised for catalog parity but are interactive-TUI only; with no project/user command of the same name they fall through to the shared command path, which answers with the unknown-command message. |
+| `/help` | Lists the commands. |
+| `/model [model-id]` | Shows or changes the model. |
+| `/clear` | Forgets the conversation so far. The session stays the same. |
+| `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp` | Answer with text. |
+| `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and your own commands | Start a turn. |
+| `/connect`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar` | Are not offered. Typed anyway, they say what to use instead. |
 
-## Supported protocol surface
+## What the editor gets
 
-- ACP initialization and protocol-version negotiation.
-- Session create, list, resume, and close.
-- Prompt turns and cancellation.
-- Text, text resources, resource links, and image content blocks.
-- Streaming assistant message and tool-call lifecycle updates.
-- Client-side permission requests for permission-gated Gambit tools.
-- Session configuration and configuration-update notifications.
-- Slash-command discovery.
-- Stdio transport using newline-delimited JSON-RPC.
+- Text and thinking while they are written.
+- Tool calls with their kind, files and output; edits and new files as diffs.
+- The todo list as a plan.
+- How full the model's window is, and what the conversation has cost.
+- Questions for permission, also for calls of background agents: allow once, always allow, or reject.
+- A question at the spending limit: raise it, lift it or stop.
 
-## Current limitations
+A prompt may hold text, links to files, text files and images.
 
-Gambit implements the ACP baseline needed for external-agent use, but does not yet
-implement every optional ACP feature:
+## Limits
 
-- One ACP process binds to the first workspace it receives. Start another process
-  for a different workspace.
-- Additional workspace directories and client-supplied MCP servers are rejected.
-  MCP servers already configured in Gambit remain available.
-- Audio blocks and binary embedded resources are not supported.
-- ACP authentication methods, client filesystem delegation, client terminals,
-  agent-plan updates, and native ACP session modes are not advertised.
-- The only transport is stdio; HTTP and WebSocket transports are not exposed by
-  the CLI.
-- Slash-command changes are discovered when a session is created or resumed. Open
-  a new thread or resume the session after adding command files.
-- A background agent that finishes after the turn has ended is reported at the
-  start of the next one, because a client has to start each turn.
-
-These omissions are optional protocol surfaces; clients must rely on the
-capabilities Gambit returns during initialization and session setup.
+- MCP servers of the editor are not connected, and Gambit says so once. Servers set up in Gambit work.
+- Additional folders, audio and binary files are refused.
+- The model cannot ask questions with choices; it asks in its answer instead.
+- Gambit reads and writes files and runs commands itself, not through the editor.
+- New command files are offered after a session is opened or resumed again.
+- A background agent that finishes after the turn is reported at the start of the next one, because
+  only the editor can start a turn.
+- The only transport is standard input and output.

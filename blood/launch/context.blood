@@ -1,0 +1,327 @@
+/// `/context`: what fills the model's window.
+namespace gambit.launch
+
+const MAX_ITEMS: u64 = 6
+const MAX_NAME: u64 = 70
+/// Smaller than this, there is nothing worth advising about.
+const NOTEWORTHY: u64 = 4_000
+/// Assumed for a model whose window is not known.
+const USUAL_WINDOW: u64 = 128_000
+
+/// The parts of a request, in their order.
+@derive(std.Eq, std.Show, Copy)
+pub enum Part {
+    Instructions,
+    Docs,
+    Memory,
+    Tools,
+    Servers,
+    Summary,
+    Messages,
+    Files,
+    Images,
+    Replies,
+    /// Thinking that goes back to the model in its own words.
+    Reasoning,
+    Results,
+}
+
+pub fn Part.name(part: Part) -> str {
+    match part {
+        .Instructions => "Instructions",
+        .Docs => "Project docs",
+        .Memory => "Memory",
+        .Tools => "Tools",
+        .Servers => "MCP tools",
+        .Summary => "Summary of earlier messages",
+        .Messages => "Messages",
+        .Files => "Attached files",
+        .Images => "Images",
+        .Replies => "Replies",
+        .Reasoning => "Reasoning kept",
+        .Results => "Tool results",
+    }
+}
+
+/// Something with the tokens it takes.
+@derive(std.Eq, std.Show)
+pub struct Sized {
+    pub name: str,
+    pub tokens: u64,
+}
+
+/// What a request would be made of. Sizes are estimates.
+@derive(std.Eq, std.Show)
+pub struct Breakdown {
+    /// Only those that take something.
+    pub parts: Vec<(Part, u64)>,
+    pub used: u64,
+    pub window: u64,
+    /// Older messages are summarized from here on.
+    pub compact_at: u64,
+    /// The largest of each, first the largest.
+    pub tools: Vec<Sized> = [],
+    pub results: Vec<Sized> = [],
+    pub items: Vec<Sized> = [],
+    /// Tools that are only named in a request, and what they would take.
+    pub waiting: u64 = 0,
+    pub waiting_tokens: u64 = 0,
+    /// Size of the last request and its reply, as the provider counted it. 0 when there was none.
+    pub measured: u64 = 0,
+    /// MCP servers that have not been asked for their tools yet.
+    pub unasked: Vec<str> = [],
+}
+
+fn tokens_in(letters: u64) -> u64 { (letters + 3) / 4 }
+
+/// What results of a tool are called together.
+fn result_kind(tool: str) -> str {
+    match gambit.tools.canonical_id(tool) {
+        "read" => "File reads",
+        "grep" | "glob" => "Searches",
+        "bash" => "Commands",
+        "edit" | "write" | "patchFile" => "Edits",
+        "webFetch" | "webSearch" => "Web",
+        "spawnAgent" | "runAgents" | "workflow" | "readTaskOutput" | "waitForTasks" => "Agents",
+        "activateSkill" => "Skills",
+        "runScript" => "Scripts",
+        "findTools" => "Loaded tools",
+        id => if id.starts_with("mcp__") || id.contains("-mcp-") { "MCP tools" } else { "Other tools" },
+    }
+}
+
+/// A call in a few words: the tool, and what it was about.
+pub fn call_name(call: gambit.providers.ToolCall) -> str {
+    let arguments = std.json.Value.parse(call.function.arguments) ?? std.json.Value.Null
+    for key in ["path", "command", "pattern", "url", "query", "name", "description", "prompt"] {
+        if arguments.get_view(key) is .Some(value) && value.to_owned().as_str() is .Some(text) {
+            return "${call.function.name}: ${text}"
+        }
+    }
+    call.function.name.clone()
+}
+
+/// Sizes being added up by name.
+fn add_size(mut sizes: Vec<Sized>, name: str, tokens: u64) {
+    match sizes.find_index({ one => one.name == name }) {
+        .Some(at) => sizes[at].tokens += tokens,
+        .None => sizes.push(Sized { name: name.clone(), tokens }),
+    }
+}
+
+fn note(mut items: Vec<Sized>, name: str, tokens: u64) {
+    if tokens > 0 {
+        items.push(Sized { name: gambit.files.shorten(gambit.files.one_line(name), MAX_NAME), tokens })
+    }
+}
+
+fn largest(move sizes: Vec<Sized>) -> Vec<Sized> {
+    sizes.sort_by { a, b => b.tokens.cmp(a.tokens) }
+    sizes
+}
+
+/// Adds what the messages take for this model.
+fn measure_messages(messages: Vec<gambit.providers.Message>, model: str, mut parts: Vec<(Part, u64)>, mut results: Vec<Sized>, mut items: Vec<Sized>) {
+    let (summary, asked, files, replies, output): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let (images, thought): (u64, u64) = (0, 0)
+    // Calls whose results come next.
+    let calls: Vec<gambit.providers.ToolCall> = []
+    for message in messages {
+        let text = message.content ?? ""
+        let size = tokens_in(text.len())
+        if message.role == "tool" {
+            let of = calls.find_index { call => message.tool_call_id == .Some(call.id.clone()) }
+            let (kind, name, more): (str, str, u64) = match of {
+                .Some(at) => (result_kind(calls[at].function.name), call_name(calls[at]), tokens_in(calls[at].function.arguments.len())),
+                .None => ("Other tools", "tool", 0),
+            }
+            output += size + more
+            add_size(mut results, kind, size + more)
+            note(mut items, name, size + more)
+        } else if message.role == "assistant" {
+            replies += size
+            thought += gambit.providers.kept_thinking(message, model)
+            note(mut items, "Reply: ${text}", size)
+            if !message.tool_calls.is_empty() {
+                calls = message.tool_calls.clone()
+            }
+        } else if gambit.compaction.is_summary(message) {
+            summary += size
+        } else {
+            let sent = gambit.mentions.split_attached(text)
+            let attached = if sent.files.is_empty() { 0 } else { size - std.num.min(size, tokens_in(sent.content.len())) }
+            files += attached
+            asked += size - attached
+            note(mut items, "Attached: ${std.text.join(sent.files, ", ")}", attached)
+            let words = sent.content[0..sent.content.find("\n\n<turn_context>") ?? sent.content.len()].clone()
+            let who = if words.starts_with("[Gambit status notice") { "Report" } else if words.trim_start().starts_with("<skill_content") { "Skill" } else { "You" }
+            note(mut items, "${who}: ${words}", size - attached)
+            let pictures = message.pictures.len() * gambit.compaction.IMAGE_TOKENS
+            images += pictures
+            note(mut items, "Images: ${std.text.join(message.pictures.map { picture => picture.name.clone() }, ", ")}", pictures)
+        }
+    }
+    parts.append_move([(Part.Summary, summary), (Part.Messages, asked), (Part.Files, files), (Part.Images, images), (Part.Replies, replies), (Part.Reasoning, tokens_in(thought)), (Part.Results, output)])
+}
+
+/// The size of the last request of a conversation and its reply, or 0.
+fn last_counted(ready: Ready, session: str) -> u64 needs { std.sys.Fs } {
+    let size: u64 = 0
+    for entry in (gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.clone() }).entries() {
+        if entry.source == "conversation" && entry.input > 0 {
+            size = entry.input + entry.output
+        }
+    }
+    size
+}
+
+/// The servers whose tools nobody knows yet, because no turn has needed them.
+fn unasked_servers(ready: Ready, hub: Option<gambit.mcp.Hub>) -> Vec<str> needs { std.sys.Fs } {
+    let servers = gambit.mcp.read_servers(ready.agent.mcp_file) catch { gambit.mcp.McpError { .. } => return [] }
+    let out: Vec<str> = []
+    for server in servers {
+        if server.is_enabled() && (if hub is .Some(known) { !known.is_begun(server.name) } else { true }) {
+            out.push(server.name.clone())
+        }
+    }
+    out
+}
+
+/// Takes a conversation apart. Without a hub, the tools of MCP servers are not known.
+pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit.mcp.Hub>, window: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let messages = gambit.session.to_messages(session.records() ?? [])
+    Breakdown {
+        measured: last_counted(ready, session.id), unasked: unasked_servers(ready, hub),
+        ..take_apart(ready, messages, gambit.agent.known_tools(ready.agent, hub), window)
+    }
+}
+
+/// The sizes of a request. `outside` are the tools of the web and of MCP servers.
+fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (direct, waiting) = gambit.agent.offered_tools(ready.agent, outside, true)
+    let (own, servers): (u64, u64) = (0, 0)
+    let tools: Vec<Sized> = []
+    for tool in direct {
+        let size = tokens_in(std.json.encode(tool).len())
+        if result_kind(tool.function.name) == "MCP tools" {
+            servers += size
+        } else {
+            own += size
+        }
+        tools.push(Sized { name: tool.function.name.clone(), tokens: size })
+    }
+    let briefing = ready.briefing.clone()
+    let (instructions, docs, memory) = briefing.sizes(ready.agent.model)
+    let parts: Vec<(Part, u64)> = [
+        (Part.Instructions, tokens_in(instructions)), (Part.Docs, tokens_in(docs)), (Part.Memory, tokens_in(memory)), (Part.Tools, own), (Part.Servers, servers),
+    ]
+    let (results, items): (Vec<Sized>, Vec<Sized>) = ([], [])
+    measure_messages(messages, ready.agent.model, mut parts, mut results, mut items)
+    parts = parts.filter { part => part.1 > 0 }
+    let used: u64 = 0
+    for (_, size) in parts {
+        used += size
+    }
+    let room = if window == 0 { USUAL_WINDOW } else { window }
+    Breakdown {
+        parts, used, window: room, compact_at: room * gambit.agent.FULL_AT / 100,
+        tools: largest(tools), results: largest(results), items: largest(items),
+        waiting: waiting.len(), waiting_tokens: tokens_in(std.json.encode(waiting).len()),
+    }
+}
+
+pub fn Breakdown.size_of(b: Breakdown, part: Part) -> u64 {
+    for (known, size) in b.parts {
+        if known == part {
+            return size
+        }
+    }
+    0
+}
+
+/// A share of the window, as in `12.5%`.
+pub fn share_text(tokens: u64, window: u64) -> str {
+    let share = tokens.to_f64() * 100.0 / std.num.max(window, 1).to_f64()
+    if tokens > 0 && share < 0.1 { "<0.1%" } else { "${std.text.fmt_f64_fixed(share, 1)}%" }
+}
+
+/// What would free the most room, if anything would.
+fn Breakdown.advice(b: Breakdown) -> Vec<str> {
+    let (docs, servers, results) = (b.size_of(.Docs), b.size_of(.Servers), b.size_of(.Results))
+    let fixed = b.size_of(.Instructions) + docs + b.size_of(.Memory) + b.size_of(.Tools) + servers
+    let conversation = b.used - fixed
+    let out: Vec<str> = []
+    if b.used >= b.compact_at * 8 / 10 && conversation > NOTEWORTHY {
+        out.push("Nearly full: older messages are summarized at ${gambit.usage.count_text(b.compact_at)}. `/compact <focus>` does it now and keeps what you name.")
+    }
+    if servers > NOTEWORTHY {
+        out.push("MCP tools take ${gambit.usage.count_text(servers)} of every request. `/mcp` lists the servers; ask Gambit to turn off the ones you do not need.")
+    }
+    if docs > NOTEWORTHY * 2 {
+        out.push("Project docs take ${gambit.usage.count_text(docs)} of every request. A shorter AGENTS.md saves that each time.")
+    }
+    if results > NOTEWORTHY && results > conversation / 2 && !b.results.is_empty() {
+        out.push("Most of the conversation is tool output, above all ${std.text.lower(b.results[0].name)}. `/compact` drops what is no longer needed.")
+    }
+    if !b.items.is_empty() && b.items[0].tokens > NOTEWORTHY * 2 && b.items[0].tokens > conversation / 3 {
+        out.push("One item alone takes ${gambit.usage.count_text(b.items[0].tokens)}: ${gambit.usage.cell(b.items[0].name)}.")
+    }
+    out
+}
+
+fn size_table(title: str, sizes: Vec<Sized>, most: u64) -> str {
+    let lines: Vec<str> = ["| ${title} | Tokens |", "|:--|--:|"]
+    let rest: u64 = 0
+    for i in 0..sizes.len() {
+        if i < most {
+            lines.push("| ${gambit.usage.cell(sizes[i].name)} | ${gambit.usage.count_text(sizes[i].tokens)} |")
+        } else {
+            rest += sizes[i].tokens
+        }
+    }
+    if sizes.len() > most {
+        lines.push("| ${sizes.len() - most} more | ${gambit.usage.count_text(rest)} |")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Everything besides the parts, as Markdown.
+pub fn Breakdown.details(b: Breakdown) -> str {
+    let out: Vec<str> = []
+    if !b.items.is_empty() {
+        out.push(size_table("Largest in the conversation", b.items, MAX_ITEMS))
+    }
+    if b.results.len() > 1 {
+        out.push(size_table("Tool results", b.results, MAX_ITEMS))
+    }
+    if !b.tools.is_empty() {
+        out.push(size_table("Largest tool definitions", b.tools, 5))
+    }
+    if b.waiting > 0 {
+        out.push("${b.waiting} more tools are loaded only when needed, which keeps ${gambit.usage.count_text(b.waiting_tokens)} tokens out of every request.")
+    }
+    let notes = "Sizes are estimates."
+    if b.measured > 0 {
+        notes.push(" The provider counted ${gambit.usage.count_text(b.measured)} tokens for the last request and its reply.")
+    }
+    if !b.unasked.is_empty() {
+        notes.push(" The tools of ${if b.unasked.len() == 1 { "the MCP server" } else { "the MCP servers" }} ${std.text.join(b.unasked, ", ")} are not included, because no message has needed them yet.")
+    }
+    out.push(notes)
+    let advice = b.advice()
+    if !advice.is_empty() {
+        out.push(std.text.join(advice.map { line => "- ${line}" }, "\n"))
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// All of it as Markdown, for a run without a user interface.
+pub fn Breakdown.report(b: Breakdown) -> str {
+    let free = b.window - std.num.min(b.used, b.window)
+    let lines: Vec<str> = ["**Context: ${gambit.usage.count_text(b.used)} of ${gambit.usage.count_text(b.window)} tokens (${share_text(b.used, b.window)})**", "", "| Part | Tokens | Share |", "|:--|--:|--:|"]
+    for (part, size) in b.parts {
+        lines.push("| ${part.name()} | ${gambit.usage.count_text(size)} | ${share_text(size, b.window)} |")
+    }
+    lines.push("| Free | ${gambit.usage.count_text(free)} | ${share_text(free, b.window)} |")
+    "${std.text.join(lines, "\n")}\n\n${b.details()}"
+}

@@ -1,0 +1,125 @@
+namespace gambit.accounts
+
+priv fn keys(variables: Vec<(str, str)>) -> Keys { Keys { data_dir: "/g", home: "/home/u", variables: variables.clone() } }
+
+test "a saved key comes before one of the environment, and the rest of the file stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.write_text("/g/config.json", "{\"theme\":\"nord\",\"providers\":{\"openrouter\":{\"apiKey\":\" saved \",\"baseURL\":null},\"odd\":{\"x\":1}}}")?
+        let mine = keys([("OPENROUTER_API_KEY", "outside"), ("ZAI_API_KEY", "z"), ("LMSTUDIO_BASE_URL", "http://box:1/v1/")])
+        assert (mine.credential(.OpenRouter) ?? Credential {}).apiKey == .Some("saved") && !mine.is_from_outside(.OpenRouter)
+        assert mine.is_connected(.ZAI) && mine.is_from_outside(.ZAI) && !mine.is_connected(.OpenAI) && !mine.is_connected(.ChatGPT)
+        assert access_with(.LMStudio, mine.credential(.LMStudio) ?? Credential {}).base_url == "http://box:1/v1"
+        assert mine.missing("a/b").is_none() && mine.missing("openai:gpt-4o") == .Some("OpenAI is not connected. Use /connect openai, or set OPENAI_API_KEY.")
+        assert mine.connect(.OpenAI, typed_credential(.OpenAI, " k ")) && mine.missing("openai:gpt-4o").is_none()
+        assert mine.connect(.LMStudio, typed_credential(.LMStudio, "")) && !mine.is_from_outside(.LMStudio)
+        assert mine.disconnect(.OpenRouter) && mine.is_from_outside(.OpenRouter)
+        let saved = std.json.Value.parse(std.sys.Fs.read_text("/g/config.json")?)?
+        assert saved == std.json.Value.parse("{\"theme\":\"nord\",\"providers\":{\"odd\":{\"x\":1},\"openai\":{\"apiKey\":\"k\",\"baseURL\":null},\"lmstudio\":{\"apiKey\":null,\"baseURL\":\"http://localhost:1234/v1\"}}}")?
+        // A file that is damaged is never replaced.
+        std.sys.write_text("/g/config.json", "{\"providers\":")?
+        assert !mine.connect(.OpenAI, typed_credential(.OpenAI, "k")) && std.sys.Fs.read_text("/g/config.json")? == "{\"providers\":"
+    }
+}
+
+/// A token that says `claims`.
+priv fn token(claims: str) -> str { "h.${std.enc.base64_str(std.bytes.of_str(claims), .UrlNoPad)}.s" }
+
+test "a token tells its account and its end" {
+    assert account_in(token("{\"chatgpt_account_id\":\"a\"}")) == .Some("a") && account_in(token("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"b\"}}")) == .Some("b")
+    assert account_in(token("{\"organizations\":[{\"id\":\"c\"}]}")) == .Some("c") && account_in("no token").is_none() && account_in(token("{}")).is_none()
+    let good = Credential { accessToken: .Some(token("{\"exp\":1000}")) }
+    assert is_good(good, 900_000) && !is_good(good, 950_000) && !is_good(Credential {}, 0)
+    assert !is_good(Credential { expiresAt: .Some(900_000), ..good.clone() }, 890_000) && is_good(Credential { accessToken: .Some("opaque"), expiresAt: .Some(900_000) }, 800_000)
+}
+
+/// Answers one request after the other. Answers with the requests it got.
+priv fn serve(listener: std.os.Fd, answers: Vec<(str, str)>) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    for (status, body) in answers {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return out }
+        let asked = std.bytes.Bytes.new()
+        // Everything sent here ends with a brace or a word, and arrives at once or right after.
+        loop {
+            let text = std.text.from_utf8_lossy(asked)
+            let end = text.find("\r\n\r\n") ?? 0
+            if end > 0 && text.len() > end + 4 {
+                break
+            }
+            if (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+                break
+            }
+        }
+        out.push(std.text.from_utf8_lossy(asked))
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    out
+}
+
+test "signing in waits for the user, and a login is renewed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let access = token("{\"chatgpt_account_id\":\"acc\"}")
+        let answers: Vec<(str, str)> = [
+            ("200 OK", "{\"device_auth_id\":\"d\",\"user_code\":\"AB-12\",\"interval\":\"2\"}"),
+            ("403 Forbidden", "{}"),
+            ("200 OK", "{\"authorization_code\":\"code/1\",\"code_verifier\":\"v\"}"),
+            ("200 OK", "{\"access_token\":\"${access}\",\"refresh_token\":\"r1\",\"expires_in\":100}"),
+            ("200 OK", "{\"access_token\":\"${access}\"}"),
+            ("400 Bad Request", "{\"error\":\"invalid_grant r1\"}"),
+        ]
+        let (sign_in, early, login, fresh, refused, asked) = scope {
+            let server = fork { serve(listener, answers) }
+            let sign_in = begin_at(issuer) ?? SignIn { page: "", code: "", id: "", ends_at: 0, issuer: issuer.clone() }
+            let early = try sign_in.poll()
+            let login: Option<Credential> = sign_in.poll() ?? .None
+            let fresh = renew(issuer, "r1") ?? Credential {}
+            let refused = try renew(issuer, "r1")
+            (sign_in, early, login ?? Credential {}, fresh, refused, std.tasks.Task.join_ok(move server))
+        }
+        assert sign_in.code == "AB-12" && sign_in.page == "${issuer}/codex/device" && sign_in.pause_ms == 5_000 && early == .Ok(.None)
+        assert login.accessToken == .Some(access) && login.refreshToken == .Some("r1") && login.accountId == .Some("acc") && is_good(login, wall_ms())
+        // Without a new one the old token stays.
+        assert fresh.refreshToken == .Some("r1")
+        // What the server says could hold a token.
+        assert refused.is_err() && !std.text.show(refused.err()).contains("r1")
+        assert asked[1].contains("\"device_auth_id\":\"d\"") && asked[3].contains("grant_type=authorization_code&code=code%2F1&") && asked[4].contains("refresh_token=r1")
+    }
+}
+
+test "the login of codex is read from its own file" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = gambit.paths.join(dir.path(), "auth.json")
+        let access = token("{\"exp\":99999999999}")
+        std.sys.write_text(path, "{\"mode\":\"x\",\"tokens\":{\"access_token\":\"${access}\",\"refresh_token\":\"r\",\"account_id\":\"acc\",\"id_token\":\"i\"}}")?
+        let mine = Keys { data_dir: dir.path().clone(), variables: [("CODEX_AUTH_FILE", path.clone())] }
+        assert mine.access(.Codex)? == gambit.providers.Access { base_url: "https://chatgpt.com/backend-api/codex", key: access, account: "acc" }
+        let (file, _) = read_codex(path)?
+        save_codex(path, file, Credential { accessToken: .Some("new"), refreshToken: .Some("r2"), accountId: .Some("acc") })
+        let saved = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert saved.get("mode")? == .Str("x") && saved.get("tokens")? == std.json.Value.parse("{\"id_token\":\"i\",\"access_token\":\"new\",\"refresh_token\":\"r2\",\"account_id\":\"acc\"}")? && saved.get("last_refresh")?.is_str()
+    }
+}
+
+test "windows and prices of direct models come from OpenRouter's list" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-catalog")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mine = Keys { data_dir: dir.path().clone(), variables: [("GAMBIT_LMSTUDIO_CONTEXT_LENGTH", "9000")] }
+        let price = gambit.providers.Price { input: 2.0, output: 3.0 }
+        mine.save_list(.OpenRouter, SavedList { at: wall_ms(), models: [gambit.providers.ModelInfo { id: "anthropic/claude-opus-4.5", name: "x", context_length: 777, prices: [price] }] })
+        for provider in [gambit.providers.Provider.Anthropic, .OpenAI, .ZAI] {
+            mine.save_list(provider, SavedList { at: wall_ms() })
+        }
+        assert mine.window("anthropic/claude-opus-4.5") == 777 && mine.window("anthropic:claude-opus-4-5-20251101") == 777 && mine.window("lmstudio:x") == 9_000 && mine.window("openai:gpt-4o-mini") == 128_000
+        let usage = gambit.providers.Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 }
+        assert mine.cost("anthropic:claude-opus-4-5", usage) == 7.0 && mine.cost("zai:glm-5", usage) == 0.0 && mine.cost("openai:unknown", usage) == 0.0
+        assert mine.cost("anthropic/claude-opus-4.5", gambit.providers.Usage { cost: 0.5, ..usage }) == 0.5
+        assert plain_name("openai/gpt-5.5-2026-01-02") == "openai/gpt-5-5" && plain_name("x-latest") == "x" && plain_name("glm") == "glm"
+    }
+}

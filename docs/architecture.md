@@ -1,353 +1,152 @@
 # Architecture
 
-Current runtime shape of Gambit CLI, verified against the source at v0.21.0.
-Diagrams render in terminals that support Mermaid (`flowchart`,
-`sequenceDiagram`); the tables carry the same information.
+How Gambit is put together. Guides for parts of it: [`acp.md`](acp.md), [`hooks.md`](hooks.md),
+[`mcp.md`](mcp.md). What is missing, and why packages were or were not used, is in
+[`blood-project-plan.md`](blood-project-plan.md).
 
-Related docs: [`agent-orchestration.md`](agent-orchestration.md),
-[`acp.md`](acp.md), [`hooks.md`](hooks.md), [`mcp.md`](mcp.md),
-[`audit/work-notes.md`](audit/work-notes.md) (older audit notes and backlog).
-
-## System overview
+## Overview
 
 ```mermaid
 flowchart TD
-  subgraph Entry["Entry points"]
-    CLI["src/gambit.tsx<br/>compiled binary"]
-    DEV["src/index.tsx<br/>dev UI"]
-    ACP["gambit acp<br/>src/acp/agent-server.ts"]
-  end
+  APP["gambit.app<br/>reads the arguments"]
+  TUI["gambit.tui<br/>terminal UI"]
+  CLI["gambit.cli<br/>gambit -p"]
+  ACP["gambit.acp<br/>gambit acp"]
+  UPD["gambit.update<br/>install, update"]
+  LAUNCH["gambit.launch<br/>startup, commands, start of a turn"]
+  AGENT["gambit.agent<br/>turn loop and board"]
+  TOOLS["gambit.tools, web, mcp, script"]
+  GUARD["gambit.permissions, hooks"]
+  MODELS["gambit.providers, accounts"]
+  SAVED["gambit.session, usage, changes, memory"]
 
-  ENTRY["src/app/cli-entry.tsx<br/>launch-options"]
-
-  subgraph Front["Front ends"]
-    TUI["AppShell → ReplScreen<br/>@opentui/react"]
-    HEAD["headless-runner.ts<br/>-p / json / stream-json"]
-  end
-
-  BOOT["src/app/bootstrap.ts<br/>bootstrapAppRuntime()"]
-
-  subgraph Services["AppRuntime (shared)"]
-    CS["ConversationStore + ConversationRunner<br/>+ SteeringBridge + UsageTracker"]
-    MEM["MemoryStore<br/>typed markdown"]
-    PERM["PermissionEngine"]
-    QUES["QuestionEngine"]
-    TASK["TaskRuntime"]
-    TEAM["TeamRunner<br/>shared Team tasks"]
-    HOOK["HookManager<br/>hooks.json, plugins"]
-  end
-
-  subgraph Tools["Tool plane"]
-    REG["ToolRegistry"]
-    PIPE["DefaultToolExecutionPipeline<br/>via ToolExecutor"]
-    ONDEMAND["on-demand tools<br/>findTools / useTool"]
-    MCP["MCP bridge<br/>stdio + streamable-http"]
-  end
-
-  subgraph Workers["Task runners"]
-    SHELL["ShellTaskRunner"]
-    AGENT["AgentTaskRunner + AgentRunner"]
-  end
-
-  CLI --> ENTRY
-  DEV --> ENTRY
-  ENTRY -->|interactive| TUI
-  ENTRY -->|"-p / --prompt"| HEAD
-  ENTRY -->|"acp"| ACP
-  TUI --> BOOT
-  HEAD --> BOOT
-  ACP --> BOOT
-  BOOT --> Services
-  BOOT --> Tools
-  Services --> Tools
-  Services --> Workers
-  PIPE --> PERM
-  PIPE --> QUES
-  PIPE --> HOOK
-  PIPE --> MCP
-  ONDEMAND --> PIPE
-  TEAM --> AGENT
-  Workers --> TASK
-  HEAD --> PIPE
-  TUI --> PIPE
+  APP --> TUI
+  APP --> CLI
+  APP --> ACP
+  APP --> UPD
+  TUI --> LAUNCH
+  CLI --> LAUNCH
+  ACP --> LAUNCH
+  LAUNCH --> AGENT
+  AGENT --> TOOLS
+  AGENT --> GUARD
+  AGENT --> MODELS
+  LAUNCH --> SAVED
 ```
 
-`bootstrapAppRuntime` (`src/app/bootstrap.ts`) is the single composition root:
-when the folder is trusted it migrates legacy project data; it loads the system
-prompt and user config, builds the shared services (including `TeamRunner`,
-`SteeringBridge`, `UsageTracker` and `FileHistory`), and returns a flat
-`AppRuntime` consumed through `AppRuntimeProvider` / `useAppRuntime`
-(`src/app/providers.tsx`). ACP reuses the same bootstrap and the shared input
-preparation in `src/app/turn-input.ts`. The `install`, `update`, `--help` and
-`--version` commands are handled directly in `src/app/cli-entry.tsx` without
-bootstrapping the runtime.
+The three front ends share everything below `gambit.launch`. Each implements the service `Frontend`
+of `gambit.agent`: showing events, answering whether a call may run, asking the user, and saying
+whether to stop. `Model` is the other service of the turn loop, so tests run whole turns without a
+network.
 
-## One conversation turn
+## Packages
 
-```mermaid
-sequenceDiagram
-  participant U as User / front end
-  participant CR as ConversationRunner
-  participant ST as ConversationStore
-  participant M as Model stream
-  participant P as Tool pipeline
-  participant H as Hooks / permissions
+| Package | Job | Built on |
+|---|---|---|
+| `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
+| `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
+| `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
+| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages | `http`, `schedule`, `std.Json` |
+| `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
+| `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
+| `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
+| `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
+| `gambit.memory` | Saved memories, and how the model is told | |
+| `gambit.script` | Scripts of the model that call tools | `lua` |
+| `gambit.skills` | Installed and built-in skills and their instructions | |
+| `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
+| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
+| `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
+| `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
+| `gambit.compaction` | Summarizing older messages | |
+| `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
+| `gambit.hooks` | Commands from `hooks.json` that run at certain points, and what their answers mean | `regex` |
+| `gambit.teams` | Who is in a team, its tasks, and who gets what next | |
+| `gambit.loops` | Prompts that come again: times as people write them, and what each step changes | |
+| `gambit.review` | What a review looks at, what its agents are told, what becomes of their findings, and what changed in a repository since the last turn | the `git` program |
+| `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
+| `gambit.session` | Saved conversations | `std.Uuid` |
+| `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
+| `gambit.acp` | `gambit acp`: conversations inside of editors | `jsonrpc` |
+| `gambit.pictures` | Images made ready for models, and small versions to show | `image` |
+| `gambit.commands` | Commands and templates people write as files, and filling them in | |
+| `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
+| `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
+| `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
+| `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `mermaid`, `ui.tokens` |
+| `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
+| `gambit.update` | `gambit update` | `http`, `cli` derive |
+| `gambit.cli` | `gambit -p` | `cli` derive |
+| `gambit.tui` | Terminal UI | `tui`, `fuzzy`, `diff`, `git` |
 
-  U->>CR: runTurn(userInput, signal)
-  CR->>CR: buildPrompt(): saved memories, goal, next steps<br/>and environment in the system prompt
-  CR->>CR: createRuntimeToolSuite() and select tools<br/>(direct + on-demand split)
-  CR->>ST: compact() if over threshold
-  loop until final text or max steps
-    CR->>M: streamText(system + transcript + tools)
-    M-->>CR: text / reasoning deltas
-    M-->>CR: tool calls
-    CR->>P: execute(toolId, input, context)
-    P->>H: tool.execute.before (plugin, may rewrite args)
-    P->>H: PreToolUse hooks (block / ask / allow / updatedInput)
-    P->>H: permission rules + permission gate
-    P->>P: run tool (files / shell / tasks / workflow / teams / MCP)
-    P->>H: tool.execute.after once + PostToolUse or PostToolUseFailure
-    P-->>CR: ToolExecutionResult
-    CR->>CR: stream runner pulls steering and reports between steps<br/>(drops a thinking-only step to take a message)
-  end
-  CR->>ST: persist turn messages (skips runtime notices)
-  ST-->>U: snapshot listeners
-  Note over CR,ST: On failure a runtime notice is appended so the stop<br/>survives resume and the next model step knows
-```
+## A turn
 
-Key files: `src/conversation/conversation-runner.ts`,
-`src/conversation/turn-finalization.ts`, `src/conversation/compaction.ts`
-(shared by `/compact`, turns and, through `step-compaction.ts`, running steps),
-`src/conversation/steering.ts` (mid-turn input),
-`src/conversation/agent-reports.ts` (background reports the model has not seen
-yet), `src/conversation/goal.ts` (`/goal`), `src/conversation/tool-preamble.ts`
-(a tool call's stated reason) and `src/conversation/exact-history.ts`
-(reasoning that may be replayed to the same model).
+1. `gambit.launch` turns what was typed into the start of a turn: a command, a skill, `@` mentions.
+   Hooks may hold it back. The model is told the time, the mode, what runs in the background and what
+   changed in the repository since its last turn (`blood/launch/begin.blood`). That is saved with the
+   message and not put into the system prompt, where it would cost the provider's cache.
+2. `gambit.agent.run_turn` asks the model, runs the tools it calls, and goes on until it answers
+   without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
+   reports of agents, checks the spending limit, and summarizes older messages when the window is 85%
+   full (`gambit.compaction`).
+3. Every event is shown and saved at once, so nothing is lost when Gambit is closed.
 
-**Next steps.** When `offersNextSteps` is on (the default unless `nextSteps` is
-`false` in `config.json`; off for `gambit -p` via `endsWithTurn` and for
-delegated agents), `ConversationRunner` adds `nextStepsPrompt`
-(`src/conversation/next-steps.ts`) to the system prompt so replies end with a
-short `**Next**` block of suggested user messages. When the composer is idle,
-`findOfferedMessage()` reads the first offered message from the reply, and
-`src/conversation/next-prompt.ts` (through `useNextPromptSuggestion`) asks the
-model for a suggestion only when the reply offers none. The suggestion is put
-in the composer with one key press. Offered steps are not suggested while
-agents, teams or workflows run (a shell command left running, such as a dev
-server, does not hold them back), or while the composer already has text.
+## A tool call
 
-## Tool execution pipeline
+There is one way from the model to a tool, also for scripts, workflows, `useTool` and agents:
 
-```mermaid
-flowchart LR
-  IN["execute(toolId, input, ctx)"] --> EV["emit start event"]
-  EV --> BEFORE["tool.execute.before<br/>(plugin hook, may rewrite args)"]
-  BEFORE --> SCHEMA["parse input +<br/>zod schema validation"]
-  SCHEMA --> PRE["PreToolUse hooks<br/>block / ask / allow / updatedInput"]
-  PRE --> PERM["permission rules + permission gate<br/>Normal / Plan / Accept-edits / Auto-accept"]
-  PERM --> RUN["definition.execute()"]
-  RUN --> NORM["normalize output<br/>cap size, artifacts"]
-  NORM --> AFTER["tool.execute.after<br/>(plugin hook, summary + metadata)"]
-  AFTER --> POST["PostToolUse hooks<br/>add context"]
-  POST --> OUT["ToolExecutionResult"]
-  RUN -.->|throws| FAIL["fail event + tool.execute.after once<br/>+ PostToolUseFailure hooks"]
-```
+`PreToolUse` hooks, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
+allow), then the permission mode, which may ask the user; then the tool; then `PostToolUse` hooks.
 
-`DefaultToolExecutionPipeline` (`src/tools/tool-execution-pipeline.ts`), exposed
-through `ToolExecutor` (`src/tools/tool-executor.ts`), is the only path from the
-model to a tool, including `findTools` / `useTool`, workflow `callTool(...)`
-calls and child agents. Tool definitions are registered in `ToolRegistry`
-(`src/tools/tool-registry.ts`); built-ins live in `src/tools/builtins/` and MCP
-tools are adapted in `src/tools/mcp.ts`. `createAiToolMap` (`src/tools/index.ts`)
-wraps tools for the AI SDK and, with `loadOnDemand`, moves tools marked
-`onDemand` (MCP management and team tools) and all `mcp__*` tools over the
-token limit behind `findTools` and `useTool` (`src/tools/on-demand-tools.ts`);
-calls through `useTool` re-enter the same pipeline under the real tool id. Alias
-tools (`read`/`readFile`, `bash`/`executeShell`, …) are separate hidden
-registrations (`withLegacyAliases`).
+- Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
+  nothing. What was just written is remembered instead of read again.
+- What tools change is noted in `gambit.changes`, for the change viewer and for undo.
+- Tools of large MCP servers, and rarely used ones, are only named in a request. `findTools` and
+  `useTool` load and call them.
 
-## Delegation and the task plane
+## The board: agents and other work beside a conversation
 
-```mermaid
-flowchart TD
-  subgraph Callers["Who delegates"]
-    SA["spawnAgent"]
-    RA["runAgents<br/>up to 20, concurrency 1-16 (default 4)"]
-    WF["workflow script<br/>agent() / callTool()"]
-    TEAM["startTeam / teamTasks / messageTeam<br/>(/team asks for one)"]
-    MSG["sendMessage"]
-    SWARM["/swarm<br/>3 explorers + coordinator"]
-    REVIEW["/review<br/>hidden review tool"]
-    GOAL["/goal<br/>autonomous run"]
-  end
+`Board` (`blood/agent/board.blood`) has every agent, background command, team, workflow and loop of a
+conversation. A dispatcher starts them, each in a task of its own.
 
-  SA --> ATR
-  RA --> ATR
-  WF --> ATR
-  MSG --> ATR
-  TEAM --> TR["TeamRunner<br/>shared Team tasks + mailboxes"]
-  TR --> ATR
-  TR --> RT["TaskRuntime<br/>tasks.jsonl + events"]
-  SWARM --> RA
-  REVIEW --> ATR
-  GOAL --> CR["ConversationRunner"]
+- **Requests** to models are made by the dispatcher over connections that stay open. A task that has
+  to wait for its turn holds no thread, so 1,000 agents in a workflow need little memory. Instructions
+  they share are kept once.
+- **Limits:** 50 agents in one `runAgents`, 1,000 in a workflow, 64 at work at the same time, 5 levels
+  of agents that start agents.
+- **Tools of an agent** are those of its kind (`gambit.roles`), cut down to what its starter has.
+  `explorer` never gets tools of MCP servers.
+- **Messages.** A working agent reads them between two steps. A finished one goes on with all it knew,
+  also after a restart, because its conversation is saved.
+- **Reports.** The result of background work goes to the agent that started it while that one works,
+  and otherwise to the conversation, exactly once. An idle conversation in the terminal UI starts a
+  turn for it.
+- **Waiting.** When the user writes while a tool waits for an agent or a command, the wait ends and the
+  work goes on in the background.
+- **Worktrees.** With `isolation: "worktree"` an agent works in a git worktree in
+  `~/.gambit/worktrees/`, made from the last commit.
 
-  ATR["AgentTaskRunner"] --> AR["AgentRunner<br/>own tool map per child"]
-  ATR --> RT
-  AR --> PIPE["Tool pipeline"]
-  PIPE --> AT["agent-tool-policy + agent-access<br/>role tools intersected with caller"]
+### Teams, workflows, loops and reviews
 
-  BASH["bash / executeShell"] --> STR["ShellTaskRunner"]
-  STR --> RT
-  RT --> DRAWER["Ctrl+B Activity drawer<br/>+ SessionZoom (view, write to agent)"]
-  RT --> NOTIFY["task notifications<br/>waited on by waitForTasks"]
-  DRAWER --> ZOOM["agent-transcript.ts<br/>JSONL → ConversationPanel"]
-```
+- **Teams** (`gambit.teams`): the list of tasks and who gets what next. Members are ordinary
+  background agents. A `TaskCompleted` hook can refuse a finished task.
+- **Workflows** and **scripts** (`gambit.script`): Lua without files, programs or network. Calls leave
+  it as requests that the agent answers like calls of the model.
+- **Loops** (`gambit.loops`): when a prompt comes again. A run is a message like a typed one, and
+  starts only when the conversation is idle.
+- **Reviews** (`gambit.review`): the target is found with `git` before a model is asked. Fresh
+  `reviewer` agents look for problems, others try to refute them, and only what holds up is reported.
+  Git errors and failed reviewers make a review incomplete, never empty.
 
-- Background tasks live in `TaskRuntime` and do not resume after process exit.
-- `ShellTaskRunner` captures exit code + signal; a signalled run records
-  `failed` and formats `exit_code: 128 + N` via `src/lib/shell-output.ts`.
-- Activity rows come from `src/repl/session-runs.ts` (goal/swarm slices of the
-  main transcript) and `src/repl/task-activity-model.ts`; zoom reads an agent's
-  run transcript through `src/repl/agent-transcript.ts` and lets the user write
-  to the agent (`AgentMessageInput` → `AgentTaskRunner.message` with
-  `fromUser: true`).
-- `/review` prepares its git target and rules in `src/review/review-command.ts`
-  and `review-git.ts`, then the conversation executes the hidden `review` tool
-  through the same pipeline and workflow engine (`runWorkflowInContext`) before
-  its model turn. Findings are persisted as the `review` tool message; a
-  message during the run detaches it and the result is reported later. After a
-  `fix` turn, `review-verification-flow.ts` runs the hidden `reviewVerify` tool
-  once. See
-  [`agent-orchestration.md#reviewing-changes`](agent-orchestration.md#reviewing-changes).
-- Child agents start from `agentToolIds` (`src/agents/agent-tool-policy.ts`),
-  narrowed by role (built-in `explorer` is read-only) and by a custom agent
-  file, then intersected with the caller's visible tool ids
-  (`getAgentToolAccess` in `src/agents/agent-access.ts`). MCP tools are extra
-  allowed tools and never reach read-only agents.
-- Agent teams live in `src/teams/`: `Team` holds members, tasks and
-  dependencies; `TeamRunner` starts members as background agents through
-  `AgentTaskRunner`, connects their mailboxes to the task list, and sends one
-  report when the team is done. See
-  [`agent-orchestration.md#teams`](agent-orchestration.md#teams).
-- Loops live in `src/loops/`: `LoopRunner` keeps the time of `loop` tasks, and
-  `useIdleTurn` runs those that are due when the conversation is idle. See
-  [`agent-orchestration.md#loops`](agent-orchestration.md#loops).
-- `isolation: 'worktree'` gives a child its own checkout under
-  `~/.gambit/worktrees/<repo>-<id>`; tools resolve paths through the active
-  workspace scope. Workflow scripts run inside the CLI process (no OS
-  isolation) and are capped at 64 direct tool calls.
+## Files
 
-## Persistence
+`~/.gambit/` (or `GAMBIT_DATA_HOME`) has everything Gambit keeps; the
+[README](../README.md#runtime-data) lists it. Conversations are JSON lines that are only added to.
+Version 0.25 and earlier wrote the same files, so their conversations can be continued.
 
-```mermaid
-flowchart LR
-  subgraph UserData["~/.gambit (GAMBIT_DATA_HOME)"]
-    CONV["conversations/&lt;id&gt;/<br/>transcript.jsonl + usage.jsonl"]
-    TASKS["tasks/tasks.jsonl + archive.jsonl<br/>tasks/&lt;id&gt;/output/output.txt + transcript.jsonl"]
-    AGENTS["agents/&lt;runId&gt;/<br/>agent.json, transcript.jsonl, output.md, messages.json"]
-    MEMORY["memory/*.md + MEMORY.md"]
-    PLANS["plans/*.md"]
-    PERMS["permissions/requests.jsonl"]
-    CFG["config.json<br/>permission-rules.json, hooks.json, mcp-servers.json"]
-    MODEL["model-selection.json<br/>trusted-folders.json"]
-    USAGE["usage/&lt;day&gt;.jsonl"]
-    WORK["workboard/work-items.jsonl<br/>(placeholder)"]
-    WORKTREES["worktrees/&lt;repo&gt;-&lt;id&gt;"]
-  end
+## Safety
 
-  subgraph Workspace["&lt;workspace&gt;/.gambit (customization only)"]
-    PLUG["plugins/*.ts (+ .opencode/plugins)"]
-    CMDS["commands/*.md"]
-    AGENTFILES["agents/*.md (+ .claude/agents/*.md)"]
-    SKILLS["skills/&lt;name&gt;/SKILL.md<br/>(+ .agents/skills/&lt;name&gt;/SKILL.md)"]
-    PROMPTS["prompts/*.md"]
-    HOOKS["hooks.json + permissions.json"]
-  end
-
-  USER["~/.agents/skills<br/>user skills"]
-  JSONL["src/session/jsonl.ts<br/>atomic rewrite + append"]
-  CONV --> JSONL
-  TASKS --> JSONL
-  PERMS --> JSONL
-```
-
-- Path helpers: `src/session/session-paths.ts`,
-  `src/session/conversation-paths.ts`, `src/session/user-data-paths.ts`
-  (`GAMBIT_DATA_HOME`), `src/agents/agent-paths.ts`,
-  `src/memory/memory-paths.ts`.
-- `writeJsonlEntries` serializes first, writes a sibling temp file and renames
-  it, so a crash cannot truncate a transcript.
-- Agent runs live in `~/.gambit/agents/<runId>/` (`agent.json`,
-  `transcript.jsonl`, `output.md`, `messages.json`); agent task records point
-  at those paths. Tool results too large to inline are written under
-  `~/.gambit/tool-results/<toolCallId>.txt`.
-- Transcript serialization keeps an explicit metadata whitelist
-  (`src/conversation/conversation-store.ts`) because metadata is replayed to
-  the model on resume.
-- Workspace `.gambit/` holds customization only. Skills are discovered from
-  `.gambit/skills` and `.agents/skills` per project, and from
-  `~/.gambit/skills` and `~/.agents/skills` for the user. Agent files come
-  from `.gambit/agents`, `.claude/agents`, `~/.gambit/agents` and
-  `~/.claude/agents`. Legacy project runtime data is moved into `~/.gambit` by
-  `bootstrapAppRuntime` when the folder is trusted.
-
-## Bounded contexts: target vs current
-
-| Context | Intended (`docs/plans/rewrite/gambit-target-architecture.plan.md`) | Current |
-| --- | --- | --- |
-| Model / providers | `src/model/` registry + capability matrix | split across `src/lib/providers.ts`, `model.ts`, `model-info.ts`, `modelPicker.ts`, `directProviderModels.ts`, `openrouterModels.ts`, `codex-*.ts` |
-| Conversation | store + runner + `message-model.ts` | `src/conversation/*` (including `next-steps.ts` / `next-prompt.ts`, `steering.ts`, `agent-reports.ts`, `goal.ts`); `UIMessage` (`src/types/chat.ts`) duplicates `ConversationMessage` |
-| Tools | registry + pool + executor | registry + pipeline in `src/tools/*`; per-turn tool selection is a filter inside `createAiToolMap`, and `splitTools` moves on-demand tools behind `findTools` / `useTool` |
-| Commands | one command registry | `src/app/turn-input.ts` prepares and runs input for the TUI, headless mode and ACP; each front end keeps only the commands it owns (`src/repl/hooks/useReplSubmit.ts`, `src/acp/agent-server.ts`) |
-| Tasks | runtime separate from durable work items | `src/tasks/*` and in-memory `src/teams/*`, plus placeholder `src/workboard/*` |
-| Memory | typed markdown, always listed in the system prompt | implemented in `src/memory/*` |
-| Extensions | plugins contribute hooks, later tools/providers | hooks only (`src/hooks/plugin-hooks.ts`), and commands from `hooks.json` (`src/hooks/command-hooks.ts`); plugin ecosystem is a non-goal for this phase |
-| Frontends | shell + panels | `src/app/*` + `src/repl/*` + `src/ui/*`; ACP reuses bootstrap and `src/app/turn-input.ts` |
-
-## Rules the code relies on
-
-- **Workspace root:** `config.workspaceRoot` is the single source of truth, one
-  per process. `bootstrapAppRuntime` binds it; `rootPath` arguments exist for
-  storage helpers and tests.
-- **Worktree scope:** tools resolve paths with `getActiveWorkspaceRoot()`
-  (`src/lib/workspace-scope.ts`), which the pipeline sets from the call's
-  `workspaceRoot`. Reading `config.workspaceRoot` in a tool would send an
-  isolated agent's edits to the main checkout.
-- **Tracked edits:** tools change workspace files through `fileHistory` in their
-  context (`src/session/file-history.ts`), so that a rewind can undo them. A
-  write that bypasses it (an isolated worktree, the session plan file) cannot be
-  undone, and blocks undoing earlier ones.
-- **Stable prompt prefix:** providers cache a request from its start. Put what
-  changes between turns in the message's `turnContext`
-  (`src/lib/turn-context.ts`), which is saved with it, not in the system prompt.
-- **Trust before code:** nothing from the project runs or is imported before
-  `isWorkspaceTrusted()` (`src/permissions/workspace-trust.ts`) says so.
-- **Long conversations:** `ConversationPanel` builds only the messages near the
-  part in view (`src/ui/components/useVisibleItems.ts`) and leaves the rows of
-  the others empty. A message is unmounted when it scrolls away, so what has to
-  survive that, such as whether it is expanded, goes through `useExpanded`.
-- **Shared stores:** several Gambit processes use `~/.gambit` at once. Rewrite a
-  shared file inside `withFileLock` (`src/session/file-lock.ts`).
-- **User directory:** everything under `~/.gambit` resolves through
-  `getUserGambitDirectory()`, so `GAMBIT_DATA_HOME` moves all of it (including
-  `config.json`, `mcp-servers.json`, `hooks.json`, `skills/`, `commands/`,
-  `prompts/`, `plugins/`, conversation and agent runs). The shared
-  `~/.agents/skills` and `~/.claude/agents` directories belong to other clients
-  and do not move. `~/.gambit/agents/` holds agent files directly and each agent
-  run in a subdirectory.
-- **Permissions fail closed:** a tool declares `readOnly` or
-  `getPermissionRequest`. With neither, the pipeline asks with a generic request.
-- **Diagnostics:** non-fatal problems go through `reportWarning`
-  (`src/lib/diagnostics.ts`). Do not add `console.*` calls: stderr corrupts the
-  TUI and stdout is the ACP / `stream-json` channel.
-- **Tool ids:** branch on `canonicalToolId(id)` (`src/tools/tool-aliases.ts`)
-  instead of listing legacy aliases.
-- **Memory** is never recalled by matching the user's words. Every memory that
-  applies is rendered into the system prompt each turn, for subagents too. The
-  text depends only on the saved memories, so the prompt stays cacheable.
-- **Discovery caches** (`src/lib/catalog-cache.ts`) serve listings, tool
-  descriptions and autocomplete only. Anything about to be executed (a skill,
-  slash command or custom agent) is loaded with `{ fresh: true }`.
-
-Open items are tracked in `docs/audit/work-notes.md`.
+- A package can only do what its `caps` allow, and what the packages it uses are granted.
+- Until a folder is trusted, its hooks and allow rules do not count.
+- Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing.
+- Blood's TLS and cryptography have not been audited, and they carry the keys of providers.

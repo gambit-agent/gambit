@@ -1,0 +1,441 @@
+/// Tool calls in words, and what they changed.
+namespace gambit.tui
+
+/// Longest command or path shown in a line.
+const MAX_SUBJECT: u64 = 120
+/// Changed lines shown for an edit.
+const CHANGE_ROWS: u64 = 14
+/// Output lines shown for a call that is opened.
+const OUTPUT_ROWS: u64 = 8
+/// Lines shown of a script.
+const SCRIPT_ROWS: u64 = 30
+/// The same for a command of the user, who wants to see it.
+const OWN_OUTPUT_ROWS: u64 = 40
+
+/// A tool call in the conversation.
+@derive(std.Eq, std.Show)
+pub struct Call {
+    pub name: str,
+    /// JSON, as the model wrote it.
+    pub arguments: str,
+    /// Why the model made the call, when it said so.
+    pub preamble: Option<str> = .None,
+    pub output: str = "",
+    /// `.None` while it runs.
+    pub status: Option<gambit.agent.ToolStatus> = .None,
+    /// A command the user typed.
+    pub own: bool = false,
+}
+
+fn argument(call: Call, name: str) -> str {
+    let value = std.json.Cursor.new(call.arguments).opt_str(name) ?? .None
+    value ?? ""
+}
+
+fn role_in(call: Call) -> str {
+    let role = argument(call, "role")
+    if role.is_empty() { "default" } else { role }
+}
+
+/// How many agents a call starts.
+fn agents_in(call: Call) -> u64 {
+    let args = std.json.Value.parse(call.arguments) ?? return 0
+    if (try args.get("agents")) is .Ok(list) { list.len() } else { 0 }
+}
+
+/// The result of a review in a few words.
+fn result_line(call: Call) -> str {
+    if call.status.is_none() {
+        return "Ctrl+B for progress"
+    }
+    match try std.json.decode<gambit.review.Result>(call.output) {
+        .Ok(result) => result.summary(),
+        .Err(_) => first_line(call.output),
+    }
+}
+
+/// When something is scheduled for.
+fn times_in(call: Call) -> str {
+    let parts: Vec<str> = []
+    for name in ["every", "in", "at"] {
+        if !argument(call, name).is_empty() {
+            parts.push("${name} ${argument(call, name)}")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Who is to be in a team.
+fn members_in(call: Call) -> Vec<str> {
+    let args = gambit.tools.parse_args<gambit.agent.StartTeamArgs>(call.arguments) catch { gambit.tools.ToolError { .. } => return [] }
+    args.members.map { member => "${member.name} (${member.role})" }
+}
+
+fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\r", " ").replace("\n", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    let line = std.text.join(words, " ")
+    if line.len() <= MAX_SUBJECT { line } else { "${line[0..line.floor_char_boundary(MAX_SUBJECT - 1)]}…" }
+}
+
+/// The first question of a call that asks the user.
+fn asked_in(call: Call) -> str {
+    let questions = gambit.tools.read_questions(call.arguments) catch { gambit.tools.ToolError { .. } => return "" }
+    "${questions[0].question}${if questions.len() > 1 { " (+${questions.len() - 1} more)" } else { "" }}"
+}
+
+/// What a call works on.
+pub fn subject_of(call: Call) -> str {
+    let facts = gambit.tools.call_facts(call.name, call.arguments)
+    match facts.tool {
+        "bash" => one_line(facts.command),
+        "glob" | "grep" => one_line(argument(call, "pattern")),
+        "writeMemory" => one_line(argument(call, "description")),
+        "runScript" => one_line(argument(call, "description")),
+        "workflow" => one_line(argument(call, "name")),
+        "spawnAgent" => {
+            let title = argument(call, "description")
+            one_line(if title.is_empty() { argument(call, "prompt") } else { title })
+        }
+        "sendMessage" | "messageTeam" => one_line(argument(call, "message")),
+        "updateTodos" => summarize_todos(todos_in(call)),
+        "askUserQuestion" => one_line(asked_in(call)),
+        "schedule" => one_line(if argument(call, "title").is_empty() { argument(call, "prompt") } else { argument(call, "title") }),
+        "slashCommand" => one_line("${argument(call, "name")} ${argument(call, "arguments")}").trim().clone(),
+        "deleteMemory" | "activateSkill" => one_line(argument(call, "name")),
+        "webFetch" => one_line(facts.address),
+        "webSearch" => one_line(argument(call, "query")),
+        _ => one_line(std.text.join(facts.paths, ", ").replace("\\", "/")),
+    }
+}
+
+/// `git:push` for `mcp__git__push`.
+fn server_tool(name: str) -> str { name[5..].clone().replace("__", ":") }
+
+/// All arguments, readable: what is left out could be what matters.
+fn arguments_of(call: Call) -> str { std.json.format_pretty(call.arguments) ?? call.arguments.clone() }
+
+/// How the user is asked about a call.
+pub fn question_for(call: Call) -> str {
+    let facts = gambit.tools.call_facts(call.name, call.arguments)
+    let paths = std.text.join(facts.paths, ", ")
+    match facts.tool {
+        // All of it: what is cut off could be what matters.
+        "bash" => "Execute shell command: ${facts.command}",
+        "write" => "Write file: ${paths}",
+        "edit" => "Edit file: ${paths}",
+        "patchFile" => "Apply patch: ${paths}",
+        "writeMemory" => "Remember (${argument(call, "type")}) ${argument(call, "name")}: ${argument(call, "description")}",
+        "deleteMemory" => "Forget memory: ${argument(call, "name")}",
+        "spawnAgent" => "Spawn ${role_in(call)} agent: ${argument(call, "prompt")}",
+        "runAgents" => "Run ${agents_in(call)} delegated agents concurrently",
+        "schedule" => "Schedule \"${subject_of(call)}\" ${times_in(call)}${if argument(call, "check").is_empty() { "" } else { ", checking: ${argument(call, "check")}" }}",
+        "review" => "Review ${argument(call, "target")} with delegated agents",
+        "workflow" => "Run the workflow \"${argument(call, "name")}\", which has agents work: ${argument(call, "description")}\n\n${argument(call, "script")}",
+        "startTeam" => "Start the team \"${argument(call, "name")}\" with ${std.text.join(members_in(call), ", ")}",
+        "sendMessage" => "Message agent: ${argument(call, "message")}",
+        "cancelTask" => "Cancel task: ${argument(call, "taskId")}",
+        "webFetch" => "Load web page: ${facts.address}",
+        "webSearch" => "Search the web: ${argument(call, "query")}\nUses your OpenRouter credits, a little under one cent.",
+        "read-mcp-resource" => "Read MCP resource ${argument(call, "uri")}",
+        "get-mcp-prompt" => "Get MCP prompt ${argument(call, "serverName")}:${argument(call, "name")}",
+        "call-mcp-tool" => "Call MCP tool ${argument(call, "serverName")}:${argument(call, "toolName")}\n${arguments_of(call)}",
+        "add-mcp-server" => "Add MCP server: ${argument(call, "name")} (${argument(call, "type")})\n${arguments_of(call)}",
+        "remove-mcp-server" => "Remove MCP server: ${argument(call, "name")}",
+        "toggle-mcp-server" => "${if call.arguments.contains("true") { "Enable" } else { "Disable" }} MCP server: ${argument(call, "name")}",
+        _ => if call.name.starts_with("mcp__") { "Call MCP tool ${server_tool(call.name)}\n${arguments_of(call)}" } else { "Run ${call.name} ${subject_of(call)}" },
+    }
+}
+
+/// Exit code of a command that ran, when it was not 0.
+fn failed_exit(call: Call) -> Option<str> {
+    if gambit.tools.canonical_id(call.name) != "bash" || !call.output.starts_with("exit_code: ") {
+        return .None
+    }
+    let code = call.output.lines()[0][11..].trim().clone()
+    if code == "0" { .None } else { .Some(code) }
+}
+
+/// The change a finished call made, as a unified diff.
+fn change_of(call: Call) -> Option<str> {
+    if call.status != .Some(gambit.agent.ToolStatus.Completed) {
+        return .None
+    }
+    let tool = gambit.tools.canonical_id(call.name)
+    if tool == "patchFile" {
+        return .Some(argument(call, "patch"))
+    }
+    if tool != "write" && tool != "edit" {
+        return .None
+    }
+    if (try call.output.find("```diff\n")) is .Ok(at) {
+        let body = call.output[at + 8..].clone()
+        let end = body.find("\n```") ?? body.len()
+        return .Some(body[0..end].clone())
+    }
+    if !call.output.contains(" bytes to new file ") {
+        return .None
+    }
+    // The result does not repeat a new file, but the call has it.
+    let lines: Vec<str> = []
+    for line in argument(call, "content").lines() {
+        lines.push("+${line}")
+    }
+    .Some("--- /dev/null\n+++ b/${argument(call, "path")}\n@@ -0,0 +1,${lines.len()} @@\n${std.text.join(lines, "\n")}\n")
+}
+
+/// Whether a call is folded into a line such as `+ 2 commands, 1 read`.
+pub fn is_quiet(call: Call) -> bool {
+    !call.own && call.name != "review" && call.name != "reviewVerify" && call.status == .Some(gambit.agent.ToolStatus.Completed) && failed_exit(call).is_none() && change_of(call).is_none()
+}
+
+/// What a call counts as in that line.
+fn activity(name: str) -> u64 {
+    match gambit.tools.canonical_id(name) {
+        "bash" => 0,
+        "read" | "webFetch" => 2,
+        "glob" | "grep" | "webSearch" => 3,
+        "write" | "edit" | "patchFile" => 4,
+        "runScript" => 5,
+        _ => 6,
+    }
+}
+
+const ACTIVITIES: [(str, str); 7] = [
+    ("command", "commands"), ("thought", "thoughts"), ("read", "reads"), ("search", "searches"), ("edit", "edits"), ("script", "scripts"), ("tool call", "tool calls"),
+]
+
+/// Several finished calls in one line.
+pub fn summarize_calls(names: Vec<str>, thoughts: u64) -> str {
+    let counts: [u64; 7] = [0, thoughts, 0, 0, 0, 0, 0]
+    for name in names {
+        counts[activity(name)] += 1
+    }
+    let parts: Vec<str> = []
+    for i in 0..7u64 {
+        let (one, many) = ACTIVITIES[i]
+        if counts[i] > 0 {
+            parts.push("${counts[i]} ${if counts[i] == 1 { one } else { many }}")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+fn action_of(call: Call) -> (str, str) {
+    let subject = subject_of(call)
+    match gambit.tools.canonical_id(call.name) {
+        "read" => ("Explored", "Read ${subject}"),
+        "glob" => ("Explored", "Matched ${subject}"),
+        "grep" => ("Explored", "Searched ${subject}"),
+        "webFetch" => ("Explored", "Read ${subject}"),
+        "webSearch" => ("Explored", "Searched the web for ${subject}"),
+        "findTools" => ("Explored", "Looked up tools"),
+        "read-mcp-resource" => ("Explored", "Read ${argument(call, "uri")}"),
+        "get-mcp-prompt" => ("Explored", "Read MCP prompt ${argument(call, "name")}"),
+        "call-mcp-tool" => ("Ran ${argument(call, "serverName")}:${argument(call, "toolName")}", ""),
+        "add-mcp-server" | "remove-mcp-server" | "toggle-mcp-server" => ("Edited MCP server ${argument(call, "name")}", ""),
+        "bash" => ("Ran ${subject}", ""),
+        "write" | "edit" | "patchFile" => ("Edited ${subject}", ""),
+        "writeMemory" => ("Saved ${argument(call, "type")} memory", subject),
+        "deleteMemory" => ("Forgot memory", subject),
+        "activateSkill" => ("Activated skill ${subject}", ""),
+        "slashCommand" => ("Ran command ${subject}", ""),
+        "workflow" => ("${if call.status.is_none() { "Running" } else { "Ran" }} the workflow ${subject}", if call.status.is_none() { "Ctrl+B for progress" } else { one_line(argument(call, "description")) }),
+        "runScript" => (if call.status.is_none() { "Running a script" } else { "Ran a script" }, subject),
+        "spawnAgent" => ("Delegated to ${role_in(call)} agent", subject),
+        "runAgents" => ("Delegated to ${agents_in(call)} agents", "Ctrl+B for progress"),
+        "review" => ("${if call.status.is_none() { "Reviewing" } else { "Reviewed" }} ${argument(call, "target")}", result_line(call)),
+        "reviewVerify" => ("${if call.status.is_none() { "Checking" } else { "Checked" }} the fixes", ""),
+        "schedule" => ("Scheduled ${subject}", times_in(call)),
+        "startTeam" => ("Started the team ${argument(call, "name")}", std.text.join(members_in(call), ", ")),
+        "teamTasks" => ("Looked after the team's tasks", argument(call, "action")),
+        "messageTeam" => ("Wrote to ${argument(call, "to")}", subject),
+        "sendMessage" => ("Messaged agent", subject),
+        "waitForTasks" => ("Waited for background work", ""),
+        "readTaskOutput" => ("Explored", "Read task output"),
+        "listTasks" | "getTaskStatus" => ("Explored", "Looked at background work"),
+        "cancelTask" => ("Cancelled task", ""),
+        "updateTodos" => ("Updated todos", subject),
+        "askUserQuestion" => ("Asked the user", subject),
+        "enterPlanMode" => ("Entered Plan mode", ""),
+        "exitPlanMode" => ("Presented the plan", ""),
+        _ => ("Used ${call.name}", ""),
+    }
+}
+
+/// A line below a heading. Its first word stands out.
+fn detail_row(text: str) -> Row {
+    let at = text.find(" ") ?? text.len()
+    Row { pieces: [
+        Piece { text: "  └ ", ink: .User }, Piece { text: text[0..at].clone(), ink: .Tool }, Piece { text: text[at..].clone(), ink: .Muted },
+    ] }
+}
+
+/// First line that says something.
+fn first_line(output: str) -> str {
+    for line in output.lines() {
+        let text = line.trim()
+        if !text.is_empty() && !text.ends_with("<empty>") {
+            return one_line(text)
+        }
+    }
+    ""
+}
+
+/// A call as its heading and details. `frame` moves the spinner of a running one.
+pub fn call_rows(call: Call, frame: u64) -> Vec<Row> {
+    let (heading, detail) = action_of(call)
+    let ink: Ink = .Accent
+    let lines: Vec<str> = []
+    if call.preamble is .Some(reason) {
+        lines.push(reason.clone())
+    }
+    let change: Vec<Row> = []
+    match call.status {
+        .None => (),
+        .Some(status) => match status {
+            .Completed => {
+                ink = .Success
+                if failed_exit(call) is .Some(code) {
+                    ink = .Error
+                    heading = "Exit ${code} · ${heading}"
+                } else if change_of(call) is .Some(patch) {
+                    let files = read_change(patch)
+                    if !files.is_empty() {
+                        let verb = if files.len() > 1 { "Edited" } else if files[0].is_new { "Created" } else if files[0].is_gone { "Deleted" } else { "Edited" }
+                        let what = if files.len() == 1 { files[0].path.clone() } else { "${files.len()} files" }
+                        heading = "${verb} ${what} (+${count_lines(files, .Added)} -${count_lines(files, .Removed)})"
+                        change = draw_change(files, CHANGE_ROWS)
+                    }
+                }
+            }
+            .Failed => {
+                ink = .Error
+                heading = "${call.name} failed ${subject_of(call)}"
+                detail = first_line(call.output)
+                if call.name == "exitPlanMode" && call.output.starts_with("The user rejected") {
+                    ink = .Warning
+                    heading = "Plan not approved"
+                    detail = ""
+                } else if call.name == "askUserQuestion" && call.output.starts_with("User cancelled") {
+                    ink = .Warning
+                    heading = "Question cancelled"
+                    detail = subject_of(call)
+                }
+            }
+            .Cancelled => {
+                ink = .Warning
+                heading = "${heading} (cancelled)"
+            }
+        },
+    }
+    if !detail.is_empty() {
+        lines.push(detail)
+    }
+    let at = heading.find(" ") ?? heading.len()
+    let pieces: Vec<Piece> = []
+    if call.status.is_none() {
+        let marks: [str; 4] = ["-", "\\", "|", "/"]
+        pieces.push(Piece { text: "${marks[frame % 4]} ", ink, bold: true })
+    }
+    pieces.push(Piece { text: "• ", ink })
+    pieces.push(Piece { text: heading[0..at].clone(), ink: if heading == "Explored" { .User } else { .Tool } })
+    pieces.push(Piece { text: heading[at..].clone(), ink: .Muted })
+    let out: Vec<Row> = [Row { pieces }]
+    for line in lines {
+        out.push(detail_row(line))
+    }
+    out.append_move(change)
+    out
+}
+
+fn is_number(text: str) -> bool {
+    for c in text.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    !text.is_empty()
+}
+
+/// What a call printed: a command's streams, a file's lines, or the text it answered with.
+fn output_of(call: Call) -> Vec<str> {
+    let tool = gambit.tools.canonical_id(call.name)
+    let out: Vec<str> = []
+    for line in call.output.lines() {
+        // How the result is packed for the model.
+        if tool == "bash" && (line.starts_with("exit_code: ") || line == "stdout:" || line == "stderr:" || line.ends_with(": <empty>")) {
+            continue
+        }
+        if tool == "read" && (line.starts_with("<") || line.starts_with("(End of ") || line.starts_with("(Showing ")) {
+            continue
+        }
+        // The change itself is shown below.
+        if line == "Diff:" {
+            break
+        }
+        let text = line.clone()
+        if tool == "read" && (try line.find(": ")) is .Ok(at) && is_number(line[0..at]) {
+            text = line[at + 2..].clone()
+        }
+        if !out.is_empty() || !text.trim().is_empty() {
+            out.push(text)
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].trim().is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// A call with its output, for when everything is opened.
+pub fn open_call_rows(call: Call, cols: u64) -> Vec<Row> {
+    let (heading, detail) = action_of(call)
+    let title = if gambit.tools.canonical_id(call.name) == "bash" { "$ ${subject_of(call)}" } else if detail.is_empty() { heading } else { detail }
+    let broke = failed_exit(call).is_some() || call.status == .Some(gambit.agent.ToolStatus.Failed)
+    let bar = Piece { text: "│  ", ink: if broke { .Error } else { .Border } }
+    let body: Vec<Vec<Piece>> = [[], [Piece { text: title, ink: .Heading }]]
+    if call.preamble is .Some(reason) {
+        body.push([Piece { text: "└ ${reason}", ink: .Muted }])
+    }
+    if call.name == "runScript" || call.name == "workflow" {
+        let code = argument(call, if call.name == "workflow" { "script" } else { "code" }).trim_end().lines()
+        for i in 0..std.num.min(code.len(), SCRIPT_ROWS) {
+            body.push([Piece { text: code[i].replace("\t", "  "), ink: .Code }])
+        }
+        if code.len() > SCRIPT_ROWS {
+            body.push([Piece { text: "… ${code.len() - SCRIPT_ROWS} more lines", ink: .Muted }])
+        }
+        body.push([])
+    }
+    let lines = output_of(call)
+    // An edit answers with what the heading says already.
+    if !lines.is_empty() && change_of(call).is_none() {
+        body.push([])
+        let most = if call.own { OWN_OUTPUT_ROWS } else { OUTPUT_ROWS }
+        let skipped = if lines.len() > most { lines.len() - most } else { 0 }
+        if skipped > 0 {
+            body.push([Piece { text: "(${skipped} earlier ${if skipped == 1 { "line" } else { "lines" }})", ink: .Muted }])
+        }
+        for i in skipped..lines.len() {
+            body.push([Piece { text: lines[i].replace("\t", "    "), ink: .Muted }])
+        }
+    }
+    body.push([])
+    let out: Vec<Row> = []
+    for pieces in body {
+        let row: Vec<Piece> = [bar.clone()]
+        for piece in pieces {
+            row.push(piece.clone())
+        }
+        out.push(Row { pieces: row, ground: .Some(.CodeGround) })
+    }
+    if change_of(call) is .Some(patch) {
+        out.append_move(inset(change_rows(patch, 80), if cols > INSET * 2 { cols - INSET * 2 } else { cols }))
+    }
+    out
+}

@@ -1,0 +1,36 @@
+namespace gambit.launch
+
+test "a conversation runs as an agent, within its limits" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/w/.gambit/agents/auditor.md", "---\nname: auditor\ndescription: Finds bugs\ntools: Read, Grep, Bash(git diff:*)\nmodel: openai:gpt-5.6\neffort: high\nmaxTurns: 7\nisolation: worktree\n---\nRead the diff first.")?
+        gambit.files.save("/w/.gambit/agents/free.md", "---\nname: free\ndescription: Does anything\n---\nBe quick.")?
+        let ready = ready_in("/w")
+        ready.agent.roles = gambit.roles.shelves("/w", "/data", .None)
+        ready.agent.can_ask = true
+        ready.agent.model_host = .Some("some-host")
+        let auditor = ready.clone()
+        let notes = auditor.run_as("auditor", false)?
+        assert auditor.runs_as == "auditor" && notes.len() == 1 && notes[0].contains("isolation")
+        assert auditor.agent.model == "openai:gpt-5.6" && auditor.agent.model_host.is_none() && auditor.agent.reasoning_effort == .Some("high") && auditor.agent.max_steps == 7
+        let session = gambit.session.start("/w", "/w")?
+        auditor.brief(session, .Normal)
+        assert auditor.agent.system_prompt.contains("runs as the \"auditor\" agent: Finds bugs") && auditor.agent.system_prompt.contains("Read the diff first.") && !auditor.agent.agent_prompt.contains("Read the diff first.")
+        let names = gambit.agent.offered_tools(auditor.agent, [], true).0.map { tool => tool.function.name.clone() }
+        assert names.contains("read") && names.contains("bash") && names.contains("askUserQuestion") && !names.contains("edit") && !names.contains("spawnAgent")
+        let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: true }, root: "/w", home: .None }
+        assert judge.outside_bounds(auditor.agent.bounds, gambit.tools.call_facts("bash", "{\"command\":\"rm x\"}")).is_some()
+        assert judge.outside_bounds(auditor.agent.bounds, gambit.tools.call_facts("bash", "{\"command\":\"git diff a\"}")).is_none()
+
+        // The model of the command line stays, and an agent without limits takes nothing away.
+        let free = ready.clone()
+        free.agent.model = "chosen"
+        assert free.run_as("free", true)?.is_empty() && free.agent.model == "chosen" && free.agent.tools.is_none() && free.agent.model_host == .Some("some-host")
+        // It never widens what the run may use.
+        let narrow = ready.clone()
+        narrow.agent.tools = .Some(["read", "edit"])
+        let _ = narrow.run_as("explorer", false)?
+        assert narrow.agent.tools == .Some(["read"])
+        assert (try ready.run_as("nobody", false)) is .Err(LaunchError { message }) && message.contains("Unknown agent role: nobody. Available: default")
+    }
+}

@@ -1,0 +1,158 @@
+namespace gambit.config
+
+priv fn pairs(list: [(str, str)]) -> config.Snapshot fails { config.Error } {
+    let v: Vec<(str, str)> = []
+    for p in list {
+        let (key, value) = p
+        v.push((key.clone(), value.clone()))
+    }
+    config.Loader.new().with_override_pairs(move v).finish()?
+}
+
+test "the environment tells how to get to providers" {
+    let env = pairs([("OPENROUTER_API_KEY", " env-key "), ("LMSTUDIO_BASE_URL", "http://box:1234/v1"), ("OPENAI_API_KEY", " ")])?
+    let cfg = merge_config(env, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert cfg.provider_keys == [("OPENROUTER_API_KEY", "env-key"), ("LMSTUDIO_BASE_URL", "http://box:1234/v1")]
+}
+
+test "malformed config and selection files fall back to empty settings" {
+    let env = pairs([("OPENROUTER_API_KEY", "env-key"), ("GAMBIT_MODEL", "env/model")])?
+    let cfg = merge_config(env, "/w", "/g", Option.Some("not json"), Option.Some("{oops"), Option.None, false)
+    assert cfg.model == .Some("env/model")
+    assert cfg.reasoning_effort.is_none()
+}
+
+test "model precedence: flag, then selection, then GAMBIT_MODEL, then OPENROUTER_MODEL" {
+    let env = pairs([("GAMBIT_MODEL", "env/gambit"), ("OPENROUTER_MODEL", "env/openrouter")])?
+    let selection = "{\"modelId\":\"saved/model\",\"reasoningEffort\":\"high\",\"providerSlug\":\"groq\"}"
+    let by_env = merge_config(env, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert by_env.model == .Some("env/gambit")
+    let by_selection = merge_config(env, "/w", "/g", Option.None, Option.Some(selection.clone()), Option.None, false)
+    assert by_selection.model == .Some("saved/model")
+    assert by_selection.reasoning_effort == .Some("high") && by_selection.model_host == .Some("groq")
+    let by_flag = merge_config(env, "/w", "/g", Option.None, Option.Some(selection), Option.Some("flag/model"), false)
+    assert by_flag.model == .Some("flag/model")
+    // --model overrides the saved choice, so its reasoning effort does not apply.
+    assert by_flag.reasoning_effort.is_none() && by_flag.model_host.is_none()
+    let openrouter_only = pairs([("OPENROUTER_MODEL", "env/openrouter")])?
+    let fallback = merge_config(openrouter_only, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert fallback.model == .Some("env/openrouter")
+}
+
+test "showThinking in config.json makes reasoning visible" {
+    let env = pairs([])?
+    let shown = merge_config(env, "/w", "/g", Option.Some("{\"showThinking\":true}"), Option.None, Option.None, false)
+    assert shown.show_reasoning
+    let snake = merge_config(env, "/w", "/g", Option.Some("{\"show_thinking\":true}"), Option.None, Option.None, false)
+    assert snake.show_reasoning
+    let hidden = merge_config(env, "/w", "/g", Option.Some("{\"showThinking\":false}"), Option.None, Option.None, false)
+    assert !hidden.show_reasoning
+    let verbose = merge_config(env, "/w", "/g", Option.None, Option.None, Option.None, true)
+    assert verbose.show_reasoning
+}
+
+test "load_config reads .env, saved config and model selection" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("OPENROUTER_MODEL", "env/model")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "# comment\nOPENROUTER_API_KEY=from-dotenv\nGAMBIT_MODEL=dotenv/model\n")?
+        std.sys.write_text("/home/u/.gambit/config.json", "{\"showThinking\":true}")?
+        std.sys.write_text("/home/u/.gambit/model-selection.json", "{\"modelId\":\"saved/model\",\"reasoningEffort\":\"medium\"}")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.provider_keys == [("OPENROUTER_API_KEY", "from-dotenv")]
+        assert gambit.paths.to_slash(cfg.gambit_dir) == "/home/u/.gambit"
+        assert gambit.paths.to_slash(cfg.workspace_root) == "/w"
+        // The saved /model choice beats the process env, which beats .env.
+        assert cfg.model == .Some("saved/model")
+        assert cfg.reasoning_effort == .Some("medium")
+        assert cfg.show_reasoning
+    }
+}
+
+test "process environment wins over .env" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("OPENROUTER_MODEL", "env/model")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "OPENROUTER_API_KEY=dotenv-key\nOPENROUTER_MODEL=dotenv/model\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.provider_keys == [("OPENROUTER_API_KEY", "dotenv-key")]
+        assert cfg.model == .Some("env/model")
+    }
+}
+
+test "GAMBIT_DATA_HOME and WORKSPACE_ROOT relocate the directories" {
+    let map = std.sys.EnvMap.from([
+        ("HOME", "/home/u"),
+        ("GAMBIT_DATA_HOME", "/data/gambit"),
+        ("WORKSPACE_ROOT", "sub/project"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/data/gambit")?
+        std.sys.write_text("/data/gambit/config.json", "{\"theme\":\"nord\"}")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert gambit.paths.to_slash(cfg.gambit_dir) == "/data/gambit"
+        assert gambit.paths.to_slash(cfg.workspace_root) == "/w/sub/project"
+        assert cfg.theme == .Some("nord")
+    }
+}
+
+test "a malformed .env is reported" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.env", "this line has no equals sign\n")?
+        let result = try load_config("/w", Option.None, false)
+        match result {
+            .Ok(_) => assert false
+            .Err(err) => assert !std.text.show(err).is_empty()
+        }
+    }
+}
+
+test "missing .env is fine" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.provider_keys.is_empty()
+        assert cfg.model.is_none()
+        assert !cfg.show_reasoning
+    }
+}
+
+test "write_model_selection persists a choice that load_config reads back" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        assert write_model_selection("/home/u/.gambit", "saved/pick", Option.Some("high"), Option.None)
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.model == .Some("saved/pick")
+        assert cfg.reasoning_effort == .Some("high")
+        let text = std.sys.Fs.read_text("/home/u/.gambit/model-selection.json")?
+        assert text.contains("\"modelId\":\"saved/pick\"")
+        assert text.contains("\"reasoningEffort\":\"high\"")
+        assert text.contains("\"providerSlug\":null")
+    }
+}
+
+test "saving a theme keeps the rest of the settings, and never replaces a damaged file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.write_text("/g/config.json", "{\"theme\":\"nord\",\"providers\":{\"openrouter\":{\"apiKey\":\"k\"},\"other\":{\"x\":[1,2.50]}}}")?
+        assert write_theme("/g", "dracula")
+        let saved = std.json.Value.parse(std.sys.Fs.read_text("/g/config.json")?)?
+        assert saved == std.json.Value.parse("{\"providers\":{\"openrouter\":{\"apiKey\":\"k\"},\"other\":{\"x\":[1,2.50]}},\"theme\":\"dracula\"}")?
+        std.sys.write_text("/g/config.json", "{\"providers\":")?
+        assert !write_theme("/g", "nord")
+        assert std.sys.Fs.read_text("/g/config.json")? == "{\"providers\":"
+    }
+}
+
+test "the environment limits and names project documents" {
+    let env = pairs([("PROJECT_DOC_MAX_BYTES", "100"), ("PROJECT_DOC_FALLBACK_FILENAMES", "CLAUDE.md; README.md,,")])?
+    let cfg = merge_config(env, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert cfg.doc_bytes == .Some(100) && cfg.doc_names == ["CLAUDE.md", "README.md"]
+    let odd = merge_config(pairs([("PROJECT_DOC_MAX_BYTES", "many")])?, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert odd.doc_bytes.is_none() && odd.doc_names.is_empty()
+}

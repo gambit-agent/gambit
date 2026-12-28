@@ -1,0 +1,200 @@
+/// Servers on the network.
+namespace gambit.mcp
+
+const MAX_ANSWER: u64 = 32 * 1024 * 1024
+
+/// One message on its way.
+struct Posted {
+    line: str,
+    method: str,
+    era: Era,
+    session: str = "",
+    /// What the request is about, for whoever passes it on.
+    subject: str = "",
+}
+
+/// The entry of the parameters that modern servers want in a header.
+fn subject_of(method: str, params: std.json.Value) -> str {
+    let name = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        "tasks/get" | "tasks/cancel" => "taskId",
+        _ => return "",
+    }
+    if params.get_view(name) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+/// A header can only hold plain characters.
+fn header_text(text: str) -> str {
+    let is_plain = text.trim() == text && !text.starts_with("=?base64?")
+    for i in 0..text.len() {
+        is_plain = is_plain && text.byte(i) >= ' ' && text.byte(i) < 127
+    }
+    if is_plain { text.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?=" }
+}
+
+/// Sends a message and answers with the result and the session. The result is empty for a message
+/// that gets none.
+fn post(server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> (str, str) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { McpError } {
+    let url = (server.url ?? "").clone()
+    if url.is_empty() {
+        fail failed("streamable-http transport requires 'url'.")
+    }
+    let headers = server.headers()
+    headers.push(("Accept", "application/json, text/event-stream"))
+    headers.push(("User-Agent", "gambit"))
+    if message.era == Era.Modern {
+        headers.push(("MCP-Protocol-Version", MODERN.clone()))
+        headers.push(("Mcp-Method", message.method.clone()))
+        if !message.subject.is_empty() {
+            headers.push(("Mcp-Name", header_text(message.subject)))
+        }
+    } else if message.method != "initialize" {
+        headers.push(("MCP-Protocol-Version", LEGACY.clone()))
+        if !message.session.is_empty() {
+            headers.push(("Mcp-Session-Id", message.session.clone()))
+        }
+    }
+    let request = http.ClientRequest.post(url)
+    for (name, value) in headers {
+        request = request.with_header(name, value) catch { _ => fail failed("the header ${name} cannot be sent") }
+    }
+    request.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: limit_ms, idle_ms: limit_ms, total_ms: limit_ms }
+    request.body = .Json { data: message.line.clone() }
+    let stream = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true }) catch { error => fail failed(error.describe()) }
+    let status = stream.status()
+    let session = (stream.header("Mcp-Session-Id") ?? message.session).clone()
+    let is_stream = (stream.header("Content-Type") ?? "").lower().starts_with("text/event-stream")
+    let answer = if status >= 200 && status < 300 && is_stream { read_events(mut stream, stopped) } else { read_body(mut stream, stopped) }
+    http.HttpStream.close(move stream)
+    let said = answer?
+    if status == 202 || (said.is_empty() && status >= 200 && status < 300) {
+        return ("", session)
+    }
+    if read_message(said) is .Answer { reply, .. } {
+        return (reply.clone()?, session)
+    }
+    let hint = if status == 401 || status == 403 { " It does not accept the key or token." } else { "" }
+    fail failed("the server answered ${status}.${hint}")
+}
+
+fn read_body(mut stream: http.HttpStream, stopped: || -> bool) -> Result<str, McpError> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes: Vec<u8> = []
+    loop {
+        if stopped() {
+            return Result<str, McpError>.Err(failed("[tool cancelled before completion]"))
+        }
+        match try stream.next_chunk() {
+            .Ok(.Some(more)) => bytes.append_move(more),
+            .Ok(.None) => break,
+            .Err(error) => return Result<str, McpError>.Err(failed(error.describe())),
+        }
+        if bytes.len() > MAX_ANSWER {
+            return Result<str, McpError>.Err(failed("the answer is too long"))
+        }
+    }
+    Result<str, McpError>.Ok(std.text.from_utf8_lossy(bytes).trim().clone())
+}
+
+/// The reply among the events of a stream. News before it are left out.
+fn read_events(mut stream: http.HttpStream, stopped: || -> bool) -> Result<str, McpError> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parser = http.SseParser.new()
+    loop {
+        if stopped() {
+            return Result<str, McpError>.Err(failed("[tool cancelled before completion]"))
+        }
+        match try stream.next_sse(mut parser) {
+            .Ok(.Some(event)) => if read_message(event.data) is .Answer { .. } {
+                return Result<str, McpError>.Ok(event.data.clone())
+            },
+            .Ok(.None) => return Result<str, McpError>.Err(failed("the answer ended early")),
+            .Err(error) => return Result<str, McpError>.Err(failed(error.describe())),
+        }
+    }
+}
+
+/// Finds out how to speak to a server on the network, and what tools it has.
+fn begin_remote(hub: Hub, number: u64, server: Server) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { McpError } {
+    let stopped = false
+    let ask = Posted { line: request_line(new_ticket(hub), "server/discover", dress(empty_object(), .Modern)), method: "server/discover", era: .Modern }
+    let (era, session): (Era, str) = match try post(server, ask, START_MS, { => stopped }) {
+        .Ok((answer, _)) if answer.contains(MODERN) => (.Modern, ""),
+        _ => {
+            let first = Posted { line: request_line(new_ticket(hub), "initialize", hello().encode()), method: "initialize", era: .Legacy }
+            let (_, session) = post(server, first, START_MS, { => stopped })?
+            let done = Posted { line: notice_line("notifications/initialized", .None), method: "notifications/initialized", era: .Legacy, session: session.clone() }
+            let _ = post(server, done, LIST_MS, { => stopped })?
+            (.Legacy, session)
+        }
+    }
+    let tools: Vec<RemoteTool> = []
+    let params = empty_object()
+    for _ in 0..MAX_PAGES {
+        let ask = Posted { line: request_line(new_ticket(hub), "tools/list", dress(params, era)), method: "tools/list", era, session: session.clone() }
+        let (more, next) = read_tools(server.name, post(server, ask, LIST_MS, { => stopped })?.0)
+        tools.append_move(more)
+        let .Some(cursor) = next else { break }
+        params = with_entries(empty_object(), [("cursor", .Some(text_value(cursor)))])
+    }
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            state.links[i].era = era
+            state.links[i].session = session.clone()
+            state.links[i].tools = tools.clone()
+        }
+    }
+    hub.set_state(number, .Ready)
+}
+
+fn keep_link(hub: Hub, number: u64, variables: Vec<(str, str)>) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let found: Option<Server> = hub.state.with { mut state => if find_link(state, number) is .Some(i) { .Some(state.links[i].server.clone()) } else { .None } }
+    let .Some(server) = found else { return }
+    if server.is_local() {
+        keep_program(hub, number, server, variables)
+    } else if (try begin_remote(hub, number, server)) is .Err(error) {
+        hub.set_state(number, .Failed(error.message.clone()))
+    }
+}
+
+/// Looks after links, each in a task of its own, until the queue is closed. `variables` are those
+/// of the environment, which programs inherit.
+pub fn keep_links(state: std.sync.Mutex<HubState>, queue: std.sync.Channel<u64>, changed: gambit.bell.Bell, variables: Vec<(str, str)>) needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let number = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
+            running.push(fork { keep_link(Hub { state, queue, changed }, number, variables) })
+        }
+        Hub.close(Hub { state, queue, changed })
+        std.Vec.drain_with(move running, { move task => std.tasks.Task.join_ok(move task) })
+    }
+}

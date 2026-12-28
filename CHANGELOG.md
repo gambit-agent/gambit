@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Gambit is rewritten in [Blood](https://github.com/anomalyco/blood). It is one program of about 13 MB instead of 180, starts faster and needs far less memory with many agents. Conversations, settings, rules and memories of earlier versions go on working.
+- Workflow scripts are written in Lua instead of JavaScript.
+- `runAgents` takes up to 50 agents and workflows up to 1,000, with at most 64 at work at the same time. By default 8 and 16 work at the same time.
+- Images are drawn in coloured blocks only. Sharp ones for terminals with Kitty or Sixel graphics are to come back.
+- `gambit update` always downloads the whole program, which is now smaller than the parts were.
+
+### Removed
+- JavaScript plugins, also those of `.opencode/plugins`. Hooks, skills, MCP servers and Lua scripts cover most of what they did.
+- `Alt+S`; use `/sidebar`. `Tab` no longer shows thinking; set `showThinking` in `config.json`, or press `Ctrl+O`.
+- The settings `maxDepth` and `animations`, and the variables `GAMBIT_MAX_DELEGATION_DEPTH`, `GAMBIT_MAX_AGENT_STEPS` (use `--max-steps`), `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `SKILL_CATALOG_CHAR_BUDGET`, `OPENROUTER_REFERRER` and `OPENROUTER_TITLE`.
+
 ### Security
 - `gambit update` refuses to run in a folder whose `.env` file sets `GAMBIT_REPO` or `GAMBIT_BIN_DIR`. A downloaded project could have replaced Gambit that way.
 - `schedule` no longer runs shell commands inside a custom command, or a built-in command such as `/permissions` that a custom one is named after, without permission. It asks before it schedules anything, as other tools that start work do.

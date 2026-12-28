@@ -1,0 +1,149 @@
+/// `/loop`, and what a run of a loop starts.
+namespace gambit.launch
+
+const DEFAULT_CHECK_INTERVAL: i64 = 600_000
+const DEFAULT_CHECK_PROMPT: str = "Say what changed."
+
+pub const LOOP_USAGE: str = """
+Usage: /loop <interval> <prompt>, for example "/loop 10m look at the build and fix what broke". The prompt can be a command such as /review.
+With a command in backquotes before the prompt, only the command runs each time. The model starts when its output has changed, so waiting costs nothing.
+/loop <prompt> leaves the timing to the model.
+/loop stop [number|all] ends loops. They run while Gambit is open, and for 7 days at most.
+"""
+
+const CHOOSE_TIMES: str = """
+[Gambit note about the user message that follows, not written by the user]
+The user wants this done now and then again, and leaves the timing to you. Do it now. Then decide how it goes on, using the tool "schedule":
+- "every" for something regular; add "check" whenever a cheap command can tell whether there is anything to do, because then waiting costs nothing;
+- "in" when the best time for the next look depends on what you found; the run then schedules the one after it;
+- a background command when you only wait for one thing that ends by itself, such as a build: you are told when it does;
+- nothing when it is already done.
+Close by saying in one line when it goes on and when it ends.
+"""
+
+/// What `/loop` asks for.
+@derive(std.Eq, std.Show)
+pub enum LoopInput {
+    Say { text: str },
+    /// The model decides about the times.
+    Turn { start: TurnStart },
+    Add { wanted: gambit.agent.NewLoop },
+    Stop { ids: Vec<str>, text: str },
+}
+
+fn describe_loops(loops: Vec<(gambit.agent.Task, gambit.loops.Loop)>) -> str {
+    if loops.is_empty() {
+        return "No loops."
+    }
+    let lines: Vec<str> = []
+    for i in 0..loops.len() {
+        let (task, one) = loops[i]
+        lines.push("${i + 1}. ${task.title}\n   ${task.progress}${if one.check.is_empty() { "" } else { "\n   Only when this prints something new: ${one.check}" }}")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn stop_loops(loops: Vec<(gambit.agent.Task, gambit.loops.Loop)>, which: str) -> LoopInput {
+    if loops.is_empty() {
+        return .Say("No loops to stop.")
+    }
+    let number = std.num.parse_u64(which) ?? 0
+    let ids: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in 0..loops.len() {
+        if which == "all" || (which.is_empty() && loops.len() == 1) || number == i + 1 {
+            ids.push(loops[i].0.id.clone())
+            lines.push("Stopped: ${loops[i].0.title}")
+        }
+    }
+    if ids.is_empty() { .Say("Which one? /loop stop <number>, or /loop stop all.\n\n${describe_loops(loops)}") } else { .Stop { ids, text: std.text.join(lines, "\n") } }
+}
+
+/// Splits off a command in backquotes at the start.
+fn split_check(text: str) -> (str, str) {
+    if !text.starts_with("`") {
+        return ("", text.clone())
+    }
+    let end = text[1..].find("`") ?? return ("", text.clone())
+    (text[1..1 + end].trim().clone(), text[end + 2..].trim().clone())
+}
+
+/// Reads what follows `/loop`.
+pub fn read_loop(ready: Ready, board: gambit.agent.Board, session: str, argument: str) -> LoopInput needs { std.sys.Fs, std.sys.Clock } {
+    let text = argument.trim().clone()
+    let loops = board.loops(session)
+    let first = std.text.lower(text[0..text.find(" ") ?? text.len()])
+    if text.is_empty() || (first == std.text.lower(text) && (first == "list" || first == "help" || first == "?")) {
+        return .Say("${describe_loops(loops)}\n\n${LOOP_USAGE.trim()}")
+    }
+    let rest_of_stop = text[first.len()..].trim().clone()
+    if (first == "stop" || first == "cancel") && (rest_of_stop.is_empty() || rest_of_stop == "all" || (std.num.parse_u64(rest_of_stop) ?? 0) > 0) {
+        return stop_loops(loops, rest_of_stop)
+    }
+    let (every, rest) = gambit.loops.split_interval(text)
+    let (check, after_check) = split_check(rest)
+    let prompt = if after_check.is_empty() && !check.is_empty() { DEFAULT_CHECK_PROMPT.clone() } else { after_check }
+    if gambit.loops.refuse_prompt(prompt, true) is .Some(why) {
+        return .Say("${why}\n\n${LOOP_USAGE.trim()}")
+    }
+    if every.is_none() && check.is_empty() && !gambit.loops.is_command(prompt) {
+        let start = start_prompt(ready, prompt)
+        let mentioned = if start.files.is_empty() { "" } else { "\n\nWhat the user wants, with the files they mentioned:\n\n${start.prompt}" }
+        return .Turn(TurnStart { prompt: "/loop ${text}", hidden: .Some("${CHOOSE_TIMES.trim()}${mentioned}"), ..start })
+    }
+    let interval = every ?? DEFAULT_CHECK_INTERVAL
+    if interval < gambit.loops.MINUTE_MS || interval > gambit.loops.MAX_AGE_MS {
+        return .Say("The interval has to be between 1 minute and 7 days.")
+    }
+    let (now, _) = gambit.agent.clock_now()
+    .Add(gambit.agent.NewLoop { prompt, by_user: true, every: interval, first_at: now, check })
+}
+
+/// What the user is told about a new loop.
+pub fn describe_new_loop(one: gambit.loops.Loop) -> str {
+    let checked = if one.check.is_empty() { "" } else { "\nAfter that only when this prints something new: ${one.check}" }
+    "Every ${gambit.loops.span_text(one.every_ms)}, starting now: ${one.prompt}${checked}\n/loop lists loops, /loop stop ends this one."
+}
+
+/// What a run of a loop starts.
+@derive(std.Eq, std.Show)
+pub enum RunStart {
+    Turn { start: TurnStart },
+    Compact { focus: str },
+    /// There is nothing for the model to do.
+    Say { text: str, is_error: bool },
+}
+
+/// Prepares a run. What the model wrote itself is not looked through for files.
+pub fn start_run(ready: Ready, mut session: gambit.session.Session, mode: gambit.permissions.Mode, run: gambit.loops.Run) -> RunStart needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.tools.ToolError, gambit.session.SessionError } {
+    let prompt = run.prompt.trim().clone()
+    let at = prompt.find(" ") ?? prompt.len()
+    let argument = prompt[at..].trim().clone()
+    let start = match if gambit.loops.is_command(prompt) { prompt[0..at].clone() } else { "" } {
+        "/compact" => return .Compact(argument),
+        "/team" => start_team(ready, argument),
+        "/swarm" => start_swarm(ready, argument),
+        "/review" => match start_review(ready, session, argument, mode) {
+            .Turn(start) => start.clone(),
+            .Say { text, is_error } => return .Say { text: text.clone(), is_error },
+        },
+        "/goal" => match answer_goal(ready, mut session, argument)? {
+            .Turn(start) => start.clone(),
+            .Say { text, is_error } => return .Say { text: text.clone(), is_error },
+        },
+        "/skill" => {
+            let end = argument.find(" ") ?? argument.len()
+            start_skill(ready, argument[0..end], argument[end..])?
+        }
+        "" => if run.by_user { start_message(ready, prompt, []) } else { TurnStart { prompt } },
+        // What the model scheduled does not get to run shell commands this way.
+        name => if run.by_user { start_command(ready, name, argument, { => false })? } else { TurnStart { prompt } },
+    }
+    let hidden = if start.hidden is .Some(text) { "${run.context}\n\n${text}" } else { run.context.clone() }
+    .Turn(TurnStart { hidden: .Some(hidden), ..start })
+}

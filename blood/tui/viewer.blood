@@ -1,0 +1,348 @@
+/// The change viewer (Ctrl+G): what this conversation changed, or everything that is not committed.
+namespace gambit.tui
+
+const LIST_COLUMNS: u64 = 36
+/// Title, key hints and the space around them.
+const VIEWER_CHROME: u64 = 6
+/// Below this, two versions next to each other are too narrow to read.
+const MIN_SPLIT_COLUMNS: u64 = 120
+const MIN_LIST_COLUMNS: u64 = 90
+const SIDE_STEP: u64 = 8
+
+@derive(std.Eq, std.Show)
+pub struct Viewer {
+    /// Everything that is not committed, instead of what this conversation changed.
+    pub all: bool = false,
+    /// `.None` while they are read.
+    pub files: Option<Vec<ChangedFile>> = .None,
+    pub no_repository: bool = false,
+    pub index: u64 = 0,
+    pub top: u64 = 0,
+    pub left: u64 = 0,
+    /// Before and after side by side, where there is room.
+    pub split: bool = false,
+    /// Rows in view and altogether, as last drawn.
+    pub page: u64 = 1,
+    pub total: u64 = 0,
+}
+
+/// One row of the viewer, by the lines on it.
+@derive(std.Eq, std.Show, Copy)
+enum ViewRow {
+    /// Lines that did not change and are left out.
+    Gap(u64),
+    One(u64),
+    Two(Option<u64>, Option<u64>),
+}
+
+/// The rows of a file, with a mark where unchanged lines are left out.
+fn view_rows(lines: Vec<ChangeLine>, split: bool) -> Vec<ViewRow> {
+    let out: Vec<ViewRow> = []
+    let (next_old, next_new): (u64, u64) = (1, 1)
+    // Removed and added lines that wait for their partners.
+    let (removed, added): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let expected = if line.kind == ChangeKind.Removed { next_old } else { next_new }
+        let hidden = if line.number > expected { line.number - expected } else { 0 }
+        if line.kind == ChangeKind.Same || hidden > 0 || (line.kind == ChangeKind.Removed && !added.is_empty()) {
+            pair_up(mut out, mut removed, mut added)
+        }
+        if hidden > 0 && i > 0 {
+            out.push(.Gap(hidden))
+        }
+        next_old += hidden
+        next_new += hidden
+        if line.kind != ChangeKind.Added {
+            next_old += 1
+        }
+        if line.kind != ChangeKind.Removed {
+            next_new += 1
+        }
+        if !split {
+            out.push(.One(i))
+        } else if line.kind == ChangeKind.Same {
+            out.push(.Two(.Some(i), .Some(i)))
+        } else if line.kind == ChangeKind.Removed {
+            removed.push(i)
+        } else {
+            added.push(i)
+        }
+    }
+    pair_up(mut out, mut removed, mut added)
+    out
+}
+
+fn pair_up(mut out: Vec<ViewRow>, mut removed: Vec<u64>, mut added: Vec<u64>) {
+    for i in 0..std.num.max(removed.len(), added.len()) {
+        out.push(.Two(if i < removed.len() { .Some(removed[i]) } else { .None }, if i < added.len() { .Some(added[i]) } else { .None }))
+    }
+    removed = []
+    added = []
+}
+
+/// Asks for the changed files, for the viewer or, without it, for the sidebar.
+fn read_changes(mut s: AppState) {
+    if s.viewer is .Some(viewer) {
+        s.chores.push(.ReadChanges { session: s.session.clone(), all: viewer.all })
+    }
+}
+
+/// Counts what has changed, once at a time.
+fn count_changes(mut s: AppState) {
+    if s.counting_changes {
+        s.changes_stale = true
+        return
+    }
+    s.counting_changes = true
+    s.chores.push(.CountChanges { session: s.session.clone() })
+}
+
+fn take_counted(mut s: AppState, session: str, changes: Vec<Changed>) {
+    if session != s.session {
+        return
+    }
+    s.counting_changes = false
+    s.changes = changes.clone()
+    if std.mem.replace(mut s.changes_stale, false) {
+        count_changes(mut s)
+    } else if s.viewer is .Some(viewer) && !viewer.all {
+        read_changes(mut s)
+    }
+}
+
+/// Opens the viewer at a file of the sidebar's list.
+pub fn open_viewer(mut s: AppState, index: u64) {
+    s.viewer = .Some(Viewer { all: s.changes.is_empty(), index })
+    read_changes(mut s)
+}
+
+fn take_files(mut s: AppState, all: bool, files: Option<Vec<ChangedFile>>) {
+    let .Some(viewer) = std.mem.take(mut s.viewer) else { return }
+    if viewer.all == all {
+        viewer.no_repository = files.is_none()
+        viewer.files = .Some((files ?? []).clone())
+    }
+    s.viewer = .Some(viewer)
+}
+
+fn Viewer.file_count(viewer: Viewer) -> u64 { if viewer.files is .Some(files) { files.len() } else { 0 } }
+
+/// The selected file, by its number.
+fn Viewer.selected(viewer: Viewer) -> u64 { std.num.min(viewer.index, std.num.max(viewer.file_count(), 1) - 1) }
+
+fn Viewer.scroll_by(mut viewer: Viewer, count: u64, down: bool) {
+    let last = if viewer.total > viewer.page { viewer.total - viewer.page } else { 0 }
+    let at = std.num.min(viewer.top, last)
+    viewer.top = if down { std.num.min(at + count, last) } else { at - std.num.min(at, count) }
+}
+
+fn Viewer.choose(mut viewer: Viewer, index: u64) {
+    viewer.index = index
+    viewer.top = 0
+    viewer.left = 0
+}
+
+fn viewer_key(mut s: AppState, ev: tui.KeyEvent) {
+    let .Some(viewer) = std.mem.take(mut s.viewer) else { return }
+    if ev.code == terminal.KEY_ESCAPE || (ev.code == 'q' && ev.mods == 0) || is_ctrl(ev, 'g') {
+        return
+    }
+    let count = viewer.file_count()
+    let shift = (ev.mods & terminal.MOD_SHIFT) != 0
+    let code = ev.code
+    if shift && code == terminal.KEY_LEFT {
+        viewer.left -= std.num.min(viewer.left, SIDE_STEP)
+    } else if shift && code == terminal.KEY_RIGHT {
+        viewer.left += SIDE_STEP
+    } else if (code == terminal.KEY_LEFT || code == 'h') && count > 0 {
+        viewer.choose(moved(viewer.selected(), count, false))
+    } else if (code == terminal.KEY_RIGHT || code == 'l' || code == terminal.KEY_TAB) && count > 0 {
+        viewer.choose(moved(viewer.selected(), count, true))
+    } else if code == terminal.KEY_UP || code == 'k' {
+        viewer.scroll_by(1, false)
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        viewer.scroll_by(1, true)
+    } else if code == terminal.KEY_PAGE_UP {
+        let page = viewer.page
+        viewer.scroll_by(page, false)
+    } else if code == terminal.KEY_PAGE_DOWN || code == ' ' {
+        let page = viewer.page
+        viewer.scroll_by(page, true)
+    } else if code == terminal.KEY_HOME {
+        viewer.top = 0
+    } else if code == terminal.KEY_END {
+        let all = viewer.total
+        viewer.scroll_by(all, true)
+    } else if code == 's' {
+        viewer.split = !viewer.split
+        viewer.top = 0
+    } else if code == 'g' {
+        s.viewer = .Some(Viewer { all: !viewer.all, split: viewer.split })
+        read_changes(mut s)
+        return
+    }
+    s.viewer = .Some(viewer)
+}
+
+/// Text without its first `count` cells.
+fn skip_cells(pieces: Vec<Piece>, count: u64) -> Vec<Piece> {
+    let left = count
+    let out: Vec<Piece> = []
+    for piece in pieces {
+        let at: u64 = 0
+        while left > 0 && at < piece.text.len() {
+            at += 1
+            while at < piece.text.len() && (piece.text.byte(at) & 192) == 128 {
+                at += 1
+            }
+            left -= 1
+        }
+        if at < piece.text.len() {
+            out.push(Piece { text: piece.text[at..].clone(), ..piece.clone() })
+        }
+    }
+    out
+}
+
+/// A line in exactly `cols` cells. `before` shows its number before the change.
+fn line_pieces(line: Option<ChangeLine>, language: str, digits: u64, skipped: u64, cols: u64, before: bool) -> Vec<Piece> {
+    let .Some(shown) = line else { return [Piece { text: blanks(cols), ground: .Some(.Panel) }] }
+    let (sign, ink, ground) = sign_of(shown.kind)
+    let number = std.text.show(if before && shown.kind == ChangeKind.Same { shown.old } else { shown.number })
+    let pieces: Vec<Piece> = [Piece { text: "${blanks(digits - std.num.min(digits, number.len()))}${number} ${sign} ", ink }]
+    let highlighter = gambit.markdown.Highlighter.new(language)
+    pieces.append_move(skip_cells(code_pieces(shown, mut highlighter), skipped))
+    let out: Vec<Piece> = []
+    let used: u64 = 0
+    for piece in fit(pieces, cols) {
+        used += gambit.markdown.width_of(piece.text)
+        out.push(Piece { ground: if piece.ground.is_some() { piece.ground } else { ground }, ..piece.clone() })
+    }
+    out.push(Piece { text: blanks(cols - std.num.min(cols, used)), ground })
+    out
+}
+
+fn letter_of(file: ChangedFile) -> (str, Ink) {
+    if file.is_new {
+        return ("A", .Added)
+    }
+    if file.is_gone {
+        return ("D", .Removed)
+    }
+    (if file.old_path.is_empty() { "M" } else { "R" }, .Muted)
+}
+
+/// The rows of the selected file that are in view.
+fn file_rows(mut viewer: Viewer, file: ChangedFile, cols: u64, split: bool) -> Vec<Row> {
+    let rows = view_rows(file.lines, split)
+    viewer.total = rows.len()
+    viewer.scroll_by(0, true)
+    if rows.is_empty() {
+        return [Row { pieces: [Piece { text: "No text to show: a binary, very large or renamed file.", ink: .Muted }] }]
+    }
+    let widest: u64 = 0
+    for line in file.lines {
+        widest = std.num.max(widest, std.num.max(line.number, line.old))
+    }
+    let digits = std.num.max(3, std.text.show(widest).len())
+    let language = gambit.markdown.language_of(file.path)
+    let out: Vec<Row> = []
+    for i in viewer.top..std.num.min(rows.len(), viewer.top + viewer.page) {
+        let pieces: Vec<Piece> = match rows[i] {
+            .Gap(hidden) => [Piece { text: "${blanks(digits)} ⋯ ${hidden} unchanged ${if hidden == 1 { "line" } else { "lines" }}", ink: .Muted, dim: true }],
+            .One(at) => line_pieces(.Some(file.lines[at].clone()), language, digits, viewer.left, cols, false),
+            .Two(left, right) => {
+                let half = (cols - 1) / 2
+                let one: Option<ChangeLine> = if left is .Some(at) { .Some(file.lines[at].clone()) } else { .None }
+                let two: Option<ChangeLine> = if right is .Some(at) { .Some(file.lines[at].clone()) } else { .None }
+                let both = line_pieces(one, language, digits, viewer.left, half, true)
+                both.push(Piece { text: " " })
+                both.append_move(line_pieces(two, language, digits, viewer.left, cols - 1 - half, false))
+                both
+            }
+        }
+        out.push(Row { pieces })
+    }
+    out
+}
+
+fn draw_viewer(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let .Some(viewer) = std.mem.take(mut s.viewer) else { return }
+    let theme = s.theme
+    let inner = if width > 5 { width - 4 } else { 1 }
+    viewer.page = if height > VIEWER_CHROME + 1 { height - VIEWER_CHROME } else { 1 }
+    viewer.total = 0
+    let files = viewer.files ?? []
+    let selected = viewer.selected()
+    let can_split = width >= MIN_SPLIT_COLUMNS
+    let split = viewer.split && can_split
+    let with_list = width >= MIN_LIST_COLUMNS && files.len() > 1
+    let cols = if with_list { inner - LIST_COLUMNS - 2 } else { inner }
+
+    let heading: Vec<Piece> = [Piece { text: if viewer.all { "Not committed" } else { "Changes in this conversation" }, ink: .Accent, bold: true }]
+    let stat: Vec<Piece> = []
+    let body: Vec<Row> = []
+    if files.is_empty() {
+        let text = if viewer.files.is_none() { "Reading…" } else if viewer.no_repository { "This folder is not in a git repository." } else if viewer.all { "Everything is committed." } else { "Nothing changed in this conversation yet. G shows everything that is not committed." }
+        body.push(Row { pieces: [Piece { text, ink: .Muted }] })
+    } else {
+        let file = files[selected]
+        heading.push(Piece { text: "  ${if file.old_path.is_empty() { "" } else { "${file.old_path} → " }}${file.path}", ink: .Heading })
+        stat = counts_of(count_lines([file.clone()], .Added), count_lines([file.clone()], .Removed))
+        if files.len() > 1 {
+            stat.push(Piece { text: "  ${selected + 1} of ${files.len()}", ink: .Muted })
+        }
+        body = file_rows(mut viewer, file, cols, split)
+    }
+    let taken = gambit.markdown.width_of(Row { pieces: stat.clone() }.text())
+    let from = std.num.min(selected - std.num.min(selected, viewer.page / 2), files.len() - std.num.min(files.len(), viewer.page))
+
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .xy(2, 1), background: color(theme, .Background) }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            draw_pieces(mut v, theme, fit(heading, inner - std.num.min(inner, taken + 2)))
+            v.spacer(.Fill, .fixed(1))
+            draw_pieces(mut v, theme, stat)
+        }
+        draw_row(mut v, theme, Row {})
+        for i in 0..viewer.page {
+            v.row(tui.Box { width: .Fill, height: .fixed(1), clip: true }) { mut v =>
+                if with_list {
+                    let at = from + i
+                    v.row(tui.Box { width: .fixed((LIST_COLUMNS + 2).to_u16()), height: .fixed(1) }) { mut v =>
+                        if at < files.len() {
+                            let (letter, ink) = letter_of(files[at])
+                            let ground: Option<Ink> = if at == selected { .Some(.SelectedGround) } else { .None }
+                            let name = ui.tokens.fit(files[at].path, LIST_COLUMNS - 4, .Middle)
+                            draw_pieces(mut v, theme, [
+                                Piece { text: " ${letter} ", ink, ground },
+                                Piece { text: "${name}${blanks(LIST_COLUMNS - 3 - std.num.min(LIST_COLUMNS - 3, gambit.markdown.width_of(name)))}", ink: if at == selected { .Selected } else { .Body }, ground },
+                            ])
+                            v.on_click(Msg.Click { hit: .File(at) })
+                        }
+                    }
+                }
+                draw_row(mut v, theme, if i < body.len() { body[i].clone() } else { Row {} })
+            }
+        }
+        draw_row(mut v, theme, Row {})
+        let hints: Vec<(str, str)> = []
+        if files.len() > 1 {
+            hints.push(("← →", "file"))
+        }
+        hints.push(("↑ ↓", "scroll"))
+        if can_split {
+            hints.push(("S", if split { "one column" } else { "side by side" }))
+        }
+        hints.push(("G", if viewer.all { "this conversation" } else { "all not committed" }))
+        hints.push(("Esc", "close"))
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            draw_pieces(mut v, theme, key_hints(hints))
+            v.spacer(.Fill, .fixed(1))
+            if viewer.total > viewer.page {
+                draw_pieces(mut v, theme, [Piece { text: "${(viewer.top + viewer.page) * 100 / viewer.total}%", ink: .Muted }])
+            }
+        }
+    }
+    s.viewer = .Some(viewer)
+}

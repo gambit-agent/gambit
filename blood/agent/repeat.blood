@@ -1,0 +1,448 @@
+/// Loops on the board. A loop is a task that waits: `keep_time` looks at the clock for all of them,
+/// a check runs in a task of its own, and the front end takes the runs that are due when the
+/// conversation is idle.
+namespace gambit.agent
+
+const TICK_NS: u64 = 500_000_000
+const CHECK_LIMIT_NS: u64 = 60_000_000_000
+
+/// What a new loop is to do.
+@derive(std.Eq, std.Show)
+pub struct NewLoop {
+    pub prompt: str,
+    /// Empty for the start of the prompt.
+    pub title: str = "",
+    pub by_user: bool,
+    /// Milliseconds, 0 for once.
+    pub every: i64 = 0,
+    pub first_at: i64,
+    pub check: str = "",
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ScheduleArgs {
+    /// What to do then. You get it as a message in this conversation. Say what to look at, what to do about it and when it is finished.
+    pub prompt: str,
+    /// Short name for the user.
+    pub title: Option<str> = .None,
+    /// Once, after this time: "20m", "2h".
+    pub in: Option<str> = .None,
+    /// Once at this local time: "18:30", or "2027-01-05 09:00".
+    pub at: Option<str> = .None,
+    /// Again and again: "10m", "1h", "1d". With "at" or "in" for the first time, otherwise after one interval.
+    pub every: Option<str> = .None,
+    /// Only with "every": a quick shell command that changes nothing. You are only woken when its output changed, for example `gh pr list --json number,headRefOid`. Leave out of its output what always changes, such as times.
+    pub check: Option<str> = .None,
+}
+
+const SCHEDULE: str = "Get a prompt later, once or repeatedly: to remind the user, look at something every few minutes, or go on with something when it is ready. It returns at once. Each run starts when the conversation is idle, and works only while Gambit is open. To wait for something that ends by itself, such as a build or `gh run watch`, start it with bash in the background instead: you are told when it ends. listTasks shows what is scheduled, cancelTask ends it."
+
+fn schedule_defs() -> Vec<gambit.providers.ToolDef> { [def<ScheduleArgs>("schedule", SCHEDULE)] }
+
+/// The time in milliseconds, and how far the user's clock is ahead of UTC in seconds.
+pub fn clock_now() -> (i64, i64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    (now.ns / 1_000_000, std.sys.Clock.zone_offset(now) ?? 0)
+}
+
+/// Changes a loop on the board and what is shown about it. `.None` when it is over.
+fn change_loop<T>(mut state: BoardState, number: u64, clock: (i64, i64), edit: |mut gambit.loops.Loop| -> T) -> Option<T> {
+    let .Some(i) = find_number(state, number) else { return .None }
+    if state.entries[i].task.status.is_over() {
+        return .None
+    }
+    let .Loop { one, config } = state.entries[i].work.clone() else { return .None }
+    let changed = one.clone()
+    let result = edit(mut changed)
+    state.entries[i].task.progress = changed.describe(clock.0, clock.1)
+    state.entries[i].task.status = if changed.phase is .Running { .Running } else { .Waiting }
+    state.entries[i].work = .Loop { one: changed, config: config.clone() }
+    .Some(result)
+}
+
+/// Ends a loop, and tells the user why when it was not their doing.
+fn end_loop(mut state: BoardState, number: u64, after: gambit.loops.After, now: u64) -> Option<str> {
+    let .Ended { summary, failed, note } = after else { return .None }
+    let .Some(i) = find_number(state, number) else { return .None }
+    let task = state.entries[i].task.clone()
+    state.entries[i].task = Task { status: if failed { .Failed } else { .Completed }, progress: summary.clone(), finished: now, ..task.clone() }
+    if note.is_empty() {
+        return .None
+    }
+    let text = "Loop \"${task.title}\": ${note}"
+    // The model hears of it with the next prompt; it is no reason to start a turn.
+    state.told.push((task.session.clone(), text.clone()))
+    .Some(text)
+}
+
+fn Board.tell_about_loop(board: Board, note: Option<str>) {
+    if note is .Some(text) {
+        tell_news(board, "", Event.Notice { text: text.clone() })
+    }
+    board.changed.ring()
+}
+
+/// Loops of a conversation that still go on, oldest first.
+pub fn Board.loops(board: Board, session: str) -> Vec<(Task, gambit.loops.Loop)> {
+    board.state.with { mut state =>
+        let out: Vec<(Task, gambit.loops.Loop)> = []
+        for entry in state.entries {
+            if entry.task.session == session && !entry.task.status.is_over() && entry.work is .Loop { one, .. } {
+                out.push((entry.task.clone(), one.clone()))
+            }
+        }
+        out
+    }
+}
+
+pub fn Board.has_due(board: Board, session: str) -> bool { board.loops(session).any({ entry => entry.1.phase is .Due }) }
+
+/// What happened to loops that the model does not know of yet.
+pub fn Board.take_told(board: Board, session: str) -> Vec<str> {
+    board.state.with { mut state =>
+        let out: Vec<str> = []
+        for (whose, text) in std.mem.take(mut state.told) {
+            if whose == session {
+                out.push("- ${text}")
+            }
+        }
+        out
+    }
+}
+
+/// Says in which mode the conversation is, for checks that run beside it.
+pub fn Board.note_mode(board: Board, mode: gambit.permissions.Mode) { board.state.with { mut state => state.mode = mode } }
+
+/// Runs a check. Answers with what it printed, or why it did not work.
+fn run_check(ws: gambit.tools.Workspace, command: str, stopped: || -> bool) -> Result<str, str> needs { std.sys.Process } {
+    match try gambit.tools.run_quietly(ws, command, CHECK_LIMIT_NS, stopped) {
+        .Err(error) => .Err(error.message.clone()),
+        .Ok(printed) => if printed.timed_out {
+            .Err("it took longer than ${CHECK_LIMIT_NS / 1_000_000_000} seconds")
+        } else if printed.code == 0 {
+            .Ok(printed.stdout.clone())
+        } else {
+            .Err("exit code ${printed.code}. ${if printed.stderr.trim().is_empty() { printed.stdout.trim() } else { printed.stderr.trim() }}".trim().clone())
+        },
+    }
+}
+
+fn check_call(command: str) -> gambit.providers.ToolCall {
+    let arguments = std.json.object()
+    arguments.push("command", gambit.hooks.text_value(command))
+    gambit.providers.ToolCall { id: "check", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: arguments.finish().encode() } }
+}
+
+/// The command a hook left after it changed the arguments.
+fn command_in(arguments: str, before: str) -> str {
+    let command = gambit.tools.call_facts("bash", arguments).command.trim().clone()
+    if command.is_empty() { before.clone() } else { command }
+}
+
+/// Asks for a new check as a `bash` call would. Answers with the command to run, and whether the
+/// user was asked because of a rule or a hook.
+fn agree_check(cfg: AgentConfig, command: str) -> (str, bool) needs { Frontend, std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError } {
+    if cfg.tools is .Some(tools) && !tools.contains("bash") {
+        fail gambit.tools.ToolError { message: "A check needs the bash tool, which is not available here." }
+    }
+    let call = check_call(command)
+    let before = run_hooks(cfg, gambit.hooks.Occasion { event: "PreToolUse", tool: "bash", arguments: call.function.arguments.clone() })
+    if before.blocked is .Some(why) {
+        fail gambit.tools.ToolError { message: "A hook stopped its check: ${why}" }
+    }
+    let allowed = if before.arguments is .Some(changed) { command_in(changed, command) } else { command.clone() }
+    let final_call = check_call(allowed)
+    let advice = gambit.permissions.Advice { asks: before.asks, allows: before.allows, reason: before.reason.clone() }
+    if Frontend.authorize(final_call, cfg.bounds, advice) is .Deny(reason) {
+        fail gambit.tools.ToolError { message: "The check may not run: ${reason}" }
+    }
+    (allowed, before.asks || is_asked_about(cfg, final_call))
+}
+
+/// Whether a rule of the user wants to be asked about a call.
+fn is_asked_about(cfg: AgentConfig, call: gambit.providers.ToolCall) -> bool needs { std.sys.Fs } {
+    let .Some(judge) = cfg.judge else { return false }
+    let ruling = judge.ruling(gambit.tools.call_facts(call.function.name, call.function.arguments))
+    if ruling is .Some(found) { found.action == gambit.permissions.Action.Ask } else { false }
+}
+
+/// Puts a loop on the board. Its check runs once right away, to have something to compare with.
+pub fn add_loop(cfg: AgentConfig, board: Board, wanted: NewLoop) -> (Task, gambit.loops.Loop) needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.tools.ToolError } {
+    if gambit.loops.refuse_prompt(wanted.prompt, wanted.by_user) is .Some(why) {
+        fail gambit.tools.ToolError { message: why.clone() }
+    }
+    let (now, offset) = clock_now()
+    if board.loops(cfg.session).len() >= gambit.loops.MAX_LOOPS {
+        fail gambit.tools.ToolError { message: "There are already ${gambit.loops.MAX_LOOPS} loops. Stop one first." }
+    }
+    let one = gambit.loops.Loop { prompt: wanted.prompt.trim().clone(), by_user: wanted.by_user, every_ms: wanted.every, next_at: wanted.first_at, since: now }
+    // A run that schedules the next one continues the same loop, so it cannot outlive its time.
+    for (_, other) in board.loops(cfg.session) {
+        if other.phase is .Running && other.every_ms == 0 {
+            one.since = other.since
+            one.runs = other.runs
+        }
+    }
+    if one.is_too_old(now) {
+        fail gambit.tools.ToolError { message: "This has gone on for 7 days. Ask the user whether to go on; they can start it again with /loop." }
+    }
+    if !wanted.check.trim().is_empty() {
+        let (command, was_asked) = agree_check(cfg, wanted.check.trim())?
+        one.check = command.clone()
+        one.agreed_check = if was_asked { command.clone() } else { "" }
+        match run_check(cfg.workspace, command, { => Frontend.stopped() }) {
+            .Ok(output) => one.first_check(output, now),
+            .Err(problem) => fail gambit.tools.ToolError { message: "The check does not work: ${problem}" },
+        }
+    }
+    let title = gambit.files.shorten(gambit.files.one_line(if wanted.title.trim().is_empty() { wanted.prompt } else { wanted.title }), 100)
+    let task = Task { id: new_id()?, kind: .Loop, title, status: .Waiting, background: true, session: cfg.session.clone(), progress: one.describe(now, offset) }
+    board.add(task, Work.Loop { one: one.clone(), config: AgentConfig { me: "", given: Given {}, ..cfg.clone() } })
+    (task, one)
+}
+
+fn span_of(name: str, text: str) -> i64 fails { gambit.tools.ToolError } {
+    let .Some(span) = gambit.loops.parse_span(text) else {
+        fail gambit.tools.ToolError { message: "\"${name}\" is not a time span: ${text}. Write it like 20m, 2h or 1d." }
+    }
+    if span < gambit.loops.MINUTE_MS || span > gambit.loops.MAX_AGE_MS {
+        fail gambit.tools.ToolError { message: "\"${name}\" has to be between 1 minute and 7 days." }
+    }
+    span
+}
+
+fn schedule(cfg: AgentConfig, board: Board, args: ScheduleArgs) -> str needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.tools.ToolError } {
+    if !cfg.me.is_empty() || cfg.ends_with_turn {
+        fail gambit.tools.ToolError { message: "Nothing can be scheduled here." }
+    }
+    let after = args.in ?? ""
+    let at = args.at ?? ""
+    let every = args.every ?? ""
+    let check = args.check ?? ""
+    if !after.is_empty() && !at.is_empty() {
+        fail gambit.tools.ToolError { message: "Use either \"in\" or \"at\"." }
+    }
+    if after.is_empty() && at.is_empty() && every.is_empty() {
+        fail gambit.tools.ToolError { message: "Say when: \"in\", \"at\" or \"every\"." }
+    }
+    if !check.is_empty() && every.is_empty() {
+        fail gambit.tools.ToolError { message: "\"check\" needs \"every\"." }
+    }
+    let (now, offset) = clock_now()
+    let interval: i64 = if every.is_empty() { 0 } else { span_of("every", every)? }
+    let first = if !at.is_empty() {
+        let .Some(time) = gambit.loops.parse_time(at, now, offset) else {
+            fail gambit.tools.ToolError { message: "\"at\" is not a time: ${at}. Write it like 18:30 or 2027-01-05 09:00." }
+        }
+        time
+    } else if !after.is_empty() {
+        now + span_of("in", after)?
+    } else {
+        now + interval
+    }
+    if first <= now {
+        fail gambit.tools.ToolError { message: "${at} is in the past." }
+    }
+    if first - now > gambit.loops.MAX_AGE_MS {
+        fail gambit.tools.ToolError { message: "At most 7 days ahead." }
+    }
+    let (task, one) = add_loop(cfg, board, NewLoop { prompt: args.prompt.clone(), title: (args.title ?? "").clone(), by_user: false, every: interval, first_at: first, check: check.clone() })?
+    let lines: Vec<str> = ["Scheduled as task ${task.id}: ${one.describe(now, offset)}. It is now ${gambit.loops.when_text(now, now, offset)}."]
+    if !one.check.is_empty() {
+        lines.push("The check prints now, and you are woken when that changes:\n${one.last_output}")
+    }
+    if interval > 0 {
+        lines.push("It ends after 7 days at the latest.")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The loop whose turn it is to run, now that the conversation is idle.
+pub fn Board.take_due(board: Board, session: str) -> Option<gambit.loops.Run> needs { std.sys.Fs, std.sys.Clock } {
+    let (now, offset) = clock_now()
+    let taken: Option<(u64, gambit.loops.Run)> = board.state.with { mut state =>
+        let next: Option<(u64, i64)> = .None
+        for entry in state.entries {
+            if entry.task.session == session && !entry.task.status.is_over() && !entry.stop && entry.work is .Loop { one, .. } && one.phase is .Due {
+                let is_earlier = if next is .Some((_, best)) { one.next_at < best } else { true }
+                if is_earlier {
+                    next = .Some((entry.number, one.next_at))
+                }
+            }
+        }
+        let .Some((number, _)) = next else { return .None }
+        let .Some(i) = find_number(state, number) else { return .None }
+        let (id, title) = (state.entries[i].task.id.clone(), state.entries[i].task.title.clone())
+        state.entries[i].task.started = std.perf.now_ns()
+        let run = change_loop<gambit.loops.Run>(mut state, number, (now, offset), { mut one => one.begin(id, title, now) })
+        if run is .Some(found) { .Some((number, found.clone())) } else { .None }
+    }
+    let .Some((number, run)) = taken else { return .None }
+    board.save(number)
+    board.changed.ring()
+    .Some(run)
+}
+
+/// Says what became of a run. A loop that was stopped meanwhile stays stopped.
+pub fn Board.end_run(board: Board, id: str, outcome: gambit.loops.Outcome) needs { std.sys.Fs, std.sys.Clock } {
+    let (now, offset) = clock_now()
+    let number: Option<u64> = board.state.with { mut state => if find_entry(state, id) is .Some(i) { .Some(state.entries[i].number) } else { .None } }
+    let .Some(found) = number else { return }
+    let note: Option<str> = board.state.with { mut state =>
+        let after = change_loop<gambit.loops.After>(mut state, found, (now, offset), { mut one => one.end(outcome, now, offset) })
+        if after is .Some(what) { end_loop(mut state, found, what, std.perf.now_ns()) } else { .None }
+    }
+    board.save(found)
+    board.tell_about_loop(note)
+}
+
+/// What to do about a loop now.
+@derive(Copy)
+enum Tick {
+    Stop { number: u64 },
+    Fire { number: u64 },
+}
+
+fn look_at_loops(state: BoardState, now: i64) -> Vec<Tick> {
+    let out: Vec<Tick> = []
+    if state.closing {
+        return out
+    }
+    for entry in state.entries {
+        if entry.task.status.is_over() {
+            continue
+        }
+        if entry.work is .Loop { one, .. } {
+            if entry.stop {
+                out.push(.Stop(entry.number))
+            } else if one.phase is .Waiting && one.next_at <= now && entry.task.session == state.session {
+                // Those of other conversations wait until theirs is opened again.
+                out.push(.Fire(entry.number))
+            }
+        }
+    }
+    out
+}
+
+/// Whether another Gambit has the same conversation open and was faster.
+fn is_taken(board: Board, number: u64) -> bool needs { std.sys.Fs } {
+    let .Some((task, .Loop { one, config })) = board.work_of(number) else { return true }
+    if config.data_dir.is_empty() {
+        return false
+    }
+    let .Some(saved) = saved_task(task_folder(config.data_dir, task.session, task.id)) else { return false }
+    let .Some(theirs) = saved.repeats else { return false }
+    saved.task.status.is_over() || theirs.next_at > one.next_at || (theirs.next_at == one.next_at && !(theirs.phase is .Waiting))
+}
+
+/// Watches the clock for all loops until the queue is closed.
+fn keep_time(board: Board) needs { std.sys.Fs, std.sys.Clock } {
+    while !board.queue.is_closed() {
+        board.changed.wait(TICK_NS)
+        let (now, offset) = clock_now()
+        let ticks: Vec<Tick> = board.state.with { mut state => look_at_loops(state, now) }
+        for tick in ticks {
+            match tick {
+                .Stop(number) => {
+                    board.state.with { mut state =>
+                        if find_number(state, number) is .Some(i) {
+                            state.entries[i].task = Task { status: .Cancelled, progress: "Stopped", finished: std.perf.now_ns(), ..state.entries[i].task.clone() }
+                        }
+                    }
+                    board.save(number)
+                }
+                .Fire(number) => {
+                    if is_taken(board, number) {
+                        let _ = board.state.with { mut state => change_loop<()>(mut state, number, (now, offset), { mut one => one.miss(now) }) }
+                        continue
+                    }
+                    let (note, checks): (Option<str>, bool) = board.state.with { mut state =>
+                        let after = change_loop<(gambit.loops.After, bool)>(mut state, number, (now, offset), { mut one =>
+                            let what = one.come_due(now)
+                            (what, one.phase is .Checking)
+                        })
+                        let .Some((what, needs_check)) = after else { return (.None, false) }
+                        (end_loop(mut state, number, what, std.perf.now_ns()), needs_check)
+                    }
+                    board.save(number)
+                    board.tell_about_loop(note)
+                    if checks {
+                        let _ = board.queue.try_send(number)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a check may run this time: the command, nothing to leave it out once, or why never.
+fn allow_check(board: Board, number: u64, task: Task, one: gambit.loops.Loop, cfg: AgentConfig) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let call = check_call(one.check)
+    let before = cfg.hooks.run(cfg.judge, gambit.hooks.Occasion { event: "PreToolUse", tool: "bash", arguments: call.function.arguments.clone(), folder: cfg.workspace.root.clone() }, { => board.is_stopped(number) })
+    if before.blocked is .Some(why) {
+        return .Err("A hook stopped its check: ${why}")
+    }
+    let command = if before.arguments is .Some(changed) { command_in(changed, one.check) } else { one.check.clone() }
+    let final_call = check_call(command)
+    let facts = gambit.tools.call_facts("bash", final_call.function.arguments)
+    let ruling: Option<gambit.permissions.Ruling> = if cfg.judge is .Some(judge) { judge.ruling(facts) } else { .None }
+    if ruling is .Some(rule) && rule.action == gambit.permissions.Action.Deny {
+        return .Err("Its check is forbidden by the rule \"${rule.rule}\".")
+    }
+    let mode = board.state.with { mut state => state.mode }
+    if mode is .Plan && mode.decide(facts) is .Deny {
+        return .Ok(.None)
+    }
+    // The user agrees to all repetitions at once. Only what a rule or a hook asks about, and they
+    // did not agree to, asks again.
+    let asks = before.asks || (if ruling is .Some(rule) { rule.action == gambit.permissions.Action.Ask } else { false })
+    if asks && one.agreed_check != command {
+        let ask = Ask { ticket: 0, who: "Loop \"${task.title}\"", call: final_call, limits: [], advice: gambit.permissions.Advice { asks: true, reason: before.reason.clone() }, is_question: false }
+        let may = if board.ask(number, ask) is .Some(response) && response is .Judged(verdict) { verdict is .Allow } else { false }
+        if !may {
+            return .Err("Permission denied for its check.")
+        }
+        board.state.with { mut state =>
+            if find_number(state, number) is .Some(i) && state.entries[i].work.clone() is .Loop { one: kept, config } {
+                state.entries[i].work = .Loop { one: gambit.loops.Loop { agreed_check: command.clone(), ..kept.clone() }, config: config.clone() }
+            }
+        }
+    }
+    .Ok(.Some(command))
+}
+
+/// The part of a loop that runs in a task of its own: its check.
+fn step_loop(board: Board, number: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some((task, .Loop { one, config })) = board.work_of(number) else { return }
+    if one.phase is .Checking {
+        let allowed = allow_check(board, number, task, one, config)
+        let result: Option<Result<str, str>> = match allowed {
+            .Ok(.Some(command)) => .Some(run_check(config.workspace, command, { => board.is_stopped(number) })),
+            _ => .None,
+        }
+        let (now, offset) = clock_now()
+        let note: Option<str> = board.state.with { mut state =>
+            if allowed is .Err(why) {
+                return end_loop(mut state, number, gambit.loops.After.Ended { summary: "Its check is not allowed", failed: true, note: "${why} It does not run again." }, std.perf.now_ns())
+            }
+            let _ = change_loop<()>(mut state, number, (now, offset), { mut one =>
+                if result is .Some(output) { one.checked(output, now) } else { one.skip(now) }
+            })
+            .None
+        }
+        board.tell_about_loop(note)
+    }
+    board.save(number)
+}

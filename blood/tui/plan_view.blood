@@ -1,0 +1,75 @@
+/// The plan the model wants to carry out, for the user to read and approve.
+namespace gambit.tui
+
+@derive(std.Eq, std.Show)
+pub struct PlanReview {
+    pub text: str,
+    /// First row in view.
+    pub scroll: u64 = 0,
+}
+
+fn settle_plan(mut s: AppState, approved: bool) {
+    s.plan = .None
+    s.reply = .Some(if approved { .Allow } else { .Deny })
+}
+
+/// Moves the plan. Drawing stops it at the end.
+fn scroll_plan(mut s: AppState, count: u64, down: bool) {
+    let .Some(plan) = s.plan.clone() else { return }
+    s.plan = .Some(PlanReview { scroll: if down { plan.scroll + count } else if plan.scroll > count { plan.scroll - count } else { 0 }, ..plan })
+}
+
+fn plan_key(mut s: AppState, ev: tui.KeyEvent) {
+    let page = std.num.max(s.form_rows, 1)
+    if ev.code == 'y' || ev.code == 'Y' {
+        settle_plan(mut s, true)
+    } else if ev.code == 'n' || ev.code == 'N' || ev.code == terminal.KEY_ESCAPE {
+        settle_plan(mut s, false)
+    } else if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
+        scroll_plan(mut s, 1, ev.code == terminal.KEY_DOWN)
+    } else if ev.code == terminal.KEY_PAGE_UP || ev.code == terminal.KEY_PAGE_DOWN {
+        scroll_plan(mut s, page, ev.code == terminal.KEY_PAGE_DOWN)
+    } else if ev.code == terminal.KEY_HOME || ev.code == terminal.KEY_END {
+        scroll_plan(mut s, WHOLE_LINE, ev.code == terminal.KEY_END)
+    }
+}
+
+fn draw_plan(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let .Some(plan) = s.plan.clone() else { return }
+    let theme = s.theme
+    let popup = std.num.min(100, if width > 4 { width - 4 } else { width })
+    let cols = if popup > 6 { popup - 6 } else { 1 }
+    let rows = markdown_rows(plan.text, cols)
+    let most = std.num.max(3, std.num.min(if height > 12 { height - 12 } else { 3 }, height * 7 / 10))
+    let room = std.num.min(rows.len(), most)
+    plan.scroll = std.num.min(plan.scroll, rows.len() - room)
+    s.form_rows = room
+    let is_long = rows.len() > room
+    v.overlay("plan", tui.Overlay {
+        width: .fixed(popup.to_u16()),
+        background: color(theme, .Header),
+        border: .LeftThick,
+        border_color: color(theme, .Info),
+        backdrop_alpha: BACKDROP,
+        padding: .xy(2, 1),
+        gap: 1,
+    }) { mut v =>
+        let shown = if is_long { "${plan.scroll + 1}–${plan.scroll + room} of ${rows.len()} lines" } else { "" }
+        draw_row(mut v, theme, ends(Piece { text: "Plan Review", ink: .Info, bold: true }, [Piece { text: shown, ink: .Status, dim: true }], cols))
+        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            for i in plan.scroll..plan.scroll + room {
+                draw_row(mut v, theme, Row { pieces: fit(rows[i].pieces, cols), ground: rows[i].ground })
+            }
+        }
+        if is_long {
+            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "↑/↓ or PgUp/PgDn to scroll · Home/End for top/bottom", ink: .Status, dim: true }], cols) })
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
+            draw_pieces(mut v, theme, key_hints([("Y", "approve and start coding")]))
+            v.on_click(Msg.Click { hit: .Reply(.Allow) })
+            draw_pieces(mut v, theme, key_hints([("N", "reject and keep planning")]))
+            v.on_click(Msg.Click { hit: .Reply(.Deny) })
+        }
+    }
+    s.plan = .Some(plan)
+}

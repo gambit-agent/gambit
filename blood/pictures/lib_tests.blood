@@ -1,0 +1,49 @@
+namespace gambit.pictures
+
+/// A picture with a red upper and a blue lower half.
+priv fn flag(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0..h {
+        for _ in 0..w {
+            for value in if y < h / 2 { [255u8, 0, 0, 255] } else { [0u8, 0, 255, 255] } {
+                pixels.push(value)
+            }
+        }
+    }
+    image.png_encode(image.Image { w, h, pixels }) ?? []
+}
+
+test "images are made ready for a model, and shown small" {
+    let picture = from_bytes(flag(40, 20), "flag.png")?
+    assert picture.name == "flag.png" && picture.mime == "image/png" && picture.data.starts_with("iVBOR")
+    let .Some(small) = preview(picture) else { assert false; return }
+    assert small.w == 40 && small.h == 20
+    let cells = small.cells(8, 10)
+    assert cells.len() == 2 && cells[0].len() == 8 && cells[0][0] == (0xFF0000u32, 0xFF0000u32) && cells[1][7] == (0x0000FFu32, 0x0000FFu32)
+    // Larger ones than providers take are made smaller.
+    let wide = from_bytes(flag(2_400, 10), "x.png")?
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(wide.data), .Standard)?
+    let .Some(header) = image.probe(raw, image.Caps {}) else { assert false; return }
+    assert header.w == 2_000
+}
+
+test "what is no image says so" {
+    let why: Vec<str> = []
+    for bytes in ["", "hello, this is only text", "\u{89}PNG"] {
+        try { let _ = from_bytes(std.bytes.of_str(bytes), "x")? } catch { PictureError { message } => why.push(message.clone()) }
+    }
+    assert why.len() == 3 && why[0] == "The image is empty." && why[1].starts_with("Unsupported")
+    provide { std.sys.MemFs } {
+        assert (try load("/none.png")).is_err()
+    }
+    assert is_image_name("a/B.PNG") && !is_image_name("a.pngx")
+}
+
+test "a dropped file is told from text" {
+    if std.path.host_flavor() is .Windows {
+        assert dropped_path("\"C:\\a b\\x.png\" ") == .Some("C:\\a b\\x.png") && dropped_path("file:///C:/a%20b/x.png") == .Some("C:/a b/x.png")
+    } else {
+        assert dropped_path("'/a b/x.png'") == .Some("/a b/x.png") && dropped_path("/a\\ b/x.png") == .Some("/a b/x.png") && dropped_path("file:///a%20b/x.png") == .Some("/a b/x.png")
+    }
+    assert dropped_path("look at x.png").is_none() && dropped_path("").is_none() && dropped_path("\"").is_none()
+}

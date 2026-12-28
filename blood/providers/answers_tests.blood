@@ -1,0 +1,167 @@
+namespace gambit.providers
+
+test "OpenAI and ChatGPT get responses requests" {
+    let own = body_of(ChatRequest { conversation: "s1", max_tokens: .Some(100), ..ask("openai:gpt-5.6") })
+    assert at(own, "instructions") == "\"sys\"" && at(own, "store") == "false" && at(own, "prompt_cache_key") == "\"s1\"" && at(own, "max_output_tokens") == "100"
+    assert at(own, "input.1") == "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}"
+    assert at(own, "input.2") == "{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"contents\"}"
+    assert at(own, "reasoning") == "{\"effort\":\"high\",\"summary\":\"auto\"}" && at(own, "include") == "[\"reasoning.encrypted_content\"]" && at(own, "text") == "null"
+    assert at(own, "tools.0.strict") == "false" && at(own, "tools.0.parameters") == "{\"type\":\"object\"}"
+    // Models that do not think are not asked to.
+    let plain = body_of(ask("openai:gpt-4o"))
+    assert at(plain, "reasoning") == "null" && at(plain, "include") == "null"
+    let plan = body_of(ChatRequest { max_tokens: .Some(100), effort: .None, ..ask("chatgpt:gpt-5.5") })
+    assert at(plan, "text") == "{\"verbosity\":\"low\"}" && at(plan, "max_output_tokens") == "null" && at(plan, "reasoning.effort") == "\"medium\""
+}
+
+test "a response is read, and its items go back as they were" {
+    let (turn, shown) = hear("openai:gpt-5.6", [
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}",
+        "{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs\",\"output_index\":0,\"summary_index\":0,\"delta\":\"Hm\"}",
+        "{\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"rs\",\"output_index\":0,\"summary_index\":0,\"text\":\"Hm m\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Hm m\"},{\"type\":\"summary_text\",\"text\":\"Two\"}],\"encrypted_content\":\"SECRET\"}}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\",\"annotations\":[]}]}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"\"}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}",
+        "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6-1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":4}}}}",
+        "never read",
+    ])?
+    assert shown == "(Hm)( m)(\n\nTwo)<Hello>" && turn.message.tool_calls.len() == 1 && turn.message.tool_calls[0].id == "c1" && turn.message.tool_calls[0].function.arguments == "{\"command\":\"ls\"}"
+    assert turn.usage == Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cache_read: 4 } && turn.finish_reason == .Some("tool_calls") && turn.model == .Some("gpt-5.6-1")
+    let body = body_of(ChatRequest { model: "openai:gpt-5.6", messages: [turn.message.clone()] })
+    assert at(body, "input.0.encrypted_content") == "\"SECRET\"" && at(body, "input.0.id") == "null" && at(body, "input.1.content.0.text") == "\"Hello\"" && at(body, "input.2.call_id") == "\"c1\""
+    // Another provider gets the plain words.
+    let other = body_of(ChatRequest { model: "anthropic:claude-opus-5-6", messages: [turn.message.clone()] })
+    assert at(other, "messages.0.content.0") == "{\"type\":\"text\",\"text\":\"Hello\"}" && at(other, "messages.0.content.1.input") == "{\"command\":\"ls\"}"
+}
+
+test "a used-up plan is told in words" {
+    let reader = ResponsesReader {}
+    let draft = Draft {}
+    assert !reader.take(mut draft, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"x\",\"plan_type\":\"plus\",\"resets_in_seconds\":7500}}}", |_| true)?
+    assert draft.failure == .Some(ChatError.Refused("ChatGPT usage limit reached (plus plan). It resets in 2 h 5 min."))
+    assert read_error("{\"error\":{\"message\":\"No such model\",\"code\":404,\"metadata\":{\"raw\":\"upstream says no\"}}}") == ("No such model (upstream says no)", .None)
+    assert read_error("<html>") == ("<html>", .None) && read_error("{\"detail\":\"Not here\"}").0 == "Not here"
+}
+
+test "Claude gets its messages with the parts it caches marked" {
+    let request = ask("anthropic:claude-opus-5-6")
+    request.messages.push(user_message("and now?"))
+    let body = body_of(request)
+    let mark = "\"cache_control\":{\"type\":\"ephemeral\"}"
+    assert at(body, "system") == "[{\"type\":\"text\",\"text\":\"sys\",${mark}}]" && at(body, "max_tokens") == "128000"
+    assert at(body, "messages.0") == "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"
+    assert at(body, "messages.1.content.0") == "{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}"
+    // Results and the next words of the user are one message.
+    assert at(body, "messages.2.content") == "[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"contents\",${mark}},{\"type\":\"text\",\"text\":\"and now?\",${mark}}]"
+    assert at(body, "thinking") == "{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}" && at(body, "output_config") == "{\"effort\":\"high\"}"
+    assert at(body, "tools.0.input_schema") == "{\"type\":\"object\"}" && messages_betas(request, model_name(request.model)) == BINDING_BETA
+}
+
+test "older Claudes think within a budget, unless they are in the middle of calls without thinking" {
+    let first = ChatRequest { messages: [user_message("hi")], ..ask("anthropic:claude-haiku-4-5") }
+    assert at(body_of(first), "thinking") == "{\"type\":\"enabled\",\"budget_tokens\":38400}" && at(body_of(first), "output_config") == "null"
+    assert messages_betas(first, model_name(first.model)) == INTERLEAVED_BETA
+    assert at(body_of(ask("anthropic:claude-haiku-4-5")), "thinking") == "null" && at(body_of(ChatRequest { effort: .None, ..first }), "thinking") == "null"
+}
+
+test "Claude's thinking comes back in its old place with its signature" {
+    let (turn, shown) = hear("anthropic:claude-opus-5-6", [
+        "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":20,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+        "{\"type\":\"ping\"}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Hm\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}",
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"XYZ\"}}",
+        "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"ls\\\"}\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}",
+        "{\"type\":\"message_stop\"}",
+    ])?
+    assert shown == "(Hm)<Hello>" && turn.usage == Usage { prompt_tokens: 123, completion_tokens: 40, total_tokens: 163, cache_read: 100, cache_write: 20 }
+    assert turn.message.tool_calls[0].function == FunctionCall { name: "bash", arguments: "{\"command\":\"ls\"}" } && turn.finish_reason == .Some("tool_use")
+    let body = body_of(ChatRequest { model: "anthropic:claude-opus-5-6", messages: [user_message("x"), turn.message.clone(), tool_message("t1", "a.txt")] })
+    assert at(body, "messages.1.content.0") == "{\"type\":\"thinking\",\"thinking\":\"Hm\",\"signature\":\"SIG\"}" && at(body, "messages.1.content.2") == "{\"type\":\"redacted_thinking\",\"data\":\"XYZ\"}"
+    assert at(body, "messages.1.content.3.input") == "{\"command\":\"ls\"}" && at(body, "messages.2.content.0.type") == "\"tool_result\""
+}
+
+test "Claude may decline" {
+    let reader = MessagesReader {}
+    let draft = Draft {}
+    assert !reader.take(mut draft, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"bio\"}},\"usage\":{}}", |_| true)?
+    assert draft.failure == .Some(ChatError.Refused("Claude declined to answer this: bio"))
+}
+
+/// Answers one request after the other. Answers with the requests it got, bodies included.
+priv fn answer_all(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    for answer in answers {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return out }
+        let asked = std.bytes.Bytes.new()
+        loop {
+            let text = std.text.from_utf8_lossy(asked)
+            let end = text.find("\r\n\r\n") ?? 0
+            let head = text[0..end].lower()
+            let at = head.find("content-length: ") ?? head.len()
+            let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+            let size = std.num.parse_u64(rest[0..rest.find("\r\n") ?? rest.len()]) ?? 0
+            if end > 0 && asked.len() >= end + 4 + size {
+                break
+            }
+            if (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+                break
+            }
+        }
+        out.push(std.text.from_utf8_lossy(asked))
+        std.sys.Net.send(fd, std.bytes.of_str(answer)) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    out
+}
+
+priv fn reply(status: str, more: str, body: str) -> str { "HTTP/1.1 ${status}\r\n${more}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}" }
+
+test "a request is sent again when the provider is busy, and without old thinking when that is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", key: "k1" }
+        let good = "event: x\r\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"Hi\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+        let request = ChatRequest {
+            model: "anthropic:claude-opus-5-6",
+            messages: [user_message("x"), Message { original: .Some(Original { model: "anthropic:claude-opus-5-6", items: "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"S\"}]" }), ..assistant_message(.Some("old"), []) }, user_message("y")],
+        }
+        let answers: Vec<str> = [
+            reply("529 Overloaded", "Retry-After: 0\r\n", "{\"error\":{\"message\":\"busy\"}}"),
+            reply("400 Bad Request", "", "{\"error\":{\"message\":\"Invalid `signature` in `thinking` block\"}}"),
+            reply("200 OK", "Content-Type: text/event-stream\r\n", good),
+            reply("401 Unauthorized", "", "{\"error\":{\"message\":\"bad key\"}}"),
+        ]
+        let (first, second, asked) = scope {
+            let server = fork { answer_all(listener, answers) }
+            let first = try stream_chat(access, request, |_| true, { => false })
+            let second = try stream_chat(access, request, |_| true, { => false })
+            (first, second, std.tasks.Task.join_ok(move server))
+        }
+        let .Ok(turn) = first else { assert false; return }
+        assert turn.message.content == .Some("Hi") && asked.len() == 4
+        assert asked[0].starts_with("POST /v1/messages ") && asked[0].lower().contains("x-api-key: k1") && asked[0].contains(BINDING_BETA)
+        assert asked[1].contains("\"signature\":\"S\"") && !asked[2].contains("\"signature\"") && asked[2].contains("\"old\"")
+        assert second == .Err(ChatError.Status { status: 401, detail: "bad key", wait_ms: .None })
+    }
+}
+
+test "a stopped wait ends at once, and keys never go out unprotected" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks, http.Client.Reactor(gambit.providers.client_config()) } {
+        let request = ChatRequest { model: "openai:gpt-5.6", messages: [user_message("x")] }
+        let result = try stream_chat(Access { base_url: "http://example.com/v1", key: "k" }, request, |_| true, { => true })
+        let .Err(.Http(why)) = result else { assert false; return }
+        assert !why.is_empty()
+    }
+}

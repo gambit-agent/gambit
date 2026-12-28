@@ -1,0 +1,285 @@
+/// `/connect`: the dialog where providers are connected and disconnected, and what keys do in it.
+namespace gambit.tui
+
+/// A provider in the list.
+@derive(std.Eq, std.Show)
+pub struct ProviderRow {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    /// Where a key comes from.
+    pub page: str,
+    pub entrance: gambit.providers.Entrance,
+    pub connected: bool = false,
+    /// The key comes from the environment, so it cannot be taken away here.
+    pub from_outside: bool = false,
+    /// The address to begin with.
+    pub address: str = "",
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnectPage {
+    List,
+    /// A key or an address is typed.
+    Typing,
+    SignIn,
+    Disconnect,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Connect {
+    pub page: ConnectPage = .List,
+    pub rows: Vec<ProviderRow> = [],
+    pub index: u64 = 0,
+    /// The provider to go to once the list is there.
+    pub wanted: str = "",
+    pub testing: bool = false,
+    pub error: str = "",
+    /// What was typed when the check failed. The same once more is taken without a check.
+    pub failed: Option<str> = .None,
+    /// Where to sign in, and the code to type there.
+    pub address: str = "",
+    pub code: str = "",
+}
+
+/// `/connect [provider]`
+fn open_connect(mut s: AppState, provider: str) {
+    s.connect = .Some(Connect { wanted: provider.clone() })
+    s.chores.push(.ListProviders)
+}
+
+fn Connect.row(connect: Connect) -> Option<ProviderRow> { if connect.index < connect.rows.len() { .Some(connect.rows[connect.index].clone()) } else { .None } }
+
+/// The list has come, or has changed.
+fn take_providers(mut s: AppState, rows: Vec<ProviderRow>) {
+    let .Some(connect) = s.connect.clone() else { return }
+    let wanted = connect.wanted.lower()
+    connect.rows = rows.clone()
+    connect.wanted = ""
+    if wanted.is_empty() {
+        s.connect = .Some(connect)
+        return
+    }
+    for i in 0..rows.len() {
+        if rows[i].id == wanted {
+            connect.index = i
+            return enter_provider(mut s, connect)
+        }
+    }
+    connect.error = "Unknown provider \"${wanted}\". Pick one from the list below."
+    s.connect = .Some(connect)
+}
+
+/// Goes on with the provider the user is on.
+fn enter_provider(mut s: AppState, move connect: Connect) {
+    let .Some(row) = connect.row() else { return }
+    connect.error = ""
+    connect.failed = .None
+    connect.testing = false
+    if row.connected {
+        connect.page = .Disconnect
+    } else if row.entrance == gambit.providers.Entrance.SignIn {
+        connect.page = .SignIn
+        connect.address = ""
+        connect.code = ""
+        s.chores.push(.SignIn(row.id.clone()))
+    } else {
+        connect.page = .Typing
+        s.connect_input.set_text(row.address)
+    }
+    s.connect = .Some(connect)
+}
+
+fn connect_failed(mut s: AppState, reason: str) {
+    let .Some(connect) = s.connect.clone() else {
+        fault(mut s, reason)
+        return
+    }
+    connect.testing = false
+    connect.error = reason.clone()
+    if connect.page == ConnectPage.Typing {
+        connect.failed = .Some(s.connect_input.text().trim().clone())
+        connect.error = "${reason}${if reason.ends_with(".") { "" } else { "." }} Press Enter again to save anyway."
+    }
+    s.connect = .Some(connect)
+}
+
+fn send_typed(mut s: AppState, move connect: Connect, row: ProviderRow) {
+    let typed = s.connect_input.text().trim().clone()
+    if typed.is_empty() && row.entrance == gambit.providers.Entrance.Key {
+        connect.error = "Enter an API key for ${row.name}."
+        connect.failed = .None
+    } else if !connect.testing {
+        s.chores.push(.Connect { provider: row.id.clone(), typed: typed.clone(), trusting: connect.failed == .Some(typed) })
+        connect.error = ""
+        connect.testing = true
+    }
+    s.connect = .Some(connect)
+}
+
+/// Back to the list, or out of the dialog from there.
+fn leave_page(mut s: AppState, move connect: Connect) {
+    if connect.page == ConnectPage.SignIn {
+        s.chores.push(.StopSignIn)
+    }
+    if connect.page == ConnectPage.List {
+        s.connect = .None
+    } else {
+        s.connect = .Some(Connect { rows: connect.rows.clone(), index: connect.index })
+    }
+}
+
+fn connect_key(mut s: AppState, ev: tui.KeyEvent) {
+    let .Some(connect) = s.connect.clone() else { return }
+    if ev.code == terminal.KEY_ESCAPE {
+        return leave_page(mut s, connect)
+    }
+    let .Some(row) = connect.row() else { return }
+    match connect.page {
+        .List => {
+            if ev.code == terminal.KEY_UP && connect.index > 0 {
+                connect.index -= 1
+            } else if ev.code == terminal.KEY_DOWN && connect.index + 1 < connect.rows.len() {
+                connect.index += 1
+            } else if ev.code == terminal.KEY_ENTER {
+                return enter_provider(mut s, connect)
+            }
+            s.connect = .Some(connect)
+        }
+        .Typing => {
+            if ev.code == terminal.KEY_ENTER {
+                return send_typed(mut s, connect, row)
+            }
+            if s.connect_input.handle_key(ev) is .Changed {
+                connect.error = ""
+                connect.testing = false
+                s.connect = .Some(connect)
+            }
+        }
+        .SignIn => if ev.code == terminal.KEY_ENTER && !connect.error.is_empty() {
+            enter_provider(mut s, connect)
+        },
+        .Disconnect => if ev.code == terminal.KEY_ENTER {
+            if row.from_outside {
+                return leave_page(mut s, connect)
+            }
+            s.chores.push(.Disconnect(row.id.clone()))
+            leave_page(mut s, connect)
+        },
+    }
+}
+
+fn draw_provider_rows(theme: u64, connect: Connect, mut v: tui.View<Msg>) {
+    for i in 0..connect.rows.len() {
+        let row = connect.rows[i]
+        let here = i == connect.index
+        draw_row(mut v, theme, Row { pieces: [
+            Piece { text: if here { "  › " } else { "    " }, ink: .Accent, bold: true },
+            Piece { text: "${row.name} ", ink: if here { .Accent } else { .User }, bold: here },
+            if row.connected { Piece { text: "connected", ink: .Success, bold: true } } else { Piece { text: "not connected", ink: .Status, dim: true } },
+        ] })
+        v.on_click(Msg.Click { hit: .Provider(i) })
+        if here {
+            draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${row.description}", ink: .Status, dim: true }] })
+        }
+        draw_row(mut v, theme, Row {})
+    }
+}
+
+/// `text` over as many rows as it takes.
+fn draw_words(mut v: tui.View<Msg>, theme: u64, cols: u64, text: str, ink: Ink) {
+    for line in gambit.markdown.wrap_text(text, if cols > 8 { cols - 8 } else { 1 }) {
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${line}", ink, dim: ink == Ink.Status }] })
+    }
+}
+
+fn draw_connect(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let .Some(connect) = s.connect.clone() else { return }
+    let theme = s.theme
+    let popup = std.num.min(76, if width > 4 { width - 2 } else { width })
+    let ground = color(theme, .Panel)
+    let row = connect.row()
+    let name = if row is .Some(one) { one.name.clone() } else { "" }
+    let title = match connect.page {
+        .List => "Connect a provider",
+        .Typing | .SignIn => "Connect ${name}",
+        .Disconnect => "Disconnect ${name}?",
+    }
+    v.overlay("connect", tui.Overlay {
+        width: .fixed(popup.to_u16()),
+        anchor: .TopCenter,
+        offset_y: std.num.max(1, height / 4).to_i16(),
+        background: ground,
+        backdrop_alpha: BACKDROP,
+        padding: .y(1),
+    }) { mut v =>
+        draw_ends(mut v, theme, [Piece { text: title, ink: .Accent, bold: true }], [Piece { text: "esc", ink: .Status, dim: true }])
+        let hints: (Vec<(str, str)>, str) = match connect.page {
+            .List => {
+                if !connect.error.is_empty() {
+                    draw_words(mut v, theme, popup, connect.error, .Warning)
+                }
+                draw_row(mut v, theme, Row {})
+                draw_provider_rows(theme, connect, mut v)
+                ([("↑↓", "move"), ("Enter", "connect / manage")], "close")
+            }
+            .Typing => {
+                let .Some(one) = row else { return }
+                let is_key = one.entrance == gambit.providers.Entrance.Key
+                draw_words(mut v, theme, popup, one.description, .Status)
+                draw_row(mut v, theme, Row {})
+                draw_words(mut v, theme, popup, if is_key { "API key" } else { "Base URL" }, .Status)
+                v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4) }) { mut v =>
+                    tui.text_input_themed(mut v, "connect-input", mut s.connect_input, if is_key { "sk-..." } else { "http://localhost:1234/v1" }, tui.TextInputOptions {
+                        width: .Fill,
+                        height: .fixed(1),
+                        foreground: color(theme, .User),
+                        background: ground,
+                        placeholder_color: color(theme, .Status),
+                    })
+                }
+                draw_row(mut v, theme, Row {})
+                if connect.testing {
+                    draw_words(mut v, theme, popup, "Testing connection…", .Status)
+                } else if !connect.error.is_empty() {
+                    draw_words(mut v, theme, popup, connect.error, .Warning)
+                }
+                draw_words(mut v, theme, popup, "${if is_key { "Get a key" } else { "How to start it" }}: ${one.page}", .Status)
+                draw_row(mut v, theme, Row {})
+                ([("Enter", if connect.failed.is_some() && !connect.error.is_empty() { "save anyway" } else { "connect" })], "back")
+            }
+            .SignIn => {
+                if row is .Some(one) {
+                    draw_words(mut v, theme, popup, one.description, .Status)
+                }
+                draw_row(mut v, theme, Row {})
+                if !connect.code.is_empty() {
+                    draw_row(mut v, theme, Row { pieces: [Piece { text: "    URL  ", ink: .Status, dim: true }, Piece { text: connect.address.clone(), ink: .User }] })
+                    draw_row(mut v, theme, Row { pieces: [Piece { text: "    Code ", ink: .Status, dim: true }, Piece { text: connect.code.clone(), ink: .Accent, bold: true }] })
+                    draw_row(mut v, theme, Row {})
+                }
+                if !connect.error.is_empty() {
+                    draw_words(mut v, theme, popup, connect.error, .Warning)
+                } else if connect.code.is_empty() {
+                    draw_words(mut v, theme, popup, "Starting ChatGPT authorization…", .Status)
+                } else {
+                    draw_words(mut v, theme, popup, "Open the URL and enter the code. Waiting for approval…", .Status)
+                }
+                draw_row(mut v, theme, Row {})
+                (if connect.error.is_empty() { [] } else { [("Enter", "retry")] }, "cancel")
+            }
+            .Disconnect => {
+                let is_outside = if row is .Some(one) { one.from_outside } else { false }
+                draw_row(mut v, theme, Row {})
+                draw_words(mut v, theme, popup, if is_outside {
+                    "Its key comes from the environment or .env. Take it out there to disconnect."
+                } else {
+                    "This removes the saved credential from ~/.gambit/config.json."
+                }, .Status)
+                draw_row(mut v, theme, Row {})
+                (if is_outside { [] } else { [("Enter", "disconnect")] }, "cancel")
+            }
+        }
+        draw_ends(mut v, theme, key_hints(hints.0), key_hints([("Esc", hints.1)]))
+    }
+}

@@ -1,0 +1,43 @@
+/// `/workflow`: asks the model for a workflow, or for a change of the last one.
+namespace gambit.launch
+
+pub const WORKFLOW_USAGE: str = "Usage: /workflow <task>, for example \"/workflow check every claim in README.md against the code\". The model writes a script that has many agents work in the order it decides. /workflow edit <change> changes the last one of this conversation and runs it again, /workflow stop ends those that run. Ctrl+B shows their progress. A workflow costs as much as all its agents together."
+
+const ASK_FOR_WORKFLOW: str = """
+Do this with a workflow: write a script and run it with the tool `workflow`. If that is not in your tool list, get its description with findTools and call it with useTool.
+
+Look around first as far as you need to know what the work consists of, such as the list of files or questions. Then let the script do the same for each of them with pipeline, or have several agents look at one thing with agents. Give every agent all it needs in its prompt, use a schema where the script works with an answer, and have important findings checked by another agent. Return a compact result, and tell the user what came out and what remains open.
+"""
+
+/// What `/workflow` asks for.
+@derive(std.Eq, std.Show)
+pub enum WorkflowInput {
+    Say { text: str, ok: bool },
+    Turn { start: TurnStart },
+    /// End those that run.
+    Stop,
+}
+
+pub fn read_workflow(ready: Ready, session: str, argument: str) -> WorkflowInput needs { std.sys.Fs } {
+    let (word, rest) = split_word(argument.trim())
+    if word.is_empty() || (rest.is_empty() && word == "help") {
+        return .Say { text: WORKFLOW_USAGE.clone(), ok: word == "help" }
+    }
+    if rest.is_empty() && word == "stop" {
+        return .Stop
+    }
+    if word != "edit" {
+        let start = start_prompt(ready, argument)
+        return .Turn(TurnStart { prompt: "/workflow ${argument.trim()}", hidden: .Some("${ASK_FOR_WORKFLOW.trim()}\n\nThe task:\n\n${start.prompt}"), ..start })
+    }
+    if rest.is_empty() {
+        return .Say { text: WORKFLOW_USAGE.clone(), ok: false }
+    }
+    let .Some(script) = gambit.agent.last_workflow(ready.data_dir, session) else { return .Say { text: "No workflow has run in this conversation yet. /workflow <task> starts one.", ok: false } }
+    let start = start_prompt(ready, rest)
+    .Turn(TurnStart {
+        prompt: "/workflow edit ${rest}",
+        hidden: .Some("Change the last workflow as asked below and run it again with the tool `workflow`. Keep what the change does not touch. If the tool is not in your tool list, get its description with findTools and call it with useTool.\n\nThe change:\n\n${start.prompt}\n\nThe script so far:\n\n```lua\n${script.trim()}\n```"),
+        ..start
+    })
+}

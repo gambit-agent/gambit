@@ -1,0 +1,100 @@
+namespace gambit.tools
+
+priv fn why(result: Result<str, ToolError>) -> str {
+    match result {
+        .Ok(_) => "applied",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+/// Runs patchFile in `/w`.
+priv fn patch(text: str, path: Option<str>) -> Result<str, ToolError> needs { std.sys.Fs } {
+    provide { Drafts.Alone } { try apply_patch(Workspace { root: "/w" }, PatchArgs { path: path.clone(), patch: text.clone() }) }
+}
+
+test "a hunk changes its lines" {
+    assert patch_text("a\nb\nc\n", "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n")? == "a\nB\nc\n"
+}
+
+test "a hunk may be off by some lines and trailing spaces" {
+    let base = "one\ntwo\nthree\nfour\nfive\nsix\n"
+    assert patch_text(base, "@@ -1,3 +1,3 @@\n two \n-three\n+THREE\n four\n")? == "one\ntwo\nTHREE\nfour\nfive\nsix\n"
+}
+
+test "wrong line counts in a header do not drop lines" {
+    assert patch_text("a\nb\nc\n", "@@ -1,1 +1,1 @@\n a\n-b\n+B\n+B2\n c\n")? == "a\nB\nB2\nc\n"
+}
+
+test "Windows line endings survive a patch" {
+    assert patch_text("a\r\nb\r\nc\r\n", "@@ -1,3 +1,4 @@\n a\n-b\n+B\n+B2\n c\n")? == "a\r\nB\r\nB2\r\nc\r\n"
+}
+
+test "a hunk that fits nowhere is refused" {
+    let message = why(try patch_text("alpha\nbeta\n", "@@ -1,2 +1,2 @@\n gamma\n-delta\n+DELTA\n"))
+    assert message.starts_with("Context mismatch while applying patch near line 1")
+    assert message.contains("Tried offsets -15 to +15")
+}
+
+test "apply_patch markers around a diff are ignored" {
+    assert patch_text("x\ny\n", "*** Begin Patch\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n x\n-y\n+Y\n*** End Patch")? == "x\nY\n"
+}
+
+test "a patch splits into its files" {
+    let git = split_patch("diff --git a/one b/one\n--- a/one\n+++ b/one\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/two b/two\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-c\n+d\n")
+    assert git.len() == 2 && git[0].old_path == .Some("one") && git[1].new_path == .Some("two")
+    let plain = split_patch("--- a/one\n+++ b/one\n@@ -1 +1 @@\n-a\n+b\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-c\n+d\n")
+    assert plain.len() == 2 && plain[1].old_path == .Some("two")
+    assert split_patch("@@ -1 +1 @@\n-old\n+new\n").is_empty()
+    let created = split_patch("--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+hi\n")
+    assert created[0].old_path.is_none() && created[0].new_path == .Some("new")
+}
+
+test "a deleted line that looks like a header stays a line" {
+    let sql = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n-- old comment\n select 1\n"
+    let files = split_patch(sql.replace("-- old", "--- old"))
+    assert files.len() == 1
+    assert patch_text("-- old comment\nselect 1\n", files[0].text)? == "select 1\n"
+}
+
+test "patchFile creates, updates, moves and deletes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "a1\na2\n")?
+        std.sys.write_text("/w/old.txt", "keep\n")?
+        std.sys.write_text("/w/gone.txt", "bye\n")?
+        let report = patch("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n a1\n-a2\n+A2\ndiff --git a/n.txt b/n.txt\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+hi\ndiff --git a/old.txt b/new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-keep\n+kept\ndiff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n", .None)?
+        assert report == "Updated a.txt via patch.\nCreated n.txt via patch.\nMoved old.txt -> new.txt via patch.\nDeleted gone.txt via patch."
+        assert std.sys.Fs.read_text("/w/a.txt")? == "a1\nA2\n"
+        assert std.sys.Fs.read_text("/w/n.txt")? == "hi\n"
+        assert std.sys.Fs.read_text("/w/new.txt")? == "kept\n"
+        assert !std.sys.Fs.exists("/w/old.txt")? && !std.sys.Fs.exists("/w/gone.txt")?
+    }
+}
+
+test "one bad file keeps the whole patch from applying" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "a\n")?
+        let message = why(patch("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+B\n", .None))
+        assert message == "Base file not found: b.txt"
+        assert std.sys.Fs.read_text("/w/a.txt")? == "a\n"
+    }
+}
+
+test "path must agree with the patch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "a\n")?
+        let one = "--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-a\n+A\n"
+        assert why(patch(one, .Some("a.txt"))) == "Patch modifies other.txt but expected a.txt."
+        assert why(patch("@@ -1 +1 @@\n-a\n+A\n", .None)).starts_with("Unable to determine patch target")
+        assert patch("@@ -1 +1 @@\n-a\n+A\n", .Some("a.txt"))? == "Updated a.txt via patch."
+        assert std.sys.Fs.read_text("/w/a.txt")? == "A\n"
+    }
+}
+
+test "patch targets name every file a patch touches" {
+    let args = PatchArgs { patch: "--- a/x\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n" }
+    assert patch_targets(args) == ["x", "y"]
+    assert patch_targets(PatchArgs { path: .Some("z"), patch: "@@ -1 +1 @@\n-a\n+b\n" }) == ["z"]
+}

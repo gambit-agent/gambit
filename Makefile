@@ -1,45 +1,29 @@
-.PHONY: help build typecheck compile test clean install install-local link-local
+.PHONY: help check test build install clean
 
-.DEFAULT_GOAL := build
+.DEFAULT_GOAL := check
 
 help:
 	@printf "Gambit development targets:\n"
-	@printf "  make build          Type-check and run tests\n"
-	@printf "  make typecheck      Run TypeScript checks\n"
-	@printf "  make test           Run Bun tests\n"
-	@printf "  make compile        Build ./gambit native binary\n"
-	@printf "  make install        Compile and install to ~/.local/bin\n"
-	@printf "  make install-local  Alias for make install\n"
-	@printf "  make link-local     Link source checkout with bun link\n"
-	@printf "  make clean          Remove compiled artifacts\n"
+	@printf "  make check     Check types, rules and tests\n"
+	@printf "  make test      Run the tests\n"
+	@printf "  make build     Build out/gambit\n"
+	@printf "  make install   Build and copy it to ~/.local/bin (or GAMBIT_BIN_DIR)\n"
+	@printf "  make clean     Remove out/\n"
 
-# Default target: verify the project compiles and tests pass (package.json `build`).
-build:
-	bun run build
+check:
+	blood check
+	blood lint
+	blood test
 
-# Run TypeScript checks.
-typecheck:
-	bun run typecheck
-
-# Compile a self-contained native binary named `gambit`.
-compile:
-	bun run compile
-
-# Run the test suite.
 test:
-	bun test
+	blood test
 
-# Remove compiled artifacts.
+build:
+	mkdir -p out
+	blood build gambit.app.main --release -o out/gambit
+
+install: build
+	./out/gambit install
+
 clean:
-	rm -f gambit gambit.exe
-
-# Install the compiled binary locally to ~/.local/bin (or $GAMBIT_BIN_DIR).
-install: compile
-	./gambit install
-
-# package.json names the same compile-and-install steps `install-local`.
-install-local: install
-
-# Link the source project globally via Bun (dev workflow).
-link-local:
-	bun run link-local
+	rm -rf out

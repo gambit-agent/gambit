@@ -1,0 +1,206 @@
+/// Workflows: scripts that have agents work.
+///
+/// Lua does one thing at a time, and this one has no coroutines. So a step of `pipeline` does not
+/// wait for an agent: it returns what it wants one to do. Whenever an agent is done, the next step
+/// of its item runs, however far the others are.
+namespace gambit.script
+
+/// Most agents of one workflow.
+pub const MAX_AGENTS: u64 = 1_000
+
+/// What a workflow can do besides calling tools, for the description of the tool.
+pub const FLOW_GUIDE: str = """
+The script is Lua with the functions of runScript (call, call_all, lines, from_json, to_json), and also:
+- agent(prompt, options) has one agent work and returns its answer. When the agent fails, the script stops, unless it uses pcall.
+- agents({ ask(prompt, options), ... }) has several work at the same time and returns a list in the same order, each { ok = true, result = ... } or { ok = false, error = "..." }.
+- pipeline(items, step, step, ...) takes every item through all steps on its own, without waiting for the others. A step is function(value, item, index): value is the item at first and then the result of the step before. It returns ask(prompt, options) to have an agent work, a list of ask(...) for several (the next step gets a list as from agents), or any other value to pass on. The answer is a list as from agents, where result is only what the last step came to; steps[1], steps[2] and so on hold what each step came to: local first = r[1].steps[1].
+- phase(title) and log(text) tell the user where it is. args holds the arguments of the workflow. spent() is the number of tokens the agents have used.
+Options: label (a few words shown to the user), role ("default", "explorer", "reviewer", "worker" or a custom agent), schema (a JSON Schema as a table: the result is then a table that fits it), model, effort, and worktree = true for a git worktree of its own.
+Agents do not see the conversation or each other: put all they need into the prompt. Give those that edit at the same time separate files, or worktrees. In a schema, do not name fields after words of Lua such as function or end. Return a compact result.
+"""
+
+/// Whoever has agents.
+pub service Crew {
+    /// Has an agent begin. `options` is a JSON object. Answers with a number for it, or why not.
+    fn begin(prompt: str, options: str) -> Result<u64, str> from {};
+    /// Waits until one of the agents is done. `.None` when none is at work, or the user stops it.
+    fn next() -> Option<(u64, Reply)> from {};
+    fn phase(title: str);
+    fn log(text: str);
+    /// Tokens used so far.
+    fn spent() -> u64;
+}
+
+/// For scripts that only call tools.
+layer Crew.Nobody: Crew {
+    fn begin(prompt: str, options: str) -> Result<u64, str> { .Err("only workflows can have agents work") }
+    fn next() -> Option<(u64, Reply)> { .None }
+    fn phase(title: str) {}
+    fn log(text: str) {}
+    fn spent() -> u64 { 0 }
+}
+
+/// The part that is easier to say in Lua itself, because it calls functions of the script.
+const PRELUDE: str = """
+local begin, next_done = _begin, _next
+_begin, _next = nil, nil
+local early = {}
+local in_step = false
+
+local function wait_any(wanted)
+  for id in pairs(wanted) do
+    if early[id] then
+      local reply = early[id]
+      early[id] = nil
+      return id, reply
+    end
+  end
+  while true do
+    local id, reply = next_done()
+    if wanted[id] then return id, reply end
+    early[id] = reply
+  end
+end
+
+local function is_ask(value) return type(value) == "table" and value.is_ask == true end
+
+local function outside_steps(name)
+  if in_step then error(name .. " would hold up the other items: return ask(...) or a list of them from a step of pipeline", 0) end
+end
+
+function ask(prompt, options)
+  if type(prompt) ~= "string" or prompt == "" then error("ask and agent need a prompt", 0) end
+  if options ~= nil and type(options) ~= "table" then error("the options of an agent have to be a table, such as { label = \\"check\\" }", 0) end
+  return { is_ask = true, prompt = prompt, options = options or {} }
+end
+
+function agent(prompt, options)
+  outside_steps("agent")
+  local one = ask(prompt, options)
+  local id = begin(one.prompt, one.options)
+  local _, reply = wait_any({ [id] = true })
+  if not reply.ok then error(reply.error, 0) end
+  return reply.result
+end
+
+function agents(list)
+  outside_steps("agents")
+  if type(list) ~= "table" then error("agents needs a list, such as { ask(\\"...\\"), ask(\\"...\\") }", 0) end
+  local out, running, left = {}, {}, 0
+  for i, one in ipairs(list) do
+    if type(one) == "string" then one = ask(one) end
+    if not is_ask(one) then error("agents needs a list of ask(prompt, options)", 0) end
+    running[begin(one.prompt, one.options)] = i
+    left = left + 1
+  end
+  while left > 0 do
+    local id, reply = wait_any(running)
+    out[running[id]] = reply
+    running[id] = nil
+    left = left - 1
+  end
+  return out
+end
+
+function pipeline(items, ...)
+  outside_steps("pipeline")
+  local steps, out, running, left = { ... }, {}, {}, 0
+  if type(items) ~= "table" or #steps == 0 then error("pipeline needs a list and at least one step", 0) end
+  for _, step in ipairs(steps) do
+    if type(step) ~= "function" then error("the steps of pipeline have to be functions: pipeline(items, function(item) return ask(...) end)", 0) end
+  end
+  local function start(one, place)
+    running[begin(one.prompt, one.options)] = place
+    left = left + 1
+  end
+  local kept = {}
+  for i = 1, #items do kept[i] = {} end
+  -- Reachable, but not part of what is returned: that would say everything twice.
+  local function finish(index, entry) out[index] = setmetatable(entry, { __index = { steps = kept[index] } }) end
+  local function go_on(index, value, at)
+    if at > 1 then kept[index][at - 1] = value end
+    while at <= #steps do
+      in_step = true
+      local ok, made = pcall(steps[at], value, items[index], index)
+      in_step = false
+      if not ok then
+        finish(index, { ok = false, error = tostring(made) })
+        return
+      end
+      at = at + 1
+      if is_ask(made) then
+        start(made, { index = index, at = at })
+        return
+      end
+      if type(made) == "table" and is_ask(made[1]) then
+        local group = { left = #made, results = {} }
+        for i, one in ipairs(made) do start(one, { index = index, at = at, group = group, slot = i }) end
+        return
+      end
+      value = made
+      kept[index][at - 1] = value
+    end
+    finish(index, { ok = true, result = value })
+  end
+  for i = 1, #items do go_on(i, items[i], 1) end
+  while left > 0 do
+    local id, reply = wait_any(running)
+    local place = running[id]
+    running[id] = nil
+    left = left - 1
+    local group = place.group
+    if group then
+      group.results[place.slot] = reply
+      group.left = group.left - 1
+      if group.left == 0 then go_on(place.index, group.results, place.at) end
+    elseif reply.ok then
+      go_on(place.index, reply.result, place.at)
+    else
+      finish(place.index, { ok = false, error = reply.error })
+    end
+  end
+  return out
+end
+"""
+
+const FLOW_FUNCTIONS: [str; 5] = ["_begin", "_next", "phase", "log", "spent"]
+
+/// The functions only workflows have. `.None` when `name` is none of them.
+fn call_crew(name: str, args: [lua.Value]) -> Option<Vec<lua.Value>> needs { Caller, Crew } fails { lua.Error } {
+    match name {
+        "_begin" => {
+            stop_if_asked()?
+            let options = to_json(args[1])?
+            match Crew.begin(text_argument("agent", args)?, options.encode()) {
+                .Ok(number) => .Some([lua.Value.from_i64(number.to_i64())]),
+                .Err(why) => fail lua.Error.host(why),
+            }
+        }
+        "_next" => {
+            let done = Crew.next()
+            stop_if_asked()?
+            let .Some((number, reply)) = done else { fail lua.Error.host("no agent is at work") }
+            let entries: Vec<lua.Entry> = [lua.Entry { key: lua.Value.from_str("ok"), value: .Bool(reply.ok) }]
+            if reply.ok {
+                let value = if reply.is_json { from_json(std.json.Value.parse(reply.text) ?? .Str(reply.text.clone())) } else { lua.Value.from_str(reply.text) }
+                entries.push(lua.Entry { key: lua.Value.from_str("result"), value })
+            } else {
+                entries.push(lua.Entry { key: lua.Value.from_str("error"), value: lua.Value.from_str(reply.text) })
+            }
+            .Some([lua.Value.from_i64(number.to_i64()), .Table(entries)])
+        }
+        "phase" => {
+            Crew.phase(text_argument(name, args)?)
+            .Some([])
+        }
+        "log" => {
+            Crew.log(if args.is_empty() { "" } else { args[0].to_str() ?? to_json(args[0])?.encode() })
+            .Some([])
+        }
+        "spent" => .Some([lua.Value.from_i64(Crew.spent().to_i64())]),
+        _ => .None,
+    }
+}
+
+/// Runs a workflow to its end. `args` is JSON, or empty.
+pub fn run_flow(code: str, args: str) -> Outcome needs { Caller, Crew } { run_with(code, .Some(args.clone())) }

@@ -28,8 +28,8 @@ curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | 
 # Bash: custom install directory
 curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --install-dir "$HOME/bin"
 
-# Bash: local compiled binary
-./install --binary ./gambit
+# Bash: a program you built or downloaded
+./install --binary ./out/gambit
 
 # Bash: custom install directory
 GAMBIT_BIN_DIR="$HOME/bin" ./install
@@ -42,8 +42,8 @@ GAMBIT_BIN_DIR="$HOME/bin" ./install
 # PowerShell: specific release
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.21.0
 
-# PowerShell: local compiled binary
-.\install.ps1 -Binary .\gambit.exe
+# PowerShell: a program you built or downloaded
+.\install.ps1 -Binary .\out\gambit.exe
 
 # PowerShell: custom install directory
 $env:GAMBIT_BIN_DIR = "$HOME\bin"; .\install.ps1
@@ -74,7 +74,7 @@ gambit update 0.21.0
 
 `gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release.
 
-It shows its progress, downloads only the parts that differ from the installed version (usually about 10 MB), verifies the SHA256 and replaces the binary where it is, also while Gambit is open. When the connection drops, it goes on where it was. On WSL it updates the Linux binary inside WSL.
+It shows its progress, verifies the SHA256 and replaces the binary where it is, also while Gambit is open. When the connection drops, it goes on where it was. On WSL it updates the Linux binary inside WSL.
 
 Supported release targets:
 
@@ -88,37 +88,21 @@ Supported release targets:
 
 ## Install From Source
 
-Source installs require [Bun](https://bun.sh) 1.2.20 or newer.
+This needs [Blood](https://github.com/anomalyco/blood) 0.0.25.
 
 ```bash
 git clone https://github.com/gambit-agent/gambit.git
 cd gambit
-bun install
-make build
-make install
+./setup.sh          # Linux and macOS
 ```
-
-`make install` compiles `./gambit` and runs `./gambit install`, which copies the binary to `GAMBIT_BIN_DIR`, `XDG_BIN_HOME` or `~/.local/bin` and updates shell startup files when possible. Pass `--install-dir PATH` or `--no-modify-path` to `gambit install` to change that.
-
-For active development, link the checkout instead of copying a compiled binary:
-
-```bash
-bun install
-make link-local
-```
-
-## Windows Source Installs
-
-Native Windows release binaries are installed with `install.ps1`. To run from source with Bun instead:
 
 ```powershell
-bun install
-bun run src/gambit.tsx
+.\setup.ps1         # Windows; setup.bat does the same
 ```
 
-From a Windows source checkout, `setup.ps1` and `setup.bat` compile `gambit.exe` and copy it to `%USERPROFILE%\.local\bin` unless `GAMBIT_BIN_DIR` is set.
+The scripts build `out/gambit` and run `gambit install`, which copies it to `GAMBIT_BIN_DIR`, `XDG_BIN_HOME` or `~/.local/bin`. They pass their arguments on, such as `--install-dir PATH` or `--no-modify-path`. On Linux and macOS the folder is added to PATH in the settings of your shell; on Windows Gambit says what to do.
 
-On Unix, `setup.sh` runs `bun install`, type-checks and calls `make install`.
+To build without installing: `make build`, or `blood build gambit.app.main --release -o out/gambit`.
 
 ## Verify
 

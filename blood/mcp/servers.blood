@@ -1,0 +1,164 @@
+/// The servers in `~/.gambit/mcp-servers.json`.
+namespace gambit.mcp
+
+/// Why something with a server did not work; `message` is for the model.
+@derive(std.Eq, std.Show)
+pub struct McpError {
+    pub message: str,
+}
+
+fn failed(message: str) -> McpError { McpError { message: message.clone() } }
+
+@derive(std.Eq, std.Show, Copy, std.Json, std.JsonSchema)
+pub enum Transport {
+    stdio,
+    @std.Json(rename: "streamable-http")
+    streamable_http,
+}
+
+@derive(std.Eq, std.Json)
+struct Auth {
+    bearerToken: Option<str> = .None,
+    apiKey: Option<str> = .None,
+    headerName: Option<str> = .None,
+    customHeaders: Option<std.json.Value> = .None,
+}
+
+/// One server. The names are those in the file.
+@derive(std.Eq, std.Json)
+pub struct Server {
+    pub name: str = "",
+    pub type: str = "stdio",
+    pub command: Option<str> = .None,
+    pub args: Option<Vec<str>> = .None,
+    pub cwd: Option<str> = .None,
+    pub url: Option<str> = .None,
+    env: Option<std.json.Value> = .None,
+    auth: Option<Auth> = .None,
+    pub enabled: Option<bool> = .None,
+}
+
+pub fn Server.is_enabled(server: Server) -> bool { server.enabled ?? true }
+
+pub fn Server.is_local(server: Server) -> bool { server.type == "stdio" }
+
+/// Changes when something about reaching the server does.
+fn Server.key(server: Server) -> str { std.json.encode(server) }
+
+/// How it is reached, for people. Never with keys.
+pub fn Server.describe(server: Server) -> str {
+    if server.is_local() {
+        let args = std.text.join(server.args ?? [], " ")
+        "stdio · ${server.command ?? "<missing command>"}${if args.is_empty() { "" } else { " ${args}" }}"
+    } else {
+        "http · ${server.url ?? "<missing url>"}"
+    }
+}
+
+/// The names and texts in an object, such as headers.
+fn texts_in(object: Option<std.json.Value>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if object is .Some(value) && value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let entry = values.get(i)
+            out.push((keys.get(i).clone(), entry.as_str() ?? entry.encode()))
+        }
+    }
+    out
+}
+
+fn Server.headers(server: Server) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(auth) = server.auth else { return out }
+    if auth.bearerToken is .Some(token) && !token.is_empty() {
+        out.push(("Authorization", "Bearer ${token}"))
+    }
+    if auth.apiKey is .Some(key) && !key.is_empty() {
+        out.push(((auth.headerName ?? "X-API-Key").clone(), key.clone()))
+    }
+    out.append_move(texts_in(auth.customHeaders))
+    out
+}
+
+/// Reads the whole file. Fails when it is there but makes no sense.
+fn read_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { McpError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return std.json.object().finish()
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail failed("${path} cannot be read.") }
+    std.json.Value.parse(text) catch { _ => fail failed("${path} is not valid JSON.") }
+}
+
+/// The servers of a file, in its order. An entry that makes no sense is left out.
+pub fn read_servers(path: str) -> Vec<Server> needs { std.sys.Fs } fails { McpError } {
+    let out: Vec<Server> = []
+    let file = read_file(path)?
+    if file.get_view("servers") is .Some(servers) && servers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if (try std.json.decode<Server>(values.get(i).encode())) is .Ok(server) {
+                out.push(Server { name: keys.get(i).clone(), ..server.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Puts entries into an object, or takes out those without a value. All others stay.
+fn with_entries(object: std.json.Value, entries: Vec<(str, Option<std.json.Value>)>) -> std.json.Value {
+    let out = std.json.object()
+    let used: Vec<str> = []
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            let new: Option<Option<std.json.Value>> = .None
+            for (wanted, value) in entries {
+                if wanted == name {
+                    new = .Some(value.clone())
+                }
+            }
+            match new {
+                .None => out.push(name, values.get(i).clone()),
+                .Some(.Some(value)) => out.push(name, value),
+                .Some(.None) => (),
+            }
+            used.push(name)
+        }
+    }
+    for (name, value) in entries {
+        if !used.contains(name) && value is .Some(new) {
+            out.push(name, new)
+        }
+    }
+    out.finish()
+}
+
+/// Saves a server, or takes it out. The file can hold keys, so only its owner may read it.
+fn write_server(path: str, name: str, server: Option<std.json.Value>) needs { std.sys.Fs } fails { McpError } {
+    let file = read_file(path)?
+    let old = file.get("servers") ?? std.json.object().finish()
+    let new = with_entries(file, [("servers", .Some(with_entries(old, [(name.clone(), server.clone())])))])
+    let text = std.json.format_pretty(new.encode()) ?? new.encode()
+    try {
+        std.sys.Fs.make_dir_all(gambit.paths.resolve(path, ".."))?
+        let out = std.sys.AtomicFile.create(path, 0o600)?
+        match try out.write_all("${text}\n") {
+            .Ok(_) => std.sys.AtomicFile.commit(move out)?,
+            .Err(error) => {
+                std.sys.AtomicFile.abort(move out)
+                fail failed("${path} cannot be written: ${std.text.show(error.kind)}")
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail failed("${path} cannot be written: ${std.text.show(kind)}"),
+        _ => ?
+    }
+}
+
+fn find_server(path: str, name: str) -> Server needs { std.sys.Fs } fails { McpError } {
+    for server in read_servers(path)? {
+        if server.name == name {
+            return server.clone()
+        }
+    }
+    fail failed("MCP server '${name}' not found.")
+}

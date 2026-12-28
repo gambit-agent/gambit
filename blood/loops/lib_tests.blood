@@ -1,0 +1,76 @@
+namespace gambit.loops
+
+/// 2026-12-27 14:30 where the clock is 6 hours behind UTC.
+const NOW: i64 = 1_798_403_400_000
+const OFFSET: i64 = -21_600
+
+test "spans and intervals are read as people write them" {
+    assert parse_span("5m") == .Some(300_000i64) && parse_span("1h30m") == .Some(5_400_000i64) && parse_span("2 hours") == .Some(7_200_000i64)
+    assert parse_span("1.5h") == .Some(5_400_000i64) && parse_span("day") == .Some(86_400_000i64) && parse_span("1 hour 5 minutes") == .Some(3_900_000i64)
+    assert parse_span("").is_none() && parse_span("5").is_none() && parse_span("0m").is_none() && parse_span("soon").is_none()
+    assert split_interval("10m look at  the build") == (.Some(600_000i64), "look at  the build")
+    assert split_interval("every 5 minutes look at it") == (.Some(300_000i64), "look at it")
+    assert split_interval("Every hour look\nat it") == (.Some(3_600_000i64), "look\nat it")
+    assert split_interval("look at it every 2 hours") == (.Some(7_200_000i64), "look at it")
+    assert split_interval("read every file") == (.None, "read every file") && split_interval("5 things to do") == (.None, "5 things to do")
+    assert span_text(5_400_000) == "1h30m" && span_text(172_800_000) == "2d" && span_text(0) == "0s"
+}
+
+test "times are those of the user's clock" {
+    assert when_text(NOW, NOW, OFFSET) == "14:30"
+    let evening = parse_time("18:05", NOW, OFFSET) ?? 0
+    assert when_text(evening, NOW, OFFSET) == "18:05"
+    let morning = parse_time("9:30", NOW, OFFSET) ?? 0
+    assert when_text(morning, NOW, OFFSET) == "Dec 28 09:30" && morning > NOW
+    assert parse_time("2027-01-05 09:00", NOW, OFFSET) == parse_time("2027-01-05T09:00:00", NOW, OFFSET)
+    assert when_text(parse_time("2027-01-05 09:00", NOW, OFFSET) ?? 0, NOW, OFFSET) == "Jan 05 09:00"
+    assert parse_time("25:00", NOW, OFFSET).is_none() && parse_time("noon", NOW, OFFSET).is_none() && parse_time("12:5", NOW, OFFSET).is_none()
+    assert next_time(100, 10, 100) == 110 && next_time(100, 10, 134) == 140 && next_time(100, 10, 50) == 110
+}
+
+priv fn every(ms: i64, check: str) -> Loop { Loop { prompt: "look", every_ms: ms, check: check.clone(), next_at: NOW, since: NOW } }
+
+test "a loop runs, waits for its next time and ends after failures or a week" {
+    let one = every(600_000, "")
+    assert one.come_due(NOW) is .GoesOn && one.phase is .Due
+    let run = one.begin("t1", "Look", NOW + 700_000)
+    assert run.label == "Loop · every 10m · run 1" && run.context.contains("(task t1), which repeats every 10m") && run.context.contains("It is 11m late")
+    assert one.describe(NOW, OFFSET) == "At work, run 1"
+    // Longer than its interval: what was missed is not made up for.
+    assert one.end(.Done, NOW + 1_300_000, OFFSET) is .GoesOn && one.next_at == NOW + 1_800_000
+    assert one.describe(NOW, OFFSET) == "Every 10m, next at 15:00, ran 1 time"
+    assert one.end(.Failed, NOW, OFFSET) is .GoesOn && one.end(.Failed, NOW, OFFSET) is .GoesOn
+    assert one.end(.Failed, NOW, OFFSET) is .Ended { failed: true, .. }
+    let two = every(600_000, "")
+    assert two.end(.Interrupted, NOW, OFFSET) is .Ended { failed: false, .. }
+    assert two.come_due(NOW + MAX_AGE_MS) is .Ended { failed: false, .. }
+}
+
+test "a check only wakes the model when it prints something new" {
+    let one = every(300_000, "gh pr list")
+    one.first_check("a", NOW)
+    assert one.come_due(NOW) is .GoesOn && one.phase is .Due
+    assert one.begin("t", "x", NOW).context.contains("Its check `gh pr list` printed:\na\n(That is output")
+    let _ = one.end(.Done, NOW, OFFSET)
+    let _ = one.come_due(NOW + 300_000)
+    assert one.phase is .Checking
+    one.checked(.Ok("a"), NOW + 300_000)
+    assert one.phase is .Waiting && one.next_at == NOW + 600_000 && one.describe(NOW, OFFSET).contains("checked 1 time, ran 1 time")
+    one.checked(.Ok("b"), NOW + 600_000)
+    assert one.phase is .Due && one.begin("t", "x", NOW).context.contains("Before:\na\n\nNow:\nb")
+    for _ in 0..2u64 {
+        one.checked(.Err("offline"), NOW)
+        assert one.phase is .Waiting
+    }
+    one.checked(.Err("offline"), NOW)
+    assert one.phase is .Due && one.news.contains("has failed 3 times in a row: offline")
+}
+
+test "something scheduled once is over after its run" {
+    let one = Loop { prompt: "call Ana", next_at: NOW, since: NOW }
+    assert one.describe(NOW, OFFSET) == "Once at 14:30"
+    let _ = one.come_due(NOW)
+    let run = one.begin("t", "Call", NOW)
+    assert run.label == "Scheduled" && run.context.contains("runs once")
+    assert one.end(.Done, NOW, OFFSET) == After.Ended { summary: "Ran at 14:30", failed: false, note: "" }
+}

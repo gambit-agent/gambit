@@ -1,0 +1,82 @@
+/// The model's window as a bar, with what fills it.
+namespace gambit.tui
+
+const BAR: u64 = 64
+const NAME_COLUMNS: u64 = 30
+
+/// A theme has few colours, so parts next to each other also differ in brightness.
+fn part_ink(part: gambit.launch.Part) -> Ink {
+    match part {
+        .Instructions => .Muted,
+        .Docs => .MutedBright,
+        .Memory => .CodeAccentDim,
+        .Tools => .CodeAccent,
+        .Servers => .CodeAccentBright,
+        .Summary | .Files => .AccentDim,
+        .Messages => .Accent,
+        .Images => .AccentBright,
+        .Replies => .SuccessDim,
+        .Reasoning => .SuccessBright,
+        .Results => .Success,
+    }
+}
+
+/// Cells of the bar for each part, at least one for whatever is there at all.
+fn bar_of(b: gambit.launch.Breakdown) -> Vec<(gambit.launch.Part, u64)> {
+    let out: Vec<(gambit.launch.Part, u64)> = []
+    let used: u64 = 0
+    for (part, size) in b.parts {
+        let cells = std.num.max(1, (size * BAR + b.window / 2) / std.num.max(b.window, 1))
+        used += cells
+        out.push((part, cells))
+    }
+    // Rounding up small parts must not push the bar over its end.
+    while used > BAR {
+        let most: u64 = 0
+        for i in 0..out.len() {
+            if out[i].1 > out[most].1 {
+                most = i
+            }
+        }
+        if out[most].1 <= 1 {
+            break
+        }
+        let cut = std.num.min(used - BAR, std.num.max(1, out[most].1 / 2))
+        out[most].1 -= cut
+        used -= cut
+    }
+    out
+}
+
+fn legend_row(mark: Piece, name: str, tokens: u64, window: u64, ink: Ink) -> Row {
+    let (count, share) = (gambit.usage.count_text(tokens), gambit.launch.share_text(tokens, window))
+    Row { pieces: [
+        mark.clone(),
+        Piece { text: "${name}${blanks(NAME_COLUMNS - std.num.min(NAME_COLUMNS, name.len()))}${blanks(7 - std.num.min(7, count.len()))}${count}", ink },
+        Piece { text: "${blanks(8 - std.num.min(8, share.len()))}${share}", ink: .Muted },
+    ] }
+}
+
+fn chart_rows(b: gambit.launch.Breakdown) -> Vec<Row> {
+    let out: Vec<Row> = [Row { pieces: [
+        Piece { text: "Context ${gambit.usage.count_text(b.used)} of ${gambit.usage.count_text(b.window)}", ink: .Heading, bold: true },
+        Piece { text: "  ${gambit.launch.share_text(b.used, b.window)}", ink: .Muted },
+    ] }]
+    let bar: Vec<Piece> = []
+    let used: u64 = 0
+    for (part, cells) in bar_of(b) {
+        bar.push(Piece { text: "█".repeat(cells), ink: part_ink(part) })
+        used += cells
+    }
+    bar.push(Piece { text: "█".repeat(BAR - std.num.min(BAR, used)), ink: .Border })
+    out.push(Row { pieces: bar })
+    let mark = std.num.min(BAR - 1, b.compact_at * BAR / std.num.max(b.window, 1))
+    out.push(Row { pieces: [Piece { text: "${blanks(mark)}↑ summarized from ${gambit.usage.count_text(b.compact_at)}", ink: .Muted }] })
+    out.push(Row {})
+    for (part, size) in b.parts {
+        out.push(legend_row(Piece { text: "■ ", ink: part_ink(part) }, part.name(), size, b.window, .Body))
+    }
+    out.push(legend_row(Piece { text: "■ ", ink: .Border }, "Free", b.window - std.num.min(b.used, b.window), b.window, .Muted))
+    out.push(Row {})
+    out
+}

@@ -1,0 +1,54 @@
+namespace gambit.bell
+
+test "a bell rings more than once, and nobody is awake in between" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let rounds = std.sync.Atomic.new(0u64)
+        scope {
+            let sleeper = fork {
+                for _ in 0..3 {
+                    bell.wait(20_000_000_000)
+                    let _ = rounds.fetch_add(1, .AcqRel)
+                }
+            }
+            for wanted in 1..=3u64 {
+                // Rung only once it sleeps. With a flag that stays set there is nobody to wait for.
+                while bell.all.waiting.load(.Acquire) == 0 {
+                    let _ = std.perf.now_ns()
+                }
+                assert rounds.load(.Acquire) == wanted - 1
+                bell.ring()
+            }
+            std.tasks.Task.join_ok(move sleeper)
+        }
+        assert rounds.load(.Acquire) == 3
+        let started = std.perf.now_ns()
+        bell.wait(30_000_000)
+        assert std.perf.now_ns() - started >= 25_000_000 && bell.all.waiting.load(.Acquire) == 0
+    }
+}
+
+priv fn is_awaited(one: Clapper) -> bool { one.waiting.load(.Acquire) > 0 }
+
+test "a call for one wakes nobody else" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let woken = std.sync.Atomic.new(0u64)
+        scope {
+            let other = fork {
+                bell.wait_one(8, 20_000_000_000)
+                let _ = woken.fetch_add(1, .AcqRel)
+            }
+            let mine = fork { bell.wait_one(7, 20_000_000_000) }
+            while !is_awaited(bell.own[7]) || !is_awaited(bell.own[8]) {
+                let _ = std.perf.now_ns()
+            }
+            bell.ring_one(7)
+            std.tasks.Task.join_ok(move mine)
+            assert woken.load(.Acquire) == 0
+            bell.ring_one(8 + LANES)
+            std.tasks.Task.join_ok(move other)
+        }
+        assert woken.load(.Acquire) == 1
+    }
+}

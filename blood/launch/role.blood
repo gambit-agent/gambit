@@ -1,0 +1,50 @@
+/// `--agent`: a whole conversation that runs as an agent, with its instructions, tools and model.
+namespace gambit.launch
+
+/// How the user and the conversation talk to each other. None of them changes anything.
+const TALKING: [str; 4] = ["askUserQuestion", "enterPlanMode", "exitPlanMode", "updateTodos"]
+
+/// Has the conversation run as the agent called `name`. A model the user named for this run stays.
+/// Answers with what has no effect. Agents that it starts get no more than it has itself.
+pub fn Ready.run_as(mut ready: Ready, name: str, keep_model: bool) -> Vec<str> needs { std.sys.Fs } fails { LaunchError } {
+    let role = match gambit.roles.find(gambit.roles.custom(ready.agent.roles), name.trim()) {
+        .Ok(found) => found.clone(),
+        .Err(why) => fail LaunchError { message: why.clone() },
+    }
+    ready.runs_as = role.name.clone()
+    let parts: Vec<str> = ["# Agent: ${role.name}\n\nThis conversation runs as the \"${role.name}\" agent: ${role.description}"]
+    if !role.instructions.is_empty() {
+        parts.push("Its instructions follow. They take precedence over the general ones above.\n\n${role.instructions}")
+    }
+    let skills = gambit.skills.installed(ready.agent.workspace.shelves)
+    for wanted in role.skills {
+        match try gambit.skills.find(skills, wanted) {
+            .Ok(skill) => parts.push(skill.instructions()),
+            .Err(error) => fail LaunchError { message: "The agent ${role.name} needs a skill. ${error.message}" },
+        }
+    }
+    ready.briefing.additions.insert(0, std.text.join(parts, "\n\n")) ?? ()
+    if role.is_limited() {
+        let tools = role.tools.clone()
+        for tool in TALKING {
+            tools.push(tool.clone())
+        }
+        ready.agent.tools = .Some(if ready.agent.tools is .Some(own) { own.filter { tool => gambit.roles.offers(tools, tool) } } else { tools })
+    }
+    if !role.rules.is_empty() {
+        ready.agent.bounds.push([gambit.tools.Active { source: "agent \"${role.name}\"", allowed: role.rules.clone() }])
+    }
+    if role.model is .Some(model) && !keep_model && model != ready.agent.model {
+        ready.agent.model = model.clone()
+        // It belongs to the model that was chosen.
+        ready.agent.model_host = .None
+        ready.agent.reasoning_effort = .None
+    }
+    if role.effort is .Some(effort) {
+        ready.agent.reasoning_effort = .Some(effort.clone())
+    }
+    if role.max_turns is .Some(turns) {
+        ready.agent.max_steps = std.num.min(ready.agent.max_steps, turns)
+    }
+    if role.isolated { ["\"isolation\" has no effect with --agent: ${role.name} works in the current folder."] } else { [] }
+}

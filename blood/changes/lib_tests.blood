@@ -1,0 +1,98 @@
+namespace gambit.changes
+
+/// Changes a file as a tool does.
+priv fn change(since: i64, path: str, text: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = gambit.files.read(path)
+    put(path, text, .None)?
+    assert Log { folder: "/log", since }.note(path, before, text, .None)
+}
+
+priv fn names(paths: Vec<str>) -> str {
+    let sorted = paths.clone()
+    sorted.sort()
+    std.text.join(sorted, " ")
+}
+
+test "edits, new files and deletions are undone, and brought back twice" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/w/a.txt", "original\r\n")?
+        gambit.files.save("/w/gone.txt", "old")?
+        change(1, "/w/a.txt", .Some("before the message"))?
+        change(10, "/w/a.txt", .Some("first"))?
+        change(10, "/w/a.txt", .Some("second"))?
+        change(12, "/w/deep/new.txt", .Some("new"))?
+        change(12, "/w/gone.txt", .None)?
+        for time in [10i64, 20i64] {
+            let undone = undo_since("/log", time)
+            assert names(undone.restored) == "/w/a.txt /w/deep/new.txt /w/gone.txt" && undone.skipped.is_empty()
+            assert gambit.files.read("/w/a.txt") == .Some("before the message") && gambit.files.read("/w/gone.txt") == .Some("old") && !gambit.files.exists("/w/deep/new.txt")
+            assert Log { folder: "/log", since: 20 }.redo(undone.redo).restored.len() == 3
+            assert gambit.files.read("/w/a.txt") == .Some("second") && gambit.files.read("/w/deep/new.txt") == .Some("new") && !gambit.files.exists("/w/gone.txt")
+        }
+        // Further back, over the redone changes.
+        let _ = undo_since("/log", 0)
+        assert gambit.files.read("/w/a.txt") == .Some("original\r\n")
+    }
+}
+
+test "what someone else wrote is never overwritten" {
+    provide { std.sys.MemFs } {
+        change(10, "/w/user.txt", .Some("gambit"))?
+        gambit.files.save("/w/user.txt", "the user went on")?
+        change(10, "/w/shared.txt", .Some("two"))?
+        change(5, "/w/shared.txt", .Some("two and the older one"))?
+        change(10, "/w/mine.txt", .Some("mine"))?
+        gambit.files.save("/w/back.txt", "same")?
+        change(10, "/w/back.txt", .Some("other"))?
+        gambit.files.save("/w/back.txt", "same")?
+        let undone = undo_since("/log", 10)
+        assert undone.skipped == [("/w/user.txt", Reason.ChangedSince), ("/w/shared.txt", Reason.OtherWork)]
+        assert undone.restored == ["/w/mine.txt"] && !gambit.files.exists("/w/mine.txt")
+        gambit.files.save("/w/mine.txt", "written after the undo")?
+        assert Log { folder: "/log" }.redo(undone.redo).skipped.len() == 1 && gambit.files.read("/w/mine.txt") == .Some("written after the undo")
+    }
+}
+
+test "changes are listed as they are now, by file" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/w/a.txt", "one\ntwo\n")?
+        change(1, "/w/a.txt", .Some("one\n2\n"))?
+        change(1, "/w/new.txt", .Some("new\n"))?
+        change(1, "/other/x.txt", .Some("x"))?
+        let listed = list("/log", "/w")
+        assert listed.map({ one => one.path.clone() }) == ["a.txt", "new.txt"]
+        assert listed[0].patch().contains("\n-two\n+2\n") && listed[1].patch().contains("--- /dev/null\n+++ b/new.txt\n")
+        // Also what someone else did to these files.
+        gambit.files.save("/w/a.txt", "one\ntwo\nthree\n")?
+        std.sys.Fs.remove("/w/new.txt")?
+        let later = list("/log", "/w")
+        assert later.len() == 1 && later[0].after == .Some("one\ntwo\nthree\n")
+        assert list("/nowhere", "/w").is_empty()
+    }
+}
+
+test "a file too large to keep is left as it is, and says so" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/w/big.txt", "x".repeat(MAX_BYTES + 1))?
+        change(1, "/w/big.txt", .Some("small"))?
+        assert undo_since("/log", 1).skipped == [("/w/big.txt", Reason.TooLarge)] && gambit.files.read("/w/big.txt") == .Some("small")
+    }
+}
+
+test "a script that comes back can still be run" {
+    if std.path.host_flavor() is .Windows {
+        return
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = gambit.paths.join(dir.path(), "run.sh")
+        put(script, .Some("echo hi"), .Some(493))?
+        let log = Log { folder: gambit.paths.join(dir.path(), "log"), since: 1 }
+        let mode = mode_of(script)
+        put(script, .None, .None)?
+        assert log.note(script, .Some("echo hi"), .None, mode)
+        let _ = undo_since(log.folder, 1)
+        assert ((mode_of(script) ?? 0) & 64) != 0
+    }
+}

@@ -1,0 +1,409 @@
+/// Running hooks, and what their answers mean.
+namespace gambit.hooks
+
+const MAX_TEXT: u64 = 10_000
+const DAY_NS: i64 = 86_400_000_000_000
+/// Hooks that never have enough must not keep the model working forever.
+pub const MAX_SENT_BACK: u64 = 8
+
+/// What happened, for the hooks that wait for it.
+@derive(std.Eq, std.Show)
+pub struct Occasion {
+    pub event: str,
+    /// What a matcher is compared with, when it is not about a tool.
+    pub subject: str = "",
+    /// The tool and its arguments as JSON, for tool events.
+    pub tool: str = "",
+    pub arguments: str = "",
+    /// What the hooks are told besides what they are always told.
+    pub data: Vec<(str, std.json.Value)> = [],
+    /// The agent it happens in, and its role. Empty for the conversation itself.
+    pub agent: str = "",
+    pub role: str = "",
+    /// Where it happens, if not in the project's folder.
+    pub folder: str = "",
+}
+
+/// What all hooks for something said together.
+@derive(std.Eq, std.Show)
+pub struct Outcome {
+    /// Why it must not go ahead. For `Stop`: what is still to be done.
+    pub blocked: Option<str> = .None,
+    /// The user should be asked, or need not be, and why.
+    pub asks: bool = false,
+    pub allows: bool = false,
+    pub reason: str = "",
+    /// Arguments to use instead, as JSON.
+    pub arguments: Option<str> = .None,
+    /// Notes for the model.
+    pub context: Vec<str> = [],
+    /// Finish, whatever other hooks still want done.
+    pub is_final: bool = false,
+    /// Something to tell the user.
+    pub warnings: Vec<str> = [],
+}
+
+pub fn text_value(text: str) -> std.json.Value { std.json.Value.Str { value: text.clone() } }
+
+/// Name of a tool in Claude Code, which hooks written for it look for.
+fn claude_name(tool: str) -> str {
+    match tool {
+        "bash" => "Bash",
+        "read" => "Read",
+        "edit" | "patchFile" => "Edit",
+        "write" => "Write",
+        "glob" => "Glob",
+        "grep" => "Grep",
+        "webFetch" => "WebFetch",
+        "webSearch" => "WebSearch",
+        "spawnAgent" | "runAgents" | "startTeam" => "Agent",
+        "activateSkill" => "Skill",
+        "updateTodos" => "TodoWrite",
+        "askUserQuestion" => "AskUserQuestion",
+        "exitPlanMode" => "ExitPlanMode",
+        _ => tool.clone(),
+    }
+}
+
+/// Whether a matcher means a tool.
+pub fn matches_tool(matcher: str, name: str) -> bool {
+    let tool = gambit.tools.canonical_id(name)
+    if matcher.is_empty() || matcher == "*" {
+        return true
+    }
+    if is_name_list(matcher) {
+        return names_in(matcher).any { wanted => gambit.permissions.names_tool(wanted, tool) }
+    }
+    let .Some(pattern) = compile(matcher) else { return false }
+    regex.is_match(pattern, tool) || regex.is_match(pattern, claude_name(tool))
+}
+
+pub fn matches_subject(matcher: str, subject: str) -> bool {
+    if matcher.is_empty() || matcher == "*" {
+        return true
+    }
+    if is_name_list(matcher) {
+        return names_in(matcher).contains(subject)
+    }
+    if compile(matcher) is .Some(pattern) { regex.is_match(pattern, subject) } else { false }
+}
+
+/// The same arguments in Claude Code.
+const ALIASES: [(str, str); 3] = [("path", "file_path"), ("oldString", "old_string"), ("newString", "new_string")]
+
+/// The arguments of a call, also under the names hooks for Claude Code look for.
+fn hook_input(arguments: str) -> std.json.Value {
+    let given = std.json.Value.parse(arguments) ?? std.json.object().finish()
+    let .Object { keys, values } = given else { return given.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        out.push(keys.get(i), values.get(i).clone())
+    }
+    for (name, alias) in ALIASES {
+        if field(given, name) is .Some(value) && field(given, alias).is_none() {
+            out.push(alias, value)
+        }
+    }
+    out.finish()
+}
+
+/// The reverse, for arguments a hook has changed under either name.
+fn tool_input(changed: std.json.Value, arguments: str) -> str {
+    let before = std.json.Value.parse(arguments) ?? std.json.object().finish()
+    let .Object { keys, values } = changed else { return arguments.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        let value = values.get(i).clone()
+        let is_alias = false
+        for (name, alias) in ALIASES {
+            let was_added = field(before, name).is_some() && field(before, alias).is_none()
+            is_alias = is_alias || (was_added && key == alias)
+            // Whichever of the two the hook changed counts.
+            if was_added && key == name && field(changed, alias) is .Some(other) && field(before, name) is .Some(old) && other != old {
+                value = other
+            }
+        }
+        if !is_alias {
+            out.push(key, value)
+        }
+    }
+    for (name, alias) in ALIASES {
+        let was_added = field(before, name).is_some() && field(before, alias).is_none()
+        if was_added && field(changed, name).is_none() && field(changed, alias) is .Some(other) {
+            out.push(name, other)
+        }
+    }
+    out.finish().encode()
+}
+
+fn clip(text: str) -> str {
+    if text.len() <= MAX_TEXT { text.clone() } else { "${text[0..text.floor_char_boundary(MAX_TEXT)]}\n[cut off after ${MAX_TEXT} characters]" }
+}
+
+/// What a hook printed and how it ended.
+@derive(std.Eq, std.Show)
+pub struct Answer {
+    pub code: i64,
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub timed_out: bool = false,
+}
+
+/// What already happened cannot be blocked: the reason is a note about it.
+fn can_block(event: str) -> bool {
+    match event {
+        "SessionStart" | "PostToolUse" | "PostToolUseFailure" | "Notification" | "SubagentStart" => false,
+        _ => true,
+    }
+}
+
+fn json_in(stdout: str) -> Option<std.json.Value> {
+    if !stdout.starts_with("{") {
+        return .None
+    }
+    match try std.json.Value.parse(stdout) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// What the answer of one hook means.
+pub fn read_answer(event: str, answer: Answer) -> Outcome {
+    let out = Outcome {}
+    let parsed = json_in(answer.stdout)
+    let said = parsed ?? std.json.Value.Null
+    let specific = field(said, "hookSpecificOutput") ?? std.json.Value.Null
+    let note = text_field(specific, "additionalContext").trim().clone()
+    if note.is_empty() {
+        note = text_field(said, "additionalContext").trim().clone()
+    }
+    // For these, plain output is meant for the model.
+    if note.is_empty() && answer.code == 0 && parsed.is_none() && (event == "SessionStart" || event == "UserPromptSubmit") {
+        note = answer.stdout.trim().clone()
+    }
+    if !note.is_empty() {
+        out.context.push(clip(note))
+    }
+    if field(specific, "updatedInput") is .Some(changed) && changed.is_object() {
+        out.arguments = .Some(changed.encode())
+    }
+    let decision = if event == "PreToolUse" { text_field(specific, "permissionDecision") } else { "" }
+    let why = text_field(specific, "permissionDecisionReason").trim().clone()
+    if decision == "ask" || decision == "allow" {
+        out.asks = decision == "ask"
+        out.allows = decision == "allow"
+        out.reason = clip(why)
+    }
+    let stops = field(said, "continue") is .Some(flag) && flag.as_bool() == .Some(false)
+    out.is_final = stops && (event == "Stop" || event == "SubagentStop")
+    if answer.code == 2 || text_field(said, "decision") == "block" || decision == "deny" || (stops && event == "UserPromptSubmit") {
+        for other in [text_field(said, "reason"), text_field(said, "stopReason"), answer.stderr.clone(), "The hook gave no reason."] {
+            if why.is_empty() {
+                why = other.trim().clone()
+            }
+        }
+        if can_block(event) {
+            out.blocked = .Some(clip(why))
+        } else {
+            out.context.push(clip(why))
+        }
+    }
+    let message = text_field(said, "systemMessage").trim().clone()
+    if !message.is_empty() {
+        out.warnings.push(clip(message))
+    }
+    out
+}
+
+/// Several answers as one. Asking is stricter than allowing.
+fn combine(outcomes: Vec<Outcome>) -> Outcome {
+    let out = Outcome {}
+    let reasons: Vec<str> = []
+    for one in outcomes {
+        if one.blocked is .Some(why) {
+            reasons.push(why.clone())
+        }
+        if one.asks && !out.asks || (one.allows && !out.asks && !out.allows) {
+            out.reason = one.reason.clone()
+        }
+        out.asks = out.asks || one.asks
+        out.allows = out.allows || one.allows
+        if one.arguments.is_some() {
+            out.arguments = one.arguments.clone()
+        }
+        for text in one.context {
+            out.context.push(text.clone())
+        }
+        for text in one.warnings {
+            out.warnings.push(text.clone())
+        }
+        out.is_final = out.is_final || one.is_final
+    }
+    if !reasons.is_empty() {
+        out.blocked = .Some(std.text.join(reasons, "\n\n"))
+    }
+    out.allows = out.allows && !out.asks
+    out
+}
+
+/// `text` as one word of a shell.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// `text` with the variables a shell would fill in.
+fn fill(text: str, root: str) -> str { text.replace("$${GAMBIT_PROJECT_DIR}", root).replace("$${CLAUDE_PROJECT_DIR}", root) }
+
+/// Removes inputs that hooks in the background were given more than a day ago. Nobody knows when
+/// such a hook has read its own.
+pub fn tidy(data_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let folder = gambit.paths.join(data_dir, "tmp")
+    let entries = std.sys.Fs.list(folder) ?? return
+    let now = std.sys.Clock.wall().ns
+    for entry in entries {
+        let path = gambit.paths.join(folder, entry.name)
+        if entry.kind is .File && entry.name.starts_with("hook-") && entry.name.ends_with(".json") {
+            let written = std.sys.Fs.stat(path) ?? continue
+            if written.modified.ns + DAY_NS < now {
+                std.sys.Fs.remove(path) ?? ()
+            }
+        }
+    }
+}
+
+/// Runs one hook with `input` on its standard input.
+fn start(hooks: Hooks, hook: Hook, input: str, folder: str, stopped: || -> bool) -> Answer needs { std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError } {
+    let cmd = std.sys.command(hooks.bash)
+    let direct = input.clone()
+    let file: str = ""
+    // Without a shell nobody else fills this in.
+    if hook.args is .Some(args) {
+        cmd = std.sys.command(fill(hook.command, hooks.root))
+        for arg in args {
+            std.sys.arg(mut cmd, fill(arg, hooks.root))
+        }
+        cmd.env = .Some(hooks.env.clone())
+    } else if hook.powershell {
+        cmd = std.sys.command("powershell")
+        for arg in ["-NoProfile", "-NonInteractive", "-Command", hook.command.clone()] {
+            std.sys.arg(mut cmd, arg)
+        }
+        cmd.env = .Some(hooks.env.clone())
+    } else {
+        // Through a file: a hook that does not read its input must not hold up whoever writes it.
+        let folder_of_input = gambit.paths.join(hooks.data_dir, "tmp")
+        file = gambit.paths.join(folder_of_input, "hook-${std.sys.Process.pid()}-${std.perf.now_ns()}.json")
+        gambit.files.save(file, input) catch {
+            std.sys.IoError { kind, .. } => fail gambit.tools.ToolError { message: "its input could not be written: ${std.text.show(kind)}" }
+        }
+        let place = quoted(gambit.paths.to_slash(file))
+        let root = quoted(hooks.root)
+        std.sys.arg(mut cmd, "-c")
+        // Git's own tools are only on the path of a login shell, which takes long to start.
+        std.sys.arg(mut cmd, "export GAMBIT_PROJECT_DIR=${root} CLAUDE_PROJECT_DIR=${root} PATH=\"$$PATH:/usr/bin:/bin\"; exec < ${place}\n${hook.command}")
+        direct = ""
+    }
+    std.sys.in_dir(mut cmd, folder)
+    if hook.in_background {
+        gambit.tools.run_detached(cmd, direct)?
+        return Answer { code: 0 }
+    }
+    let output = try gambit.tools.run_with_input(cmd, direct, hook.limit_ns, stopped)
+    if !file.is_empty() {
+        std.sys.Fs.remove(file) ?? ()
+    }
+    match output {
+        .Ok(done) => Answer { code: done.code, stdout: done.stdout.trim().clone(), stderr: done.stderr.trim().clone(), timed_out: done.timed_out },
+        .Err(error) => fail error,
+    }
+}
+
+fn run_one(hooks: Hooks, hook: Hook, input: str, folder: str, stopped: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let name = "The ${hook.event} hook \"${gambit.files.shorten(gambit.files.one_line(hook.command), 80)}\" from ${gambit.paths.to_slash(hook.source)}"
+    let problem = match try start(hooks, hook, input, folder, stopped) {
+        .Ok(answer) => {
+            // Interpreters answer 2, a hook's "no", when the script is not there.
+            let is_missing = answer.code == 2 && hook.event != "PreToolUse" && answer.stdout.is_empty()
+                && (answer.stderr.contains("No such file") || answer.stderr.contains("can't open"))
+            if !answer.timed_out && !is_missing && (answer.code == 0 || answer.code == 2 || json_in(answer.stdout).is_some()) {
+                return read_answer(hook.event, answer)
+            }
+            if answer.timed_out {
+                "was stopped after ${std.text.fmt_f64_fixed(hook.limit_ns.to_f64() / 1_000_000_000.0, if hook.limit_ns % 1_000_000_000 == 0 { 0 } else { 1 })} seconds"
+            } else {
+                let lines = answer.stderr.lines()
+                "failed with exit code ${answer.code}${if lines.is_empty() { "" } else { ": ${clip(lines[0])}" }}"
+            }
+        }
+        .Err(error) => "could not be started: ${error.message}",
+    }
+    if stopped() {
+        return Outcome {}
+    }
+    if hook.strict && can_block(hook.event) { Outcome { blocked: .Some("${name} ${problem}.") } } else { Outcome { warnings: ["${name} ${problem}. It was passed over."] } }
+}
+
+/// Runs the hooks for something, one after the other.
+pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: Occasion, stopped: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let outcomes: Vec<Outcome> = []
+    let input: str = ""
+    let facts = gambit.tools.call_facts(about.tool, about.arguments)
+    let folder = if about.folder.is_empty() { hooks.root.clone() } else { about.folder.clone() }
+    for hook in hooks.list {
+        if hook.event != about.event || stopped() {
+            continue
+        }
+        let concerns = if about.tool.is_empty() { matches_subject(hook.matcher, about.subject) } else {
+            matches_tool(hook.matcher, about.tool) && (hook.condition.is_empty() || (if judge is .Some(known) { known.may_concern(hook.condition, facts) } else { true }))
+        }
+        if !concerns {
+            continue
+        }
+        if input.is_empty() {
+            let told = std.json.object()
+            told.push("session_id", text_value(hooks.session))
+            told.push("transcript_path", text_value(hooks.transcript))
+            told.push("permission_mode", text_value(hooks.mode))
+            told.push("cwd", text_value(folder))
+            told.push("hook_event_name", text_value(about.event))
+            if !about.agent.is_empty() {
+                told.push("agent_id", text_value(about.agent))
+                told.push("agent_type", text_value(about.role))
+            }
+            if !about.tool.is_empty() {
+                told.push("tool_name", text_value(claude_name(facts.tool)))
+                told.push("gambit_tool", text_value(facts.tool))
+                told.push("tool_input", hook_input(about.arguments))
+            }
+            for (key, value) in about.data {
+                told.push(key, value)
+            }
+            input = told.finish().encode()
+        }
+        outcomes.push(run_one(hooks, hook, input, folder, stopped))
+    }
+    let outcome = combine(outcomes)
+    if outcome.arguments is .Some(changed) {
+        outcome.arguments = .Some(tool_input(std.json.Value.parse(changed) ?? std.json.Value.Null, about.arguments))
+    }
+    outcome
+}
+
+/// Notes from hooks, marked so that they are not taken for the user's or a tool's own words.
+pub fn context_text(context: Vec<str>) -> str {
+    if context.is_empty() { "" } else { "<hook_context>\n${std.text.join(context, "\n\n")}\n</hook_context>" }
+}
+
+/// What a `Stop` or `SubagentStop` hook still wants done, as said to the model. `.None` to finish.
+pub fn Outcome.unfinished(outcome: Outcome) -> Option<str> {
+    if outcome.is_final {
+        return .None
+    }
+    let parts: Vec<str> = []
+    if outcome.blocked is .Some(why) {
+        parts.push(why.clone())
+    }
+    for text in outcome.context {
+        parts.push(text.clone())
+    }
+    if parts.is_empty() { .None } else { .Some("A hook of the user says that this is not finished:\n\n${std.text.join(parts, "\n\n")}") }
+}

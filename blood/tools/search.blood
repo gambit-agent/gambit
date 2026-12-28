@@ -1,0 +1,139 @@
+/// `glob` and `grep`, over the files git would track: ignored and hidden ones are left out.
+namespace gambit.tools
+
+const MAX_FILES: u64 = 5_000
+const NO_FILES: str = "No files found."
+const NO_MATCHES: str = "No matches found."
+/// How much of a file is checked for a zero byte, the sign that it is not text.
+const BINARY_PROBE: u64 = 8_192
+
+/// Visits the files of `path`, in order, until `visit` answers false.
+fn each_file(
+    ws: Workspace,
+    path: Option<str>,
+    pattern: Option<walk.Glob>,
+    visible: |str, str| -> bool,
+    visit: |str, str| -> bool,
+) needs { std.sys.Fs } fails { ToolError } {
+    let start = readable(ws, path ?? ".")?
+    if !gambit.files.exists(start.path) {
+        fail ToolError { message: "Path not found: ${start.display}" }
+    }
+    let files = walk.Walk.new(walk.Options.new([start.path.clone()]))
+    while files.next() is .Some(entry) {
+        // A link may lead out of the workspace, and what is inside is found without it.
+        if !(entry.kind is .File) {
+            continue
+        }
+        let name = gambit.paths.display(ws.root, entry.path)
+        if pattern is .Some(glob) {
+            // A pattern may be written from the workspace or from the folder searched.
+            let from_start = gambit.paths.to_slash(entry.rel)
+            if !glob.matches(name, .File) && !glob.matches(from_start, .File) {
+                continue
+            }
+        }
+        // Links are not followed, so none is below the start.
+        if visible(name, gambit.paths.join(start.real, entry.rel)) && !visit(name, entry.path) {
+            return
+        }
+    }
+}
+
+fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool) -> str needs { std.sys.Fs } fails { ToolError } {
+    let pattern = args.pattern.trim()
+    if pattern.is_empty() {
+        fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
+    }
+    let names: Vec<str> = []
+    each_file(ws, args.path, .Some(walk.Glob.parse(gambit.paths.to_slash(pattern))), visible, { name, _ =>
+        names.push(name.clone())
+        names.len() < MAX_FILES
+    })?
+    if names.is_empty() {
+        return NO_FILES.clone()
+    }
+    let more = if names.len() == MAX_FILES { "\n(Stopped after ${MAX_FILES} files. Use a narrower pattern or path.)" } else { "" }
+    clip("${std.text.join(names, "\n")}${more}", MAX_RESULT_CHARS)
+}
+
+/// A pattern compiled twice: to jump to the next candidate in a whole file, and to check one line.
+/// Checking the line keeps matches from crossing its end, as in ripgrep.
+struct LineSearch {
+    scan: regex.Matcher,
+    line: regex.Matcher,
+}
+
+fn compile_search(pattern: str) -> LineSearch fails { ToolError } {
+    let options = regex.CompileOptions { budget: .Runtime }
+    try {
+        LineSearch {
+            scan: regex.Matcher.compile("(?mR:${pattern})", options)?,
+            line: regex.Matcher.compile(pattern, options)?,
+        }
+    } catch {
+        refused => fail ToolError { message: "Invalid pattern: ${std.text.show(refused.why)}" }
+    }
+}
+
+/// Appends `name:line:text` for each matching line of `data`.
+fn search_text(search: LineSearch, name: str, data: [u8], mut out: std.bytes.Bytes) {
+    let line_number: u64 = 1
+    let counted: u64 = 0
+    let from: u64 = 0
+    while from < data.len() && out.len() <= MAX_RESULT_CHARS {
+        let .Some(hit) = search.scan.find_bytes_at(data, from) else { return }
+        // Newlines up to the hit give its line number and where that line starts.
+        let start = counted
+        loop {
+            let at = std.bytes.find_byte(data, start, data.len(), '\n')
+            if at >= hit.lo || at >= data.len() {
+                break
+            }
+            line_number += 1
+            start = at + 1
+        }
+        counted = start
+        let end = std.bytes.find_byte(data, start, data.len(), '\n')
+        let stop = if end > start && data[end - 1] == '\r' { end - 1 } else { end }
+        if regex.is_match_bytes(search.line, data[start..stop]) {
+            out.push_str("${name}:${line_number}:")
+            out.push_str(clip_line(std.text.from_utf8_lossy(data[start..stop])))
+            out.push_byte('\n')
+        }
+        from = end + 1
+    }
+}
+
+fn is_binary(data: [u8]) -> bool {
+    let probe = std.num.min(data.len(), BINARY_PROBE)
+    std.bytes.find_byte(data, 0, probe, 0) < probe
+}
+
+fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool) -> str needs { std.sys.Fs } fails { ToolError } {
+    if args.pattern.trim().is_empty() {
+        fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
+    }
+    let search = compile_search(args.pattern)?
+    let glob = (args.glob ?? "").trim()
+    let filter: Option<walk.Glob> = if glob.is_empty() { .None } else { .Some(walk.Glob.parse(gambit.paths.to_slash(glob))) }
+    let out = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    each_file(ws, args.path, filter, visible, { name, path =>
+        data.clear()
+        let read = try {
+            std.sys.Fs.read_into(path, mut data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if read && !is_binary(data) {
+            search_text(search, name, data, mut out)
+        }
+        out.len() <= MAX_RESULT_CHARS
+    })?
+    if out.is_empty() {
+        return NO_MATCHES.clone()
+    }
+    clip(std.text.from_utf8_lossy(out).trim_end(), MAX_RESULT_CHARS)
+}

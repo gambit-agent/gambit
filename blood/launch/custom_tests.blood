@@ -1,0 +1,49 @@
+namespace gambit.launch
+
+priv fn done(id: str, role: str, by: str) -> gambit.agent.Task {
+    gambit.agent.Task { id: id.clone(), kind: .Agent, title: "Look", status: .Completed, background: true, session: "s", role: role.clone(), started_by: by.clone() }
+}
+
+test "command files start a turn, and shell commands in them run only for the user" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-custom")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        gambit.files.save(gambit.paths.join(root, ".gambit/commands/say.md"), "---\nallowed-tools: Read\n---\nSay $$1.\n! echo out-$$1")?
+        let ready = ready_in(root)
+        ready.agent.workspace.commands = gambit.commands.shelves(root, root)
+        assert has_command(ready, "/say") && !has_command(ready, "/nope")
+        let start = start_command(ready, "/say", "hi there", { => false })?
+        let hidden = start.hidden ?? ""
+        assert start.prompt == "/say hi there" && hidden.contains("Command · /say") && hidden.contains("Say hi.") && hidden.contains("exit_code: 0\nstdout:\nout-hi")
+        assert start.active == .Some(gambit.tools.Active { source: "/say", allowed: ["Read"] })
+        let own = provide { gambit.tools.Drafts.Alone } { gambit.tools.execute(ready.agent.workspace, "slashCommand", "{\"name\":\"say\",\"arguments\":\"hi\"}", { _, _ => true }, { => false }) }
+        assert own.ok && own.text.contains("[run this with bash and use its output here: echo out-hi]") && own.active.is_some()
+        assert gambit.tools.tool_defs(ready.agent.workspace).any({ tool => tool.function.name == "slashCommand" })
+    }
+}
+
+test "templates are filled in, and agents named in a message get their work" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/w/.gambit/prompts/release.md", "Release {{1}} now.")?
+        gambit.files.save("/w/worker", "a file")?
+        let ready = ready_in("/w")
+        assert start_message(ready, "@release 1.2", []) == TurnStart { prompt: "Release 1.2 now." }
+        let named = start_message(ready, "ask @Reviewer, and @agent-worker!", [done("t1", "reviewer", ""), done("t2", "reviewer", "t1")])
+        let note = named.hidden ?? ""
+        assert named.prompt == "ask @Reviewer, and @agent-worker!" && note.contains("- @reviewer: role \"reviewer\", last used in task t1 (\"Look\", completed)\n- @worker: role \"worker\"\n")
+        // Here it is the file, and an address names nobody.
+        assert start_message(ready, "read @worker", []).hidden.is_none() && start_message(ready, "me@reviewer.com", []).hidden.is_none()
+    }
+}
+
+test "/swarm asks three explorers before the model" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let start = start_swarm(ready_in("/w"), "the \"race\"")
+        let .Some(call) = start.opening else { assert false; return }
+        assert start.prompt == "/swarm the \"race\"" && call.function.name == "runAgents" && call.function.arguments.starts_with("{\"agents\":[{\"role\":\"explorer\",\"description\":\"Trace behavior\"")
+        assert call.function.arguments.contains("Flag uncertainty.\\n\\nthe \\\"race\\\"")
+    }
+}

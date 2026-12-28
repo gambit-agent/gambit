@@ -1,0 +1,356 @@
+/// The form for questions of the model: what is chosen, and what keys do to it.
+namespace gambit.tui
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Page {
+    Question,
+    /// All answers, before they are sent.
+    Review,
+    /// One question again, from there.
+    Edit,
+}
+
+/// An answer in the making.
+@derive(std.Eq, std.Show)
+pub struct Draft {
+    /// Row the user is on. The one after the options is "Other".
+    pub focus: u64 = 0,
+    /// Options ticked, when several may be.
+    pub selected: Vec<u64> = [],
+    pub other: str = "",
+    /// Descriptions the user has changed, by option.
+    pub notes: Vec<(u64, str)> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Form {
+    /// The agent that asks. Empty for the conversation itself.
+    pub who: str = "",
+    pub questions: Vec<gambit.tools.Question>,
+    pub index: u64 = 0,
+    pub page: Page = .Question,
+    pub drafts: Vec<Draft>,
+    /// The answer before it was edited.
+    pub before: Draft = Draft {},
+    pub help: bool = false,
+    pub error: str = "",
+    /// Everything in the field is about to be replaced.
+    pub marked: bool = false,
+    /// First row in view, and whether to bring the row the user is on into view.
+    pub scroll: u64 = 0,
+    pub reveal: bool = true,
+}
+
+pub fn Form.new(who: str, questions: Vec<gambit.tools.Question>) -> Form {
+    Form { who: who.clone(), questions: questions.clone(), drafts: questions.map { _ => Draft {} } }
+}
+
+fn Form.question(form: Form) -> gambit.tools.Question { form.questions[form.index].clone() }
+
+fn Form.draft(form: Form) -> Draft { form.drafts[form.index].clone() }
+
+fn allows_several(question: gambit.tools.Question) -> bool { question.multiSelect ?? false }
+
+fn Draft.note(draft: Draft, option: u64) -> Option<str> {
+    for (at, text) in draft.notes {
+        if at == option {
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+fn Draft.without_note(draft: Draft, option: u64) -> Draft { Draft { notes: draft.notes.filter { note => note.0 != option }, ..draft.clone() } }
+
+fn Draft.with_note(draft: Draft, option: u64, text: str) -> Draft {
+    let out = draft.without_note(option)
+    out.notes.push((option, text.clone()))
+    out
+}
+
+/// Whether the user writes in the row they are on, so that digits are text.
+fn Form.is_typing(form: Form) -> bool {
+    let draft = form.draft()
+    draft.focus == form.question().options.len() || draft.note(draft.focus).is_some()
+}
+
+/// The text of the row the user is on.
+fn Form.field(form: Form) -> str {
+    let (question, draft) = (form.question(), form.draft())
+    if draft.focus >= question.options.len() { draft.other.clone() } else { draft.note(draft.focus) ?? question.options[draft.focus].description }
+}
+
+/// What the user made of an option's description. Empty when it says the same as before.
+fn changed_note(question: gambit.tools.Question, draft: Draft, option: u64) -> str {
+    let text = (draft.note(option) ?? "").trim().clone()
+    if text == question.options[option].description.trim() { "" } else { text }
+}
+
+/// A question with its draft as an answer. An empty value means that none was given.
+fn answer_of(question: gambit.tools.Question, draft: Draft) -> gambit.tools.Answer {
+    let other = draft.other.trim().clone()
+    if !allows_several(question) {
+        return if draft.focus >= question.options.len() {
+            gambit.tools.Answer { value: other }
+        } else {
+            let option = question.options[draft.focus]
+            gambit.tools.Answer { value: option.label.clone(), notes: changed_note(question, draft, draft.focus), preview: (option.preview ?? "").clone() }
+        }
+    }
+    let values: Vec<str> = []
+    let notes: Vec<str> = []
+    for i in 0..question.options.len() {
+        if !draft.selected.contains(i) {
+            continue
+        }
+        let label = question.options[i].label.clone()
+        let note = changed_note(question, draft, i)
+        if !note.is_empty() {
+            notes.push(if draft.selected.len() > 1 || !other.is_empty() { "${label} — ${note}" } else { note })
+        }
+        values.push(label)
+    }
+    if !other.is_empty() {
+        values.push(other)
+    }
+    gambit.tools.Answer { value: std.text.join(values, ", "), notes: std.text.join(notes, "\n") }
+}
+
+fn Form.answers(form: Form) -> Vec<gambit.tools.Answer> {
+    let out: Vec<gambit.tools.Answer> = []
+    for i in 0..form.questions.len() {
+        out.push(answer_of(form.questions[i], form.drafts[i]))
+    }
+    out
+}
+
+/// Puts the form back with the text of its row in the field.
+fn show_form(mut s: AppState, move form: Form) {
+    s.form_input.set_text(form.field())
+    form.marked = false
+    form.reveal = true
+    s.form = .Some(form)
+}
+
+/// Keeps what was typed. A changed description also ticks its option when several may be chosen.
+fn keep_typed(mut form: Form, text: str) {
+    if text == form.field() {
+        return
+    }
+    let (question, draft) = (form.question(), form.draft())
+    form.error = ""
+    let at = draft.focus
+    if at >= question.options.len() {
+        form.drafts[form.index].other = text.clone()
+        return
+    }
+    let next = draft.with_note(at, text)
+    let is_new = !text.trim().is_empty() && text.trim() != question.options[at].description.trim()
+    if allows_several(question) && is_new && !next.selected.contains(at) {
+        next.selected.push(at)
+    }
+    form.drafts[form.index] = next
+}
+
+/// Goes on to the next question, the review, or sends the answers.
+fn go_on(mut s: AppState, move form: Form) {
+    if form.page is .Review {
+        s.form = .None
+        s.reply = .Some(.Answers(form.answers()))
+        return
+    }
+    let question = form.question()
+    if answer_of(question, form.draft()).value.is_empty() {
+        form.error = if allows_several(question) { "Choose at least one answer." } else { "Type an answer or choose an option." }
+        s.form = .Some(form)
+        return
+    }
+    form.error = ""
+    if form.page is .Edit || form.index + 1 == form.questions.len() {
+        form.page = .Review
+    } else {
+        form.index += 1
+    }
+    form.scroll = 0
+    show_form(mut s, form)
+}
+
+/// Chooses an option by its number or a click.
+fn pick_option(mut s: AppState, move form: Form, option: u64) {
+    if form.page is .Review {
+        return
+    }
+    let question = form.question()
+    let draft = form.draft()
+    draft.focus = option
+    form.error = ""
+    let is_option = option < question.options.len()
+    if is_option && allows_several(question) {
+        if draft.selected.contains(option) {
+            draft.selected.retain { other => other != option }
+        } else {
+            draft.selected.push(option)
+        }
+    }
+    form.drafts[form.index] = draft
+    if is_option && !allows_several(question) {
+        go_on(mut s, form)
+    } else {
+        show_form(mut s, form)
+    }
+}
+
+/// Lets the user write in a row: from now on digits belong to the text.
+fn begin_note(mut form: Form, option: u64) {
+    let question = form.question()
+    form.drafts[form.index].focus = option
+    if option < question.options.len() && form.draft().note(option).is_none() {
+        form.drafts[form.index] = form.draft().with_note(option, question.options[option].description)
+    }
+}
+
+fn edit_answer(mut s: AppState, move form: Form, index: u64) {
+    if index >= form.questions.len() {
+        return
+    }
+    form.index = index
+    form.before = form.draft()
+    form.page = .Edit
+    form.scroll = 0
+    show_form(mut s, form)
+}
+
+fn cancel_form(mut s: AppState) {
+    s.form = .None
+    s.reply = .Some(.Deny)
+}
+
+fn review_key(mut s: AppState, move form: Form, ev: tui.KeyEvent, digit: Option<u64>) {
+    let count = form.questions.len()
+    if ev.code == terminal.KEY_ENTER {
+        go_on(mut s, form)
+    } else if digit is .Some(at) {
+        edit_answer(mut s, form, at)
+    } else if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
+        form.index = moved(form.index, count, ev.code == terminal.KEY_DOWN)
+        show_form(mut s, form)
+    } else if ev.code == 'e' || ev.code == terminal.KEY_LEFT || ev.code == terminal.KEY_ESCAPE || ev.code == terminal.KEY_TAB && ev.mods != 0 {
+        let at = form.index
+        edit_answer(mut s, form, at)
+    }
+}
+
+/// Esc takes back one thing at a time, and cancels when there is nothing left.
+fn form_escape(mut s: AppState, move form: Form) {
+    let draft = form.draft()
+    let is_other = draft.focus >= form.question().options.len()
+    form.error = ""
+    if form.page is .Edit {
+        form.drafts[form.index] = form.before.clone()
+        form.page = .Review
+    } else if is_other && !draft.other.is_empty() {
+        form.drafts[form.index].other = ""
+    } else if !is_other && draft.note(draft.focus).is_some() {
+        form.drafts[form.index] = draft.without_note(draft.focus)
+    } else {
+        return cancel_form(mut s)
+    }
+    show_form(mut s, form)
+}
+
+fn form_key(mut s: AppState, ev: tui.KeyEvent) {
+    let .Some(form) = s.form.clone() else { return }
+    let page = std.num.max(s.form_rows, 1)
+    if ev.code == terminal.KEY_PAGE_UP || ev.code == terminal.KEY_PAGE_DOWN {
+        return scroll_form(mut s, page, ev.code == terminal.KEY_PAGE_DOWN)
+    }
+    if form.help {
+        form.help = false
+        s.form = .Some(form)
+        return
+    }
+    let is_plain = (ev.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+    let typing = form.is_typing()
+    let digit: Option<u64> = if is_plain && ev.code >= '1' && ev.code <= '9' { .Some((ev.code - '1').to_u64()) } else { .None }
+    if ev.code == '?' && is_plain && (form.page is .Review || !typing) {
+        form.help = true
+        form.scroll = 0
+        s.form = .Some(form)
+        return
+    }
+    if form.page is .Review {
+        return review_key(mut s, form, ev, digit)
+    }
+    if ev.code == terminal.KEY_ESCAPE {
+        return form_escape(mut s, form)
+    }
+    let options = form.question().options.len()
+    let focus = form.draft().focus
+    if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
+        let down = ev.code == terminal.KEY_DOWN
+        form.drafts[form.index].focus = if down { std.num.min(focus + 1, options) } else if focus > 0 { focus - 1 } else { 0 }
+        form.error = ""
+        return show_form(mut s, form)
+    }
+    if ev.code == terminal.KEY_TAB && (ev.mods & terminal.MOD_SHIFT) != 0 {
+        if form.index > 0 {
+            form.index -= 1
+            form.page = .Question
+            form.error = ""
+            form.scroll = 0
+            show_form(mut s, form)
+        }
+        return
+    }
+    if (ev.code == terminal.KEY_ENTER && ev.mods == 0) || ev.code == terminal.KEY_TAB {
+        return go_on(mut s, form)
+    }
+    if !typing && digit is .Some(at) && at <= options {
+        return pick_option(mut s, form, at)
+    }
+    if is_ctrl(ev, ' ') && focus < options && allows_several(form.question()) {
+        return pick_option(mut s, form, focus)
+    }
+    if is_ctrl(ev, 'a') {
+        begin_note(mut form, focus)
+        form.marked = true
+        s.form = .Some(form)
+        return
+    }
+    if ev.code == terminal.KEY_LEFT || ev.code == terminal.KEY_RIGHT || ev.code == terminal.KEY_HOME || ev.code == terminal.KEY_END {
+        begin_note(mut form, focus)
+    } else if form.marked {
+        s.form_input.clear()
+    }
+    form.marked = false
+    if ev.code == terminal.KEY_ENTER {
+        let _ = s.form_input.insert("\n")
+    } else {
+        let _ = s.form_input.handle_key(ev)
+    }
+    keep_typed(mut form, s.form_input.text())
+    form.reveal = true
+    s.form = .Some(form)
+}
+
+/// Puts pasted text into the row the user is on.
+fn paste_into_form(mut s: AppState, text: str) {
+    let .Some(form) = s.form.clone() else { return }
+    if form.page is .Review || form.help {
+        return
+    }
+    if form.marked {
+        s.form_input.clear()
+        form.marked = false
+    }
+    let _ = s.form_input.paste(text)
+    keep_typed(mut form, s.form_input.text())
+    s.form = .Some(form)
+}
+
+fn scroll_form(mut s: AppState, count: u64, down: bool) {
+    let .Some(form) = s.form.clone() else { return }
+    // Drawing stops it at the end.
+    form.scroll = if down { form.scroll + count } else if form.scroll > count { form.scroll - count } else { 0 }
+    s.form = .Some(form)
+}

@@ -1,0 +1,68 @@
+/// Suggesting files while a mention is typed.
+namespace gambit.mentions
+
+/// Most files kept for suggestions.
+const MAX_LISTED: u64 = 50_000
+
+/// The files of the workspace that git would track, from its top folder and with `/`.
+pub fn workspace_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let options = walk.Walk.new(walk.Options { hidden: true, ..walk.Options.new([root.clone()]) })
+    let out: Vec<str> = []
+    while options.next() is .Some(entry) {
+        if !(entry.kind is .Dir) {
+            out.push(gambit.paths.to_slash(entry.rel))
+        }
+        if out.len() >= MAX_LISTED {
+            break
+        }
+    }
+    out
+}
+
+/// The mention being typed.
+@derive(std.Eq, std.Show)
+pub struct Typing {
+    /// Where its `@` is.
+    pub start: u64,
+    /// Where the word ends.
+    pub end: u64,
+    /// What is typed of the path.
+    pub query: str,
+}
+
+/// The mention the cursor is in, if any.
+pub fn typing_at(text: str, caret: u64) -> Option<Typing> {
+    let at = std.num.min(caret, text.len())
+    let start = text[0..at].rfind("@") ?? return .None
+    if !opens_mention(text, start) {
+        return .None
+    }
+    let query = text[start + 1..at].clone()
+    for i in 0..query.len() {
+        if is_blank(query.byte(i)) || query.byte(i) == '"' {
+            return .None
+        }
+    }
+    let end = at
+    while end < text.len() && !is_blank(text.byte(end)) {
+        end += 1
+    }
+    .Some(Typing { start, end, query })
+}
+
+/// How a file is mentioned.
+pub fn mention_of(path: str) -> str { if path.contains(" ") { "@\"${path}\"" } else { "@${path}" } }
+
+/// The files that fit what is typed, best first. All of them, in order, while nothing is.
+pub fn suggest(files: Vec<str>, query: str, most: u64) -> Vec<str> {
+    let wanted = if query.starts_with("./") { query[2..].clone() } else { query.clone() }
+    if wanted.is_empty() {
+        return files.slice(0, std.num.min(most, files.len()))
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let out: Vec<str> = []
+    for row in matcher.rank_lines(wanted, files, most, .Fuzzy) {
+        out.push(files[row.index].clone())
+    }
+    out
+}

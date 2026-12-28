@@ -1,0 +1,265 @@
+/// The tasks beside the worker, for what must not wait for a turn: the clipboard, connecting to
+/// providers, and what these have to offer.
+namespace gambit.tui
+
+/// How often to look for chores while nobody signs in.
+const LONG_NS: u64 = 3_600_000_000_000
+
+/// Tells the models of every connected provider, one provider after the other.
+fn tell_models(line: Line, keys: gambit.accounts.Keys, with_codex: bool) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    for about in gambit.providers.definitions() {
+        if keys.is_connected(about.provider) {
+            match try keys.fetch_models(about.provider) {
+                .Ok(models) => tell(line, Msg.Models { provider: about.provider, models }),
+                .Err(error) => {
+                    // Something has to be there to choose from.
+                    let usual = gambit.providers.usual_models(about.provider)
+                    tell(line, if usual.is_empty() { Msg.NoModels { reason: "${about.name}: ${error.text()}" } } else { Msg.Models { provider: about.provider, models: usual } })
+                }
+            }
+        }
+    }
+    // Most people have no such login, which is nothing to complain about.
+    if with_codex && (try keys.fetch_models(.Codex)) is .Ok(models) {
+        tell(line, Msg.Models { provider: .Codex, models: models.clone() })
+    }
+    tell(line, Msg.ModelsDone)
+}
+
+fn tell_providers(line: Line, keys: gambit.accounts.Keys) needs { terminal.TermWakeSys, std.sys.Fs } {
+    let rows: Vec<ProviderRow> = gambit.providers.definitions().map { about =>
+        ProviderRow {
+            id: about.id.clone(),
+            name: about.name.clone(),
+            description: about.description.clone(),
+            page: about.page.clone(),
+            entrance: about.entrance,
+            connected: keys.is_connected(about.provider),
+            from_outside: keys.is_from_outside(about.provider),
+            address: if about.entrance == gambit.providers.Entrance.Address { about.base_url.clone() } else { "" },
+        }
+    }
+    tell(line, Msg.Providers { rows })
+}
+
+/// Saves a credential and tells what there is now.
+fn keep_connection(line: Line, keys: gambit.accounts.Keys, about: gambit.providers.Definition, credential: gambit.accounts.Credential) needs { terminal.TermWakeSys, std.sys.Fs } {
+    if !keys.connect(about.provider, credential) {
+        tell(line, Msg.ConnectFailed { reason: "Could not save this in config.json." })
+        return
+    }
+    tell(line, Msg.Connected { name: about.name.clone() })
+}
+
+/// Tries what the user typed, and keeps it when it is good.
+fn connect_typed(line: Line, keys: gambit.accounts.Keys, about: gambit.providers.Definition, typed: str, trusting: bool) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let credential = gambit.accounts.typed_credential(about.provider, typed)
+    if !trusting && gambit.providers.check(about.provider, gambit.accounts.access_with(about.provider, credential)) is .Some(problem) {
+        tell(line, Msg.ConnectFailed { reason: "Could not verify ${about.name}: ${problem.text()}" })
+        return
+    }
+    keep_connection(line, keys, about, credential)
+}
+
+fn tell_picture(line: Line, picture: gambit.providers.Picture) needs { terminal.TermWakeSys } {
+    let small = gambit.pictures.preview(picture)
+    tell(line, Msg.Attach { picture: picture.clone(), small })
+}
+
+/// The files a conversation has changed, as they were before it and are now.
+fn changed_files(ready: gambit.launch.Ready, session: str) -> Vec<ChangedFile> needs { std.sys.Fs } {
+    let out: Vec<ChangedFile> = []
+    for change in gambit.changes.list(gambit.changes.folder_of(ready.data_dir, session), ready.agent.workspace.root) {
+        out.append_move(read_change(change.patch()))
+    }
+    out
+}
+
+/// Takes a conversation apart as it is saved, which also works while a turn runs.
+fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, model: str, window: u64, mode: gambit.permissions.Mode) -> gambit.launch.Breakdown needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let ready = known.clone()
+    ready.agent.can_ask = true
+    ready.agent.model = model.clone()
+    let session = gambit.session.Session { id: id.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone() }
+    let records = session.records() ?? []
+    session.goal = gambit.session.goal_in(records)
+    ready.brief(session, mode)
+    gambit.launch.measure(ready, session, .Some(hub), window)
+}
+
+/// Asks providers what they have, once at the start and then when told to.
+pub fn look_up(lookups: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, keys: gambit.accounts.Keys) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let line = Line { inbox, waker }
+    tell_models(line, keys, false)
+    loop {
+        let chore = lookups.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if chore is .ListModels(codex) {
+            tell_models(line, keys, codex)
+        }
+        if chore is .ListHosts(model) {
+            let hosts: Result<Vec<gambit.providers.Host>, gambit.providers.ChatError> = match try keys.access(.OpenRouter) {
+                .Ok(access) => try gambit.providers.list_hosts(model, access),
+                .Err(error) => .Err(error),
+            }
+            tell(line, Msg.Hosts { model: model.clone(), hosts: hosts.ok() })
+        }
+    }
+}
+
+/// Does chores until the UI closes the channel. While someone signs in, it asks now and then
+/// whether they are done.
+pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let line = Line { inbox, waker }
+    let keys = ready.agent.keys.clone()
+    let inputs = gambit.session.InputLog.new(ready.data_dir)
+    tell(line, Msg.Earlier { inputs: inputs.earlier() })
+    tell_known(line, ready)
+    tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
+    gambit.changes.tidy(ready.data_dir)
+    let signing: Option<gambit.accounts.SignIn> = .None
+    loop {
+        let pause = if signing is .Some(sign_in) { sign_in.pause_ms * 1_000_000 } else { LONG_NS }
+        let chore = match chores.recv_timeout(pause) {
+            .Ok(chore) => chore,
+            .Err(.Closed) => return,
+            .Err(_) => {
+                let .Some(sign_in) = signing.clone() else { continue }
+                match try sign_in.poll() {
+                    .Ok(.Some(credential)) => {
+                        signing = .None
+                        keep_connection(line, keys, gambit.providers.definition(.ChatGPT), credential)
+                    }
+                    .Ok(.None) => (),
+                    .Err(error) => {
+                        signing = .None
+                        tell(line, Msg.ConnectFailed { reason: error.text() })
+                    }
+                }
+                continue
+            }
+        }
+        match chore {
+            .Copy(text) => if clipboard is .Terminal || !copy_text(text) {
+                tell(line, if clipboard is .Programs { Msg.Fault { text: "Could not copy the text: no program for the clipboard was found." } } else { Msg.HandOver { text: text.clone() } })
+            },
+            .ReadClipboard => match read_clipboard(gambit.paths.join(ready.data_dir, "tmp")) {
+                .Picture(picture) => tell_picture(line, picture),
+                .Text(text) => tell(line, Msg.Insert { text: text.clone() }),
+                .Nothing(why) => tell(line, Msg.Note { text: why.clone() }),
+            },
+            .TakePath { path, text } => {
+                let root = ready.agent.workspace.root
+                let is_there = gambit.files.exists(path)
+                if is_there && gambit.pictures.is_image_name(path) {
+                    match try gambit.pictures.load(path) {
+                        .Ok(picture) => tell_picture(line, picture),
+                        .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+                    }
+                } else if is_there && gambit.paths.contains(root, path) && !gambit.paths.same(root, path) {
+                    tell(line, Msg.Insert { text: "${gambit.mentions.mention_of(gambit.paths.display(root, path))} " })
+                } else {
+                    tell(line, Msg.Insert { text: text.clone() })
+                }
+            }
+            .KeepInput(text) => if !inputs.keep(text) {
+                tell(line, Msg.Fault { text: "Could not save the prompt for later sessions." })
+            },
+            .ReadAgent { session, id } => {
+                let records = gambit.session.agent_records(gambit.agent.task_folder(ready.data_dir, session, id))
+                tell(line, Msg.AgentRead { id: id.clone(), blocks: blocks_of(records) })
+            }
+            .ListProviders => tell_providers(line, keys),
+            .Cost { session, argument, titles } => {
+                let (text, ok) = gambit.usage.answer_cost(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.clone() }, titles, argument)
+                tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
+            }
+            .Rules(argument) => {
+                let (text, ok) = gambit.launch.answer_rules(ready, argument)
+                tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
+            }
+            .ReadChanges { session, all } => {
+                let root = ready.agent.workspace.root
+                let files: Option<Vec<ChangedFile>> = if all {
+                    if gambit.review.uncommitted(root) is .Some(patch) { .Some(read_change(patch)) } else { .None }
+                } else {
+                    .Some(changed_files(ready, session))
+                }
+                tell(line, Msg.ChangesRead { all, files })
+            }
+            .CountChanges(session) => {
+                let changes: Vec<Changed> = changed_files(ready, session).map { file =>
+                    Changed { path: file.path.clone(), added: count_lines([file.clone()], .Added), removed: count_lines([file.clone()], .Removed), is_new: file.is_new, is_gone: file.is_gone }
+                }
+                tell(line, Msg.ChangesCounted { session: session.clone(), changes })
+            }
+            .ShowTree => tell(line, Msg.Note { text: "Conversations:\n\n${gambit.session.tree(ready.data_dir, ready.agent.workspace.root)}" }),
+            .Context { session, model, window, mode } => {
+                let chart = measure_window(ready, hub, session, model, window, mode)
+                tell(line, Msg.Page { text: chart.details(), chart: .Some(chart) })
+            }
+            .Connect { provider, typed, trusting } => if gambit.providers.find_definition(provider) is .Some(about) {
+                connect_typed(line, keys, about, typed, trusting)
+            },
+            .SignIn(_) => match try gambit.accounts.begin_sign_in() {
+                .Ok(sign_in) => {
+                    tell(line, Msg.SignInCode { page: sign_in.page.clone(), code: sign_in.code.clone() })
+                    signing = .Some(sign_in)
+                }
+                .Err(error) => tell(line, Msg.ConnectFailed { reason: error.text() }),
+            },
+            .StopSignIn => signing = .None,
+            .Disconnect(provider) => if gambit.providers.find_definition(provider) is .Some(about) {
+                if keys.disconnect(about.provider) {
+                    tell(line, Msg.Disconnected { name: about.name.clone() })
+                    // It may still be connected through the environment.
+                    if !keys.is_connected(about.provider) {
+                        tell(line, Msg.Models { provider: about.provider, models: [] })
+                    }
+                } else {
+                    tell(line, Msg.Fault { text: "Could not save this in config.json." })
+                }
+                tell_providers(line, keys)
+            },
+            // The other task's.
+            .ListModels(_) | .ListHosts(_) => (),
+        }
+    }
+}

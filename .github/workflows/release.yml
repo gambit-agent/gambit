@@ -1,363 +1,73 @@
 name: Release
 
+# Run by hand. A version with a dash, such as 0.27.0-blood.1, becomes a pre-release: nobody gets it
+# who does not ask for that version. One without a dash becomes the latest release, which
+# `gambit update` and the installers give to everyone.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
-      release_type:
-        description: 'Version bump to release'
-        required: true
-        default: patch
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
-          - custom
       version:
-        description: 'Exact version for custom releases (e.g. 0.8.0 or v0.8.0)'
-        required: false
+        description: 'Version, such as 0.27.0, or 0.27.0-blood.1 for a pre-release'
+        required: true
 
 permissions:
-  contents: write
+  contents: read
 
-# Release runs must not overlap: the last job commits the version bump and
-# pushes the tag, so two concurrent runs would race on package.json and tags.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  test:
-    name: Test and resolve version
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      version: ${{ steps.version.outputs.version }}
-      tag_exists: ${{ steps.version.outputs.tag_exists }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Type-check and test
-        run: |
-          bun run tsc --noEmit
-          bun test
-
-      - name: Resolve release version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          tag_exists=false
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
-              echo "Manual releases must be run from a branch, not ${GITHUB_REF_TYPE} ${GITHUB_REF_NAME}." >&2
-              exit 1
-            fi
-
-            current_version="$(node -p "require('./package.json').version")"
-            release_type="${{ github.event.inputs.release_type }}"
-            custom_version="${{ github.event.inputs.version }}"
-
-            if [ "$release_type" = "custom" ]; then
-              if [ -z "$custom_version" ]; then
-                echo "Custom releases require the version input." >&2
-                exit 1
-              fi
-              version="${custom_version#v}"
-            else
-              node -e "
-                const current = process.argv[1];
-                const releaseType = process.argv[2];
-                const match = current.match(/^(\\d+)\\.(\\d+)\\.(\\d+)$/);
-                if (!match) {
-                  throw new Error('package.json version must be x.y.z, got ' + current);
-                }
-                const parts = match.slice(1).map(Number);
-                if (releaseType === 'major') {
-                  parts[0] += 1; parts[1] = 0; parts[2] = 0;
-                } else if (releaseType === 'minor') {
-                  parts[1] += 1; parts[2] = 0;
-                } else if (releaseType === 'patch') {
-                  parts[2] += 1;
-                } else {
-                  throw new Error('Unsupported release type: ' + releaseType);
-                }
-                process.stdout.write(parts.join('.'));
-              " "$current_version" "$release_type" > .next-version
-              version="$(cat .next-version)"
-              rm .next-version
-            fi
-
-            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Release version must be x.y.z, got $version" >&2
-              exit 1
-            fi
-
-            tag="v$version"
-            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-              # A previous run pushed the tag but died before creating the
-              # release. Reuse the tag only when the branch already carries
-              # the matching version bump; otherwise the tag is stale.
-              if [ "$current_version" != "$version" ]; then
-                echo "Tag $tag already exists, but package.json is at $current_version." >&2
-                echo "Bump to $version first or delete the tag if it is stale." >&2
-                exit 1
-              fi
-              tag_exists=true
-              echo "Tag $tag already exists at package.json version $current_version; reusing it."
-            fi
-          else
-            tag="${GITHUB_REF_NAME}"
-            tag="v${tag#v}"
-            version="${tag#v}"
-            tag_exists=true
-          fi
-
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag_exists=$tag_exists" >> "$GITHUB_OUTPUT"
-
   build:
-    name: Build ${{ matrix.name }}
-    needs: test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x64
-            os: ubuntu-latest
-            targets: linux-x64 linux-x64-musl
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-            targets: linux-arm64 linux-arm64-musl
-          # Both darwin targets build on the intel runner. bun cross-compiles
-          # bun-darwin-arm64, but @opentui/core only installs a native package
-          # for the host arch, so the arm64 one is fetched explicitly below.
-          # This keeps the capacity-constrained macOS arm64 runner pool out of
-          # the matrix (jobs there can be cancelled before they start).
-          - name: darwin
-            os: macos-15-intel
-            targets: darwin-x64 darwin-arm64
-            cross: core-darwin-arm64
-          - name: windows-x64
-            os: windows-latest
-            targets: windows-x64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Apply release version
-        if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
-        shell: bash
-        run: |
-          node -e "
-            const fs = require('node:fs');
-            const version = process.argv[1];
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            pkg.version = version;
-            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
-          " "${{ needs.test.outputs.version }}"
-
-      - name: Fetch cross-compile native packages
-        if: matrix.cross
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(node -p "require('./node_modules/@opentui/core/package.json').version")"
-          for pkg in ${{ matrix.cross }}; do
-            dir="node_modules/@opentui/$pkg"
-            [ -d "$dir" ] && continue
-            echo "Fetching @opentui/$pkg@$version for cross-compilation..."
-            npm pack "@opentui/$pkg@$version" >/dev/null
-            mkdir -p "$dir"
-            tar -xzf "opentui-$pkg-$version.tgz" -C "$dir" --strip-components=1
-            rm -f "opentui-$pkg-$version.tgz"
-          done
-
-      - name: Build binaries
-        shell: bash
-        run: |
-          mkdir -p dist
-          for target in ${{ matrix.targets }}; do
-            echo "Building gambit-$target on ${{ matrix.os }}..."
-            ext=""
-            case "$target" in
-              windows-*) ext=".exe" ;;
-            esac
-            NODE_ENV=production bun build \
-              --compile \
-              --minify \
-              --target="bun-$target" \
-              src/gambit.tsx \
-              --outfile "dist/gambit-$target$ext"
-          done
-          ls -la dist
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: gambit-${{ matrix.name }}
-          path: dist/gambit-*
-          if-no-files-found: error
-          retention-days: 14
+    name: Build
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ inputs.version }}
 
   release:
     name: Release
-    needs:
-      - test
-      - build
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref }}
-          fetch-depth: 0
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
-      - name: Collect binaries
+      - name: Collect the programs
         run: |
           mkdir -p dist
-          find artifacts -type f -name 'gambit-*' -exec cp -v {} dist/ \;
-          ls -la dist
-
-      - name: Verify all binaries were built
-        run: |
-          expected="gambit-linux-x64 gambit-linux-x64-musl gambit-linux-arm64 gambit-linux-arm64-musl gambit-darwin-x64 gambit-darwin-arm64 gambit-windows-x64.exe"
-          missing=""
-          for bin in $expected; do
-            [ -f "dist/$bin" ] || missing="$missing $bin"
-          done
-          if [ -n "$missing" ]; then
-            echo "Missing release binaries:$missing" >&2
-            exit 1
-          fi
-
-      - name: Commit version bump and push tag
-        if: github.event_name == 'workflow_dispatch' && needs.test.outputs.tag_exists != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          tag="${{ needs.test.outputs.tag }}"
-          version="${{ needs.test.outputs.version }}"
-          branch="${GITHUB_REF_NAME}"
-
-          node -e "
-            const fs = require('node:fs');
-            const version = process.argv[1];
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            pkg.version = version;
-            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
-          " "$version"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json
-          if git diff --cached --quiet; then
-            echo "package.json already has version $version; tagging current commit."
-          else
-            git commit -m "chore(release): $tag"
-          fi
-          git tag -a "$tag" -m "Release $tag"
-
-          for attempt in 1 2 3; do
-            if git push origin "HEAD:refs/heads/$branch"; then
-              git push origin "$tag"
-              exit 0
-            fi
-            echo "Push rejected (attempt $attempt); rebasing on origin/$branch..."
-            sleep 5
-            git fetch origin "$branch"
-            if ! git rebase FETCH_HEAD; then
-              git rebase --abort
-              echo "Could not rebase the release commit onto origin/$branch." >&2
-              exit 1
-            fi
-            git tag -f -a "$tag" -m "Release $tag"
+          find artifacts -type f -name 'gambit-*' -exec cp {} dist/ \;
+          # The static programs are what Alpine and others need as well.
+          cp dist/gambit-linux-x64 dist/gambit-linux-x64-musl
+          cp dist/gambit-linux-arm64 dist/gambit-linux-arm64-musl
+          for name in linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl darwin-x64 darwin-arm64 windows-x64.exe; do
+            [ -f "dist/gambit-$name" ] || { echo "gambit-$name is missing" >&2; exit 1; }
           done
 
-          echo "Failed to push the release commit to $branch." >&2
-          exit 1
-
-      - name: Generate manifest.json
+      - name: Describe and pack them
+        working-directory: dist
         run: |
-          version="${{ needs.test.outputs.version }}"
-          {
-            printf '{\n'
-            printf '  "version": "%s",\n' "$version"
-            printf '  "platforms": {\n'
-            first=true
-            for bin in dist/gambit-*; do
-              [ -f "$bin" ] || continue
-              name=$(basename "$bin")
-              platform="${name#gambit-}"
-              platform="${platform%.exe}"
-              checksum=$(sha256sum "$bin" | cut -d' ' -f1)
-              if [ "$first" = true ]; then
-                first=false
-              else
-                printf ',\n'
-              fi
-              printf '    "%s": { "checksum": "%s" }' "$platform" "$checksum"
-            done
-            printf '\n  }\n}\n'
-          } > dist/manifest.json
-          cat dist/manifest.json
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      # After the manifest, which lists only the binaries themselves.
-      - name: Pack binaries for smaller downloads
-        run: |
-          bun install --frozen-lockfile
-          bun scripts/pack-release.ts dist
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd dist
+          sha256sum gambit-* | jq -R -s --arg version "$VERSION" '
+            { version: $version,
+              platforms: (split("\n") | map(select(length > 0) | split(" "))
+                | map({ key: (.[-1] | ltrimstr("*") | ltrimstr("gambit-") | rtrimstr(".exe")), value: { checksum: .[0] } }) | from_entries) }' > manifest.json
+          cat manifest.json
+          # The installers take the packed ones.
+          gzip -9 -k gambit-*
           sha256sum gambit-* manifest.json > SHA256SUMS
-          cat SHA256SUMS
 
-      - name: Create GitHub Release
+      - name: Publish
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.test.outputs.tag }}
-          name: ${{ needs.test.outputs.tag }}
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(inputs.version, '-') }}
+          make_latest: ${{ contains(inputs.version, '-') && 'false' || 'true' }}
           generate_release_notes: true
           files: |
             dist/gambit-*

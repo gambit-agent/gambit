@@ -1,0 +1,75 @@
+namespace gambit.skills
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { gambit.files.save(path, text)? }
+
+test "skills are found in the project and the home folder, the project's first" {
+    provide { std.sys.MemFs } {
+        put("/w/.gambit/skills/pdf/SKILL.md", "---\nname: pdf\ndescription: Read PDFs when: asked\nallowed-tools: Read, Bash(pdftotext:*)\n---\n# Project PDF")?
+        put("/w/.agents/skills/no-name/SKILL.md", "---\ndescription: Named by its folder\n---\nx")?
+        put("/w/.agents/skills/silent/SKILL.md", "---\nname: silent\n---\nx")?
+        put("/data/skills/pdf/SKILL.md", "---\nname: pdf\ndescription: other\n---\n# User PDF")?
+        put("/home/u/.agents/skills/zip/SKILL.md", "---\nname: zip\ndescription: Zips\n---\nx")?
+        let skills = installed(shelves("/w", "/data", .Some("/home/u")))
+        assert skills.map { skill => skill.name.clone() } == ["no-name", "pdf", "zip"]
+        assert skills[1].scope == Scope.Project && skills[1].body == "# Project PDF" && skills[2].scope == Scope.User
+        assert skills[1].allowed_tools == ["Read", "Bash(pdftotext:*)"]
+        let list = catalog(skills)
+        assert list.contains("\n- pdf (project) — Read PDFs when: asked\n") && list.ends_with("- zip (user) — Zips")
+        assert (try find(skills, "nope")) == .Err(SkillError { message: "Skill not found: nope. Available skills: no-name, pdf, zip" })
+        assert find(skills, " zip ")?.name == "zip"
+    }
+}
+
+test "an active skill brings its instructions and the names of its files" {
+    provide { std.sys.MemFs } {
+        put("/w/.agents/skills/a/SKILL.md", "---\nname: a\ndescription: d\ncompatibility: Linux\nallowed-tools: [Read]\n---\n\nDo this.\n")?
+        put("/w/.agents/skills/a/scripts/run.sh", "x")?
+        put("/w/.agents/skills/a/.hidden", "x")?
+        put("/w/.agents/skills/a/b.md", "x")?
+        let text = find(installed(shelves("/w", "/data", .None)), "a")?.instructions()
+        assert text.starts_with("<skill_content name=\"a\" scope=\"project\">\nCompatibility: Linux\n\nAllowed tools for the rest of this turn: Read\n\nDo this.\n\nSkill directory: ")
+        assert text.ends_with("<skill_resources>\n  <file>b.md</file>\n  <file>scripts/run.sh</file>\n</skill_resources>\n</skill_content>")
+    }
+}
+
+test "a long catalog says how many skills it leaves out" {
+    let many: Vec<Skill> = []
+    for i in 0..100u64 {
+        many.push(Skill { name: "skill-${i}", description: "d".repeat(200), scope: .User, dir: "/s", body: "" })
+    }
+    let text = catalog(many)
+    assert text.len() < CATALOG_BUDGET + 40 && text.contains(" more skills)")
+}
+
+test "the built-in skills are always there, and write their files when they are used" {
+    provide { std.sys.MemFs } {
+        let all = shelves("/w", "/data", .None)
+        all.push(built_in_shelf("/data", "1.2"))
+        let skills = installed(all)
+        assert skills.map({ skill => skill.name.clone() }) == ["gambit", "gambit-config"] && skills[0].scope == Scope.BuiltIn
+        assert catalog(skills).len() < 1_600 && catalog(skills).contains("- gambit (builtin) — ")
+        assert !gambit.files.exists("/data/builtin-skills")
+        let text = find(skills, "gambit-config")?.instructions()
+        assert text.contains("Skill directory: ${skills[1].dir}\n")
+        assert text.contains("  <file>references/hooks.md</file>\n") && gambit.files.read("/data/builtin-skills/1.2/gambit-config/references/hooks.md") == .Some(built_in_text("gambit-config/references/hooks.md"))
+        // One that somebody has changed or that is half written is put right.
+        put("/data/builtin-skills/1.2/gambit-config/references/hooks.md", "x")?
+        let _ = find(skills, "gambit-config")?.instructions()
+        assert gambit.files.read("/data/builtin-skills/1.2/gambit-config/references/hooks.md") != .Some("x")
+        put("/w/.agents/skills/gambit/SKILL.md", "---\ndescription: Ours\n---\nx")?
+        assert installed(all)[0].description == "Ours" && installed(all).len() == 2
+    }
+}
+
+test "every file the built-in skills name is there" {
+    for skill in ["gambit", "gambit-config"] {
+        let main = built_in_text("${skill}/SKILL.md")
+        assert main.len() < 8_000 && main.contains("\nname: ${skill}\n")
+        for file in BUILT_IN_FILES {
+            assert !built_in_text(file).is_empty()
+            if file.starts_with("${skill}/references/") {
+                assert main.contains("`${file[skill.len() + 1..]}`")
+            }
+        }
+    }
+}

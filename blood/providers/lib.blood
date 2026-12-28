@@ -1,0 +1,279 @@
+/// Models of all providers behind one request and one answer.
+///
+/// `ChatRequest` and `Turn` are the same whoever answers. How a provider wants them on the wire is
+/// in `chat.blood` (OpenRouter, LM Studio, Z.AI), `responses.blood` (OpenAI, ChatGPT) and
+/// `messages.blood` (Anthropic); `stream.blood` sends them.
+namespace gambit.providers
+
+/// Tokens and cost of one model step.
+@derive(std.Eq, std.Show, Copy, std.Json)
+pub struct Usage {
+    /// All tokens read, whether they came from the provider's cache or not.
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    /// US dollars.
+    pub cost: f64 = 0.0,
+    /// Tokens read from the provider's cache, and put into it.
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+}
+
+/// Sums two usage records.
+pub fn usage_add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        total_tokens: a.total_tokens + b.total_tokens,
+        cost: a.cost + b.cost,
+        cache_read: a.cache_read + b.cache_read,
+        cache_write: a.cache_write + b.cache_write,
+    }
+}
+
+/// One function call as it appears on the wire (`{"id","type","function"}`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct FunctionCall {
+    pub name: str,
+    pub arguments: str,
+}
+
+/// `ToolCall.kind` of a call the model made through `useTool`, where it is shown and saved as what
+/// it is about. What is sent to a provider never has it.
+pub const ON_DEMAND: str = "on demand"
+/// The same for a call that a script made. The model never sees it: it is part of the script's.
+pub const IN_SCRIPT: str = "in script"
+
+/// One tool call in an assistant message.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolCall {
+    pub id: str,
+    /// Always `"function"` on the wire; serialized as `"type"`.
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub function: FunctionCall,
+}
+
+/// What a model wants to be given back word for word, such as its thinking with the signature that
+/// proves it unchanged. Only good for the provider it came from.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Original {
+    pub model: str,
+    /// A JSON list in the provider's own form.
+    pub items: str,
+}
+
+/// An image of the user.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Picture {
+    pub name: str,
+    /// Such as `image/png`.
+    pub mime: str,
+    /// Its bytes in base64.
+    pub data: str,
+}
+
+/// An image as an address that has all of it.
+fn Picture.address(picture: Picture) -> str { "data:${picture.mime};base64,${picture.data}" }
+
+/// One chat message in the transcript.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Message {
+    pub role: str,
+    pub content: Option<str>,
+    @std.Json(omit_empty)
+    pub tool_calls: Vec<ToolCall>,
+    @std.Json(omit_empty)
+    pub tool_call_id: Option<str>,
+    /// For answers of a model. Has to go when the message is changed.
+    @std.Json(omit_empty)
+    pub original: Option<Original> = .None,
+    /// Images that go with a message of the user.
+    @std.Json(omit_empty)
+    pub pictures: Vec<Picture> = [],
+}
+
+pub fn system_message(move text: str) -> Message {
+    Message { role: "system", content: .Some(text), tool_calls: [], tool_call_id: .None }
+}
+
+pub fn user_message(move text: str) -> Message {
+    Message { role: "user", content: .Some(text), tool_calls: [], tool_call_id: .None }
+}
+
+pub fn tool_message(move call_id: str, move text: str) -> Message {
+    Message { role: "tool", content: .Some(text), tool_calls: [], tool_call_id: .Some(call_id) }
+}
+
+pub fn assistant_message(move content: Option<str>, move tool_calls: Vec<ToolCall>) -> Message {
+    Message { role: "assistant", content, tool_calls, tool_call_id: .None }
+}
+
+/// JSON Schema for a tool's arguments, embedded raw in the request.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolFunction {
+    pub name: str,
+    pub description: str,
+    /// JSON Schema object text; written unquoted on the wire.
+    @std.Json(raw: true)
+    pub parameters: str,
+}
+
+/// One tool definition sent to the model.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolDef {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub function: ToolFunction,
+}
+
+pub fn tool_def(move name: str, move description: str, move parameters: str) -> ToolDef {
+    ToolDef {
+        kind: "function",
+        function: ToolFunction { name, description, parameters },
+    }
+}
+
+/// One question to a model.
+@derive(std.Eq, std.Show)
+pub struct ChatRequest {
+    /// With its provider, such as `anthropic:claude-opus-5-6`; see `model_name`.
+    pub model: str,
+    /// Instructions that come before the messages.
+    pub system: str = "",
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolDef> = [],
+    /// How hard to think. The nearest the model knows is taken.
+    pub effort: Option<str> = .None,
+    /// Most tokens to answer with.
+    pub max_tokens: Option<u64> = .None,
+    /// The only host OpenRouter may send this to.
+    pub host: Option<str> = .None,
+    /// Requests with the same name share what the provider has cached.
+    pub conversation: str = "",
+}
+
+/// How to get to a provider.
+@derive(std.Eq, std.Show)
+pub struct Access {
+    pub base_url: str,
+    /// Key or token. Empty when none is needed.
+    pub key: str = "",
+    /// ChatGPT account the token is for.
+    pub account: str = "",
+}
+
+/// Failure of one chat step.
+@derive(std.Eq, std.Show)
+pub enum ChatError {
+    Http { detail: str },
+    /// `wait_ms` is how long the provider wants to be left alone.
+    Status { status: u16, detail: str, wait_ms: Option<u64> },
+    BadStream { detail: str },
+    InvalidHeader { detail: str },
+    /// Asking again would not help: no key, nothing left of a plan, or the model declined.
+    Refused { detail: str },
+}
+
+pub fn ChatError.text(error: ChatError) -> str {
+    match error {
+        .Http(detail) => "request failed: ${detail}",
+        .Status { status, detail, .. } => "provider answered ${status}: ${detail}",
+        .BadStream(detail) => "bad stream: ${detail}",
+        .InvalidHeader(detail) => "invalid header: ${detail}",
+        .Refused(detail) => detail.clone(),
+    }
+}
+
+/// Marginal progress while a step streams, so a front end can repaint.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Text { text: str },
+    Reasoning { text: str },
+}
+
+/// The finished assistant turn after all chunks have streamed.
+@derive(std.Eq, std.Show)
+pub struct Turn {
+    pub message: Message,
+    pub usage: Usage,
+    pub finish_reason: Option<str>,
+    pub model: Option<str>,
+    /// Reasoning text the provider streamed for this step (empty when none).
+    pub reasoning: str,
+}
+
+/// One tool call being assembled.
+@derive(std.Eq, std.Show)
+struct PartialCall {
+    id: str = "",
+    name: str = "",
+    arguments: str = "",
+}
+
+/// An answer while it arrives.
+struct Draft {
+    text: str = "",
+    reasoning: str = "",
+    calls: Vec<PartialCall> = [],
+    finish_reason: Option<str> = .None,
+    usage: Usage = Usage {},
+    model: Option<str> = .None,
+    /// What `Original.items` will hold, one JSON value each.
+    items: Vec<str> = [],
+    /// Why the answer cannot be used.
+    failure: Option<ChatError> = .None,
+}
+
+/// Adds text, and passes it on. False when the listener wants no more.
+fn Draft.say(mut draft: Draft, text: str, on_event: |Event| -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    draft.text.push(text)
+    on_event(.Text { text: text.clone() })
+}
+
+fn Draft.think(mut draft: Draft, text: str, on_event: |Event| -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    draft.reasoning.push(text)
+    on_event(.Reasoning { text: text.clone() })
+}
+
+/// Whether anything has arrived that would be lost by asking again.
+fn Draft.is_begun(draft: Draft) -> bool { !draft.text.is_empty() || !draft.reasoning.is_empty() || !draft.calls.is_empty() }
+
+fn is_object(text: str) -> bool { if (try std.json.Value.parse(text)) is .Ok(value) { value.is_object() } else { false } }
+
+/// JSON values as one JSON list.
+fn json_list(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
+
+fn Draft.turn(move draft: Draft, model: str) -> Turn {
+    let calls: Vec<ToolCall> = []
+    let is_whole = true
+    for i in 0..draft.calls.len() {
+        let part = draft.calls[i]
+        if part.name.is_empty() {
+            continue
+        }
+        let arguments = if part.arguments.trim().is_empty() { "{}" } else { part.arguments.clone() }
+        // An answer that was cut off may end in the middle of a call.
+        is_whole = is_whole && is_object(arguments)
+        calls.push(ToolCall {
+            id: if part.id.is_empty() { "call_${i}" } else { part.id.clone() },
+            kind: "function",
+            function: FunctionCall { name: part.name.clone(), arguments },
+        })
+    }
+    let content: Option<str> = if draft.text.is_empty() { .None } else { .Some(draft.text) }
+    let original: Option<Original> = if draft.items.is_empty() || !is_whole { .None } else { .Some(Original { model: model.clone(), items: json_list(draft.items) }) }
+    Turn {
+        message: Message { original, ..assistant_message(content, calls) },
+        usage: draft.usage,
+        finish_reason: draft.finish_reason,
+        model: draft.model,
+        reasoning: draft.reasoning,
+    }
+}

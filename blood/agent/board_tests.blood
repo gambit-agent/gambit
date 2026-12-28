@@ -1,0 +1,172 @@
+namespace gambit.agent
+
+priv fn task(id: str, started_by: str, background: bool) -> Task {
+    Task { id: id.clone(), kind: .Agent, title: "job ${id}", status: .Waiting, background, session: "s", started_by: started_by.clone(), role: "worker" }
+}
+
+priv fn seen(board: Board, id: str) -> Task { board.task(id) ?? task("missing", "", false) }
+
+priv fn work(batch: str, width: u64) -> Work {
+    let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }
+    let role = gambit.roles.built_in()[3].clone()
+    Work.Agent(AgentWork { role, prompt: "do it", isolated: false, config, batch: batch.clone(), width })
+}
+
+/// Runs `body` with an empty board nobody works on.
+priv fn with_board(body: |Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<News>(0)
+    let asks = std.sync.Channel.new<Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let board = Board { state, queue, changed, trees, tally, news, asks, mcp }
+    board.open("s")
+    body(board)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+test "what ends in the background is reported to whoever started it" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        board.add(task("b", "a", true), work("", 0))
+        board.add(task("c", "", false), work("", 0))
+        for number in 1..=3u64 {
+            assert board.begin(number, 10)
+        }
+        board.finish(2, .Completed, "found it", "", 20)
+        assert !board.has_mail("") && board.has_mail("a")
+        let letters = board.take("a")
+        assert letter_text(letters[0]).contains("Background agent \"job b\" finished (task b).\n\nIts result:\n\nfound it")
+        // Someone waits for this one.
+        board.finish(3, .Completed, "x", "", 20)
+        assert !board.has_mail("")
+        board.finish(1, .Failed, "", "it broke", 30)
+        let .Report { text, ok, .. } = board.take("")[0].clone() else { assert false; return }
+        assert !ok && text.contains("failed: it broke") && seen(board, "a").finished == 30
+    })
+    assert ran
+}
+
+test "a letter is read or refused, never lost" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        let _ = board.begin(1, 1)
+        assert board.post("a", Letter.Starter { text: "hurry" })
+        assert !board.leave("a") && board.take("a").len() == 1
+        assert board.leave("a") && !board.post("a", Letter.Starter { text: "too late" })
+        board.finish(1, .Completed, "done", "", 2)
+        // It goes on with what it knows.
+        assert board.write_to("a", "one more thing")
+        let task = seen(board, "a")
+        assert task.status == TaskStatus.Waiting && task.background
+        let .Some((_, again)) = board.work_of(1) else { assert false; return }
+        assert again is .Agent(_) && board.post("a", Letter.User { text: "and this" })
+        assert !board.write_to("nobody", "x")
+    })
+    assert ran
+}
+
+test "stopping reaches what was started, and is no news" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        board.add(task("b", "a", true), work("", 0))
+        board.add(task("c", "b", true), work("", 0))
+        board.add(task("d", "", true), work("", 0))
+        for number in 1..=4u64 {
+            let _ = board.begin(number, 1)
+        }
+        board.stop("a")
+        assert board.is_stopped(1) && board.is_stopped(2) && board.is_stopped(3) && !board.is_stopped(4)
+        board.finish(1, .Completed, "part", "", 2)
+        assert seen(board, "a").status == TaskStatus.Cancelled && !board.has_mail("")
+    })
+    assert ran
+}
+
+/// Whom the queue calls next, or 0.
+priv fn called(board: Board) -> u64 { if board.queue.try_recv() is .Ok(number) { number } else { 0 } }
+
+priv fn begins(board: Board, number: u64) -> u64 { if board.take_place(number) is .Begin(begun) { begun } else { 0 } }
+
+test "a batch runs only so many at once, and nobody is forgotten" {
+    assert with_board({ board =>
+        for id in ["a", "b", "c", "d", "e"] {
+            board.add(task(id, "", false), work("x", 2))
+        }
+        assert begins(board, 1) == 1 && begins(board, 2) == 2 && board.begin(1, 1) && board.begin(2, 1)
+        // The others are written down by one task, and wait without one of their own.
+        assert board.take_place(3) is .Write
+        for number in [4u64, 5, 3] {
+            assert board.take_place(number) is .Wait
+        }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { write_waiting(board) }
+        while called(board) > 0 {}
+        for number in [3u64, 4, 5] {
+            assert begins(board, number) == 0 && board.take_place(number) is .Wait
+        }
+        board.finish(1, .Completed, "", "", 2)
+        assert called(board) == 3 && begins(board, 3) == 3 && begins(board, 3) == 0
+        // One that is stopped before its turn is ended all the same, and takes nobody's place.
+        board.stop("d")
+        assert called(board) == 4 && begins(board, 4) == 4 && !board.begin(4, 3)
+        board.finish(4, .Cancelled, "", "", 3)
+        board.finish(2, .Completed, "", "", 3)
+        assert called(board) == 5 && begins(board, 5) == 5
+        assert seen(board, "d").status == TaskStatus.Cancelled
+    })
+}
+
+test "what every agent is told is kept once" {
+    assert with_board({ board =>
+        let .Agent(plain) = work("", 0) else { assert false; return }
+        for id in ["a", "b"] {
+            let config = AgentConfig { agent_prompt: "guide", review_prompt: "review", system_prompt: "main", ..plain.config.clone() }
+            board.add(task(id, "", false), Work.Agent(AgentWork { config, ..plain.clone() }))
+        }
+        let kept = board.state.with { mut state => state.entries.map { entry => if entry.work is .Agent(agent) { agent.config.agent_prompt.len() + agent.config.system_prompt.len() } else { 9 } } }
+        assert kept == [0, 0]
+        let .Some((_, .Agent(found))) = board.work_of(2) else { assert false; return }
+        assert found.config.agent_prompt == "guide" && found.config.review_prompt == "review"
+    })
+}
+
+test "long results are shortened where they matter least" {
+    let command = Task { kind: .Command, ..task("a", "", true) }
+    let long = "START${"x".repeat(9_000)}END"
+    assert report_of(command, long, []).contains("xEND") && !report_of(command, long, []).contains("START")
+    assert report_of(task("a", "", true), long, []).contains("STARTx") && !report_of(task("a", "", true), long, []).contains("END")
+    let running = Task { status: .Running, ..task("b", "", true) }
+    assert report_of(task("a", "", true), "ok", [running]).ends_with("Still working: \"job b\" (task b)")
+}
+
+test "an agent's call waits for its answer" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", true), work("", 0))
+        let _ = board.begin(1, 1)
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
+        let ask = Ask { ticket: 0, who: "job a", call, limits: [], advice: gambit.permissions.Advice {}, is_question: false }
+        // Tickets count on from the work on the board.
+        board.answer(4, Response.Judged { verdict: .Deny("not for you") })
+        board.answer(3, Response.Judged { verdict: .Allow })
+        assert board.ask(1, ask.clone()) == .Some(Response.Judged { verdict: .Allow })
+        let seen = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        assert seen.ticket == 3 && seen.who == "job a"
+        board.stop("a")
+        assert board.ask(1, ask).is_none()
+    })
+    assert ran
+}

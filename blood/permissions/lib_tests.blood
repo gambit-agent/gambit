@@ -1,0 +1,253 @@
+namespace gambit.permissions
+
+priv fn here() -> Place { Place { root: "/w", home: .Some("/home/u") } }
+
+priv fn bash(command: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "bash", command: command.clone() } }
+
+priv fn on_file(tool: str, path: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: tool.clone(), paths: [path.clone()] } }
+
+/// What `rules`, given as `deny Bash(x)`, say about a call.
+priv fn ruled(rules: Vec<str>, call: gambit.tools.CallFacts) -> Option<Action> needs { std.sys.Fs } {
+    let list: Vec<Rule> = []
+    for line in rules {
+        let words = line.split(" ")
+        let action: Action = if words[0] == "deny" { .Deny } else if words[0] == "ask" { .Ask } else { .Allow }
+        list.push(Rule { action, text: line[words[0].len() + 1..].clone(), source: .Here })
+    }
+    match evaluate(here(), list, call) {
+        .Some(ruling) => .Some(ruling.action),
+        .None => .None,
+    }
+}
+
+test "deny comes before ask, and ask before allow" {
+    provide { std.sys.MemFs } {
+        let rules: Vec<str> = ["allow Bash(git:*)", "ask Bash(git push:*)", "deny Bash(git push --force:*)"]
+        assert ruled(rules, bash("git status")) == .Some(.Allow)
+        assert ruled(rules, bash("git push")) == .Some(.Ask)
+        assert ruled(rules, bash("git push --force")) == .Some(.Deny)
+        assert ruled(rules, bash("npm test")).is_none()
+        // Allowing covers simple commands; what is chained to them is not.
+        assert ruled(rules, bash("git status && npm test")).is_none()
+        assert ruled(rules, bash("git status && git push --force")) == .Some(.Deny)
+        assert ruled(["deny Bash"], bash("ls")) == .Some(.Deny)
+    }
+}
+
+test "a rule about editing covers every way to edit, one about reading every way to read" {
+    provide { std.sys.MemFs } {
+        for tool in ["edit", "write", "patchFile"] {
+            assert ruled(["deny Edit"], on_file(tool, "a")) == .Some(.Deny)
+            assert ruled(["deny Write"], on_file(tool, "a")) == .Some(.Deny)
+        }
+        for tool in ["read", "grep", "glob"] {
+            assert ruled(["deny Read(src/**)"], on_file(tool, "src/a.ts")) == .Some(.Deny)
+        }
+        let two = gambit.tools.CallFacts { tool: "patchFile", paths: ["ok.ts", "src/x.ts"] }
+        assert ruled(["deny Edit(src/**)"], two) == .Some(.Deny)
+        assert ruled(["allow Edit(src/**)"], two).is_none()
+        assert ruled(["allow Edit(src/**)"], on_file("edit", "src/deep/x.ts")) == .Some(.Allow)
+        assert ruled(["allow Edit(src/**)"], on_file("edit", "src/../a.ts")).is_none()
+    }
+}
+
+test "paths match by name anywhere, or from the project" {
+    let cases: Vec<(str, str, bool)> = [
+        (".env", ".env", true), (".env", "apps/web/.env", true), (".env", ".env.local", false), (".env*", "a/.env.local", true),
+        ("*.pem", "keys/a.pem", true), ("secrets", "secrets/a/b.txt", true), ("secrets/", "x/secrets/a", true),
+        ("src/**", "src/a.ts", true), ("./src/*.ts", "src/a.ts", true), ("src/*.ts", "src/deep/a.ts", false), ("src", "lib/a.ts", false),
+        ("src/**", "../src/a.ts", false), ("src/**", "lib/src/a.ts", false), ("./a.ts", "a.ts", true), ("./a.ts", "lib/a.ts", false),
+        (".env", "/w/.env", true), ("/w/src/**", "src/a.ts", true), ("~/.ssh", "/home/u/.ssh/id", true), (".env", "/elsewhere/.env", true),
+    ]
+    provide { std.sys.MemFs } {
+        for (pattern, target, expected) in cases {
+            let answer = matches_path(here(), pattern, target)
+            if answer != expected {
+                let _ = dbg("${pattern} on ${target}")
+            }
+            assert answer == expected
+        }
+    }
+}
+
+test "a link to a forbidden file is that file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.env", "x")?
+        std.sys.Fs.symlink("/w/.env", "/w/innocent.txt")?
+        assert matches_path(here(), ".env", "innocent.txt")
+    }
+}
+
+test "searches leave out what may not be read, by either name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }])
+        assert guard.denied.len() == 2
+        assert !guard.allows(".env", "/w/.env") && !guard.allows("web/.env", "/w/web/.env")
+        assert !guard.allows("linked/x", "/secret/x") && !guard.allows("innocent.txt", "/w/.env")
+        assert guard.allows("a.ts", "/w/a.ts") && guard.allows("b.ts", "/w/b.ts")
+        assert ReadGuard.open().allows(".env", "/w/.env") && !ReadGuard.shut().allows("a.ts", "/w/a.ts")
+    }
+}
+
+test "the agent cannot quietly change the rules of the project" {
+    provide { std.sys.MemFs } {
+        assert ruled(["allow Edit"], on_file("write", ".gambit/permissions.json")) == .Some(.Ask)
+        assert ruled(["allow Edit"], on_file("write", ".gambit/hooks.json")) == .Some(.Ask)
+    }
+}
+
+test "rules that would not work are named" {
+    for rule in ["Bash(git push", "Workflow(x)", "", "mcp__github(x)", "WebSearch(x)"] {
+        assert explain_invalid(rule).is_some()
+    }
+    for rule in ["Bash(echo (x))", "Bash(*)", "Read(a (1).txt)", "mcp__github", "Agent(worker)"] {
+        assert explain_invalid(rule).is_none()
+    }
+}
+
+test "modes decide what no rule speaks about" {
+    let write = on_file("write", "a")
+    let look = bash("git status")
+    let run = bash("npm test")
+    assert Mode.AutoAccept.decide(run) == .Allow && Mode.AutoAccept.decide(write) == .Allow
+    assert Mode.Normal.decide(on_file("read", "a")) == .Allow && Mode.Normal.decide(write) == .Ask && Mode.Normal.decide(look) == .Ask
+    assert Mode.Plan.decide(look) == .Allow && Mode.Plan.decide(run) == .Deny && Mode.Plan.decide(write) == .Deny
+    assert Mode.AcceptEdits.decide(write) == .Allow && Mode.AcceptEdits.decide(look) == .Allow && Mode.AcceptEdits.decide(run) == .Ask
+    // What an agent does is judged by the same mode, so starting one is nothing more.
+    let agent = gambit.tools.CallFacts { tool: "runAgents", roles: ["worker"] }
+    assert Mode.AcceptEdits.decide(agent) == .Allow && Mode.Plan.decide(agent) == .Allow && Mode.Normal.decide(agent) == .Ask
+    assert Mode.AutoAccept.next().next().next() == Mode.AutoAccept
+    assert Mode.parse("acceptEdits") == .Some(.AcceptEdits) && Mode.parse("yolo").is_none()
+}
+
+test "rules and modes together" {
+    let push = bash("git push")
+    let deny: Option<Ruling> = .Some(Ruling { action: .Deny, rule: "Bash(git push:*)" })
+    let ask: Option<Ruling> = .Some(Ruling { action: .Ask, rule: "Bash(git push:*)" })
+    let allow: Option<Ruling> = .Some(Ruling { action: .Allow, rule: "Bash" })
+    assert decide(.AutoAccept, deny, push) is .Deny(_)
+    // Asking is asked even where everything else runs, and "always" would not stop it.
+    assert decide(.AutoAccept, ask, push) == .Ask { always: .None, because: .Some("Bash(git push:*)") }
+    assert decide(.Normal, allow, push) == .Allow
+    // Rules never widen what Plan mode allows.
+    assert decide(.Plan, allow, push) is .Deny(_)
+    assert decide(.Normal, .None, bash("npm test")) == .Ask { always: .Some("Bash(npm test:*)"), because: .None }
+    assert decide(.Normal, .None, on_file("write", "a")) == .Ask { always: .Some("Edit"), because: .None }
+}
+
+priv fn texts(store: RuleStore) -> Vec<str> needs { std.sys.Fs } fails { RulesError } {
+    let out: Vec<str> = []
+    for rule in store.load()?.rules {
+        let from = match rule.source {
+            .Everywhere => "everywhere",
+            .Here => "here",
+            .Project => "project",
+        }
+        out.push("${from} ${rule.action.key()} ${rule.text}")
+    }
+    out
+}
+
+test "rules are kept per project, and an untrusted repository cannot allow anything" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/.gambit")?
+        let store = RuleStore { data_dir: "/home/u/.gambit", project: "/w", trusted: false }
+        store.add(.Allow, "Bash(npm test:*)", false)?
+        store.add(.Deny, "Bash(git push:*)", true)?
+        store.add(.Ask, "Bash(npm test:*)", false)?
+        std.sys.write_text("/w/.gambit/permissions.json", "{\"allow\":[\"Bash\"],\"deny\":[\"Read(.env)\"]}")?
+        assert texts(store)? == ["everywhere deny Bash(git push:*)", "here ask Bash(npm test:*)", "project deny Read(.env)"]
+        assert texts(RuleStore { trusted: true, ..store.clone() })?.contains("project allow Bash")
+        assert texts(RuleStore { project: "/other", ..store.clone() })? == ["everywhere deny Bash(git push:*)"]
+        assert store.remove("Bash(npm test:*)")? && !store.remove("Bash(npm test:*)")?
+    }
+}
+
+test "an unreadable rules file asks, hides files, and is not overwritten" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.Fs.make_dir_all("/w")?
+        let broken = "{ \"everywhere\": { \"deny\": ["
+        std.sys.write_text("/home/u/.gambit/permission-rules.json", broken)?
+        let judge = Judge.new("/home/u/.gambit", "/w")
+        let ruling = judge.ruling(bash("ls")) ?? Ruling { action: .Allow, rule: "" }
+        assert ruling.action == Action.Ask && ruling.rule.starts_with("Could not read the permission rules")
+        assert !judge.read_guard().allows("a.txt", "/w/a.txt")
+        assert (try judge.store.add(.Allow, "Edit", false)).is_err()
+        assert std.sys.Fs.read_text("/home/u/.gambit/permission-rules.json")? == broken
+    }
+}
+
+test "trust covers the repository, not one inside it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/a")?
+        std.sys.Fs.make_dir_all("/repo/vendor/.git")?
+        assert !is_trusted("/data", "/repo")
+        trust("/data", "/repo/a")?
+        assert is_trusted("/data", "/repo") && is_trusted("/data", "/repo/a")
+        assert !is_trusted("/data", "/repo/vendor")
+    }
+}
+
+test "hooks advise, and the user's rules come first" {
+    let asks = Advice { asks: true, reason: "look twice" }
+    let allows = Advice { allows: true }
+    let deny = Ruling { action: .Deny, rule: "Bash" }
+    assert heed(.Some(deny.clone()), asks) == .Some(deny.clone()) && heed(.Some(deny.clone()), allows) == .Some(deny)
+    assert heed(.None, asks) == .Some(Ruling { action: .Ask, rule: "look twice" }) && heed(.None, allows) == .Some(Ruling { action: .Allow, rule: "a hook" })
+    let ask = Ruling { action: .Ask, rule: "Bash" }
+    assert heed(.Some(ask.clone()), allows) == .Some(ask) && heed(.None, Advice {}).is_none()
+}
+
+test "Plan mode lets the plan be written, and nothing else" {
+    let plan = gambit.tools.CallFacts { tool: "write", paths: ["/data/plans/a.md"], plan_only: true }
+    assert decide(.Plan, .None, plan) == Outcome.Allow && decide(.Plan, .None, on_file("write", "a.ts")) is .Deny(_)
+    assert decide(.Normal, .None, gambit.tools.CallFacts { tool: "askUserQuestion" }) == Outcome.Allow
+}
+
+priv fn on_page(url: str) -> gambit.tools.CallFacts { gambit.tools.call_facts("webFetch", "{\"url\":\"${url}\"}") }
+
+test "web pages are allowed by site, and forbidden with everything below it" {
+    provide { std.sys.MemFs } {
+        let docs = on_page("https://docs.python.org/3/")
+        assert docs.address == "https://docs.python.org/3/" && ruled(["allow WebFetch(docs.python.org)"], docs) == .Some(Action.Allow)
+        assert ruled(["allow WebFetch(python.org)"], docs).is_none() && ruled(["deny WebFetch(python.org)"], docs) == .Some(Action.Deny)
+        assert ruled(["allow WebFetch(docs.python.org)"], on_page("https://docs.python.org@evil.com/")).is_none() && ruled(["ask WebFetch"], docs) == .Some(Action.Ask)
+        assert suggest(docs) == .Some("WebFetch(docs.python.org)") && suggest(on_page("http://localhost:3000/x")) == .Some("WebFetch(localhost:3000)") && suggest(on_page("nothing")).is_none()
+        assert suggest(gambit.tools.CallFacts { tool: "webSearch" }) == .Some("WebSearch")
+        assert explain_invalid("WebFetch(*.python.org)").is_none() && explain_invalid("WebFetch(https://x.y/z)").is_some() && explain_invalid("WebSearch(x)").is_some()
+        assert decide(.Plan, .None, docs) is .Ask { .. } && decide(.AutoAccept, .None, docs) == Outcome.Allow
+    }
+}
+
+test "rules reach tools of servers whichever way they are called" {
+    provide { std.sys.MemFs } {
+        let direct = gambit.tools.call_facts("mcp__git__push", "{}")
+        let other = gambit.tools.call_facts("call-mcp-tool", "{\"serverName\":\"git\",\"toolName\":\"push\"}")
+        for call in [direct, other] {
+            assert ruled(["deny mcp__git"], call) == .Some(Action.Deny) && ruled(["allow mcp__git__push"], call) == .Some(Action.Allow) && ruled(["deny mcp__github"], call).is_none()
+            assert suggest(call) == .Some("mcp__git__push") && decide(.Normal, .None, call) is .Ask { .. }
+        }
+        assert decide(.Normal, .None, gambit.tools.call_facts("list-mcp-servers", "{}")) == Outcome.Allow
+    }
+}
+
+test "a rule for one kind of agent is about every call that starts it" {
+    let place = Place { root: "/w", home: .None }
+    provide { std.sys.MemFs } {
+        for (tool, arguments, any, all) in [
+            ("spawnAgent", "{\"role\":\"worker\",\"prompt\":\"x\"}", true, true),
+            ("spawnAgent", "{\"prompt\":\"x\"}", false, false),
+            ("runAgents", "{\"agents\":[{\"role\":\"worker\"},{\"role\":\"explorer\"}]}", true, false),
+            ("startTeam", "{\"members\":[{\"role\":\"worker\"},{\"role\":\"worker\"}]}", true, true),
+        ] {
+            let call = gambit.tools.call_facts(tool, arguments)
+            assert evaluate(place, [Rule { action: .Deny, text: "Agent(worker)", source: .Here }], call).is_some() == any
+            assert evaluate(place, [Rule { action: .Allow, text: "Agent(worker)", source: .Here }], call).is_some() == all
+        }
+    }
+}

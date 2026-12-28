@@ -1,0 +1,320 @@
+/// One line of a transcript, and how saved lines become the messages a model sees.
+///
+/// The TypeScript version keeps each tool call as one `tool` record that holds both the call and
+/// its result, while providers want the call on the assistant message before it. `to_messages`
+/// puts them back together.
+namespace gambit.session
+
+/// Longest tool result kept, so transcripts stay bounded.
+const MAX_SAVED_RESULT: u64 = 16_384
+
+/// Larger ones are not worth reading again with every start.
+const MAX_ORIGINAL: u64 = 100_000
+
+/// Thinking in the words of a provider. It is only good while its answer is whole.
+@derive(std.Json)
+pub struct KeptOriginal {
+    pub model: str,
+    /// A JSON list.
+    pub items: str,
+    /// Tool calls in the same answer.
+    pub calls: u64,
+}
+
+/// An image of a message, as the TypeScript version saves it.
+@derive(std.Json)
+pub struct Attachment {
+    pub id: str = "",
+    pub name: str = "",
+    pub mediaType: str = "",
+    /// Base64.
+    pub data: str = "",
+    pub size: u64 = 0,
+    /// The text that stands for it in the message.
+    @std.Json(omit_empty)
+    pub marker: Option<str> = .None,
+}
+
+/// The images that came with a message.
+pub fn pictures_of(data: Metadata) -> Vec<gambit.providers.Picture> {
+    data.attachments.map { one => gambit.providers.Picture { name: one.name.clone(), mime: one.mediaType.clone(), data: one.data.clone() } }
+}
+
+/// What a record says beyond its text. Fields this version does not use stay in the file.
+@derive(std.Json)
+pub struct Metadata {
+    @std.Json(omit_empty)
+    pub toolCallId: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub toolName: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub toolArgs: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub toolResult: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub toolStatus: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub toolPreamble: Option<str> = .None,
+    /// The model called it through `useTool`.
+    @std.Json(omit_empty)
+    pub toolOnDemand: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub toolInScript: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub reasoningText: Option<str> = .None,
+    /// What a provider wants back of the model's thinking, with the text or the calls that follow.
+    @std.Json(omit_empty)
+    pub original: Option<KeptOriginal> = .None,
+    @std.Json(omit_empty)
+    pub turnContext: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub attachments: Vec<Attachment> = [],
+    /// The record stands for the messages before it.
+    @std.Json(omit_empty)
+    pub compactionSummary: Option<bool> = .None,
+    /// How many of those stay besides. The TypeScript version, which removes the others from the
+    /// file, does not write it.
+    @std.Json(omit_empty)
+    pub keptMessages: Option<u64> = .None,
+    /// Output of a command such as /help, shown to the user only.
+    @std.Json(omit_empty)
+    pub localOutput: Option<bool> = .None,
+    /// A visible system message the model must know about too.
+    @std.Json(omit_empty)
+    pub runtimeNotice: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct Record {
+    pub kind: str = "message",
+    pub id: str = "",
+    pub role: str = "",
+    pub content: str = "",
+    pub timestamp: str = "",
+    @std.Json(omit_empty)
+    pub hidden: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub metadata: Option<Metadata> = .None,
+}
+
+/// A record made now.
+fn new_record(role: str, content: str, move metadata: Option<Metadata>) -> Record needs {
+    std.sys.Clock,
+    std.sys.Random,
+} fails { std.os.Errno } {
+    Record {
+        id: std.Uuid.v4()?.text(),
+        role: role.clone(),
+        content: content.clone(),
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        metadata,
+    }
+}
+
+fn saved_result(output: str) -> str {
+    if output.len() <= MAX_SAVED_RESULT {
+        return output.clone()
+    }
+    "${output[0..output.floor_char_boundary(MAX_SAVED_RESULT)]}\n[truncated for persistence]"
+}
+
+/// The record an event leaves in the transcript, or `.None` for passing progress.
+pub fn record_of(event: gambit.agent.Event) -> Option<Record> needs {
+    std.sys.Clock,
+    std.sys.Random,
+} fails { std.os.Errno } {
+    match event {
+        .Thought { text, original, calls } => {
+            let kept: Option<KeptOriginal> = match original {
+                .Some(own) => if own.items.len() <= MAX_ORIGINAL { .Some(KeptOriginal { model: own.model.clone(), items: own.items.clone(), calls }) } else { .None },
+                .None => .None,
+            }
+            let shown: Option<str> = if text.is_empty() { .None } else { .Some(saved_result(text)) }
+            if shown.is_none() && kept.is_none() { .None } else { .Some(new_record("assistant", "", .Some(Metadata { reasoningText: shown, original: kept }))?) }
+        }
+        .Said(text) => .Some(new_record("assistant", text, .None)?),
+        .ToolEnd { call, preamble, output, status } => {
+            let arguments = call.function.arguments
+            let metadata = Metadata {
+                toolCallId: .Some(call.id.clone()),
+                toolName: .Some(call.function.name.clone()),
+                // Arguments that are not JSON are kept as the text they were.
+                toolArgs: .Some(std.json.Value.parse(arguments) ?? std.json.Value.Str { value: arguments.clone() }),
+                toolResult: .Some(std.json.Value.Str { value: saved_result(output) }),
+                toolStatus: .Some(match status {
+                    .Completed => "completed",
+                    .Failed => "failed",
+                    .Cancelled => "cancelled",
+                }),
+                toolPreamble: preamble.clone(),
+                toolOnDemand: if call.kind == gambit.providers.ON_DEMAND { .Some(true) } else { .None },
+                toolInScript: if call.kind == gambit.providers.IN_SCRIPT { .Some(true) } else { .None },
+            }
+            .Some(new_record("tool", "${call.function.name}: ${status_word(status)}", .Some(metadata))?)
+        }
+        .Heard(letter) => match letter {
+            .Report { text, .. } => .Some(new_record("system", text, .Some(Metadata { runtimeNotice: .Some(true) }))?),
+            .Mate(text) => .Some(new_record("system", text, .Some(Metadata { runtimeNotice: .Some(true) }))?),
+            // The user did not write these.
+            .Hook(text) => .Some(Record { hidden: .Some(true), ..new_record("user", text, .None)? }),
+            other => .Some(new_record("user", gambit.agent.letter_text(other), .None)?),
+        },
+        .Compacted { summary, kept, .. } => {
+            let metadata = Metadata { compactionSummary: .Some(true), keptMessages: .Some(kept) }
+            .Some(Record { hidden: .Some(true), ..new_record("user", summary, .Some(metadata))? })
+        }
+        _ => .None,
+    }
+}
+
+fn status_word(status: gambit.agent.ToolStatus) -> str {
+    match status {
+        .Completed => "done",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+fn value_text(value: std.json.Value) -> str { value.as_str() ?? value.encode() }
+
+fn is_local(record: Record) -> bool {
+    match record.metadata {
+        .Some(data) => data.localOutput ?? false,
+        .None => false,
+    }
+}
+
+/// Whether a script made the call. The model only knows of the script.
+fn is_in_script(record: Record) -> bool { if record.metadata is .Some(data) { data.toolInScript ?? false } else { false } }
+
+/// A call's arguments as JSON text.
+pub fn arguments_text(data: Metadata) -> str {
+    match data.toolArgs {
+        .Some(value) => value_text(value),
+        .None => "{}",
+    }
+}
+
+/// What a tool record tells the model. Older ones were saved without the output.
+pub fn replayed_result(data: Metadata) -> str {
+    if data.toolStatus == .Some("cancelled") {
+        return gambit.agent.CANCELLED_RESULT.clone()
+    }
+    match data.toolResult {
+        .Some(value) => value_text(value),
+        .None => "[tool output not persisted from a previous session; re-run the tool if needed]",
+    }
+}
+
+/// Assistant text without the thinking that older versions saved in front of it.
+pub fn spoken_text(record: Record) -> str {
+    let thinking = match record.metadata {
+        .Some(data) => (data.reasoningText ?? "").trim().clone(),
+        .None => "",
+    }
+    let prefix = "Reasoning:\n${thinking}"
+    if thinking.is_empty() || !record.content.starts_with(prefix) {
+        return record.content.clone()
+    }
+    record.content[prefix.len()..].trim_start().clone()
+}
+
+/// The call as the model made it.
+fn called_function(data: Metadata) -> gambit.providers.FunctionCall {
+    let (name, arguments) = (gambit.tools.canonical_id(data.toolName ?? "tool"), arguments_text(data))
+    if !(data.toolOnDemand ?? false) {
+        return gambit.providers.FunctionCall { name, arguments }
+    }
+    let wrapped = std.json.object()
+    wrapped.push("name", .Str(name))
+    wrapped.push("arguments", std.json.Value.parse(arguments) ?? std.json.Value.Null)
+    gambit.providers.FunctionCall { name: "useTool", arguments: wrapped.finish().encode() }
+}
+
+/// Gives an answer its original, unless some of its calls were not saved: it has to be whole.
+fn seal(mut out: Vec<gambit.providers.Message>, owner: Option<u64>, mut kept: Option<KeptOriginal>) {
+    let .Some(original) = std.mem.take(mut kept) else { return }
+    if owner is .Some(at) && out[at].tool_calls.len() == original.calls {
+        out[at].original = .Some(gambit.providers.Original { model: original.model, items: original.items })
+    }
+}
+
+/// The conversation as the model sees it.
+pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
+    let out: Vec<gambit.providers.Message> = []
+    // The assistant message that owns the tool results being read.
+    let owner: Option<u64> = .None
+    // For the answer that is being read.
+    let kept: Option<KeptOriginal> = .None
+    for record in records {
+        // The goal is part of the system prompt.
+        if is_local(record) || is_goal(record) || is_in_script(record) {
+            continue
+        }
+        match record.role {
+            "tool" => {
+                let data = record.metadata ?? Metadata {}
+                let id = (data.toolCallId ?? record.id).clone()
+                let at: u64 = match owner {
+                    .Some(at) => at,
+                    .None => {
+                        out.push(gambit.providers.assistant_message(.None, []))
+                        out.len() - 1
+                    }
+                }
+                owner = .Some(at)
+                out[at].tool_calls.push(gambit.providers.ToolCall {
+                    id: id.clone(),
+                    kind: "function",
+                    function: called_function(data),
+                })
+                out.push(gambit.providers.tool_message(id, replayed_result(data)))
+            }
+            "assistant" => {
+                let text = spoken_text(record)
+                let begins = if record.metadata is .Some(data) { text.trim().is_empty() && (data.original.is_some() || data.reasoningText.is_some()) } else { false }
+                if begins || kept.is_none() || owner.is_some() {
+                    seal(mut out, owner, mut kept)
+                }
+                owner = .None
+                if begins && record.metadata is .Some(data) {
+                    kept = data.original.clone()
+                    continue
+                }
+                // Providers refuse empty messages; tool records after it make their own.
+                if !text.trim().is_empty() {
+                    out.push(gambit.providers.assistant_message(.Some(text), []))
+                    owner = .Some(out.len() - 1)
+                }
+            }
+            "user" => {
+                seal(mut out, owner, mut kept)
+                owner = .None
+                if record.metadata is .Some(data) && data.keptMessages is .Some(kept) {
+                    out = gambit.compaction.restore(out, record.content, kept)
+                    continue
+                }
+                let (pictures, context): (Vec<gambit.providers.Picture>, str) = match record.metadata {
+                    .Some(data) => (pictures_of(data), (data.turnContext ?? "").clone()),
+                    .None => ([], ""),
+                }
+                out.push(gambit.providers.Message { pictures, ..gambit.providers.user_message(with_context(record.content, context)) })
+            }
+            _ => {
+                seal(mut out, owner, mut kept)
+                owner = .None
+                let is_notice = match record.metadata {
+                    .Some(data) => data.runtimeNotice ?? false,
+                    .None => false,
+                }
+                out.push(if is_notice {
+                    gambit.providers.user_message("[Gambit status notice, not written by the user]\n${record.content}")
+                } else {
+                    gambit.providers.system_message(record.content.clone())
+                })
+            }
+        }
+    }
+    seal(mut out, owner, mut kept)
+    out
+}

@@ -1,0 +1,286 @@
+/// Replacing older messages with a summary.
+///
+/// The latest messages stay as they are. Of the older ones remain a note, written by a model when
+/// there is one, the user's requests in their own words, and the files and skills in use. A
+/// summary has the same form as in the TypeScript version, so either can go on from it.
+namespace gambit.compaction
+
+/// Shares of the room for messages, in percent. Together they stay well below all of it.
+const KEEP_SHARE: u64 = 30
+const REQUESTS_SHARE: u64 = 8
+const NOTE_SHARE: u64 = 10
+const SKILLS_SHARE: u64 = 10
+const STATE_SHARE: u64 = 7
+/// Leaves room for the note when the same model writes it.
+const TRANSCRIPT_SHARE: u64 = 60
+const MAX_REQUESTS_TOKENS: u64 = 6_000
+const MAX_NOTE_TOKENS: u64 = 6_000
+/// A conversation shorter than this many tokens is not worth a summary, which would be longer.
+const MIN_TOKENS: u64 = 2_000
+/// A token is about this many letters.
+const LETTERS: u64 = 4
+/// Images are paid for by their size, not by the length of their data.
+pub const IMAGE_TOKENS: u64 = 1_500
+
+const PREFIX: str = "[Context compaction] The following is a summary of the earlier conversation:\n\n"
+const SUFFIX: str = "\n\n--- End of summary. The recent messages follow verbatim. ---"
+
+/// What a model needs to write the note.
+@derive(std.Eq, std.Show)
+pub struct NoteRequest {
+    pub transcript: str,
+    /// The note of an earlier compaction.
+    pub previous: str,
+    /// What the user asked to concentrate on.
+    pub focus: str,
+    pub max_tokens: u64,
+}
+
+/// A conversation that takes less room.
+@derive(std.Eq, std.Show)
+pub struct Compacted {
+    pub messages: Vec<gambit.providers.Message>,
+    /// The message that stands for the older ones. Empty when only long output was cut.
+    pub summary: str,
+    /// How many messages at the end were kept.
+    pub kept: u64,
+    /// How many the summary replaces.
+    pub summarized: u64,
+}
+
+fn text_of(message: gambit.providers.Message) -> str { (message.content ?? "").clone() }
+
+/// About how many tokens a message takes.
+pub fn tokens_of(message: gambit.providers.Message) -> u64 {
+    let letters = (message.content ?? "").len()
+    for call in message.tool_calls {
+        letters += call.function.name.len() + call.function.arguments.len()
+    }
+    (letters + LETTERS - 1) / LETTERS + message.pictures.len() * IMAGE_TOKENS
+}
+
+pub fn count_tokens(messages: Vec<gambit.providers.Message>) -> u64 {
+    let sum: u64 = 0
+    for message in messages {
+        sum += tokens_of(message)
+    }
+    sum
+}
+
+/// `text` without its middle when it is longer than `max`: the start says what something is, the
+/// end how it came out.
+pub fn cut_middle(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let mark = "\n[... ${text.len() - max} characters removed ...]\n"
+    let room = if max > mark.len() { max - mark.len() } else { 0 }
+    let head = room * 6 / 10
+    let tail = text.len() - (room - head)
+    "${text[0..text.floor_char_boundary(head)]}${mark}${text[text.floor_char_boundary(tail)..]}"
+}
+
+fn is_result(message: gambit.providers.Message) -> bool { message.role == "tool" }
+
+/// The body of a summary, or `.None` for any other message.
+fn summary_body(message: gambit.providers.Message) -> Option<str> {
+    let text = text_of(message)
+    if message.role != "user" || !text.starts_with(PREFIX) {
+        return .None
+    }
+    let end = if text.ends_with(SUFFIX) { text.len() - SUFFIX.len() } else { text.len() }
+    .Some(text[PREFIX.len()..end].trim().clone())
+}
+
+/// Whether a message stands for older ones.
+pub fn is_summary(message: gambit.providers.Message) -> bool { summary_body(message).is_some() }
+
+/// Whether the user wrote a message. Skills and notices of Gambit also arrive in their role.
+fn is_request(message: gambit.providers.Message) -> bool {
+    let text = message.content ?? ""
+    message.role == "user" && !text.starts_with(PREFIX) && !text.trim_start().starts_with("<skill_content ") && !text.starts_with("[Gambit status notice")
+}
+
+/// Where the messages that stay start: as many as fit, never beginning with the result of a tool.
+/// The last exchange always stays, even when it is too large.
+fn keep_from(messages: Vec<gambit.providers.Message>, room: u64) -> u64 {
+    let start = messages.len()
+    let used: u64 = 0
+    while start > 0 {
+        used += tokens_of(messages[start - 1])
+        if used > room {
+            break
+        }
+        start -= 1
+    }
+    while start < messages.len() && is_result(messages[start]) {
+        start += 1
+    }
+    if start < messages.len() || messages.is_empty() {
+        return start
+    }
+    start = messages.len() - 1
+    while start > 0 && is_result(messages[start]) {
+        start -= 1
+    }
+    start
+}
+
+/// A message cut to about `max` tokens.
+fn shrink(message: gambit.providers.Message, max: u64) -> gambit.providers.Message {
+    let half = max * LETTERS / 2
+    let calls: Vec<gambit.providers.ToolCall> = []
+    for call in message.tool_calls {
+        // Arguments of a write can be as large as a file. They have to stay JSON.
+        let written = call.function.arguments
+        let share = half / message.tool_calls.len()
+        let arguments = if written.len() <= share {
+            written.clone()
+        } else {
+            let out = std.json.object()
+            out.push("truncated", std.json.Value.Str { value: cut_middle(written, share) })
+            out.finish().encode()
+        }
+        calls.push(gambit.providers.ToolCall { function: gambit.providers.FunctionCall { name: call.function.name.clone(), arguments }, ..call.clone() })
+    }
+    let content: Option<str> = match message.content {
+        .Some(text) => .Some(cut_middle(text, if calls.is_empty() { half * 2 } else { half })),
+        .None => .None,
+    }
+    gambit.providers.Message { content, tool_calls: calls, original: .None, ..message.clone() }
+}
+
+fn section(name: str, content: str) -> str {
+    if content.trim().is_empty() { "" } else { "<${name}>\n${content.trim()}\n</${name}>" }
+}
+
+fn read_section(body: str, name: str) -> str {
+    let open = "<${name}>"
+    let start = body.find(open) ?? return ""
+    let end = body.rfind("</${name}>") ?? return ""
+    if end < start + open.len() { "" } else { body[start + open.len()..end].trim().clone() }
+}
+
+/// The last message the user wrote, unless one is among those that stay.
+fn request_to_pin(messages: Vec<gambit.providers.Message>, start: u64) -> Option<u64> {
+    for i in start..messages.len() {
+        if is_request(messages[i]) {
+            return .None
+        }
+    }
+    for i in 0..start {
+        let at = start - 1 - i
+        if is_request(messages[at]) {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+/// Letters that facts from outside the messages may take.
+const MAX_STATE: u64 = 12_000
+
+/// Makes a conversation fit into `limit` tokens, or shorter when `now` says the user wants that
+/// before it is full. `write_note` asks a model for the note; without one, a plainer one is put
+/// together. `state` tells what lives outside the messages, such as the plan. `.None` when there is
+/// nothing to remove.
+pub fn compact(
+    messages: Vec<gambit.providers.Message>,
+    limit: u64,
+    now: bool,
+    focus: str,
+    state: str,
+    write_note: |NoteRequest| -> Option<str>,
+) -> Option<Compacted> {
+    let before_tokens = count_tokens(messages)
+    if now && before_tokens < MIN_TOKENS {
+        return .None
+    }
+    let room = std.num.max(limit, 1)
+    let keep = room * KEEP_SHARE / 100
+    let start = keep_from(messages, if now { std.num.min(keep, before_tokens / 4) } else { keep })
+    let recent: Vec<gambit.providers.Message> = messages.slice(start, messages.len())
+    let was_cut = false
+    if count_tokens(recent) > keep {
+        let share = std.num.max(keep / recent.len(), 1)
+        for i in 0..recent.len() {
+            // What the user wrote is never cut, only the output of tools and the model.
+            if !is_request(recent[i]) && tokens_of(recent[i]) > share {
+                recent[i] = shrink(recent[i], share)
+                was_cut = true
+            }
+        }
+    }
+    let kept = recent.len()
+
+    let pinned = request_to_pin(messages, start)
+    let older: Vec<gambit.providers.Message> = []
+    let bodies: Vec<str> = []
+    for i in 0..start {
+        if summary_body(messages[i]) is .Some(body) {
+            bodies.push(body)
+        } else if pinned != .Some(i) {
+            older.push(messages[i].clone())
+        }
+    }
+    if older.is_empty() {
+        if !was_cut {
+            return .None
+        }
+        let all: Vec<gambit.providers.Message> = messages.slice(0, start)
+        all.append_move(recent)
+        return .Some(Compacted { messages: all, summary: "", kept, summarized: 0 })
+    }
+
+    let before = std.text.join(bodies, "\n\n")
+    // Summaries of older versions have no sections.
+    let previous = read_section(before, "summary")
+    if previous.is_empty() && !before.contains("<user_requests>") {
+        previous = before.clone()
+    }
+    let note_letters = std.num.min(room * NOTE_SHARE / 100, MAX_NOTE_TOKENS) * LETTERS
+    let written = write_note(NoteRequest {
+        transcript: transcript_of(messages, older, room * TRANSCRIPT_SHARE / 100 * LETTERS),
+        previous: previous.clone(),
+        focus: focus.clone(),
+        max_tokens: note_letters / LETTERS,
+    })
+    let note = (written ?? "").trim().clone()
+    note = if note.is_empty() { plain_note(older, previous, note_letters) } else { cut_middle(note, note_letters * 2) }
+
+    let parts: Vec<str> = [
+        section("summary", note),
+        section("user_requests", collect_requests(read_section(before, "user_requests"), older, std.num.min(room * REQUESTS_SHARE / 100, MAX_REQUESTS_TOKENS) * LETTERS)),
+        section("recently_changed_files", collect_files(read_section(before, "recently_changed_files"), older)),
+        section("active_skills", collect_skills(read_section(before, "active_skills"), older, room * SKILLS_SHARE / 100 * LETTERS)),
+        section("session_state", cut_middle(state, std.num.min(room * STATE_SHARE / 100 * LETTERS, MAX_STATE))),
+    ]
+    let summary = "${PREFIX}${std.text.join(parts.filter { part => !part.is_empty() }, "\n\n")}${SUFFIX}"
+    let out: Vec<gambit.providers.Message> = [gambit.providers.user_message(summary.clone())]
+    if pinned is .Some(at) {
+        out.push(if tokens_of(messages[at]) > keep { shrink(messages[at], keep) } else { messages[at].clone() })
+    }
+    out.append_move(recent)
+    if now && count_tokens(out) >= before_tokens {
+        return .None
+    }
+    .Some(Compacted { messages: out, summary, kept, summarized: older.len() })
+}
+
+/// The conversation after a compaction that was saved: `summary` replaces all of `messages` but
+/// the last `kept` and the request being worked on.
+pub fn restore(messages: Vec<gambit.providers.Message>, summary: str, kept: u64) -> Vec<gambit.providers.Message> {
+    let start = messages.len() - std.num.min(kept, messages.len())
+    // A result needs the call it answers.
+    while start > 0 && start < messages.len() && is_result(messages[start]) {
+        start -= 1
+    }
+    let out: Vec<gambit.providers.Message> = [gambit.providers.user_message(summary.clone())]
+    if request_to_pin(messages, start) is .Some(at) {
+        out.push(messages[at].clone())
+    }
+    for i in start..messages.len() {
+        out.push(messages[i].clone())
+    }
+    out
+}

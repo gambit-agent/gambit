@@ -1,0 +1,156 @@
+/// Loading one address, without cookies or logins.
+namespace gambit.web
+
+const MAX_BYTES: u64 = 5 * 1024 * 1024
+const MAX_REDIRECTS: u64 = 5
+const TIME_MS: u64 = 30_000
+const MAX_ERROR: u64 = 300
+
+@derive(std.Eq, std.Show)
+struct Page {
+    /// Where the page was in the end.
+    address: str,
+    title: str = "",
+    text: str,
+    /// Only the start was loaded.
+    is_cut: bool = false,
+}
+
+enum Loaded {
+    Page { page: Page },
+    /// It is on another site, which has to be allowed first.
+    Elsewhere { address: str },
+}
+
+fn load(address: Address, stopped: || -> bool) -> Loaded needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { WebError } {
+    let place = address.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let request = http.ClientRequest.get(place.href()).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, idle_ms: 15_000, total_ms: TIME_MS })
+        for (name, value) in [
+            ("User-Agent", "Mozilla/5.0 (compatible; Gambit; +https://github.com/gambit-agent/gambit)"),
+            // Many documentation sites have a version of each page for agents.
+            ("Accept", "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9, text/plain;q=0.8, */*;q=0.5"),
+        ] {
+            request = request.with_header(name, value) catch { _ => fail failed("Could not load ${place.href()}: the request could not be made.") }
+        }
+        let stream = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true }) catch {
+            error => fail failed("Could not load ${place.href()}: ${error.describe()}")
+        }
+        if stream.is_redirect() && stream.header("Location") is .Some(location) {
+            let target = location.clone()
+            http.HttpStream.close(move stream)
+            let next = std.url.resolve(place.href(), target) catch { _ => fail failed("Could not load ${place.href()}: it redirects to \"${target}\", which is no address.") }
+            place = parse_address(next.href())?
+            if place.site() != address.site() {
+                return .Elsewhere(place.href())
+            }
+            continue
+        }
+        let status = stream.status()
+        let kind = (stream.header("Content-Type") ?? "").clone()
+        let bytes: Vec<u8> = []
+        let problem: Option<str> = .None
+        while bytes.len() < MAX_BYTES && !stopped() {
+            match try stream.next_chunk() {
+                .Ok(.Some(more)) => bytes.append_move(more),
+                .Ok(.None) => break,
+                .Err(error) => {
+                    problem = .Some(error.describe())
+                    break
+                }
+            }
+        }
+        http.HttpStream.close(move stream)
+        if problem is .Some(why) {
+            fail failed("Could not load ${place.href()}: ${why}")
+        }
+        if stopped() {
+            fail failed("[tool cancelled before completion]")
+        }
+        return .Page(read_page(place, status, kind, move bytes)?)
+    }
+    fail failed("Could not load ${address.href()}: it redirects too many times.")
+}
+
+/// The type alone, without its parameters.
+fn media_type(kind: str) -> str {
+    let end = kind.find(";") ?? kind.len()
+    kind[0..end].trim().lower()
+}
+
+const TEXT_TYPES: [str; 13] = ["json", "xml", "yaml", "x-yaml", "toml", "javascript", "typescript", "x-ndjson", "x-sh", "sql", "graphql", "x-httpd-php", "x-javascript"]
+
+fn is_text(media: str, bytes: Vec<u8>) -> bool {
+    if media.starts_with("text/") {
+        return true
+    }
+    for ending in TEXT_TYPES {
+        if media.ends_with("/${ending}") || media.ends_with("+${ending}") {
+            return true
+        }
+    }
+    // Servers that do not know say so in different ways.
+    if !media.is_empty() && media != "application/octet-stream" {
+        return false
+    }
+    for i in 0..std.num.min(bytes.len(), 8_192) {
+        if bytes[i] == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// What stands after `charset=`.
+fn charset_in(text: str) -> Option<str> {
+    let lower = text.lower()
+    let start = (lower.find("charset=") ?? return .None) + 8
+    if start < lower.len() && (lower.byte(start) == '"' || lower.byte(start) == '\'') {
+        start += 1
+    }
+    let end = start
+    while end < lower.len() && (std.text.is_ascii_alpha(lower.byte(end)) || (lower.byte(end) >= '0' && lower.byte(end) <= '9') || lower.byte(end) == '-' || lower.byte(end) == '_') {
+        end += 1
+    }
+    if end == start { .None } else { .Some(lower[start..end].clone()) }
+}
+
+fn decode(bytes: Vec<u8>, kind: str) -> str {
+    let named = charset_in(kind)
+    if named.is_none() {
+        // The page may say it itself, near its start.
+        named = charset_in(std.text.from_windows_1252(bytes.slice(0, std.num.min(bytes.len(), 2_048))))
+    }
+    match named ?? "utf-8" {
+        "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "us-ascii" | "iso-8859-15" => std.text.from_windows_1252(bytes),
+        _ => std.text.from_utf8_lossy(bytes),
+    }
+}
+
+fn read_page(address: Address, status: u16, kind: str, move bytes: Vec<u8>) -> Page fails { WebError } {
+    let media = media_type(kind)
+    let is_cut = bytes.len() >= MAX_BYTES
+    if is_cut {
+        bytes.truncate(MAX_BYTES)
+    }
+    if !is_text(media, bytes) {
+        fail failed("Could not load ${address.href()}: it is a file of type ${if media.is_empty() { "unknown" } else { media }}, not text. If you need it, download it with a command.")
+    }
+    let source = decode(bytes, kind)
+    let start = source.trim_start()
+    let is_html = media == "text/html" || media == "application/xhtml+xml" || (media.is_empty() && start[0..start.floor_char_boundary(20)].lower().starts_with("<!doctype html"))
+    let page = if is_html { html_to_text(source, address.url) } else { Plain { text: source.trim().clone() } }
+    if status < 200 || status >= 300 {
+        let said = one_line(page.text)
+        let says = if said.is_empty() { "" } else { " The page says: \"${said[0..said.floor_char_boundary(MAX_ERROR)]}\"" }
+        let hint = if status == 403 || status == 429 { " The site may not allow programs to read it." } else { "" }
+        fail failed("Could not load ${address.href()}: it answered ${status}.${hint}${says}")
+    }
+    Page { address: address.href(), title: page.title, text: page.text, is_cut }
+}

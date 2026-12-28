@@ -1,0 +1,76 @@
+/// Lists that leave only some tools, such as `Read,Bash(git log:*)`: `--allowed-tools` for a run,
+/// and `allowed-tools` of a skill for the rest of a turn.
+namespace gambit.permissions
+
+/// The tools an entry stands for. Narrower than a rule: allowing `Edit` here does not allow `Write`.
+fn entry_tools(name: str) -> Vec<str> {
+    match std.text.lower(name) {
+        "read" | "readfile" => ["read"],
+        "edit" | "editfile" | "multiedit" => ["edit", "patchFile"],
+        "write" | "writefile" => ["write", "patchFile"],
+        "patch" | "patchfile" => ["patchFile"],
+        _ => rule_tools(name),
+    }
+}
+
+/// Ids of the tools a list mentions, to offer the model no others.
+pub fn listed_tools(entries: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries {
+        let (name, _) = split_rule(entry)
+        out.append_move(entry_tools(name))
+    }
+    out
+}
+
+/// Whether the list lets a call run.
+pub fn Judge.is_listed(judge: Judge, entries: Vec<str>, call: gambit.tools.CallFacts) -> bool needs { std.sys.Fs } {
+    for entry in entries {
+        let (name, limit) = split_rule(entry)
+        let is_named = one_of(call.tool, entry_tools(name)) || names_tool(name, call.tool) && call.tool.starts_with("mcp__") || !call.also.is_empty() && names_tool(name, call.also)
+        if !is_named {
+            continue
+        }
+        // Past the name, an entry means what an allow rule with the same limit means.
+        let rule = Rule { action: .Allow, text: if limit is .Some(text) { "${call.tool}(${text})" } else { call.tool.clone() }, source: .Here }
+        if rule_matches(place(judge), rule, call) {
+            return true
+        }
+    }
+    false
+}
+
+/// Never kept from running: they change nothing, and are how work is finished or handed back.
+/// The same goes for scripts, whose calls are looked at one by one.
+const FREE: [str; 13] = ["runScript", "teamTasks", "messageTeam", "askUserQuestion", "enterPlanMode", "exitPlanMode", "activateSkill", "updateTodos", "listTasks", "getTaskStatus", "readTaskOutput", "waitForTasks", "cancelTask"]
+
+/// Why a call may not run, or `.None`. It has to fit one entry of every list.
+pub fn Judge.outside_bounds(judge: Judge, bounds: Vec<Vec<gambit.tools.Active>>, call: gambit.tools.CallFacts) -> Option<str> needs { std.sys.Fs } {
+    for limits in bounds {
+        let why = judge.outside_limits(limits, call)
+        if why.is_some() {
+            return why
+        }
+    }
+    .None
+}
+
+fn Judge.outside_limits(judge: Judge, limits: Vec<gambit.tools.Active>, call: gambit.tools.CallFacts) -> Option<str> needs { std.sys.Fs } {
+    if limits.is_empty() || one_of(call.tool, FREE) {
+        return .None
+    }
+    let names: Vec<str> = []
+    let entries: Vec<str> = []
+    for limit in limits {
+        if judge.is_listed(limit.allowed, call) {
+            return .None
+        }
+        names.push(limit.source.clone())
+        for entry in limit.allowed {
+            if !one_of(entry, entries) {
+                entries.push(entry.clone())
+            }
+        }
+    }
+    .Some("${call.tool} is not permitted here: ${std.text.join(names, ", ")} limits this turn to ${std.text.join(entries, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining.")
+}

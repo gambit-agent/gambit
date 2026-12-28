@@ -1,0 +1,789 @@
+/// What the terminal UI knows, and how messages from the worker change it.
+///
+/// Nothing here or in `keys.blood` touches the disk, the network or the terminal. What the UI
+/// wants done goes into `AppState.jobs`, which the host loop hands to the worker.
+namespace gambit.tui
+
+@derive(std.Eq, std.Show, Copy)
+pub enum BlockKind {
+    User,
+    Assistant,
+    Reasoning,
+    Tool,
+    Notice,
+    Failure,
+    /// Background work that ended.
+    Report,
+    /// What Gambit answered to a command, as Markdown, under the chart if there is one.
+    Page,
+}
+
+/// One block in the conversation view.
+@derive(std.Eq, std.Show)
+pub struct Block {
+    pub kind: BlockKind,
+    /// Body; streaming blocks grow as deltas arrive.
+    pub text: str = "",
+    /// The tool call this block is, for `.Tool`.
+    pub call: Option<Call> = .None,
+    /// Files attached to a message of the user.
+    pub files: Vec<str> = [],
+    /// Images of the message, ready to be drawn.
+    pub images: Vec<Shown> = [],
+    /// When an answer ended, shown below it.
+    pub time: str = "",
+    /// True while deltas still append to this block.
+    pub streaming: bool = false,
+    /// The user folded or opened it, against what is usual for its kind.
+    pub flipped: bool = false,
+    /// The user opened the calls that are folded into one line with this one as the first.
+    pub group_open: bool = false,
+    /// What fills the model's window, for `.Page`.
+    pub chart: Option<gambit.launch.Breakdown> = .None,
+}
+
+/// Work for the agent worker.
+@derive(std.Eq, std.Show)
+pub enum Job {
+    Run { prompt: str },
+    /// The same with images.
+    RunWith { prompt: str, pictures: Vec<gambit.providers.Picture> },
+    /// Go on with what arrived on the board.
+    Continue,
+    /// Run a prompt with the instructions of a skill.
+    RunSkill { name: str, task: str },
+    RunTeam { goal: str },
+    RunSwarm { issue: str },
+    /// `/workflow`.
+    RunWorkflow { argument: str },
+    /// Run a command file, such as `/git/commit`.
+    Custom { name: str, argument: str },
+    /// What the user wrote after `/review`.
+    Review { argument: str },
+    /// What the user wrote after `/goal`.
+    Goal { argument: str },
+    /// What the user wrote after `/loop`.
+    Loop { argument: str },
+    /// Run the loop whose time has come.
+    RunLoop,
+    /// Run a command of the user.
+    Shell { command: str },
+    /// Save a note as a memory.
+    Remember { note: str },
+    ListMemories,
+    Forget { name: str },
+    /// Use a model from now on, and remember it.
+    SetModel { id: str, effort: Option<str>, host: Option<str> },
+    SetTheme { id: str },
+    SetSidebar { on: bool },
+    ListSessions,
+    OpenSession { id: str },
+    NewSession,
+    ListRoles,
+    ListHooks,
+    ListServers,
+    /// Summarize older messages.
+    Compact { focus: str },
+    /// Go back to before the last message, with the files changed since.
+    Rewind,
+    /// Undo that.
+    Redo,
+    /// Copy the conversation into a new one.
+    Fork,
+}
+
+/// Work that must not wait for a running turn.
+@derive(std.Eq, std.Show)
+pub enum Chore {
+    /// Put text on the clipboard.
+    Copy { text: str },
+    /// Put what is on the clipboard into the message.
+    ReadClipboard,
+    /// A file that was dropped on the terminal: attach or mention it, or paste the text.
+    TakePath { path: str, text: str },
+    /// Keep what was sent for later sessions.
+    KeepInput { text: str },
+    /// Read what an agent said and did in an earlier run of Gambit.
+    ReadAgent { session: str, id: str },
+    /// Ask the connected providers for their models. With `codex` also with the login of that program.
+    ListModels { codex: bool },
+    /// Ask OpenRouter which hosts have one of its models.
+    ListHosts { model: str },
+    ListProviders,
+    /// Tell what a conversation has cost, or set its limit. `titles` are those of its tasks.
+    Cost { session: str, argument: str, titles: Vec<(str, str)> },
+    /// Tell which permission rules apply, or change them.
+    Rules { argument: str },
+    /// Read what a conversation has changed, or everything that is not committed.
+    ReadChanges { session: str, all: bool },
+    /// The same, only counted, for the sidebar.
+    CountChanges { session: str },
+    /// Show which conversation was forked from which.
+    ShowTree,
+    /// Tell what fills the window of the model.
+    Context { session: str, model: str, window: u64, mode: gambit.permissions.Mode },
+    /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
+    Connect { provider: str, typed: str, trusting: bool },
+    /// Sign in on a web page.
+    SignIn { provider: str },
+    /// The user does not want to sign in any more.
+    StopSignIn,
+    Disconnect { provider: str },
+}
+
+/// The user's answer to what was asked.
+@derive(std.Eq, std.Show)
+pub enum Reply {
+    Allow,
+    /// Allow, and add the suggested rule.
+    Always,
+    /// Also when a question was closed without an answer.
+    Deny,
+    Answers { answers: Vec<gambit.tools.Answer> },
+}
+
+/// One entry of a picker.
+@derive(std.Eq, std.Show)
+pub struct Choice {
+    pub id: str,
+    pub label: str,
+    /// Second line, below the label.
+    pub detail: str = "",
+}
+
+/// A tool call waiting for the user.
+@derive(std.Eq, std.Show)
+pub struct Question {
+    /// The agent that asks. Empty for the conversation itself.
+    pub who: str = "",
+    pub subject: str,
+    /// Rule that "always" would add, when one is safe to offer.
+    pub always: Option<str> = .None,
+    /// Rule that asked.
+    pub because: Option<str> = .None,
+    /// What a file change would do, as a unified diff.
+    pub change: Option<str> = .None,
+}
+
+/// News from the agent worker.
+@derive(std.Eq, std.Show)
+pub enum Msg {
+    TextDelta { text: str },
+    ReasoningDelta { text: str },
+    ToolStart { call: Call },
+    ToolEnd { output: str, status: gambit.agent.ToolStatus },
+    /// `context` is 0 when the model was not asked.
+    TurnDone { context: u64, cost: f64, error: Option<str>, interrupted: bool },
+    Ask { question: Question },
+    /// Questions of the model, or of the agent `who`.
+    AskAll { who: str, questions: Vec<gambit.tools.Question> },
+    ReviewPlan { plan: str },
+    /// A loop sent this prompt.
+    LoopRun { label: str, prompt: str },
+    /// Plan mode began or ended.
+    ModeSet { mode: gambit.permissions.Mode },
+    Click { hit: Hit },
+    /// Something the user should know, but that stops nothing.
+    Warn { text: str },
+    /// What a provider offers, in place of what was known before.
+    Models { provider: gambit.providers.Provider, models: Vec<gambit.providers.ModelInfo> },
+    NoModels { reason: str },
+    /// All providers have been asked.
+    ModelsDone,
+    /// Hosts for a model of OpenRouter, or nothing when they could not be had.
+    Hosts { model: str, hosts: Option<Vec<gambit.providers.Host>> },
+    Providers { rows: Vec<ProviderRow> },
+    Connected { name: str },
+    Disconnected { name: str },
+    ConnectFailed { reason: str },
+    /// Where to sign in, and with what code.
+    SignInCode { page: str, code: str },
+    Sessions { items: Vec<Choice> },
+    /// Another conversation is open now.
+    Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str, used: gambit.providers.Usage },
+    /// What the conversation is to reach now, or nothing.
+    GoalSet { goal: str },
+    Branch { name: str },
+    /// Something an agent did.
+    Agent { id: str, event: gambit.agent.Event },
+    /// What an agent said and did in an earlier run of Gambit.
+    AgentRead { id: str, blocks: Vec<Block> },
+    /// The model reads something that arrived during the turn.
+    Heard { letter: gambit.agent.Letter },
+    Spent { usage: gambit.providers.Usage, context: u64 },
+    /// Older messages are being summarized.
+    Compacting,
+    /// Tokens that the system prompt and the tools take in every request.
+    Overhead { tokens: u64 },
+    /// An image for the message being written.
+    Attach { picture: gambit.providers.Picture, small: Option<gambit.pictures.Preview> },
+    /// Text for it, from the clipboard or for a file.
+    Insert { text: str },
+    /// Text the terminal has to put on the clipboard.
+    HandOver { text: str },
+    /// Command files, and the agents that a message can name.
+    Known { commands: Vec<SlashCommand>, agents: Vec<(str, str)> },
+    /// What was sent in earlier sessions, oldest first.
+    Earlier { inputs: Vec<str> },
+    /// Files of the workspace, to suggest for mentions.
+    Files { files: Vec<str> },
+    /// Files attached to the prompt just sent.
+    Attached { files: Vec<str> },
+    Note { text: str },
+    /// Changed files for the viewer. `.None` outside a repository.
+    ChangesRead { all: bool, files: Option<Vec<ChangedFile>> },
+    ChangesCounted { session: str, changes: Vec<Changed> },
+    /// An answer to a command, as Markdown.
+    Page { text: str, chart: Option<gambit.launch.Breakdown> },
+    Fault { text: str },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PickerKind {
+    Model,
+    /// How hard the chosen model should think, and where it runs.
+    Options,
+    Session,
+    Theme,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Loading {
+    Running,
+    Done,
+    Failed,
+}
+
+/// What a session starts with.
+pub struct Setup {
+    pub model: str,
+    pub effort: Option<str> = .None,
+    pub host: Option<str> = .None,
+    pub mode: gambit.permissions.Mode = .AutoAccept,
+    pub theme: u64 = 0,
+    pub show_thinking: bool = false,
+    pub sidebar: bool = true,
+    pub session: str = "",
+    pub goal: str = "",
+    /// Folder shown in the header.
+    pub place: str = "",
+    /// The agent it runs as, or empty.
+    pub runs_as: str = "",
+    pub piece: ChessPiece = .Pawn,
+}
+
+/// Everything `draw` needs. Owned by `tui.run`.
+pub struct AppState {
+    pub blocks: Vec<Block> = [],
+    pub input: tui.TextInputState,
+    pub model: str,
+    pub effort: Option<str>,
+    /// The only host OpenRouter may use for the model.
+    pub host: Option<str>,
+    pub mode: gambit.permissions.Mode,
+    pub theme: u64,
+    pub show_thinking: bool,
+    pub session: str,
+    /// What the conversation is to reach.
+    pub goal: str,
+    pub place: str,
+    pub runs_as: str = "",
+    pub branch: str = "",
+    /// Tokens that the system prompt and the tools take in every request.
+    pub overhead: u64 = 0,
+    /// Tokens in the model's window.
+    pub context: u64 = 0,
+    pub cost: f64 = 0.0,
+    /// Date and time for the header, and the time alone.
+    pub clock: str = "",
+    pub time: str = "",
+    /// Monotonic nanoseconds at the last draw.
+    pub now: u64 = 0,
+
+    pub busy: bool = false,
+    pub busy_since: u64 = 0,
+    /// The user asked to stop, and the worker has not finished yet.
+    pub stopping: bool = false,
+    /// Older messages are being summarized.
+    pub compacting: bool = false,
+    /// Work not yet handed to the worker, oldest first.
+    pub jobs: Vec<Job> = [],
+    pub question: Option<Question> = .None,
+    pub form: Option<Form> = .None,
+    pub form_input: tui.TextInputState,
+    /// Rows of the form or the plan in view, as last drawn.
+    pub form_rows: u64 = 0,
+    pub plan: Option<PlanReview> = .None,
+    /// The user chose another mode, which the worker does not know yet.
+    pub mode_changed: bool = false,
+    /// Answer to what was asked, for the host loop to pass on.
+    pub reply: Option<Reply> = .None,
+    /// When Ctrl+C was last pressed; a second press soon after quits.
+    pub ctrl_c_at: Option<u64> = .None,
+    /// The same for Esc, which twice undoes the last message.
+    pub esc_at: Option<u64> = .None,
+
+    /// Top visible line of the transcript.
+    pub scroll: u32 = 0,
+    /// Follow the tail while new content arrives.
+    pub follow: bool = true,
+    /// Measured by the last draw; used for scrolling.
+    pub total_lines: u64 = 0,
+    pub viewport: u64 = 24,
+    /// Where the conversation is on the screen: its first row, and its columns without the scrollbar.
+    pub body_top: u64 = 0,
+    pub body_cols: u64 = 0,
+    /// Text marked with the mouse, and what the pressed button moves.
+    pub selection: Option<Selection> = .None,
+    pub drag: Option<Drag> = .None,
+    pub copied_at: Option<u64> = .None,
+    /// For the clipboard, by way of the terminal.
+    pub handed_over: Option<str> = .None,
+    /// Not yet handed on, like `jobs`.
+    pub chores: Vec<Chore> = [],
+    /// Show every call with its output.
+    pub open_all: bool = false,
+    pub laid: Vec<Laid> = [],
+
+    /// Selected row of the slash-command menu.
+    pub menu_index: u64 = 0,
+    pub files: Vec<str> = [],
+    /// Command files, and agents with what they are for.
+    pub commands: Vec<SlashCommand> = [],
+    pub agents: Vec<(str, str)> = [],
+    /// The mention being typed, and the files that fit it.
+    pub mention: Option<gambit.mentions.Typing> = .None,
+    pub mention_items: Vec<str> = [],
+    /// Start of a mention whose suggestions the user closed.
+    pub mention_closed: Option<u64> = .None,
+    /// Prompts sent in this session and earlier ones, oldest first.
+    pub input_history: Vec<str> = [],
+    /// Row of `input_history` in the composer, or `.None` for the draft.
+    pub history_pos: Option<u64> = .None,
+    pub history_draft: str = "",
+    /// Not yet handed on, to be kept for later sessions.
+    pub typed: Vec<str> = [],
+    pub search: Option<Search> = .None,
+    /// A message set aside.
+    pub stashed: str = "",
+    /// Long pasted texts, which the composer shows as labels.
+    pub pastes: Vec<Pasted> = [],
+    pub paste_count: u64 = 0,
+    /// Images for the message, with their labels.
+    pub images: Vec<Attached> = [],
+    pub image_count: u64 = 0,
+    /// Looking at images and long pastes in full.
+    pub peek: Option<Peek> = .None,
+    /// The message that the last answer offered for the next step.
+    pub offer: str = "",
+
+    /// Agents and commands of this conversation, as they are now.
+    pub tasks: Vec<gambit.agent.Task> = [],
+    /// What agents have said and done.
+    pub views: Vec<View> = [],
+    /// The agent whose conversation is shown, and the main one meanwhile.
+    pub zoom: Option<str> = .None,
+    pub parked: Vec<Block> = [],
+    /// Messages for a running turn that the model has not read yet.
+    pub waiting: Vec<str> = [],
+    /// The user wants the last of them back to change it.
+    pub wants_back: bool = false,
+    /// Not yet handed on: the agent, or nothing for the conversation, and the text.
+    pub letters: Vec<(str, str)> = [],
+    pub has_mail: bool = false,
+    /// The time of a loop has come.
+    pub has_due: bool = false,
+    /// The user stopped the last turn and has the floor.
+    pub interrupted: bool = false,
+    /// Work to stop, not yet handed on.
+    pub stops: Vec<str> = [],
+    /// The user stopped the last turn, so results alone do not start another.
+    pub paused: bool = false,
+    pub drawer: Option<Drawer> = .None,
+    pub sidebar: bool = true,
+    pub todos: Vec<gambit.tools.Todo> = [],
+    pub changes: Vec<Changed> = [],
+    /// They are being counted, and something has changed since that began.
+    pub counting_changes: bool = false,
+    pub changes_stale: bool = false,
+    pub viewer: Option<Viewer> = .None,
+    /// The team at work.
+    pub team: Option<gambit.teams.Team> = .None,
+    /// Tokens the conversation itself has used.
+    pub used: gambit.providers.Usage = gambit.providers.Usage {},
+
+    pub models: Vec<gambit.providers.ModelInfo> = [],
+    pub picker: Option<PickerKind> = .None,
+    pub picker_loading: bool = false,
+    /// Why the entries could not be loaded.
+    pub picker_error: str = "",
+    pub picker_query: tui.TextInputState,
+    pub picker_items: Vec<Choice> = [],
+    pub picker_index: u64 = 0,
+    /// Model waiting for its options, and the hosts it can run on.
+    pub pending_model: str = "",
+    pub hosts: Vec<gambit.providers.Host> = [],
+    pub hosts_state: Loading = .Done,
+    /// The chosen host, counted from 1. 0 leaves it to OpenRouter.
+    pub host_index: u64 = 0,
+    pub connect: Option<Connect> = .None,
+    pub connect_input: tui.TextInputState,
+    /// Theme to go back to when the picker is closed without choosing.
+    pub theme_before: u64 = 0,
+
+    pub piece: ChessPiece,
+    pub scene: Option<Scene> = .None,
+    pub scene_seconds: f32 = 6.0,
+    /// Whether the terminal is in front. Nobody watches a picture behind other windows.
+    pub focused: bool = true,
+}
+
+/// Whether something waits for the user's answer.
+pub fn is_asked(s: AppState) -> bool { s.question.is_some() || s.form.is_some() || s.plan.is_some() }
+
+pub fn new_state(move setup: Setup) -> AppState {
+    AppState {
+        input: tui.TextInputState.multiline(),
+        picker_query: tui.TextInputState.single_line(),
+        form_input: tui.TextInputState.multiline(),
+        connect_input: tui.TextInputState.single_line(),
+        model: setup.model.clone(),
+        effort: setup.effort.clone(),
+        host: setup.host.clone(),
+        mode: setup.mode,
+        theme: setup.theme,
+        show_thinking: setup.show_thinking,
+        sidebar: setup.sidebar,
+        session: setup.session.clone(),
+        goal: setup.goal.clone(),
+        place: setup.place.clone(),
+        runs_as: setup.runs_as.clone(),
+        piece: setup.piece,
+    }
+}
+
+pub fn notice(mut s: AppState, text: str) { change(mut s, "", { mut blocks => blocks.push(Block { kind: .Notice, text: text.clone() }) }) }
+
+pub fn fault(mut s: AppState, text: str) { change(mut s, "", { mut blocks => blocks.push(Block { kind: .Failure, text: text.clone() }) }) }
+
+/// Ends the block that deltas were appended to.
+fn settle(mut blocks: Vec<Block>) {
+    if !blocks.is_empty() {
+        blocks[blocks.len() - 1].streaming = false
+    }
+}
+
+/// Appends to the last block when it is still open and of this kind, or starts one.
+fn stream(mut blocks: Vec<Block>, kind: BlockKind, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let open = !blocks.is_empty() && blocks[blocks.len() - 1].streaming && blocks[blocks.len() - 1].kind == kind
+    if !open {
+        settle(mut blocks)
+        blocks.push(Block { kind, streaming: true })
+    }
+    blocks[blocks.len() - 1].text.push(text)
+}
+
+fn start_call(mut blocks: Vec<Block>, call: Call) {
+    settle(mut blocks)
+    if call.preamble is .Some(reason) && !blocks.is_empty() {
+        // The reason is shown with the call instead of as a reply of its own.
+        let last = blocks.len() - 1
+        if blocks[last].kind == BlockKind.Assistant && blocks[last].text.trim() == reason {
+            blocks.truncate(last)
+        }
+    }
+    blocks.push(Block { kind: .Tool, call: .Some(call.clone()) })
+}
+
+/// Ends the call that runs, and answers with it.
+fn end_call(mut blocks: Vec<Block>, output: str, status: gambit.agent.ToolStatus) -> Option<Call> {
+    // Usually the last one. Calls of a script come after it and end before it.
+    for back in 1..=blocks.len() {
+        let at = blocks.len() - back
+        if blocks[at].call is .Some(call) && call.status.is_none() {
+            let ended = Call { output: output.clone(), status: .Some(status), ..call.clone() }
+            blocks[at].call = .Some(ended.clone())
+            return .Some(ended)
+        }
+    }
+    .None
+}
+
+/// The answer shows when it ended, unless thinking came before it.
+fn stamp_answer(mut s: AppState) {
+    let time = s.time.clone()
+    change(mut s, "", { mut blocks =>
+        let count = blocks.len()
+        if count == 0 || blocks[count - 1].kind != BlockKind.Assistant {
+            return
+        }
+        if count == 1 || blocks[count - 2].kind != BlockKind.Reasoning {
+            blocks[count - 1].time = time.clone()
+        }
+    })
+}
+
+/// What the last answer offers as the next step, unless the user has said something since.
+fn last_offer(blocks: Vec<Block>) -> str {
+    for i in 0..blocks.len() {
+        let block = blocks[blocks.len() - 1 - i]
+        if block.kind == BlockKind.User {
+            return ""
+        }
+        if block.kind == BlockKind.Assistant {
+            return gambit.prompt.offered_message(block.text)
+        }
+    }
+    ""
+}
+
+/// The next step while it can be taken with one key. Agents may still change what comes next, while
+/// a server or a loop just goes on.
+pub fn open_offer(s: AppState) -> str {
+    let working = s.team.is_some() || s.tasks.any { task =>
+        !task.status.is_over() && task.kind.has_agents()
+    }
+    if s.busy || working || s.zoom.is_some() || !s.input.is_empty() { "" } else { s.offer.clone() }
+}
+
+/// Applies one message from the worker.
+pub fn apply_msg(mut s: AppState, move msg: Msg) {
+    match msg {
+        .TextDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Assistant, text) }),
+        .ReasoningDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Reasoning, text) }),
+        .ToolStart(call) => change(mut s, "", { mut blocks => start_call(mut blocks, call) }),
+        .ToolEnd { output, status } => finish_call(mut s, "", output, status),
+        .Agent { id, event } => apply_agent_event(mut s, id, event),
+        .AgentRead { id, blocks } => change(mut s, id, { mut kept =>
+            // It may have gone on meanwhile.
+            let newer = std.mem.replace(mut kept, blocks.clone())
+            kept.append_move(newer)
+        }),
+        .Heard(letter) => hear(mut s, letter),
+        .Spent { usage, context } => {
+            s.used = gambit.providers.usage_add(s.used, usage)
+            s.cost += usage.cost
+            if context > 0 {
+                s.context = std.num.max(context, s.overhead)
+            }
+        }
+        .TurnDone { context, cost, error, interrupted } => {
+            change(mut s, "", { mut blocks => settle(mut blocks) })
+            s.busy = false
+            s.stopping = false
+            s.compacting = false
+            // Commands may have changed the same files.
+            if !s.changes.is_empty() {
+                count_changes(mut s)
+            }
+            // Results wait until the user goes on, unless the turn ended by itself.
+            s.paused = interrupted || error.is_some()
+            s.interrupted = interrupted
+            if context > 0 {
+                s.context = std.num.max(context, s.overhead)
+            }
+            s.cost += cost
+            if interrupted {
+                notice(mut s, "Interrupted. Tell Gambit what to do instead.")
+            } else if error is .Some(message) {
+                fault(mut s, message)
+            } else {
+                stamp_answer(mut s)
+                s.offer = last_offer(s.blocks)
+            }
+        }
+        .Ask(question) => s.question = .Some(question.clone()),
+        .AskAll { who, questions } => show_form(mut s, Form.new(who, questions)),
+        .ReviewPlan(plan) => s.plan = .Some(PlanReview { text: plan.clone() }),
+        .ModeSet(mode) => {
+            s.mode = mode
+            s.mode_changed = false
+        }
+        .LoopRun { label, prompt } => {
+            // Its label stands where an answer has its time.
+            change(mut s, "", { mut blocks => blocks.push(Block { kind: .User, text: prompt.clone(), time: label.clone() }) })
+            s.follow = true
+        }
+        .Click(hit) => apply_click(mut s, hit),
+        .Warn(text) => notice(mut s, "Warning: ${text}"),
+        .Models { provider, models } => {
+            s.models.retain { known => gambit.providers.model_name(known.id).provider != provider }
+            s.models.append_move(models.clone())
+            if s.picker == .Some(PickerKind.Model) {
+                s.picker_loading = false
+                s.picker_error = ""
+                s.picker_items = model_choices(s)
+            }
+        }
+        .ModelsDone => {
+            if s.picker == .Some(PickerKind.Model) {
+                s.picker_loading = false
+            }
+        }
+        .Hosts { model, hosts } => take_hosts(mut s, model, hosts),
+        .Providers(rows) => take_providers(mut s, rows),
+        .Connected(name) => {
+            s.connect = .None
+            notice(mut s, "Connected to ${name}.")
+            s.chores.push(.ListModels(false))
+        }
+        .Disconnected(name) => notice(mut s, "Disconnected ${name}."),
+        .ConnectFailed(reason) => connect_failed(mut s, reason),
+        .SignInCode { page, code } => {
+            if s.connect.clone() is .Some(connect) && connect.page == ConnectPage.SignIn {
+                s.connect = .Some(Connect { address: page.clone(), code: code.clone(), ..connect })
+            }
+        }
+        .NoModels(reason) => {
+            // Only of interest to someone who is choosing one.
+            if s.picker == .Some(PickerKind.Model) && s.models.is_empty() {
+                s.picker_loading = false
+                s.picker_error = "Failed to load models: ${reason}"
+            }
+        }
+        .Sessions(items) => {
+            if s.picker == .Some(PickerKind.Session) {
+                s.picker_loading = false
+                s.picker_items = items.clone()
+            }
+        }
+        .GoalSet(goal) => s.goal = goal.clone(),
+        .Opened { id, blocks, tokens, goal, used } => {
+            s.session = id.clone()
+            s.goal = goal.clone()
+            s.offer = ""
+            s.zoom = .None
+            s.views = []
+            s.waiting = []
+            s.changes = []
+            s.counting_changes = false
+            count_changes(mut s)
+            s.used = used
+            s.blocks = blocks.clone()
+            s.todos = todos_of(blocks)
+            s.laid = []
+            s.selection = .None
+            s.context = s.overhead + tokens
+            s.cost = used.cost
+            s.follow = true
+        }
+        .Branch(name) => s.branch = name.clone(),
+        .Compacting => s.compacting = true,
+        .Overhead(tokens) => {
+            // What the conversation takes stays the same.
+            s.context = s.context - std.num.min(s.overhead, s.context) + tokens
+            s.overhead = tokens
+        }
+        .Attach { picture, small } => attach(mut s, picture, small),
+        .Insert(text) => insert_paste(mut s, text),
+        .HandOver(text) => s.handed_over = .Some(text),
+        .Known { commands, agents } => {
+            s.commands = commands.clone()
+            s.agents = agents.clone()
+        }
+        .Earlier(inputs) => {
+            // Something may have been sent already.
+            let own = std.mem.replace(mut s.input_history, inputs.clone())
+            if s.history_pos is .Some(at) {
+                s.history_pos = .Some(at + inputs.len())
+            }
+            s.input_history.append_move(own)
+        }
+        .Files(files) => {
+            s.files = files.clone()
+            s.mention = .None
+        }
+        .Attached(files) => {
+            change(mut s, "", { mut blocks =>
+                for i in 0..blocks.len() {
+                    let at = blocks.len() - 1 - i
+                    if blocks[at].kind == BlockKind.User {
+                        blocks[at].files = files.clone()
+                        break
+                    }
+                }
+            })
+        }
+        .Note(text) => {
+            change(mut s, "", { mut blocks => settle(mut blocks) })
+            s.compacting = false
+            notice(mut s, text)
+        }
+        .ChangesRead { all, files } => take_files(mut s, all, files),
+        .ChangesCounted { session, changes } => take_counted(mut s, session, changes),
+        .Page { text, chart } => {
+            // It may arrive in the middle of an answer.
+            change(mut s, "", { mut blocks => {
+                settle(mut blocks)
+                blocks.push(Block { kind: .Page, text: text.clone(), chart: chart.clone() })
+            } })
+            s.follow = true
+        }
+        .Fault(text) => fault(mut s, text),
+    }
+}
+
+/// A saved conversation as it is shown.
+pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for record in records {
+        let data = record.metadata ?? gambit.session.Metadata {}
+        if data.compactionSummary ?? false {
+            out.push(Block { kind: .Notice, text: "The model goes on from a summary of the messages above." })
+            continue
+        }
+        if record.hidden ?? false {
+            continue
+        }
+        let thinking = (data.reasoningText ?? "").trim().clone()
+        if !thinking.is_empty() {
+            out.push(Block { kind: .Reasoning, text: thinking })
+        }
+        if record.role == "tool" {
+            let status: gambit.agent.ToolStatus = match data.toolStatus ?? "completed" {
+                "failed" => .Failed,
+                "cancelled" => .Cancelled,
+                _ => .Completed,
+            }
+            // Shown with the call instead.
+            if data.toolPreamble is .Some(reason) && !out.is_empty() {
+                let last = out.len() - 1
+                if out[last].kind == BlockKind.Assistant && out[last].text.trim() == reason {
+                    out.truncate(last)
+                }
+            }
+            out.push(Block { kind: .Tool, call: .Some(Call {
+                name: (data.toolName ?? "tool").clone(),
+                arguments: gambit.session.arguments_text(data),
+                preamble: data.toolPreamble.clone(),
+                output: gambit.session.replayed_result(data),
+                status: .Some(status),
+            }) })
+            continue
+        }
+        let text = gambit.session.spoken_text(record)
+        if text.trim().is_empty() {
+            continue
+        }
+        if record.role == "user" {
+            let sent = gambit.mentions.split_attached(text)
+            let images: Vec<Shown> = gambit.session.pictures_of(data).map { picture => shown_of(picture, gambit.pictures.preview(picture)) }
+            out.push(Block { kind: .User, text: sent.content, files: sent.files, images })
+            continue
+        }
+        if data.runtimeNotice ?? false {
+            let ok = !text.starts_with("Background ") || !text.lines()[0].contains(" failed: ")
+            out.push(Block { kind: .Report, text, time: if ok { "" } else { "failed" } })
+            continue
+        }
+        let kind: BlockKind = match record.role {
+            "assistant" => .Assistant,
+            _ => .Notice,
+        }
+        out.push(Block { kind, text })
+    }
+    out
+}

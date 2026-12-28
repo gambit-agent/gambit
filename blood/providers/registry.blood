@@ -1,0 +1,155 @@
+/// The providers Gambit knows, and which one a model id belongs to.
+namespace gambit.providers
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Provider {
+    OpenRouter,
+    OpenAI,
+    ChatGPT,
+    Anthropic,
+    LMStudio,
+    ZAI,
+    /// ChatGPT with the login of OpenAI's own `codex` program.
+    Codex,
+}
+
+/// How someone connects to a provider.
+@derive(std.Eq, std.Show, Copy)
+pub enum Entrance {
+    Key,
+    /// Signing in on a web page.
+    SignIn,
+    /// A server of the user's own, found by its address.
+    Address,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Definition {
+    pub provider: Provider,
+    pub id: str,
+    pub name: str,
+    pub entrance: Entrance,
+    pub base_url: str,
+    /// Variables that hold the key or the address when nothing was connected.
+    pub key_variable: str = "",
+    pub address_variable: str = "",
+    /// Where a key comes from.
+    pub page: str,
+    pub description: str,
+    /// Offered when the provider's own list cannot be had.
+    pub usual_models: Vec<str> = [],
+}
+
+/// What `/connect` offers, in this order.
+pub fn definitions() -> Vec<Definition> {
+    [
+        Definition {
+            provider: .OpenRouter, id: "openrouter", name: "OpenRouter", entrance: .Key, base_url: "https://openrouter.ai/api/v1",
+            key_variable: "OPENROUTER_API_KEY", address_variable: "OPENROUTER_BASE_URL",
+            page: "https://openrouter.ai/settings/keys", description: "Connect with an OpenRouter API key.",
+        },
+        Definition {
+            provider: .OpenAI, id: "openai", name: "OpenAI", entrance: .Key, base_url: "https://api.openai.com/v1",
+            key_variable: "OPENAI_API_KEY", page: "https://platform.openai.com/api-keys", description: "Connect with an OpenAI API key.",
+            usual_models: ["gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4-mini"],
+        },
+        Definition {
+            provider: .ChatGPT, id: "chatgpt", name: "ChatGPT Plus/Pro", entrance: .SignIn, base_url: CHATGPT_URL,
+            page: "https://chatgpt.com", description: "Reuse a ChatGPT Plus or Pro subscription with OpenAI OAuth.",
+            usual_models: ["gpt-5.6", "gpt-5.5", "gpt-5.4"],
+        },
+        Definition {
+            provider: .Anthropic, id: "anthropic", name: "Anthropic", entrance: .Key, base_url: "https://api.anthropic.com/v1",
+            key_variable: "ANTHROPIC_API_KEY", page: "https://console.anthropic.com/settings/keys", description: "Connect with an Anthropic API key.",
+            usual_models: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"],
+        },
+        Definition {
+            provider: .LMStudio, id: "lmstudio", name: "LM Studio", entrance: .Address, base_url: "http://localhost:1234/v1",
+            address_variable: "LMSTUDIO_BASE_URL", page: "https://lmstudio.ai/docs/local-server",
+            description: "Connect to a local LM Studio server (no API key required).",
+        },
+        Definition {
+            provider: .ZAI, id: "zai", name: "Z.AI Coding Plan", entrance: .Key, base_url: "https://api.z.ai/api/coding/paas/v4",
+            key_variable: "ZAI_API_KEY", page: "https://z.ai/manage-apikey/apikey-list", description: "Connect with a Z.AI Coding Plan API key.",
+            usual_models: ["glm-4.6", "glm-4.5", "glm-4.5-air"],
+        },
+    ]
+}
+
+const CHATGPT_URL: str = "https://chatgpt.com/backend-api/codex"
+
+/// Variables of the environment that say something about providers.
+pub const VARIABLES: [str; 7] = [
+    "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY", "LMSTUDIO_BASE_URL", "GAMBIT_LMSTUDIO_CONTEXT_LENGTH",
+]
+
+pub fn definition(provider: Provider) -> Definition {
+    for known in definitions() {
+        if known.provider == provider {
+            return known.clone()
+        }
+    }
+    Definition { provider, id: "codex", name: "Codex", entrance: .SignIn, base_url: CHATGPT_URL, page: "https://chatgpt.com", description: "The login of the codex program." }
+}
+
+/// The provider someone means by `id`.
+pub fn find_definition(id: str) -> Option<Definition> {
+    let wanted = id.trim().lower()
+    for known in definitions() {
+        if known.id == wanted {
+            return .Some(known.clone())
+        }
+    }
+    .None
+}
+
+/// A model id taken apart.
+@derive(std.Eq, std.Show)
+pub struct ModelName {
+    pub provider: Provider,
+    /// As the provider calls it.
+    pub name: str,
+}
+
+/// Whose model `id` is. Ids without a provider in front, such as `openai/gpt-5.6`, are OpenRouter's.
+pub fn model_name(id: str) -> ModelName {
+    for prefix in ["codex/", "openai-codex/"] {
+        if id.starts_with(prefix) {
+            return ModelName { provider: .Codex, name: id[prefix.len()..].clone() }
+        }
+    }
+    for known in definitions() {
+        let start = "${known.id}:"
+        if known.provider != Provider.OpenRouter && id.starts_with(start) && id.len() > start.len() {
+            return ModelName { provider: known.provider, name: id[start.len()..].clone() }
+        }
+    }
+    ModelName { provider: .OpenRouter, name: id.clone() }
+}
+
+pub fn ModelName.id(model: ModelName) -> str {
+    match model.provider {
+        .OpenRouter => model.name.clone(),
+        .Codex => "codex/${model.name}",
+        _ => "${definition(model.provider).id}:${model.name}",
+    }
+}
+
+/// What OpenRouter calls the same model. `.None` for models nobody else has.
+pub fn ModelName.routed_id(model: ModelName) -> Option<str> {
+    match model.provider {
+        .OpenRouter => .Some(model.name.clone()),
+        .Anthropic => .Some("anthropic/${model.name}"),
+        .OpenAI | .ChatGPT | .Codex => .Some("openai/${model.name}"),
+        .ZAI => .Some("z-ai/${model.name}"),
+        .LMStudio => .None,
+    }
+}
+
+/// Whether requests cost nothing by themselves: a subscription, or a model at home.
+pub fn Provider.is_included(provider: Provider) -> bool {
+    match provider {
+        .ChatGPT | .Codex | .ZAI | .LMStudio => true,
+        .OpenRouter | .OpenAI | .Anthropic => false,
+    }
+}

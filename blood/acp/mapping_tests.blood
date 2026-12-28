@@ -1,0 +1,78 @@
+namespace gambit.acp
+
+/// The smallest picture there is: one pixel, as GIF.
+const PIXEL: str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+priv fn call_of(tool: str, arguments: str) -> gambit.providers.ToolCall {
+    gambit.providers.ToolCall { id: "c1", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: arguments.clone() } }
+}
+
+test "a prompt is read with its files and pictures" {
+    let blocks = std.json.decode<Vec<PromptBlock>>("[{\"type\":\"text\",\"text\":\"look \"},{\"type\":\"resource_link\",\"name\":\"a.ts\",\"uri\":\"file:///a.ts\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///b\",\"text\":\"by @someone\"}},{\"type\":\"image\",\"data\":\"${PIXEL}\",\"mimeType\":\"image/gif\",\"uri\":\"file:///x/dot.gif\"}]")?
+    let input = read_prompt(blocks)?
+    assert input.text == "look \n\n[a.ts](file:///a.ts)\n\nResource file:///b:\nby @someone"
+    // A name in a file is not one the user typed.
+    assert input.typed == "look " && input.pictures.len() == 1 && input.pictures[0].name == "dot.gif"
+}
+
+test "what cannot be read is refused by name" {
+    for (block, wanted) in [
+        ("{\"type\":\"audio\",\"data\":\"x\"}", "ACP audio prompt content is not supported."),
+        ("{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///z.bin\"}}", "Binary embedded resources are not supported: file:///z.bin"),
+        ("{\"type\":\"image\",\"data\":\"%%\"}", "The image is empty."),
+    ] {
+        let blocks = std.json.decode<Vec<PromptBlock>>("[${block}]")?
+        let said = ""
+        let _ = read_prompt(blocks) catch { BadInput { message } => {
+            said = message.clone()
+            Input {}
+        } }
+        assert said == wanted
+    }
+}
+
+test "an editor sees what a call changes" {
+    let edit = begun("/w", call_of("edit", "{\"path\":\"src/a.ts\",\"oldString\":\"1\",\"newString\":\"2\"}"), "explorer")
+    assert edit.title == "explorer: edit: src/a.ts" && edit.kind == "edit" && edit.locations.len() == 1
+    assert edit.content[0].type == "diff" && edit.content[0].path == .Some(edit.locations[0].path.clone())
+    assert edit.content[0].oldText == .Some("1") && edit.content[0].newText == .Some("2")
+    let fresh = begun("/w", call_of("write", "{\"path\":\"b\",\"content\":\"hi\"}"), "")
+    assert fresh.title == "write: b" && fresh.content[0].oldText.is_none() && fresh.content[0].newText == .Some("hi")
+    // Arguments that are not JSON must not stop the turn.
+    let broken = begun("/w", call_of("bash", "{oops"), "")
+    assert broken.kind == "execute" && broken.content.is_empty() && broken.title == "bash"
+}
+
+test "todos become the editor's plan" {
+    let plan = plan_of(call_of("updateTodos", "{\"todos\":[{\"content\":\"a\",\"status\":\"completed\"},{\"content\":\"b\",\"status\":\"in_progress\"}]}")) ?? PlanUpdate { entries: [] }
+    assert plan.entries.len() == 2 && plan.entries[0].status == "completed" && plan.entries[1].status == "in_progress"
+    assert plan_of(call_of("read", "{\"path\":\"a\"}")).is_none()
+}
+
+test "long output is cut between letters" {
+    let text = "ä".repeat(MAX_OUTPUT)
+    let cut = clip(text)
+    assert cut.ends_with("ä\n[truncated]") && cut.len() <= MAX_OUTPUT + 12 && clip("short") == "short"
+}
+
+test "the settings always hold the chosen model" {
+    let known: Vec<gambit.providers.ModelInfo> = [gambit.providers.ModelInfo { id: "a/one", name: "One" }]
+    let none = options_of(Setup { models: known.clone() })
+    assert none[0].currentValue == NO_MODEL && none[0].options.len() == 2
+    let other = options_of(Setup { model: "b/two", models: known.clone(), mode: .Plan, effort: .Some("high") })
+    assert other[0].options[0].value == "b/two" && other[1].currentValue == "Plan" && other[2].currentValue == "high"
+    assert options_of(Setup { model: "a/one", models: known })[0].options.len() == 1
+    // Every value of a selector is one it offers.
+    for option in other {
+        assert option.options.any { choice => choice.value == option.currentValue }
+    }
+}
+
+test "commands of the terminal are left out, and files come before Gambit's own" {
+    let all = commands_for([gambit.commands.Command { id: "review", name: "review", scope: "project", description: "Ours", hint: "<what>", body: "" }])
+    assert !all.any { one => one.name == "themes" } && all.filter({ one => one.name == "model" }).len() == 1 && all.any { one => one.name == "context" }
+    let review = all.filter { one => one.name == "review" }
+    assert review.len() == 1 && review[0].description == "Ours" && review[0].input is .Some(input) && input.hint == "<what>"
+    assert help_text(all).contains("- /review <what> — Ours")
+    assert elsewhere("/diff").contains("terminal UI only")
+}

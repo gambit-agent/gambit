@@ -1,0 +1,73 @@
+/// Facts about the machine and the project that the model would otherwise have to look up.
+namespace gambit.prompt
+
+const GIT_LIMIT_NS: u64 = 3_000_000_000
+const MAX_STATUS_LINES: u64 = 20
+
+/// Today where the user is.
+fn local_day() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    std.time.format_date(std.time.utc(std.time.Timestamp { ns: now.ns + offset * 1_000_000_000 }).date)
+}
+
+/// A question to `git` itself: only the program knows the user's filters, line endings and global
+/// ignore file, which Blood's `git` package does not apply. The folder may not be trusted, so a
+/// monitor it configures is not started, and the user's own git is not disturbed.
+fn git(root: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    for text in ["--no-optional-locks", "-c", "core.fsmonitor=false"] {
+        std.sys.arg(mut cmd, text)
+    }
+    for text in args {
+        std.sys.arg(mut cmd, text)
+    }
+    std.sys.in_dir(mut cmd, root)
+    std.sys.timeout(mut cmd, GIT_LIMIT_NS)
+    cmd
+}
+
+fn answer(output: std.sys.Output) -> Option<str> {
+    if output.status is .Code(0) && !output.timed_out { .Some(output.stdout.trim_end().clone()) } else { .None }
+}
+
+/// `status` is what `git status --short --branch` printed, `log` what `git log --oneline` did.
+fn describe_git(status: Option<str>, log: Option<str>) -> str {
+    let .Some(printed) = status else { return "- Git: not a git repository" }
+    let lines = printed.lines()
+    let head = if lines.is_empty() { "" } else { lines[0].clone() }
+    let changes: Vec<str> = if lines.is_empty() { [] } else { lines.slice(1, lines.len()) }
+    let out: Vec<str> = ["- Git branch: ${if head.starts_with("## ") { head[3..].clone() } else { head }}"]
+    out.push(if changes.is_empty() { "- Git status: clean" } else { "- Git status:" })
+    for i in 0..std.num.min(changes.len(), MAX_STATUS_LINES) {
+        out.push("  ${changes[i]}")
+    }
+    if changes.len() > MAX_STATUS_LINES {
+        out.push("  ... and ${changes.len() - MAX_STATUS_LINES} more")
+    }
+    if log is .Some(commits) && !commits.is_empty() {
+        out.push("- Recent commits:")
+        for line in commits.lines() {
+            out.push("  ${line}")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn platform() -> str {
+    let system = match std.os.target() {
+        .Windows => "Windows",
+        .MacOs => "macOS",
+        .Linux => "Linux",
+        .Wasm => "WebAssembly",
+    }
+    "${system} (${if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" }})"
+}
+
+fn describe_environment(root: str, today: str) -> str needs { std.sys.Process } {
+    let asked: Vec<std.sys.Command> = [git(root, ["status", "--short", "--branch"]), git(root, ["log", "--oneline", "-5"])]
+    let answers = std.sys.run_batch(asked, 2) ?? []
+    let state = if answers.len() == 2 { describe_git(answer(answers[0]), answer(answers[1])) } else { describe_git(.None, .None) }
+    let shell = if std.os.target() is .Windows { "bash (Git Bash; use POSIX syntax and forward slashes)" } else { "bash" }
+    "## Environment\n\n- Working directory: ${root}\n- Platform: ${platform()}\n- Shell used by the bash tool: ${shell}\n- Today's date: ${today}\n${state}\n\nThe git details are a snapshot and do not update while you work."
+}

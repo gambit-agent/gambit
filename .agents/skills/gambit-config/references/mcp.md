@@ -1,74 +1,46 @@
-# MCP Servers
+# MCP servers
 
-## Location
-
-- `$GAMBIT_DATA_HOME/mcp-servers.json`, otherwise `~/.gambit/mcp-servers.json`.
-- No project-level MCP file. For headless runs, `--mcp-config <path>` points the process at another config file for that run.
-- `/mcp` opens a read-only overlay listing configured servers (enabled/disabled and transport). It tells the user to manage servers with the MCP tools.
-
-## Schema
+`~/.gambit/mcp-servers.json`, or the file in `--mcp-config` for a `-p` run. There is none per project.
 
 ```json
 {
   "servers": {
-    "github": {
-      "name": "github",
-      "type": "streamable-http",
-      "url": "https://mcp.example.com/mcp",
-      "auth": {
-        "bearerToken": "...",
-        "apiKey": "...",
-        "headerName": "X-API-Key",
-        "customHeaders": { "X-Team": "dev" }
-      },
-      "enabled": true
-    },
-    "filesystem": {
-      "name": "filesystem",
+    "files": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"],
-      "cwd": "/path/to/dir",
-      "env": { "LOG_LEVEL": "info" },
-      "enabled": true
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"],
+      "cwd": "/data",
+      "env": { "LOG_LEVEL": "info" }
+    },
+    "tracker": {
+      "type": "streamable-http",
+      "url": "https://mcp.example.com/mcp",
+      "auth": { "bearerToken": "..." },
+      "enabled": false
     }
   }
 }
 ```
 
-- Top level: `{ "servers": { "<recordKey>": server } }`. Unknown top-level and per-server fields are preserved (schema uses passthrough).
-- Server object:
-  - `name` (string, required): config name; the record key is what tools and commands look up. Keep `name` equal to the key.
-  - `type` (required): `"stdio"` or `"streamable-http"`.
-  - `enabled` (boolean, default `true`): disabled servers are skipped for discovery and connections.
-  - stdio: `command` (required to connect), `args` (string array), `cwd` (string), `env` (string map, merged over the inherited process environment).
-  - streamable-http: `url` (required to connect), `auth` object:
-    - `bearerToken` -> `Authorization: Bearer <token>`
-    - `apiKey` -> header named `headerName` (default `X-API-Key`)
-    - `customHeaders` -> additional headers (assigned last, so they can override the above)
-- Invalid or unreadable file: Gambit logs a warning and uses `{ "servers": {} }` for that process. Because saving writes the parsed config back, a later add/edit through Gambit can overwrite the unreadable file with only the new server. Validate JSON/schema before finishing, and back up before editing.
-- Saving writes 2-space JSON with no trailing newline.
+| Field | Meaning |
+|---|---|
+| The key, such as `files` | The server's name. A `name` inside is not needed |
+| `type` | `stdio` (a program, the default) or `streamable-http` |
+| `command`, `args`, `cwd`, `env` | For a program. `env` adds to the environment Gambit has |
+| `url` | For a server on the network |
+| `auth` | `bearerToken`; or `apiKey` with `headerName` (`X-API-Key` unless set); `customHeaders` for more |
+| `enabled` | `false` turns it off |
 
-## Managing servers
+An entry that makes no sense is left out. A file that is not valid JSON is reported by `/mcp` and is not overwritten.
 
-Prefer the tools over hand-editing when the session can call them:
+## Changing servers
 
-- `list-mcp-servers` (`includeDisabled` optional) - list configured servers (never prints `auth`/`env` values; reports `hasAuth`).
-- `add-mcp-server` - add or replace a server. Inputs: `name`, `type`, `command`, `args`, `cwd`, `url`, `env`, `headers` (stored as `auth.customHeaders`), `bearerToken`, `apiKey`, `apiKeyHeader` (stored as `auth.headerName`), `enabled`.
-- `remove-mcp-server` - remove a server and close its cached client.
-- `toggle-mcp-server` - enable or disable a server and refresh its cached client.
-- Other meta tools (on demand): `list-mcp-tools`, `call-mcp-tool`, `list-mcp-resources`, `list-mcp-resource-templates`, `read-mcp-resource`, `list-mcp-prompts`, `get-mcp-prompt`.
+Use the tools: `add-mcp-server` (adds or replaces), `remove-mcp-server`, `toggle-mcp-server`, `list-mcp-servers`. A changed entry, also one changed by hand, is used from the next message on. After a failure Gambit leaves a server alone for a minute.
 
-Discovered tools from an enabled server are exposed as `mcp__<server>__<tool>` (characters outside `[A-Za-z0-9_-]` become `_`). Large tool sets may be loaded on demand (`GAMBIT_MAX_DIRECT_MCP_TOKENS`, default 2000).
+`list-mcp-tools`, `list-mcp-resources`, `read-mcp-resource`, `list-mcp-resource-templates`, `list-mcp-prompts` and `get-mcp-prompt` look around in a server. All of these tools are only listed by name: load them with `findTools`, call them with `useTool`.
 
-## Live behavior
+## Tools of servers
 
-- The config file is read when servers are listed or looked up, so new servers are seen by list operations.
-- Connections and discovered tool lists are cached per process. `add-mcp-server`, `remove-mcp-server`, and `toggle-mcp-server` invalidate that cache for the server immediately.
-- Manual edits to a server that is already connected in the running session may not take effect until the cached client is refreshed (toggle it, remove/re-add it, or restart Gambit). Discovery failures have a 60 s cooldown.
-- `/mcp` reflects config on open; reopening the overlay refreshes the list.
+They are called `mcp__<server>__<tool>`, and rules use the same names: `mcp__files` for a whole server, `mcp__files__read_file` for one tool. What a server says about its own tools, such as "only reads", never skips a permission question.
 
-## Permissions and secrets
-
-- MCP tool calls go through the normal permission gate. Rules can address them as `mcp__server__tool` or `mcp__server__*` (see `references/permissions-and-trust.md`). Server-provided annotation hints (readOnlyHint, etc.) are display-only and never bypass permissions.
-- `auth.*` fields and `env` may hold secrets. Never echo them in a reply or command line; report `auth.bearerToken: (set)` or a masked tail. Prefer asking the user to enter credentials or adding via a tool call whose input is not repeated back.
+`auth` and `env` can hold keys. Never show them, and let the user enter them where possible.

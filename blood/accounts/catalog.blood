@@ -1,0 +1,186 @@
+/// The models of the connected providers, remembered for a day in `~/.gambit/cache`.
+///
+/// OpenRouter's list is open to everyone and tells windows and prices of models that come straight
+/// from OpenAI, Anthropic or Z.AI as well.
+namespace gambit.accounts
+
+const LIST_LIFE_MS: u64 = 86_400_000
+/// A list that could not be had is asked for again after this.
+const RETRY_AFTER_MS: u64 = 600_000
+
+@derive(std.Json)
+struct SavedList {
+    /// Milliseconds since 1970.
+    at: u64 = 0,
+    models: Vec<gambit.providers.ModelInfo> = [],
+}
+
+fn Keys.list_file(keys: Keys, provider: gambit.providers.Provider) -> str {
+    gambit.paths.join(gambit.paths.join(keys.data_dir, "cache"), "models-${gambit.providers.definition(provider).id}.json")
+}
+
+fn Keys.saved_list(keys: Keys, provider: gambit.providers.Provider) -> SavedList needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(keys.list_file(provider)) ?? return SavedList {}
+    std.json.decode<SavedList>(text) ?? SavedList {}
+}
+
+fn Keys.save_list(keys: Keys, provider: gambit.providers.Provider, list: SavedList) needs { std.sys.Fs } {
+    if keys.data_dir.is_empty() {
+        return
+    }
+    // Without it the list is only asked for more often.
+    std.sys.Fs.make_dir_all(gambit.paths.join(keys.data_dir, "cache")) ?? return
+    std.sys.Fs.write_atomic(keys.list_file(provider), std.json.encode(list)) ?? ()
+}
+
+fn Keys.drop_models(keys: Keys, provider: gambit.providers.Provider) needs { std.sys.Fs } { std.sys.Fs.remove(keys.list_file(provider)) ?? () }
+
+/// The provider's models, fresh from there.
+pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { gambit.providers.ChatError } {
+    let access = if provider == gambit.providers.Provider.OpenRouter && !keys.is_connected(provider) { access_with(provider, Credential {}) } else { keys.access(provider)? }
+    let models = gambit.providers.list_models(provider, access)?
+    if provider != gambit.providers.Provider.OpenRouter && provider != gambit.providers.Provider.LMStudio {
+        for i in 0..models.len() {
+            if models[i].context_length == 0 {
+                models[i].context_length = keys.usual_window(gambit.providers.model_name(models[i].id))
+            }
+        }
+    }
+    keys.save_list(provider, SavedList { at: wall_ms(), models: models.clone() })
+    models
+}
+
+/// The provider's models as they were not long ago. Empty when nothing is known.
+fn Keys.known_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let saved = keys.saved_list(provider)
+    let now = wall_ms()
+    if saved.at <= now && now - saved.at < LIST_LIFE_MS {
+        return saved.models.clone()
+    }
+    match try keys.fetch_models(provider) {
+        .Ok(models) => models,
+        .Err(_) => {
+            keys.save_list(provider, SavedList { at: now + RETRY_AFTER_MS - LIST_LIFE_MS, models: saved.models.clone() })
+            saved.models.clone()
+        }
+    }
+}
+
+/// How a model is called whatever way it is written: `claude-opus-4-5-20251101` is `claude-opus-4.5`.
+fn plain_name(id: str) -> str {
+    let name = id.lower().replace(".", "-")
+    for ending in ["-latest"] {
+        if name.ends_with(ending) {
+            return name[0..name.len() - ending.len()].clone()
+        }
+    }
+    let parts: Vec<str> = name.split("-").map { part => part.clone() }
+    let last = parts.len() - 1
+    let is_date = parts[last].len() == 8 && parts[last].starts_with("20")
+    let is_split_date = parts.len() > 3 && parts[last].len() == 2 && parts[last - 1].len() == 2 && parts[last - 2].len() == 4 && parts[last - 2].starts_with("20")
+    std.text.join(parts.slice(0, if is_date { last } else if is_split_date { last - 2 } else { parts.len() }), "-")
+}
+
+fn find_model(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<gambit.providers.ModelInfo> {
+    for model in models {
+        if model.id == id {
+            return .Some(model.clone())
+        }
+    }
+    let plain = plain_name(id)
+    for model in models {
+        if plain_name(model.id) == plain {
+            return .Some(model.clone())
+        }
+    }
+    .None
+}
+
+/// What OpenRouter's list tells about a model of anyone.
+fn Keys.routed_twin(keys: Keys, model: gambit.providers.ModelName) -> Option<gambit.providers.ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let .Some(id) = model.routed_id() else { return .None }
+    find_model(keys.known_models(.OpenRouter), id)
+}
+
+/// Tokens a model takes in going by OpenRouter's list, or else by its name.
+fn Keys.usual_window(keys: Keys, model: gambit.providers.ModelName) -> u64 needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    if model.provider != gambit.providers.Provider.OpenRouter && keys.routed_twin(model) is .Some(twin) && twin.context_length > 0 {
+        return twin.context_length
+    }
+    gambit.providers.usual_window(model)
+}
+
+/// Tokens a model takes in, or 0 when that cannot be found out.
+pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let model = gambit.providers.model_name(id)
+    let is_local = model.provider == gambit.providers.Provider.LMStudio
+    if is_local && keys.variable("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") is .Some(text) {
+        let size = std.num.parse_u64(text) ?? 0
+        if size > 0 {
+            return size
+        }
+    }
+    // At home a model may have been loaded with another window since.
+    let own = if is_local { keys.fetch_models(model.provider) ?? [] } else { keys.known_models(model.provider) }
+    if find_model(own, id) is .Some(found) && found.context_length > 0 {
+        return found.context_length
+    }
+    keys.usual_window(model)
+}
+
+/// US dollars for a request. Providers other than OpenRouter do not say, so it is worked out.
+pub fn Keys.cost(keys: Keys, id: str, usage: gambit.providers.Usage) -> f64 needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let model = gambit.providers.model_name(id)
+    if model.provider.is_included() {
+        return 0.0
+    }
+    if usage.cost > 0.0 || model.provider == gambit.providers.Provider.OpenRouter {
+        return usage.cost
+    }
+    match keys.routed_twin(model) {
+        .Some(twin) => gambit.providers.cost_of(usage, twin.prices),
+        .None => 0.0,
+    }
+}

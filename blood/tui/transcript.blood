@@ -1,0 +1,457 @@
+/// The conversation as rows.
+namespace gambit.tui
+
+/// Room beside messages: a bar and two cells, which line up with those that have a bar.
+const INSET: u64 = 3
+/// Longer messages of the user are folded, so that a pasted log does not fill the screen.
+const FOLD_ABOVE: u64 = 14
+const FOLDED_ROWS: u64 = 8
+
+fn ink_of(tint: gambit.markdown.Tint) -> Ink {
+    match tint {
+        .Body => .Body,
+        .Strong => .Strong,
+        .CodeInline => .CodeInline,
+        .Link => .Link,
+        .Address => .LinkAddress,
+        .Title => .Strong,
+        .Heading => .Heading,
+        .Bullet => .Bullet,
+        .Muted => .Muted,
+        .Rule => .Divider,
+        .QuoteBar => .QuoteBorder,
+        .CodeBar => .CodeBorder,
+        .Code => .Code,
+        .Keyword => .Tool,
+        .Number => .Warning,
+        .Literal => .Success,
+        .Comment => .Muted,
+        .Name => .CodeAccent,
+        .Type => .Info,
+        .Added => .Added,
+        .Removed => .Removed,
+        .Info => .Info,
+    }
+}
+
+fn piece_of(span: gambit.markdown.Span) -> Piece {
+    Piece {
+        text: span.text.clone(),
+        ink: ink_of(span.tint),
+        ground: if span.tint == gambit.markdown.Tint.CodeInline { .Some(.CodeInlineGround) } else { .None },
+        bold: span.bold,
+        italic: span.italic,
+        underline: span.underline,
+        strike: span.strike,
+    }
+}
+
+/// Rows moved in from the edges. A background covers only what is between them.
+fn inset(rows: Vec<Row>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for row in rows {
+        let pieces: Vec<Piece> = [Piece { text: blanks(INSET) }]
+        let used: u64 = 0
+        for piece in fit(row.pieces, cols) {
+            used += gambit.markdown.width_of(piece.text)
+            pieces.push(Piece { ground: if piece.ground.is_some() { piece.ground } else { row.ground }, ..piece.clone() })
+        }
+        if row.ground.is_some() && used < cols {
+            pieces.push(Piece { text: blanks(cols - used), ground: row.ground })
+        }
+        out.push(Row { pieces })
+    }
+    out
+}
+
+fn plain_rows(text: str, ink: Ink, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in gambit.markdown.wrap_text(text.trim_end().replace("\t", "    "), cols) {
+        out.push(Row { pieces: [Piece { text: line.clone(), ink }] })
+    }
+    out
+}
+
+/// `label` says who sent it when it was not the user.
+fn user_rows(text: str, files: Vec<str>, label: str, cols: u64, open: bool) -> Vec<Row> {
+    // Shown as typed: a log or code would be mangled when read as Markdown.
+    let body: Vec<Row> = if label.is_empty() { [] } else { plain_rows(label, .Muted, cols) }
+    body.append_move(plain_rows(text, .User, cols))
+    if !open && body.len() > FOLD_ABOVE {
+        let hidden = body.len() - FOLDED_ROWS
+        body.truncate(FOLDED_ROWS)
+        body.push(Row { pieces: [Piece { text: "▾ ${hidden} more lines", ink: .Muted }] })
+    }
+    if !files.is_empty() {
+        body.append_move(plain_rows("+ ${std.text.join(files, ", ")}", .Muted, cols))
+    }
+    let bar = Piece { text: "│", ink: .Accent }
+    let out: Vec<Row> = [Row { pieces: [bar.clone()], ground: .Some(.UserGround) }]
+    for row in body {
+        let pieces: Vec<Piece> = [bar.clone(), Piece { text: "  " }]
+        for piece in row.pieces {
+            pieces.push(piece.clone())
+        }
+        out.push(Row { pieces, ground: .Some(.UserGround) })
+    }
+    out.push(Row { pieces: [bar], ground: .Some(.UserGround) })
+    out
+}
+
+fn markdown_rows(text: str, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in gambit.markdown.render(text, cols) {
+        let pieces: Vec<Piece> = []
+        for span in line.spans {
+            pieces.push(piece_of(span))
+        }
+        out.push(Row { pieces, ground: if line.code { .Some(.CodeGround) } else { .None } })
+    }
+    out
+}
+
+/// One block as rows of `cols` columns.
+fn block_rows(block: Block, cols: u64, open: bool, frame: u64) -> Vec<Row> {
+    let room = if cols > INSET * 2 + 10 { cols - INSET * 2 } else { 10 }
+    match block.kind {
+        .User => {
+            let rows = user_rows(block.text, block.files, block.time, room, open)
+            rows.append_move(inset(image_rows(block.images, room), room))
+            rows
+        }
+        .Assistant => {
+            let rows = markdown_rows(block.text, room)
+            if !block.time.is_empty() {
+                rows.push(Row { pieces: [Piece { text: block.time.clone(), ink: .Status }] })
+            }
+            inset(rows, room)
+        }
+        .Reasoning => {
+            let label = if block.streaming { "Thinking" } else { "Reasoning summary" }
+            if block.flipped && !block.streaming {
+                let title = Piece { text: " · ${gambit.files.one_line(block.text)}", ink: .Body }
+                return inset([Row { pieces: fit([Piece { text: "▸ ${label}", ink: .Reasoning }, title], room) }], room)
+            }
+            let rows: Vec<Row> = [Row { pieces: [Piece { text: "▾ ${label}", ink: .Reasoning }] }]
+            for row in plain_rows(block.text, .Muted, room - 2) {
+                rows.push(Row { pieces: [Piece { text: "  " }, row.pieces[0].clone()] })
+            }
+            inset(rows, room)
+        }
+        .Tool => match block.call {
+            .Some(call) => if (open || call.own) && call.status.is_some() { open_call_rows(call, cols) } else { inset(call_rows(call, frame), room) },
+            .None => [],
+        },
+        .Page => {
+            let rows: Vec<Row> = if block.chart is .Some(chart) { chart_rows(chart) } else { [] }
+            rows.append_move(markdown_rows(block.text, room))
+            inset(rows, room)
+        }
+        .Notice => inset(plain_rows(block.text, .Muted, room), room),
+        .Report => {
+            // Gambit sums the result up in its reply; opened, it is shown in full.
+            let failed = !block.time.is_empty()
+            let first = block.text.lines()[0].clone()
+            let rows: Vec<Row> = [Row { pieces: [Piece { text: if failed { "✗ " } else { "✓ " }, ink: if failed { .Error } else { .Success } }, Piece { text: gambit.files.shorten(first, room), ink: .Status }] }]
+            if open {
+                for row in plain_rows(block.text, .Muted, room - 2) {
+                    rows.push(Row { pieces: [Piece { text: "  " }, row.pieces[0].clone()] })
+                }
+            }
+            inset(rows, room)
+        }
+        .Failure => {
+            let rows = plain_rows("Error: ${block.text}", .Error, room)
+            let out: Vec<Row> = []
+            for row in rows {
+                out.push(Row { pieces: [Piece { text: "│  ", ink: .Error }, row.pieces[0].clone()], ground: .Some(.Panel) })
+            }
+            out
+        }
+    }
+}
+
+/// What the rows of a block depend on besides the block itself.
+@derive(std.Eq, Copy)
+struct LaidKey {
+    cols: u64 = 0,
+    size: u64 = 0,
+    flags: u64 = 0,
+    frame: u64 = 0,
+}
+
+/// Rows of a block, kept until something about it changes.
+pub struct Laid {
+    key: LaidKey = LaidKey {},
+    /// How many rows it has. Those of older blocks are let go of, and laid out again when they come
+    /// into view.
+    count: u64 = 0,
+    rows: Vec<Row> = [],
+    /// How much of a text that still grows is laid out for good, and in how many of the rows.
+    settled: u64 = 0,
+    settled_rows: u64 = 0,
+}
+
+/// What a click on a row is about.
+@derive(std.Eq, std.Show, Copy)
+pub enum Target {
+    Nothing,
+    Block(u64),
+    /// Calls folded into one line, by the first of them.
+    Group(u64),
+}
+
+/// One thing on the screen: a block, or a line that stands for several calls.
+enum Item {
+    One { index: u64, open: bool },
+    Summary { text: str, first: u64 },
+}
+
+/// Finished calls being gathered into one line.
+struct Gathered {
+    calls: Vec<u64> = [],
+    thoughts: u64 = 0,
+}
+
+fn put_group(s: AppState, mut group: Gathered, mut out: Vec<Item>) {
+    if group.calls.is_empty() {
+        return
+    }
+    let names: Vec<str> = []
+    for i in group.calls {
+        if s.blocks[i].call is .Some(call) {
+            names.push(call.name.clone())
+        }
+    }
+    let first = group.calls[0]
+    let open = s.blocks[first].group_open
+    out.push(.Summary { text: "${if open { "−" } else { "+" }} ${summarize_calls(names, group.thoughts)}", first })
+    if open {
+        for i in group.calls {
+            out.push(.One { index: i, open: true })
+        }
+    }
+    group = Gathered {}
+}
+
+/// Groups finished calls. Thoughts that are not shown are counted with the calls after them.
+fn items_of(s: AppState) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let group = Gathered {}
+    let thoughts: u64 = 0
+    for i in 0..s.blocks.len() {
+        let block = s.blocks[i]
+        if block.kind == BlockKind.Reasoning && !s.show_thinking && !s.open_all {
+            thoughts += 1
+            continue
+        }
+        if !s.open_all && block.call is .Some(call) && is_quiet(call) {
+            group.calls.push(i)
+            group.thoughts += thoughts
+            thoughts = 0
+            continue
+        }
+        put_group(s, mut group, mut out)
+        thoughts = 0
+        out.push(.One { index: i, open: s.open_all })
+    }
+    put_group(s, mut group, mut out)
+    out
+}
+
+/// Rows that stay laid out. All those of a long conversation would take ten times the memory of the
+/// conversation itself.
+const MAX_ROWS: u64 = 4_000
+
+/// Whether a block is shown in full. Folding turns around what is usual.
+fn is_shown(block: Block, open: bool) -> bool { open != (block.flipped && block.kind != BlockKind.Reasoning) }
+
+/// Whether a line begins a block of its own whatever stands before the empty line above it. Lists,
+/// quotes, tables and indented text may go on with what came before.
+fn begins_afresh(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    let first = line.byte(0)
+    std.text.is_ascii_alpha(first) || first == '#' || first == '`' || first >= 128 || (first == '*' && line.starts_with("**"))
+}
+
+/// The last place from `from` on where Markdown can be cut without changing how either part looks:
+/// after an empty line, outside code, before a new block. `from` itself when there is none.
+fn last_cut(text: str, from: u64) -> u64 {
+    let (cut, at) = (from, from)
+    let fence = ""
+    let after_gap = false
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' {
+            end += 1
+        }
+        let line = text[at..end].clone()
+        let plain = line.trim_start()
+        if !fence.is_empty() {
+            if plain.starts_with(fence) && plain.replace(fence[0..1], "").trim().is_empty() {
+                fence = ""
+            }
+            after_gap = false
+        } else {
+            // The last line may not be all there yet.
+            if after_gap && end < text.len() && begins_afresh(line) {
+                cut = at
+            }
+            if plain.starts_with("```") || plain.starts_with("~~~") {
+                let marks: u64 = 0
+                while marks < plain.len() && plain.byte(marks) == plain.byte(0) {
+                    marks += 1
+                }
+                fence = plain[0..marks].clone()
+            }
+            after_gap = plain.is_empty()
+        }
+        at = end + 1
+    }
+    cut
+}
+
+/// Lays out an answer that still grows. What stands before the last cut stays as it is, so that a
+/// long answer costs no more than a short one. Once it is complete, it is laid out as a whole.
+fn lay_out_growing(mut laid: Laid, text: str, cols: u64) {
+    let room = if cols > INSET * 2 + 10 { cols - INSET * 2 } else { 10 }
+    laid.rows.truncate(laid.settled_rows)
+    let cut = last_cut(text, laid.settled)
+    if cut > laid.settled {
+        put_part(mut laid.rows, text[laid.settled..cut].clone(), room)
+        laid.settled = cut
+        laid.settled_rows = laid.rows.len()
+    }
+    if cut < text.len() {
+        put_part(mut laid.rows, text[cut..].clone(), room)
+    }
+}
+
+fn put_part(mut rows: Vec<Row>, text: str, room: u64) {
+    let part = inset(markdown_rows(text, room), room)
+    if !rows.is_empty() && !part.is_empty() {
+        rows.append_move(inset([Row {}], room))
+    }
+    rows.append_move(part)
+}
+
+/// Lays out what changed and answers how many lines there are.
+pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
+    s.laid.truncate(s.blocks.len())
+    while s.laid.len() < s.blocks.len() {
+        s.laid.push(Laid {})
+    }
+    let total: u64 = 0
+    // Rows that are laid out, and the first block that may have some.
+    let kept: u64 = 0
+    let oldest: u64 = 0
+    for item in items_of(s) {
+        if total > 0 {
+            total += 1
+        }
+        match item {
+            .Summary { .. } => total += 1,
+            .One { index: i, open } => {
+                let block = s.blocks[i]
+                let (size, moving) = match block.call {
+                    .Some(call) => (call.output.len(), call.status.is_none()),
+                    .None => (block.text.len() + block.time.len() + block.files.len() + block.images.len(), false),
+                }
+                let shown = is_shown(block, open)
+                let flags: u64 = (if shown { 1 } else { 0 }) + (if block.streaming { 2 } else { 0 }) + (if moving { 4 } else { 0 }) + (if block.flipped { 8 } else { 0 })
+                let key = LaidKey { cols, size, flags, frame: if moving { frame } else { 0 } }
+                if s.laid[i].key != key {
+                    if block.streaming && block.kind == BlockKind.Assistant {
+                        let old = s.laid[i].key
+                        if old.cols != cols || old.flags != flags || old.size > size {
+                            s.laid[i] = Laid {}
+                        }
+                        lay_out_growing(mut s.laid[i], block.text, cols)
+                        s.laid[i].key = key
+                        s.laid[i].count = s.laid[i].rows.len()
+                    } else {
+                        let rows = block_rows(block, cols, shown, frame)
+                        s.laid[i] = Laid { key, count: rows.len(), rows }
+                    }
+                }
+                total += s.laid[i].count
+                kept += s.laid[i].rows.len()
+                while kept > MAX_ROWS && oldest < i {
+                    if !s.blocks[oldest].streaming {
+                        kept -= s.laid[oldest].rows.len()
+                        s.laid[oldest].rows = []
+                    }
+                    oldest += 1
+                }
+            }
+        }
+    }
+    total
+}
+
+/// A row of the conversation and where it is.
+pub struct Placed {
+    pub line: u64,
+    pub row: Row,
+    pub target: Target,
+}
+
+/// The laid out rows `from..to`.
+pub fn rows_between(s: AppState, from: u64, to: u64) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    let at: u64 = 0
+    for item in items_of(s) {
+        if at >= to {
+            break
+        }
+        if at > 0 {
+            if at >= from {
+                out.push(Placed { line: at, row: Row {}, target: .Nothing })
+            }
+            at += 1
+        }
+        match item {
+            .Summary { text, first } => {
+                if at >= from && at < to {
+                    out.push(Placed { line: at, row: Row { pieces: [Piece { text: "${blanks(INSET)}${text}", ink: .Muted }] }, target: .Group(first) })
+                }
+                at += 1
+            }
+            .One { index: i, open } => {
+                let count = s.laid[i].count
+                let start = if from > at { std.num.min(from - at, count) } else { 0 }
+                let end = std.num.min(count, if to > at { to - at } else { 0 })
+                if start < end {
+                    let again: Vec<Row> = if s.laid[i].rows.is_empty() { block_rows(s.blocks[i], s.laid[i].key.cols, is_shown(s.blocks[i], open), s.laid[i].key.frame) } else { [] }
+                    for k in start..end {
+                        let row = if again.is_empty() { s.laid[i].rows[k].clone() } else { again[k].clone() }
+                        out.push(Placed { line: at + k, row, target: .Block(i) })
+                    }
+                }
+                at += count
+            }
+        }
+    }
+    out
+}
+
+/// The rows of the conversation that are in view, with marked text shown.
+pub fn visible_rows(mut s: AppState, cols: u64, viewport: u64, frame: u64) -> Vec<Row> {
+    s.total_lines = lay_out(mut s, cols, frame)
+    s.viewport = viewport
+    s.body_cols = cols
+    let last = last_scroll(s)
+    if s.follow || s.scroll.to_u64() > last {
+        s.scroll = last.to_u32()
+    }
+    // Whoever is at the end wants to stay there.
+    s.follow = s.scroll.to_u64() == last
+    let from = s.scroll.to_u64()
+    let out: Vec<Row> = []
+    for placed in rows_between(s, from, from + viewport) {
+        out.push(mark(placed.row, placed.line, s.selection))
+    }
+    out
+}

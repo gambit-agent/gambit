@@ -1,0 +1,78 @@
+/// Decides what `gambit` does: a prompt on the command line is answered there, everything else opens
+/// the terminal UI.
+namespace gambit.app
+
+const HELP: str = """
+Terminal coding agent.
+
+Usage:
+  gambit [-c | -r [ID]] [--agent NAME] [--model ID]             Open the terminal UI
+         [--permission-mode MODE]
+  gambit -p TEXT [options]                                      Answer one prompt and exit
+  gambit install [--install-dir PATH]                           Copy this program to where the shell finds it
+  gambit update [latest|VERSION]                                Install another release
+  gambit acp                                                    Serve an editor over the Agent Client Protocol
+  gambit --version
+
+"gambit -p --help", "gambit install --help" and "gambit update --help" list all options.
+"""
+
+/// Whether the arguments only say how to open the terminal UI.
+pub fn wants_screen(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-c" || arg == "--continue" || arg.starts_with("--resume=") || arg.starts_with("--model=") || arg.starts_with("--agent=") || arg.starts_with("--permission-mode=") {
+            i += 1
+        } else if arg == "--model" || arg == "--agent" || arg == "--permission-mode" {
+            i += 2
+        } else if arg == "-r" || arg == "--resume" {
+            // Its id may be left out.
+            i += if i + 1 < args.len() && !args[i + 1].starts_with("-") { 2 } else { 1 }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Reactor(gambit.providers.client_config()),
+        gambit.session.AgentFiles,
+    } {
+        let args = std.os.args()
+        let first = if args.is_empty() { "" } else { args[0].clone() }
+        match first {
+            "acp" => gambit.acp.run(),
+            "update" => gambit.update.run(args.view_of()[1..].to_vec(), gambit.launch.VERSION),
+            "install" => gambit.update.run_install(args.view_of()[1..].to_vec(), gambit.launch.VERSION),
+            "--version" | "-V" | "version" => {
+                std.sys.Stdio.write_out("gambit ${gambit.launch.VERSION}\n") ?? ()
+                0
+            }
+            "--help" | "-h" | "help" => {
+                std.sys.Stdio.write_out("${HELP.trim()}\n") ?? ()
+                0
+            }
+            _ => if wants_screen(args) && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+                gambit.update.tidy_own()
+                gambit.tui.run(args)
+            } else if args.is_empty() {
+                std.sys.Stdio.eprintln("There is no terminal to open. For one prompt, use gambit -p \"<prompt>\".")
+                1
+            } else {
+                gambit.cli.run(args)
+            }
+        }
+    }
+}

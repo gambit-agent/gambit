@@ -1,0 +1,585 @@
+/// The tools that put work on the board and follow it up.
+namespace gambit.agent
+
+const DEFAULT_WIDTH: u64 = 8
+const MAX_WIDTH: u64 = 64
+const MAX_BATCH: u64 = 50
+/// Longest answer of all agents of a batch together.
+const MAX_BATCH_OUTPUT: u64 = 40_000
+const DEFAULT_OUTPUT: u64 = 65_536
+const MAX_OUTPUT: u64 = 262_144
+
+/// A separate checkout, the only kind of isolation there is.
+@derive(std.Eq, std.Show, Copy, std.Json, std.JsonSchema)
+pub enum Isolation {
+    worktree,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct AgentArgs {
+    /// Delegated agent role: explorer is read-only, reviewer can read and run commands but not change files, worker can edit/run shell, default has the broad default tool set. Custom agents are listed in the tool description. Defaults to default.
+    pub role: Option<str> = .None,
+    /// Clear prompt for the delegated agent, including objective, relevant files, and constraints.
+    pub prompt: str,
+    /// Task title shown to the user, a few words.
+    pub description: Option<str> = .None,
+    /// Give the agent its own git worktree, created from the last commit, so parallel edits cannot collide. Its result says how to bring the changes over.
+    pub isolation: Option<Isolation> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct SpawnAgentArgs {
+    /// Delegated agent role: explorer is read-only, reviewer can read and run commands but not change files, worker can edit/run shell, default has the broad default tool set. Custom agents are listed in the tool description. Defaults to default.
+    pub role: Option<str> = .None,
+    /// Clear prompt for the delegated agent, including objective, relevant files, and constraints.
+    pub prompt: str,
+    /// Task title shown to the user, a few words.
+    pub description: Option<str> = .None,
+    /// Give the agent its own git worktree, created from the last commit, so parallel edits cannot collide. Its result says how to bring the changes over.
+    pub isolation: Option<Isolation> = .None,
+    /// Return the task ID immediately. Defaults to waiting for the result.
+    pub background: Option<bool> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct RunAgentsArgs {
+    /// The agents, 50 at most.
+    pub agents: Vec<AgentArgs>,
+    /// Return task IDs immediately. Defaults to waiting for results.
+    pub background: Option<bool> = .None,
+    /// Concurrent agents in this batch. Defaults to 8, 64 at most.
+    pub concurrency: Option<u64> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct SendMessageArgs {
+    /// Task id of the agent, as returned when it was started.
+    pub taskId: str,
+    /// What the agent should know or do next.
+    pub message: str,
+    /// For a finished agent: return at once instead of waiting for its reply. Defaults to waiting.
+    pub background: Option<bool> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct TaskArgs {
+    /// Task id.
+    pub taskId: str,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct TaskOutputArgs {
+    /// Task id to inspect.
+    pub taskId: str,
+    /// Maximum recent output bytes to return. Defaults to 65536 and is capped at 262144.
+    pub maxBytes: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Show, Copy, std.Json, std.JsonSchema)
+pub enum WaitMode {
+    any,
+    all,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct WaitArgs {
+    /// Task ids to wait for.
+    pub taskIds: Vec<str>,
+    /// Return on the first finished task or wait for all (default).
+    pub mode: Option<WaitMode> = .None,
+    /// Optional timeout in milliseconds. Omit for no timeout.
+    pub timeoutMs: Option<u64> = .None,
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct NoArgs {}
+
+/// A task as the model sees it.
+@derive(std.Json)
+struct TaskSummary {
+    id: str,
+    kind: str,
+    title: str,
+    status: str,
+    background: bool,
+    seconds: u64,
+    @std.Json(omit_empty)
+    role: str,
+    @std.Json(omit_empty)
+    progress: str,
+    @std.Json(omit_empty)
+    error: str,
+}
+
+fn def<T: std.JsonSchema>(name: str, description: str) -> gambit.providers.ToolDef {
+    gambit.providers.tool_def(name.clone(), description.clone(), T.json_schema().encode())
+}
+
+/// Definitions of the tools for work beside the conversation. Agents at the deepest level get only
+/// those that follow up on work.
+pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs { std.sys.Fs } {
+    let out: Vec<gambit.providers.ToolDef> = []
+    if cfg.depth < cfg.max_depth {
+        let catalog = gambit.roles.catalog(gambit.roles.custom(cfg.roles))
+        out.push(def<RunAgentsArgs>("runAgents", "Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, their results are reported to you when they finish; use waitForTasks only when you cannot continue without them.${catalog}"))
+        out.push(def<SpawnAgentArgs>("spawnAgent", "Spawn one delegated agent task. Use for substantial independent work; background true returns a task id and reports the result to you when the agent finishes, otherwise this waits and includes output. Continue an agent later with sendMessage. Prefer runAgents for several parallel agents.${catalog}"))
+        if cfg.me.is_empty() {
+            out.append_move(lead_defs(catalog))
+            out.push(workflow_def())
+            if !cfg.ends_with_turn {
+                out.append_move(schedule_defs())
+            }
+        }
+        out.push(def<SendMessageArgs>("sendMessage", "Send a message to an agent you started. A working agent reads it before its next step, so use this to correct or add to its task. A finished, failed or cancelled agent continues with everything it already knows, which is cheaper than explaining the task to a new one."))
+    }
+    out.push(def<TaskOutputArgs>("readTaskOutput", "Read the most recent output of a background command or agent by task id."))
+    out.push(def<NoArgs>("listTasks", "List commands and agents of this conversation with their status. Use when you need to find a task id."))
+    out.push(def<TaskArgs>("getTaskStatus", "Read the status of a task. Use readTaskOutput for its output."))
+    out.push(def<WaitArgs>("waitForTasks", "Wait until background commands or agents finish. Use this instead of sleeping or polling; then call readTaskOutput when full output is needed."))
+    out.push(def<TaskArgs>("cancelTask", "Cancel a pending or running task and what it started."))
+    out
+}
+
+/// Whether a tool is one of those above.
+pub fn is_delegation(name: str) -> bool {
+    match name {
+        "runAgents" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" | "schedule" | "workflow" => true,
+        _ => false,
+    }
+}
+
+/// Ends a result that is incomplete because a message came.
+fn interrupt_note(cfg: AgentConfig) -> str {
+    if cfg.me.is_empty() {
+        "The user sent a message, so you are not waiting any longer. Act on their message now. If you do not see one, finish your turn and it will reach you."
+    } else {
+        "A message for you arrived, so you are not waiting any longer. Act on it now. Your job is not done while work you still need is running: wait for it with waitForTasks before you give your final answer."
+    }
+}
+
+fn summary_of(task: Task, now: u64) -> TaskSummary {
+    let end = if task.finished > 0 { task.finished } else { now }
+    TaskSummary {
+        id: task.id.clone(),
+        kind: if task.kind is .Command { "shell" } else { name_of(task.kind) },
+        title: task.title.clone(),
+        status: task.status.word(),
+        background: task.background,
+        seconds: if task.started > 0 && end > task.started { (end - task.started) / 1_000_000_000 } else { 0 },
+        role: task.role.clone(),
+        progress: task.progress.clone(),
+        error: task.error.clone(),
+    }
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { gambit.tools.ToolError } {
+    let id = std.Uuid.v4() catch {
+        errno => fail gambit.tools.ToolError { message: "Cannot name the task: ${std.text.show(errno)}" }
+    }
+    id.text()
+}
+
+/// How a wait ended.
+@derive(Copy)
+enum Waited {
+    Done,
+    /// Something to read came first.
+    Interrupted,
+    Stopped,
+    TimedOut,
+}
+
+/// Waits for tasks. `any` is content with one of them.
+fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: Option<u64>) -> Waited needs { Frontend } {
+    let start = std.perf.now_ns()
+    for id in ids {
+        board.await_task(id, true)
+    }
+    let result: Waited = .Done
+    let wanted: std.Set<str> = std.Set.new()
+    for id in ids {
+        let _ = wanted.insert(id.clone())
+    }
+    loop {
+        let over = board.count_over(wanted)
+        if over == wanted.len() || (any && over > 0) {
+            break
+        }
+        if Frontend.stopped() {
+            result = .Stopped
+            break
+        }
+        if board.has_mail(cfg.me) {
+            result = .Interrupted
+            break
+        }
+        if limit_ns is .Some(limit) && std.perf.now_ns() - start > limit {
+            result = .TimedOut
+            break
+        }
+        board.pause()
+    }
+    // Work that ends from here on is reported, unless it already has been waited for.
+    for id in ids {
+        board.await_task(id, false)
+    }
+    result
+}
+
+/// Checks an assignment, and describes the agent for it.
+fn prepare_agent(
+    cfg: AgentConfig,
+    limits: Vec<gambit.tools.Active>,
+    args: AgentArgs,
+    background: bool,
+    batch: str,
+    width: u64,
+) -> (Task, AgentWork) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    if cfg.depth >= cfg.max_depth {
+        fail gambit.tools.ToolError { message: "Maximum delegation depth reached (${cfg.max_depth})." }
+    }
+    let prompt = args.prompt.trim().clone()
+    if prompt.is_empty() {
+        fail gambit.tools.ToolError { message: "An agent needs a prompt." }
+    }
+    let role = match gambit.roles.find(gambit.roles.custom(cfg.roles), args.role ?? "default") {
+        .Ok(role) => role,
+        .Err(why) => fail gambit.tools.ToolError { message: why.clone() },
+    }
+    let id = new_id()?
+    let model = (role.model ?? cfg.model).clone()
+    let bounds = cfg.bounds.clone()
+    // Otherwise a limited turn could have an agent act for it.
+    if !limits.is_empty() {
+        bounds.push(limits.clone())
+    }
+    if !role.rules.is_empty() {
+        bounds.push([gambit.tools.Active { source: "agent \"${role.name}\"", allowed: role.rules.clone() }])
+    }
+    let config = AgentConfig {
+        me: id.clone(),
+        depth: cfg.depth + 1,
+        window: if model == cfg.model { cfg.window } else { 0 },
+        reasoning_effort: if role.effort.is_some() { role.effort.clone() } else { cfg.reasoning_effort.clone() },
+        max_steps: std.num.min(role.max_turns ?? cfg.max_steps, cfg.max_steps),
+        tools: .Some(gambit.roles.narrow(cfg.tools, role.tools)),
+        bounds,
+        role: role.name.clone(),
+        given: Given {},
+        team: "",
+        model: model.clone(),
+        model_host: if model == cfg.model { cfg.model_host.clone() } else { .None },
+        ..cfg.clone()
+    }
+    let title = gambit.files.one_line(args.description ?? "")
+    let task = Task {
+        id: id.clone(),
+        kind: .Agent,
+        title: if title.is_empty() { "${role.name}: ${gambit.files.shorten(gambit.files.one_line(prompt), 60)}" } else { title },
+        status: .Waiting,
+        background,
+        session: cfg.session.clone(),
+        started_by: cfg.me.clone(),
+        role: role.name.clone(),
+        model,
+        progress: "Starting",
+    }
+    (task, AgentWork {
+        isolated: args.isolation.is_some() || role.isolated,
+        role,
+        first: prompt.clone(),
+        prompt,
+        config,
+        batch: batch.clone(),
+        width,
+    })
+}
+
+/// Puts one agent on the board and answers with its id.
+fn start_agent(
+    cfg: AgentConfig,
+    board: Board,
+    limits: Vec<gambit.tools.Active>,
+    args: AgentArgs,
+    background: bool,
+    batch: str,
+    width: u64,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    let (task, work) = prepare_agent(cfg, limits, args, background, batch, width)?
+    let id = task.id.clone()
+    board.add(task, Work.Agent(work))
+    id
+}
+
+fn spawn_agent(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: SpawnAgentArgs) -> str needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.tools.ToolError } {
+    let background = args.background ?? false
+    let id = start_agent(cfg, board, limits, AgentArgs { role: args.role.clone(), prompt: args.prompt.clone(), description: args.description.clone(), isolation: args.isolation }, background, "", 0)?
+    if background {
+        return "Started the agent as task ${id}. Its result will be reported to you when it finishes."
+    }
+    agent_answer(cfg, board, id, "Agent task ${id} finished.")?
+}
+
+/// Waits for one agent and answers with what it said.
+fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    match wait_for(cfg, board, [id.clone()], false, .None) {
+        .Stopped => {
+            board.stop(id)
+            fail gambit.tools.ToolError { message: "[the agent was stopped by the user]" }
+        }
+        .Interrupted => if board.detach(id) {
+            return "The agent (task ${id}) keeps working in the background. Its result will be reported to you when it finishes.\n\n${interrupt_note(cfg)}"
+        },
+        _ => (),
+    }
+    let output = board.output(id)
+    let .Some(task) = board.task(id) else { fail gambit.tools.ToolError { message: "Task not found: ${id}" } }
+    match task.status {
+        .Completed => "${heading}\n\n${output}",
+        .Cancelled => fail gambit.tools.ToolError { message: "Agent task ${id} was cancelled." },
+        _ => fail gambit.tools.ToolError { message: "Agent task ${id} failed: ${task.error}${if output.is_empty() { "" } else { "\n\n${output}" }}" },
+    }
+}
+
+fn batch_answer(board: Board, ids: Vec<str>) -> str {
+    let sections: Vec<str> = []
+    let failed: u64 = 0
+    for i in 0..ids.len() {
+        let .Some(task) = board.task(ids[i]) else { continue }
+        let output = board.output(ids[i]).trim().clone()
+        let most = MAX_BATCH_OUTPUT / ids.len()
+        let shown = if output.len() > most { "${output[0..output.floor_char_boundary(most)]}\n[shortened; readTaskOutput has all of it]" } else { output }
+        if !(task.status is .Completed) {
+            failed += 1
+        }
+        let error = if task.error.is_empty() { "" } else { "\nError: ${task.error}" }
+        sections.push("## Agent ${i + 1}: ${task.title}\nTask ID: ${task.id}\nStatus: ${task.status.word()}${error}\n\n${if shown.is_empty() { "(no output)" } else { shown }}")
+    }
+    let trouble = if failed > 0 { "; ${failed} did not complete successfully" } else { "" }
+    "Ran ${ids.len()} delegated ${if ids.len() == 1 { "agent" } else { "agents" }} concurrently${trouble}.\n\n${std.text.join(sections, "\n\n---\n\n")}"
+}
+
+fn run_agents(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: RunAgentsArgs) -> str needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.tools.ToolError } {
+    if args.agents.is_empty() || args.agents.len() > MAX_BATCH {
+        fail gambit.tools.ToolError { message: "Give 1 to ${MAX_BATCH} agents." }
+    }
+    let background = args.background ?? false
+    let width = std.num.min(std.num.max(args.concurrency ?? DEFAULT_WIDTH, 1), MAX_WIDTH)
+    let batch = new_id()?
+    let ids: Vec<str> = []
+    for agent in args.agents {
+        match try start_agent(cfg, board, limits, agent, background, batch, width) {
+            .Ok(id) => ids.push(id),
+            .Err(error) => {
+                // All or none: half a batch is not what was asked for.
+                for id in ids {
+                    board.stop(id)
+                }
+                fail error
+            }
+        }
+    }
+    if background {
+        return "Started ${ids.len()} agents. Each result will be reported to you when it finishes.\n${std.text.join(ids.map { id => "- task ${id}" }, "\n")}"
+    }
+    match wait_for(cfg, board, ids, false, .None) {
+        .Stopped => {
+            for id in ids {
+                board.stop(id)
+            }
+            fail gambit.tools.ToolError { message: "[the agents were stopped by the user]" }
+        }
+        .Interrupted => {
+            let done: Vec<str> = []
+            let lines: Vec<str> = []
+            for id in ids {
+                if board.detach(id) {
+                    lines.push("- task ${id}")
+                } else {
+                    done.push(id.clone())
+                }
+            }
+            let finished = if done.is_empty() { "" } else { "${batch_answer(board, done)}\n\n" }
+            if !lines.is_empty() {
+                return "${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(cfg)}"
+            }
+        }
+        _ => (),
+    }
+    batch_answer(board, ids)
+}
+
+/// A task of this conversation.
+fn known_task(cfg: AgentConfig, board: Board, id: str) -> Task fails { gambit.tools.ToolError } {
+    if board.task(id.trim()) is .Some(task) && task.session == cfg.session {
+        return task
+    }
+    fail gambit.tools.ToolError { message: "Task not found: ${id}" }
+}
+
+fn send_message(cfg: AgentConfig, board: Board, args: SendMessageArgs) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    let task = known_task(cfg, board, args.taskId)?
+    // Otherwise a limited agent could have a more capable one act for it.
+    if task.kind != TaskKind.Agent || (!cfg.me.is_empty() && task.started_by != cfg.me) {
+        fail gambit.tools.ToolError { message: "${args.taskId} is not an agent you started." }
+    }
+    let text = args.message.trim().clone()
+    if text.is_empty() {
+        fail gambit.tools.ToolError { message: "The message is empty." }
+    }
+    let background = args.background ?? false
+    loop {
+        if board.post(task.id, Letter.Starter { text: text.clone() }) {
+            return "Message delivered to agent task ${task.id}, which is still working. Its result will take the message into account."
+        }
+        if board.reopen(task.id, text, background) {
+            break
+        }
+        // Past its last step but not finished yet; it can go on right after.
+        if Frontend.stopped() {
+            fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() }
+        }
+        board.pause()
+    }
+    if background {
+        return "Agent task ${task.id} is working on it. Its result will be reported to you."
+    }
+    agent_answer(cfg, board, task.id, "Agent task ${task.id} replied:")?
+}
+
+fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    if args.taskIds.is_empty() {
+        fail gambit.tools.ToolError { message: "Name at least one task." }
+    }
+    let ids: Vec<str> = []
+    for id in args.taskIds {
+        let task = known_task(cfg, board, id)?
+        if task.kind is .Loop {
+            fail gambit.tools.ToolError { message: "${id} is a loop, which wakes you by itself. There is nothing to wait for." }
+        }
+        ids.push(task.id.clone())
+    }
+    let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(ms * 1_000_000) } else { .None }
+    let note = match wait_for(cfg, board, ids, args.mode == .Some(WaitMode.any), limit) {
+        .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
+        .Interrupted => "${interrupt_note(cfg)} What is still running is reported to you when it finishes.\n\n",
+        .TimedOut => "The time is up; not everything has finished.\n\n",
+        .Done => "",
+    }
+    let tasks: Vec<TaskSummary> = []
+    for id in ids {
+        if board.task(id) is .Some(task) {
+            tasks.push(summary_of(task, std.perf.now_ns()))
+        }
+    }
+    "${note}${std.json.encode(tasks)}"
+}
+
+fn read_output(cfg: AgentConfig, board: Board, args: TaskOutputArgs) -> str fails { gambit.tools.ToolError } {
+    let task = known_task(cfg, board, args.taskId)?
+    let output = board.output(task.id)
+    let most = std.num.min(args.maxBytes ?? DEFAULT_OUTPUT, MAX_OUTPUT)
+    if output.is_empty() {
+        return if task.status.is_over() { "(no output)" } else { "(no output yet; the task is ${task.status.word()})" }
+    }
+    if output.len() <= most { output } else { "[showing last ${most} bytes]\n${output[output.floor_char_boundary(output.len() - most)..]}" }
+}
+
+/// Runs a command on the board, so that a message can end the wait for it.
+fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    let command = gambit.tools.command_of(cfg.workspace, args)?
+    let background = args.background ?? false
+    let id = new_id()?
+    board.add(Task {
+        id: id.clone(),
+        kind: .Command,
+        title: gambit.files.one_line(command.text),
+        status: .Waiting,
+        background,
+        session: cfg.session.clone(),
+        started_by: cfg.me.clone(),
+    }, Work.Command { workspace: cfg.workspace.clone(), command: command.clone(), data_dir: cfg.data_dir.clone() })
+    let started = "task_id: ${id}\nstatus: ${if background { "started" } else { "still running, moved to the background" }}\ncommand: ${command.text}\n\n"
+    if background {
+        // An agent ends with its answer, the conversation goes on.
+        let note = if cfg.me.is_empty() && !cfg.ends_with_turn {
+            "Its result is reported to you when it ends, so there is no need to wait or check."
+        } else {
+            "If you need its result, wait for it with waitForTasks before you finish."
+        }
+        return "${started}${note}"
+    }
+    match wait_for(cfg, board, [id.clone()], false, .None) {
+        .Stopped => {
+            board.stop(id)
+            fail gambit.tools.ToolError { message: "[command stopped by the user]" }
+        }
+        .Interrupted => if board.detach(id) {
+            return "${started}${interrupt_note(cfg)}"
+        },
+        _ => (),
+    }
+    let output = board.output(id)
+    let task = board.task(id)
+    board.forget(id)
+    if task is .Some(done) && done.status is .Cancelled {
+        fail gambit.tools.ToolError { message: "[command stopped]" }
+    }
+    // A command that could not be started has no exit code to report.
+    if !output.starts_with("exit_code: ") {
+        fail gambit.tools.ToolError { message: output }
+    }
+    output
+}
+
+/// Runs a tool of the board, or `bash` on it. `.None` when it is another tool.
+fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, name: str, arguments: str) -> Option<gambit.tools.ToolResult> needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let tool = gambit.tools.canonical_id(name)
+    if tool != "bash" && !is_delegation(tool) {
+        return .None
+    }
+    try {
+        let text = match tool {
+            "bash" => run_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?,
+            "startTeam" | "teamTasks" | "messageTeam" => run_team_tool(cfg, board, limits, tool, arguments)?,
+            "workflow" => run_workflow(cfg, board, limits, gambit.tools.parse_args<WorkflowArgs>(arguments)?)?,
+            "schedule" => schedule(cfg, board, gambit.tools.parse_args<ScheduleArgs>(arguments)?)?,
+            "spawnAgent" => spawn_agent(cfg, board, limits, gambit.tools.parse_args<SpawnAgentArgs>(arguments)?)?,
+            "runAgents" => run_agents(cfg, board, limits, gambit.tools.parse_args<RunAgentsArgs>(arguments)?)?,
+            "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,
+            "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?)?,
+            "readTaskOutput" => read_output(cfg, board, gambit.tools.parse_args<TaskOutputArgs>(arguments)?)?,
+            "getTaskStatus" => {
+                let args = gambit.tools.parse_args<TaskArgs>(arguments)?
+                std.json.encode(summary_of(known_task(cfg, board, args.taskId)?, std.perf.now_ns()))
+            }
+            "cancelTask" => {
+                let args = gambit.tools.parse_args<TaskArgs>(arguments)?
+                let task = known_task(cfg, board, args.taskId)?
+                board.stop(task.id)
+                if task.status.is_over() { "Task ${task.id} had already ended (${task.status.word()})." } else { "Cancelled \"${task.title}\"." }
+            }
+            _ => {
+                let tasks: Vec<TaskSummary> = board.tasks(cfg.session).map { task => summary_of(task, std.perf.now_ns()) }
+                std.json.encode(tasks)
+            }
+        }
+        .Some(gambit.tools.ToolResult { text, ok: true })
+    } catch {
+        gambit.tools.ToolError { message } => .Some(gambit.tools.ToolResult { text: message.clone(), ok: false })
+    }
+}

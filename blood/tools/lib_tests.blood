@@ -1,0 +1,263 @@
+namespace gambit.tools
+
+const W: Workspace = Workspace { root: "/w" }
+
+/// Runs a tool for someone who works alone.
+priv fn alone(ws: Workspace, name: str, arguments: str, visible: |str, str| -> bool, stopped: || -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { Drafts.Alone } { execute(ws, name, arguments, visible, stopped) }
+}
+
+/// Runs a tool in `/w` with every file visible.
+priv fn call(name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    alone(W, name, arguments, { _, _ => true }, { => false })
+}
+
+priv fn ok(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let result = call(name, arguments)
+    if !result.ok {
+        let _ = dbg(result.text.clone())
+    }
+    assert result.ok
+    result.text.clone()
+}
+
+priv fn refused(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let result = call(name, arguments)
+    if result.ok {
+        let _ = dbg(result.text.clone())
+    }
+    assert !result.ok
+    result.text.clone()
+}
+
+test "schemas come from the argument structs" {
+    let defs = provide { std.sys.MemFs } { tool_defs(W) }
+    assert defs.len() == 8
+    let read = std.json.Value.parse(defs[0].function.parameters)?
+    assert read.get("type")?.as_str() == .Some("object")
+    let path = read.get("properties")?.get("path")?
+    assert (path.get("description")?.as_str() ?? "").starts_with("Workspace-relative file or directory path")
+    let required = read.get("required")?
+    assert required.len() == 1 && required.at(0)?.as_str() == .Some("path")
+}
+
+test "calls with wrong arguments explain what is wrong" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert refused("read", "{\"path\":7}").starts_with("Invalid arguments:")
+        assert refused("read", "{}").contains("path")
+        assert refused("read", "{\"path\":\" \"}") == "Parameter \"path\" must be a non-empty string."
+        assert refused("nope", "{}").starts_with("Unknown tool \"nope\"")
+    }
+}
+
+test "read shows numbered lines and paging" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "alpha\nbeta\ngamma\n")?
+        let all = ok("read", "{\"path\":\"a.txt\"}")
+        assert all.contains("<path>a.txt</path>") && all.contains("1: alpha") && all.contains("3: gamma")
+        assert all.contains("(End of file - total 3 lines)")
+        let page = ok("readFile", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":1}")
+        assert page.contains("2: beta") && !page.contains("1: alpha") && page.contains("Use offset=3 to continue")
+        assert refused("read", "{\"path\":\"a.txt\",\"offset\":9}").contains("out of range")
+        assert refused("read", "{\"path\":\"nope.txt\"}") == "File not found: nope.txt"
+    }
+}
+
+test "read lists folders" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.write_text("/w/a.txt", "a")?
+        let listed = ok("read", "{\"path\":\".\"}")
+        assert listed.contains("<type>directory</type>") && listed.contains("a.txt\nsub/")
+    }
+}
+
+test "tools stay inside the workspace" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/workshop")?
+        std.sys.write_text("/secret.txt", "s")?
+        for path in ["../secret.txt", "/secret.txt", "/workshop/x.txt", "a/../../secret.txt"] {
+            assert refused("read", "{\"path\":\"${path}\"}").starts_with("Access denied")
+            assert refused("write", "{\"path\":\"${path}\",\"content\":\"x\"}").starts_with("Access denied")
+        }
+        let patch = "{\"patch\":\"--- a/../secret.txt\\n+++ b/../secret.txt\\n@@ -1 +1 @@\\n-s\\n+t\\n\"}"
+        assert refused("patchFile", patch).starts_with("Access denied")
+        assert std.sys.Fs.read_text("/secret.txt")? == "s"
+    }
+}
+
+test "a link does not lead out of the workspace" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/out/secret.txt", "s")?
+        std.sys.Fs.symlink("/out", "/w/link")?
+        assert refused("read", "{\"path\":\"link/secret.txt\"}").starts_with("Access denied")
+        assert refused("write", "{\"path\":\"link/new.txt\",\"content\":\"x\"}").starts_with("Access denied")
+    }
+}
+
+test "extra folders can be read but not changed" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/skills/x")?
+        std.sys.write_text("/skills/x/SKILL.md", "steps")?
+        let ws = Workspace { root: "/w", readable: ["/skills"] }
+        assert alone(ws, "read", "{\"path\":\"/skills/x/SKILL.md\"}", { _, _ => true }, { => false }).ok
+        assert !alone(ws, "write", "{\"path\":\"/skills/x/SKILL.md\",\"content\":\"\"}", { _, _ => true }, { => false }).ok
+    }
+}
+
+test "write creates files and their folders" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert ok("write", "{\"path\":\"a/b/new.txt\",\"content\":\"hello\"}") == "Wrote 5 bytes to new file a/b/new.txt."
+        assert ok("write", "{\"path\":\"a/b/new.txt\",\"content\":\"bye\"}") .starts_with("Wrote 3 bytes to a/b/new.txt.\n\nDiff:\n```diff\ndiff --git a/a/b/new.txt b/a/b/new.txt\n")
+        assert std.sys.Fs.read_text("/w/a/b/new.txt")? == "bye"
+    }
+}
+
+test "edit needs one match unless told to replace all" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "x y x")?
+        assert ok("edit", "{\"path\":\"a.txt\",\"oldString\":\"y\",\"newString\":\"z\"}") .starts_with("Edited a.txt.\n\nDiff:\n```diff\n")
+        assert refused("edit", "{\"path\":\"a.txt\",\"oldString\":\"x\",\"newString\":\"w\"}").starts_with("Found multiple matches")
+        assert refused("edit", "{\"path\":\"a.txt\",\"oldString\":\"nope\",\"newString\":\"w\"}").starts_with("Could not find oldString")
+        let _ = ok("edit", "{\"path\":\"a.txt\",\"oldString\":\"x\",\"newString\":\"w\",\"replaceAll\":true}")
+        assert std.sys.Fs.read_text("/w/a.txt")? == "w z w"
+    }
+}
+
+test "edit keeps Windows line endings" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "one\r\ntwo\r\nthree\r\n")?
+        let _ = ok("edit", "{\"path\":\"a.txt\",\"oldString\":\"one\\ntwo\",\"newString\":\"1\\n2\"}")
+        assert std.sys.Fs.read_text("/w/a.txt")? == "1\r\n2\r\nthree\r\n"
+    }
+}
+
+test "glob and grep search without another program" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/src/deep")?
+        std.sys.Fs.make_dir_all("/w/.git")?
+        std.sys.write_text("/w/.gitignore", "ignored.txt\n")?
+        std.sys.write_text("/w/ignored.txt", "beta")?
+        std.sys.write_text("/w/top.txt", "beta top\r\n")?
+        std.sys.write_text("/w/src/a.blood", "fn alpha() {}\nfn beta() {}\n")?
+        std.sys.write_text("/w/src/deep/b.blood", "x\n\nfn beta()\n")?
+        std.sys.Fs.write("/w/src/bin.dat", b"beta\x00")?
+
+        assert ok("glob", "{\"pattern\":\"**/*.blood\"}") == "src/a.blood\nsrc/deep/b.blood"
+        assert ok("glob", "{\"pattern\":\"src/*.blood\"}") == "src/a.blood"
+        assert ok("glob", "{\"pattern\":\"*.blood\",\"path\":\"src/deep\"}") == "src/deep/b.blood"
+        assert ok("glob", "{\"pattern\":\"*.nope\"}") == "No files found."
+
+        assert ok("grep", "{\"pattern\":\"beta\"}") == "src/a.blood:2:fn beta() {}\nsrc/deep/b.blood:3:fn beta()\ntop.txt:1:beta top"
+        assert ok("grep", "{\"pattern\":\"^fn \\\\w+\",\"glob\":\"a.*\"}") == "src/a.blood:1:fn alpha() {}\nsrc/a.blood:2:fn beta() {}"
+        assert ok("grep", "{\"pattern\":\"top$\",\"path\":\"top.txt\"}") == "top.txt:1:beta top"
+        assert ok("grep", "{\"pattern\":\"x\\\\s+fn\"}") == "No matches found."
+        assert refused("grep", "{\"pattern\":\"(\"}").starts_with("Invalid pattern")
+        assert refused("grep", "{\"pattern\":\"a\",\"path\":\"gone\"}") == "Path not found: gone"
+    }
+}
+
+test "searches leave out files that may not be read" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "key")?
+        std.sys.write_text("/w/secret.txt", "key")?
+        let visible = alone(W, "grep", "{\"pattern\":\"key\"}", { path, _ => !path.contains("secret") }, { => false })
+        assert visible.text == "a.txt:1:key"
+    }
+}
+
+test "bash reports its exit code and output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
+        let out = alone(ws, "bash", "{\"command\":\"echo hi; echo no >&2; exit 3\"}", { _, _ => true }, { => false })
+        assert out.ok
+        assert out.text == "exit_code: 3\n\nstdout:\nhi\n\n\nstderr:\nno\n"
+        let missing = alone(Workspace { root: ws.root.clone(), bash: "no-such-shell" }, "bash", "{\"command\":\"ls\"}", { _, _ => true }, { => false })
+        assert !missing.ok && missing.text.starts_with("Cannot start no-such-shell")
+    }
+}
+
+test "a running command ends when told to, out of time, or done with a job left behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
+        let started = std.sys.Clock.now()
+        let stopped = alone(ws, "bash", "{\"command\":\"sleep 30; echo late > late.txt\"}", { _, _ => true }, { => std.sys.Clock.now() - started > 300_000_000 })
+        assert !stopped.ok && stopped.text == "[command stopped by the user]"
+        let slow = alone(ws, "bash", "{\"command\":\"echo early; sleep 30\",\"timeoutMs\":1500}", { _, _ => true }, { => false })
+        assert slow.text.starts_with("exit_code: 124") && slow.text.contains("early") && slow.text.contains("timed out after 1500 ms")
+        let server = alone(ws, "bash", "{\"command\":\"sleep 30 & echo started\"}", { _, _ => true }, { => false })
+        assert server.text.starts_with("exit_code: 0") && server.text.contains("started")
+        assert std.sys.Clock.now() - started < 15_000_000_000
+        assert !std.sys.Fs.exists("${ws.root}/late.txt")?
+    }
+}
+
+test "long output neither blocks nor floods" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
+        let out = alone(ws, "bash", "{\"command\":\"head -c 3000000 /dev/zero | tr '\\\\0' x; echo end >&2\"}", { _, _ => true }, { => false })
+        assert out.ok && out.text.contains("[truncated ") && out.text.ends_with("stderr:\nend\n") && out.text.len() < 70_000
+    }
+}
+
+test "a preview shows the change without making it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "one\ntwo\n")?
+        let edit = preview(W, "edit", "{\"path\":\"a.txt\",\"oldString\":\"two\",\"newString\":\"2\"}") ?? ""
+        assert edit.contains("-two\n+2\n") && edit.contains("a.txt")
+        assert (preview(W, "write", "{\"path\":\"b.txt\",\"content\":\"new\\n\"}") ?? "").contains("+new")
+        assert preview(W, "bash", "{\"command\":\"ls\"}").is_none()
+        assert std.sys.Fs.read_text("/w/a.txt")? == "one\ntwo\n" && !std.sys.Fs.exists("/w/b.txt")?
+    }
+}
+
+priv fn run_in(ws: Workspace, name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    alone(ws, name, arguments, { _, _ => true }, { => false })
+}
+
+test "memories and skills are tools once there is a place for them" {
+    let memory = gambit.memory.Store { dir: "/data/memory", project: "/w" }
+    let ws = Workspace { root: "/w", memory: .Some(memory), shelves: gambit.skills.shelves("/w", "/data", .None) }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert tool_defs(ws).len() == 10
+        gambit.files.save("/w/.agents/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\nallowed-tools: Read, Bash(git add:*)\n---\nDo it.")?
+        let defs = tool_defs(ws)
+        assert defs.len() == 11 && defs[10].function.description.contains("- tidy (project) — Tidies up")
+        assert defs[8].function.parameters.contains("\"enum\":[\"user\",\"feedback\",\"project\",\"reference\"]")
+
+        let note = "{\"type\":\"project\",\"name\":\"Host\",\"description\":\"Runs on Fly\",\"content\":\"Fly\"}"
+        assert run_in(ws, "writeMemory", note).text == "Saved project memory \"Host\" (this project)."
+        assert run_in(ws, "writeMemory", note).text == "Updated project memory \"Host\" (this project)."
+        assert !run_in(ws, "writeMemory", "{\"type\":\"other\",\"name\":\"a\",\"description\":\"b\",\"content\":\"c\"}").ok
+        assert run_in(ws, "deleteMemory", "{\"name\":\"host\"}").text == "Forgot project memory \"Host\"."
+        assert run_in(ws, "deleteMemory", "{\"name\":\"host\"}") == ToolResult { text: "No saved memory is named \"host\".", ok: false }
+
+        let active = run_in(ws, "activateSkill", "{\"name\":\"tidy\"}")
+        assert active.ok && active.text.contains("Do it.") && active.active == .Some(Active { source: "skill \"tidy\"", allowed: ["Read", "Bash(git add:*)"] })
+        assert run_in(ws, "activateSkill", "{\"name\":\"x\"}").text == "Skill not found: x. Available skills: tidy"
+    }
+}
+
+test "todos are counted" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert ok("updateTodos", "{\"todos\":[{\"content\":\"a\",\"status\":\"completed\"},{\"content\":\"b\",\"status\":\"in_progress\"}]}") == "1 of 2 done."
+        assert ok("updateTodos", "{\"todos\":[]}") == "Cleared the todo list."
+    }
+}

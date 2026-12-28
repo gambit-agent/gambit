@@ -1,0 +1,260 @@
+/// The books: `usage.jsonl` beside the transcript of a conversation, and `~/.gambit/usage/<day>.jsonl`
+/// for all of them, one request per line. The TypeScript version reads and writes the same files.
+namespace gambit.usage
+
+const DAY_NS: i64 = 86_400_000_000_000
+const LIMIT_KIND: str = "limit"
+/// Entry of `config.json` for conversations without a limit of their own.
+const LIMIT_SETTING: str = "spendingLimit"
+
+/// What a request was made for.
+@derive(std.Eq, std.Show, Copy)
+pub enum Purpose {
+    Conversation,
+    Agent,
+    Search,
+    Summary,
+}
+
+fn Purpose.word(purpose: Purpose) -> str {
+    match purpose {
+        .Conversation => "conversation",
+        .Agent => "agent",
+        .Search => "search",
+        .Summary => "summary",
+    }
+}
+
+/// One request, or one change of the limit.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Entry {
+    @std.Json(omit_empty)
+    pub kind: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub at: Option<str> = .None,
+    pub source: str = "",
+    /// Task of the agent it was made for.
+    @std.Json(omit_empty)
+    pub taskId: Option<str> = .None,
+    pub modelId: str = "",
+    /// All input, cached or not.
+    pub input: u64 = 0,
+    pub cacheRead: u64 = 0,
+    pub cacheWrite: u64 = 0,
+    pub output: u64 = 0,
+    pub costUsd: f64 = 0.0,
+    /// How the cost is known: `billed` by the provider, `estimated` from list prices, `included` in a
+    /// subscription or free at home, or `unknown`.
+    pub basis: str = "",
+    @std.Json(omit_empty)
+    pub conversationId: Option<str> = .None,
+}
+
+/// A line that sets the limit. `null` stands for none.
+@derive(std.Json)
+struct LimitLine {
+    kind: str,
+    value: Option<f64>,
+}
+
+/// The books of one conversation.
+@derive(std.Eq, std.Show)
+pub struct Book {
+    /// `~/.gambit`. Without one, nothing is kept.
+    pub data_dir: str,
+    pub session: str,
+}
+
+/// What some requests took together.
+@derive(std.Eq, std.Show, Copy)
+pub struct Totals {
+    pub requests: u64 = 0,
+    pub input: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub output: u64 = 0,
+    pub cost: f64 = 0.0,
+    pub is_estimated: bool = false,
+    /// Requests without a known price.
+    pub unknown: u64 = 0,
+}
+
+/// More was spent than the user allowed.
+@derive(std.Eq, std.Show, Copy, std.Json)
+pub struct Reached {
+    pub spent: f64,
+    pub limit: f64,
+}
+
+/// A request as it is written down.
+pub fn entry_of(purpose: Purpose, task: str, model: str, usage: gambit.providers.Usage) -> Entry {
+    let provider = gambit.providers.model_name(model).provider
+    let basis = if provider.is_included() {
+        "included"
+    } else if purpose is .Search || provider == gambit.providers.Provider.OpenRouter {
+        "billed"
+    } else if usage.cost > 0.0 {
+        "estimated"
+    } else {
+        "unknown"
+    }
+    Entry {
+        source: purpose.word(),
+        taskId: if task.is_empty() { .None } else { .Some(task.clone()) },
+        modelId: model.clone(),
+        input: usage.prompt_tokens,
+        cacheRead: usage.cache_read,
+        cacheWrite: usage.cache_write,
+        output: usage.completion_tokens,
+        costUsd: usage.cost,
+        basis,
+    }
+}
+
+fn Book.path(book: Book) -> str { gambit.paths.join(gambit.paths.join(gambit.paths.join(book.data_dir, "conversations"), book.session), "usage.jsonl") }
+
+/// The file for a day where the user is.
+fn day_path(data_dir: str, time: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(time) ?? 0
+    let day = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: time.ns + offset * 1_000_000_000 }), "%Y-%m-%d")
+    gambit.paths.join(gambit.paths.join(data_dir, "usage"), "${day}.jsonl")
+}
+
+/// Adds a line. Several tasks and programs may do so at the same time, hence in one write.
+fn add_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = match try std.sys.Fs.open(path, .Append) {
+        .Ok(opened) => move opened,
+        .Err(_) => {
+            std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? "")?
+            std.sys.Fs.open(path, .Append)?
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))?
+}
+
+fn read_lines(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+fn entries_in(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        let parsed: Option<Entry> = try { .Some(std.json.decode<Entry>(line)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(entry) && entry.kind.is_none() && !entry.modelId.is_empty() {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// Writes down a request. Answers with why that could not be done, or nothing.
+pub fn Book.record(book: Book, entry: Entry) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if book.data_dir.is_empty() || book.session.is_empty() {
+        return ""
+    }
+    match try book.write(entry) {
+        .Ok(_) => "",
+        .Err(error) => not_saved(error),
+    }
+}
+
+fn not_saved(error: std.sys.IoError) -> str { "Could not save what a request cost: ${std.text.show(error.kind)}" }
+
+/// Adds a request to the book of the conversation and to that of the day. Answers with how many
+/// bytes the first one grew.
+fn Book.write(book: Book, entry: Entry) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let line = Entry { at: .Some(std.time.format_rfc3339(now)), ..entry.clone() }
+    let text = std.json.encode(line)
+    add_line(book.path(), text)?
+    add_line(day_path(book.data_dir, now), std.json.encode(Entry { conversationId: .Some(book.session.clone()), ..line }))?
+    text.len() + 1
+}
+
+/// All requests of the conversation, its agents' included.
+pub fn Book.entries(book: Book) -> Vec<Entry> needs { std.sys.Fs } { entries_in(read_lines(book.path())) }
+
+/// The limit in the lines of a conversation: none said, no limit, or an amount.
+fn limit_in(text: str) -> Option<Option<f64>> {
+    // Most conversations have none, and this is asked before every request.
+    if !text.contains("\"kind\":\"limit\"") {
+        return .None
+    }
+    let found: Option<Option<f64>> = .None
+    for line in text.lines() {
+        let parsed: Option<LimitLine> = try { .Some(std.json.decode<LimitLine>(line)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(limit) && limit.kind == LIMIT_KIND {
+            found = .Some(limit.value)
+        }
+    }
+    found
+}
+
+fn usual_limit(data_dir: str) -> Option<f64> needs { std.sys.Fs } {
+    let .Some(value) = gambit.config.read_setting(data_dir, LIMIT_SETTING) else { return .None }
+    let amount = std.num.parse_f64(value.encode()) ?? 0.0
+    if amount > 0.0 { .Some(amount) } else { .None }
+}
+
+/// The limit of the conversation, or the one for all.
+pub fn Book.limit(book: Book) -> Option<f64> needs { std.sys.Fs } { limit_in(read_lines(book.path())) ?? usual_limit(book.data_dir) }
+
+/// Whether the conversation has cost what it may.
+pub fn Book.reached(book: Book) -> Option<Reached> needs { std.sys.Fs } {
+    if book.data_dir.is_empty() || book.session.is_empty() {
+        return .None
+    }
+    let text = read_lines(book.path())
+    let allowed = limit_in(text) ?? usual_limit(book.data_dir)
+    let .Some(limit) = allowed else { return .None }
+    let spent = sum(entries_in(text)).cost
+    if spent >= limit { .Some(Reached { spent, limit }) } else { .None }
+}
+
+/// Sets the limit of the conversation, or lifts it.
+pub fn Book.set_limit(book: Book, limit: Option<f64>) -> bool needs { std.sys.Fs } {
+    let saved: Result<(), std.sys.IoError> = try add_line(book.path(), std.json.encode(LimitLine { kind: LIMIT_KIND, value: limit }))
+    saved.is_ok()
+}
+
+/// Sets the limit for conversations that have none of their own.
+fn set_usual_limit(data_dir: str, limit: Option<f64>) -> bool needs { std.sys.Fs } {
+    let value: std.json.Value = if limit is .Some(amount) { std.json.Value.parse(std.text.fmt_f64_fixed(amount, 2)) ?? std.json.Value.Null } else { std.json.Value.Null }
+    gambit.config.write_setting(data_dir, LIMIT_SETTING, .Some(value))
+}
+
+pub fn sum(entries: Vec<Entry>) -> Totals {
+    let out = Totals {}
+    for entry in entries {
+        out.requests += 1
+        out.input += entry.input
+        out.cache_read += entry.cacheRead
+        out.output += entry.output
+        out.cost += entry.costUsd
+        out.is_estimated = out.is_estimated || entry.basis == "estimated"
+        out.unknown += if entry.basis == "unknown" { 1 } else { 0 }
+    }
+    out
+}
+
+/// What the last days have cost over all conversations, today included.
+fn sum_days(data_dir: str, days: i64) -> Totals needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let all: Vec<Entry> = []
+    for back in 0..days {
+        all.append_move(entries_in(read_lines(day_path(data_dir, std.time.Timestamp { ns: now - back * DAY_NS }))))
+    }
+    sum(all)
+}
+
+/// What a conversation has used without its agents, whose tasks know that themselves.
+pub fn Book.own_usage(book: Book) -> gambit.providers.Usage needs { std.sys.Fs } {
+    let out = gambit.providers.Usage {}
+    for entry in book.entries() {
+        if entry.taskId.is_none() {
+            out = gambit.providers.usage_add(out, gambit.providers.Usage {
+                prompt_tokens: entry.input, completion_tokens: entry.output, total_tokens: entry.input + entry.output,
+                cost: entry.costUsd, cache_read: entry.cacheRead, cache_write: entry.cacheWrite,
+            })
+        }
+    }
+    out
+}

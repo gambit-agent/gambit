@@ -1,0 +1,134 @@
+namespace gambit.hooks
+
+const ROOT: str = "/w"
+
+priv fn parsed(hooks: str, mut problems: Vec<str>) -> Vec<Hook> { parse("{\"hooks\":${hooks}}", "hooks.json", mut problems) }
+
+/// Hooks for one event with one handler, in a folder of the disk.
+priv fn single(root: str, event: str, handler: str, matcher: str) -> Hooks {
+    let problems: Vec<str> = []
+    let list = parsed("{\"${event}\":[{\"matcher\":\"${matcher}\",\"hooks\":[${handler}]}]}", mut problems)
+    assert problems.is_empty()
+    Hooks { list, root: root.clone(), bash: gambit.paths.join(root, "missing"), data_dir: root.clone(), session: "s1" }
+}
+
+priv fn command(text: str) -> Occasion {
+    let arguments = std.json.object()
+    arguments.push("command", text_value(text))
+    Occasion { event: "PreToolUse", tool: "bash", arguments: arguments.finish().encode() }
+}
+
+test "what can be used is read, and the rest is named" {
+    let problems: Vec<str> = []
+    let hooks = parsed("{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"check\",\"if\":\"Bash(git commit:*)\",\"timeout\":5,\"onFailure\":\"block\"},{\"type\":\"prompt\",\"prompt\":\"x\"},{\"command\":\" \"}]},{\"matcher\":\"(\",\"hooks\":[{\"command\":\"x\"}]},{\"hooks\":[{\"command\":\"x\",\"if\":\"Bash(\"}]},{\"command\":\"x\"}],\"Stop\":[{\"hooks\":[{\"command\":\"x\",\"if\":\"Bash\"},{\"command\":\"npm test\",\"async\":true}]}],\"BeforeLunch\":[]}", mut problems)
+    assert hooks.len() == 2 && hooks[0].strict && hooks[0].limit_ns == 5_000_000_000 && hooks[0].condition == "Bash(git commit:*)"
+    assert hooks[1].command == "npm test" && hooks[1].in_background && hooks[1].limit_ns == DEFAULT_LIMIT_NS
+    let all = std.text.join(problems, "\n")
+    assert problems.len() == 7
+    for part in ["only \"command\" is supported", "has no command", "matcher \"(\"", "is not of the form", "needs a list of \"hooks\"", "only tool events", "no event \"BeforeLunch\""] {
+        assert all.contains(part)
+    }
+    let none: Vec<str> = []
+    assert parse("{\"hooks\":{},\"disableAllHooks\":true}", "f", mut none).is_empty() && none.is_empty()
+    assert parse("{", "f", mut none).is_empty() && none[0].starts_with("f: it is not valid JSON")
+}
+
+test "files are merged, and an untrusted project's hooks are not active" {
+    let map = std.sys.EnvMap.from([("A", "b")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        gambit.files.save("/data/hooks.json", "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"one\"}]}]}}")?
+        gambit.files.save("/w/.gambit/hooks.json", "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"two\"},{\"command\":\"one\"}]}]}}")?
+        let trusted = load("/data", ROOT, "bash", true)
+        assert trusted.list.map({ hook => hook.command.clone() }) == ["one", "two"] && trusted.describe().contains("Stop:\n- one | ")
+        let careful = load("/data", ROOT, "bash", false)
+        assert careful.list.len() == 1 && careful.problems.len() == 1 && careful.describe().contains("not trusted")
+    }
+}
+
+test "matchers know the names of Gambit and of Claude Code" {
+    let cases: Vec<(str, str, bool)> = [
+        ("", "bash", true), ("*", "bash", true), ("Bash", "bash", true), ("bash", "executeShell", true), ("Bash", "read", false),
+        ("Edit|Write", "patchFile", true), ("Edit, Write", "edit", true), ("^Bash$", "bash", true), ("Agent", "runAgents", true),
+        ("mcp__github", "mcp__github__create_issue", true), ("mcp__github__.*", "mcp__github__create_issue", true), ("mcp__git", "mcp__github__create_issue", false),
+    ]
+    for (matcher, tool, expected) in cases {
+        if matches_tool(matcher, tool) != expected {
+            let _ = dbg("${matcher} on ${tool}")
+        }
+        assert matches_tool(matcher, tool) == expected
+    }
+    assert matches_subject("startup|resume", "resume") && !matches_subject("startup|resume", "clear") && matches_subject("^my-", "my-agent")
+}
+
+priv fn decide(word: str) -> str { "{\"hookSpecificOutput\":{\"permissionDecision\":\"${word}\",\"permissionDecisionReason\":\"because\",\"additionalContext\":\"note\"}}" }
+
+priv fn read(event: str, code: i64, stdout: str, stderr: str) -> Outcome { read_answer(event, Answer { code, stdout: stdout.clone(), stderr: stderr.clone() }) }
+
+test "exit codes and JSON mean what they mean in Claude Code" {
+    assert read("PreToolUse", 2, "", "no commits today").blocked == .Some("no commits today")
+    assert read("PreToolUse", 2, decide("allow"), "still no").blocked == .Some("because")
+    let denied = read("PreToolUse", 0, decide("deny"), "")
+    assert denied.blocked == .Some("because") && denied.context == ["note"]
+    let asked = read("PreToolUse", 0, decide("ask"), "")
+    assert asked.asks && asked.reason == "because" && asked.blocked.is_none()
+    assert read("PreToolUse", 0, "just text", "") == Outcome {}
+    assert read("PostToolUse", 2, "", "lint failed").context == ["lint failed"]
+    assert read("PostToolUse", 0, "{\"decision\":\"block\",\"reason\":\"lint failed\"}", "").context == ["lint failed"]
+    assert read("UserPromptSubmit", 0, "branch: main", "").context == ["branch: main"]
+    assert read("UserPromptSubmit", 0, "{\"continue\":false,\"stopReason\":\"secret\"}", "").blocked == .Some("secret")
+    assert read("Stop", 0, "{\"decision\":\"block\",\"reason\":\"tests fail\"}", "").unfinished() is .Some(_)
+    assert read("Stop", 2, "{\"continue\":false}", "more").unfinished().is_none() && Outcome {}.unfinished().is_none()
+    assert read("SessionStart", 0, "x".repeat(20_000), "").context[0].len() < 10_100
+    let both = combine([read("PreToolUse", 0, decide("allow"), ""), asked])
+    assert both.asks && !both.allows
+}
+
+priv fn back(changed: str, before: str) -> str { tool_input(std.json.Value.parse(changed) ?? std.json.Value.Null, before) }
+
+test "arguments go out and come back under the names each side knows" {
+    let given = "{\"path\":\"a.ts\",\"oldString\":\"x\"}"
+    let told = hook_input(given)
+    assert text_field(told, "file_path") == "a.ts" && text_field(told, "old_string") == "x"
+    assert back("{\"path\":\"a.ts\",\"file_path\":\"b.ts\"}", "{\"path\":\"a.ts\"}") == "{\"path\":\"b.ts\"}"
+    assert back("{\"file_path\":\"b.ts\"}", "{\"path\":\"a.ts\"}") == "{\"path\":\"b.ts\"}"
+    // This tool has an argument of that name itself.
+    assert back("{\"path\":\"a.ts\",\"file_path\":\"b.ts\"}", "{\"file_path\":\"a.ts\"}") == "{\"path\":\"a.ts\",\"file_path\":\"b.ts\"}"
+}
+
+test "hooks run in the project and get the call on their input" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-hooks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let bash = gambit.paths.bash_program()
+        let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: root.clone(), project: root.clone(), trusted: false }, root: root.clone(), home: .None }
+
+        let sees = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"cat > \\\"$$GAMBIT_PROJECT_DIR/seen.json\\\"; [ \\\"$$CLAUDE_PROJECT_DIR\\\" = \\\"$$GAMBIT_PROJECT_DIR\\\" ]\"}", "") }
+        let edit = Occasion { event: "PreToolUse", tool: "edit", arguments: "{\"path\":\"a.ts\"}", agent: "a1", role: "worker", data: [("tool_use_id", text_value("t1"))] }
+        let seen = sees.run(.Some(judge.clone()), edit, { => false })
+        assert seen == Outcome {}
+        let input = std.json.Value.parse(std.sys.Fs.read_text(gambit.paths.join(root, "seen.json"))?)?
+        assert text_field(input, "session_id") == "s1" && text_field(input, "tool_name") == "Edit" && text_field(input, "agent_type") == "worker" && text_field(input, "tool_use_id") == "t1"
+        assert std.sys.Fs.list(gambit.paths.join(root, "tmp"))?.is_empty()
+
+        // A condition finds the command wherever it stands.
+        let guard = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"echo 'not yet' >&2; exit 2\",\"if\":\"Bash(git commit:*)\"}", "Bash") }
+        assert guard.run(.Some(judge.clone()), command("npm test && git commit -am x"), { => false }).blocked == .Some("not yet")
+        assert guard.run(.Some(judge.clone()), command("git status"), { => false }) == Outcome {}
+
+        // One that fails is passed over unless it says otherwise.
+        let broken = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"echo broken >&2; exit 1\"}", "") }.run(.None, command("ls"), { => false })
+        assert broken.blocked.is_none() && broken.warnings[0].contains("failed with exit code 1: broken. It was passed over.")
+        let strict = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"no-such-program-here\",\"args\":[\"x\"],\"onFailure\":\"block\"}", "") }.run(.None, command("ls"), { => false })
+        assert (strict.blocked ?? "").contains("could not be started")
+        let started = std.perf.now_ns()
+        let slow = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"sleep 20 & sleep 20\",\"timeout\":0.5,\"onFailure\":\"block\"}", "") }.run(.None, command("ls"), { => false })
+        assert (slow.blocked ?? "").contains("stopped after 0.5 seconds")
+        // Nobody waits for one in the background.
+        let quiet = Hooks { bash: bash.clone(), ..single(root, "Notification", "{\"command\":\"sleep 1; echo done > done.txt\",\"async\":true}", "question") }
+        assert quiet.run(.None, Occasion { event: "Notification", subject: "question" }, { => false }) == Outcome {}
+        assert std.perf.now_ns() - started < 5_000_000_000
+        let waits = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"until [ -e done.txt ]; do sleep 0.1; done\",\"timeout\":20,\"onFailure\":\"block\"}", "") }
+        assert waits.run(.None, command("ls"), { => false }) == Outcome {}
+    }
+}

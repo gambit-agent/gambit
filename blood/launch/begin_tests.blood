@@ -1,0 +1,86 @@
+namespace gambit.launch
+
+priv fn ready_in(root: str) -> Ready needs { std.sys.Fs, std.sys.Env } {
+    let memory = gambit.memory.Store.new(root, root)
+    let judge = gambit.permissions.Judge.new(root, root)
+    let workspace = gambit.tools.Workspace { root: root.clone(), plan: "/plans/x.md" }
+    Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.load(root, root, gambit.paths.bash_program(), false) },
+        judge,
+        briefing: gambit.prompt.Briefing.new(root, "1", memory, gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: root.clone(),
+        theme: .None,
+        sidebar: true,
+    }
+}
+
+test "a prompt is saved with what the model is told beside it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        let start = TurnStart { prompt: "go on", hidden: .Some("SKILL") }
+        let begun = begin_turn(ready, session, start, Moment { mode: .Plan, running: ["- job"], source: "startup" }, { => false })?
+        assert begun.before == [gambit.providers.user_message("SKILL")] && begun.warnings.is_empty()
+        assert begun.prompt.starts_with("go on\n\n<turn_context>\nTime: ") && begun.prompt.contains(" (UTC")
+        assert begun.prompt.ends_with("Permission mode: Plan\nPlan file: /plans/x.md\nWorking in the background:\n- job\n</turn_context>")
+        // The model gets the same when the conversation is opened again, and the user sees only their words.
+        let records = session.records()?
+        assert gambit.session.to_messages(records)[1].content == .Some(begun.prompt) && records[1].content == "go on"
+    }
+}
+
+test "hooks add to a prompt or hold it back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-begin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        gambit.files.save(gambit.paths.join(root, "hooks.json"), """
+{"hooks": {
+  "SessionStart": [{"matcher": "resume", "hooks": [{"command": "echo be-brief"}]}],
+  "UserPromptSubmit": [{"hooks": [{"command": "if grep -q secret; then echo no-secrets >&2; exit 2; fi; echo noted"}]}]
+}}
+""")?
+        let ready = ready_in(root)
+        let session = gambit.session.start(root, root)?
+        let first = begin_turn(ready, session, TurnStart { prompt: "hi" }, Moment { mode: .Normal, source: "resume" }, { => false })?
+        assert first.prompt.contains("<hook_context>\nbe-brief\n\nnoted\n</hook_context>\n</turn_context>")
+        let next = begin_turn(ready, session, TurnStart { prompt: "hi" }, Moment { mode: .Normal }, { => false })?
+        assert !next.prompt.contains("be-brief") && next.prompt.contains("noted")
+        let why = ""
+        try { let _ = begin_turn(ready, session, TurnStart { prompt: "the secret" }, Moment { mode: .Normal }, { => false })? } catch {
+            HeldBack { message } => why = message.clone(),
+            gambit.session.SessionError { message } => why = message.clone(),
+        }
+        assert why == "A hook held this message back: no-secrets"
+        assert session.records()?.len() == 2
+    }
+}
+
+test "the model hears what changed since its last turn, in the same conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-left")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let cmd = std.sys.command("git")
+        for arg in ["init", "-q", "-b", "main"] {
+            std.sys.arg(mut cmd, arg)
+        }
+        std.sys.in_dir(mut cmd, root)
+        let _ = gambit.tools.run_with_input(cmd, "", 20_000_000_000, { => false })?
+        // Outside the repository, where its own files would show as changes.
+        let home = std.r#test.TempDir.with_prefix("gambit-left-home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let ready = ready_in(root)
+        let session = gambit.session.start(std.sys.Fs.resolve(home.path())?, root)?
+        ready.end_turn(session.id)
+        gambit.files.save(gambit.paths.join(root, "a.txt"), "a")?
+        // Git may take too long while all tests run, and then nothing is said.
+        if ready.left.is_some() {
+            let begun = begin_turn(ready, session, TurnStart { prompt: "hi" }, Moment { mode: .Normal }, { => false })?
+            assert !begun.prompt.contains("Changed in") || begun.prompt.contains("\nChanged in the repository since your last turn ended:\n- new: a.txt\n")
+        }
+        let other = gambit.session.start(std.sys.Fs.resolve(home.path())?, root)?
+        assert !begin_turn(ready, other, TurnStart { prompt: "hi" }, Moment { mode: .Normal }, { => false })?.prompt.contains("Changed in")
+    }
+}

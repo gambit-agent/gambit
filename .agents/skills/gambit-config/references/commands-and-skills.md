@@ -1,112 +1,62 @@
-# Slash Commands, Prompt Templates, and Skills
+# Slash commands, templates and skills
 
-## Custom slash commands
+## Slash commands
 
-### Discovery
-
-- Project: `<workspace>/.gambit/commands/**/*.md`
-- User: `$GAMBIT_DATA_HOME/commands/**/*.md` (default `~/.gambit/commands/**/*.md`)
-- All `.md` files recursively (dotfiles included, symlinks not followed).
-- The command id is the path relative to the commands directory without `.md`. A file in a subfolder gets a namespace: `review/security.md` -> id `review/security`, invoked as `/review/security`. A unique bare name (`/security`) also resolves; an ambiguous bare name errors and lists the full ids.
-- Project commands shadow user commands by file name: a project command with the same base name hides the user command even if namespaces differ.
-- Built-in command names take precedence over custom commands. Do not create custom commands named `help`, `clear`, `model`, `connect`, `themes`, `sidebar`, `mcp`, etc. - they will not be reachable.
-- Loaded fresh when executed; listings/autocomplete use a 5-second cache.
-
-### Frontmatter
+Markdown files in `.gambit/commands/` of the workspace and in `~/.gambit/commands/`, also in subfolders: `git/commit.md` is `/git/commit`, and `/commit` while only one has that name. A command of the project hides the user's with the same file name. Built-in commands come first, except that an own `review` replaces `/review`.
 
 ```markdown
 ---
-description: Review the current diff for security problems
+description: Look for security problems in the current change
 argument-hint: "[path]"
 allowed-tools: Read, Grep, Bash(git diff:*)
-model: anthropic:claude-sonnet-4-5
-disable-model-invocation: true
 ---
-Review $1 for security issues. Focus: $ARGUMENTS.
+Changed files: !`git diff --name-only`
+
+Check $1 for security problems. Look at: $ARGUMENTS
 ```
 
-| Key | Notes |
+| Field | Meaning |
 |---|---|
-| `description` | Shown in `/help`, listings, and the model's `slashCommand` tool. If omitted, the first non-empty body line (leading `#` stripped) is used; a command with no usable description is left out of the model-facing tool list. |
-| `argument-hint` | Hint text shown in listings/completions. |
-| `allowed-tools` | Comma/space-separated tool list limiting the rest of the turn (same syntax as skills; for example `Read, Grep, Bash(git diff:*)`). `Bash(...)` matches only a single simple command (no pipes/chaining/redirects). Read-only/hand-back tools are always allowed (`activateSkill`, `askUserQuestion`, `enterPlanMode`, `exitPlanMode`, `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask`, `updateTodos`). |
-| `model` | Rendered as a "Preferred model" line in the command message (`Preferred model · <value>`). It does **not** switch the active model. |
-| `disable-model-invocation` | `true` hides the command from the model's `slashCommand` tool and from the model-facing list; only the user can invoke it through the composer. |
+| `description` | Shown in lists. Without it, the first line of the text |
+| `argument-hint` | What to type after it |
+| `allowed-tools` | The only tools for the rest of the turn, agents included |
+| `disable-model-invocation` | `true`: only the user can start it |
 
-Unknown frontmatter keys are ignored.
-
-### Body
-
-- The body is prompt text sent as the turn's content with a header (`Command`, `Scope`, optional `Arguments`, `Allowed tools`, `Preferred model`).
-- Arguments: `$ARGUMENTS` = all arguments; `$1`, `$2`, ... = positional arguments (quoted values supported). Arguments are inserted literally and not re-expanded.
-- Embedded shell directives run with bash in the workspace root before the prompt is sent, and their output is inlined:
-  - inline: `` !`command` ``
-  - whole line: `! command`
-- Shell directives are permission-gated (shown to the user in the permission preview; Plan mode denies slash commands that contain shell directives). Only include directives when the user asked for them.
+`$ARGUMENTS` is everything typed after the command, `$1`, `$2` single words; quotes hold words together. `` !`command` `` anywhere, or `! command` on a line of its own, puts the output of a shell command there. They run as soon as the user starts the command, without a permission question and whatever the rules say, so add them only when the user wants them, and never one that changes something. When the model starts the command, they do not run; it is told to run them with `bash`.
 
 ## Prompt templates
 
-- Project: `<workspace>/.gambit/prompts/*.md`; user: `$GAMBIT_DATA_HOME/prompts/*.md` (default `~/.gambit/prompts/*.md`). Only top-level `*.md` files.
-- Invoked from the composer as `@name [args]`. Project templates shadow user templates with the same name.
-- Optional frontmatter with `description` (simple `key: value` lines).
-- Variables in the body: `{{ARGUMENTS}}` or `{{arguments}}` (full argument string), `{{1}}`, `{{2}}`, ... (positional), and `{{name}}` from `key=value` arguments (keys lowercased).
-- Loaded fresh on each invocation; no restart needed.
+Markdown files in `.gambit/prompts/` and `~/.gambit/prompts/`. A message that starts with `@name` uses one. `{{ARGUMENTS}}`, `{{1}}`, `{{2}}` and named values such as `{{issue}}` from `issue=12` are filled in.
 
-## Agent Skills
+## Skills
 
-### Discovery
+A folder with a `SKILL.md`, in this order; the first with a name wins:
 
-Skills live in `<skills-dir>/<name>/SKILL.md` and are discovered from, in order:
-
-1. `<workspace>/.gambit/skills/` - project
-2. `<workspace>/.agents/skills/` - project
-3. `$GAMBIT_DATA_HOME/skills/` (default `~/.gambit/skills/`) - user
-4. `~/.agents/skills/` - user (always the home directory, not moved by `GAMBIT_DATA_HOME`)
-5. Built-in `gambit` and `gambit-config` - embedded in Gambit (also in the compiled binary), available in every folder. Their files are materialized under `$GAMBIT_DATA_HOME/builtin-skills/<version>/` for the `read` tool; copies from older versions are removed on load.
-
-- The glob is `*/SKILL.md`: `SKILL.md` must be one directory level below a skills dir (skill directories do not nest further for discovery). Supporting files live inside the skill directory (`references/`, scripts, etc.).
-- Project skills win over user skills with the same name, and both win over built-in skills with the same name; within a scope, the earlier directory wins (`.gambit/skills` before `.agents/skills`); duplicate names warn. The catalog is sorted by name. Listings show `(project)`, `(user)` or `(builtin)`.
-- Listing/autocomplete uses a 5-second catalog cache. `/skill <name>` activation and `activateSkill` re-scan fresh.
-- `.agents/skills/` is the cross-client convention for project skills meant to be shared or committed with a repository; `.gambit/` is Gambit-specific.
-
-### SKILL.md format
+1. `.gambit/skills/<name>/` in the workspace
+2. `.agents/skills/<name>/` in the workspace: best for a repository, other agents read it too
+3. `~/.gambit/skills/<name>/`
+4. `~/.agents/skills/<name>/`
+5. Built into Gambit: `gambit`, `gambit-config`
 
 ```markdown
 ---
-name: my-skill
-description: When to use this skill. One sentence, <=1024 chars, states the trigger.
-license: MIT
-compatibility: Optional free text shown when activated
-allowed-tools: Read, Grep, Glob, Bash(git diff:*)
+name: release-notes
+description: Writes release notes from the git history. Use when the user prepares a release.
+allowed-tools: Read, Grep, Bash(git log:*)
 ---
-# My Skill
+# Release notes
 
-Instructions loaded into the conversation when the skill is activated.
-Read `references/details.md` (relative to this skill's directory) when needed.
+1. Find the last tag.
+2. Read `references/style.md` before you write.
 ```
 
-| Field | Required | Behavior |
-|---|---|---|
-| `name` | No | Defaults to the directory name. If present and different from the directory name, a warning is logged and the frontmatter name is used; keep them equal. Must be non-empty. |
-| `description` | **Yes** | Non-empty. Missing description skips the skill with a warning. Keep it under 1024 characters (agentskills convention); the whole catalog shares `SKILL_CATALOG_CHAR_BUDGET` (default 8000 chars). |
-| `license` | No | Stored on the definition (not shown in activation). |
-| `compatibility` | No | Shown in the activated skill content as `Compatibility: ...`. |
-| `allowed-tools` | No | Comma/space-separated tools; parsed into a list (Bash rules with parentheses stay intact). When a skill is activated during a turn, this limits the rest of the turn's tools (read-only/hand-back tools stay allowed, a `Bash(...)` rule matches only a single simple command). Not applied when a skill is pre-loaded into a custom agent through its `skills` field - the agent's own `tools` decides. |
+| Field | Meaning |
+|---|---|
+| `description` | Needed: what it does and when to use it. The model chooses by it. Without it the skill is ignored |
+| `name` | The folder's name unless set. Keep them equal |
+| `allowed-tools` | The only tools for the rest of the turn. Leave it out unless a limit is wanted |
+| `compatibility` | Shown when the skill is loaded |
 
-Unknown frontmatter keys are ignored by Gambit's parser (for example `metadata`). The frontmatter parser supports a `---` block at the start of the file, `|`/`>` block scalars, and block lists.
-
-### Body and resources
-
-- The markdown body after the frontmatter is the instruction text. Keep SKILL.md concise and put long schemas/examples in `references/*.md`.
-- Activation returns the body plus a `<skill_resources>` list of every file in the skill directory except `SKILL.md` (up to 100 entries, depth 4; dot files/dirs and `node_modules`/`.git` skipped). Files are listed relative to the skill directory; read them with the `read` tool using the full absolute path (the activation output gives `Skill directory: <absolute path>`).
-- Skill scripts can be run with `bash` by absolute path after inspecting them.
-- Activation routes: `activateSkill` tool, or `/skill <name> [prompt]` from the composer. `/skill` suggests installed skills as arguments. Built-in skills activate the same way; their listed resource paths point at the materialized copy under `$GAMBIT_DATA_HOME/builtin-skills/<version>/`.
-
-### Example layout
-
-```
-.agents/skills/my-skill/
-  SKILL.md
-  references/
-    details.md
-```
+- All names and descriptions together get 8,000 characters in every request, so keep descriptions short.
+- Keep `SKILL.md` short and put details into other files of the folder. Loading a skill lists up to 100 of them, 4 folders deep; the model reads what it needs.
+- Try it with `/skill <name> [task]`. A new skill is found without a restart.

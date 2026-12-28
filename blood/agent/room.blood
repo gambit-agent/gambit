@@ -1,0 +1,215 @@
+/// Keeping a conversation inside the model's window.
+namespace gambit.agent
+
+/// Assumed for a model whose window is not known.
+const DEFAULT_WINDOW: u64 = 128_000
+/// How full the window may get, in percent.
+pub const FULL_AT: u64 = 85
+/// The window is only looked up once a conversation could fill a small one.
+const ASK_ABOVE: u64 = 16_000
+/// Compacting again within this many steps means the window fills as fast as it is emptied.
+const RAPID_STEPS: u64 = 3
+const MAX_RAPID: u64 = 3
+
+/// What was removed to make room.
+@derive(std.Eq, std.Show, Copy)
+pub struct Saving {
+    /// Messages the summary replaces.
+    pub summarized: u64,
+    /// Tokens of the conversation before and after.
+    pub before: u64,
+    pub after: u64,
+}
+
+/// Watches how full the window is during a turn.
+@derive(Copy)
+struct Room {
+    /// Tokens the model takes in; 0 until known.
+    window: u64,
+    /// Tokens of the system prompt and the tools.
+    overhead: u64,
+    last: Option<u64> = .None,
+    rapid: u64 = 0,
+    given_up: bool = false,
+}
+
+fn window_of(model: str) -> u64 needs { Model } {
+    let known = Model.window(model)
+    if known == 0 { DEFAULT_WINDOW } else { known }
+}
+
+/// Running work in a line, for the model.
+pub fn Task.line(task: Task, now: u64) -> str {
+    if task.kind is .Loop {
+        return "- \"${task.title}\" (loop task ${task.id}): ${task.progress}"
+    }
+    let state = if task.started > 0 && now > task.started { "running ${(now - task.started) / 1_000_000_000}s" } else { "queued" }
+    let doing = gambit.files.shorten(gambit.files.one_line(task.progress), 200)
+    "- \"${task.title}\" (${name_of(task.kind)} task ${task.id}, ${state})${if doing.is_empty() { "" } else { ": ${doing}" }}"
+}
+
+/// Running background work of the conversation, a line each.
+pub fn Board.running_lines(board: Board, session: str) -> Vec<str> {
+    board.tasks(session).filter({ task => !task.status.is_over() && task.background && task.started_by.is_empty() }).map { task => task.line(std.perf.now_ns()) }
+}
+
+/// The todo list as the last call set it.
+fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
+    let list: Vec<gambit.tools.Todo> = []
+    for message in messages {
+        for call in message.tool_calls {
+            if call.function.name == "updateTodos" && (try gambit.tools.parse_args<gambit.tools.TodosArgs>(call.function.arguments)) is .Ok(args) {
+                list = args.todos
+            }
+        }
+    }
+    let lines: Vec<str> = list.map { todo =>
+        let mark = match todo.status {
+            .completed => "[x]",
+            .in_progress => "[~]",
+            .pending => "[ ]",
+        }
+        "${mark} ${todo.content}"
+    }
+    std.text.join(lines, "\n")
+}
+
+/// What a summary has to say that is not in the messages.
+fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    if board is .Some(shared) && cfg.me.is_empty() {
+        let running = shared.running_lines(cfg.session)
+        if !running.is_empty() {
+            parts.push("Background tasks still running (do not start them again; agents report to you when they finish):\n${std.text.join(running, "\n")}")
+        }
+    }
+    let todos = todo_lines(messages)
+    if !todos.is_empty() {
+        parts.push("Todo list, as last set with updateTodos:\n${todos}")
+    }
+    let plan = gambit.tools.read_plan(cfg.workspace)
+    if !plan.is_empty() {
+        parts.push("Plan for this conversation (${cfg.workspace.plan}):\n${plan}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Replaces older messages with a summary and tells the front end. `.None` when nothing was done.
+fn summarize(
+    cfg: AgentConfig,
+    board: Option<Board>,
+    window: u64,
+    messages: Vec<gambit.providers.Message>,
+    limit: u64,
+    now: bool,
+    focus: str,
+    mut usage: gambit.providers.Usage,
+) -> Option<Vec<gambit.providers.Message>> needs { Frontend, Model, std.sys.Fs, std.sys.Clock } {
+    let spent = usage
+    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages), { request =>
+        Frontend.show(Event.Compacting)
+        let model = (cfg.compaction_model ?? cfg.model).clone()
+        // Another model may take in less than the one of the conversation.
+        let size = if model == cfg.model { window } else { window_of(model) }
+        match try Model.step(gambit.compaction.note_request(request, model, size), false) {
+            .Ok(turn) => {
+                spent = gambit.providers.usage_add(spent, turn.usage)
+                spend(cfg, board, .Summary, model, turn.usage, 0)
+                turn.message.content.clone()
+            }
+            .Err(_) => .None,
+        }
+    })
+    usage = spent
+    let .Some(compacted) = done else { return .None }
+    // Whoever stops the note does not want to trade the conversation for a plain one.
+    if Frontend.stopped() {
+        return .None
+    }
+    if compacted.summarized > 0 {
+        Frontend.show(Event.Compacted {
+            summary: compacted.summary.clone(),
+            kept: compacted.kept,
+            saving: Saving {
+                summarized: compacted.summarized,
+                before: gambit.compaction.count_tokens(messages),
+                after: gambit.compaction.count_tokens(compacted.messages),
+            },
+        })
+    }
+    .Some(compacted.messages)
+}
+
+/// The conversation to send with step `step`: as it is while it fits, or compacted. `reported` is
+/// what the provider counted for the step before, or 0.
+fn Room.fit(
+    mut room: Room,
+    cfg: AgentConfig,
+    board: Option<Board>,
+    move messages: Vec<gambit.providers.Message>,
+    step: u64,
+    reported: u64,
+    mut usage: gambit.providers.Usage,
+) -> Vec<gambit.providers.Message> needs { Frontend, Model, std.sys.Fs, std.sys.Clock } {
+    let estimated = room.overhead + gambit.compaction.count_tokens(messages)
+    // Right after a compaction the provider's count still has what was removed.
+    let counted = if room.last is .Some(last) && last + 1 == step { 0 } else { reported }
+    let size = std.num.max(estimated, counted)
+    if room.given_up || (room.window == 0 && size < ASK_ABOVE) {
+        return messages
+    }
+    if room.window == 0 {
+        room.window = window_of(cfg.model)
+    }
+    let limit = room.window * FULL_AT / 100
+    if size < limit {
+        return messages
+    }
+    let is_rapid = if room.last is .Some(last) { step - last <= RAPID_STEPS } else { false }
+    room.rapid = if is_rapid { room.rapid + 1 } else { 0 }
+    if room.rapid >= MAX_RAPID {
+        room.given_up = true
+        return messages
+    }
+    let left = std.num.max(limit / 4, limit - std.num.min(room.overhead, limit))
+    // Where the provider counts more than the estimate, allow less.
+    let allowed = if counted > estimated { left * estimated / counted } else { left }
+    match summarize(cfg, board, room.window, messages, allowed, false, "", mut usage) {
+        .Some(shorter) => {
+            room.last = .Some(step)
+            shorter
+        }
+        .None => messages,
+    }
+}
+
+/// How a compaction the user asked for went.
+@derive(std.Eq, std.Show)
+pub struct CompactOutcome {
+    pub messages: Vec<gambit.providers.Message>,
+    pub usage: gambit.providers.Usage,
+    /// False when there was nothing to remove, or the user stopped it.
+    pub done: bool,
+}
+
+/// Compacts a conversation now, however full the window is.
+pub fn compact_now(cfg: AgentConfig, board: Option<Board>, move messages: Vec<gambit.providers.Message>, focus: str) -> CompactOutcome needs {
+    Frontend,
+    Model,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let usage = gambit.providers.Usage {}
+    let window = if cfg.window == 0 { window_of(cfg.model) } else { cfg.window }
+    let limit = window * FULL_AT / 100
+    let left = std.num.max(limit / 4, limit - std.num.min(request_overhead(cfg), limit))
+    match summarize(cfg, board, window, messages, left, true, focus, mut usage) {
+        .Some(shorter) => CompactOutcome { messages: shorter, usage, done: true },
+        .None => CompactOutcome { messages, usage, done: false },
+    }
+}
+
+/// What the user is told about it.
+pub fn Saving.text(saving: Saving) -> str {
+    "Compacted conversation: ${saving.summarized} older ${if saving.summarized == 1 { "message" } else { "messages" }} summarized (about ${saving.before} -> ${saving.after} tokens)."
+}

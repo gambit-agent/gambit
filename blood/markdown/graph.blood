@@ -1,0 +1,574 @@
+/// Flowcharts and state diagrams in cells.
+///
+/// Blood's `mermaid` decides which box stands in which layer and where across it. Between two layers
+/// there is a channel, in which this gives every source a track of its own for the links that leave it.
+///
+/// Everything is worked out along the diagram (`main`) and across it (`cross`), and only turned into
+/// columns and rows when it is drawn.
+namespace gambit.markdown
+
+/// Larger charts are no easier to read as a drawing than as text.
+const MAX_LINKS: u64 = 60
+const MAX_ROWS: i64 = 300
+
+/// Units of the layout in a cell.
+const CELL_W: f32 = 8.0
+const CELL_H: f32 = 16.0
+
+@derive(Copy)
+struct CellMeasure {}
+
+impl mermaid.TextMeasure for CellMeasure {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox { mermaid.TextBox { w: width_of(text).to_f32() * CELL_W, h: CELL_H } }
+
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let lines = wrap_label(text, max_w)
+        let widest: u64 = 0
+        for line in lines {
+            widest = std.num.max(widest, width_of(line))
+        }
+        mermaid.TextBox { w: widest.to_f32() * CELL_W, h: lines.len().to_f32() * CELL_H, wrapped: lines.len() > 1 }
+    }
+}
+
+fn wrap_label(text: str, max_w: f32) -> Vec<str> { if max_w > CELL_W { wrap_text(text, (max_w / CELL_W).to_u64()) } else { text.lines() } }
+
+struct Box {
+    rank: u64,
+    /// Middle across the diagram.
+    cross: i64,
+    lines: Vec<str>,
+    shape: mermaid.NodeShape,
+    cols: i64,
+    rows: i64,
+    /// First cell along the diagram.
+    main: i64 = 0,
+}
+
+/// A link through one channel.
+@derive(Copy)
+struct Leg {
+    edge: u64,
+    /// Links with the same key may share a track.
+    key: u64,
+    enter: i64,
+    leave: i64,
+    track: u64 = 0,
+    needs_track: bool,
+}
+
+struct Link {
+    from: u64,
+    to: u64,
+    /// Where it is across the diagram in each layer from the upper box to the lower one.
+    points: Vec<i64>,
+    pencil: Pencil,
+    head_up: mermaid.ArrowHead,
+    head_down: mermaid.ArrowHead,
+    label: str,
+    /// The label stands before the tracks, at the source.
+    early: bool = false,
+}
+
+struct Frame {
+    title: str,
+    first: u64,
+    last: u64,
+    from: i64,
+    to: i64,
+    /// Frames inside of it that begin with the same layer, and that end with it.
+    before: u64 = 0,
+    after: u64 = 0,
+}
+
+fn distance(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+fn to_cell(units: f32, size: f32) -> i64 { std.f32.round(units / size).to_i64() }
+
+/// The place of a polyline across the diagram where it reaches `main`.
+fn cross_at(points: Vec<mermaid.Pt>, main: f32, down: bool) -> f32 {
+    let best: f32 = 0.0
+    for i in 0..points.len() {
+        let (m, c) = if down { (points[i].y, points[i].x) } else { (points[i].x, points[i].y) }
+        if i == 0 {
+            best = c
+            continue
+        }
+        let (m0, c0) = if down { (points[i - 1].y, points[i - 1].x) } else { (points[i - 1].x, points[i - 1].y) }
+        if (m0 <= main && main <= m) || (m <= main && main <= m0) {
+            let part = if m == m0 { 0.0 } else { (main - m0) / (m - m0) }
+            return c0 + (c - c0) * part
+        }
+        best = c
+    }
+    best
+}
+
+/// Gives the legs of a channel their tracks. Answers with how many there are.
+fn assign_tracks(mut legs: Vec<Leg>) -> u64 {
+    let keys: Vec<u64> = []
+    for leg in legs {
+        if leg.needs_track && !keys.contains(leg.key) {
+            keys.push(leg.key)
+        }
+    }
+    let spans: Vec<(i64, i64)> = keys.map { key =>
+        let (low, high): (i64, i64) = (1_000_000, -1_000_000)
+        for leg in legs {
+            if leg.key == key {
+                low = std.num.min(low, std.num.min(leg.enter, leg.leave))
+                high = std.num.max(high, std.num.max(leg.enter, leg.leave))
+            }
+        }
+        (low, high)
+    }
+    let tracks: Vec<Option<u64>> = Vec.filled<Option<u64>>(keys.len(), .None)
+    let count: u64 = 0
+    for _ in 0..keys.len() {
+        // Whoever comes down where another goes on has to turn away first.
+        let chosen: Option<u64> = .None
+        for i in 0..keys.len() {
+            if tracks[i].is_some() {
+                continue
+            }
+            let waits = false
+            for leg in legs {
+                if leg.key == keys[i] {
+                    for other in legs {
+                        let k = keys.find_index({ key => key == other.key }) ?? i
+                        waits = waits || (k != i && other.needs_track && tracks[k].is_none() && other.enter == leg.leave)
+                    }
+                }
+            }
+            if !waits || chosen.is_none() {
+                chosen = .Some(i)
+                if !waits {
+                    break
+                }
+            }
+        }
+        let i = chosen ?? break
+        let track: u64 = 0
+        for k in 0..keys.len() {
+            let .Some(used) = tracks[k] else { continue }
+            let above = false
+            for leg in legs {
+                for other in legs {
+                    above = above || (leg.key == keys[i] && other.key == keys[k] && other.enter == leg.leave && other.enter != other.leave)
+                }
+            }
+            let overlaps = spans[i].0 <= spans[k].1 + 1 && spans[k].0 <= spans[i].1 + 1
+            if above || overlaps {
+                track = std.num.max(track, used + 1)
+            }
+        }
+        tracks[i] = .Some(track)
+        count = std.num.max(count, track + 1)
+    }
+    for i in 0..legs.len() {
+        if keys.find_index({ key => key == legs[i].key }) is .Some(at) {
+            legs[i].track = tracks[at] ?? 0
+        }
+    }
+    count
+}
+
+fn head_glyph(head: mermaid.ArrowHead, arrow: str) -> str {
+    match head {
+        .Normal => arrow.clone(),
+        .Circle => "●",
+        .Cross => "✕",
+        .None => "",
+    }
+}
+
+fn corners_of(shape: mermaid.NodeShape) -> [str; 4] {
+    match shape {
+        .Diamond | .Hexagon => ["╱", "╲", "╲", "╱"],
+        .Rounded | .Stadium | .Circle | .DoubleCircle | .Cylinder => ["╭", "╮", "╰", "╯"],
+        _ => ["┌", "┐", "└", "┘"],
+    }
+}
+
+/// Along and across the diagram as a column and a row.
+@derive(Copy)
+struct Turn {
+    down: bool,
+    /// Against the usual direction: to the left, or upwards.
+    back: bool,
+    length: i64,
+}
+
+fn Turn.cell(turn: Turn, main: i64, cross: i64) -> (i64, i64) {
+    let along = if turn.back { turn.length - 1 - main } else { main }
+    if turn.down { (cross, along) } else { (along, cross) }
+}
+
+fn Turn.arrow(turn: Turn, forward: bool) -> str {
+    match (turn.down, forward != turn.back) {
+        (true, true) => "▼",
+        (true, false) => "▲",
+        (false, true) => "▶",
+        (false, false) => "◀",
+    }
+}
+
+/// Draws a chart in the direction it asks for, or downwards. `.None` when it does not fit.
+fn draw_graph(chart: mermaid.Flowchart, cols: u64) -> Option<Vec<Line>> {
+    if chart.edges.len() > MAX_LINKS || chart.nodes.len() > MAX_LINKS {
+        return .None
+    }
+    let turned = chart.dir is .Right | .Left
+    for down in [!turned, true] {
+        for wrap in [28.0f32, 18.0, 12.0] {
+            if draw_turned(chart, cols, down, wrap) is .Some(lines) {
+                return .Some(lines.clone())
+            }
+        }
+        if !turned {
+            break
+        }
+    }
+    .None
+}
+
+fn draw_turned(chart: mermaid.Flowchart, cols: u64, down: bool, wrap: f32) -> Option<Vec<Line>> {
+    let style = mermaid.Style.dark()
+    style.max_width = 0.0
+    style.auto_turn = false
+    style.padding = 0.0
+    style.node_spacing = if down { CELL_W * 3.0 } else { CELL_H }
+    style.node_pad_x = CELL_W * 2.0
+    style.node_pad_y = CELL_H
+    style.min_node_w = CELL_W * 5.0
+    style.min_node_h = CELL_H * 3.0
+    style.wrap_width = wrap * CELL_W
+    let plan = chart.clone()
+    plan.dir = if down { .Down } else { .Right }
+    let .Ok(scene) = (try mermaid.layout_flowchart(plan, style, CellMeasure {})) else { return .None }
+    if scene.nodes.is_empty() {
+        return .None
+    }
+    let (across, along) = if down { (CELL_W, CELL_H) } else { (CELL_H, CELL_W) }
+
+    let boxes: Vec<Box> = []
+    let places: Vec<u64> = []
+    let ranks: u64 = 0
+    for node in scene.nodes {
+        let lines = node.lines.clone()
+        // The start and the end of a state diagram have no name.
+        let is_dot = node.lines.all({ line => line.trim().is_empty() })
+        let widest: u64 = 1
+        for line in lines {
+            widest = std.num.max(widest, width_of(line))
+        }
+        let center = node.rect.center()
+        ranks = std.num.max(ranks, node.rank.to_u64() + 1)
+        places.push(node.id.index())
+        boxes.push(Box {
+            rank: node.rank.to_u64(),
+            cross: to_cell(if down { center.x } else { center.y }, across),
+            lines: if is_dot { [] } else { lines.clone() },
+            shape: node.shape,
+            cols: if is_dot { 1 } else { widest.to_i64() + 4 },
+            rows: if is_dot { 1 } else { lines.len().to_i64() + 2 },
+        })
+    }
+    // Where each layer is in the layout, to find links that pass through it.
+    let middles: Vec<f32> = Vec.filled<f32>(ranks, 0.0)
+    for node in scene.nodes {
+        let center = node.rect.center()
+        middles[node.rank.to_u64()] = if down { center.y } else { center.x }
+    }
+
+    let links: Vec<Link> = []
+    let loops: Vec<(u64, str)> = []
+    for edge in scene.edges {
+        let a = places.find_index({ id => id == edge.from.index() }) ?? continue
+        let b = places.find_index({ id => id == edge.to.index() }) ?? continue
+        let label = std.text.join(edge.label_lines, " ")
+        if edge.line is .Invisible {
+            continue
+        }
+        if a == b {
+            loops.push((a, label))
+            continue
+        }
+        let forward = boxes[a].rank <= boxes[b].rank
+        let (from, to) = if forward { (a, b) } else { (b, a) }
+        let points: Vec<i64> = [boxes[from].cross]
+        for rank in boxes[from].rank + 1..boxes[to].rank {
+            points.push(to_cell(cross_at(edge.waypoints, middles[rank], down), across))
+        }
+        points.push(boxes[to].cross)
+        let (head_up, head_down) = if forward { (edge.head_from, edge.head_to) } else { (edge.head_to, edge.head_from) }
+        // Links between the same two boxes become one.
+        if links.find_index({ link => link.from == from && link.to == to }) is .Some(known) {
+            if links[known].head_up is .None {
+                links[known].head_up = head_up
+            }
+            if links[known].head_down is .None {
+                links[known].head_down = head_down
+            }
+            if !label.is_empty() {
+                links[known].label = if links[known].label.is_empty() { label } else { "${links[known].label} / ${label}" }
+            }
+            continue
+        }
+        links.push(Link {
+            from, to, points,
+            pencil: match edge.line {
+                .Dotted => .Dotted,
+                .Thick => .Thick,
+                _ => .Solid,
+            },
+            head_up,
+            head_down,
+            label,
+        })
+    }
+    for i in 0..links.len() {
+        let (from, to) = (links[i].from, links[i].to)
+        let leaving = links.filter({ link => link.from == from }).len()
+        let coming = links.filter({ link => link.to == to }).len()
+        links[i].early = leaving == 1 && coming > 1
+        // A bend of a single cell only looks like a mistake.
+        let last = links[i].points.len() - 1
+        if coming == 1 && distance(links[i].points[last - 1], links[i].points[last]) == 1 {
+            links[i].points[last] = links[i].points[last - 1]
+        } else if leaving == 1 && distance(links[i].points[0], links[i].points[1]) == 1 {
+            links[i].points[0] = links[i].points[1]
+        }
+    }
+
+    let frames: Vec<Frame> = []
+    for group in scene.subgraphs {
+        let (first, last): (u64, u64) = (ranks, 0)
+        let (from, to) = if down { (group.rect.x, group.rect.right()) } else { (group.rect.y, group.rect.bottom()) }
+        for i in 0..scene.nodes.len() {
+            if group.rect.contains_rect(scene.nodes[i].rect, 1.0) {
+                first = std.num.min(first, boxes[i].rank)
+                last = std.num.max(last, boxes[i].rank)
+            }
+        }
+        if first > last {
+            continue
+        }
+        frames.push(Frame { title: group.title.clone(), first, last, from: to_cell(from, across), to: to_cell(to, across) })
+    }
+    for i in 0..frames.len() {
+        let (outer_from, outer_to, first, last) = (frames[i].from, frames[i].to, frames[i].first, frames[i].last)
+        let (before, after): (u64, u64) = (0, 0)
+        for one in frames {
+            if one.from > outer_from && one.to < outer_to {
+                before += if one.first == first { 1 } else { 0 }
+                after += if one.last == last { 1 } else { 0 }
+            }
+        }
+        frames[i].before = before
+        frames[i].after = after
+    }
+
+    // Links by channel. Those inside of one layer turn round in the channel after it.
+    let channels: Vec<Vec<Leg>> = []
+    for _ in 0..ranks + 1 {
+        channels.push([])
+    }
+    for i in 0..links.len() {
+        let link = links[i]
+        for k in 0..link.points.len() - 1 {
+            let (enter, leave) = (link.points[k], link.points[k + 1])
+            // Coming from a box, links share its track.
+            let key = if k == 0 { link.from } else { 10_000 + i }
+            channels[boxes[link.from].rank + k].push(Leg { edge: i, key, enter, leave, needs_track: enter != leave })
+        }
+    }
+
+    // Lay out along the diagram: layers, and channels with their labels, tracks and frames.
+    let at: i64 = 0
+    let starts: Vec<i64> = []
+    let sizes: Vec<i64> = []
+    // First cell of each channel, and of its tracks.
+    let gaps: Vec<(i64, i64)> = []
+    for rank in 0..ranks {
+        for frame in frames {
+            // Its edge, and room for the arrows that come in.
+            if frame.first == rank {
+                at += 2
+            }
+        }
+        let size: i64 = 1
+        for one in boxes {
+            if one.rank == rank {
+                size = std.num.max(size, if down { one.rows } else { one.cols })
+            }
+        }
+        starts.push(at)
+        sizes.push(size)
+        at += size
+        for frame in frames {
+            if frame.last == rank {
+                at += 1
+            }
+        }
+        let tracks = assign_tracks(mut channels[rank]).to_i64()
+        // Arrows that point back, and in a row the first piece of a line, stand before all else.
+        let has_back = channels[rank].any({ leg => boxes[links[leg.edge].from].rank == rank && !(links[leg.edge].head_up is .None) })
+        let base: i64 = if has_back || (!down && tracks > 0) { 1 } else { 0 }
+        let (early, late): (i64, i64) = (0, 0)
+        for leg in channels[rank] {
+            let link = links[leg.edge]
+            let is_first = boxes[link.from].rank == rank
+            let is_last = boxes[link.to].rank == rank + 1 || boxes[link.to].rank == rank
+            let size = if link.label.is_empty() { 0 } else if down { 1 } else { width_of(link.label).to_i64() + 2 }
+            if link.early && is_first {
+                early = std.num.max(early, size)
+            } else if !link.early && is_last {
+                late = if down { late + size } else { std.num.max(late, size) }
+            }
+        }
+        gaps.push((at + base, at + base + early))
+        if rank + 1 < ranks || !channels[rank].is_empty() {
+            at += base + early + tracks + std.num.max(late + 1, if tracks + early + base == 0 { 2 } else { 1 })
+        }
+    }
+    let length = at
+
+    // Across the diagram, what sticks out furthest is the edge.
+    let (low, high): (i64, i64) = (1_000_000, -1_000_000)
+    for one in boxes {
+        let half = (if down { one.cols } else { one.rows }) / 2
+        low = std.num.min(low, one.cross - half)
+        high = std.num.max(high, one.cross + half + 1)
+    }
+    for frame in frames {
+        low = std.num.min(low, frame.from)
+        high = std.num.max(high, frame.to + 1)
+    }
+    for link in links {
+        for point in link.points {
+            low = std.num.min(low, point)
+            high = std.num.max(high, point + 1)
+        }
+        if down && !link.label.is_empty() {
+            let half = width_of(link.label).to_i64() / 2 + 1
+            let point = if link.early { link.points[0] } else { link.points[link.points.len() - 1] }
+            low = std.num.min(low, point - half)
+            high = std.num.max(high, point + half + 1)
+        }
+    }
+    let loop_room: i64 = 0
+    for (_, label) in loops {
+        loop_room = std.num.max(loop_room, width_of(label).to_i64() + 4)
+    }
+    let (wide, tall) = if down { (high - low + loop_room, length) } else { (length + loop_room, high - low) }
+    if wide <= 0 || wide.to_u64() > cols || tall > MAX_ROWS {
+        return .None
+    }
+
+    let c = Canvas.new(wide.to_u64(), tall.to_u64())
+    let turn = Turn { down, back: chart.dir is .Left && !down || chart.dir is .Up && down, length }
+    for frame in frames {
+        let (before, after) = (frame.before.to_i64() * 2 + 2, frame.after.to_i64() + 1)
+        let (from, to) = (turn.cell(starts[frame.first] - before, frame.from - low), turn.cell(starts[frame.last] + sizes[frame.last] - 1 + after, frame.to - low))
+        let (a, b) = ((std.num.min(from.0, to.0), std.num.min(from.1, to.1)), (std.num.max(from.0, to.0), std.num.max(from.1, to.1)))
+        c.frame(a, b, ["┌", "┐", "└", "┘"], .Rule)
+        if !frame.title.trim().is_empty() {
+            c.write(a.0 + 2, a.1, " ${frame.title} ", .Comment)
+        }
+    }
+
+    // First all lines, so that they join, and then what stands on them.
+    let heads: Vec<((i64, i64), str)> = []
+    let labels: Vec<((i64, i64), str)> = []
+    for rank in 0..ranks {
+        let (gap, tracks_at) = gaps[rank]
+        let end = starts[rank] + sizes[rank]
+        let late_row: i64 = 0
+        let tracks: i64 = 0
+        for leg in channels[rank] {
+            tracks = std.num.max(tracks, if leg.needs_track { leg.track.to_i64() + 1 } else { 0 })
+        }
+        for leg in channels[rank] {
+            let link = links[leg.edge]
+            let (upper, lower) = (boxes[link.from].clone(), boxes[link.to].clone())
+            let track = tracks_at + leg.track.to_i64()
+            let turns_round = lower.rank == rank
+            let is_first = upper.rank == rank
+            let is_last = lower.rank == rank + 1 || turns_round
+            // Boxes that are smaller than their layer stand in its middle.
+            let begin = if is_first { end - (sizes[rank] - (if down { upper.rows } else { upper.cols })) / 2 } else { starts[rank] }
+            let stop = if turns_round {
+                end - (sizes[rank] - (if down { lower.rows } else { lower.cols })) / 2
+            } else if is_last {
+                starts[rank + 1] + (sizes[rank + 1] - (if down { lower.rows } else { lower.cols }) + 1) / 2 - 1
+            } else {
+                starts[rank + 1] + sizes[rank + 1] - 1
+            }
+            let (enter, leave) = (leg.enter - low, leg.leave - low)
+            if leg.needs_track {
+                c.line(turn.cell(begin - 1, enter), turn.cell(track, enter), link.pencil)
+                c.line(turn.cell(track, enter), turn.cell(track, leave), link.pencil)
+                c.line(turn.cell(track, leave), turn.cell(stop + (if is_last && !turns_round { 1 } else { 0 }), leave), link.pencil)
+            } else {
+                c.line(turn.cell(begin - 1, enter), turn.cell(stop + (if is_last { 1 } else { 0 }), leave), link.pencil)
+            }
+            if is_first {
+                heads.push((turn.cell(begin, enter), head_glyph(link.head_up, turn.arrow(false))))
+            }
+            if is_last {
+                heads.push((turn.cell(stop, leave), head_glyph(link.head_down, turn.arrow(!turns_round))))
+            }
+            if link.label.is_empty() {
+                continue
+            }
+            let text = " ${link.label} "
+            let wide = width_of(text).to_i64()
+            if link.early && is_first {
+                labels.push((if down { turn.cell(gap, enter - wide / 2) } else { turn.cell(if turn.back { gap + wide - 1 } else { gap }, enter) }, text))
+            } else if !link.early && is_last {
+                let place = tracks_at + tracks
+                if down {
+                    labels.push((turn.cell(place + late_row, leave - wide / 2), text))
+                    late_row += 1
+                } else {
+                    let shift = (stop - place - wide) / 2
+                    labels.push((turn.cell(place + shift + (if turn.back { wide - 1 } else { 0 }), leave), text))
+                }
+            }
+        }
+    }
+    for (place, text) in labels {
+        c.write(place.0, place.1, text, .Comment)
+    }
+    for (place, glyph) in heads {
+        if !glyph.is_empty() {
+            c.write(place.0, place.1, glyph, .Muted)
+        }
+    }
+    for i in 0..boxes.len() {
+        let one = boxes[i]
+        let along_size = if down { one.rows } else { one.cols }
+        let main = starts[one.rank] + (sizes[one.rank] - along_size + 1) / 2
+        let first = turn.cell(if turn.back { main + along_size - 1 } else { main }, one.cross - low - (if down { one.cols } else { one.rows }) / 2)
+        let last = (first.0 + one.cols - 1, first.1 + one.rows - 1)
+        c.clear(first, last)
+        if one.lines.is_empty() {
+            // Where nothing goes on is the end.
+            let goes_on = links.any({ link => if link.from == i { !(link.head_down is .None) } else { link.to == i && !(link.head_up is .None) } })
+            c.write(first.0, first.1, if goes_on { "●" } else { "◉" }, .Name)
+            continue
+        }
+        c.frame(first, last, corners_of(one.shape), .Name)
+        for k in 0..one.lines.len() {
+            let gap = (one.cols - width_of(one.lines[k]).to_i64()) / 2
+            c.write(first.0 + gap, first.1 + 1 + k.to_i64(), one.lines[k], .Strong)
+        }
+        for (owner, label) in loops {
+            if owner == i {
+                c.write(last.0 + 1, first.1 + 1, "↺ ${label}", .Comment)
+            }
+        }
+    }
+    .Some(c.lines())
+}

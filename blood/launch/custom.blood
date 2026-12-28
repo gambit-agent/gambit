@@ -1,0 +1,101 @@
+/// Commands, templates and agents that people name in a message.
+namespace gambit.launch
+
+/// Whether there is a command file for what was typed, such as `/review` or `/git/commit`.
+pub fn has_command(ready: Ready, name: str) -> bool needs { std.sys.Fs } { (try gambit.tools.find_command(ready.agent.workspace, name)).is_ok() }
+
+/// Starts a turn with a command file. The user sees what they typed; the model gets the content.
+pub fn start_command(ready: Ready, name: str, argument: str, stopped: || -> bool) -> TurnStart needs { std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError } {
+    let (text, active) = gambit.tools.run_command_file(ready.agent.workspace, name, argument, stopped)?
+    let start = start_prompt(ready, text)
+    let shown = if argument.trim().is_empty() { name.clone() } else { "${name} ${argument.trim()}" }
+    TurnStart { prompt: shown, hidden: .Some(start.prompt), active: .Some(active), files: start.files }
+}
+
+/// The template that a message begins with, as in `@release 1.2`, with what follows it.
+fn template_in(ready: Ready, text: str) -> Option<(gambit.commands.Command, str)> needs { std.sys.Fs } {
+    if !text.starts_with("@") {
+        return .None
+    }
+    let end = text.split_whitespace()[0].len()
+    let name = text[1..end].clone()
+    let known = gambit.commands.installed(gambit.commands.template_shelves(ready.agent.workspace.root, ready.data_dir))
+    for template in known {
+        if template.id == name {
+            return .Some((template.clone(), text[end..].trim().clone()))
+        }
+    }
+    .None
+}
+
+/// Names of agents in a message, each written `@name` or `@agent-name`. A file with that name
+/// comes first.
+fn agents_named(text: str, roles: Vec<gambit.roles.Role>, files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for mention in gambit.mentions.named(text) {
+        let end = mention.len()
+        while end > 0 && !std.text.is_ascii_alnum(mention.byte(end - 1)) {
+            end -= 1
+        }
+        let name = std.text.lower(mention[0..end])
+        let clear = if name.starts_with("agent-") { name[6..].clone() } else { "" }
+        for role in roles {
+            let known = std.text.lower(role.name)
+            if (known == name && !files.contains(role.name)) || known == clear {
+                if !out.contains(role.name) {
+                    out.push(role.name.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The agents that can be named: those people wrote, then the built-in ones. `default` is what the
+/// model uses when nobody is named.
+pub fn mentionable(ready: Ready) -> Vec<gambit.roles.Role> needs { std.sys.Fs } {
+    let out = gambit.roles.custom(ready.agent.roles)
+    out.append_move(gambit.roles.built_in().filter { role => role.name != "default" })
+    out
+}
+
+/// What the model is told when a message names agents, or nothing. `tasks` are those of the
+/// conversation, latest last.
+pub fn agent_note(ready: Ready, text: str, tasks: Vec<gambit.agent.Task>) -> str needs { std.sys.Fs } {
+    if !text.contains("@") {
+        return ""
+    }
+    let roles = mentionable(ready)
+    let files = roles.filter({ role => gambit.files.exists(gambit.paths.join(ready.agent.workspace.root, role.name)) }).map { role => role.name.clone() }
+    let names = agents_named(text, roles, files)
+    if names.is_empty() {
+        return ""
+    }
+    let lines: Vec<str> = ["[Gambit note about the user message that follows, not written by the user]", "The message mentions agents by name:"]
+    for name in names {
+        let earlier = ""
+        for task in tasks {
+            // One that another agent started is not for the conversation to continue.
+            if task.kind == gambit.agent.TaskKind.Agent && task.role == name && task.started_by.is_empty() {
+                earlier = ", last used in task ${task.id} (\"${task.title}\", ${task.status.word()})"
+            }
+        }
+        lines.push("- @${name}: role \"${name}\"${earlier}")
+    }
+    lines.push("Have each of them do the work the message gives it, with spawnAgent or runAgents and that role, instead of doing it yourself. An agent does not see this conversation, so put everything it needs in its prompt.")
+    lines.push("If the message follows up on an earlier task listed above, continue that agent with sendMessage instead.")
+    lines.push("If the message only talks about an agent, just answer it. If you cannot delegate here, say so.")
+    std.text.join(lines, "\n")
+}
+
+/// Starts a turn with what the user wrote: a template is filled in, files are attached, and the
+/// model is told about agents.
+pub fn start_message(ready: Ready, text: str, tasks: Vec<gambit.agent.Task>) -> TurnStart needs { std.sys.Fs } {
+    if template_in(ready, text.trim()) is .Some((template, rest)) {
+        let start = start_prompt(ready, template.fill_template(rest))
+        let note = agent_note(ready, rest, tasks)
+        return TurnStart { hidden: if note.is_empty() { .None } else { .Some(note) }, ..start }
+    }
+    let note = agent_note(ready, text, tasks)
+    TurnStart { hidden: if note.is_empty() { .None } else { .Some(note) }, ..start_prompt(ready, text) }
+}

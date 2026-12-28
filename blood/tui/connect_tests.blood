@@ -1,0 +1,113 @@
+namespace gambit.tui
+
+priv fn provider_rows(connected: str) -> Vec<ProviderRow> {
+    gambit.providers.definitions().map { about =>
+        ProviderRow { id: about.id.clone(), name: about.name.clone(), description: about.description.clone(), page: about.page.clone(), entrance: about.entrance, connected: about.id == connected, address: if about.id == "lmstudio" { about.base_url.clone() } else { "" } }
+    }
+}
+
+test "/connect lists the providers, and connects one with a key that is checked" {
+    let s = state()
+    let _ = enter(mut s, "/connect")
+    assert s.chores == [Chore.ListProviders]
+    apply_msg(mut s, .Providers(provider_rows("openrouter")))
+    let text = screen(mut s, 100, 40)
+    assert text.contains("Connect a provider") && text.contains("› OpenRouter connected") && text.contains("OpenAI not connected") && text.contains("Connect with an OpenRouter API key.")
+    s.chores.clear()
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert screen(mut s, 100, 40).contains("Get a key: https://platform.openai.com/api-keys")
+    // Nothing typed.
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores.is_empty() && screen(mut s, 100, 40).contains("Enter an API key for OpenAI.")
+    paste(mut s, "sk-1")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores == [Chore.Connect { provider: "openai", typed: "sk-1", trusting: false }] && screen(mut s, 100, 40).contains("Testing connection…")
+    apply_msg(mut s, .ConnectFailed("Could not verify OpenAI."))
+    let failed = screen(mut s, 100, 40)
+    assert failed.contains("Press Enter again to save anyway.") && failed.contains("Enter save anyway")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores[1] == Chore.Connect { provider: "openai", typed: "sk-1", trusting: true }
+    // Another key is checked again.
+    apply_msg(mut s, .ConnectFailed("Could not verify OpenAI."))
+    type_text(mut s, "2")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores[2] == Chore.Connect { provider: "openai", typed: "sk-12", trusting: false }
+    apply_msg(mut s, .Connected("OpenAI"))
+    assert s.connect.is_none() && last(s).text == "Connected to OpenAI."
+}
+
+test "/connect goes straight to a provider, and disconnects one that is connected" {
+    let s = state()
+    let _ = enter(mut s, "/connect openrouter")
+    apply_msg(mut s, .Providers(provider_rows("openrouter")))
+    assert screen(mut s, 100, 40).contains("Disconnect OpenRouter?")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores[1] == Chore.Disconnect("openrouter")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.connect.is_none()
+    let _ = enter(mut s, "/connect lmstudio")
+    apply_msg(mut s, .Providers(provider_rows("")))
+    assert s.connect_input.text() == "http://localhost:1234/v1" && screen(mut s, 100, 40).contains("Base URL")
+    let _ = enter(mut s, "")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = enter(mut s, "/connect nobody")
+    apply_msg(mut s, .Providers(provider_rows("")))
+    assert screen(mut s, 100, 40).contains("Unknown provider \"nobody\".")
+}
+
+test "without a model the welcome screen says what to do" {
+    let s = new_state(Setup { model: "" })
+    let text = screen(mut s, 120, 40)
+    assert text.contains("No model yet. /connect adds a provider") && text.contains("no model")
+}
+
+test "a key from the environment is not taken away" {
+    let s = state()
+    let _ = enter(mut s, "/connect zai")
+    let rows = provider_rows("zai")
+    rows[5].from_outside = true
+    apply_msg(mut s, .Providers(rows))
+    assert screen(mut s, 100, 40).contains("comes from the environment")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores == [Chore.ListProviders]
+}
+
+test "signing in shows a page and a code, and can be given up" {
+    let s = state()
+    let _ = enter(mut s, "/connect chatgpt")
+    apply_msg(mut s, .Providers(provider_rows("")))
+    assert s.chores[1] == Chore.SignIn("chatgpt") && screen(mut s, 100, 40).contains("Starting ChatGPT authorization…")
+    apply_msg(mut s, .SignInCode { page: "https://auth.openai.com/codex/device", code: "ABCD-1234" })
+    let text = screen(mut s, 100, 40)
+    assert text.contains("https://auth.openai.com/codex/device") && text.contains("ABCD-1234") && text.contains("Waiting for approval…")
+    apply_msg(mut s, .ConnectFailed("The code has run out."))
+    assert screen(mut s, 100, 40).contains("Enter retry")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.chores[2] == Chore.SignIn("chatgpt")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.chores[3] == Chore.StopSignIn
+    // A code that comes too late is not shown over the list.
+    apply_msg(mut s, .SignInCode { page: "https://x", code: "LATE" })
+    assert !screen(mut s, 100, 40).contains("LATE")
+}
+
+test "models of several providers stand beside each other" {
+    let s = state()
+    let _ = enter(mut s, "/model")
+    apply_msg(mut s, .Models { provider: .Anthropic, models: gambit.providers.usual_models(.Anthropic) })
+    apply_msg(mut s, .Models { provider: .OpenRouter, models: [model("a/plain", "A: Plain", false)] })
+    apply_msg(mut s, .Models { provider: .Anthropic, models: gambit.providers.usual_models(.Anthropic) })
+    assert s.models.len() == 4
+    let text = screen(mut s, 100, 40)
+    assert text.contains("[ANTHROPIC] claude-opus-5-6") && text.contains("Anthropic direct connector") && !text.contains("Connect OpenRouter with")
+    apply_msg(mut s, .Models { provider: .OpenRouter, models: [] })
+    assert s.models.len() == 3 && screen(mut s, 100, 40).contains("Connect OpenRouter with /connect openrouter")
+    choose_model(mut s, "anthropic:claude-opus-5-6")
+    let options = screen(mut s, 100, 40)
+    assert options.contains("low") && options.contains("max") && !options.contains("Provider") && !options.contains("Auto routing")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.model == "anthropic:claude-opus-5-6" && s.effort == .Some("high") && s.host.is_none()
+}

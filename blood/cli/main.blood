@@ -1,0 +1,324 @@
+/// `gambit -p "prompt"`: one prompt, answered on standard output.
+namespace gambit.cli
+
+/// Puts what the options say about the system prompt into the briefing.
+fn apply_prompt_options(options: Options, mut briefing: gambit.prompt.Briefing) needs { std.sys.Fs } fails { BadOption } {
+    if options.system_prompt is .Some(text) {
+        briefing.instructions = text.trim().clone()
+        briefing.docs = ""
+    }
+    for text in options.append_system_prompt {
+        briefing.additions.push(text.clone())
+    }
+    for path in options.append_system_prompt_file {
+        briefing.additions.push(std.sys.Fs.read_text(path) catch {
+            _ => fail BadOption { message: "failed to read ${path}." }
+        })
+    }
+}
+
+/// Runs turns until neither the model nor its agents have anything left to do.
+fn run_turns(
+    ready: gambit.launch.Ready,
+    settings: RunSettings,
+    session: gambit.session.Session,
+    board: gambit.agent.Board,
+    move history: Vec<gambit.providers.Message>,
+    prompt: str,
+    review: Option<gambit.review.Plan>,
+    focus: Option<str>,
+) -> gambit.agent.RunOutcome needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+} {
+    let reach = gambit.agent.reach_of(ready.agent, board.mcp)
+    provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Headless(settings, ready.judge, session) } {
+        if focus is .Some(text) {
+            let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
+            return answered(settings.format, if done.done { "Compacted the conversation." } else { gambit.launch.NOTHING_TO_COMPACT.clone() }, true, done.usage)
+        }
+        let outcome = gambit.agent.run_turn(ready.agent, board, history, prompt.clone(), review)
+        let told = false
+        while outcome.error.is_none() {
+            if board.has_mail("") {
+                let next = gambit.agent.run_turn(ready.agent, board, outcome.messages.clone(), "", .None)
+                outcome = gambit.agent.RunOutcome {
+                    text: std.text.join([outcome.text.clone(), next.text.clone()], "\n\n").trim().clone(),
+                    usage: gambit.providers.usage_add(outcome.usage, next.usage),
+                    steps: outcome.steps + next.steps,
+                    ..next
+                }
+                told = false
+                continue
+            }
+            let running: u64 = 0
+            for task in board.tasks(session.id) {
+                if task.kind.has_agents() && !task.status.is_over() {
+                    running += 1
+                }
+            }
+            if running == 0 && !board.has_mail("") {
+                break
+            }
+            if !told {
+                std.sys.Stdio.eprintln("\n[waiting for ${running} background ${if running == 1 { "agent" } else { "agents" }}]")
+                told = true
+            }
+            board.pause()
+        }
+        outcome
+    }
+}
+
+/// Runs the prompt with a board beside it, for agents and commands in the background.
+fn run_with_agents(
+    ready: gambit.launch.Ready,
+    settings: RunSettings,
+    session: gambit.session.Session,
+    move history: Vec<gambit.providers.Message>,
+    prompt: str,
+    review: Option<gambit.review.Plan>,
+    focus: Option<str>,
+) -> gambit.agent.RunOutcome needs {
+    http.Client,
+    gambit.agent.Archive,
+    std.tasks.Tasks,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+} {
+    let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    // Nobody watches the agents here.
+    std.sync.Channel.close(news)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let variables = std.sys.Env.vars()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let outcome = scope {
+        let keeper = fork { gambit.mcp.keep_links(links, calls, linked, variables) }
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, mcp) }
+        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }) }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }
+        ready.open_board(board, session)
+        // The prompt says it already.
+        let _ = board.take_cut_off(session.id)
+        let outcome = run_turns(ready, settings, session, board, history, prompt, review, focus)
+        board.close()
+        board.stop_all(session.id)
+        std.sync.Channel.close(queue)
+        changed.ring()
+        std.tasks.Task.join_ok(move dispatcher)
+        std.sync.Channel.close(asks)
+        board.mcp.close()
+        std.sync.Channel.close(calls)
+        std.tasks.Task.join_ok(move clerk)
+        std.tasks.Task.join_ok(move keeper)
+        outcome
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    std.sync.Channel.release(move calls)
+    outcome
+}
+
+/// Runs the prompt. Failures come back as the message to print.
+fn execute(options: Options) -> u8 needs {
+    http.Client,
+    gambit.agent.Archive,
+    std.tasks.Tasks,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+} fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError, gambit.launch.HeldBack } {
+    let format = options.format()?
+    let prompt = options.text()?
+    let ready = gambit.launch.prepare(options.model, options.verbose)?
+    if options.trust {
+        ready.trust()
+    }
+    gambit.hooks.tidy(ready.data_dir)
+    for problem in ready.agent.hooks.problems {
+        std.sys.Stdio.eprintln("Warning: hooks: ${problem}")
+    }
+    apply_prompt_options(options, mut ready.briefing)?
+    if options.mcp_config is .Some(path) {
+        ready.agent.mcp_file = gambit.paths.resolve(gambit.paths.working_dir(), path)
+    }
+    ready.agent.max_steps = options.max_steps ?? gambit.agent.DEFAULT_MAX_STEPS
+    ready.agent.max_cost = options.spending_limit()?
+    if !options.allowed_tools.is_empty() {
+        ready.agent.tools = .Some(gambit.permissions.listed_tools(options.allowed_tools))
+    }
+    if options.agent is .Some(name) {
+        for note in ready.run_as(name, options.model.is_some())? {
+            std.sys.Stdio.eprintln("Warning: ${note}")
+        }
+    }
+    let settings = RunSettings {
+        format,
+        verbose: options.verbose,
+        partial: options.include_partial_messages,
+        mode: options.mode()?,
+        allowed: options.allowed_tools.clone(),
+        workspace: ready.agent.workspace.clone(),
+    }
+    let (session, records) = gambit.launch.open_session(ready, options.start())?
+    ready.brief(session, settings.mode)
+    ready.agent.ends_with_turn = true
+    if ready.agent.max_cost.is_some() {
+        ready.agent.spent_before = gambit.usage.sum(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.entries()).cost
+    }
+    if format is .Stream {
+        print_line(InitEvent {
+            session_id: session.id.clone(),
+            model: ready.agent.model.clone(),
+            cwd: ready.agent.workspace.root.clone(),
+            permission_mode: settings.mode.label(),
+            agent: if ready.runs_as.is_empty() { .None } else { .Some(ready.runs_as.clone()) },
+            tools: ready.agent.tools.clone(),
+        })
+        print_line(UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
+    }
+    let started = std.sys.Clock.now()
+    let input = gambit.launch.read_typed(ready, mut session, undo_path(prompt.trim()), settings.mode, .None)?
+    // The prompt may have been a goal.
+    ready.brief(session, settings.mode)
+    if !(input is .Answered { .. }) && ready.missing() is .Some(why) {
+        fail gambit.launch.LaunchError { message: why.clone() }
+    }
+    let outcome = match input {
+        .Answered { text, ok } => answered(format, text, ok, gambit.providers.Usage {}),
+        .Compact(focus) => run_with_agents(ready, settings, session, gambit.session.to_messages(records), "", .None, .Some(focus)),
+        .Turn(asked) => {
+            let start = asked.clone()
+            for path in options.image {
+                start.pictures.push(gambit.pictures.load(gambit.paths.resolve(gambit.paths.working_dir(), path)) catch {
+                    gambit.pictures.PictureError { message } => fail BadOption { message: message.clone() }
+                })
+            }
+            let history = gambit.session.to_messages(records)
+            let source = if history.is_empty() { "startup" } else { "resume" }
+            let begun = gambit.launch.begin_turn(ready, session, start, gambit.launch.Moment { mode: settings.mode, source, cut_off: gambit.agent.cut_off_in(ready.data_dir, session.id) }, { => false })?
+            for text in begun.warnings {
+                std.sys.Stdio.eprintln("Warning: ${text}")
+            }
+            history.append_move(begun.before.clone())
+            ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), opening: start.opening.clone() }
+            ready.agent.begin_changes()
+            run_with_agents(ready, settings, session, history, begun.prompt, start.review, .None)
+        }
+    }
+    report(settings, session.id, ready.agent.model, outcome, (std.sys.Clock.now() - started) / 1_000_000)
+    if outcome.error.is_some() { 1 } else { 0 }
+}
+
+/// The outcome of a run that Gambit answered itself.
+fn answered(format: Format, text: str, ok: bool, usage: gambit.providers.Usage) -> gambit.agent.RunOutcome needs { std.sys.Stdio } {
+    if format is .Text && ok {
+        std.sys.Stdio.write_out(text) ?? ()
+    }
+    gambit.agent.RunOutcome {
+        text: if ok { text.clone() } else { "" }, usage, context_tokens: 0, steps: 0,
+        error: if ok { .None } else { .Some(text.clone()) }, interrupted: false, messages: [],
+    }
+}
+
+/// Prints how the run ended.
+fn report(settings: RunSettings, session_id: str, model: str, outcome: gambit.agent.RunOutcome, duration_ms: u64) needs { std.sys.Stdio } {
+    if settings.format is .Text {
+        std.sys.Stdio.write_out("\n") ?? ()
+        if outcome.error is .Some(message) {
+            std.sys.Stdio.eprintln("\nError: ${message}")
+        }
+        if settings.verbose {
+            std.sys.Stdio.eprintln("steps: ${outcome.steps} tokens: ${outcome.usage.total_tokens} cost: ${std.text.fmt_f64_fixed(outcome.usage.cost, 4)}")
+        }
+        return
+    }
+    if settings.format is .Stream && !outcome.text.is_empty() {
+        print_line(AssistantEvent { session_id: session_id.clone(), message: AssistantText { content: [TextPart { text: outcome.text.clone() }] } })
+    }
+    print_line(ResultEvent {
+        session_id: session_id.clone(),
+        result: outcome.text.clone(),
+        is_error: outcome.error.is_some(),
+        error: outcome.error.clone(),
+        duration_ms,
+        model: model.clone(),
+        total_cost_usd: outcome.usage.cost,
+        usage: ResultUsage {
+            input_tokens: outcome.usage.prompt_tokens,
+            cache_read_input_tokens: outcome.usage.cache_read,
+            cache_creation_input_tokens: outcome.usage.cache_write,
+            output_tokens: outcome.usage.completion_tokens,
+        },
+    })
+}
+
+fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: ${message}")
+    1
+}
+
+/// Runs the prompt in the arguments of the program.
+pub fn run(args: Vec<str>) -> u8 needs {
+    http.Client,
+    gambit.agent.Archive,
+    std.tasks.Tasks,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+} {
+    try {
+        let options = cli.parse<Options>(if wants_help(args) { ["--help"] } else { args.clone() })?
+        execute(options)?
+    } catch {
+        BadOption { message } => complain(message),
+        gambit.launch.LaunchError { message } => complain(message),
+        gambit.session.SessionError { message } => complain(message),
+        gambit.memory.MemoryError { message } => complain(message),
+        gambit.tools.ToolError { message } => complain(message),
+        gambit.launch.HeldBack { message } => complain(message),
+        usage => cli.report(usage),
+    }
+}

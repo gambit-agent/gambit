@@ -1,0 +1,74 @@
+namespace gambit.teams
+
+priv fn member(name: str) -> Member { Member { name: name.clone(), role: "worker", part: "does ${name}\nand more", agent: "id-${name}" } }
+
+priv fn task(title: str, needs: Vec<u64> = [], assignee: str = "") -> NewTask { NewTask { title: title.clone(), depends_on: needs.clone(), assignee: assignee.clone() } }
+
+priv fn duo(tasks: Vec<NewTask>) -> Team fails { TeamError } { Team.new("billing", "Add billing", [member("api"), member("page")], tasks)? }
+
+priv fn why(result: Result<(), TeamError>) -> str { if result is .Err(error) { error.message.clone() } else { "" } }
+
+test "a team is checked before it starts" {
+    assert (try Team.new("t", "g", [member("a"), member("a")], [])) is .Err(_)
+    assert (try Team.new("t", "g", [member("a"), member("lead")], [])) is .Err(_)
+    assert (try duo([task("x", [2]), task("y")])) is .Err(_)
+    assert (try duo([task("x", [7])])) is .Err(_)
+    assert (try duo([task("x", [], "nobody")])) is .Err(_)
+}
+
+test "members get their own tasks first, then free ones, once what they need is done" {
+    let team = duo([task("schema"), task("page", [1], "page"), task("docs"), task("tests", [1, 2])])?
+    assert team.claim_next("page") == .Some(1u64) && team.claim_next("api") == .Some(3u64) && team.claim_next("api").is_none()
+    assert why(try team.claim(1, "api")) == "\"page\" is working on task 1."
+    assert why(try team.claim(4, "api")) == "Task 4 has to wait for task 1 and task 2."
+    team.complete(1, "page", "tables: a, b")?
+    assert why(try team.claim(2, "api")) == "Task 2 is meant for \"page\"."
+    assert team.go_on("page", "Done.").contains("Go on with your next task.\n\nTask #2: page\n\nResult of task #1, \"schema\":\ntables: a, b")
+    assert why(try team.complete(3, "page", "")) == "\"api\" is working on task 3."
+    // The lead may complete anything.
+    team.complete(3, LEAD, "")?
+    assert team.describe().contains("2 of 4 tasks completed") && team.describe().contains("[~] #2 page (page, after #1)")
+    assert team.task_id("#4")? == 4 && (try team.task_id("9")) is .Err(_)
+}
+
+test "a task given back goes to someone else" {
+    let team = duo([task("a", [], "api")])?
+    let _ = team.claim_next("api")
+    team.release(1, "api", "no access")?
+    assert team.claim_next("api").is_none() && team.claim_next("page") == .Some(1u64)
+    assert team.assignment(1).contains("Given back earlier by api: no access")
+    // Whoever is gone leaves its task to the others.
+    assert !team.end_member("page", .Failed, "", "no credit")
+    assert team.tasks[0].state is .Pending && team.tasks[0].notes[1] == "page: it failed: no credit"
+}
+
+test "the team ends when nobody works and nothing can change that" {
+    let team = duo([task("a"), task("b", [1])])?
+    let _ = team.claim_next("api")
+    assert team.next_for("page", "nothing here") is .Wait && team.settle().is_none() && !team.is_over
+    // Ending a turn with a task in hand is asked about once.
+    assert team.next_for("api", "waiting for an answer") is .Work(_) && team.next_for("api", "") is .Wait
+    let .Some((who, note)) = team.settle() else { assert false; return }
+    assert who == "api" && note.contains("no answer will come") && note.contains("#1 \"a\"")
+    team.complete(1, "api", "ok")?
+    assert team.next_for("api", "done") is .Work(_)
+    // Someone could still take it, had api not done so.
+    team.complete(2, "api", "")?
+    assert team.next_for("api", "all done") is .Wait && team.settle().is_none() && team.is_over
+    assert team.next_for("page", "") is .Leave
+    assert !team.end_member("page", .Finished, "bye", "") && team.end_member("api", .Finished, "all done", "")
+    let text = team.report()
+    assert text.starts_with("The team \"billing\" has finished: 2 of 2 tasks completed.\n\n[x] #1 a (api)\n  Result: ok") && text.contains("page (agent task id-page)\nbye")
+}
+
+test "a free task keeps the team going until someone takes it" {
+    let team = duo([task("a")])?
+    let _ = team.next_for("api", "")
+    let _ = team.next_for("api", "")
+    assert team.held("api") == [1u64]
+    team.release(1, "api", "cannot")?
+    assert team.next_for("api", "") is .Wait
+    team.members[1].state = .Waiting
+    assert team.settle().is_none() && !team.is_over
+    assert team.next_for("page", "") is .Work(_)
+}

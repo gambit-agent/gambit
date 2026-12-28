@@ -1,0 +1,159 @@
+/// Keys and logins, in `providers` of `~/.gambit/config.json`.
+///
+/// They are read again for every request. So a provider connected in one Gambit is there for all
+/// that run, agents included.
+namespace gambit.accounts
+
+/// What is saved for one provider. The names are those in the file.
+@derive(std.Eq, std.Json)
+pub struct Credential {
+    pub apiKey: Option<str> = .None,
+    pub baseURL: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub accessToken: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub refreshToken: Option<str> = .None,
+    /// Milliseconds since 1970.
+    @std.Json(omit_empty)
+    pub expiresAt: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub accountId: Option<str> = .None,
+}
+
+/// Where keys are looked for: the file first, then the environment as it was at the start.
+@derive(std.Eq, std.Show)
+pub struct Keys {
+    /// `~/.gambit`, and the user's home folder.
+    pub data_dir: str = "",
+    pub home: str = "",
+    /// Names and values.
+    pub variables: Vec<(str, str)> = [],
+}
+
+/// The user's word for something that may be empty.
+fn filled(text: Option<str>) -> Option<str> {
+    let value = (text ?? "").trim().clone()
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+fn Keys.variable(keys: Keys, name: str) -> Option<str> {
+    for (known, value) in keys.variables {
+        if known == name && !name.is_empty() {
+            return filled(.Some(value.clone()))
+        }
+    }
+    .None
+}
+
+/// What was connected with `/connect`.
+fn Keys.saved(keys: Keys, provider: gambit.providers.Provider) -> Credential needs { std.sys.Fs } {
+    if keys.data_dir.is_empty() {
+        return Credential {}
+    }
+    let all = gambit.config.read_setting(keys.data_dir, "providers") ?? return Credential {}
+    let one = all.get_view(gambit.providers.definition(provider).id) ?? return Credential {}
+    std.json.decode<Credential>(one.encode()) ?? Credential {}
+}
+
+/// Saves what lets Gambit in, or forgets it. False when the file cannot be written.
+fn Keys.keep(keys: Keys, provider: gambit.providers.Provider, credential: Option<Credential>) -> bool needs { std.sys.Fs } {
+    let id = gambit.providers.definition(provider).id
+    let out = std.json.object()
+    if gambit.config.read_setting(keys.data_dir, "providers") is .Some(old) && old is .Object { keys: names, values } {
+        for i in 0..names.len() {
+            if names.get(i) != id {
+                out.push(names.get(i), values.get(i).clone())
+            }
+        }
+    }
+    if credential is .Some(new) {
+        out.push(id, std.json.Value.parse(std.json.encode(new)) ?? std.json.Value.Null)
+    }
+    gambit.config.write_setting(keys.data_dir, "providers", .Some(out.finish()))
+}
+
+pub fn Keys.connect(keys: Keys, provider: gambit.providers.Provider, credential: Credential) -> bool needs { std.sys.Fs } {
+    keys.drop_models(provider)
+    keys.keep(provider, .Some(credential.clone()))
+}
+
+pub fn Keys.disconnect(keys: Keys, provider: gambit.providers.Provider) -> bool needs { std.sys.Fs } {
+    keys.drop_models(provider)
+    keys.keep(provider, .None)
+}
+
+/// The credential for what someone typed: a key, or an address.
+pub fn typed_credential(provider: gambit.providers.Provider, text: str) -> Credential {
+    let about = gambit.providers.definition(provider)
+    let typed = filled(.Some(text.clone()))
+    match about.entrance {
+        .Address => Credential { baseURL: .Some(without_slash(typed ?? about.base_url)) },
+        .Key | .SignIn => Credential { apiKey: typed },
+    }
+}
+
+fn without_slash(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
+
+/// How to get to a provider with this credential, without asking anyone.
+pub fn access_with(provider: gambit.providers.Provider, credential: Credential) -> gambit.providers.Access {
+    gambit.providers.Access {
+        base_url: without_slash(filled(credential.baseURL) ?? gambit.providers.definition(provider).base_url),
+        key: filled(credential.apiKey) ?? filled(credential.accessToken) ?? "",
+        account: (credential.accountId ?? "").clone(),
+    }
+}
+
+/// What is known about a provider, or `.None` when it is not connected.
+fn Keys.credential(keys: Keys, provider: gambit.providers.Provider) -> Option<Credential> needs { std.sys.Fs } {
+    let about = gambit.providers.definition(provider)
+    let found = keys.saved(provider)
+    let (key, address) = (filled(found.apiKey), filled(found.baseURL))
+    found.apiKey = if key.is_some() { key } else { keys.variable(about.key_variable) }
+    found.baseURL = if address.is_some() { address } else { keys.variable(about.address_variable) }
+    let is_there = match about.entrance {
+        .Key => found.apiKey.is_some(),
+        .SignIn => found.accessToken.is_some() || found.refreshToken.is_some(),
+        .Address => found.baseURL.is_some(),
+    }
+    if is_there { .Some(found) } else { .None }
+}
+
+pub fn Keys.is_connected(keys: Keys, provider: gambit.providers.Provider) -> bool needs { std.sys.Fs } { keys.credential(provider).is_some() }
+
+/// Whether the key comes from the environment, where `/connect` cannot take it away.
+pub fn Keys.is_from_outside(keys: Keys, provider: gambit.providers.Provider) -> bool needs { std.sys.Fs } {
+    keys.saved(provider) == Credential {} && keys.is_connected(provider)
+}
+
+/// Why a model cannot be used, or `.None` when its provider is connected. Codex is only known to
+/// work once it is asked.
+pub fn Keys.missing(keys: Keys, model: str) -> Option<str> needs { std.sys.Fs } {
+    let provider = gambit.providers.model_name(model).provider
+    if provider == gambit.providers.Provider.Codex || keys.is_connected(provider) {
+        return .None
+    }
+    let about = gambit.providers.definition(provider)
+    .Some("${about.name} is not connected. Use /connect ${about.id}${if about.key_variable.is_empty() { "" } else { ", or set ${about.key_variable}" }}.")
+}
+
+/// How to get to a provider now. Logins that have run out are renewed.
+pub fn Keys.access(keys: Keys, provider: gambit.providers.Provider) -> gambit.providers.Access needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { gambit.providers.ChatError } {
+    match provider {
+        .ChatGPT => keys.chatgpt_access()?,
+        .Codex => keys.codex_access()?,
+        _ => {
+            let .Some(credential) = keys.credential(provider) else {
+                let about = gambit.providers.definition(provider)
+                fail gambit.providers.ChatError.Refused { detail: "${about.name} is not connected. Use /connect ${about.id}." }
+            }
+            access_with(provider, credential)
+        }
+    }
+}

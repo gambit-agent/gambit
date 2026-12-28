@@ -1,0 +1,141 @@
+/// Starting up, the same way for the headless runner and the terminal UI.
+namespace gambit.launch
+
+
+/// Everything a front end needs to run turns.
+pub struct Ready {
+    pub agent: gambit.agent.AgentConfig,
+    pub judge: gambit.permissions.Judge,
+    /// Writes the system prompt before each turn.
+    pub briefing: gambit.prompt.Briefing,
+    /// `~/.gambit`.
+    pub data_dir: str,
+    pub theme: Option<str>,
+    /// The agent the conversation runs as, or empty.
+    pub runs_as: str = "",
+    pub sidebar: bool,
+    /// How the last turn left the repository, with the conversation it was in.
+    pub left: Option<(str, gambit.review.Standing)> = .None,
+}
+
+/// Why Gambit cannot start; `message` tells the user what to do.
+@derive(std.Eq, std.Show)
+pub struct LaunchError {
+    pub message: str,
+}
+
+/// Reads the configuration and finds the workspace, its rules and the shell.
+pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } { prepare_in("", model, show_reasoning)? }
+
+/// The same for a workspace somebody names, such as an editor.
+pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+    let settings = gambit.config.load_config(if folder.is_empty() { gambit.paths.working_dir() } else { folder.clone() }, model, show_reasoning) catch {
+        error => fail LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
+    }
+    let root = if folder.is_empty() { settings.workspace_root } else { folder.clone() }
+    let shelves = gambit.skills.shelves(root, settings.gambit_dir, gambit.paths.home_dir())
+    shelves.push(gambit.skills.built_in_shelf(settings.gambit_dir, VERSION))
+    let memory = gambit.memory.Store.new(settings.gambit_dir, root)
+    // Those of the project are inside the workspace.
+    let readable: Vec<str> = [memory.dir.clone()]
+    for shelf in shelves {
+        if !(shelf.scope is .Project) {
+            readable.push(shelf.dir.clone())
+        }
+    }
+    let documents = gambit.prompt.DocLimits { max_bytes: settings.doc_bytes ?? 64_000, other_names: settings.doc_names.clone() }
+    let workspace = gambit.tools.Workspace {
+        root: root.clone(),
+        bash: gambit.paths.bash_program(),
+        readable,
+        memory: .Some(memory.clone()),
+        shelves,
+        commands: gambit.commands.shelves(root, settings.gambit_dir),
+    }
+    let judge = gambit.permissions.Judge.new(settings.gambit_dir, root)
+    let hooks = gambit.hooks.load(settings.gambit_dir, root, workspace.bash, judge.store.trusted)
+    let briefing = gambit.prompt.Briefing.new(root, VERSION, memory, documents)
+    briefing.next_steps = settings.next_steps
+    Ready {
+        agent: gambit.agent.AgentConfig {
+            workspace,
+            model: (settings.model ?? "").clone(),
+            model_host: settings.model_host.clone(),
+            keys: gambit.accounts.Keys { data_dir: settings.gambit_dir.clone(), home: gambit.paths.home_dir() ?? "", variables: settings.provider_keys.clone() },
+            show_reasoning: settings.show_reasoning,
+            reasoning_effort: settings.reasoning_effort.clone(),
+            compaction_model: settings.compaction_model.clone(),
+            mcp_file: gambit.paths.join(settings.gambit_dir, "mcp-servers.json"),
+            direct_tools: settings.direct_tools ?? 2_000,
+            roles: gambit.roles.shelves(root, settings.gambit_dir, gambit.paths.home_dir()),
+            data_dir: settings.gambit_dir.clone(),
+            judge: .Some(judge.clone()),
+            hooks,
+        },
+        judge,
+        briefing,
+        data_dir: settings.gambit_dir.clone(),
+        theme: settings.theme.clone(),
+        sidebar: settings.sidebar,
+    }
+}
+
+/// Why no model can be asked yet, or `.None`.
+pub fn Ready.missing(ready: Ready) -> Option<str> needs { std.sys.Fs } {
+    if ready.agent.model.is_empty() {
+        return .Some("No model is chosen. Pick one with /model, or set GAMBIT_MODEL.")
+    }
+    ready.agent.keys.missing(ready.agent.model)
+}
+
+/// Writes the prompts for the next turn of the conversation `session`.
+pub fn Ready.brief(mut ready: Ready, session: gambit.session.Session, mode: gambit.permissions.Mode) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    ready.agent.session = session.id.clone()
+    ready.agent.workspace.changes = .Some(gambit.changes.Log { folder: gambit.changes.folder_of(ready.data_dir, session.id) })
+    ready.agent.workspace.plan = gambit.tools.plan_file(ready.data_dir, session.id)
+    ready.agent.hooks.session = session.id.clone()
+    ready.agent.hooks.transcript = session.transcript_path()
+    ready.agent.hooks.mode = hook_mode(mode)
+    ready.briefing.can_ask = ready.agent.can_ask
+    ready.briefing.goal = gambit.session.goal_text(session.goal)
+    ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
+    ready.agent.agent_prompt = ready.briefing.agent_text(true)
+    ready.agent.review_prompt = ready.briefing.agent_text(false)
+}
+
+/// Opens a conversation on the board, with the agents and commands it had. Follows `brief`.
+pub fn Ready.open_board(ready: Ready, board: gambit.agent.Board, session: gambit.session.Session) needs { std.sys.Fs } {
+    board.open(session.id)
+    board.restore(ready.agent, gambit.agent.saved_tasks(ready.data_dir, session.id))
+}
+
+/// Which conversation to work in.
+@derive(std.Eq, std.Show)
+pub enum Start {
+    New,
+    /// The latest one of this project, or a new one when there is none.
+    Latest,
+    Id(str),
+}
+
+/// Opens the conversation and what was said in it so far.
+pub fn open_session(ready: Ready, start: Start) -> (gambit.session.Session, Vec<gambit.session.Record>) needs {
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.session.SessionError } {
+    let root = ready.agent.workspace.root
+    let id: Option<str> = match start {
+        .New => .None,
+        .Id(id) => .Some(id.clone()),
+        .Latest => match gambit.session.list(ready.data_dir, root, false).get_view(0) {
+            .Some(latest) => .Some(latest.id.clone()),
+            .None => .None,
+        },
+    }
+    match id {
+        .None => (gambit.session.start(ready.data_dir, root)?, []),
+        .Some(id) => {
+            gambit.session.open(ready.data_dir, root, id)?
+        }
+    }
+}

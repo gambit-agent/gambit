@@ -1,0 +1,60 @@
+/// The files that were written last, with what is in them.
+namespace gambit.files
+
+const MAX_FILES: u64 = 64
+const MAX_FILE_BYTES: u64 = 1_000_000
+const MAX_TOTAL_BYTES: u64 = 16_000_000
+
+struct Written {
+    path: str,
+    text: str,
+    stat: std.sys.Stat,
+}
+
+/// A few files, those written last at the end.
+pub struct Recent {
+    files: Vec<Written> = [],
+    bytes: u64 = 0,
+}
+
+/// How a file looks from outside, or `.None` when it is not there. Look before asking `find` and
+/// after writing.
+pub fn look(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(stat) { .Some(stat) } else { .None } }
+
+pub fn Recent.has(recent: Recent, path: str) -> bool { recent.files.any { one => one.path == path } }
+
+/// The text of `path`, unless somebody has written to it since. Saving gives a file a new identity,
+/// so that even a change of the same length at the same time shows.
+pub fn Recent.find(recent: Recent, path: str, now: std.sys.Stat) -> Option<str> {
+    for one in recent.files {
+        if one.path == path {
+            let old = one.stat
+            let is_same = old.len == now.len && old.modified.ns == now.modified.ns && old.changed.ns == now.changed.ns && old.inode == now.inode && old.inode_hi == now.inode_hi
+            return if is_same { .Some(one.text.clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+pub fn Recent.add(mut recent: Recent, path: str, text: str, stat: std.sys.Stat) {
+    if recent.files.find_index({ one => one.path == path }) is .Some(i) {
+        recent.bytes -= recent.files[i].text.len()
+        recent.files.retain { one => one.path != path }
+    }
+    // Something else is in it already, or it would take the place of many others.
+    if stat.len != text.len() || text.len() > MAX_FILE_BYTES {
+        return
+    }
+    recent.bytes += text.len()
+    recent.files.push(Written { path: path.clone(), text: text.clone(), stat })
+    let old: u64 = 0
+    while recent.files.len() - old > MAX_FILES || recent.bytes > MAX_TOTAL_BYTES {
+        recent.bytes -= recent.files[old].text.len()
+        old += 1
+    }
+    let at: u64 = 0
+    recent.files.retain { _ =>
+        at += 1
+        at > old
+    }
+}

@@ -1,0 +1,246 @@
+/// Reviews on the board. A review is a task that starts agents: some look for problems, others try
+/// to refute what those found. What it all means is decided in `gambit.review`.
+namespace gambit.agent
+
+const REVIEW_WIDTH: u64 = 5
+/// How long a review that is stopped may take to put together what it has.
+const LAST_WORDS_NS: u64 = 5_000_000_000
+
+const STILL_RUNNING: str = "The review is still running in the background. Its result will be reported when it finishes."
+
+/// The tool an agent gives its answer with, when a program reads it.
+const ANSWER_TOOL: str = "structured_output"
+
+fn answer_def<T: std.JsonSchema>() -> gambit.providers.ToolDef { def<T>(ANSWER_TOOL, "Give your final answer. Call it once, when you are done.") }
+
+/// How a helper of a review ended.
+struct Helped {
+    name: str,
+    answer: str,
+    error: str,
+}
+
+fn Board.change_review(board: Board, number: u64, edit: |mut ReviewWork| -> ()) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) && state.entries[i].work.clone() is .Review(old) {
+            let work = old.clone()
+            edit(mut work)
+            state.entries[i].work = .Review(work)
+        }
+    }
+}
+
+/// Has an agent work on each prompt, and waits for all of them.
+fn run_helpers(board: Board, number: u64, task: Task, config: AgentConfig, names: Vec<str>, prompts: Vec<str>, answer: gambit.providers.ToolDef) -> Vec<Helped> needs { std.sys.Fs, std.sys.Random } {
+    let ids: Vec<str> = []
+    let out: Vec<Helped> = []
+    let cfg = AgentConfig { me: task.id.clone(), ends_with_turn: false, ..config.clone() }
+    for i in 0..prompts.len() {
+        let args = AgentArgs { role: .Some("reviewer"), prompt: prompts[i].clone(), description: .Some(names[i].clone()) }
+        match try prepare_agent(cfg, [], args, false, "${task.id}/${names[i][0..1]}", REVIEW_WIDTH) {
+            .Ok((helper, work)) => {
+                ids.push(helper.id.clone())
+                board.add(helper, Work.Agent(AgentWork { config: AgentConfig { answer: .Some(answer.clone()), ..work.config.clone() }, ..work }))
+            }
+            .Err(error) => {
+                ids.push("")
+                out.push(Helped { name: names[i].clone(), answer: "", error: error.message.clone() })
+            }
+        }
+    }
+    while ids.any({ id => if board.task(id) is .Some(helper) { !helper.status.is_over() } else { false } }) {
+        board.pause()
+        if board.is_stopped(number) {
+            for id in ids {
+                board.stop(id)
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        if board.task(ids[i]) is .Some(helper) {
+            let is_done = helper.status is .Completed
+            let error = if is_done { "" } else if helper.error.is_empty() { "it was stopped" } else { helper.error.clone() }
+            out.push(Helped { name: names[i].clone(), answer: if is_done { board.output(ids[i]) } else { "" }, error })
+        }
+    }
+    out
+}
+
+fn numbered(word: str, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push("${word} ${i + 1}")
+    }
+    out
+}
+
+/// Looks for problems, has them checked, and answers with the result.
+fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan, config: AgentConfig) -> gambit.review.Result needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let root = config.workspace.root.clone()
+    let before = gambit.review.snapshot(root)
+    let prompts = plan.assignments()
+    board.note_progress(number, if prompts.len() == 1 { "A reviewer looks for problems" } else { "${prompts.len()} reviewers look for problems" })
+    let answers: Vec<gambit.review.Answer> = run_helpers(board, number, task, config, numbered("Reviewer", prompts.len()), prompts, answer_def<gambit.review.ReviewerArgs>()).map { helped => gambit.review.read_answer(helped.name, helped.answer) }
+    let findings = gambit.review.merge_answers(answers)
+    let checks = gambit.review.Checks {}
+    if !findings.is_empty() && !board.is_stopped(number) {
+        let groups = gambit.review.group_for_check(findings)
+        board.note_progress(number, "Checking ${findings.len()} ${if findings.len() == 1 { "finding" } else { "findings" }}")
+        let all_ids: Vec<Vec<str>> = groups.map { group => group.map { at => gambit.review.finding_id(at) } }
+        let asked: Vec<str> = []
+        for i in 0..groups.len() {
+            asked.push(plan.check_prompt(groups[i].map({ at => findings[at].clone() }), all_ids[i]))
+        }
+        let checked = run_helpers(board, number, task, config, numbered("Checker", groups.len()), asked, answer_def<gambit.review.CheckerArgs>())
+        for i in 0..checked.len() {
+            checks.add(all_ids[i], checked[i].answer)
+        }
+    }
+    let interrupted = if board.is_stopped(number) { "The review was interrupted before it finished." } else { "" }
+    gambit.review.conclude(plan, answers, findings, checks, gambit.review.changed_since(root, before), interrupted)
+}
+
+/// Runs a review that is on the board, or the check of its fixes.
+fn carry_review(board: Board, number: u64, task: Task, work: ReviewWork) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if work.fixed.is_empty() {
+        let result = review_change(board, number, task, work.plan, work.config)
+        board.change_review(number, { mut kept => kept.report = work.plan.late_report(result) })
+        return board.finish(number, .Completed, std.json.encode(result), "", std.sys.Clock.now())
+    }
+    board.note_progress(number, "Looking whether the fixes are in place")
+    let helped = run_helpers(board, number, task, work.config, ["Verify fixes"], [gambit.review.verify_prompt(work.plan.target, work.fixed)], answer_def<gambit.review.VerifyArgs>())
+    let verification = gambit.review.read_verification(work.fixed, helped[0].answer, helped[0].error)
+    board.finish(number, .Completed, std.json.encode(verification), "", std.sys.Clock.now())
+}
+
+fn result_of(output: str) -> Option<gambit.review.Result> {
+    match try std.json.decode<gambit.review.Result>(output) {
+        .Ok(result) => .Some(result),
+        .Err(_) => .None,
+    }
+}
+
+/// Findings that earlier reviews of a conversation have shown, by their key.
+pub fn seen_findings(data_dir: str, session: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for one in saved_tasks(data_dir, session) {
+        if one.review is .Some(_) && result_of(one.output) is .Some(result) {
+            for finding in result.findings {
+                out.push(finding.key())
+            }
+        }
+    }
+    out
+}
+
+/// Runs a review as a call of a tool, which is what the conversation sees of it. Waits for it
+/// unless a message comes: then it goes on by itself.
+fn call_review(cfg: AgentConfig, board: Board, plan: gambit.review.Plan, fixed: Vec<gambit.review.Finding>) -> Vec<gambit.providers.Message> needs {
+    Frontend,
+    std.sys.Random,
+} {
+    let is_check = !fixed.is_empty()
+    let arguments = std.json.object()
+    arguments.push("target", gambit.hooks.text_value(plan.target.label))
+    arguments.push("fix", std.json.Value.Bool { value: plan.fix })
+    let id = new_id() ?? "review"
+    let call = gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: if is_check { "reviewVerify" } else { "review" }, arguments: arguments.finish().encode() } }
+    Frontend.show(Event.ToolStart { call: call.clone(), preamble: .None })
+    let (output, status) = wait_for_review(cfg, board, id, call, ReviewWork { plan: plan.clone(), config: AgentConfig { given: Given {}, ..cfg.clone() }, fixed: fixed.clone() })
+    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: .None, output: output.clone(), status })
+    [gambit.providers.assistant_message(.None, [call]), gambit.providers.tool_message(id, output)]
+}
+
+fn wait_for_review(cfg: AgentConfig, board: Board, id: str, call: gambit.providers.ToolCall, work: ReviewWork) -> (str, ToolStatus) needs { Frontend } {
+    let is_check = !work.fixed.is_empty()
+    // Whoever agreed to a review with fixes has agreed to the check of these fixes.
+    if !is_check && Frontend.authorize(call, cfg.bounds, gambit.permissions.Advice {}) is .Deny(reason) {
+        return ("Permission denied: ${reason}", .Failed)
+    }
+    board.add(Task {
+        id: id.clone(),
+        kind: .Review,
+        title: if is_check { "Check the fixes" } else { "Review ${work.plan.target.label}" },
+        status: .Waiting,
+        background: false,
+        session: cfg.session.clone(),
+        model: cfg.model.clone(),
+    }, Work.Review(work.clone()))
+    match wait_for(cfg, board, [id.clone()], false, .None) {
+        .Interrupted => if board.detach(id) {
+            return (STILL_RUNNING.clone(), .Completed)
+        },
+        .Stopped => {
+            board.stop(id)
+            // What was found until now is kept.
+            let started = std.perf.now_ns()
+            while (if board.task(id) is .Some(task) { !task.status.is_over() } else { false }) && std.perf.now_ns() - started < LAST_WORDS_NS {
+                board.pause()
+            }
+            return (board.output(id), .Cancelled)
+        }
+        _ => (),
+    }
+    let output = board.output(id)
+    if board.task(id) is .Some(task) && task.status is .Failed {
+        return ("The code review failed before finishing: ${task.error}.", .Failed)
+    }
+    (output, if output.is_empty() { .Cancelled } else { .Completed })
+}
+
+/// A review whose fixes nobody has checked yet. Answers with it once.
+fn Board.take_unchecked(board: Board, session: str) -> Option<(gambit.review.Plan, Vec<gambit.review.Finding>)> {
+    board.state.with { mut state =>
+        for i in 0..state.entries.len() {
+            if state.entries[i].task.session != session || !(state.entries[i].task.status is .Completed) {
+                continue
+            }
+            if state.entries[i].work.clone() is .Review(work) && work.plan.fix && work.fixed.is_empty() && !work.is_checked {
+                state.entries[i].work = .Review(ReviewWork { is_checked: true, ..work.clone() })
+                if result_of(state.entries[i].output) is .Some(result) && !result.to_fix().is_empty() {
+                    return .Some((work.plan.clone(), result.to_fix()))
+                }
+            }
+        }
+        .None
+    }
+}
+
+fn join_outcomes(first: RunOutcome, next: RunOutcome) -> RunOutcome {
+    RunOutcome {
+        text: std.text.join([first.text.clone(), next.text.clone()], "\n\n").trim().clone(),
+        usage: gambit.providers.usage_add(first.usage, next.usage),
+        steps: first.steps + next.steps,
+        ..next.clone()
+    }
+}
+
+/// Runs a turn like `run_prompt`, with the review it starts with, if any, before the model gets to
+/// it, and a check of the fixes after the model has made them.
+pub fn run_turn(
+    cfg: AgentConfig,
+    board: Board,
+    move history: Vec<gambit.providers.Message>,
+    move prompt: str,
+    review: Option<gambit.review.Plan>,
+) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let messages = history
+    let text = prompt
+    if review is .Some(plan) {
+        messages.push(gambit.providers.user_message(std.mem.take(mut text)))
+        messages.append_move(call_review(cfg, board, plan, []))
+    }
+    let outcome = run_prompt(cfg, .Some(board), messages, text)
+    if outcome.error.is_some() || outcome.interrupted || board.has_mail(cfg.me) {
+        return outcome
+    }
+    let .Some((plan, fixed)) = board.take_unchecked(cfg.session) else { return outcome }
+    let after = outcome.messages.clone()
+    after.append_move(call_review(cfg, board, plan, fixed))
+    let answer = after[after.len() - 1].content ?? ""
+    let verification = std.json.decode<gambit.review.Verification>(answer) ?? gambit.review.read_verification(fixed, "", "")
+    let letter = Letter.Hook { text: verification.note() }
+    Frontend.show(Event.Heard { letter: letter.clone() })
+    after.push(gambit.providers.user_message(letter_text(letter)))
+    join_outcomes(outcome, run_prompt(cfg, .Some(board), after, ""))
+}

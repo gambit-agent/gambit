@@ -1,0 +1,40 @@
+/// What a file change would do, shown before the user approves it.
+namespace gambit.tools
+
+/// The change as a unified diff, or `.None` when the call changes no file or cannot work.
+pub fn preview(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
+    let tool = canonical_id(name)
+    try {
+        match tool {
+            "patchFile" => .Some(parse_args<PatchArgs>(arguments)?.patch),
+            "write" => {
+                let args = parse_args<WriteArgs>(arguments)?
+                let target = writable(ws, args.path)?
+                .Some(change_text(target, text_on_disk(target)?, args.content))
+            }
+            "edit" => {
+                let args = parse_args<EditArgs>(arguments)?
+                let target = writable(ws, args.path)?
+                let before = read_text(target)?
+                let after = diff.edit_apply(before, args.oldString, args.newString, args.replaceAll ?? false)
+                .Some(change_text(target, .Some(before), std.text.from_utf8_lossy(after)))
+            }
+            _ => .None,
+        }
+    } catch {
+        ToolError { .. } => .None
+    }
+}
+
+/// A change as git writes it. `before` is `.None` for a new file.
+fn change_text(target: Target, before: Option<str>, after: str) -> str {
+    let old_name = if before.is_some() { "a/${target.display}" } else { "/dev/null" }
+    let body = std.text.from_utf8_lossy(diff.format_unified(before ?? "", after, old_name, "b/${target.display}", 3))
+    if body.is_empty() { "" } else { "diff --git a/${target.display} b/${target.display}\n${body}" }
+}
+
+/// A result that shows what changed, in the form saved conversations use.
+fn with_change(message: str, target: Target, before: str, after: str) -> str {
+    let change = change_text(target, .Some(before.clone()), after)
+    if change.is_empty() { message.clone() } else { "${message}\n\nDiff:\n```diff\n${clip(change.trim_end(), MAX_RESULT_CHARS)}\n```" }
+}

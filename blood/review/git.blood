@@ -1,0 +1,259 @@
+/// Reading a repository through the `git` program: Blood's `git` package does not apply line-ending
+/// settings, and would report untouched files as changed on Windows.
+namespace gambit.review
+
+const GIT_LIMIT_NS: u64 = 10_000_000_000
+const MAX_COUNTED: u64 = 2_097_152
+const MAX_HEAD: u64 = 8_192
+
+/// Git did not do what was asked. Always told to the user: it must not look like an empty change.
+@derive(std.Eq, std.Show)
+pub struct GitTrouble {
+    pub message: str,
+}
+
+fn run_git(root: str, args: Vec<str>) -> gambit.tools.Printed needs { std.sys.Process } fails { GitTrouble } {
+    let cmd = std.sys.command("git")
+    for arg in ["--no-optional-locks", "-c", "core.quotepath=off"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, root)
+    let name = "git ${std.text.join(args, " ")}"
+    let printed = gambit.tools.run_with_input(cmd, "", GIT_LIMIT_NS, { => false }) catch {
+        error => fail GitTrouble { message: "${name} failed: ${error.message}" }
+    }
+    if printed.timed_out {
+        fail GitTrouble { message: "${name} failed: the command took too long" }
+    }
+    printed
+}
+
+/// What a command prints. One that fails is an error.
+fn read_git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { GitTrouble } {
+    let printed = run_git(root, args)?
+    if printed.code != 0 {
+        let lines = printed.stderr.trim().lines()
+        fail GitTrouble { message: "git ${std.text.join(args, " ")} failed: ${if lines.is_empty() { "exit code ${printed.code}" } else { lines[lines.len() - 1].clone() }}" }
+    }
+    printed.stdout
+}
+
+/// What a command prints, or `.None` when it says no.
+fn ask_git(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } fails { GitTrouble } {
+    let printed = run_git(root, args)?
+    let text = printed.stdout.trim().clone()
+    if printed.code == 0 { .Some(text) } else { .None }
+}
+
+fn is_there(root: str, name: str) -> bool needs { std.sys.Process } fails { GitTrouble } { ask_git(root, ["rev-parse", "--verify", "--quiet", name.clone()])?.is_some() }
+
+/// The commit a name stands for.
+fn commit_of(root: str, name: str) -> Option<str> needs { std.sys.Process } fails { GitTrouble } {
+    if name.starts_with("-") {
+        return .None
+    }
+    ask_git(root, ["rev-parse", "--verify", "--quiet", "${name}^{commit}"])?
+}
+
+/// Files with how many lines changed in them.
+struct Change {
+    files: Vec<str> = [],
+    lines: Vec<u64> = [],
+    binary: Vec<str> = [],
+    new_files: Vec<str> = [],
+}
+
+fn Change.note(mut change: Change, file: str, lines: u64) {
+    for i in 0..change.files.len() {
+        if change.files[i] == file {
+            change.lines[i] += lines
+            return
+        }
+    }
+    change.files.push(file.clone())
+    change.lines.push(lines)
+}
+
+fn add_diff(root: str, args: Vec<str>, path: str, mut change: Change) needs { std.sys.Process } fails { GitTrouble } {
+    let all: Vec<str> = ["diff", "--numstat", "--relative", "--no-renames"]
+    all.append_move(args.clone())
+    all.push("--")
+    if !path.is_empty() {
+        all.push(path.clone())
+    }
+    for line in read_git(root, all)?.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 3 {
+            continue
+        }
+        let file = std.text.join(parts.view_of()[2..].to_vec(), "\t")
+        if parts[0] == "-" {
+            change.binary.push(file.clone())
+        }
+        change.note(file, (std.num.parse_u64(parts[0]) ?? 0) + (std.num.parse_u64(parts[1]) ?? 0))
+    }
+}
+
+/// The start of a file, unless it is binary or missing.
+fn head_of(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    let text = gambit.files.read(gambit.paths.join(root, file)) ?? return .None
+    .Some(text[0..text.floor_char_boundary(std.num.min(MAX_HEAD, text.len()))].clone())
+}
+
+fn count_lines(root: str, file: str) -> u64 needs { std.sys.Fs } {
+    let path = gambit.paths.join(root, file)
+    let size = (std.sys.Fs.stat(path) ?? return 0).len
+    if size > MAX_COUNTED { 0 } else { (gambit.files.read(path) ?? "").lines().len() }
+}
+
+/// What differs from `base`, or from nothing when there is no commit yet.
+fn read_change(root: str, base: Option<Vec<str>>, path: str, with_new: bool) -> Change needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let change = Change {}
+    if base is .Some(args) {
+        add_diff(root, args, path, mut change)?
+    } else {
+        add_diff(root, ["--cached"], path, mut change)?
+        add_diff(root, [], path, mut change)?
+    }
+    if with_new {
+        let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "--"]
+        if !path.is_empty() {
+            args.push(path.clone())
+        }
+        for file in read_git(root, args)?.lines() {
+            if !file.trim().is_empty() {
+                change.note(file, count_lines(root, file))
+                change.new_files.push(file.clone())
+            }
+        }
+    }
+    change
+}
+
+/// The branch others start from, such as `origin/main`.
+fn default_branch(root: str) -> str needs { std.sys.Process } fails { GitTrouble } {
+    if ask_git(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])? is .Some(name) && !name.is_empty() {
+        return name.clone()
+    }
+    for (full, name) in [("refs/remotes/origin/main", "origin/main"), ("refs/remotes/origin/master", "origin/master"), ("refs/heads/main", "main"), ("refs/heads/master", "master")] {
+        if is_there(root, full)? {
+            return name.clone()
+        }
+    }
+    ""
+}
+
+/// Where a repository stands.
+struct Place {
+    /// Empty when no branch is checked out.
+    branch: str,
+    default: str,
+    on_default: bool,
+    has_commits: bool,
+    /// What the default branch was when it was last pushed, or empty.
+    pushed: str = "",
+}
+
+fn find_place(root: str) -> Place needs { std.sys.Process } fails { GitTrouble } {
+    let branch = ask_git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])? ?? ""
+    let default = default_branch(root)?
+    let slash = if default.contains("/") { (default.find("/") ?? 0) + 1 } else { 0 }
+    let local = default[slash..].clone()
+    let on_default = !branch.is_empty() && (if default.is_empty() { branch == "main" || branch == "master" } else { branch == local })
+    let pushed = ""
+    if on_default {
+        for name in ["@{upstream}", "refs/remotes/origin/${branch}"] {
+            if pushed.is_empty() {
+                pushed = ask_git(root, ["rev-parse", "--verify", "--quiet", name.clone()])? ?? ""
+            }
+        }
+    }
+    Place { branch, default, on_default, has_commits: is_there(root, "HEAD")?, pushed }
+}
+
+/// The working tree at a moment: changed files with what is in them.
+pub struct Snapshot {
+    head: str,
+    files: Vec<(str, u64)>,
+}
+
+/// Notes the state of the working tree. `.None` when git cannot tell.
+pub fn snapshot(root: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let top = read_git(root, ["rev-parse", "--show-toplevel"])?.trim().clone()
+        let status = read_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])?
+        let files: Vec<(str, u64)> = []
+        for entry in status.split("\0") {
+            if entry.len() > 3 {
+                let file = entry[3..].clone()
+                let text = gambit.files.read(gambit.paths.join(top, file)) ?? "<missing>"
+                files.push((file, std.hash.fnv1a(std.bytes.of_str(text))))
+            }
+        }
+        .Some(Snapshot { head: ask_git(root, ["rev-parse", "HEAD"])? ?? "", files })
+    } catch {
+        GitTrouble { .. } => .None,
+    }
+}
+
+/// Files that differ between then and now.
+pub fn changed_since(root: str, before: Option<Snapshot>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(old) = before else { return [] }
+    let .Some(new) = snapshot(root) else { return [] }
+    let out: Vec<str> = []
+    for (one, other) in [(old.files.clone(), new.files.clone()), (new.files.clone(), old.files.clone())] {
+        for file in one {
+            if !other.any({ entry => entry == file }) && !out.contains(file.0) {
+                out.push(file.0.clone())
+            }
+        }
+    }
+    if old.head != new.head && !old.head.is_empty() && !new.head.is_empty() && (try ask_git(root, ["diff", "--name-only", old.head.clone(), new.head.clone()])) is .Ok(.Some(names)) {
+        for file in names.lines() {
+            if !out.contains(file) {
+                out.push(file.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+const MAX_NEW_FILES: u64 = 100
+const MAX_NEW_BYTES: u64 = 256_000
+
+/// Everything that is not committed, as one patch. `.None` outside a repository.
+pub fn uncommitted(root: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    try {
+        if ask_git(root, ["rev-parse", "--show-toplevel"])?.is_none() {
+            return .None
+        }
+        let options: Vec<str> = ["--no-color", "--no-ext-diff", "--relative", "-M"]
+        let against: Vec<str> = ["diff", "HEAD"]
+        against.append_move(options.clone())
+        let tracked = run_git(root, against)?
+        let patch = tracked.stdout.clone()
+        if tracked.code != 0 {
+            // Before the first commit there is no HEAD to compare with.
+            let staged: Vec<str> = ["diff", "--cached"]
+            staged.append_move(options)
+            patch = read_git(root, staged)?
+        }
+        let names = read_git(root, ["ls-files", "--others", "--exclude-standard"])?.lines()
+        for i in 0..std.num.min(names.len(), MAX_NEW_FILES) {
+            let path = gambit.paths.join(root, names[i])
+            let known = std.sys.Fs.stat(path) ?? continue
+            // Binary and very large files are only named.
+            let text = if known.len > MAX_NEW_BYTES { "" } else { gambit.files.read(path) ?? "" }
+            let change = gambit.changes.FileChange { path: names[i].clone(), before: .None, after: .Some(text.clone()) }
+            let shown = change.patch()
+            patch = "${patch}${if shown.is_empty() || text.contains("\0") { "diff --git a/${names[i]} b/${names[i]}\nnew file mode 100644\n--- /dev/null\n+++ b/${names[i]}\n" } else { shown }}"
+        }
+        .Some(patch)
+    } catch {
+        GitTrouble { .. } => .None
+    }
+}

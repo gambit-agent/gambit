@@ -1,0 +1,170 @@
+namespace gambit.providers
+
+priv fn ask(model: str) -> ChatRequest {
+    ChatRequest {
+        model: model.clone(),
+        messages: [
+            system_message("sys"),
+            user_message("hi"),
+            assistant_message(.None, [ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a\"}" } }]),
+            tool_message("call_1", "contents"),
+        ],
+        tools: [tool_def("read", "Read a file", "{\"type\":\"object\"}")],
+        effort: .Some("high"),
+    }
+}
+
+/// What is sent, taken apart.
+priv fn body_of(request: ChatRequest) -> std.json.Value {
+    let model = model_name(request.model)
+    std.json.Value.parse(match form_of(model.provider) {
+        .Chat => chat_body(request, model),
+        .Responses => responses_body(request, model),
+        .Messages => messages_body(request, model),
+    }) ?? std.json.Value.Null
+}
+
+priv fn at(value: std.json.Value, path: str) -> str {
+    let here = value.clone()
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        here = if index is .Some(at) { here.at(at) ?? std.json.Value.Null } else { here.get(step) ?? std.json.Value.Null }
+    }
+    here.encode()
+}
+
+/// Feeds events to the reader of a model. Answers with the turn, and what was shown.
+priv fn hear(model: str, events: Vec<str>) -> (Turn, str) fails { std.json.Bad } {
+    let name = model_name(model)
+    let reader = Reader { form: form_of(name.provider) }
+    let draft = Draft {}
+    let shown = ""
+    for event in events {
+        let more = reader.take(mut draft, event, { event =>
+            match event {
+                .Text(text) => shown.push("<${text}>"),
+                .Reasoning(text) => shown.push("(${text})"),
+            }
+            true
+        })?
+        if !more {
+            break
+        }
+    }
+    reader.finish(mut draft, name)
+    (draft.turn(model), shown)
+}
+
+test "OpenRouter gets the wire form it knows" {
+    let request = ChatRequest { host: .Some("groq"), ..ask("deepseek/deepseek-chat") }
+    let body = body_of(request)
+    assert at(body, "model") == "\"deepseek/deepseek-chat\"" && at(body, "stream") == "true" && at(body, "messages.0.content") == "\"sys\""
+    assert at(body, "messages.2") == "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}"
+    assert at(body, "messages.3") == "{\"role\":\"tool\",\"content\":\"contents\",\"tool_call_id\":\"call_1\"}"
+    assert at(body, "tools.0.function.parameters") == "{\"type\":\"object\"}" && at(body, "reasoning") == "{\"enabled\":true,\"effort\":\"high\"}"
+    assert at(body, "provider") == "{\"order\":[\"groq\"],\"allow_fallbacks\":false}"
+    let plain = chat_body(ChatRequest { model: "m", messages: [user_message("hi")] }, model_name("m"))
+    assert plain == "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+}
+
+test "Claude over OpenRouter is told what to keep in its cache" {
+    let body = body_of(ask("anthropic/claude-haiku-5.5"))
+    let mark = "\"cache_control\":{\"type\":\"ephemeral\"}"
+    assert at(body, "messages.0.content") == "[{\"type\":\"text\",\"text\":\"sys\",${mark}}]" && at(body, "messages.3.content").contains(mark) && at(body, "messages.1.content").contains(mark)
+}
+
+test "LM Studio and Z.AI take an effort in their own ways" {
+    let local = body_of(ask("lmstudio:gpt-oss-20b"))
+    assert at(local, "model") == "\"gpt-oss-20b\"" && at(local, "reasoning_effort") == "\"high\"" && at(local, "stream_options") == "{\"include_usage\":true}" && at(local, "reasoning") == "null"
+    assert at(body_of(ask("zai:glm-4.6")), "thinking") == "{\"type\":\"enabled\"}"
+    assert at(body_of(ChatRequest { effort: .Some("none"), ..ask("zai:glm-4.6") }), "thinking") == "{\"type\":\"disabled\"}"
+    assert at(body_of(ChatRequest { effort: .Some("medium"), ..ask("zai:glm-5.3") }), "reasoning_effort") == "\"high\""
+}
+
+test "a chat answer is put together from its pieces" {
+    let (turn, shown) = hear("a/b", [
+        "{\"model\":\"a/b-1\",\"choices\":[{\"delta\":{\"reasoning\":\"Hm\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Hm\",\"index\":0,\"format\":\"x\"}]}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\" m\",\"signature\":\"SIG\",\"index\":0}]}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"lo\",\"tool_calls\":null}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}},{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":7,\"total_tokens\":22,\"cost\":0.25,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.5},\"prompt_tokens_details\":{\"cached_tokens\":10}}}",
+        "[DONE]",
+    ])?
+    assert shown == "(Hm)<Hel><lo>" && turn.message.content == .Some("Hello") && turn.reasoning == "Hm" && turn.model == .Some("a/b-1") && turn.finish_reason == .Some("tool_calls")
+    assert turn.message.tool_calls.map({ call => "${call.id} ${call.function.name} ${call.function.arguments}" }) == ["c1 bash {\"command\":\"ls\"}", "c2 read {}"]
+    assert turn.usage == Usage { prompt_tokens: 15, completion_tokens: 7, total_tokens: 22, cost: 0.75, cache_read: 10 }
+    // The thinking goes back whole, but only to the same model.
+    let again = ChatRequest { model: "a/b", messages: [user_message("x"), turn.message.clone()] }
+    assert at(body_of(again), "messages.1.reasoning_details") == "[{\"type\":\"reasoning.text\",\"format\":\"x\",\"index\":0,\"text\":\"Hm m\",\"signature\":\"SIG\"}]"
+    assert at(body_of(ChatRequest { model: "a/c", ..again.clone() }), "messages.1.reasoning_details") == "null"
+    assert at(body_of(ChatRequest { model: "zai:glm-5", ..again }), "messages.1.reasoning_content") == "null"
+}
+
+test "Z.AI is given back what it thought" {
+    let (turn, _) = hear("zai:glm-5", ["{\"choices\":[{\"delta\":{\"reasoning_content\":\"Hm\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"Yes\"}}]}"])?
+    let body = body_of(ChatRequest { model: "zai:glm-5", messages: [turn.message.clone()] })
+    assert at(body, "messages.0.reasoning_content") == "\"Hm\"" && at(body, "messages.0.content") == "\"Yes\""
+}
+
+test "an answer that was cut off in a call is not given back word for word" {
+    let (turn, _) = hear("zai:glm-5", ["{\"choices\":[{\"delta\":{\"reasoning_content\":\"Hm\",\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]}}]}"])?
+    assert turn.message.original.is_none() && turn.message.tool_calls[0].function.arguments == "{\"comm"
+}
+
+priv fn known(id: str) -> Vec<str> { efforts_of(model_name(id)).known }
+
+priv fn usual(id: str) -> str { efforts_of(model_name(id)).usual }
+
+test "models know their provider, and what they can be told" {
+    assert model_name("openai/gpt-5.6") == ModelName { provider: .OpenRouter, name: "openai/gpt-5.6" } && model_name("a/b:free").provider == Provider.OpenRouter
+    for id in ["openai:gpt-4o", "chatgpt:gpt-5.5", "anthropic:claude-opus-5-6", "lmstudio:qwen/qwen3", "zai:glm-5", "codex/gpt-5.5"] {
+        assert model_name(id).id() == id && model_name(id).provider != Provider.OpenRouter
+    }
+    assert model_name("anthropic:claude-opus-4-5").routed_id() == .Some("anthropic/claude-opus-4-5") && model_name("lmstudio:x").routed_id().is_none()
+    assert find_definition(" OpenAI ").is_some() && find_definition("codex").is_none()
+    assert known("anthropic:claude-opus-5-6") == ["low", "medium", "high", "xhigh", "max"] && known("anthropic:claude-sonnet-4-20250514") == ["none", "low", "medium", "high"]
+    assert known("anthropic:claude-3-5-haiku-latest").is_empty() && known("anthropic:claude-3-7-sonnet-latest").len() == 4 && known("openai:gpt-4o").is_empty() && known("openai:o3-mini").len() == 3
+    assert known("openai:gpt-5.5-pro") == ["medium", "high", "xhigh"] && known("openai:gpt-5-mini")[0] == "minimal" && known("zai:glm-4.6") == ["none", "high"] && known("zai:glm-4").is_empty()
+    let opus = efforts_of(model_name("anthropic:claude-opus-4-6"))
+    assert opus.nearest(.Some("xhigh")) == .Some("high") && opus.nearest(.Some("none")) == .Some("low") && opus.nearest(.Some("max")) == .Some("max")
+    assert opus.nearest(.None).is_none() && opus.nearest(.Some("odd")).is_none()
+    assert usual("anthropic:claude-sonnet-5-6") == "medium" && usual("anthropic:claude-sonnet-5-5") == "high" && usual("anthropic:claude-fable-5-2") == "high" && usual("anthropic:claude-haiku-5-5") == "medium"
+}
+
+test "usage adds up, and is priced by how much was read" {
+    let sum = usage_add(Usage { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3, cost: 0.5 }, Usage { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30, cost: 0.25, cache_read: 4 })
+    assert sum == Usage { prompt_tokens: 11, completion_tokens: 22, total_tokens: 33, cost: 0.75, cache_read: 4 }
+    let prices: Vec<Price> = [Price { input: 1.0, output: 10.0, cache_read: .Some(0.5) }, Price { input: 2.0, output: 20.0, from_tokens: 100 }]
+    assert cost_of(Usage { prompt_tokens: 10, completion_tokens: 1, cache_read: 4, cache_write: 2 }, prices) == 18.0
+    assert cost_of(Usage { prompt_tokens: 100, completion_tokens: 1, cache_read: 50 }, prices) == 220.0 && cost_of(sum, []) == 0.0
+}
+
+test "lists of models are read whoever they are from" {
+    let text = "{\"data\":[{\"id\":\"z/plain\"},{\"id\":7},{\"id\":\"a/think\",\"name\":\"Think\",\"context_length\":1000000,\"pricing\":{\"prompt\":\"0.000004\",\"completion\":0.00002,\"overrides\":[{\"min_prompt_tokens\":200000,\"prompt\":\"0.000008\",\"completion\":\"0.00004\"}]},\"supported_parameters\":[\"tools\",\"reasoning\"]}]}"
+    let routed = parse_models(.OpenRouter, text)
+    assert routed.len() == 2 && routed[1] == ModelInfo { id: "z/plain", name: "z/plain" }
+    assert routed[0].name == "Think" && routed[0].context_length == 1_000_000 && routed[0].efforts.len() == 6 && routed[0].prices[1].from_tokens == 200_000 && routed[0].prices[0].input == 0.000004
+    assert parse_models(.OpenAI, "{\"data\":[{\"id\":\"gpt-5.5\"},{\"id\":\"text-embedding-3\"},{\"id\":\"gpt-4o\"}]}").map({ model => model.id.clone() }) == ["openai:gpt-4o", "openai:gpt-5.5"]
+    let claude = parse_models(.Anthropic, "{\"data\":[{\"type\":\"model\",\"id\":\"claude-opus-5-6\",\"display_name\":\"Claude Opus 5.6\",\"max_input_tokens\":1000000,\"capabilities\":{}}],\"has_more\":false}")
+    assert claude[0].name == "Claude Opus 5.6" && claude[0].context_length == 1_000_000 && claude[0].usual_effort == "medium"
+    let plan = parse_models(.ChatGPT, "{\"models\":[{\"slug\":\"b\",\"priority\":1},{\"slug\":\"hidden\",\"visibility\":\"hide\"},{\"slug\":\"a\",\"priority\":5,\"visibility\":\"list\",\"default_reasoning_level\":\"low\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}")
+    assert plan.map({ model => model.id.clone() }) == ["chatgpt:a", "chatgpt:b"] && plan[0].efforts == ["low", "high"] && plan[0].usual_effort == "low"
+    assert parse_models(.OpenRouter, "oops").is_empty() && usual_models(.LMStudio).is_empty() && usual_models(.ZAI)[0].id == "zai:glm-4.6"
+}
+
+test "the hosts of a model are told apart" {
+    let hosts = parse_hosts("{\"data\":{\"endpoints\":[{\"tag\":\"groq\",\"provider_name\":\"Groq\",\"quantization\":\"unknown\",\"status\":0,\"pricing\":{\"prompt\":\"0.1\",\"completion\":\"0.2\"}},{\"provider_name\":\"Alpha\"},{\"tag\":\"groq\"}]}}")
+    assert hosts == [Host { id: "alpha", name: "Alpha" }, Host { id: "groq", name: "Groq", price: .Some(Price { input: 0.1, output: 0.2 }) }]
+}
+
+test "every provider gets images in its own form" {
+    let shown = Message { pictures: [Picture { name: "a.png", mime: "image/png", data: "QUFB" }], ..user_message("look") }
+    let routed = chat_body(ChatRequest { model: "m", messages: [shown.clone()] }, model_name("m"))
+    assert routed.contains("[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUFB\"}},{\"type\":\"text\",\"text\":\"look\"")
+    let open = responses_body(ChatRequest { model: "openai:m", messages: [shown.clone()] }, model_name("openai:m"))
+    assert open.contains("\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,QUFB\"},{\"type\":\"input_text\",\"text\":\"look\"}]")
+    let claude = messages_body(ChatRequest { model: "anthropic:claude-opus-5-6", messages: [shown] }, model_name("anthropic:claude-opus-5-6"))
+    assert claude.contains("\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUFB\"}},{\"type\":\"text\",\"text\":\"look\"")
+}

@@ -1,0 +1,196 @@
+/// Where rules and trusted folders are kept. Both files are shared with the TypeScript version.
+namespace gambit.permissions
+
+/// The rules could not be read or saved. Going on without them could allow what they forbid.
+@derive(std.Eq, std.Show)
+pub struct RulesError {
+    pub message: str,
+}
+
+@derive(std.Json)
+struct Lists {
+    deny: Vec<str> = [],
+    ask: Vec<str> = [],
+    allow: Vec<str> = [],
+}
+
+/// `permission-rules.json` of the user.
+@derive(std.Json)
+struct UserRules {
+    everywhere: Lists = Lists {},
+    projects: Map<str, Lists> = Map.new(),
+}
+
+/// `trusted-folders.json`.
+@derive(std.Json)
+struct Trusted {
+    folders: Vec<str> = [],
+}
+
+/// Which files hold the rules for one workspace.
+@derive(std.Eq, std.Show)
+pub struct RuleStore {
+    /// `~/.gambit`.
+    pub data_dir: str,
+    /// Top folder of the project.
+    pub project: str,
+    /// A project's own allow rules count only when the user trusts it.
+    pub trusted: bool,
+}
+
+fn user_rules_path(store: RuleStore) -> str { gambit.paths.join(store.data_dir, "permission-rules.json") }
+
+/// A JSON file as `T`, or `.None` when there is none.
+fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { RulesError } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return .None
+        }
+        .Some(std.json.decode<T>(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { kind, .. } => fail RulesError { message: "Could not read the permission rules in ${path}: ${std.text.show(kind)}" },
+        std.Malformed { .. } => fail RulesError { message: "Could not read the permission rules in ${path}: it is not text" },
+        bad => fail RulesError { message: "Could not read the permission rules in ${path}: ${bad.format()}" },
+    }
+}
+
+fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { RulesError } {
+    let text = std.json.encode(value)
+    let pretty = std.json.format_pretty(text) ?? text
+    gambit.files.save(path, "${pretty}\n") catch {
+        std.sys.IoError { kind, .. } => fail RulesError { message: "Could not save ${path}: ${std.text.show(kind)}" }
+    }
+}
+
+fn add_rules(lists: Lists, source: Source, mut out: Vec<Rule>, mut problems: Vec<str>) {
+    for (action, texts) in [(Action.Deny, lists.deny.clone()), (Action.Ask, lists.ask.clone()), (Action.Allow, lists.allow.clone())] {
+        for text in texts {
+            if text.trim().is_empty() {
+                continue
+            }
+            match explain_invalid(text) {
+                .Some(problem) => problems.push("Permission rule \"${text}\" (${action.key()}) has no effect: it ${problem}."),
+                .None => out.push(Rule { action, text: text.trim().clone(), source }),
+            }
+        }
+    }
+}
+
+/// The rules that apply here, and what is wrong with those that cannot.
+pub struct Loaded {
+    pub rules: Vec<Rule>,
+    pub problems: Vec<str>,
+}
+
+/// Reads the rules. Done for every call, so that an edit applies to the next one.
+pub fn RuleStore.load(store: RuleStore) -> Loaded needs { std.sys.Fs } fails { RulesError } {
+    let rules: Vec<Rule> = []
+    let problems: Vec<str> = []
+    if read_json<UserRules>(user_rules_path(store))? is .Some(user) {
+        add_rules(user.everywhere, .Everywhere, mut rules, mut problems)
+        user.projects.for_each { folder, lists =>
+            if gambit.paths.same(folder, store.project) {
+                add_rules(lists, .Here, mut rules, mut problems)
+            }
+        }
+    }
+    if read_json<Lists>(gambit.paths.join(store.project, PROJECT_RULES))? is .Some(shared) {
+        let from = rules.len()
+        add_rules(shared, .Project, mut rules, mut problems)
+        if !store.trusted {
+            let kept: Vec<Rule> = rules.slice(0, from)
+            for rule in rules.slice(from, rules.len()) {
+                if rule.action != Action.Allow {
+                    kept.push(rule.clone())
+                }
+            }
+            rules = kept
+        }
+    }
+    Loaded { rules, problems }
+}
+
+fn without(texts: Vec<str>, text: str) -> Vec<str> {
+    texts.filter { item => item != text }
+}
+
+/// Changes the user's lists for this project (`.Here`) or for all.
+fn change(store: RuleStore, everywhere: bool, edit: |mut Lists| -> ()) needs { std.sys.Fs } fails { RulesError } {
+    let path = user_rules_path(store)
+    let content = read_json<UserRules>(path)? ?? UserRules {}
+    if everywhere {
+        edit(mut content.everywhere)
+    } else {
+        let key = store.project.clone()
+        for folder in content.projects.keys() {
+            if gambit.paths.same(folder, store.project) {
+                key = folder.clone()
+            }
+        }
+        let lists = content.projects.get(key) ?? Lists {}
+        edit(mut lists)
+        content.projects.insert(key, lists)
+    }
+    write_json(path, content)?
+}
+
+/// Adds a rule of the user's, in place of the same text under another action.
+pub fn RuleStore.add(store: RuleStore, action: Action, text: str, everywhere: bool) needs { std.sys.Fs } fails { RulesError } {
+    if explain_invalid(text) is .Some(problem) {
+        fail RulesError { message: "\"${text}\" ${problem}." }
+    }
+    change(store, everywhere, { mut lists =>
+        lists.deny = without(lists.deny, text)
+        lists.ask = without(lists.ask, text)
+        lists.allow = without(lists.allow, text)
+        match action {
+            .Deny => lists.deny.push(text.clone()),
+            .Ask => lists.ask.push(text.clone()),
+            .Allow => lists.allow.push(text.clone()),
+        }
+    })?
+}
+
+fn Lists.has(lists: Lists, text: str) -> bool { lists.deny.contains(text) || lists.ask.contains(text) || lists.allow.contains(text) }
+
+/// Removes a rule of the user's, here and everywhere. False when there is none like it.
+pub fn RuleStore.remove(store: RuleStore, text: str) -> bool needs { std.sys.Fs } fails { RulesError } {
+    let user = read_json<UserRules>(user_rules_path(store))? ?? return false
+    let here = false
+    user.projects.for_each { folder, lists => here = here || (gambit.paths.same(folder, store.project) && lists.has(text)) }
+    for (is_there, everywhere) in [(here, false), (user.everywhere.has(text), true)] {
+        if is_there {
+            change(store, everywhere, { mut lists =>
+                lists.deny = without(lists.deny, text)
+                lists.ask = without(lists.ask, text)
+                lists.allow = without(lists.allow, text)
+            })?
+        }
+    }
+    here || user.everywhere.has(text)
+}
+
+fn trust_path(data_dir: str) -> str { gambit.paths.join(data_dir, "trusted-folders.json") }
+
+/// What trust is given to: the repository, with links resolved so that a trusted path cannot be
+/// pointed somewhere else later.
+fn trust_key(root: str) -> str needs { std.sys.Fs } {
+    gambit.paths.project_root(std.sys.Fs.resolve(root) ?? root.clone())
+}
+
+/// Whether the user lets this repository run its own code and allow its own calls.
+pub fn is_trusted(data_dir: str, root: str) -> bool needs { std.sys.Fs } {
+    // Unreadable: trust nothing.
+    let trusted = (read_json<Trusted>(trust_path(data_dir)) ?? .None) ?? Trusted {}
+    let key = trust_key(root)
+    trusted.folders.any { folder => gambit.paths.same(folder, key) }
+}
+
+pub fn trust(data_dir: str, root: str) needs { std.sys.Fs } fails { RulesError } {
+    if is_trusted(data_dir, root) {
+        return
+    }
+    let trusted = read_json<Trusted>(trust_path(data_dir))? ?? Trusted {}
+    trusted.folders.push(trust_key(root))
+    write_json(trust_path(data_dir), trusted)?
+}

@@ -1,0 +1,276 @@
+/// What is planned, what has changed and what is still running, next to the conversation.
+namespace gambit.tui
+
+pub const SIDEBAR_COLUMNS: u64 = 38
+/// Narrower terminals have no room for it beside a readable conversation.
+const MIN_COLUMNS: u64 = 112
+const MAX_CHANGED: u64 = 10
+const MAX_RUNNING: u64 = 5
+const MAX_GOAL: u64 = 4
+const MAX_TODOS: u64 = 14
+/// Its bar and the space around the text.
+const CHROME: u64 = 4
+
+/// The list a call to `updateTodos` sets.
+pub fn todos_in(call: Call) -> Vec<gambit.tools.Todo> {
+    let args = gambit.tools.parse_args<gambit.tools.TodosArgs>(call.arguments) catch {
+        gambit.tools.ToolError { .. } => return []
+    }
+    args.todos
+}
+
+/// The list as a conversation left it. One that is finished has served its purpose once the user
+/// asks for something else.
+pub fn todos_of(blocks: Vec<Block>) -> Vec<gambit.tools.Todo> {
+    let asked = false
+    for i in 0..blocks.len() {
+        let block = blocks[blocks.len() - 1 - i]
+        if block.kind == BlockKind.User {
+            asked = true
+        }
+        if block.call is .Some(call) && call.name == "updateTodos" && call.status == .Some(gambit.agent.ToolStatus.Completed) {
+            let todos = todos_in(call)
+            return if asked && count_done(todos) == todos.len() { [] } else { todos }
+        }
+    }
+    []
+}
+
+fn count_done(todos: Vec<gambit.tools.Todo>) -> u64 { todos.filter({ todo => todo.status == gambit.tools.TodoStatus.completed }).len() }
+
+/// The list in one line.
+pub fn summarize_todos(todos: Vec<gambit.tools.Todo>) -> str {
+    let current = ""
+    for status in [gambit.tools.TodoStatus.in_progress, gambit.tools.TodoStatus.pending] {
+        for todo in todos {
+            if current.is_empty() && todo.status == status {
+                current = " · ${todo.content}"
+            }
+        }
+    }
+    "${count_done(todos)}/${todos.len()} done${current}"
+}
+
+fn todo_rows(todos: Vec<gambit.tools.Todo>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let is_long = todos.len() > MAX_TODOS
+    if is_long && count_done(todos) > 0 {
+        out.push(Row { pieces: [Piece { text: "✓ ${count_done(todos)} done", ink: .Muted }] })
+    }
+    let shown: u64 = 0
+    let hidden: u64 = 0
+    for todo in todos {
+        let done = todo.status == gambit.tools.TodoStatus.completed
+        let active = todo.status == gambit.tools.TodoStatus.in_progress
+        if is_long && done {
+            continue
+        }
+        if shown == MAX_TODOS {
+            hidden += 1
+            continue
+        }
+        shown += 1
+        let lines = gambit.markdown.wrap_text(todo.content, if cols > 6 { cols - 2 } else { 4 })
+        for i in 0..lines.len() {
+            let mark = if i > 0 { "  " } else if done { "✓ " } else if active { "▸ " } else { "○ " }
+            out.push(Row { pieces: [
+                Piece { text: mark, ink: if done { .Success } else if active { .Accent } else { .Muted } },
+                Piece { text: lines[i].clone(), ink: if done { .Muted } else if active { .Heading } else { .Body }, bold: active, strike: done },
+            ] })
+        }
+    }
+    if hidden > 0 {
+        out.push(Row { pieces: [Piece { text: "  ${hidden} more", ink: .Muted }] })
+    }
+    out
+}
+
+/// `left` and `right` at the ends of `cols` cells. `left` gives way.
+fn ends(left: Piece, right: Vec<Piece>, cols: u64) -> Row {
+    let used = gambit.markdown.width_of(Row { pieces: right.clone() }.text())
+    let room = if cols > used + 1 { cols - used - 1 } else { 1 }
+    let start = Piece { text: ui.tokens.fit(left.text, room, .Middle), ..left.clone() }
+    let gap = cols - std.num.min(cols, used + gambit.markdown.width_of(start.text))
+    let pieces: Vec<Piece> = [start, Piece { text: blanks(gap) }]
+    for piece in right {
+        pieces.push(piece.clone())
+    }
+    Row { pieces }
+}
+
+fn counts_of(added: u64, removed: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if added > 0 {
+        out.push(Piece { text: "+${added}", ink: .Added })
+    }
+    if removed > 0 {
+        out.push(Piece { text: "${if added > 0 { " " } else { "" }}-${removed}", ink: .Removed })
+    }
+    out
+}
+
+fn title(text: str) -> Piece { Piece { text: text.clone(), ink: .Accent, bold: true } }
+
+fn change_rows_of(changes: Vec<Changed>, cols: u64) -> Vec<Row> {
+    let (added, removed): (u64, u64) = (0, 0)
+    for file in changes {
+        added += file.added
+        removed += file.removed
+    }
+    let out: Vec<Row> = [ends(title("Changes"), counts_of(added, removed), cols)]
+    for i in 0..std.num.min(changes.len(), MAX_CHANGED) {
+        let file = changes[i]
+        out.push(ends(Piece { text: file.path.clone(), ink: if file.is_gone { .Removed } else if file.is_new { .Added } else { .Body } }, counts_of(file.added, file.removed), cols))
+    }
+    if changes.len() > MAX_CHANGED {
+        out.push(Row { pieces: [Piece { text: "${changes.len() - MAX_CHANGED} more", ink: .Muted }] })
+    }
+    out
+}
+
+/// The tasks of a team with who does them.
+fn team_todos(team: gambit.teams.Team) -> Vec<gambit.tools.Todo> {
+    team.tasks.map { task =>
+        let who = if task.owner.is_empty() { task.assignee.clone() } else { task.owner.clone() }
+        let status: gambit.tools.TodoStatus = match task.state {
+            .Completed => .completed,
+            .InProgress => .in_progress,
+            .Pending => .pending,
+        }
+        gambit.tools.Todo { content: if who.is_empty() { task.title.clone() } else { "${who}: ${task.title}" }, status }
+    }
+}
+
+/// `prefix` is what the titles need not say again.
+fn running_rows(tasks: Vec<gambit.agent.Task>, prefix: str, now: u64, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = [ends(title("Running"), [Piece { text: "Ctrl+B", ink: .Muted, dim: true }], cols)]
+    for i in 0..std.num.min(tasks.len(), MAX_RUNNING) {
+        let spent = if tasks[i].usage.cost > 0.0 { "${gambit.usage.money(tasks[i].usage.cost)} " } else { "" }
+        out.push(ends(Piece { text: if !prefix.is_empty() && tasks[i].title.starts_with(prefix) { tasks[i].title[prefix.len()..].clone() } else { tasks[i].title.clone() } }, [Piece { text: "${spent}${elapsed_text(tasks[i], now)}", ink: .Muted }], cols))
+    }
+    if tasks.len() > MAX_RUNNING {
+        out.push(Row { pieces: [Piece { text: "${tasks.len() - MAX_RUNNING} more", ink: .Muted }] })
+    }
+    out
+}
+
+/// Loops with when they run next.
+fn loop_rows(loops: Vec<gambit.agent.Task>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = [ends(title("Loops"), [Piece { text: "/loop", ink: .Muted, dim: true }], cols)]
+    for i in 0..std.num.min(loops.len(), MAX_RUNNING) {
+        let task = loops[i]
+        let when = if task.status is .Running {
+            "now"
+        } else {
+            // `Every 10m, next at 18:05, ran 2 times`, or `Once at 18:05`.
+            let from = task.progress.find(" at ") ?? return out
+            let rest = task.progress[from + 4..]
+            rest[0..rest.find(",") ?? rest.len()].clone()
+        }
+        out.push(ends(Piece { text: task.title.clone() }, [Piece { text: when, ink: .Muted }], cols))
+    }
+    if loops.len() > MAX_RUNNING {
+        out.push(Row { pieces: [Piece { text: "${loops.len() - MAX_RUNNING} more", ink: .Muted }] })
+    }
+    out
+}
+
+fn cost_rows(s: AppState, cols: u64) -> Vec<Row> {
+    let agents = agents_cost(s)
+    let out: Vec<Row> = [ends(title("Cost"), [Piece { text: gambit.usage.money(s.cost + agents), ink: .Status }], cols)]
+    if agents > 0.0 {
+        out.push(Row { pieces: [Piece { text: "${gambit.usage.money(agents)} by agents", ink: .Muted }] })
+    }
+    let used = s.used
+    for task in s.tasks {
+        used = gambit.providers.usage_add(used, task.usage)
+    }
+    if used.prompt_tokens > 0 {
+        out.push(Row { pieces: [Piece { text: "${gambit.usage.count_text(used.prompt_tokens)} in · ${gambit.usage.count_text(used.completion_tokens)} out", ink: .Muted }] })
+    }
+    out
+}
+
+fn goal_rows(goal: str, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = [Row { pieces: [title("Goal")] }]
+    let lines = gambit.markdown.wrap_text(goal, cols)
+    for i in 0..std.num.min(lines.len(), MAX_GOAL) {
+        out.push(Row { pieces: [Piece { text: if i + 1 == MAX_GOAL && lines.len() > MAX_GOAL { ui.tokens.fit("${lines[i]} …", cols, .Right) } else { lines[i].clone() } }] })
+    }
+    out
+}
+
+/// The rows of the sidebar. Empty when there is nothing to tell.
+pub fn sidebar_rows(s: AppState) -> Vec<Row> { sidebar_lines(s).0 }
+
+/// The rows with what a click on each of them does.
+fn sidebar_lines(s: AppState) -> (Vec<Row>, Vec<Option<Hit>>) {
+    let cols = SIDEBAR_COLUMNS - CHROME
+    let sections: Vec<Vec<Row>> = []
+    // The sections that can be clicked, by their numbers.
+    let (changed, active): (u64, u64) = (99, 99)
+    if !s.goal.is_empty() {
+        sections.push(goal_rows(s.goal, cols))
+    }
+    if !s.todos.is_empty() {
+        let rows: Vec<Row> = [ends(title("Todos"), [Piece { text: "${count_done(s.todos)}/${s.todos.len()}", ink: .Muted }], cols)]
+        rows.append_move(todo_rows(s.todos, cols))
+        sections.push(rows)
+    }
+    if s.team is .Some(team) {
+        let rows: Vec<Row> = [ends(title("Team ${team.name}"), [Piece { text: "${team.count_completed()}/${team.tasks.len()}", ink: .Muted }], cols)]
+        rows.append_move(todo_rows(team_todos(team), cols))
+        sections.push(rows)
+    }
+    if !s.changes.is_empty() {
+        changed = sections.len()
+        sections.push(change_rows_of(s.changes, cols))
+    }
+    let running = running_tasks(s)
+    if !running.is_empty() {
+        active = sections.len()
+        sections.push(running_rows(running, if s.team is .Some(team) { "${team.name}: " } else { "" }, s.now, cols))
+    }
+    let loops = waiting_loops(s)
+    if !loops.is_empty() {
+        sections.push(loop_rows(loops, cols))
+    }
+    if s.cost + agents_cost(s) > 0.0 {
+        sections.push(cost_rows(s, cols))
+    }
+    let out: Vec<Row> = []
+    let hits: Vec<Option<Hit>> = []
+    for i in 0..sections.len() {
+        if !out.is_empty() {
+            out.push(Row {})
+            hits.push(.None)
+        }
+        for k in 0..sections[i].len() {
+            out.push(sections[i][k].clone())
+            hits.push(if i == changed { .Some(.Changed(if k > 0 { k - 1 } else { 0 })) } else if i == active { .Some(.Running) } else { .None })
+        }
+    }
+    (out, hits)
+}
+
+/// Whether there is room and something to show.
+pub fn has_sidebar(s: AppState, width: u64) -> bool { s.sidebar && width >= MIN_COLUMNS && s.zoom.is_none() && !sidebar_rows(s).is_empty() }
+
+fn draw_sidebar(mut v: tui.View<Msg>, s: AppState, rows: u64) {
+    let theme = s.theme
+    let (lines, hits) = sidebar_lines(s)
+    v.col(tui.Box { width: .fixed(SIDEBAR_COLUMNS.to_u16()), height: .fixed(rows.to_u16()), clip: true }) { mut v =>
+        for i in 0..rows {
+            let pieces: Vec<Piece> = [Piece { text: "│ ", ink: .Border }]
+            if i < lines.len() {
+                for piece in lines[i].pieces {
+                    pieces.push(piece.clone())
+                }
+            }
+            draw_row(mut v, theme, Row { pieces })
+            if i < hits.len() && hits[i] is .Some(hit) {
+                v.on_click(Msg.Click { hit: hit.clone() })
+            }
+        }
+    }
+}

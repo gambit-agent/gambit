@@ -1,0 +1,234 @@
+/// The tools a model can call: their names, arguments and results.
+///
+/// Each tool's arguments are one struct in `args.blood`. Its fields parse the call, and its doc
+/// comments become the JSON Schema the model reads, so the two cannot disagree. The work is in
+/// `files.blood`, `search.blood`, `patch_tool.blood`, `shell.blood` and `knowledge.blood`.
+namespace gambit.tools
+
+/// Longest result sent to the model.
+const MAX_RESULT_CHARS: u64 = 60_000
+
+/// Where tools work, and what they may reach.
+@derive(std.Eq, std.Show)
+pub struct Workspace {
+    /// Top folder. Tools change files only inside it.
+    pub root: str,
+    /// Program that runs commands; see `gambit.paths.bash_program`.
+    pub bash: str = "bash",
+    /// Other folders that may be read, such as installed skills and saved memories.
+    pub readable: Vec<str> = [],
+    /// The plan of the conversation, which may be written although it is elsewhere. Empty for none.
+    pub plan: str = "",
+    /// Saved memories. Without a store the model has no tools for them.
+    pub memory: Option<gambit.memory.Store> = .None,
+    /// Where skills are installed.
+    pub shelves: Vec<gambit.skills.Shelf> = [],
+    /// Where commands written as files are.
+    pub commands: Vec<gambit.commands.Shelf> = [],
+    /// Where changes of files are noted, so that they can be undone.
+    pub changes: Option<gambit.changes.Log> = .None,
+}
+
+/// What the model gets back from a call.
+@derive(std.Eq, std.Show)
+pub struct ToolResult {
+    pub text: str,
+    pub ok: bool,
+    /// The skill the call activated.
+    pub active: Option<Active> = .None,
+    /// US dollars it cost.
+    pub cost: f64 = 0.0,
+}
+
+/// Why a call did nothing; `message` tells the model what to do differently.
+@derive(std.Eq, std.Show)
+pub struct ToolError {
+    pub message: str,
+}
+
+fn def<T: std.JsonSchema>(name: str, description: str) -> gambit.providers.ToolDef {
+    gambit.providers.tool_def(name.clone(), description.clone(), T.json_schema().encode())
+}
+
+/// Tool definitions sent with every request. Skills are looked up each time.
+pub fn tool_defs(ws: Workspace) -> Vec<gambit.providers.ToolDef> needs { std.sys.Fs } {
+    let out: Vec<gambit.providers.ToolDef> = [
+        def<ReadArgs>("read", "Read a file or directory with line-numbered, paged output using path, offset, and limit."),
+        def<WriteArgs>("write", "Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes."),
+        def<EditArgs>("edit", "Replace exact text in an existing workspace file using oldString and newString."),
+        def<BashArgs>("bash", "Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations. Use background: true for anything that takes long, such as a full test run, a build or a server."),
+        def<GlobArgs>("glob", "Find files by glob pattern, optionally scoped to a workspace-relative path."),
+        def<GrepArgs>("grep", "Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names."),
+        def<PatchArgs>("patchFile", "Apply a git-style unified diff in the workspace. Supports single-file or multi-file update/create/delete/rename patches; omit path for multi-file patches. Do not use apply_patch formatted patches."),
+    ]
+    out.push(def<TodosArgs>("updateTodos", "Show the user a todo list of the current work and keep it up to date. Use it for work of three or more steps, not for small requests. Every call replaces the whole list. Mark a step in_progress before you start it and completed as soon as it is done, and add steps you discover."))
+    if ws.memory.is_some() {
+        out.push(def<WriteMemoryArgs>("writeMemory", "Save a memory that is loaded in every later session. Use it whenever the user asks you to remember something, and for non-derivable preferences, corrections and project context that will matter later. Reusing the name of a saved memory replaces it."))
+        out.push(def<DeleteMemoryArgs>("deleteMemory", "Forget a saved memory. Use it when the user asks you to forget something or a memory turns out to be wrong."))
+    }
+    let skills = gambit.skills.installed(ws.shelves)
+    if !skills.is_empty() {
+        out.push(def<ActivateSkillArgs>("activateSkill", gambit.skills.catalog(skills)))
+    }
+    let commands = gambit.commands.catalog(gambit.commands.installed(ws.commands))
+    if !commands.is_empty() {
+        out.push(def<SlashCommandArgs>("slashCommand", commands))
+    }
+    out
+}
+
+/// The id a tool goes by today. Saved conversations and prompts may hold an older one.
+pub fn canonical_id(name: str) -> str {
+    match name {
+        "readFile" => "read",
+        "globFiles" => "glob",
+        "grepFiles" => "grep",
+        "searchFiles" => "grep",
+        "writeFile" => "write",
+        "editFile" => "edit",
+        "executeShell" => "bash",
+        _ => name.clone(),
+    }
+}
+
+pub fn parse_args<T: std.Json>(arguments: str) -> T fails { ToolError } {
+    let text = if arguments.trim().is_empty() { "{}" } else { arguments.clone() }
+    std.json.decode<T>(text) catch {
+        bad => fail ToolError { message: "Invalid arguments: ${bad.format()}" }
+    }
+}
+
+fn dispatch(ws: Workspace, name: str, arguments: str, visible: |str, str| -> bool, stopped: || -> bool) -> str needs {
+    Drafts,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { ToolError } {
+    match canonical_id(name) {
+        "read" => read_path(ws, parse_args<ReadArgs>(arguments)?)?,
+        "write" => write_file(ws, parse_args<WriteArgs>(arguments)?)?,
+        "edit" => edit_file(ws, parse_args<EditArgs>(arguments)?)?,
+        "bash" => run_bash(ws, parse_args<BashArgs>(arguments)?, stopped)?,
+        "glob" => find_files(ws, parse_args<GlobArgs>(arguments)?, visible)?,
+        "grep" => search_files(ws, parse_args<GrepArgs>(arguments)?, visible)?,
+        "patchFile" => apply_patch(ws, parse_args<PatchArgs>(arguments)?)?,
+        "updateTodos" => answer_todos(parse_args<TodosArgs>(arguments)?),
+        "writeMemory" => write_memory(ws, parse_args<WriteMemoryArgs>(arguments)?)?,
+        "deleteMemory" => delete_memory(ws, parse_args<DeleteMemoryArgs>(arguments)?)?,
+        _ => fail ToolError { message: "Unknown tool \"${name}\". Available tools: read, write, edit, bash, glob, grep, patchFile." },
+    }
+}
+
+/// The list itself is read back from the call.
+fn answer_todos(args: TodosArgs) -> str {
+    let done = args.todos.filter({ todo => todo.status is .completed }).len()
+    if args.todos.is_empty() { "Cleared the todo list." } else if done == args.todos.len() { "All ${done} done." } else { "${done} of ${args.todos.len()} done." }
+}
+
+/// Whether a tool looks at files nobody has named.
+pub fn is_search(tool: str) -> bool { canonical_id(tool) == "glob" || canonical_id(tool) == "grep" }
+
+/// Runs one call. `visible` says whether a search may show a file, given its path from the root and
+/// where it really is;
+/// `stopped` whether the user wants a running command to end.
+pub fn execute(ws: Workspace, name: str, arguments: str, visible: |str, str| -> bool, stopped: || -> bool) -> ToolResult needs {
+    Drafts,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    if name == "activateSkill" {
+        let done = try { activate(ws, parse_args<ActivateSkillArgs>(arguments)?.name)? } catch {
+            ToolError { message } => return ToolResult { text: message.clone(), ok: false }
+        }
+        return ToolResult { text: done.0, ok: true, active: .Some(done.1) }
+    }
+    if name == "slashCommand" {
+        let done = try { read_command(ws, parse_args<SlashCommandArgs>(arguments)?)? } catch {
+            ToolError { message } => return ToolResult { text: message.clone(), ok: false }
+        }
+        return ToolResult { text: done.0, ok: true, active: .Some(done.1) }
+    }
+    match try dispatch(ws, name, arguments, visible, stopped) {
+        .Ok(text) => ToolResult { text, ok: true },
+        .Err(error) => ToolResult { text: error.message.clone(), ok: false },
+    }
+}
+
+/// `text`, or its start and how much is missing.
+fn clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max)
+    "${text[0..cut]}\n...\n[truncated ${std.text.show(text.len() - cut)} characters]"
+}
+
+/// What a call would touch, for deciding whether it may run.
+@derive(std.Eq, std.Show)
+pub struct CallFacts {
+    /// Current id of the tool.
+    pub tool: str,
+    /// The shell command, for `bash`.
+    pub command: str = "",
+    /// The files and folders named, as written. A search without one covers the workspace.
+    pub paths: Vec<str> = [],
+    /// The roles of the agents it starts.
+    pub roles: Vec<str> = [],
+    /// The web page, for `webFetch`.
+    pub address: str = "",
+    /// The server's tool that `call-mcp-tool` calls, by its other name.
+    pub also: str = "",
+    /// It changes the plan and nothing else.
+    pub plan_only: bool = false,
+}
+
+/// The roles of the agents in a call that starts some. One without a role is a `default` agent.
+fn roles_in(arguments: str) -> Vec<str> {
+    let call = std.json.Value.parse(arguments) ?? return []
+    for key in ["agents", "members"] {
+        if call.get_view(key) is .Some(list) {
+            let out: Vec<str> = []
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(one) {
+                    out.push(role_in(one.to_owned()))
+                }
+            }
+            return out
+        }
+    }
+    [role_in(call)]
+}
+
+fn role_in(agent: std.json.Value) -> str { if agent.get_view("role") is .Some(role) && role.as_str() is .Some(name) { name.clone() } else { "default" } }
+
+/// Reads what a call is about. Arguments that do not parse name nothing, and such a call fails
+/// before it does anything.
+pub fn call_facts(name: str, arguments: str) -> CallFacts {
+    let tool = canonical_id(name)
+    try {
+        match tool {
+            "bash" => CallFacts { tool: tool.clone(), command: parse_args<BashArgs>(arguments)?.command },
+            "read" => CallFacts { tool: tool.clone(), paths: [parse_args<ReadArgs>(arguments)?.path] },
+            "write" => CallFacts { tool: tool.clone(), paths: [parse_args<WriteArgs>(arguments)?.path] },
+            "edit" => CallFacts { tool: tool.clone(), paths: [parse_args<EditArgs>(arguments)?.path] },
+            "glob" => CallFacts { tool: tool.clone(), paths: [parse_args<GlobArgs>(arguments)?.path ?? "."] },
+            "grep" => CallFacts { tool: tool.clone(), paths: [parse_args<GrepArgs>(arguments)?.path ?? "."] },
+            "patchFile" => CallFacts { tool: tool.clone(), paths: patch_targets(parse_args<PatchArgs>(arguments)?) },
+            "call-mcp-tool" => {
+                let doc = std.json.Cursor.new(arguments)
+                let server: Option<str> = doc.opt_str("serverName") ?? .None
+                let called: Option<str> = doc.opt_str("toolName") ?? .None
+                CallFacts { tool: tool.clone(), also: gambit.mcp.tool_id(server ?? "", called ?? "") }
+            }
+            "webFetch" => {
+                let address: Option<str> = std.json.Cursor.new(arguments).opt_str("url") ?? .None
+                CallFacts { tool: tool.clone(), address: address ?? "" }
+            }
+            "spawnAgent" | "runAgents" | "startTeam" => CallFacts { tool: tool.clone(), roles: roles_in(arguments) },
+            _ => CallFacts { tool: tool.clone() },
+        }
+    } catch {
+        ToolError { .. } => CallFacts { tool: tool.clone() }
+    }
+}

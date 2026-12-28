@@ -1,0 +1,132 @@
+namespace gambit.tui
+
+priv fn ctrl(mut s: AppState, code: u32) { let _ = handle_key(mut s, tui.KeyEvent { code, mods: terminal.MOD_CTRL }) }
+
+test "long pastes are labels in the composer and texts for everyone else" {
+    let s = state()
+    let log = "line\n".repeat(12).trim().clone()
+    type_text(mut s, "look: ")
+    paste(mut s, log)
+    paste(mut s, " and [Pasted text #1 +12 lines] short")
+    type_text(mut s, "!")
+    paste(mut s, "x".repeat(1_000))
+    assert s.input.text() == "look: [Pasted text #1 +12 lines] and [Pasted text #1 +12 lines] short![Pasted text #2 +1000 chars]"
+    // One that is edited is just text.
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    assert draft_text(s).starts_with("look: ${log} and ${log} short![Pasted text #2")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert last(s).text.starts_with("look: line\nline") && s.pastes.is_empty()
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.text() == "[Pasted text #1 +25 lines]" || s.input.text().starts_with("[Pasted text #1 +")
+}
+
+test "Ctrl+R finds earlier messages, also those of other sessions" {
+    let s = state()
+    let _ = enter(mut s, "bun test")
+    let _ = enter(mut s, "/connect nobody key")
+    assert s.typed == ["bun test"] && s.input_history.len() == 2
+    s.input_history.truncate(1)
+    s.connect = .None
+    apply_msg(mut s, done(false))
+    apply_msg(mut s, .Earlier(["bun run build", "/model", "git status"]))
+    s.input.set_text("my draft")
+    ctrl(mut s, 'r')
+    type_text(mut s, "BUN")
+    assert s.input.text() == "bun test" && screen(mut s, 100, 24).contains("Search · BUN▏  Ctrl+R older")
+    ctrl(mut s, 'r')
+    assert s.input.text() == "bun run build"
+    ctrl(mut s, 'r')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.input.text() == "my draft" && s.search.is_none() && s.esc_at.is_none()
+    ctrl(mut s, 'r')
+    type_text(mut s, "mod")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.input.text() == "/model" && s.jobs.len() == 1
+    // The arrows leave commands out.
+    s.input.clear()
+    for text in ["bun test", "git status", "bun run build", "bun run build"] {
+        let _ = press(mut s, terminal.KEY_UP)
+        assert s.input.text() == text
+    }
+}
+
+test "Ctrl+S sets a message aside" {
+    let s = state()
+    s.input.set_text("half a thought")
+    ctrl(mut s, 's')
+    assert s.input.is_empty() && screen(mut s, 100, 24).contains("Set aside · half a thought")
+    let _ = enter(mut s, "first this")
+    ctrl(mut s, 's')
+    assert s.input.text() == "half a thought" && s.stashed.is_empty()
+}
+
+test "command files and agents are offered with the built-in ones" {
+    let s = state()
+    apply_msg(mut s, .Files(["worker", "src/work.ts"]))
+    apply_msg(mut s, .Known { commands: [SlashCommand { name: "/git/commit", description: "Commit it (project)" }, SlashCommand { name: "/review", description: "Mine" }, SlashCommand { name: "/help", description: "x" }], agents: [("worker", "edits"), ("reviewer", "checks")] })
+    s.input.set_text("/")
+    assert screen(mut s, 100, 40).contains("/git/commit")
+    assert menu_items("/re", s.commands).map({ one => one.name.clone() }) == ["/review", "/resume", "/redo"] && menu_items("/he", s.commands)[0].description != "x"
+    s.input.set_text("ask @rev")
+    refresh_mention(mut s)
+    assert s.mention_items == ["reviewer"] && screen(mut s, 100, 30).contains("agent · checks")
+    s.input.set_text("ask @wor")
+    refresh_mention(mut s)
+    assert s.mention_items[0] == "agent-worker" && s.mention_items.contains("worker")
+    let _ = enter(mut s, "/git/commit now")
+    assert s.jobs == [Job.Custom { name: "/git/commit", argument: "now" }] && last(s).text == "/git/commit now"
+    apply_msg(mut s, done(false))
+    let _ = enter(mut s, "/review all")
+    assert s.jobs[1] == Job.Custom { name: "/review", argument: "all" }
+}
+
+priv fn red() -> Option<gambit.pictures.Preview> { .Some(gambit.pictures.Preview { w: 4, h: 4, pixels: Vec.filled<u32>(16, 0xFF0000u32) }) }
+
+test "images go along while their label is in the text" {
+    let s = state()
+    let one = gambit.providers.Picture { name: "one.png", mime: "image/png", data: "QUFB" }
+    let two = gambit.providers.Picture { name: "two.png", mime: "image/png", data: "QkJC" }
+    ctrl(mut s, 'v')
+    assert s.chores == [Chore.ReadClipboard]
+    type_text(mut s, "see")
+    apply_msg(mut s, .Attach { picture: one.clone(), small: red() })
+    apply_msg(mut s, .Attach { picture: two, small: .None })
+    assert s.input.text() == "see [Image #1] [Image #2] "
+    ctrl(mut s, 'y')
+    assert screen(mut s, 100, 24).contains("[Image #1]  one.png · 1 KB  1 of 2")
+    let _ = press(mut s, terminal.KEY_RIGHT)
+    assert screen(mut s, 100, 24).contains("cannot be drawn")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.peek.is_none()
+    s.input.set_text("see [Image #1]")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs == [Job.RunWith { prompt: "see [Image #1]", pictures: [one] }] && s.images.is_empty()
+    let text = screen(mut s, 100, 30)
+    assert text.contains("▀▀▀▀") && text.contains("[Image #1] one.png · 1 KB")
+    // Not into a turn that runs already.
+    apply_msg(mut s, .Attach { picture: gambit.providers.Picture { name: "x", mime: "image/png", data: "" }, small: .None })
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert last(s).text.contains("Images go along once") && s.input.text() == "[Image #1] " && s.letters.is_empty()
+}
+
+test "a dropped file is looked at before it becomes text" {
+    let s = state()
+    let path = if std.path.host_flavor() is .Windows { "C:\\x\\a.png" } else { "/x/a.png" }
+    paste(mut s, path)
+    assert s.input.is_empty() && s.chores == [Chore.TakePath { path: path.clone(), text: path }]
+    apply_msg(mut s, .Insert("@src/a.ts "))
+    assert s.input.text() == "@src/a.ts "
+}
+
+test "the up arrow asks for a waiting message before the earlier ones" {
+    let s = state()
+    let _ = enter(mut s, "first")
+    let _ = enter(mut s, "and this")
+    assert s.waiting == ["and this"] && screen(mut s, 100, 24).contains("Next step · and this  ↑ edit")
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.wants_back && s.input.is_empty()
+    s.wants_back = false
+    s.input.set_text("a draft")
+    let _ = press(mut s, terminal.KEY_UP)
+    assert !s.wants_back && s.input.text() == "and this"
+}

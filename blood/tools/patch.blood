@@ -1,0 +1,233 @@
+/// Reading and applying the unified diffs a model writes.
+///
+/// `diff.apply_unified` is not used here because it trusts each hunk's line counts, which models
+/// often get wrong, and would treat the lines past the count as text outside the patch. This
+/// reader takes every line up to the next header, looks for a hunk up to 15 lines from where it
+/// says it is, and ignores differences in trailing spaces.
+namespace gambit.tools
+
+/// How far from its stated line a hunk may be.
+const MAX_SHIFT: u64 = 15
+
+/// One file section of a unified diff. A path is `.None` for `/dev/null`.
+@derive(std.Eq, std.Show)
+pub struct FilePatch {
+    pub text: str,
+    pub old_path: Option<str>,
+    pub new_path: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum HunkLine {
+    Keep(str),
+    Delete(str),
+    Add(str),
+}
+
+/// One hunk with its 0-based expected start line in the source file.
+@derive(std.Eq, std.Show)
+pub struct Hunk {
+    pub start: u64,
+    pub lines: Vec<HunkLine>,
+}
+
+fn is_file_header(line: str) -> bool {
+    line.starts_with("--- ") || line.starts_with("+++ ")
+}
+
+fn is_patch_marker(line: str) -> bool {
+    let text = line.trim()
+    text == "*** Begin Patch" || text == "*** End Patch"
+}
+
+/// The lines of a patch, without `\r` and without apply_patch markers around it.
+fn patch_lines(patch: str) -> Vec<str> {
+    let lines = patch.replace("\r", "").split("\n")
+    let last = lines.len()
+    while last > 0 && (lines[last - 1].trim().is_empty() || is_patch_marker(lines[last - 1])) {
+        last -= 1
+    }
+    let out: Vec<str> = []
+    let started = false
+    for i in 0..last {
+        started = started || lines[i].starts_with("diff --git ") || is_file_header(lines[i]) || lines[i].starts_with("@@ ")
+        if started || !is_patch_marker(lines[i]) {
+            out.push(lines[i].clone())
+        }
+    }
+    out
+}
+
+/// The path of a `--- ` or `+++ ` header without `a/`, `b/`, `./` or a timestamp.
+fn header_path(line: str) -> Option<str> {
+    let rest = line[4..].clone()
+    let path = rest.split("\t")[0].trim().replace("\\", "/")
+    let bare = if path.starts_with("./") || path.starts_with("a/") || path.starts_with("b/") { path[2..].clone() } else { path }
+    if bare.is_empty() || bare == "/dev/null" { .None } else { .Some(bare) }
+}
+
+/// Splits a patch into one section per file. A patch with hunks only has none.
+pub fn split_patch(patch: str) -> Vec<FilePatch> {
+    let sections: Vec<Vec<str>> = []
+    let has_header = false
+    let lines = patch_lines(patch)
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        // A file starts at `diff --git`, or at a second `---` with its `+++`. A lone `--- x` is a
+        // deleted line that reads `-- x`.
+        let is_header = line.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ")
+        let is_next = line.starts_with("diff --git ") || (is_header && has_header)
+        if is_next || sections.is_empty() {
+            sections.push([])
+            has_header = false
+        }
+        has_header = has_header || line.starts_with("+++ ")
+        sections[sections.len() - 1].push(line)
+    }
+    let out: Vec<FilePatch> = []
+    for lines in sections {
+        let old_path: Option<str> = .None
+        let new_path: Option<str> = .None
+        let named = false
+        let in_hunk = false
+        for line in lines {
+            in_hunk = in_hunk || line.starts_with("@@ ")
+            if in_hunk || !is_file_header(line) {
+                continue
+            }
+            named = true
+            if line.starts_with("--- ") { old_path = header_path(line) } else { new_path = header_path(line) }
+        }
+        if named {
+            out.push(FilePatch { text: std.text.join(lines, "\n"), old_path, new_path })
+        }
+    }
+    out
+}
+
+/// The 1-based old start line of an `@@ -N[,M] +... @@` header.
+fn hunk_start(line: str) -> u64 fails { ToolError } {
+    let digits: str = ""
+    if line.starts_with("@@ -") {
+        for c in line[4..].chars() {
+            if c < '0' || c > '9' {
+                break
+            }
+            digits.push_u64((c - '0').to_u64())
+        }
+    }
+    std.num.parse_u64(digits) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ToolError { message: "Invalid hunk header: ${line}" }
+    }
+}
+
+fn parse_hunks(patch: str) -> Vec<Hunk> fails { ToolError } {
+    let hunks: Vec<Hunk> = []
+    for line in patch_lines(patch) {
+        if line.starts_with("@@ ") {
+            let start = hunk_start(line)?
+            hunks.push(Hunk { start: if start > 0 { start - 1 } else { 0 }, lines: [] })
+            continue
+        }
+        // Before the first hunk stand headers, and an empty line is one a model dropped a space from.
+        if hunks.is_empty() || line.is_empty() || line.starts_with("\\ No newline") {
+            continue
+        }
+        let rest = line[line.floor_char_boundary(1)..].clone()
+        let parsed: HunkLine = match line.byte(0) {
+            ' ' => .Keep(rest),
+            '-' => .Delete(rest),
+            '+' => .Add(rest),
+            _ => fail ToolError { message: "Unsupported patch line: ${line}" },
+        }
+        hunks[hunks.len() - 1].lines.push(parsed)
+    }
+    hunks
+}
+
+/// The lines a hunk expects to find.
+fn expected_lines(hunk: Hunk) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in hunk.lines {
+        match line {
+            .Keep(text) => out.push(text.clone()),
+            .Delete(text) => out.push(text.clone()),
+            .Add(_) => (),
+        }
+    }
+    out
+}
+
+fn stands_at(source: Vec<str>, at: u64, expected: Vec<str>) -> bool {
+    if at + expected.len() > source.len() {
+        return false
+    }
+    for i in 0..expected.len() {
+        if source[at + i].trim_end() != expected[i].trim_end() {
+            return false
+        }
+    }
+    true
+}
+
+/// Where a hunk belongs: its stated line, or the nearest place its text stands.
+fn find_hunk(source: Vec<str>, start: u64, expected: Vec<str>) -> Option<u64> {
+    if expected.is_empty() {
+        return .Some(std.num.min(start, source.len()))
+    }
+    for shift in 0..=MAX_SHIFT {
+        if stands_at(source, start + shift, expected) {
+            return .Some(start + shift)
+        }
+        if shift <= start && stands_at(source, start - shift, expected) {
+            return .Some(start - shift)
+        }
+    }
+    .None
+}
+
+/// Applies a patch for one file to `base`. Untouched lines stay byte for byte, and added ones get
+/// the line ending the file uses.
+pub fn patch_text(base: str, patch: str) -> str fails { ToolError } {
+    let source: Vec<str> = if base.is_empty() { [] } else { base.split("\n") }
+    let ending = if base.contains("\r\n") { "\r" } else { "" }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for hunk in parse_hunks(patch)? {
+        let expected = expected_lines(hunk)
+        let .Some(found) = find_hunk(source, hunk.start, expected) else {
+            let quoted: Vec<str> = []
+            for i in 0..std.num.min(expected.len(), 3) {
+                quoted.push("\"${expected[i]}\"")
+            }
+            fail ToolError {
+                message: "Context mismatch while applying patch near line ${hunk.start + 1}. Tried offsets -${MAX_SHIFT} to +${MAX_SHIFT} around expected position. Context signature starts with: [${std.text.join(quoted, ",")}]",
+            }
+        }
+        if found < at {
+            fail ToolError { message: "Patch hunk at line ${found + 1} overlaps with a previously applied hunk. Current position in source is ${at + 1}." }
+        }
+        for i in at..found {
+            out.push(source[i].clone())
+        }
+        at = found
+        for line in hunk.lines {
+            match line {
+                .Keep(_) => {
+                    out.push(source[at].clone())
+                    at += 1
+                }
+                .Delete(_) => at += 1,
+                .Add(text) => out.push("${text}${ending}"),
+            }
+        }
+    }
+    for i in at..source.len() {
+        out.push(source[i].clone())
+    }
+    // A new file's patch has no line after its last newline to carry over.
+    if base.is_empty() && !out.is_empty() && !patch.contains("\\ No newline") {
+        out.push("")
+    }
+    std.text.join(out, "\n")
+}

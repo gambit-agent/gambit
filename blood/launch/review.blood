@@ -1,0 +1,47 @@
+/// `/review`: finding the change, and what a review starts with.
+namespace gambit.launch
+
+const MAX_REQUEST: u64 = 6_000
+
+/// What came of a command that may ask the model.
+@derive(std.Eq, std.Show)
+pub enum CommandStart {
+    Turn { start: TurnStart },
+    Say { text: str, is_error: bool },
+}
+
+/// What the user has asked for in a conversation, without what was said about it: reviewers are to
+/// judge for themselves.
+fn requests_in(records: Vec<gambit.session.Record>) -> str {
+    let parts: Vec<str> = []
+    for record in records {
+        let text = record.content.trim().clone()
+        if record.role == "user" && !(record.hidden ?? false) && !text.is_empty() && !text.starts_with("/review") {
+            parts.push(text)
+        }
+    }
+    let all = std.text.join(parts, "\n\n---\n\n")
+    if all.len() <= MAX_REQUEST { all } else { "…(earlier messages omitted)…\n\n${all[all.floor_char_boundary(all.len() - MAX_REQUEST)..]}" }
+}
+
+/// Prepares the review that `argument` asks for.
+pub fn start_review(ready: Ready, session: gambit.session.Session, argument: str, mode: gambit.permissions.Mode) -> CommandStart needs { std.sys.Fs, std.sys.Process } {
+    let asked = gambit.review.read_request(argument)
+    if asked.help {
+        return .Say { text: gambit.review.HELP.trim().clone(), is_error: false }
+    }
+    if asked.fix && mode is .Plan {
+        return .Say { text: "Plan mode is read-only, so /review fix cannot change files. Use /review to see the findings, or switch permission mode first.", is_error: true }
+    }
+    match gambit.review.find_target(ready.agent.workspace.root, asked.target) {
+        .Not { text, is_error } => .Say { text: text.clone(), is_error },
+        .Ready { target, rules } => {
+            let plan = gambit.review.Plan {
+                target: target.clone(), rules: rules.clone(), fix: asked.fix, show_all: asked.show_all, deep: asked.deep,
+                request: requests_in(session.records() ?? []), seen: gambit.agent.seen_findings(ready.data_dir, session.id),
+            }
+            let words = argument.trim()
+            .Turn(TurnStart { prompt: if words.is_empty() { "/review" } else { "/review ${words}" }, hidden: .Some(plan.note()), review: .Some(plan) })
+        }
+    }
+}

@@ -1,0 +1,96 @@
+/// Values of Lua as JSON, and back.
+namespace gambit.script
+
+/// Nested deeper than this, a value most likely contains itself.
+const MAX_DEPTH: u64 = 64
+
+fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// The values of a table that is a list, in their order: its keys are 1, 2, 3 and so on. A script can
+/// fill one in any order. An empty table is taken for an object, because that is what tools want.
+fn items_of(entries: Vec<lua.Entry>) -> Option<Vec<lua.Value>> {
+    let places: Vec<Option<lua.Value>> = entries.map { _ => Option<lua.Value>.None }
+    for entry in entries {
+        let key = entry.key.as_i64() ?? return .None
+        if key < 1 || key > entries.len().to_i64() {
+            return .None
+        }
+        places[(key - 1).to_u64()] = .Some(entry.value.clone())
+    }
+    let out: Vec<lua.Value> = []
+    for place in places {
+        out.push((place ?? return .None).clone())
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+fn number(n: f64) -> std.json.Value {
+    if n.is_nan() || n.is_infinite() {
+        return .Null
+    }
+    // Lua only knows one kind of number, but tools want `3` and not `3.0`.
+    if n.floor() == n && n.abs() < 9_007_199_254_740_992.0 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
+}
+
+pub fn to_json(value: lua.Value, depth: u64 = 0) -> std.json.Value fails { lua.Error } {
+    if depth > MAX_DEPTH {
+        fail lua.Error.host("a table is nested too deeply")
+    }
+    match value {
+        .Nil => .Null,
+        .Bool(flag) => .Bool(flag),
+        .Num(n) => number(n),
+        .Str(bytes) => .Str(text_of(bytes)),
+        .Function => fail lua.Error.host("a function cannot be passed on or returned"),
+        .Table(entries) => {
+            if items_of(entries) is .Some(values) {
+                let items: Vec<str> = []
+                for one in values {
+                    items.push(to_json(one, depth + 1)?.encode())
+                }
+                return std.json.Value.parse("[${std.text.join(items, ",")}]") ?? .Null
+            }
+            let out = std.json.object()
+            for entry in entries {
+                let key = match entry.key {
+                    .Str(bytes) => text_of(bytes),
+                    .Num(n) => number(n).encode(),
+                    _ => fail lua.Error.host("a table with keys that are neither texts nor numbers cannot be passed on or returned"),
+                }
+                out.push(key, to_json(entry.value, depth + 1)?)
+            }
+            out.finish()
+        }
+    }
+}
+
+pub fn from_json(value: std.json.Value) -> lua.Value {
+    if value.as_bool() is .Some(flag) {
+        return .Bool(flag)
+    }
+    if value.as_f64() is .Some(n) {
+        return .Num(n)
+    }
+    if value.as_str() is .Some(text) {
+        return lua.Value.from_str(text)
+    }
+    let entries: Vec<lua.Entry> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            // A table has no place for nothing.
+            if !values.get(i).is_null() {
+                entries.push(lua.Entry { key: lua.Value.from_str(keys.get(i)), value: from_json(values.get(i)) })
+            }
+        }
+        return .Table(entries)
+    }
+    if value is .List { .. } {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) {
+                entries.push(lua.Entry { key: lua.Value.from_i64(i.to_i64() + 1), value: from_json(item.to_owned()) })
+            }
+        }
+        return .Table(entries)
+    }
+    .Nil
+}

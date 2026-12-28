@@ -1,0 +1,93 @@
+/// Whether a tool call may run.
+///
+/// Rules speak first and the mode answers for the rest, with two exceptions: a rule never widens
+/// what Plan mode allows, and a rule that asks is asked in every mode.
+namespace gambit.permissions
+
+/// The answer about one call.
+@derive(std.Eq, std.Show)
+pub enum Outcome {
+    Allow,
+    /// `reason` is what the model is told.
+    Deny { reason: str },
+    /// The user decides. `always` is the rule that would allow this from now on, when one is safe
+    /// to offer; `because` is the rule that asked.
+    Ask { always: Option<str>, because: Option<str> },
+}
+
+pub fn decide(mode: Mode, ruling: Option<Ruling>, call: gambit.tools.CallFacts) -> Outcome {
+    if ruling is .Some(said) && said.action == Action.Deny {
+        return .Deny("Permission denied for ${call.tool} by the rule \"${said.rule}\". The user set it on purpose: do not reach the same result another way.")
+    }
+    let by_mode = mode.decide(call)
+    if by_mode == Decision.Deny {
+        let why = if mode is .Plan { " Plan mode only allows looking around; present the plan instead." } else { "" }
+        return .Deny("Permission denied for ${call.tool}.${why}")
+    }
+    match ruling {
+        .Some(said) => if said.action == Action.Allow { .Allow } else { .Ask { always: .None, because: .Some(said.rule.clone()) } },
+        .None => if by_mode == Decision.Allow { .Allow } else { .Ask { always: suggest(call), because: .None } },
+    }
+}
+
+/// What the user's hooks think of a call.
+@derive(std.Eq, std.Show)
+pub struct Advice {
+    /// The user has to be asked, or need not be, because of `reason`.
+    pub asks: bool = false,
+    pub allows: bool = false,
+    pub reason: str = "",
+}
+
+/// A ruling with the advice of hooks. The user's own rules come before a hook's yes, and nothing
+/// overrides a rule that denies.
+pub fn heed(ruling: Option<Ruling>, advice: Advice) -> Option<Ruling> {
+    let name = if advice.reason.is_empty() { "a hook" } else { advice.reason.clone() }
+    if ruling is .Some(said) && said.action == Action.Deny {
+        return ruling.clone()
+    }
+    if advice.asks {
+        return .Some(Ruling { action: .Ask, rule: name })
+    }
+    if advice.allows && ruling.is_none() { .Some(Ruling { action: .Allow, rule: name }) } else { ruling.clone() }
+}
+
+/// Everything needed to judge the calls of one workspace.
+@derive(std.Eq, std.Show)
+pub struct Judge {
+    pub store: RuleStore,
+    pub root: str,
+    pub home: Option<str>,
+}
+
+pub fn Judge.new(data_dir: str, root: str) -> Judge needs { std.sys.Fs, std.sys.Env } {
+    Judge {
+        store: RuleStore { data_dir: data_dir.clone(), project: gambit.paths.project_root(root), trusted: is_trusted(data_dir, root) },
+        root: root.clone(),
+        home: gambit.paths.home_dir(),
+    }
+}
+
+fn place(judge: Judge) -> Place { Place { root: judge.root.clone(), home: judge.home.clone() } }
+
+/// Whether a rule is about a call, or about part of it: `Bash(git commit:*)` finds the command
+/// wherever it stands.
+pub fn Judge.may_concern(judge: Judge, rule: str, call: gambit.tools.CallFacts) -> bool needs { std.sys.Fs } {
+    rule_matches(place(judge), Rule { action: .Deny, text: rule.clone(), source: .Everywhere }, call)
+}
+
+/// What the rules say about a call. When they cannot be read, the user is asked.
+pub fn Judge.ruling(judge: Judge, call: gambit.tools.CallFacts) -> Option<Ruling> needs { std.sys.Fs } {
+    match try judge.store.load() {
+        .Ok(loaded) => evaluate(place(judge), loaded.rules, call),
+        .Err(error) => .Some(Ruling { action: .Ask, rule: error.message.clone() }),
+    }
+}
+
+/// Which files searches may show: none while the rules cannot be read.
+pub fn Judge.read_guard(judge: Judge) -> ReadGuard needs { std.sys.Fs } {
+    match try judge.store.load() {
+        .Ok(loaded) => ReadGuard.new(place(judge), loaded.rules),
+        .Err(_) => ReadGuard.shut(),
+    }
+}

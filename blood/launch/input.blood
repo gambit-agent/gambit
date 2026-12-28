@@ -1,0 +1,114 @@
+/// What becomes of a message before the model sees it. Shared by both front ends.
+namespace gambit.launch
+
+pub const MEMORY_USAGE: str = "Usage: /memory, or /memory forget <name>. Start a message with # to save one."
+
+pub const NOTHING_TO_COMPACT: str = "Nothing to compact: the conversation is still short."
+
+/// What a turn starts with.
+@derive(std.Eq, std.Show)
+pub struct TurnStart {
+    pub prompt: str,
+    /// Text for the model that the user did not write, such as the instructions of a skill.
+    pub hidden: Option<str> = .None,
+    /// The skill the user chose, which may limit the turn.
+    pub active: Option<gambit.tools.Active> = .None,
+    /// Files attached to the prompt.
+    pub files: Vec<str> = [],
+    /// Images of the user.
+    pub pictures: Vec<gambit.providers.Picture> = [],
+    /// A call that is made before the model gets to the prompt.
+    pub opening: Option<gambit.providers.ToolCall> = .None,
+    /// The review that runs before the model gets to the prompt.
+    pub review: Option<gambit.review.Plan> = .None,
+}
+
+/// A prompt with the files it mentions.
+pub fn start_prompt(ready: Ready, text: str) -> TurnStart needs { std.sys.Fs } {
+    let expansion = gambit.mentions.expand(ready.agent.workspace.root, text)
+    TurnStart { prompt: expansion.content, files: expansion.files }
+}
+
+/// A task for the skill called `name`.
+pub fn start_skill(ready: Ready, name: str, task: str) -> TurnStart needs { std.sys.Fs } fails { gambit.tools.ToolError } {
+    let (text, active) = gambit.tools.activate(ready.agent.workspace, name)?
+    let rest = if task.trim().is_empty() { "Acknowledge that the skill is ready to use." } else { "User task: ${task.trim()}" }
+    let start = start_prompt(ready, "Use the installed ${active.source} for this task.\n\n${rest}")
+    TurnStart { hidden: .Some(text), active: .Some(active), ..start }
+}
+
+pub const TEAM_USAGE: str = "Usage: /team <goal>\nSeveral agents work on the goal at the same time, share a list of tasks and write to each other. Say who should be in it if you like: \"/team add billing: one for the API, one for the UI, one for tests\". Ctrl+B shows them, and you can write to each one there. A team costs as much as its members together."
+
+/// Asks for a team where the model might have chosen something cheaper. The user sees what they
+/// typed; the model gets the instruction beside it.
+pub fn start_team(ready: Ready, goal: str) -> TurnStart needs { std.sys.Fs } {
+    let start = start_prompt(ready, goal)
+    TurnStart {
+        prompt: "/team ${goal}",
+        hidden: .Some("Do this with a team of agents, using startTeam. Look around first as far as you need to split the work well: who is in the team, who owns which files, which tasks there are and what they depend on.\n\nThe goal:\n\n${start.prompt}"),
+        ..start
+    }
+}
+
+/// Runs a command the user typed after `!`. The model sees it and its output from the next turn on.
+pub fn run_command(ready: Ready, session: gambit.session.Session, command: str, stopped: || -> bool) -> gambit.tools.ToolResult needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.session.SessionError } {
+    session.add_user("!${command}")?
+    let arguments = std.json.encode(gambit.tools.BashArgs { command: command.clone() })
+    let result = provide { gambit.tools.Drafts.Alone } { gambit.tools.execute(ready.agent.workspace, "bash", arguments, { _, _ => true }, stopped) }
+    session.add_event(gambit.agent.Event.Said { text: result.text.clone() })?
+    result
+}
+
+/// Saves a note the user typed after `#`. Answers with what to tell them.
+pub fn remember(ready: Ready, session: gambit.session.Session, note: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.memory.MemoryError, gambit.session.SessionError } {
+    session.add_user("# ${note}")?
+    let memory = ready.briefing.memory.add_note(note)?
+    let said = "Saved memory: ${memory.name} (applies in every project; /memory lists what is saved)"
+    session.add_notice(said)?
+    said
+}
+
+/// Answers `/memory`.
+pub fn describe_memories(ready: Ready) -> str needs { std.sys.Fs } {
+    let store = ready.briefing.memory
+    let memories = store.list()
+    if memories.is_empty() {
+        return "No memories saved yet. ${MEMORY_USAGE}"
+    }
+    let lines: Vec<str> = memories.map { memory => memory.line().replace("**", "") }
+    "Saved memories (${store.dir}):\n\n${std.text.join(lines, "\n")}\n\n${MEMORY_USAGE}"
+}
+
+/// Answers `/memory forget <name>`.
+pub fn forget(ready: Ready, name: str) -> str needs { std.sys.Fs } fails { gambit.memory.MemoryError } {
+    match ready.briefing.memory.remove(name)? {
+        .Some(memory) => "Forgot memory: ${memory.name}",
+        .None => fail gambit.memory.MemoryError { message: "No saved memory is named \"${name}\". Use /memory to list them." },
+    }
+}
+
+/// Lists the kinds of agents, for `agents`.
+pub fn describe_agents(ready: Ready) -> str needs { std.sys.Fs } { gambit.roles.describe(gambit.roles.custom(ready.agent.roles)) }
+
+/// Lists the hooks that run, for `hooks`.
+pub fn describe_hooks(ready: Ready) -> str { ready.agent.hooks.describe() }
+
+/// Lists the MCP servers and how they stand, for `mcp`.
+pub fn describe_servers(ready: Ready, hub: gambit.mcp.Hub) -> str needs { std.sys.Fs } {
+    let servers = gambit.mcp.read_servers(ready.agent.mcp_file) catch { gambit.mcp.McpError { message } => return message.clone() }
+    if servers.is_empty() {
+        return "No MCP servers configured. Ask Gambit to add one, or edit ${ready.agent.mcp_file}."
+    }
+    let lines: Vec<str> = servers.map { server => "${server.name}  ${server.describe()}  (${if server.is_enabled() { hub.status(server.name) } else { "disabled" }})" }
+    lines.push("\nAsk Gambit to add, remove, enable or disable servers. They start with the first message.")
+    std.text.join(lines, "\n")
+}

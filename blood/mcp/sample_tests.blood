@@ -1,0 +1,64 @@
+/// A server for the tests.
+namespace gambit.mcp
+
+/// Answers with what servers made with the official TypeScript SDK 2.6 said to the same messages
+/// (recorded 2026-12-28). A script, because a test cannot build a program, and Gambit needs bash
+/// anyway. With `old` it is one of 2025, which does not know `server/discover`.
+const SAMPLE: str = r##"
+kind=$1
+text_of() { [[ $line =~ \"$1\":\"([^\"]*)\" ]] && printf %s "${BASH_REMATCH[1]}"; }
+answer() { printf '{"result":{%s},"jsonrpc":"2.0","id":%s}\n' "$1" "$id"; }
+refuse() { printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"%s"}}\n' "$id" "$1" "$2"; }
+about='"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"gambit-mcp-test-server","version":"1.0.0"}}'
+schema='"$schema":"https://json-schema.org/draft/2020-12/schema"'
+said() { answer '"content":[{"type":"text","text":"'"$1"'"}],'"$2"'"resultType":"complete",'"$about"; }
+tool() { printf '{"name":"%s","description":"%s","inputSchema":{"type":"object",%s,"properties":{%s}}}' "$1" "$2" "$schema" "$3"; }
+listening= late=
+while IFS= read -r line; do
+  [[ $line =~ \"id\":([0-9]+)\}$ ]] || continue
+  id=${BASH_REMATCH[1]}
+  method=$(text_of method) name=$(text_of name)
+  if [ "$kind" = old ]; then
+    case $method in
+      initialize) answer '"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"gambit-legacy-test-server","version":"1.0.0"}' ;;
+      tools/list) answer '"tools":[{"name":"legacy-echo","description":"Echoes text from a legacy server.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]' ;;
+      tools/call) answer '"content":[{"type":"text","text":"legacy:'"$(text_of text)"'"}]' ;;
+      *) refuse -32601 "Method not found: $method" ;;
+    esac
+    continue
+  fi
+  case $method:$name in
+    server/discover:*) answer '"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true},"resources":{"listChanged":true},"prompts":{"listChanged":true},"extensions":{"io.modelcontextprotocol/tasks":{}}},"resultType":"complete","ttlMs":0,"cacheScope":"private",'"$about" ;;
+    subscriptions/listen:*)
+      listening=$id
+      printf '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$id" ;;
+    tools/list:*)
+      tools=$(tool echo 'Echoes the provided text.' '"text":{"type":"string"}'),$(tool fail 'Always reports a tool execution error.'),$(tool mutate-tools 'Registers late-tool.'),$(tool slow-task 'Runs as an MCP task.' '"label":{"type":"string"}'),$(tool mrtr-step 'Needs several rounds.' '"value":{"type":"string"}'),$(tool needs-elicitation 'Requires input from the client.')
+      [ -z "$late" ] || tools=$tools,$(tool late-tool 'Registered after connect.')
+      answer '"tools":['"$tools"'],"resultType":"complete","ttlMs":0,"cacheScope":"private",'"$about" ;;
+    tools/call:echo) said "$(text_of text)" ;;
+    tools/call:fail) said boom '"isError":true,' ;;
+    tools/call:slow-task)
+      label=$(text_of label) asked=0
+      answer '"content":[],"resultType":"task","taskId":"568266fc","status":"working","createdAt":"2026-12-28T12:09:18.030Z","lastUpdatedAt":"2026-12-28T12:09:18.030Z","ttlMs":86400000,"pollIntervalMs":10,'"$about" ;;
+    tasks/get:*)
+      asked=$((asked + 1)) state=working
+      [ $asked -lt 2 ] || state='completed","result":{"resultType":"complete","content":[{"type":"text","text":"task done: '"$label"'"}]},"x":"'
+      answer '"resultType":"complete","taskId":"'"$(text_of taskId)"'","createdAt":"2026-12-28T12:09:18.030Z","lastUpdatedAt":"2026-12-28T12:09:18.057Z","ttlMs":86400000,"pollIntervalMs":10,"status":"'"$state"'",'"$about" ;;
+    tools/call:mrtr-step)
+      value=$(text_of value)
+      case $(text_of requestState) in
+        '') answer '"resultType":"input_required","requestState":"pending:'"$value"'",'"$about" ;;
+        pending:*) answer '"resultType":"input_required","requestState":"confirm:'"$value"'",'"$about" ;;
+        *) said "mrtr complete: $value" ;;
+      esac ;;
+    tools/call:needs-elicitation) refuse -32021 "Cannot request input 'confirm' (elicitation/create): the request's client capabilities do not declare the required capability" ;;
+    tools/call:mutate-tools)
+      late=1
+      printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$listening"
+      said 'tools mutated' ;;
+    resources/read:*) answer '"contents":[{"uri":"'"$(text_of uri)"'","text":"mode=test"}],"resultType":"complete","ttlMs":0,"cacheScope":"private",'"$about" ;;
+    *) refuse -32601 "Method not found: $method" ;;
+  esac
+done
+"##

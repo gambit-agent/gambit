@@ -1,0 +1,212 @@
+/// What is carried over from older messages without a model.
+namespace gambit.compaction
+
+const MAX_FILES: u64 = 10
+const REQUEST_SEPARATOR: str = "\n---\n"
+/// Letters of each tool call and result in a transcript; the first that makes it fit.
+const TOOL_LETTERS: [u64; 3] = [2_000, 500, 120]
+
+/// The user's own words, so that an instruction never depends on how well a note was written.
+fn collect_requests(before: str, older: Vec<gambit.providers.Message>, max: u64) -> str {
+    let all: Vec<str> = []
+    if !before.is_empty() {
+        all = before.split(REQUEST_SEPARATOR)
+    }
+    for message in older {
+        if is_request(message) {
+            // When and in which mode it was sent no longer matters.
+            let text = text_of(message)
+            all.push(text[0..text.rfind("\n\n<turn_context>\n") ?? text.len()].clone())
+        }
+    }
+    let share = std.num.max(max / 3, 400)
+    let entries: Vec<str> = []
+    for text in all {
+        if !text.trim().is_empty() {
+            entries.push(cut_middle(text.trim(), share))
+        }
+    }
+    if entries.is_empty() {
+        return ""
+    }
+    // The first request usually defines the task. After it, the newest count most.
+    let used = entries[0].len()
+    let from = entries.len()
+    while from > 1 && used + entries[from - 1].len() + REQUEST_SEPARATOR.len() <= max {
+        used += entries[from - 1].len() + REQUEST_SEPARATOR.len()
+        from -= 1
+    }
+    let out: Vec<str> = [entries[0].clone()]
+    if from > 1 {
+        out.push("[${from - 1} older request(s) omitted]")
+    }
+    for i in from..entries.len() {
+        out.push(entries[i].clone())
+    }
+    std.text.join(out, REQUEST_SEPARATOR)
+}
+
+/// The files a call changes.
+fn changed_files(call: gambit.providers.ToolCall) -> Vec<str> {
+    let name = call.function.name
+    let changes = name == "edit" || name == "write" || name == "patchFile" || name == "editFile" || name == "writeFile"
+    if !changes {
+        return []
+    }
+    let arguments = std.json.Cursor.new(call.function.arguments)
+    let path: Option<str> = arguments.opt_str("path") ?? .None
+    if path is .Some(file) {
+        return [file.clone()]
+    }
+    let out: Vec<str> = []
+    let patch: Option<str> = arguments.opt_str("patch") ?? .None
+    for line in (patch ?? "").lines() {
+        if line.starts_with("+++ ") {
+            let file = line[4..].trim().clone()
+            if file != "/dev/null" {
+                out.push(if file.starts_with("b/") { file[2..].clone() } else { file })
+            }
+        }
+    }
+    out
+}
+
+/// The files changed last, the latest at the end.
+fn collect_files(before: str, older: Vec<gambit.providers.Message>) -> str {
+    let all: Vec<str> = []
+    for line in before.lines() {
+        all.push((if line.starts_with("- ") { line[2..].clone() } else { line.clone() }).trim().clone())
+    }
+    for message in older {
+        for call in message.tool_calls {
+            all.append_move(changed_files(call))
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let file = all[all.len() - 1 - i]
+        if out.len() < MAX_FILES && !file.is_empty() && !out.contains(file) {
+            out.push(file.clone())
+        }
+    }
+    out.reverse()
+    std.text.join(out.map { file => "- ${file}" }, "\n")
+}
+
+/// The skills in use, each once and as it was last read.
+fn collect_skills(before: str, older: Vec<gambit.providers.Message>, max: u64) -> str {
+    let texts: Vec<str> = [before.clone()]
+    for message in older {
+        if message.role == "tool" || message.role == "user" {
+            texts.push(text_of(message))
+        }
+    }
+    let skills: Vec<str> = []
+    for text in texts {
+        // Files that only talk about skills do not start with one.
+        let rest = text.trim_start()
+        while rest.starts_with("<skill_content name=\"") {
+            let end = rest.find("</skill_content>") ?? break
+            let skill = rest[0..end + 16].clone()
+            let start = skill[0..21 + (skill[21..].find("\"") ?? 0) + 1].clone()
+            skills.retain { other => !other.starts_with(start) }
+            skills.push(skill)
+            rest = rest[end + 16..].trim_start().clone()
+        }
+    }
+    let out: Vec<str> = []
+    let used: u64 = 0
+    for i in 0..skills.len() {
+        let skill = skills[skills.len() - 1 - i]
+        if used + skill.len() <= max {
+            used += skill.len()
+            out.push(skill.clone())
+        }
+    }
+    out.reverse()
+    std.text.join(out, "\n")
+}
+
+/// The tool that a result comes from.
+fn tool_of(all: Vec<gambit.providers.Message>, result: gambit.providers.Message) -> str {
+    for message in all {
+        for call in message.tool_calls {
+            if result.tool_call_id == .Some(call.id.clone()) {
+                return call.function.name.clone()
+            }
+        }
+    }
+    "tool"
+}
+
+/// Messages as text for whoever writes the note.
+fn transcript_of(all: Vec<gambit.providers.Message>, older: Vec<gambit.providers.Message>, max: u64) -> str {
+    let out = ""
+    for most in TOOL_LETTERS {
+        let entries: Vec<str> = []
+        for message in older {
+            let text = text_of(message).trim().clone()
+            if message.role == "tool" {
+                entries.push("[result ${tool_of(all, message)}] ${cut_middle(text, most)}")
+                continue
+            }
+            let who = match message.role {
+                "user" => "User",
+                "assistant" => "Assistant",
+                _ => "Notice",
+            }
+            if !text.is_empty() {
+                entries.push("${who}: ${text}")
+            }
+            for call in message.tool_calls {
+                entries.push("[tool ${call.function.name}] ${cut_middle(call.function.arguments, most)}")
+            }
+        }
+        out = std.text.join(entries, "\n\n")
+        if out.len() <= max {
+            return out
+        }
+    }
+    cut_middle(out, max)
+}
+
+/// The note when no model can write one. The user's requests are kept apart from it.
+fn plain_note(older: Vec<gambit.providers.Message>, previous: str, max: u64) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let said: Vec<gambit.providers.Message> = []
+    for message in older {
+        for call in message.tool_calls {
+            let known = false
+            for i in 0..names.len() {
+                if names[i] == call.function.name {
+                    counts[i] += 1
+                    known = true
+                }
+            }
+            if !known {
+                names.push(call.function.name.clone())
+                counts.push(1)
+            }
+        }
+        if message.role != "tool" {
+            said.push(gambit.providers.Message { tool_calls: [], ..message.clone() })
+        }
+    }
+    let parts: Vec<str> = []
+    let left = max
+    if !previous.is_empty() {
+        let kept = cut_middle(previous, max * 4 / 10)
+        left -= std.num.min(kept.len(), left)
+        parts.push(kept)
+    }
+    if !names.is_empty() {
+        let used: Vec<str> = []
+        for i in 0..names.len() {
+            used.push("${names[i]} x${counts[i]}")
+        }
+        parts.push("Tools used: ${std.text.join(used, ", ")}")
+    }
+    parts.push(cut_middle(transcript_of(said, said, left), std.num.max(left, 200)))
+    std.text.join(parts, "\n\n")
+}

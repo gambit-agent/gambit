@@ -1,0 +1,459 @@
+/// The screen: header, conversation or welcome, composer and status line.
+namespace gambit.tui
+
+/// Rows of the header with the space around it, and of the status line.
+const HEADER_ROWS: u64 = 3
+const FOOTER_ROWS: u64 = 2
+/// Most rows the composer grows to.
+const COMPOSER_ROWS: u64 = 8
+const MENU_ROWS: u64 = 12
+
+const LOGO: [str; 2] = ["█▀▀ ▄▀█ █▀▄▀█ █▄▄ █ ▀█▀", "█▄█ █▀█ █ ▀ █ █▄█ █  █ "]
+const TIPS: [(str, str); 6] = [
+    ("@", "attach a file"),
+    ("/", "commands, such as /resume, /model and /themes"),
+    ("!", "run a command yourself"),
+    ("Shift+Tab", "how much Gambit may do without asking"),
+    ("Ctrl+O", "show what tools did"),
+    ("Esc", "stop what Gambit is doing"),
+]
+const TIP_KEY_COLUMNS: u64 = 11
+
+fn draw_header(mut v: tui.View<Msg>, s: AppState, cols: u64, frame: u64) {
+    let theme = s.theme
+    if s.zoom is .Some(id) {
+        v.col(tui.Box { width: .Fill, height: .fixed(HEADER_ROWS.to_u16()) }) { mut v =>
+            for (left, right) in agent_heading(s, id, cols, frame) {
+                v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                    draw_pieces(mut v, theme, left)
+                    v.spacer(.Fill, .fixed(1))
+                    draw_pieces(mut v, theme, right)
+                }
+            }
+        }
+        return
+    }
+    v.row(tui.Box { width: .Fill, height: .fixed(HEADER_ROWS.to_u16()), padding: .y(1) }) { mut v =>
+        draw_pieces(mut v, theme, [
+            Piece { text: "GAMBIT | v${gambit.launch.VERSION} | ", ink: .Logo, bold: true },
+            Piece { text: s.clock.clone(), ink: .Status, bold: true, dim: true },
+        ])
+        v.spacer(.Fill, .fixed(1))
+        draw_pieces(mut v, theme, [Piece { text: s.place.clone(), ink: .Status, dim: true }])
+    }
+}
+
+/// The lines of the welcome text and how wide the block is.
+fn welcome_lines(has_model: bool) -> (Vec<Vec<Piece>>, u64) {
+    let out: Vec<Vec<Piece>> = []
+    for line in LOGO {
+        out.push([Piece { text: line.clone(), ink: .Logo }])
+    }
+    out.push([])
+    out.push([Piece { text: "What are we working on?", ink: .Body }])
+    out.push([])
+    let width: u64 = 0
+    for (_, tip) in TIPS {
+        width = std.num.max(width, TIP_KEY_COLUMNS + tip.len())
+    }
+    for (key, tip) in TIPS {
+        let gap = blanks(TIP_KEY_COLUMNS - gambit.markdown.width_of(key))
+        let rest = blanks(width - TIP_KEY_COLUMNS - tip.len())
+        out.push([Piece { text: "${key}${gap}", ink: .Heading, bold: true }, Piece { text: "${tip}${rest}", ink: .Muted }])
+    }
+    if !has_model {
+        out.push([])
+        out.push([Piece { text: "No model yet. ", ink: .Warning }, Piece { text: "/connect adds a provider, /model picks a model.", ink: .Muted }])
+    }
+    (out, width)
+}
+
+/// Colours from the background to the brightest dots.
+fn scene_colors(theme: u64) -> Vec<tui.Color> {
+    let stops: [Ink; 4] = [.Background, .Muted, .Body, .Logo]
+    let out: Vec<tui.Color> = []
+    for level in 1..=LEVELS {
+        let at = level.to_f32() / LEVELS.to_f32() * 3.0
+        let i = std.num.min(at.to_u64(), 2)
+        out.push(tui.Color.hex(blend(hex_of(theme, stops[i]), hex_of(theme, stops[i + 1]), at - i.to_f32())))
+    }
+    out
+}
+
+/// Adds the cells `from..to` of a row of the scene, runs of one brightness together.
+fn scene_spans(mut v: tui.View<Msg>, scene: Scene, colors: Vec<tui.Color>, row: u64, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let level = scene.cells[row * scene.columns + at].level
+        let text: str = ""
+        while at < to && scene.cells[row * scene.columns + at].level == level {
+            std.text.push_char(mut text, std.text.Char(scene.cells[row * scene.columns + at].char))
+            at += 1
+        }
+        v.span(text, tui.Style { foreground: if level == 0 { tui.Color {} } else { colors[level.to_u64() - 1] } })
+    }
+}
+
+fn draw_welcome(mut s: AppState, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let (lines, width) = welcome_lines(!s.model.is_empty())
+    let text = Area {
+        x: if cols > width { (cols - width) / 2 } else { 0 },
+        y: if rows > lines.len() { (rows - lines.len()) / 2 } else { 0 },
+        width: std.num.min(width, cols),
+        height: std.num.min(lines.len(), rows),
+    }
+    let ready = if s.scene is .Some(scene) { scene.columns == cols && scene.rows == rows } else { false }
+    if !ready {
+        s.scene = .Some(Scene.new(cols, rows, s.piece))
+    }
+    let colors = scene_colors(s.theme)
+    let theme = s.theme
+    let .Some(scene) = std.mem.take(mut s.scene) else { return }
+    scene.paint(s.scene_seconds, text)
+    for row in 0..rows {
+        v.row(tui.Box { width: .Fill, height: .fixed(1), clip: true }) { mut v =>
+            v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+                if row < text.y || row >= text.y + text.height {
+                    scene_spans(mut v, scene, colors, row, 0, cols)
+                } else {
+                    let line = lines[row - text.y].clone()
+                    let used = std.num.min(gambit.markdown.width_of(Row { pieces: line.clone() }.text()), text.width)
+                    let left = (text.width - used) / 2
+                    scene_spans(mut v, scene, colors, row, 0, text.x)
+                    v.span(blanks(left), tui.Style {})
+                    for piece in fit(line, text.width) {
+                        v.span(piece.text, style_of(theme, piece))
+                    }
+                    v.span(blanks(text.width - used - left), tui.Style {})
+                    scene_spans(mut v, scene, colors, row, text.x + text.width, cols)
+                }
+            }
+        }
+    }
+    s.scene = .Some(scene)
+}
+
+/// Heading of a menu inside the composer.
+fn menu_title(typed: str, counted: str) -> Row {
+    Row { ground: .Some(.Panel), pieces: [
+        Piece { text: " ${typed}", ink: .Accent, dim: true }, Piece { text: " — ${counted}", ink: .Status, dim: true },
+    ] }
+}
+
+/// How many entries of the menu above the composer are scrolled out of view.
+fn first_suggestion(s: AppState) -> u64 {
+    let count = if s.mention_items.is_empty() { menu_items(s.input.text(), s.commands).len() } else { s.mention_items.len() }
+    if count == 0 {
+        return 0
+    }
+    let selected = s.menu_index % count
+    if selected >= MENU_ROWS { selected + 1 - MENU_ROWS } else { 0 }
+}
+
+/// What the agent `item` of the menu is for, or nothing for a file.
+fn agent_about(s: AppState, item: str) -> str {
+    let name = if item.starts_with("agent-") { item[6..].clone() } else { item.clone() }
+    match s.agents.find_index({ agent => agent.0 == name }) {
+        .Some(at) => if item != name || !s.files.contains(name) { s.agents[at].1.clone() } else { "" },
+        .None => "",
+    }
+}
+
+/// Suggested files, scrolled so that the selected one is in view.
+fn mention_rows(s: AppState, query: str) -> Vec<Row> {
+    let count = s.mention_items.len()
+    let selected = s.menu_index % count
+    let position = if count > MENU_ROWS { " · ${selected + 1}/${count}" } else { "" }
+    let out: Vec<Row> = [menu_title("@${query}", "${count} ${if s.mention_items.any({ item => !agent_about(s, item).is_empty() }) { if count == 1 { "match" } else { "matches" } } else if count == 1 { "file" } else { "files" }}${position}")]
+    let from = first_suggestion(s)
+    for i in from..std.num.min(count, from + MENU_ROWS) {
+        out.push(if i == selected {
+            let about = agent_about(s, s.mention_items[i])
+            Row { ground: .Some(.Accent), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Background, bold: true }, Piece { text: if about.is_empty() { "" } else { "  agent · ${about}" }, ink: .Background }] }
+        } else {
+            Row { ground: .Some(.Panel), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Body }] }
+        })
+    }
+    out
+}
+
+/// Rows of the menu inside the composer: suggested files or commands.
+fn menu_rows(s: AppState) -> Vec<Row> {
+    if s.mention is .Some(typing) && !s.mention_items.is_empty() && s.picker.is_none() {
+        return mention_rows(s, typing.query)
+    }
+    let typed = s.input.text().clone()
+    if !menu_open(typed) || s.picker.is_some() {
+        return []
+    }
+    let items = menu_items(typed, s.commands)
+    if items.is_empty() {
+        return []
+    }
+    let selected = s.menu_index % items.len()
+    let position = if items.len() > MENU_ROWS { " · ${selected + 1}/${items.len()}" } else { "" }
+    let count = if items.len() == 1 { "1 command" } else { "${items.len()} commands${position}" }
+    let out: Vec<Row> = [menu_title(typed, count)]
+    let from = first_suggestion(s)
+    for i in from..std.num.min(items.len(), from + MENU_ROWS) {
+        out.push(if i == selected {
+            Row { ground: .Some(.Accent), pieces: [
+                Piece { text: " ${items[i].name}", ink: .Background, bold: true },
+                Piece { text: "  command · ${items[i].description}", ink: .Background },
+            ] }
+        } else {
+            Row { ground: .Some(.Panel), pieces: [Piece { text: " ${items[i].name}", ink: .Body }] }
+        })
+    }
+    out
+}
+
+/// Messages the running turn has not read yet, and the todos when no sidebar shows them.
+fn strip_rows(s: AppState, with_sidebar: bool, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if s.zoom.is_some() {
+        return out
+    }
+    if !with_sidebar && !s.goal.is_empty() {
+        out.push(Row { pieces: fit([Piece { text: "  Goal ", ink: .Accent }, Piece { text: s.goal.clone(), ink: .Muted }], cols) })
+    }
+    if !with_sidebar && !s.todos.is_empty() {
+        out.push(Row { pieces: fit([Piece { text: "  Todos ", ink: .Accent }, Piece { text: summarize_todos(s.todos), ink: .Muted }], cols) })
+    }
+    if composer_note(s) is .Some(note) {
+        out.push(Row { pieces: fit(note.pieces, cols) })
+    }
+    for i in s.waiting.len() - std.num.min(s.waiting.len(), 3)..s.waiting.len() {
+        out.push(Row { pieces: fit([Piece { text: "  Next step · ", ink: .Accent }, Piece { text: gambit.files.one_line(s.waiting[i]), ink: .User }, Piece { text: if i + 1 == s.waiting.len() { "  ↑ edit" } else { "" }, ink: .Muted }], cols) })
+    }
+    out
+}
+
+fn draw_composer(mut s: AppState, mut v: tui.View<Msg>, menu: Vec<Row>, lines: u64) {
+    let theme = s.theme
+    let offer = open_offer(s)
+    let hint = if s.zoom.is_some() { "Message this agent" } else if s.busy { "Add something for the next step" } else if !offer.is_empty() { offer.clone() } else { "Ask anything or @ tag files" }
+    let ground = color(theme, .Background)
+    v.col(tui.Box { width: .Fill, height: .Hug, border: .Rounded, border_color: color(theme, .Border), background: ground }) { mut v =>
+        for i in 0..menu.len() {
+            draw_row(mut v, theme, menu[i])
+            if i > 0 {
+                v.on_click(Msg.Click { hit: .Menu(first_suggestion(s) + i - 1) })
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(lines.to_u16()), padding: .x(1) }) { mut v =>
+            draw_pieces(mut v, theme, [Piece { text: "› ", ink: .Accent, bold: true }])
+            tui.text_input_themed(mut v, "prompt", mut s.input, hint, tui.TextInputOptions {
+                width: .Fill,
+                height: .fixed(lines.to_u16()),
+                foreground: color(theme, .User),
+                background: ground,
+                placeholder_color: color(theme, .Status),
+            })
+        }
+        if !offer.is_empty() {
+            draw_row(mut v, theme, Row { pieces: [Piece { text: "  Tab or → to accept suggestion", ink: .Status, dim: true }] })
+        }
+    }
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { std.text.show(n) } }
+
+/// A time of day as `09:05 AM`.
+pub fn clock_text(hour: u64, minute: u64) -> str {
+    let shown = if hour % 12 == 0 { 12 } else { hour % 12 }
+    "${two_digits(shown)}:${two_digits(minute)} ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+pub fn duration_text(ns: u64) -> str {
+    let seconds = ns / 1_000_000_000
+    let hours = if seconds >= 3600 { "${seconds / 3600}h " } else { "" }
+    let minutes = if seconds >= 60 { "${seconds / 60 % 60}m " } else { "" }
+    "${hours}${minutes}${seconds % 60}s"
+}
+
+/// `deepseek/deepseek-chat` is `deepseek-chat`.
+pub fn short_name(model: str) -> str {
+    if model.is_empty() {
+        return "no model"
+    }
+    let parts = model.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// `deepseek/deepseek-chat` at high effort is `deepseek-chat.high`.
+fn short_model(s: AppState) -> str {
+    let effort = if s.effort is .Some(effort) { ".${effort}" } else { "" }
+    "${short_name(s.model)}${effort}"
+}
+
+/// Tokens the model takes in, or 0 while that is not known.
+pub fn window_size(s: AppState) -> u64 {
+    for model in s.models {
+        if model.id == s.model {
+            return model.context_length
+        }
+    }
+    0
+}
+
+/// The two sides of the status line.
+fn status_pieces(s: AppState, frame: u64) -> (Vec<Piece>, Vec<Piece>) {
+    let (mode, ink): (str, Ink) = match s.mode {
+        .AutoAccept => ("Auto", .Success),
+        .Plan => ("Plan", .Info),
+        .Normal => ("Normal", .Warning),
+        .AcceptEdits => ("Accept edits", .Status),
+    }
+    let dot = Piece { text: " · ", ink: .Status, dim: true }
+    let left: Vec<Piece> = [Piece { text: mode, ink }]
+    if !s.runs_as.is_empty() {
+        left.push(dot.clone())
+        left.push(Piece { text: s.runs_as.clone(), ink: .Accent })
+    }
+    left.push(dot.clone())
+    left.push(Piece { text: if s.branch.is_empty() { "?" } else { s.branch.clone() }, ink: .Status, dim: true })
+    if !s.session.is_empty() {
+        left.push(dot.clone())
+        left.push(Piece { text: s.session[0..s.session.floor_char_boundary(6)].clone(), ink: .Status, dim: true })
+    }
+    left.push(dot.clone())
+    left.push(if s.busy {
+        let doing = if s.stopping { "stopping" } else if s.compacting { "compacting" } else { duration_text(s.now - std.num.min(s.busy_since, s.now)) }
+        Piece { text: "${tui.kit.spinner_glyph(frame)} ${doing}", ink: .Accent, bold: true }
+    } else {
+        Piece { text: "idle", ink: .Status, dim: true }
+    })
+    if s.copied_at is .Some(at) && s.now < at + COPIED_NS {
+        left.push(dot.clone())
+        left.push(Piece { text: "copied", ink: .Success })
+    }
+    if s.show_thinking {
+        left.push(dot)
+        left.push(Piece { text: "traces on", ink: .Reasoning })
+    }
+    let right: Vec<Piece> = [Piece { text: short_model(s), ink: .Accent, dim: true }]
+    let window = window_size(s)
+    if window > 0 {
+        let full = s.context * 100 / window
+        let ink: Ink = if full > 85 { .Error } else if full > 60 { .Warning } else { .Status }
+        right.push(Piece { text: " ${gambit.usage.count_text(s.context)}/${gambit.usage.count_text(window)}", ink, dim: true })
+    }
+    let cost = s.cost + agents_cost(s)
+    if cost > 0.0 {
+        right.push(Piece { text: "  ${gambit.usage.money(cost)}", ink: .Status })
+    }
+    let running = running_tasks(s)
+    if !running.is_empty() {
+        let queued = running.filter({ task => task.status == gambit.agent.TaskStatus.Waiting }).len()
+        right.push(Piece { text: "  ${running.len() - queued} running${if queued > 0 { " · ${queued} queued" } else { "" }} (Ctrl+B)", ink: .Status, dim: true })
+    }
+    (left, right)
+}
+
+/// The rows of the scrollbar that are filled. None while everything is in view.
+fn bar_cells(s: AppState) -> (u64, u64) {
+    if s.total_lines <= s.viewport || s.viewport == 0 {
+        return (0, 0)
+    }
+    let size = std.num.max(s.viewport * s.viewport / s.total_lines, 1)
+    let from = s.scroll.to_u64() * (s.viewport - size) / last_scroll(s)
+    (from, from + size)
+}
+
+/// Draws the whole screen from `s`.
+pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
+    let themed = widget_theme(v.theme(), s.theme)
+    v.with_theme(themed) { mut v => draw_screen(mut s, mut v) }
+}
+
+fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
+    let theme = s.theme
+    let height = v.height().to_u64()
+    let width = v.width().to_u64()
+    let cols = if width > 2 { width - 2 } else { 1 }
+    let passed = v.now() - std.num.min(s.now, v.now())
+    // After a pause the piece goes on from where it was.
+    if s.focused && s.now > 0 {
+        s.scene_seconds += std.num.min(passed, 250_000_000).to_f32() / 1_000_000_000.0
+    }
+    s.now = v.now()
+    let frame = s.now / 100_000_000
+
+    if s.viewer.is_some() {
+        draw_viewer(mut s, mut v, width, height)
+        draw_dialogs(mut s, mut v, width, height)
+        return
+    }
+    refresh_mention(mut s)
+    let menu = menu_rows(s)
+    let lines = std.num.min(s.input.line_count(), COMPOSER_ROWS)
+    let leaving = exit_pending(s)
+    let welcome = s.blocks.is_empty() && s.zoom.is_none()
+    let with_sidebar = has_sidebar(s, width)
+    let strip = strip_rows(s, with_sidebar, cols)
+    let behind = !s.follow && !welcome
+    let fixed = HEADER_ROWS + FOOTER_ROWS + 2 + lines + menu.len() + strip.len() + (if open_offer(s).is_empty() { 0 } else { 1 }) + (if leaving { 1 } else { 0 }) + (if behind { 1 } else { 0 })
+    let body = if height > fixed { height - fixed } else { 1 }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), background: color(theme, .Background) }) { mut v =>
+        draw_header(mut v, s, cols, frame)
+        let main_cols = if with_sidebar { cols - SIDEBAR_COLUMNS } else { cols }
+        v.row(tui.Box { width: .Fill, height: .fixed(body.to_u16()), clip: true }) { mut v =>
+        v.col(tui.Box { width: .Fill, height: .fixed(body.to_u16()), clip: true }) { mut v =>
+            if welcome {
+                draw_welcome(mut s, mut v, main_cols, body)
+            } else {
+                s.body_top = HEADER_ROWS
+                let rows = visible_rows(mut s, if main_cols > 1 { main_cols - 1 } else { 1 }, body, frame)
+                let (from, to) = bar_cells(s)
+                for i in 0..rows.len() {
+                    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                        draw_row(mut v, theme, rows[i])
+                        draw_pieces(mut v, theme, [Piece { text: if i >= from && i < to { "┃" } else { " " }, ink: .Status }])
+                    }
+                }
+            }
+        }
+        if with_sidebar {
+            draw_sidebar(mut v, s, body)
+        }
+        }
+        if behind {
+            v.row(tui.Box { width: .Fill, height: .fixed(1), justify: .Center }) { mut v =>
+                draw_pieces(mut v, theme, [Piece { text: " ↓ To the latest · Ctrl+End ", ink: .Accent, ground: .Some(.SelectedGround) }])
+            }
+        }
+        if leaving {
+            draw_row(mut v, theme, Row { pieces: [Piece { text: "  Press again to exit.", ink: .Error, bold: true }] })
+        }
+        for row in strip {
+            draw_row(mut v, theme, row)
+        }
+        draw_composer(mut s, mut v, menu, lines)
+        let (left, right) = status_pieces(s, frame)
+        v.row(tui.Box { width: .Fill, height: .fixed(FOOTER_ROWS.to_u16()), padding: tui.Insets { top: 1, right: 1, left: 1 } }) { mut v =>
+            draw_pieces(mut v, theme, left)
+            v.spacer(.Fill, .fixed(1))
+            draw_pieces(mut v, theme, right)
+        }
+        if s.drawer is .Some(drawer) {
+            draw_drawer(s, drawer, mut v, width, height, frame)
+        }
+        if s.picker is .Some(kind) {
+            draw_picker(mut s, mut v, kind, width, height)
+        }
+        draw_connect(mut s, mut v, width, height)
+        draw_peek(mut s, mut v, width, height)
+        draw_dialogs(mut s, mut v, width, height)
+    }
+}
+
+/// What waits for an answer of the user, over everything else.
+fn draw_dialogs(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
+    if s.question is .Some(question) {
+        draw_question(s.theme, question, mut v, width, height)
+    }
+    draw_plan(mut s, mut v, width, height)
+    draw_form(mut s, mut v, width, height)
+}

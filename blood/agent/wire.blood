@@ -1,0 +1,77 @@
+/// Requests to models. The dispatcher makes them, because connections that stay open for the next
+/// request belong to the whole program: a new one costs several trips to the provider, and that for
+/// every step of every agent. Whoever asked reads the answer here while it comes.
+namespace gambit.agent
+
+/// Look again after this long, in case a call of the bell was missed.
+const LISTEN_NS: u64 = 100_000_000
+
+/// A request on its way.
+struct Wire {
+    number: u64,
+    access: gambit.providers.Access,
+    /// Taken by whoever sends it, and given back afterwards.
+    request: Option<gambit.providers.ChatRequest>,
+    /// What has come and nobody has read yet.
+    events: Vec<gambit.providers.Event> = [],
+    stop: bool = false,
+    result: Option<Result<gambit.providers.Turn, gambit.providers.ChatError>> = .None,
+}
+
+fn wire_at(state: BoardState, number: u64) -> Option<u64> { state.wires.find_index({ one => one.number == number }) }
+
+/// Sends the request `number`, in a task of the dispatcher. False when there is none.
+fn Board.send_request(board: Board, number: u64) -> bool needs { http.Client, std.sys.Clock } {
+    let taken: Option<(gambit.providers.Access, Option<gambit.providers.ChatRequest>)> = board.state.with { mut state =>
+        let at = wire_at(state, number) ?? return .None
+        .Some((state.wires[at].access.clone(), std.mem.take(mut state.wires[at].request)))
+    }
+    let .Some((access, asked)) = taken else { return false }
+    let .Some(request) = asked else { return true }
+    let result = try gambit.providers.stream_chat(access, request, { event =>
+        let going = board.state.with { mut state =>
+            let at = wire_at(state, number) ?? return false
+            state.wires[at].events.push(event.clone())
+            !state.wires[at].stop
+        }
+        board.changed.ring_one(number)
+        going
+    }, { => board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].stop } else { true } } })
+    board.state.with { mut state =>
+        if wire_at(state, number) is .Some(at) {
+            state.wires[at].result = .Some(result.clone())
+        }
+    }
+    board.changed.ring_one(number)
+    true
+}
+
+/// Asks a model and waits for the end of its answer. `heard` gets what comes meanwhile.
+fn Board.ask_model(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, heard: |gambit.providers.Event| -> (), stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+    let number = board.state.with { mut state =>
+        let number = state.next
+        state.next += 1
+        state.wires.push(Wire { number, access: access.clone(), request: .Some(request.clone()) })
+        number
+    }
+    if board.queue.try_send(number).is_err() {
+        board.state.with { mut state => state.wires.retain { one => one.number != number } }
+        fail gambit.providers.ChatError.Http { detail: "Gambit is being closed" }
+    }
+    loop {
+        let is_stopped = stopped()
+        let (events, result): (Vec<gambit.providers.Event>, Option<Result<gambit.providers.Turn, gambit.providers.ChatError>>) = board.state.with { mut state =>
+            let at = wire_at(state, number) ?? return (Vec.new(), .None)
+            state.wires[at].stop = is_stopped
+            (std.mem.take(mut state.wires[at].events), std.mem.take(mut state.wires[at].result))
+        }
+        for event in events {
+            heard(event)
+        }
+        if result is .Some(done) {
+            board.state.with { mut state => state.wires.retain { one => one.number != number } }
+            return done.clone()?
+        }
+        board.changed.wait_one(number, LISTEN_NS)
+    }
+}

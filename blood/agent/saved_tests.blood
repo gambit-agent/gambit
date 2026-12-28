@@ -1,0 +1,70 @@
+namespace gambit.agent
+
+priv fn kept_task(id: str, created: i64) -> Task {
+    Task { id: id.clone(), kind: .Agent, title: "job ${id}", status: .Waiting, background: true, session: "s1", role: "worker", created }
+}
+
+priv fn kept_config(root: str) -> AgentConfig {
+    AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", keys: gambit.accounts.Keys { variables: [("ZAI_API_KEY", "secret-key")] }, session: "s1", data_dir: root.clone(), tools: .Some(["read"]), agent_prompt: "guide" }
+}
+
+priv fn kept_work(root: str) -> Work {
+    let config = AgentConfig { me: "a", depth: 1, model: "small", bounds: [[gambit.tools.Active { source: "x", allowed: ["Read"] }]], ..kept_config(root) }
+    Work.Agent(AgentWork { role: gambit.roles.built_in()[3].clone(), prompt: "do it", first: "do it", isolated: false, config })
+}
+
+test "agents and commands are there again after a restart" {
+    provide { std.sys.Host, Archive.Nothing } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-saved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ran = with_board({ board =>
+            for id in ["a", "b", "c"] {
+                board.add(kept_task(id, 0), kept_work(root))
+            }
+            let command = gambit.tools.Command { text: "sleep 9", folder: root.clone(), timeout_ms: .None }
+            board.add(Task { kind: .Command, ..kept_task("d", 0) }, Work.Command { workspace: gambit.tools.Workspace { root: root.clone() }, command, data_dir: root.clone() })
+            for number in 1..=4u64 {
+                board.note_created(number, 10 - number.to_i64())
+                board.save(number)
+                let _ = board.begin(number, 5)
+            }
+            board.finish(1, .Completed, "found it", "", 2_000_000_005)
+            board.save(1)
+            // What Gambit's end cuts off is not finished.
+            board.close()
+            board.stop("b")
+            board.finish(2, .Cancelled, "", "", 9)
+            board.save(2)
+        })
+        assert ran
+        let text = gambit.files.read(gambit.paths.join(task_folder(root, "s1", "a"), "task.json")) ?? ""
+        assert text.contains("\"found it\"") && !text.contains("secret-key")
+        gambit.files.save(gambit.paths.join(task_folder(root, "s1", "broken"), "task.json"), "{")?
+        assert cut_off_in(root, "s1").len() == 3 && saved_tasks(root, "s2").is_empty()
+
+        let again = with_board({ board =>
+            // Another window still works on this one.
+            let held = std.sys.Fs.try_lock_path(lock_path(task_folder(root, "s1", "c"))) catch { _ => { assert false; return } }
+            let saved = saved_tasks(root, "s1")
+            board.restore(kept_config(root), saved)
+            board.restore(kept_config(root), saved)
+            if move held is .Some(lock) {
+                std.sys.Fs.Lock.release(move lock)
+            }
+            assert board.tasks("s1").map({ task => task.id.clone() }) == ["d", "b", "a"]
+            assert board.output("a") == "found it" && seen(board, "a").status == TaskStatus.Completed
+            assert seen(board, "a").finished - seen(board, "a").started == 2_000_000_000
+            assert seen(board, "b").status == TaskStatus.Cancelled && seen(board, "b").progress == "Stopped when Gambit was closed"
+            assert board.take_cut_off("s1") == ["- \"job d\" (command task d)", "- \"job b\" (agent task b)"]
+            assert board.take_cut_off("s1").is_empty()
+            // It goes on as what it was, with today's key.
+            assert board.write_to("b", "go on")
+            let .Some((_, .Agent(work))) = board.work_of(2) else { assert false; return }
+            assert work.asleep && work.first == "do it" && work.prompt.ends_with("go on") && work.config.keys.variables[0].1 == "secret-key"
+            assert work.config.model == "small" && work.config.bounds.len() == 1 && work.config.me == "b" && work.config.agent_prompt == "guide"
+        })
+        assert again
+        assert cut_off_in(root, "s1").len() == 1
+    }
+}

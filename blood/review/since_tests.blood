@@ -1,0 +1,48 @@
+namespace gambit.review
+
+/// Git can take longer than usual while all tests run.
+const PATIENT_NS: u64 = 20_000_000_000
+
+test "paths with spaces and renames are read" {
+    let zeros = "N... 100644 100644 100644 aaa bbb"
+    let printed = std.text.join(["# branch.oid abc", "# branch.head main", "1 .M ${zeros} my file.txt", "2 R. ${zeros} R100 new name.txt", "? old name.txt", "1 .D ${zeros} gone", "? extra", ""], "\0")
+    let now = read_standing(printed)
+    assert now.commit == "abc" && now.branch == "main"
+    assert now.files.map({ file => "${file.state} ${file.path}" }) == ["modified my file.txt", "modified new name.txt", "deleted gone", "new extra"]
+}
+
+test "what changed between two turns is told, and nothing else" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-since")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        assert look_at(root, "", PATIENT_NS).is_none()
+        let (a, b) = (gambit.paths.join(root, "a.txt"), gambit.paths.join(root, "b.txt"))
+        gambit.files.save(a, "a")?
+        gambit.files.save(b, "b")?
+        git(root, ["init", "-q", "-b", "main"])?
+        let empty = look_at(root, "", PATIENT_NS) ?? Standing {}
+        git(root, ["add", "."])?
+        git(root, ["commit", "-qm", "first"])?
+        let first = changes_within(root, empty, PATIENT_NS)
+        assert first.len() == 2 && first[0].starts_with("- Latest commit: none -> ") && first[1].ends_with(" first")
+
+        gambit.files.save(a, "edited by the agent")?
+        let left = look_at(root, "", PATIENT_NS) ?? Standing {}
+        assert changes_within(root, left, PATIENT_NS).is_empty()
+        // It was modified already, so only the file itself shows the second change.
+        gambit.files.save(a, "edited again by the user")?
+        assert changes_within(root, left, PATIENT_NS) == ["- modified: a.txt"]
+        gambit.files.save(gambit.paths.join(root, "new file.txt"), "")?
+        std.sys.Fs.remove(b)?
+        let later = look_at(root, left.top, PATIENT_NS) ?? Standing {}
+        assert changes_within(root, left, PATIENT_NS) == ["- modified: a.txt", "- deleted: b.txt", "- new: new file.txt"]
+        git(root, ["checkout", "--", "b.txt"])?
+        assert changes_within(root, later, PATIENT_NS) == ["- back to the committed version: b.txt"]
+
+        git(root, ["checkout", "-qb", "topic"])?
+        git(root, ["commit", "-qam", "user commit"])?
+        let committed = changes_within(root, later, PATIENT_NS)
+        assert committed.len() == 3 && committed[0] == "- Branch: main -> topic" && committed[1].starts_with("- Latest commit: ") && committed[2].ends_with(" user commit")
+    }
+}

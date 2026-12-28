@@ -1,0 +1,122 @@
+/// The front end nobody sits in front of.
+namespace gambit.cli
+
+fn print_line<T: std.Json>(event: T) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${std.json.encode(event)}\n") ?? ()
+}
+
+/// How a run is shown, and what it may do.
+pub struct RunSettings {
+    pub format: Format,
+    pub verbose: bool,
+    pub partial: bool,
+    pub mode: gambit.permissions.Mode,
+    pub allowed: Vec<str>,
+    pub workspace: gambit.tools.Workspace,
+}
+
+/// Decides for a user who is not there: what would be asked is denied.
+fn judge_call(
+    settings: RunSettings,
+    judge: gambit.permissions.Judge,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+    advice: gambit.permissions.Advice,
+) -> gambit.agent.Verdict needs { std.sys.Fs } {
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    facts.plan_only = gambit.tools.changes_plan(settings.workspace, facts)
+    if !settings.allowed.is_empty() && !judge.is_listed(settings.allowed, facts) {
+        return .Deny("${facts.tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(settings.allowed, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining.")
+    }
+    if judge.outside_bounds(limits, facts) is .Some(reason) {
+        return .Deny(reason.clone())
+    }
+    match gambit.permissions.decide(settings.mode, gambit.permissions.heed(judge.ruling(facts), advice), facts) {
+        .Allow => .Allow,
+        .Deny(reason) => .Deny(reason.clone()),
+        .Ask { .. } => .Deny("Permission denied for ${facts.tool}: it needs the user's approval, and nobody can answer in this run."),
+    }
+}
+
+fn nobody() -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
+
+/// Answers the agents of the run until the channel is closed.
+fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board) needs { std.sys.Fs } {
+    loop {
+        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        board.answer(ask.ticket, if ask.is_question {
+            gambit.agent.Response.Consulted { result: nobody() }
+        } else {
+            gambit.agent.Response.Judged { verdict: judge_call(settings, judge, ask.call, ask.limits, ask.advice) }
+        })
+    }
+}
+
+/// Prints the turn, saves it, and answers for a user who is not there: what would be asked is
+/// denied.
+pub layer Headless(
+    settings: view RunSettings,
+    judge: view gambit.permissions.Judge,
+    session: view gambit.session.Session,
+): gambit.agent.Frontend needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn show(event: gambit.agent.Event) {
+        if event is .Warning(text) {
+            std.sys.Stdio.eprintln("Warning: ${text}")
+        }
+        session.add_event(event) catch {
+            error => std.sys.Stdio.eprintln("Warning: ${error.message}")
+        }
+        match settings.format {
+            .Text => show_text(settings.verbose, event),
+            .Stream => show_stream(settings, session.id, event),
+            .Json => (),
+        }
+    }
+
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
+        judge_call(settings, judge, call, limits, advice)
+    }
+
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { nobody() }
+
+    fn read_guard() -> gambit.permissions.ReadGuard { judge.read_guard() }
+
+    fn stopped() -> bool { false }
+}
+
+fn show_text(verbose: bool, event: gambit.agent.Event) needs { std.sys.Stdio } {
+    match event {
+        .Text(text) => std.sys.Stdio.write_out(text) ?? (),
+        .Reasoning(text) => if verbose { std.sys.Stdio.eprintln("thinking: ${text}") },
+        .ToolStart { call, preamble } => {
+            let reason = if preamble is .Some(text) { " ${text}" } else { "" }
+            std.sys.Stdio.eprintln("\n[${call.function.name}:started]${reason}")
+        }
+        .Compacted { saving, .. } => std.sys.Stdio.eprintln("\n${saving.text()}"),
+        _ => (),
+    }
+}
+
+fn show_stream(settings: RunSettings, session_id: str, event: gambit.agent.Event) needs { std.sys.Stdio } {
+    if !settings.verbose {
+        return
+    }
+    match event {
+        .Text(text) => if settings.partial {
+            print_line(DeltaEvent { session_id: session_id.clone(), message_id: session_id.clone(), event: DeltaBody { delta: TextDelta { text: text.clone() } } })
+        },
+        .ToolStart { call, .. } => print_line(ToolUseEvent {
+            session_id: session_id.clone(),
+            id: call.id.clone(),
+            name: call.function.name.clone(),
+            input: std.json.Value.parse(call.function.arguments) ?? std.json.object().finish(),
+        }),
+        .ToolEnd { call, output, status, .. } => print_line(ToolResultEvent {
+            session_id: session_id.clone(),
+            tool_use_id: call.id.clone(),
+            is_error: status != gambit.agent.ToolStatus.Completed,
+            content: output.clone(),
+        }),
+        _ => (),
+    }
+}

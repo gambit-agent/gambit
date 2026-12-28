@@ -1,0 +1,192 @@
+namespace gambit.tui
+
+priv fn fresh() -> AppState { new_state(Setup { model: "x/m", mode: .Normal, session: "s1", place: "~/x" }) }
+
+priv fn agent(id: str, title: str, status: gambit.agent.TaskStatus) -> gambit.agent.Task {
+    gambit.agent.Task { id: id.clone(), kind: .Agent, title: title.clone(), status, background: true, session: "s1", role: "explorer", model: "x/m", started: 1, progress: "Reading a.ts", usage: gambit.providers.Usage { prompt_tokens: 2_000, completion_tokens: 100, cost: 0.02 } }
+}
+
+priv fn call(name: str, arguments: str) -> gambit.providers.ToolCall {
+    gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } }
+}
+
+priv fn told(mut s: AppState, id: str, event: gambit.agent.Event) { apply_msg(mut s, .Agent { id: id.clone(), event: event.clone() }) }
+
+test "a message during a turn waits for the next step" {
+    let s = fresh()
+    let _ = enter(mut s, "go")
+    let _ = enter(mut s, "and be quick")
+    assert s.jobs == [Job.Run("go")] && s.letters == [("", "and be quick")] && s.waiting == ["and be quick"]
+    assert screen(mut s, 80, 36).contains("Next step · and be quick")
+    apply_msg(mut s, .Heard(gambit.agent.Letter.User { text: "and be quick" }))
+    let text = screen(mut s, 80, 36)
+    assert s.waiting.is_empty() && !text.contains("Next step") && text.contains("│  and be quick")
+}
+
+test "results start a turn by themselves, unless the user stopped the last one" {
+    let s = fresh()
+    let _ = enter(mut s, "go")
+    s.jobs = []
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: true })
+    s.has_mail = true
+    tend(mut s)
+    assert s.jobs.is_empty() && !s.busy
+    // What the user wrote meanwhile counts.
+    s.waiting = ["wait"]
+    tend(mut s)
+    assert s.jobs == [Job.Continue] && s.busy
+    s.jobs = []
+    s.waiting = []
+    apply_msg(mut s, .Heard(gambit.agent.Letter.Report { title: "Look around", text: "Background agent finished.\n\nfound it", ok: true }))
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+    s.has_mail = true
+    tend(mut s)
+    assert s.jobs == [Job.Continue]
+    assert screen(mut s, 80, 36).contains("✓ Look around finished") && !screen(mut s, 80, 36).contains("found it")
+}
+
+test "an agent has a conversation of its own" {
+    let s = fresh()
+    let _ = enter(mut s, "main question")
+    s.tasks = [agent("a1", "Look around", .Running)]
+    told(mut s, "a1", .Heard(gambit.agent.Letter.Starter { text: "look at a.ts" }))
+    told(mut s, "a1", .ToolStart { call: call("read", "{\"path\":\"a.ts\"}"), preamble: .None })
+    apply_msg(mut s, .TextDelta("main answer"))
+    let text = screen(mut s, 90, 36)
+    assert text.contains("main answer") && !text.contains("look at a.ts") && text.contains("1 running (Ctrl+B)")
+
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'b', mods: terminal.MOD_CTRL })
+    let drawer = screen(mut s, 140, 36)
+    assert drawer.contains("ACTIVITY") && drawer.contains("AGENT") && drawer.contains("Reading a.ts") && drawer.contains("LIVE") && drawer.contains("look at a.ts")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.drawer.is_none() && s.zoom == .Some("a1")
+    let own = screen(mut s, 90, 36)
+    assert own.contains("← Main / AGENT  Look around") && own.contains("RUNNING") && own.contains("look at a.ts") && own.contains("Message this agent") && !own.contains("main answer")
+    // Both go on while one is shown.
+    apply_msg(mut s, .TextDelta(" goes on"))
+    told(mut s, "a1", .ToolEnd { call: call("read", "{}"), preamble: .None, output: "x", status: .Completed })
+    let _ = enter(mut s, "look at b.ts too")
+    assert s.letters == [("a1", "look at b.ts too")] && screen(mut s, 90, 36).contains("look at b.ts too")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let back = screen(mut s, 90, 36)
+    assert s.zoom.is_none() && back.contains("main answer goes on") && !back.contains("b.ts too") && !s.stopping
+    show_agent(mut s, .Some("a1"))
+    assert screen(mut s, 90, 36).contains("look at b.ts too")
+}
+
+test "the drawer stops, filters and lists what agents started below them" {
+    let s = fresh()
+    let child = gambit.agent.Task { kind: .Command, title: "bun test", started_by: "a1", ..agent("c1", "", .Running) }
+    s.tasks = [agent("a1", "First", .Running), agent("a2", "Second", .Failed), child]
+    open_drawer(mut s)
+    assert drawer_tasks(s).map({ task => task.id.clone() }) == ["a1", "c1", "a2"]
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, 'x')
+    assert s.stops == ["c1"]
+    let _ = press(mut s, 'f')
+    assert drawer_tasks(s).len() == 2
+    let _ = press(mut s, 'f')
+    let _ = press(mut s, 'f')
+    assert drawer_tasks(s).map({ task => task.id.clone() }) == ["a2"]
+    let _ = press(mut s, 'x')
+    assert s.stops.len() == 1
+    let _ = screen(mut s, 60, 36)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.drawer.is_none()
+}
+
+test "the sidebar shows todos, changes, running work and cost" {
+    let s = fresh()
+    let _ = enter(mut s, "go")
+    let todos = "{\"todos\":[{\"content\":\"Write it\",\"status\":\"completed\"},{\"content\":\"Test it\",\"status\":\"in_progress\"}]}"
+    apply_msg(mut s, .ToolStart(Call { name: "updateTodos", arguments: todos }))
+    apply_msg(mut s, .ToolEnd { output: "1 of 2 done.", status: .Completed })
+    apply_msg(mut s, .ChangesCounted { session: s.session.clone(), changes: [Changed { path: "src/n.md", added: 3, removed: 0, is_new: true }] })
+    s.tasks = [agent("a1", "Look around", .Running)]
+    apply_msg(mut s, .Spent { usage: gambit.providers.Usage { prompt_tokens: 1_000, completion_tokens: 50, cost: 0.05 }, context: 1_050 })
+    let wide = screen(mut s, 130, 36)
+    assert wide.contains("Todos") && wide.contains("1/2") && wide.contains("▸ Test it") && wide.contains("✓ Write it")
+    assert wide.contains("Changes") && wide.contains("src/n.md") && wide.contains("+3")
+    assert wide.contains("Running") && wide.contains("Look around") && wide.contains("$0.07") && wide.contains("$0.02 by agents") && wide.contains("3.0k in")
+    // Without room, the todos take one line.
+    let narrow = screen(mut s, 90, 36)
+    assert narrow.contains("Todos 1/2 done · Test it") && !narrow.contains("by agents")
+    let _ = enter(mut s, "/sidebar")
+    assert !screen(mut s, 130, 36).contains("by agents") && s.jobs[s.jobs.len() - 1] == Job.SetSidebar(false)
+}
+
+test "a question says which agent asks, and stopping the turn leaves it open" {
+    let s = fresh()
+    let _ = enter(mut s, "go")
+    apply_msg(mut s, .Ask(Question { who: "Fix it", subject: "Execute shell command: make" }))
+    assert screen(mut s, 100, 36).contains("Permission Required · Fix it")
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL })
+    assert s.stopping && s.question.is_some()
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: true })
+    let _ = press(mut s, 'y')
+    assert s.question.is_none() && s.reply == .Some(Reply.Allow)
+}
+
+priv fn teammate(name: str) -> gambit.teams.Member { gambit.teams.Member { name: name.clone(), role: "worker", part: "x", agent: name.clone() } }
+
+test "the sidebar shows a team's tasks and who does them" {
+    let team = gambit.teams.Team.new("billing", "g", [teammate("api"), teammate("page")], [gambit.teams.NewTask { title: "schema" }, gambit.teams.NewTask { title: "form", assignee: "page" }])?
+    let _ = team.claim_next("api")
+    let s = new_state(Setup { model: "m", session: "s", place: "~/x" })
+    s.team = .Some(team)
+    s.tasks = [gambit.agent.Task { id: "api", kind: .Agent, title: "billing: api", status: .Running, background: true, session: "s", role: "worker", started: 1 }]
+    let text = std.text.join(sidebar_rows(s).map { row => row.text() }, "\n")
+    assert text.contains("Team billing") && text.contains("0/2") && text.contains("api: schema") && text.contains("page: form")
+    assert text.contains("Running") && !text.contains("billing: api")
+}
+
+test "a loop runs when nobody is at work, and the sidebar says when" {
+    let s = new_state(Setup { model: "m", session: "s", place: "~/x" })
+    s.tasks = [gambit.agent.Task { id: "l", kind: .Loop, title: "look at the build", status: .Waiting, background: true, session: "s", progress: "Every 10m, next at 18:05, ran 2 times" }]
+    let text = std.text.join(sidebar_rows(s).map { row => row.text() }, "\n")
+    assert text.contains("Loops") && text.contains("look at the build") && text.contains("18:05") && !text.contains("ran 2") && running_tasks(s).is_empty()
+    s.has_due = true
+    s.interrupted = true
+    tend(mut s)
+    assert s.jobs.is_empty()
+    s.interrupted = false
+    tend(mut s)
+    assert s.jobs == [Job.RunLoop] && s.busy
+    apply_msg(mut s, .LoopRun { label: "Loop · every 10m · run 3", prompt: "look at the build" })
+    let shown = std.text.join(visible_rows(mut s, 60, 20, 0).map { row => row.text() }, "\n")
+    assert shown.contains("│  Loop · every 10m · run 3\n│  look at the build")
+}
+
+test "what older agents did is let go of, and read again when someone looks" {
+    let s = state()
+    for i in 0..12 {
+        s.tasks.push(gambit.agent.Task { id: "a${i}", kind: .Agent, title: "x", status: if i == 0 { .Running } else { .Completed }, background: true, session: "s" })
+        change(mut s, "a${i}", { mut blocks => blocks.push(Block { kind: .Notice, text: "did ${i}" }) })
+    }
+    drop_old_views(mut s)
+    // The one that still works keeps its own, and so do the latest.
+    assert s.views.map({ view => if view.stored { "-" } else { "+" } }) == ["+", "-", "-", "-", "+", "+", "+", "+", "+", "+", "+", "+"]
+    change(mut s, "a1", { mut blocks => blocks.push(Block { kind: .Notice, text: "late" }) })
+    show_agent(mut s, .Some("a1"))
+    assert s.chores == [Chore.ReadAgent { session: s.session.clone(), id: "a1" }] && s.blocks.is_empty()
+    apply_msg(mut s, .AgentRead { id: "a1", blocks: [Block { kind: .Notice, text: "did 1" }] })
+    assert s.blocks.len() == 1 && s.blocks[0].text == "did 1"
+}
+
+test "the drawer finds tasks by their words" {
+    let s = fresh()
+    s.tasks = [agent("a1", "Fix the parser", .Running), agent("a2", "Write docs", .Failed)]
+    open_drawer(mut s)
+    let _ = press(mut s, '/')
+    type_text(mut s, "PARX")
+    assert drawer_tasks(s).is_empty() && screen(mut s, 130, 36).contains("No task matches")
+    let _ = press(mut s, terminal.KEY_BACKSPACE)
+    assert screen(mut s, 130, 36).contains("/ PAR▏  1 match")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    let _ = press(mut s, 'x')
+    assert s.stops == ["a1"]
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.drawer.is_some() && drawer_tasks(s).len() == 2
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.drawer.is_none()
+}

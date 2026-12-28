@@ -1,0 +1,54 @@
+/// What a turn costs: every request goes into the books, and none is made past the limit.
+namespace gambit.agent
+
+/// Asks the front end whether more may be spent, as a call to `consult`. No tool has this name.
+pub const LIMIT_QUESTION: str = "spendingLimit"
+
+/// Arguments of `LIMIT_QUESTION`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LimitArgs {
+    pub session: str,
+    pub spent: f64,
+    pub limit: f64,
+}
+
+fn book_of(cfg: AgentConfig) -> gambit.usage.Book { gambit.usage.Book { data_dir: cfg.data_dir.clone(), session: cfg.session.clone() } }
+
+/// Writes down what a request has cost and tells the front end. `context` is 0 when it says nothing
+/// about how full the window is.
+fn spend(cfg: AgentConfig, board: Option<Board>, purpose: gambit.usage.Purpose, model: str, usage: gambit.providers.Usage, context: u64) needs { Frontend, std.sys.Fs, std.sys.Clock } {
+    let (book, entry) = (book_of(cfg), gambit.usage.entry_of(purpose, cfg.me, model, usage))
+    let problem = if board is .Some(shared) { shared.tally.with { mut tally => tally.record(book, entry) } } else { book.record(entry) }
+    if !problem.is_empty() {
+        Frontend.show(Event.Warning { text: problem })
+    }
+    Frontend.show(Event.Spent { usage, context })
+}
+
+/// Why no more may be spent, or `.None`. At the limit of the conversation the user decides.
+fn out_of_money(cfg: AgentConfig, board: Option<Board>, spent: f64) -> Option<str> needs { Frontend, std.sys.Fs } {
+    if cfg.max_cost is .Some(most) {
+        // With a place for the books, what agents spend counts too.
+        let all = if cfg.data_dir.is_empty() {
+            spent
+        } else if board is .Some(shared) {
+            shared.tally.with({ mut tally => tally.spent(book_of(cfg)) }) - cfg.spent_before
+        } else {
+            gambit.usage.sum(book_of(cfg).entries()).cost - cfg.spent_before
+        }
+        if all >= most {
+            return .Some("spending limit of ${gambit.usage.money(most)} reached")
+        }
+    }
+    let limit = if board is .Some(shared) { shared.tally.with { mut tally => tally.reached(book_of(cfg)) } } else { book_of(cfg).reached() }
+    let .Some(reached) = limit else { return .None }
+    let question = gambit.providers.ToolCall {
+        id: "limit",
+        kind: "function",
+        function: gambit.providers.FunctionCall { name: LIMIT_QUESTION, arguments: std.json.encode(LimitArgs { session: cfg.session.clone(), spent: reached.spent, limit: reached.limit }) },
+    }
+    if Frontend.consult(question).ok {
+        return .None
+    }
+    .Some("Stopped at the spending limit: ${gambit.usage.money(reached.spent)} of ${gambit.usage.money(reached.limit)} spent. /cost limit <amount> raises it, /cost limit off removes it.")
+}

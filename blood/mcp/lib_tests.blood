@@ -1,0 +1,107 @@
+namespace gambit.mcp
+
+priv const FILE: str = "/g/mcp-servers.json"
+
+test "servers are read from the file, and changing one keeps what others wrote" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g")?
+        assert read_servers(FILE)?.is_empty()
+        std.sys.write_text(FILE, "{\"extra\":1,\"servers\":{\"a\":{\"name\":\"a\",\"type\":\"stdio\",\"command\":\"npx\",\"args\":[\"-y\",\"x\"],\"env\":{\"K\":\"v\"},\"mine\":true},\"b\":{\"type\":\"streamable-http\",\"url\":\"https://b/mcp\",\"enabled\":false,\"auth\":{\"bearerToken\":\"t\",\"apiKey\":\"k\",\"customHeaders\":{\"X-A\":\"1\"}}},\"c\":7}}")?
+        let servers = read_servers(FILE)?
+        assert servers.len() == 2 && servers[0].describe() == "stdio · npx -y x" && servers[0].is_enabled() && texts_in(servers[0].env) == [("K", "v")]
+        assert servers[1].name == "b" && !servers[1].is_enabled() && servers[1].describe() == "http · https://b/mcp" && servers[1].headers() == [("Authorization", "Bearer t"), ("X-API-Key", "k"), ("X-A", "1")]
+        write_server(FILE, "a", .None)?
+        let saved = std.json.Value.parse(std.sys.Fs.read_text(FILE)?)?
+        assert saved.get("extra")?.as_u64() == .Some(1) && saved.get("servers")?.len() == 2
+        std.sys.write_text(FILE, "{oops")?
+        assert (try write_server(FILE, "a", .None)).is_err() && std.sys.Fs.read_text(FILE)? == "{oops"
+    }
+}
+
+test "messages are read, and requests of servers get an answer" {
+    assert read_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"a\":[1]}}") == Heard.Answer { id: 4, reply: Result<str, McpError>.Ok("{\"a\":[1]}") }
+    assert read_message("{\"id\":4,\"error\":{\"code\":-5,\"message\":\"no\"}}") == Heard.Answer { id: 4, reply: Result<str, McpError>.Err(failed("no (-5)")) }
+    assert read_message("{\"method\":\"notifications/tools/list_changed\"}") == Heard.ToolsChanged && read_message("log line") == Heard.Nothing && read_message("{\"method\":\"notifications/message\"}") == Heard.Nothing
+    assert read_message("{\"id\":\"x\",\"method\":\"ping\"}") == Heard.Asked("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}")
+    assert read_message("{\"id\":2,\"method\":\"roots/list\"}") is .Asked(text) && text.contains("-32601")
+    let modern = request_line(7, "tools/list", dress(empty_object(), .Modern))
+    assert modern.starts_with("{\"jsonrpc\":\"2.0\"") && modern.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") && request_line(7, "tools/list", dress(empty_object(), .Legacy)).contains("\"params\":{}")
+}
+
+test "tools get names every provider takes" {
+    let (tools, next) = read_tools("my server", "{\"tools\":[{\"name\":\"do.it\",\"description\":\"Does\",\"inputSchema\":{\"$$schema\":\"x\",\"properties\":{\"a\":{}}}},{\"x\":1},{\"name\":\"bare\"}],\"nextCursor\":\"2\"}")
+    assert tools.len() == 2 && next == .Some("2") && tools[0].id() == "mcp__my_server__do_it"
+    assert tools[0].schema == "{\"properties\":{\"a\":{}},\"type\":\"object\"}" && tools[1].schema == "{\"type\":\"object\"}"
+    assert tools[0].def().function.description.starts_with("[MCP my server] Does") && tools[1].def().function.description.starts_with("Call the 'bare' tool")
+}
+
+test "results become text" {
+    assert read_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"QUJD\"},{\"type\":\"resource_link\",\"uri\":\"f://x\",\"name\":\"X\",\"mimeType\":\"t/p\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"f://y\",\"blob\":\"QQ==\"}}]}")? == "a\n[image image/png] (4 bytes base64)\n[resource f://x] X (t/p)\n[binary resource f://y] (4 bytes base64)"
+    assert read_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"same\"}],\"structuredContent\":{\"n\":1}}")? == "{\n  \"n\": 1\n}"
+    assert (try read_call_result("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"bad\"}]}")) == .Err(failed("MCP tool reported an error:\nbad"))
+    assert read_prompt_result("{\"description\":\"D\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}]}") == "D\nuser: hi" && read_resource_result("{\"contents\":[{\"uri\":\"u\",\"text\":\"t\"}]}") == "t"
+    assert parse_uri("mcp://srv/config://app")? == ("srv", "config://app") && (try parse_uri("http://x")).is_err() && header_text("a b") == "a b" && header_text("é") == "=?base64?w6k=?="
+}
+
+priv fn program(name: str, script: str, kind: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let entry = with_entries(empty_object(), [("name", .Some(text_value(name))), ("type", .Some(text_value("stdio"))), ("command", .Some(text_value(gambit.paths.bash_program())))])
+    with_entries(entry, [("args", .Some(std.json.Value.parse("[${text_value(script).encode()},${text_value(kind).encode()}]") ?? std.json.Value.Null))])
+}
+
+test "both generations of servers are started, asked and ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        let script = gambit.paths.join(dir.path(), "server.sh")
+        std.sys.write_text(script, SAMPLE)?
+        write_server(file, "new", .Some(program("new", script, "new")))?
+        write_server(file, "old", .Some(program("old", script, "old")))?
+        write_server(file, "gone", .Some(program("gone", gambit.paths.join(dir.path(), "no-such-file.sh"), "")))?
+        let state = std.sync.Mutex.new(HubState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let said: Vec<str> = []
+        let variables = std.sys.Env.vars()
+        scope {
+            let keeper = fork { keep_links(state, queue, changed, variables) }
+            let hub = Hub { state, queue, changed }
+            let names: Vec<str> = hub.tools(file, { => false }).map { tool => tool.id() }
+            said.push("${names.contains("mcp__new__echo")} ${names.contains("mcp__old__legacy-echo")} ${names.any({ id => id.starts_with("mcp__gone__") })} ${names.contains("mcp__new__late-tool")}")
+            for (tool, name, value) in [("echo", "text", "héllo"), ("slow-task", "label", "x"), ("mrtr-step", "value", "y"), ("fail", "a", ""), ("needs-elicitation", "a", ""), ("mutate-tools", "a", "")] {
+                let call = with_entries(empty_object(), [(name.clone(), .Some(text_value(value)))])
+                match try hub.call(file, "new", tool, call, { => false }) {
+                    .Ok(text) => said.push(text),
+                    .Err(error) => said.push("! ${error.message}"),
+                }
+            }
+            said.push(hub.call(file, "old", "legacy-echo", with_entries(empty_object(), [("text", .Some(text_value("hi")))]), { => false }) ?? "")
+            let resource: Option<str> = hub.manage(file, "read-mcp-resource", "{\"uri\":\"mcp://new/config://app\"}", { => false }) ?? .None
+            said.push(resource ?? "nothing")
+            said.push(hub.status("gone"))
+            let is_late = false
+            for _ in 0..80 {
+                is_late = is_late || hub.known_tools().any({ tool => tool.name == "late-tool" })
+                if !is_late {
+                    nap(25)
+                }
+            }
+            said.push("${is_late}")
+            hub.close()
+            std.sync.Channel.close(queue)
+            hub.await_end(3_000)
+            said.push("${hub.state.with({ mut state => state.programs })}")
+            std.tasks.Task.join_ok(move keeper)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert said[0] == "true true false false" && said[1] == "héllo" && said[2] == "task done: x" && said[3] == "mrtr complete: y"
+        assert said[4].starts_with("! MCP tool reported an error") && said[5].starts_with("! ") && said[6] == "tools mutated"
+        assert said[7] == "legacy:hi" && said[8].contains("mode=test") && said[9].starts_with("failed: the server ended") && said[10] == "true" && said[11] == "0"
+    }
+}
+
+test "scripts of Windows get their arguments as they are" {
+    assert script_line("C:/a b/npx.cmd", ["-y", "x&calc", "50%", "a\"b", "c\\"])? == "/e:ON /v:OFF /d /c \"\"C:/a b/npx.cmd\" \"-y\" \"x&calc\" \"50%%cd:~,%\" \"a\"\"b\" \"c\\\\\"\""
+    assert (try script_line("x.cmd", ["a\nb"])).is_err()
+}

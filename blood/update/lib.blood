@@ -1,0 +1,315 @@
+/// `gambit update`.
+namespace gambit.update
+
+const REPOSITORY: str = "gambit-agent/gambit"
+/// What a program that still ran when it was replaced is called until it can be deleted. The
+/// installer and the TypeScript version use the same name.
+const REPLACED: str = ".old-"
+
+@derive(cli.Command)
+@cli.Command(name: "gambit update", after_help: """
+Without a version the latest release is installed, unless this one is newer. Name a
+version to go back to it.
+
+Environment:
+  GAMBIT_REPO     GitHub repository to download from. Default: gambit-agent/gambit.
+  GAMBIT_BIN_DIR  Install directory. Default: where Gambit is installed now.
+""")
+pub struct Options {
+    @cli.Command(positional: true, value_name: "latest|VERSION", help: "Release to install")
+    pub wanted: Option<str>,
+    @cli.Command(short: "v", value_name: "VERSION", conflicts: "wanted", help: "Release to install")
+    pub version: Option<str>,
+    @cli.Command(value_name: "PATH", help: "Where to install, instead of where Gambit is now")
+    pub install_dir: Option<str>,
+    @cli.Command(help: "Accepted for older scripts. An update never changes PATH")
+    pub no_modify_path: bool,
+}
+
+@derive(std.Json)
+struct Listed {
+    checksum: str = "",
+}
+
+/// What `manifest.json` of a release says.
+@derive(std.Eq, std.Show)
+pub struct Release {
+    pub version: str,
+    /// SHA-256 of the program for this computer.
+    pub checksum: str,
+}
+
+/// What an update has to know about where it runs.
+@derive(std.Eq, std.Show)
+pub struct Setting {
+    /// `https://github.com/<repository>/releases`
+    pub releases: str,
+    /// Version that runs now.
+    pub current: str,
+    /// Name of the release for this computer, such as `linux-x64`.
+    pub platform: str,
+    pub folder: str,
+    pub transport: Transport = Transport {},
+}
+
+/// Which release someone asked for.
+@derive(std.Eq, std.Show)
+pub enum Wish {
+    Latest,
+    Exactly { version: str },
+}
+
+/// What there is to do.
+@derive(std.Eq, std.Show)
+pub enum Choice {
+    Install,
+    /// Nothing, and why.
+    Stay { why: str },
+}
+
+/// Decides whether a release replaces the current version. Someone who asks for the latest one
+/// never gets an older one: while there is no release of a version yet, those that run it would
+/// lose it.
+pub fn choose(current: str, found: str, wish: Wish, is_installed: bool) -> Choice {
+    if found == current && is_installed {
+        return .Stay("Gambit ${current} is already up to date.")
+    }
+    if wish is .Exactly(_) {
+        return .Install
+    }
+    if parse_version(current) is .Some(mine) && parse_version(found) is .Some(theirs) && mine.is_newer(theirs) {
+        return .Stay("You have Gambit ${current}, which is newer than the latest release, ${found}. Nothing was changed. To go back to it: gambit update ${found}")
+    }
+    .Install
+}
+
+/// Reads `manifest.json`.
+pub fn read_manifest(text: str, platform: str) -> Release fails { UpdateError } {
+    let value = std.json.Value.parse(text) ?? fail UpdateError { message: "The release has no manifest that can be read." }
+    let version = if value.get_view("version") is .Some(found) { (found.as_str() ?? "").clone() } else { "" }
+    if parse_version(version).is_none() {
+        fail UpdateError { message: "The release does not say which version it is." }
+    }
+    let checksum = ""
+    if value.get_view("platforms") is .Some(all) && all.get_view(platform) is .Some(mine) && mine.get_view("checksum") is .Some(sum) {
+        checksum = std.text.lower(sum.as_str() ?? "")
+    }
+    if checksum.len() != 64 {
+        fail UpdateError { message: "Gambit ${version} is not available for ${platform}." }
+    }
+    Release { version, checksum }
+}
+
+/// What a small program says, or nothing.
+fn ask(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    "${std.text.from_utf8_lossy(output.stdout)}${std.text.from_utf8_lossy(output.stderr)}".trim().clone()
+}
+
+/// Name of the release for this computer.
+fn find_platform() -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if std.os.target() is .Windows {
+        return "windows-x64"
+    }
+    let machine = ask("uname", ["-m"])
+    let arch = match machine {
+        "x86_64" | "amd64" => "x64",
+        "arm64" | "aarch64" => "arm64",
+        _ => fail UpdateError { message: "There is no release for ${machine} processors." },
+    }
+    match std.os.target() {
+        // An Intel program that runs through Rosetta makes way for the native one.
+        .MacOs => "darwin-${if arch == "x64" && ask("sysctl", ["-n", "sysctl.proc_translated"]) == "1" { "arm64" } else { arch }}",
+        .Linux => {
+            let is_musl = (std.sys.Fs.exists("/etc/alpine-release") ?? false) || std.text.lower(ask("ldd", ["--version"])).contains("musl")
+            "linux-${arch}${if is_musl { "-musl" } else { "" }}"
+        }
+        _ => fail UpdateError { message: "There is no release for this system." },
+    }
+}
+
+fn program_name() -> str { if std.os.target() is .Windows { "gambit.exe" } else { "gambit" } }
+
+/// Deletes programs that an update replaced while they ran. Those that still do stay.
+pub fn tidy(folder: str) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if entry.name.starts_with("${program_name()}${REPLACED}") {
+            std.sys.Fs.remove(gambit.paths.join(folder, entry.name)) ?? ()
+        }
+    }
+}
+
+/// Deletes what earlier updates left where Gambit is installed. For the start of the program.
+pub fn tidy_own() needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return }
+        tidy(std.path.parent_in(std.path.host_flavor(), me) ?? ".")
+    }
+}
+
+/// Moves a file. A virus scanner may hold on to a new one for a moment.
+fn move_file(from: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..9u64 {
+        if (try std.sys.Fs.rename(from, to)).is_ok() {
+            return
+        }
+        let _ = std.sys.Clock.sleep(std.time.millis(200))
+    }
+    std.sys.Fs.rename(from, to)?
+}
+
+/// Puts a program in place, also while the old one runs. There is a working one at any time.
+pub fn replace_program(folder: str, program: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UpdateError } {
+    let destination = gambit.paths.join(folder, program_name())
+    let fresh = "${destination}.new-${std.sys.Process.pid()}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(fresh, program)?
+        if !(std.os.target() is .Windows) {
+            let _ = ask("chmod", ["755", fresh.clone()])
+            std.sys.Fs.rename(fresh, destination)?
+            return destination
+        }
+        if !std.sys.Fs.exists(destination)? {
+            move_file(fresh, destination)?
+            return destination
+        }
+        tidy(folder)
+        // A running program can be renamed, but not replaced.
+        let replaced = "${destination}${REPLACED}${std.sys.Clock.wall().ns / 1_000_000}"
+        move_file(destination, replaced)?
+        if (try move_file(fresh, destination)) is .Err(error) {
+            std.sys.Fs.rename(replaced, destination)?
+            fail error
+        }
+        std.sys.Fs.remove(replaced) ?? ()
+        destination
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.remove(fresh) ?? ()
+            fail UpdateError { message: "${destination} could not be written: ${std.text.show(kind)}." }
+        }
+    }
+}
+
+fn megabytes(bytes: u64) -> str { std.text.fmt_f64_fixed(bytes.to_f64() / 1_000_000.0, 1) }
+
+/// Finds a release for a computer.
+pub fn find_release(setting: Setting, wish: Wish) -> Release needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { UpdateError } {
+    let from = if wish is .Exactly(version) { "download/v${version}" } else { "latest/download" }
+    let .Some(manifest) = download("${setting.releases}/${from}/manifest.json", setting.transport, { _, _ => () })? else {
+        fail UpdateError { message: if wish is .Exactly(version) { "There is no release ${version}." } else { "There are no releases at ${setting.releases}." } }
+    }
+    read_manifest(std.text.from_utf8_lossy(manifest), setting.platform)?
+}
+
+/// Installs a release. Answers with what to tell the user.
+pub fn install(setting: Setting, wish: Wish) -> str needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} fails { UpdateError } {
+    let release = find_release(setting, wish)?
+    let is_installed = std.sys.Fs.exists(gambit.paths.join(setting.folder, program_name())) ?? false
+    if choose(setting.current, release.version, wish, is_installed) is .Stay(why) {
+        return why
+    }
+    std.sys.Stdio.write_out("Changing Gambit ${setting.current} to ${release.version}\n") ?? ()
+    let shows = std.sys.Stdio.is_tty(1)
+    let last: u64 = 0
+    let ending = if setting.platform.starts_with("windows") { ".exe" } else { "" }
+    // Not `latest`, which can become another one meanwhile.
+    let url = "${setting.releases}/download/v${release.version}/gambit-${setting.platform}${ending}"
+    let .Some(program) = download(url, setting.transport, { done, total =>
+        if shows && (done >= last + 500_000 || done == total) {
+            last = done
+            std.sys.Stdio.write_out("\r${megabytes(done)} of ${megabytes(total)} MB ") ?? ()
+        }
+    })? else {
+        fail UpdateError { message: "The release ${release.version} has no program for ${setting.platform}." }
+    }
+    if shows {
+        std.sys.Stdio.write_out("\n") ?? ()
+    }
+    let sum = std.enc.hex_str(std.crypto.sha256(program))
+    if sum != release.checksum {
+        fail UpdateError { message: "The download is damaged and was not installed (checksum ${sum}, expected ${release.checksum}). Try again." }
+    }
+    let size = program.len()
+    let place = replace_program(setting.folder, program)?
+    "Installed Gambit ${release.version} in ${place} (${megabytes(size)} MB).\nGambit windows that are open keep their version until you start them again."
+}
+
+/// Where Gambit is installed, or is to be.
+fn find_folder(options: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let wishes: Vec<str> = [(options.install_dir ?? "").clone(), std.sys.Env.var("GAMBIT_BIN_DIR") ?? ""]
+    for given in wishes {
+        if !given.trim().is_empty() {
+            return gambit.paths.resolve(gambit.paths.working_dir(), given.trim())
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let me = std.sys.Process.self_path() ?? ""
+    let folder = std.path.parent_in(flavor, me) ?? ""
+    // A program with another name was built from source.
+    if !folder.is_empty() && gambit.paths.join(folder, program_name()) == me {
+        return folder
+    }
+    gambit.paths.join(gambit.paths.join(gambit.paths.home_dir() ?? ".", ".local"), "bin")
+}
+
+fn update(options: Options, current: str) -> str needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} fails { UpdateError } {
+    let asked = (options.version ?? options.wanted ?? "latest").trim().clone()
+    let is_named = !(asked.is_empty() || asked == "latest" || asked == "stable")
+    if is_named && parse_version(asked).is_none() {
+        fail UpdateError { message: "The version must look like 1.2.3, v1.2.3 or latest." }
+    }
+    let wish: Wish = if !is_named { .Latest } else { .Exactly(if asked.starts_with("v") { asked[1..].clone() } else { asked }) }
+    let repository = (std.sys.Env.var("GAMBIT_REPO") ?? REPOSITORY).trim().clone()
+    let setting = Setting { releases: "https://github.com/${repository}/releases", current: current.clone(), platform: find_platform()?, folder: find_folder(options) }
+    install(setting, wish)?
+}
+
+/// Runs `gambit update` with the arguments after it.
+pub fn run(args: Vec<str>, current: str) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} {
+    try {
+        let options = cli.parse<Options>(args)?
+        std.sys.Stdio.write_out("${update(options, current)?}\n") ?? ()
+        0
+    } catch {
+        UpdateError { message } => {
+            std.sys.Stdio.eprintln("The update failed, your Gambit is unchanged. ${message}")
+            1
+        }
+        usage => cli.report(usage),
+    }
+}

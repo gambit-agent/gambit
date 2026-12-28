@@ -1,0 +1,273 @@
+/// Sequence diagrams in cells: a line for everyone who takes part, and what passes between them.
+namespace gambit.markdown
+
+/// A row of the drawing with what is on it. Rows are counted from the first below the names.
+enum Mark {
+    Text { row: i64, col: i64, text: str, tint: Tint },
+    Arrow { row: i64, from: i64, to: i64, dotted: bool, start: str, end: str },
+    /// To oneself: out and back in the next row.
+    Hook { row: i64, col: i64, dotted: bool, end: str },
+    Note { row: i64, from: i64, to: i64, lines: Vec<str> },
+    /// A frame around several rows, with its dividers.
+    Block { row: i64, end: i64, inset: i64, title: str, dividers: Vec<(i64, str)> },
+}
+
+/// A frame that is not closed yet.
+struct OpenBlock {
+    row: i64,
+    /// A coloured background has no frame here.
+    framed: bool,
+    title: str,
+    dividers: Vec<(i64, str)>,
+}
+
+fn block_name(kind: mermaid.SeqBlockKind) -> str {
+    match kind {
+        .Loop => "loop",
+        .Alt => "alt",
+        .Opt => "opt",
+        .Par => "par",
+        .Critical => "critical",
+        .Break => "break",
+        .Rect => "",
+    }
+}
+
+fn seq_head(arrow: mermaid.SeqArrow, right: bool) -> str {
+    match arrow {
+        .None => "",
+        .Filled => if right { "▶" } else { "◀" },
+        .Open => if right { ">" } else { "<" },
+        .Cross => "✕",
+    }
+}
+
+fn widest_of(lines: Vec<str>) -> i64 {
+    let most: u64 = 0
+    for line in lines {
+        most = std.num.max(most, width_of(line))
+    }
+    most.to_i64()
+}
+
+fn cut_label(text: str, wrap: u64) -> Vec<str> { if text.trim().is_empty() { [] } else { wrap_text(text, wrap) } }
+
+fn draw_sequence(seq: mermaid.Sequence, cols: u64) -> Option<Vec<Line>> {
+    if seq.participants.is_empty() {
+        return .None
+    }
+    for wrap in [60u64, 28, 18, 12, 8] {
+        if draw_lanes(seq, cols, wrap) is .Some(lines) {
+            return .Some(lines.clone())
+        }
+    }
+    .None
+}
+
+/// Where the lines go: as close together as names, messages and notes allow. Answers with their
+/// columns and what sticks out on both sides.
+fn place_lanes(seq: mermaid.Sequence, wrap: u64) -> (Vec<i64>, i64, i64) {
+    let count = seq.participants.len()
+    let halves: Vec<i64> = seq.participants.map { one => (widest_of(cut_label(one.label, wrap)) + 4) / 2 }
+    // From one lane to another at least this far.
+    let needs: Vec<(u64, u64, i64)> = []
+    for i in 1..count {
+        needs.push((i - 1, i, halves[i - 1] + halves[i] + 2))
+    }
+    let (left, right) = (halves[0], halves[count - 1] + 1)
+    for event in seq.events {
+        match event {
+            .Message { from, to, label, .. } => {
+                let wide = widest_of(cut_label(label, wrap))
+                let (a, b) = (std.num.min(from, to).to_u64(), std.num.max(from, to).to_u64())
+                if a != b {
+                    needs.push((a, b, wide + 4))
+                } else if a + 1 < count {
+                    needs.push((a, a + 1, std.num.max(wide + 4, 8)))
+                } else {
+                    right = std.num.max(right, std.num.max(wide + 3, 7))
+                }
+            }
+            .Note { pos, from, to, text } => {
+                let wide = widest_of(cut_label(text, wrap)) + 4
+                let (a, b) = (std.num.min(from, to).to_u64(), std.num.max(from, to).to_u64())
+                match pos {
+                    .LeftOf => if a == 0 { left = std.num.max(left, wide + 1) } else { needs.push((a - 1, a, wide + 3)) },
+                    .RightOf => if b + 1 == count { right = std.num.max(right, wide + 2) } else { needs.push((b, b + 1, wide + 3)) },
+                    .Over => {
+                        if a != b {
+                            needs.push((a, b, wide - 4))
+                        }
+                        if a == 0 {
+                            left = std.num.max(left, wide / 2 + 1)
+                        }
+                        if b + 1 == count {
+                            right = std.num.max(right, wide / 2 + 1)
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    let lanes: Vec<i64> = [0]
+    for i in 1..count {
+        let at: i64 = 0
+        for (from, to, far) in needs {
+            if to == i {
+                at = std.num.max(at, lanes[from] + far)
+            }
+        }
+        lanes.push(at)
+    }
+    (lanes, left, right)
+}
+
+fn draw_lanes(seq: mermaid.Sequence, cols: u64, wrap: u64) -> Option<Vec<Line>> {
+    let (deepest, depth): (i64, i64) = (0, 0)
+    for event in seq.events {
+        if event is .BlockStart { .. } {
+            depth += 1
+            deepest = std.num.max(deepest, depth)
+        } else if event is .BlockEnd {
+            depth -= 1
+        }
+    }
+    let (lanes, left, right) = place_lanes(seq, wrap)
+    let margin = left + deepest * 2
+    let wide = margin + lanes[lanes.len() - 1] + right + deepest * 2
+    if wide.to_u64() > cols {
+        return .None
+    }
+    let marks: Vec<Mark> = []
+    let open: Vec<OpenBlock> = []
+    let row: i64 = 0
+    let number: u64 = 0
+    for event in seq.events {
+        match event {
+            .Message { from, to, dotted, head_from, head_to, label, .. } => {
+                number += 1
+                let lines = cut_label(if seq.autonumber { "${number}. ${label}" } else { label }, wrap)
+                let (a, b) = (margin + lanes[from.to_u64()], margin + lanes[to.to_u64()])
+                for line in lines {
+                    let col = if a == b { a + 2 } else { (a + b) / 2 - width_of(line).to_i64() / 2 }
+                    marks.push(.Text { row, col, text: line.clone(), tint: .Body })
+                    row += 1
+                }
+                if a == b {
+                    marks.push(.Hook { row, col: a, dotted, end: seq_head(head_to, false) })
+                    row += 2
+                } else {
+                    marks.push(.Arrow { row, from: a, to: b, dotted, start: seq_head(head_from, a > b), end: seq_head(head_to, b > a) })
+                    row += 1
+                }
+            }
+            .Note { pos, from, to, text } => {
+                let lines = cut_label(text, wrap)
+                let size = widest_of(lines) + 4
+                let (a, b) = (margin + lanes[std.num.min(from, to).to_u64()], margin + lanes[std.num.max(from, to).to_u64()])
+                let (start, end) = match pos {
+                    .LeftOf => (a - 1 - size, a - 2),
+                    .RightOf => (b + 2, b + 1 + size),
+                    .Over => {
+                        let from = std.num.min(a - 2, (a + b) / 2 - size / 2)
+                        (from, std.num.max(b + 2, from + size - 1))
+                    }
+                }
+                marks.push(.Note { row, from: start, to: end, lines: lines.clone() })
+                row += lines.len().to_i64() + 2
+            }
+            .BlockStart { kind, label, .. } => {
+                let framed = !(kind is .Rect)
+                open.push(OpenBlock { row, framed, title: "${block_name(kind)} ${label}".trim().clone(), dividers: [] })
+                row += if framed { 1 } else { 0 }
+            }
+            .BlockDivider(label) => if !open.is_empty() {
+                open[open.len() - 1].dividers.push((row, label.clone()))
+                row += 1
+            },
+            .BlockEnd => {
+                let block = open.pop() ?? continue
+                if block.framed {
+                    marks.push(.Block { row: block.row, end: row, inset: open.len().to_i64() * 2, title: block.title, dividers: block.dividers })
+                    row += 1
+                }
+            }
+            .Activate { .. } | .Deactivate { .. } => (),
+        }
+    }
+
+    let names: Vec<Vec<str>> = seq.participants.map { one => cut_label(one.label, wrap) }
+    let tall: i64 = 1
+    for lines in names {
+        tall = std.num.max(tall, lines.len().to_i64())
+    }
+    let top = tall + 2
+    let c = Canvas.new(wide.to_u64(), (top + row + 1).to_u64())
+    for lane in lanes {
+        for at in top..top + row + 1 {
+            c.write(margin + lane, at, "│", .Rule)
+        }
+    }
+    for i in 0..names.len() {
+        let half = (widest_of(names[i]) + 4) / 2
+        let (from, to) = (margin + lanes[i] - half, margin + lanes[i] - half + widest_of(names[i]) + 3)
+        c.frame((from, 0), (to, top - 1), if seq.participants[i].is_actor { ["╭", "╮", "╰", "╯"] } else { ["┌", "┐", "└", "┘"] }, .Name)
+        for k in 0..names[i].len() {
+            c.write(from + (to - from + 1 - width_of(names[i][k]).to_i64()) / 2, k.to_i64() + 1, names[i][k], .Strong)
+        }
+    }
+    for mark in marks {
+        paint(mut c, mark, top, wide)
+    }
+    .Some(c.lines())
+}
+
+fn paint(mut c: Canvas, mark: Mark, top: i64, wide: i64) {
+    match mark {
+        .Text { row, col, text, tint } => c.write(col, top + row, text, tint),
+        .Arrow { row, from, to, dotted, start, end } => {
+            let step: i64 = if to > from { 1 } else { -1 }
+            let at = from + step
+            while at != to {
+                c.write(at, top + row, if dotted { "╌" } else { "─" }, .Muted)
+                at += step
+            }
+            if !start.is_empty() {
+                c.write(from + step, top + row, start, .Muted)
+            }
+            if !end.is_empty() {
+                c.write(to - step, top + row, end, .Muted)
+            }
+        }
+        .Hook { row, col, dotted, end } => {
+            let line = if dotted { "╌" } else { "─" }
+            c.write(col + 1, top + row, "${line}${line}${line}╮", .Muted)
+            c.write(col + 1, top + row + 1, "${if end.is_empty() { line } else { end }}${line}${line}╯", .Muted)
+        }
+        .Note { row, from, to, lines } => {
+            c.clear((from, top + row), (to, top + row + lines.len().to_i64() + 1))
+            c.frame((from, top + row), (to, top + row + lines.len().to_i64() + 1), ["┌", "┐", "└", "┘"], .Comment)
+            for i in 0..lines.len() {
+                c.write(from + (to - from + 1 - width_of(lines[i]).to_i64()) / 2, top + row + 1 + i.to_i64(), lines[i], .Comment)
+            }
+        }
+        .Block { row, end, inset, title, dividers } => {
+            let last = wide - 1 - inset
+            for at in row + 1..end {
+                c.write(inset, top + at, "│", .Rule)
+                c.write(last, top + at, "│", .Rule)
+            }
+            for (at, left, right) in [(row, "┌", "┐"), (end, "└", "┘")] {
+                c.write(inset, top + at, "${left}${"─".repeat((last - inset - 1).to_u64())}${right}", .Rule)
+            }
+            c.write(inset + 2, top + row, " ${title} ", .Keyword)
+            for (at, label) in dividers {
+                c.write(inset, top + at, "├${"╌".repeat((last - inset - 1).to_u64())}┤", .Rule)
+                if !label.trim().is_empty() {
+                    c.write(inset + 2, top + at, " ${label} ", .Keyword)
+                }
+            }
+        }
+    }
+}

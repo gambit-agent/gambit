@@ -1,0 +1,196 @@
+/// Times and intervals as people write them. A time is in milliseconds since 1970, and `offset` is
+/// how far the user's clock is ahead of UTC, in seconds.
+namespace gambit.loops
+
+pub const MINUTE_MS: i64 = 60_000
+const DAY_MS: i64 = 86_400_000
+/// After this a loop ends, so that a forgotten one does not cost money forever.
+pub const MAX_AGE_MS: i64 = 604_800_000
+
+/// Milliseconds of a unit of time, or `.None`.
+fn unit_ms(word: str) -> Option<i64> {
+    match word {
+        "s" | "sec" | "secs" | "second" | "seconds" => .Some(1_000),
+        "m" | "min" | "mins" | "minute" | "minutes" => .Some(MINUTE_MS),
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Some(3_600_000),
+        "d" | "day" | "days" => .Some(DAY_MS),
+        _ => .None,
+    }
+}
+
+/// `5m`, `1h30m`, `2 hours`, `1.5h`, `day`. `.None` when it is something else.
+pub fn parse_span(text: str) -> Option<i64> {
+    let value = std.text.lower(text.trim())
+    if value == "minute" || value == "hour" || value == "day" {
+        return unit_ms(value)
+    }
+    let total = 0.0
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < value.len() {
+        let from = at
+        while at < value.len() && (std.text.is_ascii_digit(value.byte(at)) || value.byte(at) == '.') {
+            at += 1
+        }
+        let amount = std.num.parse_f64(value[from..at]) ?? return .None
+        while at < value.len() && value.byte(at) == ' ' {
+            at += 1
+        }
+        let word = at
+        while at < value.len() && std.text.is_ascii_alpha(value.byte(at)) {
+            at += 1
+        }
+        let .Some(unit) = unit_ms(value[word..at]) else { return .None }
+        total += amount * unit.to_f64()
+        count += 1
+        while at < value.len() && value.byte(at) == ' ' {
+            at += 1
+        }
+    }
+    if count == 0 || total <= 0.0 { .None } else { .Some(total.to_i64()) }
+}
+
+/// A number and a unit in one word, such as `10m` or `1h30m`.
+fn is_compact(word: str) -> bool { !word.is_empty() && std.text.is_ascii_digit(word.byte(0)) && !word.contains(" ") && parse_span(word).is_some() }
+
+/// The longest span the words from `at` on begin with, and how many words it takes.
+fn span_at(words: Vec<str>, at: u64) -> Option<(i64, u64)> {
+    let best: Option<(i64, u64)> = .None
+    for end in at + 1..std.num.min(words.len(), at + 6) + 1 {
+        if parse_span(std.text.join(words.view_of()[at..end].to_vec(), " ")) is .Some(span) {
+            best = .Some((span, end - at))
+        }
+    }
+    best
+}
+
+/// Splits `5m look at the build`, `every 5 minutes look at it` and `look at it every hour`.
+pub fn split_interval(text: str) -> (Option<i64>, str) {
+    let value = text.trim().clone()
+    let first = value.find(" ") ?? value.len()
+    if is_compact(value[0..first]) {
+        return (parse_span(value[0..first]), value[first..].trim().clone())
+    }
+    let words: Vec<str> = value.split(" ").filter({ word => !word.is_empty() }).map { word => word.clone() }
+    if words.is_empty() {
+        return (.None, value)
+    }
+    if std.text.lower(words[0]) == "every" && span_at(words, 1) is .Some((span, count)) {
+        // The rest as it was written, with its own lines and spaces.
+        let rest = value.clone()
+        for _ in 0..count + 1 {
+            let cut = rest.find(" ") ?? rest.len()
+            rest = rest[cut..].trim_start().clone()
+        }
+        return (.Some(span), rest)
+    }
+    for i in 1..words.len() {
+        if std.text.lower(words[i]) == "every" && span_at(words, i + 1) is .Some((span, count)) && i + 1 + count == words.len() {
+            let at = std.text.lower(value).rfind("every") ?? value.len()
+            return (.Some(span), value[0..at].trim().clone())
+        }
+    }
+    (.None, value)
+}
+
+fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+fn day_of(time: i64, offset: i64) -> i64 { (time + offset * 1_000) / DAY_MS }
+
+/// `09:30` is the next time the clock shows that; anything else has to be a date with a time.
+pub fn parse_time(text: str, now: i64, offset: i64) -> Option<i64> {
+    let value = text.trim().clone()
+    let digits = value.split(":")
+    if digits.len() == 2 && value.len() <= 5 {
+        let hours = std.num.parse_u64(digits[0]) ?? return .None
+        let minutes = std.num.parse_u64(digits[1]) ?? return .None
+        if hours > 23 || minutes > 59 || digits[1].len() != 2 {
+            return .None
+        }
+        let time = day_of(now, offset) * DAY_MS + (hours * 60 + minutes).to_i64() * MINUTE_MS - offset * 1_000
+        return .Some(if time <= now { time + DAY_MS } else { time })
+    }
+    if value.len() < 16 || (value.byte(10) != ' ' && value.byte(10) != 'T') {
+        return .None
+    }
+    let seconds = if value.len() == 16 { ":00" } else { "" }
+    let utc = std.time.parse_rfc3339("${value[0..10]}T${value[11..]}${seconds}Z") ?? return .None
+    .Some(utc.ns / 1_000_000 - offset * 1_000)
+}
+
+/// The next time after `now` on the grid of `last`. What was missed is not made up for.
+pub fn next_time(last: i64, every: i64, now: i64) -> i64 {
+    if now < last { last + every } else { last + ((now - last) / every + 1) * every }
+}
+
+/// `5m`, `1h30m`, `2d`.
+pub fn span_text(span: i64) -> str {
+    let left = span / 1_000
+    let out = ""
+    for (unit, size) in [("d", 86_400i64), ("h", 3_600), ("m", 60), ("s", 1)] {
+        if left >= size {
+            out.push("${left / size}${unit}")
+            left = left % size
+        }
+    }
+    if out.is_empty() { "0s" } else { out }
+}
+
+/// `18:05`, and with the day when it is not today.
+pub fn when_text(time: i64, now: i64, offset: i64) -> str {
+    let local = std.time.utc(std.time.Timestamp { ns: (time + offset * 1_000) * 1_000_000 })
+    let clock = std.time.format_civil(local, "%H:%M")
+    if day_of(time, offset) == day_of(now, offset) { clock } else { "${std.time.format_civil(local, "%b %d")} ${clock}" }
+}
+
+/// Commands a loop can repeat, and those of them a model may schedule by itself.
+const REPEATABLE: [str; 4] = ["/compact", "/review", "/team", "/skill"]
+const FOR_MODELS: [str; 3] = ["/compact", "/review", "/team"]
+
+/// Whether `text` starts with a command's name and not with a path such as `/etc/hosts`.
+pub fn is_command(text: str) -> bool {
+    let word = text[0..text.find(" ") ?? text.len()].clone()
+    if word.len() < 2 || !word.starts_with("/") {
+        return false
+    }
+    for c in word[1..].chars() {
+        if !std.text.is_alphanumeric(c) && c != '-' && c != '_' {
+            return false
+        }
+    }
+    true
+}
+
+/// Why a prompt cannot be repeated, or `.None`.
+pub fn refuse_prompt(prompt: str, by_user: bool) -> Option<str> {
+    let text = prompt.trim().clone()
+    if text.is_empty() {
+        return .Some("There is nothing to repeat.")
+    }
+    if text.starts_with("!") {
+        return .Some("A loop repeats prompts. To act on the output of a command, put the command in backquotes before the prompt.")
+    }
+    if text.starts_with("#") {
+        return .Some("Saving a memory cannot be repeated.")
+    }
+    if !is_command(text) {
+        return .None
+    }
+    let name = text[0..text.find(" ") ?? text.len()].clone()
+    let is_fit = false
+    let is_known = false
+    for known in REPEATABLE {
+        is_known = is_known || known == name
+    }
+    for known in FOR_MODELS {
+        is_fit = is_fit || known == name
+    }
+    if by_user && !is_known {
+        return .Some("${name} cannot be repeated.")
+    }
+    if !by_user && !is_fit {
+        return .Some("Only the user can repeat ${name}, with /loop.")
+    }
+    // The user's own mention of a file counts as permission to read it, the model's does not.
+    if !by_user && text.contains("@") { .Some("Name files without \"@\" in a scheduled command.") } else { .None }
+}

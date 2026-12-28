@@ -1,0 +1,66 @@
+/// A bell that tasks sleep beside until it rings.
+///
+/// Blood's `WaitFlag` can be set only once: from then on nobody who waits for it sleeps any more.
+/// A bell can ring as often as there is news. Whoever is not waiting at that moment does not hear
+/// it, so look at what you wait for after every wait, and never wait without a limit.
+namespace gambit.bell
+
+/// Clappers for `ring_one`. Those who share one wake up for nothing now and then.
+const LANES: u64 = 64
+
+struct Clapper {
+    waiting: std.sync.Atomic<u64>,
+    /// One permit for everyone who is to wake up.
+    calls: std.sync.Semaphore,
+}
+
+pub struct Bell {
+    all: Clapper,
+    own: Vec<Clapper>,
+}
+
+fn Clapper.new() -> Clapper { Clapper { waiting: std.sync.Atomic.new(0u64), calls: std.sync.Semaphore.new(0) } }
+
+pub fn Bell.new() -> Bell {
+    let own: Vec<Clapper> = []
+    for _ in 0..LANES {
+        own.push(Clapper.new())
+    }
+    Bell { all: Clapper.new(), own }
+}
+
+/// Wakes everyone who waits now.
+pub fn Bell.ring(bell: Bell) { strike(bell.all) }
+
+/// Wakes whoever waits for `number`, and nobody else. With many who wait, that is what keeps the
+/// work from growing with their square.
+pub fn Bell.ring_one(bell: Bell, number: u64) { strike(bell.own[number % LANES]) }
+
+/// Sleeps until the bell rings, or for `limit_ns`.
+pub fn Bell.wait(bell: Bell, limit_ns: u64) { listen(bell.all, limit_ns) }
+
+/// Sleeps until it rings for `number`, or for `limit_ns`.
+pub fn Bell.wait_one(bell: Bell, number: u64, limit_ns: u64) { listen(bell.own[number % LANES], limit_ns) }
+
+fn strike(bell: Clapper) {
+    let count = bell.waiting.swap(0, .AcqRel)
+    if count > 0 {
+        bell.calls.release(count)
+    }
+}
+
+fn listen(bell: Clapper, limit_ns: u64) {
+    let _ = bell.waiting.fetch_add(1, .AcqRel)
+    if bell.calls.acquire_timeout(1, std.time.Duration { ns: limit_ns.to_i64() }) {
+        return
+    }
+    // Too late for a call, unless one is on its way. That one then wakes somebody for nothing.
+    let count = bell.waiting.load(.Acquire)
+    while count > 0 {
+        let (now, is_done) = bell.waiting.compare_exchange(count, count - 1, .AcqRel, .Acquire)
+        if is_done {
+            return
+        }
+        count = now
+    }
+}

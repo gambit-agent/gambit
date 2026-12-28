@@ -1,0 +1,119 @@
+/// What servers answer, as text for the model.
+namespace gambit.mcp
+
+@derive(std.Json)
+struct Content {
+    type: str = "",
+    text: Option<str> = .None,
+    data: Option<str> = .None,
+    mimeType: Option<str> = .None,
+    uri: Option<str> = .None,
+    name: Option<str> = .None,
+    description: Option<str> = .None,
+    resource: Option<Resource> = .None,
+}
+
+@derive(std.Json)
+struct Resource {
+    uri: str = "",
+    mimeType: Option<str> = .None,
+    text: Option<str> = .None,
+    blob: Option<str> = .None,
+}
+
+fn describe_content(value: std.json.Value) -> str {
+    let one = std.json.decode<Content>(value.encode()) ?? return value.encode()
+    let size = (one.data ?? "").len()
+    match one.type {
+        "text" => one.text ?? "",
+        "image" | "audio" => "[${one.type} ${one.mimeType ?? "unknown"}] (${size} bytes base64)",
+        "resource_link" => {
+            let details: Vec<str> = []
+            for part in [one.description ?? "", one.mimeType ?? ""] {
+                if !part.is_empty() {
+                    details.push(part.clone())
+                }
+            }
+            "[resource ${one.uri ?? ""}] ${one.name ?? ""}${if details.is_empty() { "" } else { " (${std.text.join(details, ", ")})" }}"
+        }
+        "resource" => if one.resource is .Some(resource) { describe_resource(resource) } else { value.encode() },
+        _ => value.encode(),
+    }
+}
+
+fn describe_resource(resource: Resource) -> str {
+    if resource.text is .Some(text) {
+        return text.clone()
+    }
+    let kind = if resource.mimeType is .Some(name) { " ${name}" } else { "" }
+    "[binary resource${kind} ${resource.uri}] (${(resource.blob ?? "").len()} bytes base64)"
+}
+
+@derive(std.Json)
+struct CallAnswer {
+    content: Option<Vec<std.json.Value>> = .None,
+    structuredContent: Option<std.json.Value> = .None,
+    isError: Option<bool> = .None,
+}
+
+/// The result of a tool. Fails when the server says that the tool did.
+fn read_call_result(result: str) -> str fails { McpError } {
+    let answer = std.json.decode<CallAnswer>(result) ?? return result.clone()
+    // Servers repeat structured results as text for older clients.
+    let body = if answer.structuredContent is .Some(value) {
+        std.json.format_pretty(value.encode()) ?? value.encode()
+    } else {
+        std.text.join((answer.content ?? []).map({ item => describe_content(item) }), "\n")
+    }
+    if answer.isError ?? false {
+        fail failed(if body.is_empty() { "MCP tool reported an error." } else { "MCP tool reported an error:\n${body}" })
+    }
+    body
+}
+
+@derive(std.Json)
+struct ReadAnswer { contents: Vec<Resource> = [] }
+
+fn read_resource_result(result: str) -> str {
+    let answer = std.json.decode<ReadAnswer>(result) ?? return result.clone()
+    std.text.join(answer.contents.map { one => describe_resource(one) }, "\n")
+}
+
+@derive(std.Json)
+struct PromptAnswer {
+    description: Option<str> = .None,
+    messages: Vec<PromptLine> = [],
+}
+
+@derive(std.Json)
+struct PromptLine {
+    role: str = "user",
+    content: std.json.Value,
+}
+
+fn read_prompt_result(result: str) -> str {
+    let answer = std.json.decode<PromptAnswer>(result) ?? return result.clone()
+    let lines: Vec<str> = answer.messages.map { line => "${line.role}: ${describe_content(line.content)}" }
+    let head = if answer.description is .Some(text) && !text.is_empty() { "${text}\n" } else { "" }
+    "${head}${std.text.join(lines, "\n")}"
+}
+
+/// Only some entries of every element of a list, for the model.
+fn pick(result: str, list: str, names: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let doc = std.json.Value.parse(result) ?? return out
+    if doc.get_view(list) is .Some(entries) {
+        for i in 0..entries.len() {
+            let kept = std.json.object()
+            if entries.at_view(i) is .Some(entry) {
+                for name in names {
+                    if entry.get_view(name) is .Some(value) && !value.is_null() {
+                        kept.push(name, value.to_owned())
+                    }
+                }
+            }
+            out.push(kept.finish())
+        }
+    }
+    out
+}

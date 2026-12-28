@@ -1,0 +1,140 @@
+namespace gambit.agent
+
+priv fn owner(root: str) -> AgentConfig needs { std.sys.Fs, std.sys.Env } { AgentConfig { workspace: gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }, data_dir: root.clone(), ..lead() } }
+
+priv fn only_loop(board: Board) -> (Task, gambit.loops.Loop) {
+    let loops = board.loops("s")
+    assert loops.len() == 1
+    loops[0].clone()
+}
+
+/// Does what the time keeper does when the time of every loop has come.
+priv fn fire_all(board: Board) {
+    let (now, offset) = (only_loop(board).1.next_at, 0i64)
+    board.state.with { mut state =>
+        for tick in look_at_loops(state, now) {
+            if tick is .Fire(number) {
+                let _ = change_loop<gambit.loops.After>(mut state, number, (now, offset), { mut one => one.come_due(now) })
+            }
+        }
+    }
+}
+
+test "a scheduled prompt waits, runs once and is over" {
+    provide { std.sys.Host, Frontend.Print } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-loop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ran = with_board({ board =>
+            let cfg = owner(root)
+            assert use_tool(cfg, board, "schedule", "{\"prompt\":\"call Ana\"}").starts_with("ERROR Say when")
+            assert use_tool(cfg, board, "schedule", "{\"prompt\":\"x\",\"in\":\"5s\"}").contains("between 1 minute and 7 days")
+            assert use_tool(cfg, board, "schedule", "{\"prompt\":\"/mode Plan\",\"in\":\"5m\"}").contains("Only the user can repeat /mode")
+            assert use_tool(AgentConfig { ends_with_turn: true, ..cfg.clone() }, board, "schedule", "{\"prompt\":\"x\",\"in\":\"5m\"}") == "ERROR Nothing can be scheduled here."
+            let said = use_tool(cfg, board, "schedule", "{\"prompt\":\"call Ana\",\"in\":\"20m\"}")
+            assert said.starts_with("Scheduled as task ") && said.contains(": Once at ")
+            let (task, _) = only_loop(board)
+            assert task.kind == TaskKind.Loop && task.title == "call Ana" && !board.has_due("s") && board.take_due("s").is_none()
+            step_loop(board, 1)
+            assert use_tool(cfg, board, "waitForTasks", "{\"taskIds\":[\"${task.id}\"]}").contains("There is nothing to wait for")
+            fire_all(board)
+            assert board.has_due("s") && !board.has_due("other")
+            let .Some(run) = board.take_due("s") else { assert false; return }
+            assert run.prompt == "call Ana" && !run.by_user && seen(board, task.id).status == TaskStatus.Running
+            // Its run schedules the next one, which goes on from it.
+            let _ = use_tool(cfg, board, "schedule", "{\"prompt\":\"call again\",\"in\":\"20m\"}")
+            assert board.loops("s")[1].1.runs == 1
+            board.end_run(task.id, .Done)
+            assert seen(board, task.id).status == TaskStatus.Completed && board.loops("s").len() == 1 && board.take_told("s").is_empty()
+        })
+        assert ran
+    }
+}
+
+test "a loop with a check sleeps until something changes, and goes on after a restart" {
+    provide { std.sys.Host, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        gambit.files.save(gambit.paths.join(root, "state.txt"), "red")?
+        let ran = with_board({ board =>
+            let cfg = owner(root)
+            let (now, _) = clock_now()
+            let wanted = NewLoop { prompt: "look", by_user: true, every: 600_000, first_at: now + 600_000, check: "cat state.txt" }
+            assert (try add_loop(cfg, board, NewLoop { check: "cat nothing.txt", ..wanted.clone() })) is .Err(_)
+            let (task, one) = add_loop(cfg, board, wanted) catch { gambit.tools.ToolError { .. } => { assert false; return } }
+            assert one.last_output == "red"
+            fire_all(board)
+            assert only_loop(board).1.phase is .Checking
+            step_loop(board, 1)
+            assert only_loop(board).1.phase is .Waiting && only_loop(board).0.progress.contains("checked 1 time")
+            gambit.files.save(gambit.paths.join(root, "state.txt"), "green") ?? ()
+            fire_all(board)
+            step_loop(board, 1)
+            let .Some(run) = board.take_due("s") else { assert false; return }
+            assert run.context.contains("Before:\nred\n\nNow:\ngreen")
+            board.end_run(task.id, .Done)
+            board.close()
+        })
+        assert ran
+        let again = with_board({ board =>
+            board.restore(AgentConfig { ends_with_turn: true, ..owner(root) }, saved_tasks(root, "s"))
+            assert board.loops("s").is_empty()
+            board.restore(owner(root), saved_tasks(root, "s"))
+            let (task, one) = only_loop(board)
+            assert one.runs == 1 && one.last_output == "green" && one.phase is .Waiting && board.take_cut_off("s").is_empty()
+            // Another window with the same conversation was faster.
+            assert !is_taken(board, 1)
+            let other = with_board({ second =>
+                second.restore(owner(root), saved_tasks(root, "s"))
+                let _ = second.state.with { mut state => change_loop<()>(mut state, 1, (0, 0), { mut one => one.miss(one.next_at) }) }
+                second.save(1)
+            })
+            assert other && is_taken(board, 1)
+            // Whoever interrupts a run ends the loop.
+            fire_all(board)
+            step_loop(board, 1)
+            board.state.with { mut state => let _ = change_loop<()>(mut state, 1, (0, 0), { mut one => one.checked(.Ok("blue"), 0) }) }
+            let _ = board.take_due("s")
+            board.end_run(task.id, .Interrupted)
+            assert board.loops("s").is_empty() && board.take_told("s")[0].contains("You interrupted its run")
+        })
+        assert again
+    }
+}
+
+/// Allows everything and shows nothing.
+layer Frontend.Free: Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+test "a check that a rule or a hook forbids ends its loop" {
+    provide { std.sys.Host, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-deny")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ran = with_board({ board =>
+            let (now, _) = clock_now()
+            let _ = add_loop(owner(root), board, NewLoop { prompt: "look", by_user: true, every: 600_000, first_at: now, check: "echo hi" }) catch { gambit.tools.ToolError { .. } => { assert false; return } }
+            fire_all(board)
+            let _ = board.take_due("s")
+            board.end_run(only_loop(board).0.id, .Done)
+            gambit.files.save(gambit.paths.join(root, "hooks.json"), "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"echo not-now >&2; exit 2\"}]}]}}") ?? ()
+            let hooks = gambit.hooks.load(root, root, gambit.paths.bash_program(), false)
+            board.state.with { mut state =>
+                if state.entries[0].work.clone() is .Loop { one, config } {
+                    state.entries[0].work = .Loop { one: one.clone(), config: AgentConfig { hooks: hooks.clone(), ..config.clone() } }
+                }
+            }
+            fire_all(board)
+            step_loop(board, 1)
+            assert board.loops("s").is_empty() && board.tasks("s")[0].status == TaskStatus.Failed
+            assert board.take_told("s") == ["- Loop \"look\": A hook stopped its check: not-now It does not run again."]
+        })
+        assert ran
+    }
+}

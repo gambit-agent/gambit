@@ -1,0 +1,381 @@
+/// Reading what reviewers and checkers answer, and making one result of it.
+namespace gambit.review
+
+const MAX_SHOWN: u64 = 20
+/// Findings one checker gets.
+const CHECKED_AT_ONCE: u64 = 5
+/// Lines apart from which two findings are not about the same place.
+const NEAR_LINES: u64 = 8
+
+const STOP_WORDS: [str; 52] = [
+    "the", "and", "for", "with", "that", "this", "from", "when", "what", "which", "does", "not", "are", "was", "were", "has", "have", "can", "will",
+    "but", "into", "its", "then", "than", "too", "also", "only", "any", "all", "yes", "use", "used", "it", "is", "on", "in", "to", "of", "a", "an",
+    "or", "be", "by", "as", "at", "so", "if", "no", "do", "we", "you", "they",
+]
+
+/// A finding as a reviewer has to give it.
+@derive(std.Json, std.JsonSchema)
+pub struct FindingArgs {
+    /// File path in the workspace.
+    pub file: str,
+    /// 1-indexed line in the current file, when you can point to one.
+    pub line: Option<u64> = .None,
+    /// important: the change adds it or makes it worse; minor: real but harms little or breaks a project rule; existing: there before the change.
+    pub kind: Kind,
+    /// True for a security problem.
+    pub security: bool,
+    /// What goes wrong, in one line.
+    pub problem: str,
+    /// For whom and when it goes wrong, in one or two sentences.
+    pub input: str,
+    /// One line: a command you ran with its output, or the exact path through the code.
+    pub proof: str,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ReviewerArgs {
+    /// Real problems in this change. Empty when there are none.
+    pub findings: Vec<FindingArgs>,
+}
+
+@derive(std.Eq, std.Show, Copy, std.Json, std.JsonSchema)
+pub enum VerdictArg {
+    confirmed,
+    refuted,
+    undecided,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct VerdictArgs {
+    /// The internal finding id, such as F1.
+    pub id: str,
+    pub verdict: VerdictArg,
+    /// Why, with proof from the code or a command.
+    pub reason: str,
+    /// Id of an earlier finding in the list with the same cause, so that fixing one fixes both. Leave out otherwise.
+    pub sameAs: Option<str> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct CheckerArgs {
+    /// One verdict for every finding id.
+    pub verdicts: Vec<VerdictArgs>,
+}
+
+fn text_at(value: std.json.Value, name: str) -> str {
+    let .Some(found) = value.get_view(name) else { return "" }
+    (found.as_str() ?? "").trim().clone()
+}
+
+fn list_at(value: std.json.Value, name: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = value.get_view(name) else { return .None }
+    if !found.is_array() {
+        return .None
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..found.len() {
+        if found.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    .Some(out)
+}
+
+/// What one reviewer found.
+@derive(std.Eq, std.Show)
+pub struct Answer {
+    pub reviewer: str,
+    /// It gave a list of findings at all.
+    pub ok: bool = false,
+    pub findings: Vec<Finding> = [],
+    pub unreadable: u64 = 0,
+}
+
+/// Reads an answer. What is usable is kept, the rest counted.
+pub fn read_answer(reviewer: str, text: str) -> Answer {
+    let value = std.json.Value.parse(text) ?? std.json.Value.Null
+    let .Some(items) = list_at(value, "findings") else { return Answer { reviewer: reviewer.clone() } }
+    let out = Answer { reviewer: reviewer.clone(), ok: true }
+    for item in items {
+        let (file, problem, input, proof) = (text_at(item, "file"), text_at(item, "problem"), text_at(item, "input"), text_at(item, "proof"))
+        if file.is_empty() || problem.is_empty() || input.is_empty() || proof.is_empty() {
+            out.unreadable += 1
+            continue
+        }
+        let line: Option<u64> = if item.get_view("line") is .Some(number) {
+            let read = std.num.parse_u64((number.as_str() ?? number.encode()).trim()) ?? 0
+            if read > 0 { .Some(read) } else { .None }
+        } else {
+            .None
+        }
+        let kind: Kind = match std.text.lower(text_at(item, "kind")) {
+            "minor" => .minor,
+            "existing" => .existing,
+            _ => .important,
+        }
+        let security = if item.get_view("security") is .Some(flag) { flag.as_bool() ?? false } else { false }
+        out.findings.push(Finding { file: file.replace("\\", "/"), line, kind, security, problem, input, proof, reviewers: [reviewer.clone()] })
+    }
+    out
+}
+
+/// The words that tell one problem from another.
+fn telling_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in "${std.text.lower(text)} ".chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            word.push_char(c)
+            continue
+        }
+        let is_common = false
+        for known in STOP_WORDS {
+            is_common = is_common || known == word
+        }
+        if word.len() > 2 && !is_common && !out.contains(word) {
+            out.push(word.clone())
+        }
+        word = ""
+    }
+    out
+}
+
+fn plain_file(file: str) -> str { if file.starts_with("./") { file[2..].clone() } else { file.clone() } }
+
+/// Names a finding across the reviews of a conversation.
+pub fn Finding.key(finding: Finding) -> str {
+    let words = telling_words(finding.problem)
+    words.sort()
+    "${plain_file(finding.file)}|${std.text.join(words, " ")}"
+}
+
+fn is_same(a: Finding, b: Finding) -> bool {
+    if plain_file(a.file) != plain_file(b.file) {
+        return false
+    }
+    if a.line is .Some(x) && b.line is .Some(y) && (if x > y { x - y } else { y - x }) > NEAR_LINES {
+        return false
+    }
+    let (left, right) = (telling_words(a.problem), telling_words(b.problem))
+    if left.is_empty() || right.is_empty() {
+        return std.text.lower(a.problem) == std.text.lower(b.problem)
+    }
+    left.filter({ word => right.contains(word) }).len() * 10 >= std.num.min(left.len(), right.len()) * 6
+}
+
+fn rank(kind: Kind) -> u64 {
+    match kind {
+        .important => 0,
+        .minor => 1,
+        .existing => 2,
+    }
+}
+
+/// Adds what another finding about the same problem says.
+fn Finding.merge(mut finding: Finding, other: Finding) {
+    if rank(other.kind) < rank(finding.kind) {
+        finding.kind = other.kind
+    }
+    finding.security = finding.security || other.security
+    if finding.line.is_none() {
+        finding.line = other.line
+    }
+    for reviewer in other.reviewers {
+        if !finding.reviewers.contains(reviewer) {
+            finding.reviewers.push(reviewer.clone())
+        }
+    }
+}
+
+/// The findings of all reviewers, each problem once. Their place in the list is their id.
+pub fn merge_answers(answers: Vec<Answer>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for answer in answers {
+        for finding in answer.findings {
+            let known = false
+            for i in 0..out.len() {
+                if !known && is_same(out[i], finding) {
+                    out[i].merge(finding)
+                    known = true
+                }
+            }
+            if !known {
+                out.push(finding.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn finding_id(index: u64) -> str { "F${index + 1}" }
+
+/// Who checks which findings, by their place: a few each, those about one file together.
+pub fn group_for_check(findings: Vec<Finding>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let current: Vec<u64> = []
+    let done: Vec<str> = []
+    for finding in findings {
+        let file = plain_file(finding.file)
+        if done.contains(file) {
+            continue
+        }
+        let same: Vec<u64> = []
+        for i in 0..findings.len() {
+            if plain_file(findings[i].file) == file {
+                same.push(i)
+            }
+        }
+        done.push(file)
+        if !current.is_empty() && current.len() + same.len() > CHECKED_AT_ONCE {
+            out.push(std.mem.take(mut current))
+        }
+        current.append_move(same)
+    }
+    if !current.is_empty() {
+        out.push(current)
+    }
+    out
+}
+
+/// What the checkers said.
+@derive(std.Eq, std.Show)
+pub struct Checks {
+    /// By id: the verdict, why, and an earlier finding with the same cause.
+    verdicts: Vec<(str, VerdictArg, str, str)> = [],
+    /// Ids whose checker gave no usable answer.
+    failed: Vec<str> = [],
+    /// There was a check at all.
+    ran: bool = false,
+}
+
+/// Adds the answer of one checker, who had the findings `ids`.
+pub fn Checks.add(mut checks: Checks, ids: Vec<str>, text: str) {
+    checks.ran = true
+    let value = std.json.Value.parse(text) ?? std.json.Value.Null
+    let .Some(items) = list_at(value, "verdicts") else {
+        for id in ids {
+            checks.failed.push(id.clone())
+        }
+        return
+    }
+    for item in items {
+        let id = text_at(item, "id")
+        let verdict: VerdictArg = match std.text.lower(text_at(item, "verdict")) {
+            "confirmed" => .confirmed,
+            "refuted" => .refuted,
+            "undecided" => .undecided,
+            _ => continue,
+        }
+        if ids.contains(id) && !checks.verdicts.any({ known => known.0 == id }) {
+            checks.verdicts.push((id, verdict, text_at(item, "reason"), text_at(item, "sameAs")))
+        }
+    }
+}
+
+/// Makes the result. `interrupted` says why the review did not get to its end, or is empty.
+pub fn conclude(plan: Plan, answers: Vec<Answer>, findings: Vec<Finding>, checks: Checks, changed: Vec<str>, interrupted: str) -> Result {
+    let refuted: u64 = 0
+    let missing = false
+    let seen_before: Vec<Mention> = []
+    let kept: Vec<(str, Finding)> = []
+    for i in 0..findings.len() {
+        let id = finding_id(i)
+        let verdict: Verdict = .undecided
+        let reason = ""
+        let twin = ""
+        let judged = checks.verdicts.filter { known => known.0 == id }
+        if judged.is_empty() {
+            missing = true
+            reason = if checks.failed.contains(id) {
+                "The check agent failed or did not return a usable answer for this finding."
+            } else if !interrupted.is_empty() {
+                "The review was interrupted before the check finished."
+            } else {
+                "The check did not give a verdict for this finding."
+            }
+        } else {
+            let (_, what, why, same) = judged[0]
+            match what {
+                .refuted => {
+                    refuted += 1
+                    continue
+                },
+                .confirmed => verdict = .confirmed,
+                .undecided => reason = if why.is_empty() { "The check could not decide this finding." } else { why.clone() },
+            }
+            twin = same.clone()
+        }
+        let one = Finding { verdict, reason, ..findings[i].clone() }
+        let merged = false
+        for k in 0..kept.len() {
+            if kept[k].0 == twin && twin != id && kept[k].1.verdict == verdict {
+                kept[k].1.merge(one)
+                merged = true
+            }
+        }
+        if merged {
+            continue
+        }
+        if !plan.fix && !plan.show_all && plan.seen.contains(one.key()) {
+            seen_before.push(one.mention())
+            continue
+        }
+        kept.push((id, one))
+    }
+    let all: Vec<Finding> = kept.map { entry => entry.1.clone() }
+    all.sort_by { a, b =>
+        let by_kind = rank(a.kind).cmp(rank(b.kind))
+        if a.kind != b.kind {
+            by_kind
+        } else if a.security != b.security {
+            if a.security { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.file != b.file {
+            a.file.cmp(b.file)
+        } else {
+            (a.line ?? 1_000_000_000).cmp(b.line ?? 1_000_000_000)
+        }
+    }
+    let shown = all.filter { finding => plan.show_all || finding.kind == Kind.important || finding.security }
+    let hidden = all.filter { finding => !(plan.show_all || finding.kind == Kind.important || finding.security) }
+    let omitted = if shown.len() > MAX_SHOWN { shown.len() - MAX_SHOWN } else { 0 }
+    shown.truncate(std.num.min(shown.len(), MAX_SHOWN))
+
+    let failed: Vec<str> = answers.filter({ answer => !answer.ok }).map { answer => answer.reviewer.clone() }
+    let unreadable: u64 = 0
+    for answer in answers {
+        unreadable += answer.unreadable
+    }
+    let why = if !interrupted.is_empty() {
+        interrupted.clone()
+    } else if !failed.is_empty() {
+        "${if failed.len() == 1 { "A reviewer" } else { "Reviewers" }} failed or did not return structured findings: ${std.text.join(failed, ", ")}."
+    } else if unreadable > 0 {
+        "${count_text(unreadable, "finding")} from the reviewers could not be read."
+    } else if !checks.failed.is_empty() {
+        "A check agent failed or did not return structured verdicts."
+    } else if missing {
+        "The check did not give a verdict for every finding."
+    } else {
+        ""
+    }
+    Result {
+        target: plan.target.label.clone(),
+        fix: plan.fix,
+        deep: plan.deep,
+        complete: why.is_empty(),
+        incompleteReason: why,
+        findings: shown,
+        refuted,
+        unreadable,
+        alreadySeen: seen_before,
+        omitted,
+        notShown: hidden.map { finding => finding.mention() },
+        changedDuringReview: changed.clone(),
+        skippedFiles: plan.target.skipped.clone(),
+        reviewMdChanged: plan.rules.is_changed,
+        notLookedAt: if plan.deep { [] } else { ["code elsewhere that uses the changed code, such as its callers", "tests and docs outside the change"] },
+    }
+}
+
+/// The findings a conversation is to fix.
+pub fn Result.to_fix(result: Result) -> Vec<Finding> { result.findings.filter { finding => finding.kind == Kind.important && finding.verdict == Verdict.confirmed } }

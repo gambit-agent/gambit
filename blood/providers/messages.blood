@@ -1,0 +1,372 @@
+/// Anthropic's messages.
+///
+/// Claude signs its thinking. The blocks go back word for word, in their old places; where the
+/// conversation before them has changed, as after a summary, Anthropic is asked to drop them.
+namespace gambit.providers
+
+const API_VERSION: str = "2026-10-21"
+const BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
+const INTERLEAVED_BETA: str = "interleaved-thinking-2025-05-14"
+
+@derive(std.Json)
+struct MessagesBody {
+    model: str,
+    max_tokens: u64,
+    @std.Json(omit_empty)
+    system: Vec<TextPart> = [],
+    /// A list of exchanges, encoded one by one.
+    @std.Json(raw: true)
+    messages: str,
+    stream: bool = true,
+    @std.Json(omit_empty)
+    tools: Vec<MessagesTool> = [],
+    @std.Json(omit_empty)
+    thinking: Option<ClaudeThinking> = .None,
+    @std.Json(omit_empty)
+    output_config: Option<OutputConfig> = .None,
+}
+
+struct Exchange {
+    role: str,
+    /// Blocks, each as JSON.
+    content: Vec<str>,
+}
+
+fn Exchange.json(exchange: Exchange) -> str { "{\"role\":\"${exchange.role}\",\"content\":${json_list(exchange.content)}}" }
+
+@derive(std.Json)
+struct MessagesTool {
+    name: str,
+    description: str,
+    @std.Json(raw: true)
+    input_schema: str,
+}
+
+@derive(std.Json)
+struct ClaudeThinking {
+    type: str,
+    @std.Json(omit_empty)
+    display: Option<str> = .None,
+    @std.Json(omit_empty)
+    budget_tokens: Option<u64> = .None,
+    @std.Json(omit_empty)
+    block_binding: Option<Binding> = .None,
+}
+
+@derive(std.Json)
+struct Binding { prefix_mismatch_behavior: str = "drop_block" }
+
+@derive(std.Json)
+struct OutputConfig { effort: str }
+
+@derive(std.Json)
+struct ToolUse {
+    type: str = "tool_use",
+    id: str,
+    name: str,
+    @std.Json(raw: true)
+    input: str,
+}
+
+@derive(std.Json)
+struct ToolResultPart {
+    type: str = "tool_result",
+    tool_use_id: str,
+    content: str,
+    @std.Json(omit_empty)
+    cache_control: Option<Switch> = .None,
+}
+
+/// Most tokens a model may answer with, its thinking included.
+fn claude_room(name: str) -> u64 {
+    let .Some(version) = claude_version(name) else { return 32_000 }
+    if version.is_adaptive() {
+        128_000
+    } else if version.major == 4 && version.minor >= 5 {
+        64_000
+    } else if version.major == 4 {
+        32_000
+    } else {
+        8_192
+    }
+}
+
+@derive(std.Json)
+struct ClaudeBytes {
+    type: str = "base64",
+    media_type: str,
+    data: str,
+}
+
+@derive(std.Json)
+struct ClaudeImage {
+    type: str = "image",
+    source: ClaudeBytes,
+}
+
+/// Tool results and what the user writes next are one message to Anthropic.
+fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Exchange>) {
+    let system: Vec<TextPart> = []
+    let out: Vec<Exchange> = []
+    let points = cache_points(messages)
+    for i in 0..messages.len() {
+        let message = messages[i]
+        let text = message.content ?? ""
+        let mark: Option<Switch> = if points.contains(i) { .Some(Switch { type: "ephemeral" }) } else { .None }
+        if message.role == "system" {
+            system.push(TextPart { text: text.clone(), cache_control: .Some(Switch { type: "ephemeral" }) })
+            continue
+        }
+        if message.role == "assistant" {
+            let content = original_items(message, model)
+            if content.is_empty() {
+                if !text.trim().is_empty() {
+                    content.push(std.json.encode(TextPart { text: text.clone() }))
+                }
+                for call in message.tool_calls {
+                    let input = if is_object(call.function.arguments) { call.function.arguments.clone() } else { "{}" }
+                    content.push(std.json.encode(ToolUse { id: call.id.clone(), name: call.function.name.clone(), input }))
+                }
+            }
+            if !content.is_empty() {
+                out.push(Exchange { role: "assistant", content })
+            }
+            continue
+        }
+        let part = if message.role == "tool" {
+            std.json.encode(ToolResultPart { tool_use_id: (message.tool_call_id ?? "").clone(), content: text.clone(), cache_control: mark })
+        } else if text.trim().is_empty() && message.pictures.is_empty() {
+            continue
+        } else {
+            std.json.encode(TextPart { text: text.clone(), cache_control: mark })
+        }
+        if out.is_empty() || out[out.len() - 1].role != "user" {
+            out.push(Exchange { role: "user", content: [] })
+        }
+        for picture in message.pictures {
+            out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: picture.data.clone() } }))
+        }
+        out[out.len() - 1].content.push(part)
+    }
+    (system, out)
+}
+
+/// Models that take a budget refuse to think when the calls being answered came without thinking.
+fn lacks_thinking(messages: Vec<Message>, model: ModelName) -> bool {
+    for i in 0..messages.len() {
+        let message = messages[messages.len() - 1 - i]
+        if message.role == "user" {
+            return false
+        }
+        if !message.tool_calls.is_empty() {
+            return !(if message.original is .Some(original) { fits(original, model) && original.items.contains("thinking") } else { false })
+        }
+    }
+    false
+}
+
+/// Whether this model decides by itself how much to think.
+fn is_adaptive(model: ModelName) -> bool { if claude_version(model.name) is .Some(version) { version.is_adaptive() } else { false } }
+
+fn messages_body(request: ChatRequest, model: ModelName) -> str {
+    let (more, content) = exchanges(request.messages, model)
+    let system: Vec<TextPart> = if request.system.is_empty() { [] } else { [TextPart { text: request.system.clone(), cache_control: .Some(Switch { type: "ephemeral" }) }] }
+    system.append_move(more)
+    let max_tokens = std.num.min(request.max_tokens ?? claude_room(model.name), claude_room(model.name))
+    let body = MessagesBody {
+        model: model.name.clone(),
+        max_tokens,
+        system,
+        messages: json_list(content.map { one => one.json() }),
+        tools: request.tools.map { tool => MessagesTool { name: tool.function.name.clone(), description: tool.function.description.clone(), input_schema: tool.function.parameters.clone() } },
+    }
+    let effort = efforts_of(model).nearest(request.effort)
+    if is_adaptive(model) {
+        body.thinking = .Some(ClaudeThinking { type: "adaptive", display: .Some("summarized"), block_binding: .Some(Binding {}) })
+        if effort is .Some(chosen) {
+            body.output_config = .Some(OutputConfig { effort: chosen.clone() })
+        }
+    } else if !lacks_thinking(request.messages, model) {
+        // How much of the answer may be thinking.
+        let share: u64 = match effort ?? "none" {
+            "low" => 10,
+            "medium" => 30,
+            "high" => 60,
+            _ => 0,
+        }
+        if share > 0 {
+            body.thinking = .Some(ClaudeThinking { type: "enabled", budget_tokens: .Some(std.num.max(max_tokens * share / 100, 1_024)) })
+        }
+    }
+    std.json.encode(body)
+}
+
+/// The betas a request makes use of, separated by commas.
+fn messages_betas(request: ChatRequest, model: ModelName) -> str {
+    if is_adaptive(model) {
+        BINDING_BETA.clone()
+    } else if wants_interleaving(model.name, efforts_of(model).nearest(request.effort)) {
+        INTERLEAVED_BETA.clone()
+    } else {
+        ""
+    }
+}
+
+/// A block of the answer being written.
+@derive(std.Eq, std.Show)
+enum Part {
+    Text { text: str },
+    Thinking { text: str, signature: str },
+    /// The place of the call.
+    Call { at: u64 },
+    /// One that has nothing more to come, such as thinking that Anthropic keeps to itself.
+    Whole { json: str },
+}
+
+@derive(std.Json)
+struct KeptThinking {
+    type: str = "thinking",
+    thinking: str,
+    signature: str,
+}
+
+struct MessagesReader {
+    parts: Vec<Part> = [],
+    fresh: u64 = 0,
+}
+
+fn MessagesReader.open_part(mut reader: MessagesReader, mut draft: Draft, block: std.json.Cursor, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    match block.str_or("type", "")? {
+        "text" => {
+            let text = block.str_or("text", "")?
+            reader.parts.push(.Text(text.clone()))
+            draft.say(text, on_event)
+        }
+        "thinking" => {
+            let text = block.str_or("thinking", "")?
+            reader.parts.push(.Thinking { text: text.clone(), signature: block.str_or("signature", "")? })
+            // One thought after another.
+            let gap = if draft.reasoning.is_empty() || draft.reasoning.ends_with("\n") { "" } else { "\n\n" }
+            draft.think("${gap}${text}", on_event)
+        }
+        "tool_use" => {
+            reader.parts.push(.Call(draft.calls.len()))
+            draft.calls.push(PartialCall { id: block.str_or("id", "")?, name: block.str_or("name", "")? })
+            true
+        }
+        _ => {
+            reader.parts.push(.Whole(block.decode<std.json.Value>()?.encode()))
+            true
+        }
+    }
+}
+
+fn MessagesReader.add(mut reader: MessagesReader, mut draft: Draft, at: u64, delta: std.json.Cursor, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    if at >= reader.parts.len() {
+        return true
+    }
+    match delta.str_or("type", "")? {
+        "text_delta" => {
+            let more = delta.str_or("text", "")?
+            if reader.parts[at].clone() is .Text(text) {
+                reader.parts[at] = .Text("${text}${more}")
+            }
+            return draft.say(more, on_event)
+        }
+        "thinking_delta" => {
+            let more = delta.str_or("thinking", "")?
+            if reader.parts[at].clone() is .Thinking { text, signature } {
+                reader.parts[at] = .Thinking { text: "${text}${more}", signature: signature.clone() }
+            }
+            return draft.think(more, on_event)
+        }
+        "signature_delta" => if reader.parts[at].clone() is .Thinking { text, .. } {
+            reader.parts[at] = .Thinking { text: text.clone(), signature: delta.str_or("signature", "")? }
+        },
+        "input_json_delta" => if reader.parts[at].clone() is .Call(call) {
+            draft.calls[call].arguments.push(delta.str_or("partial_json", "")?)
+        },
+        _ => (),
+    }
+    true
+}
+
+/// Numbers in later events stand for the whole answer so far.
+fn read_messages_usage(mut reader: MessagesReader, mut draft: Draft, usage: std.json.Cursor) fails { std.json.Bad } {
+    reader.fresh = usage.opt_u64("input_tokens")? ?? reader.fresh
+    draft.usage.cache_read = usage.opt_u64("cache_read_input_tokens")? ?? draft.usage.cache_read
+    draft.usage.cache_write = usage.opt_u64("cache_creation_input_tokens")? ?? draft.usage.cache_write
+    draft.usage.completion_tokens = usage.opt_u64("output_tokens")? ?? draft.usage.completion_tokens
+    draft.usage.prompt_tokens = reader.fresh + draft.usage.cache_read + draft.usage.cache_write
+    draft.usage.total_tokens = draft.usage.prompt_tokens + draft.usage.completion_tokens
+    draft.usage.cost = usage.opt_f64("cost")? ?? draft.usage.cost
+}
+
+/// Takes one event. False when no more is wanted.
+fn MessagesReader.take(mut reader: MessagesReader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    if data == "[DONE]" {
+        return false
+    }
+    let event = std.json.Cursor.new(data)
+    match event.str_or("type", "")? {
+        "message_start" => if event.opt_field("message")? is .Some(message) {
+            draft.model = message.opt_str("model")?
+            if message.opt_field("usage")? is .Some(usage) {
+                read_messages_usage(mut reader, mut draft, usage)?
+            }
+        },
+        "content_block_start" => if event.opt_field("content_block")? is .Some(block) {
+            return reader.open_part(mut draft, block, on_event)?
+        },
+        "content_block_delta" => if event.opt_field("delta")? is .Some(delta) {
+            return reader.add(mut draft, event.u64_or("index", 0)?, delta, on_event)?
+        },
+        "message_delta" => {
+            if event.opt_field("usage")? is .Some(usage) {
+                read_messages_usage(mut reader, mut draft, usage)?
+            }
+            if event.opt_field("delta")? is .Some(delta) && delta.opt_str("stop_reason")? is .Some(reason) {
+                draft.finish_reason = .Some(reason.clone())
+                if reason == "refusal" {
+                    let why = ""
+                    if delta.opt_field("stop_details")? is .Some(details) {
+                        why = details.opt_str("explanation")? ?? details.opt_str("category")? ?? ""
+                    }
+                    draft.failure = .Some(.Refused("Claude declined to answer this${if why.is_empty() { "." } else { ": ${why}" }}"))
+                    return false
+                }
+            }
+        }
+        "message_stop" => return false,
+        "error" => {
+            let why = "the provider reported an error"
+            if event.opt_field("error")? is .Some(error) {
+                why = error.opt_str("message")? ?? why
+            }
+            draft.failure = .Some(.BadStream(why))
+            return false
+        }
+        _ => (),
+    }
+    true
+}
+
+/// Keeps the blocks as they came, which is how the signatures stay good.
+fn MessagesReader.finish(reader: MessagesReader, mut draft: Draft) {
+    for part in reader.parts {
+        match part {
+            .Text(text) => if !text.is_empty() {
+                draft.items.push(std.json.encode(TextPart { text: text.clone() }))
+            },
+            .Thinking { text, signature } => if !signature.is_empty() {
+                draft.items.push(std.json.encode(KeptThinking { thinking: text.clone(), signature: signature.clone() }))
+            },
+            .Call(at) => {
+                let call = draft.calls[at]
+                let input = if is_object(call.arguments) { call.arguments.clone() } else { "{}" }
+                draft.items.push(std.json.encode(ToolUse { id: call.id.clone(), name: call.name.clone(), input }))
+            }
+            .Whole(json) => draft.items.push(json.clone()),
+        }
+    }
+}

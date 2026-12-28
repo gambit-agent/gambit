@@ -1,0 +1,240 @@
+/// Unified diffs as lines, and those lines as rows.
+namespace gambit.tui
+
+/// Unchanged lines shown around a change in the conversation.
+const CHANGE_CONTEXT: u64 = 1
+/// Below this share of common text, two lines are not versions of each other, in percent.
+const MIN_COMMON: u64 = 40
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ChangeKind {
+    Same,
+    Added,
+    Removed,
+}
+
+/// One line of a change.
+@derive(std.Eq, std.Show)
+pub struct ChangeLine {
+    pub kind: ChangeKind,
+    /// In the file as it is now, or before for a removed line.
+    pub number: u64,
+    /// The number before of a line that stayed.
+    pub old: u64 = 0,
+    pub text: str,
+    /// The part that differs from the line it replaces, or that replaces it, in bytes.
+    pub mark_from: u64 = 0,
+    pub mark_to: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChangedFile {
+    pub path: str,
+    /// Its name before, when it was renamed.
+    pub old_path: str = "",
+    pub is_new: bool = false,
+    pub is_gone: bool = false,
+    pub lines: Vec<ChangeLine> = [],
+}
+
+/// The names in `diff --git a/old b/new`.
+fn header_names(text: str) -> Option<(str, str)> {
+    let rest = if text.starts_with("diff --git a/") { text[13..].trim_end().clone() } else { return .None }
+    let at = rest.find(" b/") ?? return .None
+    let old = rest[0..at].clone()
+    let new = rest[at + 3..].clone()
+    .Some((old, new))
+}
+
+pub fn read_change(patch: str) -> Vec<ChangedFile> {
+    let files: Vec<ChangedFile> = []
+    let rows = diff.patch_rows(patch)
+    let old_name: str = ""
+    // Named by git, but not yet by the lines before its first change. Binary files never are.
+    let is_open = false
+    while rows.next() is .Some(row) {
+        match row {
+            .Meta { text, .. } => if header_names(std.text.from_utf8_lossy(text.slice(patch))) is .Some((old, new)) {
+                files.push(ChangedFile { path: new.clone(), old_path: if old == new { "" } else { old.clone() } })
+                is_open = true
+            },
+            .OldFile { label, .. } => old_name = std.text.from_utf8_lossy(label.slice(patch)),
+            .NewFile { label, .. } => {
+                let name = std.text.from_utf8_lossy(label.slice(patch))
+                let gone = name == "/dev/null"
+                let shown = if gone { old_name.clone() } else { name }
+                let path = if shown.starts_with("a/") || shown.starts_with("b/") { shown[2..].clone() } else { shown }
+                let old_path = if is_open { files[files.len() - 1].old_path.clone() } else { "" }
+                if is_open {
+                    files.truncate(files.len() - 1)
+                }
+                is_open = false
+                files.push(ChangedFile { path, old_path, is_new: old_name == "/dev/null", is_gone: gone })
+            }
+            .Context { old_line, new_line, text, .. } => add_line(mut files, ChangeLine { kind: .Same, number: new_line, old: old_line, text: std.text.from_utf8_lossy(text.slice(patch)) }),
+            .Add { new_line, text, .. } => add_line(mut files, ChangeLine { kind: .Added, number: new_line, text: std.text.from_utf8_lossy(text.slice(patch)) }),
+            .Delete { old_line, text, .. } => add_line(mut files, ChangeLine { kind: .Removed, number: old_line, text: std.text.from_utf8_lossy(text.slice(patch)) }),
+            _ => (),
+        }
+    }
+    for i in 0..files.len() {
+        mark_changes(mut files[i].lines)
+    }
+    files
+}
+
+fn add_line(mut files: Vec<ChangedFile>, line: ChangeLine) {
+    if files.is_empty() {
+        files.push(ChangedFile { path: "" })
+    }
+    files[files.len() - 1].lines.push(ChangeLine { text: line.text.trim_end().replace("\t", "    "), ..line.clone() })
+}
+
+/// Finds what changed inside of lines that were replaced one by one.
+fn mark_changes(mut lines: Vec<ChangeLine>) {
+    let at: u64 = 0
+    while at < lines.len() {
+        if lines[at].kind != ChangeKind.Removed {
+            at += 1
+            continue
+        }
+        let added = at
+        while added < lines.len() && lines[added].kind == ChangeKind.Removed {
+            added += 1
+        }
+        let end = added
+        while end < lines.len() && lines[end].kind == ChangeKind.Added {
+            end += 1
+        }
+        if end - added == added - at {
+            for i in 0..added - at {
+                if differing_parts(lines[at + i].text, lines[added + i].text) is .Some((before, after)) {
+                    lines[at + i].mark_from = before.0
+                    lines[at + i].mark_to = before.1
+                    lines[added + i].mark_from = after.0
+                    lines[added + i].mark_to = after.1
+                }
+            }
+        }
+        at = end
+    }
+}
+
+fn is_word(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' || byte == '$' || byte >= 128 }
+
+/// Where two versions of a line differ, in whole words. `.None` when they have little in common.
+fn differing_parts(left: str, right: str) -> Option<((u64, u64), (u64, u64))> {
+    let shortest = std.num.min(left.len(), right.len())
+    let start: u64 = 0
+    while start < shortest && left.byte(start) == right.byte(start) {
+        start += 1
+    }
+    let end: u64 = 0
+    while end < shortest - start && left.byte(left.len() - 1 - end) == right.byte(right.len() - 1 - end) {
+        end += 1
+    }
+    while start > 0 && is_word(left.byte(start - 1)) && ((start < left.len() && is_word(left.byte(start))) || (start < right.len() && is_word(right.byte(start)))) {
+        start -= 1
+    }
+    while end > 0 && is_word(left.byte(left.len() - end)) && ((end < left.len() && is_word(left.byte(left.len() - 1 - end))) || (end < right.len() && is_word(right.byte(right.len() - 1 - end)))) {
+        end -= 1
+    }
+    let common = left[0..start].trim().len() + left[left.len() - end..].trim().len()
+    if common * 100 < std.num.max(left.trim().len(), right.trim().len()) * MIN_COMMON {
+        return .None
+    }
+    .Some(((start, left.len() - end), (start, right.len() - end)))
+}
+
+/// Puts a background behind the bytes `from..to` of a line.
+fn highlight(pieces: Vec<Piece>, from: u64, to: u64, ground: Ink) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    for piece in pieces {
+        let end = at + piece.text.len()
+        let (a, b) = (std.num.min(std.num.max(from, at), end) - at, std.num.min(std.num.max(to, at), end) - at)
+        let parts: Vec<(u64, u64, bool)> = [(0, a, false), (a, b, true), (b, piece.text.len(), false)]
+        for (start, stop, marked) in parts {
+            if start < stop {
+                out.push(Piece { text: piece.text[start..stop].clone(), ground: if marked { .Some(ground) } else { piece.ground }, ..piece.clone() })
+            }
+        }
+        at = end
+    }
+    out
+}
+
+/// A line without its number: coloured as code, with what changed marked.
+fn code_pieces(line: ChangeLine, mut highlighter: gambit.markdown.Highlighter) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    for span in highlighter.line(line.text) {
+        let piece = piece_of(span)
+        pieces.push(if line.kind == ChangeKind.Same { Piece { ink: .Muted, ..piece } } else { piece })
+    }
+    if line.mark_from == line.mark_to { pieces } else { highlight(pieces, line.mark_from, line.mark_to, if line.kind == ChangeKind.Added { .AddedMark } else { .RemovedMark }) }
+}
+
+fn sign_of(kind: ChangeKind) -> (str, Ink, Option<Ink>) {
+    match kind {
+        .Same => (" ", .LineNumber, .None),
+        .Added => ("+", .Added, .Some(.SuccessGround)),
+        .Removed => ("-", .Removed, .Some(.ErrorGround)),
+    }
+}
+
+fn count_lines(files: Vec<ChangedFile>, kind: ChangeKind) -> u64 {
+    let count: u64 = 0
+    for file in files {
+        for line in file.lines {
+            if line.kind == kind {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+fn has_change_near(lines: Vec<ChangeLine>, at: u64) -> bool {
+    let from = if at > CHANGE_CONTEXT { at - CHANGE_CONTEXT } else { 0 }
+    for i in from..std.num.min(at + CHANGE_CONTEXT + 1, lines.len()) {
+        if lines[i].kind != ChangeKind.Same {
+            return true
+        }
+    }
+    false
+}
+
+/// A change as rows, cut off after `most`.
+pub fn change_rows(patch: str, most: u64) -> Vec<Row> { draw_change(read_change(patch), most) }
+
+fn draw_change(files: Vec<ChangedFile>, most: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let hidden: u64 = 0
+    for file in files {
+        if files.len() > 1 && out.len() < most {
+            out.push(Row { pieces: [Piece { text: file.path.clone(), ink: .Heading }] })
+        }
+        let highlighter = gambit.markdown.Highlighter.new(gambit.markdown.language_of(file.path))
+        for i in 0..file.lines.len() {
+            let line = file.lines[i]
+            let code = code_pieces(line, mut highlighter)
+            if !has_change_near(file.lines, i) {
+                continue
+            }
+            if out.len() >= most {
+                hidden += if line.kind == ChangeKind.Same { 0 } else { 1 }
+                continue
+            }
+            let (sign, ink, ground) = sign_of(line.kind)
+            let digits = std.text.show(line.number)
+            let pad = if digits.len() < 3 { blanks(3 - digits.len()) } else { "" }
+            let pieces: Vec<Piece> = [Piece { text: "${pad}${digits} ${sign} ", ink }]
+            pieces.append_move(code)
+            out.push(Row { pieces, ground })
+        }
+    }
+    if hidden > 0 {
+        out.push(Row { pieces: [Piece { text: "    … ${hidden} more changed ${if hidden == 1 { "line" } else { "lines" }} · Ctrl+O shows more", ink: .Muted }] })
+    }
+    out
+}

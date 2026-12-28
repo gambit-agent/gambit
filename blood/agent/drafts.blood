@@ -1,0 +1,66 @@
+/// What the conversation and its agents know of each other's changes of files.
+namespace gambit.agent
+
+/// Look again after this long, in case a call of the bell was missed.
+const NEXT_LOOK_NS: u64 = 20_000_000
+
+/// On the board, or for one who works alone.
+layer gambit.tools.Drafts.OnBoard(board: view Option<Board>): gambit.tools.Drafts needs { std.sys.Fs } {
+    fn claim(paths: Vec<str>) {
+        let .Some(shared) = board else { return }
+        while !shared.claim_files(paths) {
+            shared.changed.wait_one(FILES, NEXT_LOOK_NS)
+        }
+    }
+    fn release(paths: Vec<str>) {
+        let .Some(shared) = board else { return }
+        shared.release_files(paths)
+    }
+    fn recall(path: str) -> Option<str> {
+        let .Some(shared) = board else { return .None }
+        // Mostly there is nothing, and then the disk is left alone.
+        if !shared.state.with({ mut state => state.recent.has(path) }) {
+            return .None
+        }
+        let .Some(now) = gambit.files.look(path) else { return .None }
+        shared.state.with { mut state => state.recent.find(path, now) }
+    }
+    fn keep(path: str, text: str) {
+        let .Some(shared) = board else { return }
+        let .Some(now) = gambit.files.look(path) else { return }
+        shared.state.with { mut state => state.recent.add(path, text, now) }
+    }
+}
+
+/// The bell for files that are free again: the first work gets number 1.
+const FILES: u64 = 0
+
+/// Takes all of these files, or none of them when somebody else changes one.
+fn Board.claim_files(board: Board, paths: Vec<str>) -> bool {
+    board.state.with { mut state =>
+        for path in paths {
+            if state.claimed.any({ one => gambit.paths.same(one, path) }) {
+                state.is_awaited = true
+                return false
+            }
+        }
+        for path in paths {
+            state.claimed.push(path.clone())
+        }
+        true
+    }
+}
+
+fn Board.release_files(board: Board, paths: Vec<str>) {
+    let is_awaited = board.state.with { mut state =>
+        for path in paths {
+            if state.claimed.find_index({ one => one == path }) is .Some(i) {
+                let _ = state.claimed.swap_remove(i) ?? ""
+            }
+        }
+        std.mem.take(mut state.is_awaited)
+    }
+    if is_awaited {
+        board.changed.ring_one(FILES)
+    }
+}

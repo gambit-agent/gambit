@@ -1,0 +1,162 @@
+/// A grid of cells for drawings, where lines that meet are joined.
+namespace gambit.markdown
+
+const UP: u8 = 1
+const RIGHT: u8 = 2
+const DOWN: u8 = 4
+const LEFT: u8 = 8
+
+@derive(std.Eq, Copy)
+enum Pencil {
+    Solid,
+    Dotted,
+    Thick,
+}
+
+@derive(Copy)
+struct Cell {
+    /// Sides that a line leaves to.
+    links: u8 = 0,
+    pencil: Pencil = .Solid,
+    /// A letter, or 0. It hides the line.
+    glyph: u32 = 0,
+    tint: Tint = .Body,
+    /// The right half of a wide letter.
+    taken: bool = false,
+}
+
+struct Canvas {
+    cols: u64,
+    rows: u64,
+    cells: Vec<Cell>,
+}
+
+fn Canvas.new(cols: u64, rows: u64) -> Canvas { Canvas { cols, rows, cells: Vec.filled<Cell>(cols * rows, Cell {}) } }
+
+/// Draws a letter. What is outside of the grid is left out.
+fn Canvas.put(mut c: Canvas, col: i64, row: i64, glyph: u32, tint: Tint) {
+    if col >= 0 && row >= 0 && col.to_u64() < c.cols && row.to_u64() < c.rows {
+        let at = row.to_u64() * c.cols + col.to_u64()
+        c.cells[at].glyph = glyph
+        c.cells[at].tint = tint
+    }
+}
+
+fn Canvas.write(mut c: Canvas, col: i64, row: i64, text: str, tint: Tint) {
+    let at = col
+    for letter in text.chars() {
+        let one = ""
+        std.text.push_char(mut one, std.text.Char(letter))
+        let wide = width_of(one) == 2
+        c.put(at, row, letter, tint)
+        if wide && at >= 0 && row >= 0 && (at + 1).to_u64() < c.cols && row.to_u64() < c.rows {
+            c.cells[row.to_u64() * c.cols + (at + 1).to_u64()].taken = true
+        }
+        at += if wide { 2 } else { 1 }
+    }
+}
+
+fn Canvas.link(mut c: Canvas, col: i64, row: i64, links: u8, pencil: Pencil) {
+    if col >= 0 && row >= 0 && col.to_u64() < c.cols && row.to_u64() < c.rows {
+        let at = row.to_u64() * c.cols + col.to_u64()
+        c.cells[at].pencil = if c.cells[at].links == 0 { pencil } else if c.cells[at].pencil == pencil { pencil } else { .Solid }
+        c.cells[at].links |= links
+    }
+}
+
+fn sign(n: i64) -> i64 { if n > 0 { 1 } else if n < 0 { -1 } else { 0 } }
+
+/// A line along a row or a column, ends included.
+fn Canvas.line(mut c: Canvas, from: (i64, i64), to: (i64, i64), pencil: Pencil) {
+    let (col, row) = from
+    let (dx, dy) = (sign(to.0 - col), sign(to.1 - row))
+    if dx != 0 && dy != 0 {
+        return
+    }
+    let (ahead, behind) = if dx > 0 { (RIGHT, LEFT) } else if dx < 0 { (LEFT, RIGHT) } else if dy > 0 { (DOWN, UP) } else { (UP, DOWN) }
+    while (col, row) != to {
+        c.link(col, row, ahead, pencil)
+        col += dx
+        row += dy
+        c.link(col, row, behind, pencil)
+    }
+}
+
+/// Corners of a box: upper left, upper right, lower left, lower right.
+fn Canvas.frame(mut c: Canvas, from: (i64, i64), to: (i64, i64), corners: [str; 4], tint: Tint) {
+    for col in from.0 + 1..to.0 {
+        c.write(col, from.1, "─", tint)
+        c.write(col, to.1, "─", tint)
+    }
+    for row in from.1 + 1..to.1 {
+        c.write(from.0, row, "│", tint)
+        c.write(to.0, row, "│", tint)
+    }
+    c.write(from.0, from.1, corners[0], tint)
+    c.write(to.0, from.1, corners[1], tint)
+    c.write(from.0, to.1, corners[2], tint)
+    c.write(to.0, to.1, corners[3], tint)
+}
+
+/// Forgets what stands in an area, so that nothing shines through a box.
+fn Canvas.clear(mut c: Canvas, from: (i64, i64), to: (i64, i64)) {
+    for row in from.1..to.1 + 1 {
+        for col in from.0..to.0 + 1 {
+            if col >= 0 && row >= 0 && col.to_u64() < c.cols && row.to_u64() < c.rows {
+                c.cells[row.to_u64() * c.cols + col.to_u64()] = Cell {}
+            }
+        }
+    }
+}
+
+const JOINTS: [str; 16] = [" ", "│", "─", "└", "│", "│", "┌", "├", "─", "┘", "─", "┴", "┐", "┤", "┬", "┼"]
+
+fn joint(cell: Cell) -> str {
+    let plain = JOINTS[cell.links.to_u64()].clone()
+    match (cell.pencil, plain) {
+        (.Dotted, "─") => "╌",
+        (.Dotted, "│") => "┆",
+        (.Thick, "─") => "━",
+        (.Thick, "│") => "┃",
+        _ => plain,
+    }
+}
+
+/// The rows of the drawing, without the empty space around it.
+fn Canvas.lines(c: Canvas) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for row in 0..c.rows {
+        let spans: Vec<Span> = []
+        for col in 0..c.cols {
+            let cell = c.cells[row * c.cols + col]
+            if cell.taken {
+                continue
+            }
+            let (text, tint) = if cell.links != 0 && (cell.glyph == 0 || cell.tint == Tint.Rule) {
+                (joint(cell), Tint.Muted)
+            } else if cell.glyph != 0 {
+                let one = ""
+                std.text.push_char(mut one, std.text.Char(cell.glyph))
+                (one, cell.tint)
+            } else {
+                (" ", Tint.Body)
+            }
+            if !spans.is_empty() && spans[spans.len() - 1].tint == tint {
+                spans[spans.len() - 1].text.push(text)
+            } else {
+                spans.push(Span { text, tint })
+            }
+        }
+        while !spans.is_empty() && spans[spans.len() - 1].text.trim_end().is_empty() {
+            spans.truncate(spans.len() - 1)
+        }
+        out.push(Line { spans })
+    }
+    while !out.is_empty() && out[out.len() - 1].spans.is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    while !out.is_empty() && out[0].spans.is_empty() {
+        out = out.slice(1, out.len())
+    }
+    out
+}

@@ -1,0 +1,214 @@
+/// What the task that reads from the editor and those that run its conversations share.
+namespace gambit.acp
+
+/// How often to look again, in case a call was missed.
+const LOOK_AGAIN_NS: u64 = 500_000_000
+
+/// What is set for a conversation.
+@derive(std.Eq, std.Show)
+struct Setup {
+    model: str = "",
+    effort: Option<str> = .None,
+    host: Option<str> = .None,
+    mode: gambit.permissions.Mode = .Normal,
+    models: Vec<gambit.providers.ModelInfo> = [],
+    /// `~/.gambit`, where the choice of a model is kept.
+    data_dir: str = "",
+}
+
+/// A prompt that waits for its turn, with the request to answer.
+struct Asked {
+    request: jsonrpc.Id,
+    input: Input,
+}
+
+struct Entry {
+    session: str,
+    cwd: str,
+    setup: Setup,
+    /// Waits here for the task that runs it.
+    room: Option<Room> = .None,
+    asked: Option<Asked> = .None,
+    /// A prompt is being worked on.
+    busy: bool = false,
+    /// The user wants it to stop.
+    stopping: bool = false,
+    closed: bool = false,
+}
+
+/// A request to the editor.
+struct Waiting {
+    id: i64,
+    /// The result as JSON, or nothing when it failed.
+    reply: Option<Option<str>> = .None,
+}
+
+pub struct DeskState {
+    entries: Vec<Entry> = [],
+    waiting: Vec<Waiting> = [],
+    next: i64 = 1,
+}
+
+@derive(Copy)
+struct Desk {
+    state: view std.sync.Mutex<DeskState>,
+    changed: view gambit.bell.Bell,
+    /// Held while a message is written.
+    out: view std.sync.Mutex<u64>,
+}
+
+fn place_of(state: DeskState, session: str) -> Option<u64> { state.entries.find_index { entry => entry.session == session && !entry.closed } }
+
+fn Desk.send(desk: Desk, line: std.bytes.Bytes) needs { std.sys.Stdio } {
+    let whole = "${std.text.from_utf8_lossy(line)}\n"
+    // An editor that is gone also closes the other end, which ends the program.
+    desk.out.with { mut count =>
+        count += 1
+        std.sys.Stdio.write_out(whole) ?? ()
+    }
+}
+
+fn Desk.answer<T: std.Json>(desk: Desk, id: jsonrpc.Id, result: T) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, result, mut out)
+    desk.send(out)
+}
+
+fn Desk.refuse(desk: Desk, id: jsonrpc.Id, error: jsonrpc.RpcError) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    desk.send(out)
+}
+
+/// Tells the editor something about a conversation.
+fn Desk.tell<T: std.Json>(desk: Desk, session: str, move update: T) needs { std.sys.Stdio } {
+    let params = std.json.encode(Update { sessionId: session.clone(), update })
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into("session/update", .Some(params), mut out) ?? return
+    desk.send(out)
+}
+
+fn Desk.say(desk: Desk, session: str, text: str) needs { std.sys.Stdio } {
+    if !text.is_empty() {
+        desk.tell(session, Chunk { sessionUpdate: "agent_message_chunk", content: TextContent { text: text.clone() } })
+    }
+}
+
+/// Asks the editor and waits. `.None` when it does not answer or the user stops the work.
+fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Option<str> needs { std.sys.Stdio } {
+    let id = desk.state.with { mut state =>
+        let id = state.next
+        state.next += 1
+        state.waiting.push(Waiting { id })
+        id
+    }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(.Int(id), method, .Some(std.json.encode(params)), mut out) ?? return .None
+    desk.send(out)
+    loop {
+        if desk.collect(id, session) is .Some(result) {
+            return result.clone()
+        }
+        desk.changed.wait(LOOK_AGAIN_NS)
+    }
+}
+
+/// The answer to a request, once there is one or nobody waits for it any more.
+fn Desk.collect(desk: Desk, id: i64, session: str) -> Option<Option<str>> {
+    let stopping = desk.is_stopping(session)
+    desk.state.with { mut state =>
+        for i in 0..state.waiting.len() {
+            if state.waiting[i].id == id {
+                let given = state.waiting[i].reply.clone()
+                if given.is_some() || stopping {
+                    state.waiting.retain { one => one.id != id }
+                    return .Some(given ?? .None)
+                }
+                return .None
+            }
+        }
+        .Some(.None)
+    }
+}
+
+/// An answer of the editor.
+fn Desk.take_reply(desk: Desk, id: i64, reply: Option<str>) {
+    desk.state.with { mut state =>
+        if state.waiting.find_index({ one => one.id == id }) is .Some(at) {
+            state.waiting[at].reply = .Some(reply.clone())
+        }
+    }
+    desk.changed.ring()
+}
+
+fn Desk.setup(desk: Desk, session: str) -> Option<Setup> {
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { .Some(state.entries[at].setup.clone()) } else { .None } }
+}
+
+/// Changes what is set for a conversation. Answers with how it is then.
+fn Desk.change(desk: Desk, session: str, edit: |mut Setup| -> ()) -> Setup {
+    desk.state.with { mut state =>
+        let at = place_of(state, session) ?? return Setup {}
+        edit(mut state.entries[at].setup)
+        state.entries[at].setup.clone()
+    }
+}
+
+/// Hands a prompt on. False while another one is worked on.
+fn Desk.hand_on(desk: Desk, session: str, asked: Asked) -> bool {
+    let taken = desk.state.with { mut state =>
+        let at = place_of(state, session) ?? return false
+        if state.entries[at].busy {
+            return false
+        }
+        state.entries[at].busy = true
+        state.entries[at].stopping = false
+        state.entries[at].asked = .Some(Asked { request: asked.request.clone(), input: asked.input.clone() })
+        true
+    }
+    desk.changed.ring()
+    taken
+}
+
+/// The next prompt of the conversation at `place`, or `.None` once it is closed. One that came
+/// just before that is still handed out, because it wants an answer.
+fn Desk.next(desk: Desk, place: u64) -> Option<Asked> {
+    loop {
+        let (asked, open) = desk.state.with { mut state => (std.mem.take(mut state.entries[place].asked), !state.entries[place].closed) }
+        if asked.is_some() || !open {
+            return asked
+        }
+        desk.changed.wait(LOOK_AGAIN_NS)
+    }
+}
+
+fn Desk.finish(desk: Desk, place: u64) { desk.state.with { mut state => state.entries[place].busy = false } }
+
+/// Whether a conversation was closed while a turn ran, and that has not ended yet.
+fn Desk.is_ending(desk: Desk, session: str) -> bool { desk.state.with { mut state => state.entries.any { entry => entry.session == session && entry.closed && entry.busy } } }
+
+fn Desk.stop(desk: Desk, session: str) {
+    desk.state.with { mut state =>
+        if place_of(state, session) is .Some(at) {
+            state.entries[at].stopping = true
+        }
+    }
+    desk.changed.ring()
+}
+
+fn Desk.is_stopping(desk: Desk, session: str) -> bool {
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].stopping } else { true } }
+}
+
+/// Closes a conversation, or all of them for an empty name.
+fn Desk.close(desk: Desk, session: str) {
+    desk.state.with { mut state =>
+        for i in 0..state.entries.len() {
+            if session.is_empty() || state.entries[i].session == session {
+                state.entries[i].stopping = true
+                state.entries[i].closed = true
+            }
+        }
+    }
+    desk.changed.ring()
+}

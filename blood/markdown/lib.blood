@@ -1,0 +1,367 @@
+/// Lays Markdown out for a terminal.
+namespace gambit.markdown
+
+/// Something a block stands in: a quote, or an item of a list.
+struct Nest {
+    /// In front of its first row, and of the others.
+    first: Span,
+    rest: Span,
+    used: bool = false,
+}
+
+struct Layout {
+    cols: u64,
+    out: Vec<Line> = [],
+    nests: Vec<Nest> = [],
+    /// Number of the current item in each open list; 0 for bullets.
+    numbers: Vec<u64> = [],
+    /// The text ends inside of a code block, which is still being written.
+    is_open: bool = false,
+}
+
+fn spaces(count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(" ")
+    }
+    out
+}
+
+/// Columns left beside quotes and list markers.
+fn room(l: Layout) -> u64 {
+    let used: u64 = 0
+    for nest in l.nests {
+        used += width_of(nest.rest.text)
+    }
+    if l.cols > used + 8 { l.cols - used } else { 8 }
+}
+
+/// Adds a row, behind the markers of what it stands in.
+fn put(mut l: Layout, spans: Vec<Span>, code: bool) {
+    let row: Vec<Span> = []
+    for nest in mut l.nests {
+        row.push(if nest.used { nest.rest.clone() } else { nest.first.clone() })
+        nest.used = true
+    }
+    for span in spans {
+        row.push(span.clone())
+    }
+    l.out.push(Line { spans: row, code })
+}
+
+/// Blocks stand one row apart, but the items of a list do not.
+fn separate(mut l: Layout) {
+    if l.out.is_empty() || !l.numbers.is_empty() {
+        return
+    }
+    let row: Vec<Span> = []
+    for nest in l.nests {
+        // The first block of a quote starts where the quote does.
+        if !nest.used {
+            return
+        }
+        row.push(nest.rest.clone())
+    }
+    l.out.push(Line { spans: row })
+}
+
+/// An address without the parts people leave out.
+fn bare_address(text: str) -> str {
+    let from: u64 = 0
+    for scheme in ["https://", "http://", "mailto:"] {
+        if text.starts_with(scheme) {
+            from = scheme.len()
+        }
+    }
+    let end = if text.ends_with("/") && text.len() > from { text.len() - 1 } else { text.len() }
+    text[from..end].clone()
+}
+
+/// Collects the pieces of a paragraph.
+struct Inliner {
+    out: Vec<Span> = [],
+    base: Tint,
+    strong: u64 = 0,
+    emphasis: u64 = 0,
+    strike: u64 = 0,
+    link: Option<str> = .None,
+    /// Where the open link's label starts in `out`.
+    link_from: u64 = 0,
+}
+
+fn add(mut i: Inliner, text: str, tint: Option<Tint>) {
+    let own: Tint = if i.link.is_some() { .Link } else if i.strong > 0 && i.base == Tint.Body { .Strong } else { i.base }
+    i.out.push(Span {
+        text: text.clone(),
+        tint: tint ?? own,
+        bold: i.strong > 0,
+        italic: i.emphasis > 0,
+        strike: i.strike > 0,
+        underline: i.link.is_some(),
+    })
+}
+
+fn close_link(mut i: Inliner) {
+    let .Some(address) = std.mem.take(mut i.link) else { return }
+    let label: str = ""
+    for at in i.link_from..i.out.len() {
+        label.push(i.out[at].text)
+    }
+    // Not every terminal can open a link, so the address stays readable.
+    if !address.is_empty() && bare_address(label) != bare_address(address) {
+        i.out.push(Span { text: " <${address}>", tint: .Address })
+    }
+}
+
+fn take_inline(mut i: Inliner, event: md.Inline) {
+    match event {
+        .Text(text) => add(mut i, std.text.from_utf8_lossy(text), .None),
+        .Code(text) => add(mut i, std.text.from_utf8_lossy(text), .Some(.CodeInline)),
+        .Html(text) => add(mut i, std.text.from_utf8_lossy(text), .None),
+        .Autolink { text, .. } => i.out.push(Span { text: std.text.from_utf8_lossy(text), tint: .Link, underline: true }),
+        .Open(tag) => match tag {
+            .Strong => i.strong += 1,
+            .Em => i.emphasis += 1,
+            .Del => i.strike += 1,
+        },
+        .Close(tag) => match tag {
+            .Strong => i.strong -= 1,
+            .Em => i.emphasis -= 1,
+            .Del => i.strike -= 1,
+        },
+        .Link { dest, .. } => {
+            i.link = .Some(std.text.from_utf8_lossy(dest))
+            i.link_from = i.out.len()
+        }
+        .EndLink => close_link(mut i),
+        .Image { .. } => add(mut i, "[", .Some(.Muted)),
+        .EndImage => add(mut i, "]", .Some(.Muted)),
+        // A model's line breaks are meant, as in a chat.
+        .Break(_) => add(mut i, "\n", .None),
+    }
+}
+
+fn inline_spans(mut inlines: md.Inlines, text: [u8], base: Tint, in_cell: bool) -> Vec<Span> {
+    let i = Inliner { base }
+    if in_cell {
+        inlines.parse_cell(text, { event => take_inline(mut i, event) })
+    } else {
+        inlines.parse(text, { event => take_inline(mut i, event) })
+    }
+    i.out
+}
+
+fn put_wrapped(mut l: Layout, spans: Vec<Span>) {
+    for row in wrap(spans, room(l)) {
+        put(mut l, row, false)
+    }
+}
+
+fn put_code(mut l: Layout, language: str, text: str) {
+    let bar = Span { text: "│ ", tint: .CodeBar }
+    let name = if language.is_empty() { "text" } else { language.clone() }
+    put(mut l, [bar.clone(), Span { text: name, tint: .Muted }], true)
+    let highlighter = Highlighter.new(if language == "patch" { "diff" } else { language.clone() })
+    let width = room(l) - 3
+    for line in text.lines() {
+        for row in wrap(highlighter.line(line.replace("\t", "    ")), width) {
+            let spans: Vec<Span> = [bar.clone()]
+            for span in row {
+                spans.push(span.clone())
+            }
+            put(mut l, spans, true)
+        }
+    }
+}
+
+fn put_table(mut l: Layout, mut inlines: md.Inlines, text: [u8], table: md.TableLayout, columns: [md.TableColumn]) {
+    // Every row as its cells; the header comes first.
+    let rows: Vec<Vec<Vec<Span>>> = [[]]
+    for i in table.start..table.end {
+        rows[0].push(inline_spans(mut inlines, columns[i].cell.slice(text), .Heading, true))
+    }
+    let from = table.body
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let cells: Vec<md.Span> = []
+        md.split_table_row(text[from..end], mut cells)
+        let row: Vec<Vec<Span>> = []
+        for cell in cells {
+            row.push(inline_spans(mut inlines, cell.slice(text[from..end]), .Body, true))
+        }
+        if !row.is_empty() {
+            rows.push(row)
+        }
+        from = end + 1
+    }
+    let count = rows[0].len()
+    let widths: Vec<u64> = Vec.filled<u64>(count, 3)
+    for row in rows {
+        for c in 0..std.num.min(count, row.len()) {
+            widths[c] = std.num.max(widths[c], width_of(Line { spans: row[c].clone() }.text()))
+        }
+    }
+    let total = count * 2
+    for width in widths {
+        total += width
+    }
+    if total > room(l) + 2 {
+        return put_table_as_list(mut l, rows)
+    }
+    for r in 0..rows.len() {
+        let line: Vec<Span> = []
+        for c in 0..count {
+            let cell: Vec<Span> = if c < rows[r].len() { rows[r][c].clone() } else { [] }
+            let used = width_of(Line { spans: cell.clone() }.text())
+            let gap = widths[c] - used
+            let before = match columns[table.start + c].align {
+                .Right => gap,
+                .Center => gap / 2,
+                _ => 0,
+            }
+            line.push(Span { text: spaces(before) })
+            for span in cell {
+                line.push(Span { bold: span.bold || r == 0, ..span.clone() })
+            }
+            line.push(Span { text: spaces(gap - before + 2) })
+        }
+        put(mut l, line, false)
+        if r == 0 {
+            let rule: str = ""
+            for width in widths {
+                for _ in 0..width {
+                    rule.push("─")
+                }
+                rule.push("  ")
+            }
+            put(mut l, [Span { text: rule, tint: .Rule }], false)
+        }
+    }
+}
+
+/// For tables wider than the screen: each row as `name: value` lines.
+fn put_table_as_list(mut l: Layout, rows: Vec<Vec<Vec<Span>>>) {
+    for r in 1..rows.len() {
+        if r > 1 {
+            put(mut l, [], false)
+        }
+        for c in 0..rows[r].len() {
+            let line: Vec<Span> = [Span { text: "│ ", tint: .CodeBar }]
+            if c < rows[0].len() {
+                line.push(Span { text: "${Line { spans: rows[0][c].clone() }.text()}: ", tint: .Muted })
+            }
+            for span in rows[r][c] {
+                line.push(span.clone())
+            }
+            put_wrapped(mut l, line)
+        }
+    }
+}
+
+fn open_item(mut l: Layout, kind: md.ListKind, position: md.ItemPosition, task: md.TaskState) {
+    if position is .First { .. } {
+        separate(mut l)
+        l.numbers.push(if kind is .Ordered(start) { start } else { 0 })
+    } else if !l.numbers.is_empty() && kind is .Ordered(_) {
+        l.numbers[l.numbers.len() - 1] += 1
+    }
+    let marker = match task {
+        .Checked => "☑ ",
+        .Unchecked => "☐ ",
+        .None => if kind is .Ordered(_) { "${l.numbers[l.numbers.len() - 1]}. " } else { "• " },
+    }
+    let rest = Span { text: spaces(width_of(marker)) }
+    l.nests.push(Nest { first: Span { text: marker, tint: .Bullet, bold: true }, rest })
+}
+
+fn close_nests(mut l: Layout, count: u64) {
+    // An item can be empty: `55.` as a whole answer is a list to Markdown.
+    if count > 0 && !l.nests.is_empty() && !l.nests[l.nests.len() - 1].used {
+        put(mut l, [], false)
+    }
+    l.nests.truncate(if count < l.nests.len() { l.nests.len() - count } else { 0 })
+}
+
+fn take_block(mut l: Layout, mut inlines: md.Inlines, batch: md.Batch, block: md.Block) {
+    match block {
+        .Quote(count) => {
+            // Before its own bar is there.
+            separate(mut l)
+            for _ in 0..count {
+                let bar = Span { text: "│ ", tint: .QuoteBar }
+                l.nests.push(Nest { first: bar.clone(), rest: bar })
+            }
+        }
+        .EndQuote(count) => close_nests(mut l, count),
+        .EndList { count, .. } => {
+            close_nests(mut l, count)
+            l.numbers.truncate(if count < l.numbers.len() { l.numbers.len() - count } else { 0 })
+        }
+        .Item { kind, position, task } => open_item(mut l, kind, position, task),
+        .EndItem => close_nests(mut l, 1),
+        .Heading { level, text } => {
+            separate(mut l)
+            let spans: Vec<Span> = []
+            for span in inline_spans(mut inlines, text.slice(batch.text), if level <= 2 { .Title } else { .Heading }, false) {
+                spans.push(Span { bold: true, underline: span.underline || level == 1, ..span.clone() })
+            }
+            put_wrapped(mut l, spans)
+        }
+        .Para { text, .. } => {
+            separate(mut l)
+            put_wrapped(mut l, inline_spans(mut inlines, text.slice(batch.text), .Body, false))
+        }
+        .Rule => {
+            separate(mut l)
+            put(mut l, [Span { text: "────────────────────────────────────────", tint: .Rule }], false)
+        }
+        .Code { info, text } => {
+            separate(mut l)
+            let words = std.text.from_utf8_lossy(info.slice(batch.text)).trim().split(" ")
+            let source = std.text.from_utf8_lossy(text.slice(batch.text))
+            // While it is being written, every new line would move the drawing around.
+            if words[0].lower() == "mermaid" && !l.is_open && draw_diagram(source, room(l)) is .Some(lines) {
+                for line in lines {
+                    put(mut l, line.spans, false)
+                }
+                return
+            }
+            put_code(mut l, words[0], source)
+        }
+        .Raw(text) => {
+            separate(mut l)
+            put_wrapped(mut l, [Span { text: std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().clone() }])
+        }
+        .Table { text, layout } => {
+            separate(mut l)
+            put_table(mut l, mut inlines, text.slice(batch.text), layout, batch.columns)
+        }
+    }
+}
+
+/// Whether the text ends inside of a code block.
+fn is_unfinished(text: str) -> bool {
+    let fence = ""
+    for line in text.lines() {
+        let plain = line.trim_start()
+        if !fence.is_empty() {
+            if plain.starts_with(fence) && plain.replace(fence[0..1], "").trim().is_empty() {
+                fence = ""
+            }
+        } else if plain.starts_with("```") || plain.starts_with("~~~") {
+            fence = plain[0..3].clone()
+        }
+    }
+    !fence.is_empty()
+}
+
+/// Markdown as rows of at most `cols` columns.
+pub fn render(text: str, cols: u64) -> Vec<Line> {
+    let l = Layout { cols, is_open: is_unfinished(text) }
+    md.parse_events(text, .Gfm, { batch, mut inlines =>
+        for block in batch.events {
+            take_block(mut l, mut inlines, batch, block)
+        }
+    })
+    l.out
+}

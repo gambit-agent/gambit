@@ -1,0 +1,369 @@
+/// Which models a provider has, what they cost and how much they take in.
+namespace gambit.providers
+
+/// US dollars per token, for requests of at least `from_tokens`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: Option<f64> = .None,
+    pub cache_write: Option<f64> = .None,
+    pub from_tokens: u64 = 0,
+}
+
+/// A model someone can choose.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelInfo {
+    /// With its provider; see `model_name`.
+    pub id: str,
+    pub name: str,
+    /// Tokens it can take in; 0 when unknown.
+    pub context_length: u64 = 0,
+    /// Shortest requests first. Empty when unknown.
+    pub prices: Vec<Price> = [],
+    /// How hard it can be told to think, and what it does by itself. Empty for one that cannot.
+    pub efforts: Vec<str> = [],
+    pub usual_effort: str = "",
+}
+
+/// A host OpenRouter can send requests for a model to.
+@derive(std.Eq, std.Show)
+pub struct Host {
+    pub id: str,
+    pub name: str,
+    pub quantization: str = "",
+    pub price: Option<Price> = .None,
+}
+
+/// What a request costs at these prices.
+pub fn cost_of(usage: Usage, prices: Vec<Price>) -> f64 {
+    let chosen: Option<Price> = .None
+    for price in prices {
+        if usage.prompt_tokens >= price.from_tokens {
+            chosen = .Some(price)
+        }
+    }
+    let .Some(price) = chosen else { return 0.0 }
+    let cached = usage.cache_read + usage.cache_write
+    let fresh = if usage.prompt_tokens > cached { usage.prompt_tokens - cached } else { 0 }
+    fresh.to_f64() * price.input + usage.cache_read.to_f64() * (price.cache_read ?? price.input) + usage.cache_write.to_f64() * (price.cache_write ?? price.input) + usage.completion_tokens.to_f64() * price.output
+}
+
+/// Prices come as text or as numbers.
+fn read_price(value: Option<std.json.Value>) -> Option<f64> {
+    let .Some(given) = value else { return .None }
+    let number = given.as_f64()
+    if number.is_none() {
+        let text = given.as_str() ?? return .None
+        number = try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    }
+    // Below zero means that it depends.
+    if number is .Some(price) && price >= 0.0 { .Some(price) } else { .None }
+}
+
+@derive(std.Json)
+struct PriceEntry {
+    prompt: Option<std.json.Value> = .None,
+    completion: Option<std.json.Value> = .None,
+    input_cache_read: Option<std.json.Value> = .None,
+    input_cache_write: Option<std.json.Value> = .None,
+    min_prompt_tokens: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct Overrides { overrides: Option<Vec<PriceEntry>> = .None }
+
+fn price_from(entry: PriceEntry) -> Option<Price> {
+    let input = read_price(entry.prompt) ?? return .None
+    let output = read_price(entry.completion) ?? return .None
+    .Some(Price { input, output, cache_read: read_price(entry.input_cache_read), cache_write: read_price(entry.input_cache_write), from_tokens: entry.min_prompt_tokens ?? 0 })
+}
+
+fn prices_from(pricing: Option<std.json.Value>) -> Vec<Price> {
+    let out: Vec<Price> = []
+    let .Some(given) = pricing else { return out }
+    let text = given.encode()
+    let entry = std.json.decode<PriceEntry>(text) ?? return out
+    let .Some(first) = price_from(entry) else { return out }
+    out.push(first)
+    let more = std.json.decode<Overrides>(text) ?? Overrides {}
+    for longer in more.overrides ?? [] {
+        if longer.min_prompt_tokens.is_some() && price_from(longer) is .Some(price) {
+            out.push(price)
+        }
+    }
+    out.sort_by { a, b => a.from_tokens.cmp(b.from_tokens) }
+    out
+}
+
+/// An entry of any provider's list.
+@derive(std.Json)
+struct ModelEntry {
+    id: Option<str> = .None,
+    slug: Option<str> = .None,
+    name: Option<str> = .None,
+    display_name: Option<str> = .None,
+    context_length: Option<u64> = .None,
+    context_window: Option<u64> = .None,
+    max_input_tokens: Option<u64> = .None,
+    pricing: Option<std.json.Value> = .None,
+    supported_parameters: Option<Vec<str>> = .None,
+    visibility: Option<str> = .None,
+    priority: Option<i64> = .None,
+    default_reasoning_level: Option<str> = .None,
+    supported_reasoning_levels: Option<Vec<Level>> = .None,
+}
+
+@derive(std.Json)
+struct Level { effort: Option<str> = .None }
+
+fn ModelEntry.efforts(entry: ModelEntry, model: ModelName) -> Efforts {
+    if model.provider == Provider.OpenRouter {
+        let parameters = entry.supported_parameters ?? []
+        return if parameters.contains("reasoning") || parameters.contains("include_reasoning") { routed_efforts() } else { Efforts {} }
+    }
+    let own: Vec<str> = []
+    for level in entry.supported_reasoning_levels ?? [] {
+        if level.effort is .Some(effort) && !own.contains(effort) {
+            own.push(effort.clone())
+        }
+    }
+    if own.is_empty() { efforts_of(model) } else { Efforts { known: own, usual: (entry.default_reasoning_level ?? "").clone() } }
+}
+
+const NO_CHAT: [str; 9] = ["embedding", "whisper", "tts", "dall-e", "davinci", "babbage", "moderation", "transcribe", "realtime"]
+
+fn is_for_chat(provider: Provider, name: str) -> bool {
+    if provider != Provider.OpenAI {
+        return true
+    }
+    let id = name.lower()
+    for word in NO_CHAT {
+        if id.contains(word) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads a provider's list. Entries that make no sense are left out.
+pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
+    let found: Vec<(i64, ModelInfo)> = []
+    let doc = std.json.Cursor.new(text)
+    let list: Option<std.json.Cursor> = doc.opt_field("data") ?? .None
+    if list.is_none() {
+        list = doc.opt_field("models") ?? .None
+    }
+    let .Some(rest) = list else { return [] }
+    loop {
+        let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
+        let .Some(element) = next else { break }
+        let entry = element.decode<ModelEntry>() ?? continue
+        let name = (entry.id ?? entry.slug ?? "").clone()
+        if name.is_empty() || (entry.visibility ?? "list") != "list" || !is_for_chat(provider, name) {
+            continue
+        }
+        let model = ModelName { provider, name: name.clone() }
+        let efforts = entry.efforts(model)
+        found.push((entry.priority ?? 0, ModelInfo {
+            id: model.id(),
+            name: (entry.display_name ?? entry.name ?? name).clone(),
+            context_length: entry.context_length ?? entry.context_window ?? entry.max_input_tokens ?? 0,
+            prices: prices_from(entry.pricing),
+            efforts: efforts.known.clone(),
+            usual_effort: efforts.usual.clone(),
+        }))
+    }
+    let is_ranked = provider == Provider.ChatGPT || provider == Provider.Codex
+    if is_ranked {
+        found.sort_by { a, b => b.0.cmp(a.0) }
+    } else {
+        found.sort_by { a, b => a.1.id.cmp(b.1.id) }
+    }
+    found.map { one => one.1.clone() }
+}
+
+/// What to offer when a provider's list cannot be had.
+pub fn usual_models(provider: Provider) -> Vec<ModelInfo> {
+    definition(provider).usual_models.map { name =>
+        let model = ModelName { provider, name: name.clone() }
+        let efforts = efforts_of(model)
+        ModelInfo { id: model.id(), name: name.clone(), efforts: efforts.known, usual_effort: efforts.usual }
+    }
+}
+
+/// Window sizes by a part of the name, the first that fits. For models no list tells about.
+const WINDOWS: [(str, u64); 9] = [
+    ("claude-3", 200_000), ("claude-haiku-4", 200_000), ("claude-opus-4-5", 200_000), ("claude-sonnet-4-5", 200_000), ("claude", 1_000_000),
+    ("gpt-5", 400_000), ("gpt-4.1", 1_000_000), ("gpt-4o", 128_000), ("glm-4", 200_000),
+]
+
+/// Tokens a model takes in going by its name, or 0.
+pub fn usual_window(model: ModelName) -> u64 {
+    let name = model.name.lower()
+    for (part, size) in WINDOWS {
+        if name.contains(part) {
+            return size
+        }
+    }
+    0
+}
+
+/// Gets a small document from a provider.
+fn fetch(url: str, provider: Provider, access: Access) -> str needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let request = with_access(http.ClientRequest.get(url), provider, access)?
+    request.timeout = http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 30_000 }
+    let stream = http.HttpStream.open(request, transport(provider, access.base_url)) catch { error => fail ChatError.Http { detail: error.describe() } }
+    let status = stream.status()
+    let body = try stream.read_all_text()
+    http.HttpStream.close(move stream)
+    match body {
+        .Err(error) => fail ChatError.Http { detail: error.describe() },
+        .Ok(text) => {
+            if status < 200 || status >= 300 {
+                fail ChatError.Status { status, detail: read_error(text).0, wait_ms: .None }
+            }
+            text.clone()
+        }
+    }
+}
+
+/// The provider's own list. Fails when the key is no good, except with Z.AI, which has no list.
+pub fn list_models(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let url = match provider {
+        .ZAI => return usual_models(provider),
+        // Versions of the codex program are meant; older ones get an empty list.
+        .ChatGPT | .Codex => "${access.base_url}/models?client_version=1.0.0",
+        .Anthropic => "${access.base_url}/models?limit=1000",
+        _ => "${access.base_url}/models",
+    }
+    // OpenRouter shows its list to everybody, so it says nothing about the key.
+    let models = parse_models(provider, fetch(url, provider, access)?)
+    if provider == Provider.LMStudio { with_windows(models, access) } else if models.is_empty() { usual_models(provider) } else { models }
+}
+
+/// Whether a key is good. `.None` when it is, or when there is no way to tell.
+pub fn check(provider: Provider, access: Access) -> Option<ChatError> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    if provider == Provider.OpenRouter {
+        return (try fetch("${access.base_url}/key", provider, access)).err()
+    }
+    (try list_models(provider, access)).err()
+}
+
+@derive(std.Json)
+struct LocalModel {
+    id: str = "",
+    loaded_context_length: Option<u64> = .None,
+    max_context_length: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct LocalModels { data: Vec<LocalModel> = [] }
+
+/// LM Studio tells elsewhere with what window a model is loaded.
+fn with_windows(models: Vec<ModelInfo>, access: Access) -> Vec<ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let root = if access.base_url.ends_with("/v1") { access.base_url[0..access.base_url.len() - 3].clone() } else { "${access.base_url}/" }
+    let text = fetch("${root}api/v0/models", .LMStudio, access) ?? return models.clone()
+    let known = std.json.decode<LocalModels>(text) ?? LocalModels {}
+    models.map { model =>
+        let size: u64 = model.context_length
+        for local in known.data {
+            if "lmstudio:${local.id}" == model.id {
+                size = local.loaded_context_length ?? local.max_context_length ?? size
+            }
+        }
+        ModelInfo { context_length: size, ..model.clone() }
+    }
+}
+
+@derive(std.Json)
+struct HostEntry {
+    tag: Option<str> = .None,
+    provider_name: Option<str> = .None,
+    quantization: Option<str> = .None,
+    pricing: Option<std.json.Value> = .None,
+}
+
+fn parse_hosts(text: str) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let data = std.json.Cursor.new(text).opt_field("data") ?? .None
+    let list: Option<std.json.Cursor> = if data is .Some(found) { found.opt_field("endpoints") ?? .None } else { .None }
+    let .Some(rest) = list else { return out }
+    loop {
+        let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
+        let .Some(element) = next else { break }
+        let entry = element.decode<HostEntry>() ?? continue
+        let name = (entry.provider_name ?? "").clone()
+        let tag = (entry.tag ?? name).clone()
+        let id = tag.trim().lower()
+        if id.is_empty() || out.any({ host => host.id == id }) {
+            continue
+        }
+        let quantization = (entry.quantization ?? "").clone()
+        let prices = prices_from(entry.pricing)
+        out.push(Host {
+            id: id.clone(),
+            name: if name.is_empty() { id.clone() } else { name },
+            quantization: if quantization == "unknown" { "" } else { quantization },
+            price: if prices.is_empty() { .None } else { .Some(prices[0]) },
+        })
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// The hosts OpenRouter has for one of its models.
+pub fn list_hosts(name: str, access: Access) -> Vec<Host> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    parse_hosts(fetch("${access.base_url}/models/${name}/endpoints", .OpenRouter, access)?)
+}
+
+/// Sends JSON to a provider and answers with the status and the body, for what is not a turn.
+pub fn post_json(provider: Provider, access: Access, path: str, move body: str) -> (u16, str) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let request = with_access(http.ClientRequest.post("${access.base_url}/${path}"), provider, access)?
+    request.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 45_000, idle_ms: 45_000, total_ms: 45_000 }
+    request.body = .Json { data: body }
+    let stream = http.HttpStream.open(request, transport(provider, access.base_url)) catch { error => fail ChatError.Http { detail: error.describe() } }
+    let status = stream.status()
+    let text = try stream.read_all_text()
+    http.HttpStream.close(move stream)
+    match text {
+        .Ok(said) => (status, said.clone()),
+        .Err(error) => fail ChatError.Http { detail: error.describe() },
+    }
+}

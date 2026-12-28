@@ -1,0 +1,298 @@
+/// Sending a request and reading the answer while it is written, with new attempts when the
+/// provider or the way there has a bad moment.
+namespace gambit.providers
+
+/// Attempts after the first one, and how long to wait before the first of them.
+const RETRIES: u64 = 3
+const FIRST_WAIT_NS: u64 = 2_000_000_000
+/// Whoever wants to be left alone for longer is not waited for.
+const LONGEST_WAIT_MS: u64 = 60_000
+/// Models may think for long without a word.
+const SILENCE_MS: u64 = 300_000
+/// How often to look whether the user stopped while waiting.
+const NAP_NS: u64 = 100_000_000
+/// Most of an error that is shown.
+const MAX_ERROR: u64 = 600
+const MAX_ERROR_BODY: u64 = 1_000_000
+const READ_BYTES: u64 = 65_536
+/// Open connections to one provider, and how long an unused one is kept: servers close theirs after
+/// a minute or more.
+const MAX_CONNECTIONS: u64 = 256
+const IDLE_MS: u64 = 55_000
+
+/// The three forms of an answer.
+@derive(std.Eq, Copy)
+enum Form {
+    Chat,
+    Responses,
+    Messages,
+}
+
+fn form_of(provider: Provider) -> Form {
+    match provider {
+        .OpenAI | .ChatGPT | .Codex => .Responses,
+        .Anthropic => .Messages,
+        .OpenRouter | .LMStudio | .ZAI => .Chat,
+    }
+}
+
+/// Reads the events of any of them. Only the reader for `form` is used.
+struct Reader {
+    form: Form,
+    chat: ChatReader = ChatReader {},
+    responses: ResponsesReader = ResponsesReader {},
+    messages: MessagesReader = MessagesReader {},
+}
+
+fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    match reader.form {
+        .Chat => reader.chat.take(mut draft, data, on_event)?,
+        .Responses => reader.responses.take(mut draft, data, on_event)?,
+        .Messages => reader.messages.take(mut draft, data, on_event)?,
+    }
+}
+
+fn Reader.finish(reader: Reader, mut draft: Draft, model: ModelName) {
+    match reader.form {
+        .Chat => reader.chat.finish(mut draft, model),
+        // Its items are complete when they arrive.
+        .Responses => (),
+        .Messages => reader.messages.finish(mut draft),
+    }
+}
+
+fn with_header(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { ChatError } {
+    request.with_header(name, value) catch { _ => fail ChatError.InvalidHeader { detail: "${name} cannot be sent" } }
+}
+
+/// Adds what lets `access` in.
+fn with_access(move request: http.ClientRequest, provider: Provider, access: Access) -> http.ClientRequest fails { ChatError } {
+    let out = with_header(request, "User-Agent", "gambit")?
+    if provider == Provider.Anthropic {
+        out = with_header(out, "anthropic-version", API_VERSION)?
+        return with_header(out, "x-api-key", access.key)?
+    }
+    if !access.key.is_empty() {
+        out = with_header(out, "Authorization", "Bearer ${access.key}")?
+    }
+    if provider == Provider.OpenRouter {
+        out = with_header(out, "HTTP-Referer", "https://github.com/gambit-agent/gambit")?
+        out = with_header(out, "X-Title", "Gambit")?
+    }
+    if !access.account.is_empty() {
+        out = with_header(out, "chatgpt-account-id", access.account)?
+        out = with_header(out, "originator", "gambit")?
+    }
+    out
+}
+
+/// Only what stays on this machine or in the user's network may go without encryption.
+fn is_own_server(provider: Provider, base_url: str) -> bool {
+    provider == Provider.LMStudio || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
+}
+
+fn transport(provider: Provider, base_url: str) -> http.StreamConfig {
+    let is_own = is_own_server(provider, base_url)
+    http.StreamConfig { allow_http: is_own, allow_private_ips: is_own }
+}
+
+/// How connections to providers are kept. Every agent has a request of its own. Whether a server may
+/// be reached without encryption is decided for each request, by `attempt`.
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: true, allow_private_ips: true, max_idle_per_host: MAX_CONNECTIONS, max_idle_total: MAX_CONNECTIONS, max_conns_per_host: MAX_CONNECTIONS,
+        idle_pool_timeout_ms: IDLE_MS,
+    }
+}
+
+fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest fails { ChatError } {
+    let (path, body) = match form_of(model.provider) {
+        .Responses => ("responses", responses_body(request, model)),
+        .Messages => ("messages", messages_body(request, model)),
+        .Chat => ("chat/completions", chat_body(request, model)),
+    }
+    let out = with_access(http.ClientRequest.post("${access.base_url}/${path}"), model.provider, access)?
+    out = with_header(out, "Accept", "text/event-stream")?
+    let betas = if model.provider == Provider.Anthropic { messages_betas(request, model) } else { "" }
+    if !betas.is_empty() {
+        out = with_header(out, "anthropic-beta", betas)?
+    }
+    if model.provider == Provider.ChatGPT || model.provider == Provider.Codex {
+        out = with_header(out, "OpenAI-Beta", "responses=experimental")?
+    }
+    if model.provider == Provider.OpenRouter && wants_interleaving(model.name, request.effort) {
+        out = with_header(out, "x-anthropic-beta", INTERLEAVED_BETA)?
+    }
+    out.timeout = http.ClientTimeout { idle_ms: SILENCE_MS, ..http.ClientTimeout.streaming() }
+    out.body = .Json { data: body }
+    out
+}
+
+/// What a provider says is wrong, from the body of its answer.
+fn read_error(body: str) -> (str, Option<str>) {
+    let doc = std.json.Cursor.new(body)
+    let place = (doc.opt_field("error") ?? .None) ?? doc
+    let limit = usage_limit(place) ?? .None
+    // OpenRouter passes on what the provider behind it said.
+    let raw: Option<str> = .None
+    if (place.opt_field("metadata") ?? .None) is .Some(metadata) {
+        raw = metadata.opt_str("raw") ?? .None
+    }
+    let said = (place.opt_str("message") ?? .None) ?? (doc.opt_str("detail") ?? .None) ?? body.trim()
+    let text = if raw is .Some(more) && !more.is_empty() { "${said} (${more.trim()})" } else { said }
+    if text.len() > MAX_ERROR {
+        text = "${text[0..text.floor_char_boundary(MAX_ERROR)]}..."
+    }
+    (if text.is_empty() { "it did not say why" } else { text }, limit)
+}
+
+fn wait_wish(milliseconds: Option<str>, seconds: Option<str>) -> Option<u64> {
+    if milliseconds is .Some(text) {
+        return .Some(std.num.parse_u64(text.trim()) ?? return .None)
+    }
+    .Some((std.num.parse_u64((seconds ?? "").trim()) ?? return .None) * 1_000)
+}
+
+/// Reads the whole of an error, which is short.
+fn read_rest(mut body: http.BodyHandle) -> str needs { http.Client } {
+    let kept: Vec<u8> = []
+    while kept.len() < MAX_ERROR_BODY {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => break }
+        kept.append_move(chunk.data)
+        if chunk.done {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(kept)
+}
+
+/// Reads the answer while it comes. Answers with what went wrong.
+fn read_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    let reader = Reader { form: form_of(model.provider) }
+    let parser = http.SseParser.new()
+    while !stopped() {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return .Some(.Http(error.describe())) }
+        let at: u64 = 0
+        loop {
+            let event = parser.step(chunk.data, mut at) catch { http.BadReply { .. } => return .Some(.BadStream("the answer makes no sense")) }
+            let .Some(one) = event else { break }
+            let going = reader.take(mut draft, one.data, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+            if !going {
+                reader.finish(mut draft, model)
+                return .None
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    reader.finish(mut draft, model)
+    .None
+}
+
+/// One attempt. `draft` tells afterwards whether anything had arrived. Connections stay open for the
+/// next request: opening one costs several trips to the provider.
+fn attempt(
+    access: Access,
+    request: ChatRequest,
+    model: ModelName,
+    mut draft: Draft,
+    on_event: |Event| -> bool,
+    stopped: || -> bool,
+) -> Turn needs { http.Client } fails { ChatError } {
+    if !is_own_server(model.provider, access.base_url) && !access.base_url.starts_with("https://") {
+        fail ChatError.Http { detail: "${access.base_url} is not encrypted" }
+    }
+    let ready = build_request(access, request, model)?
+    let opened = http.Client.open(ready) catch {
+        error => fail ChatError.Http { detail: error.describe() }
+    }
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status < 200 || status >= 300 {
+        let wait_ms = wait_wish(headers.get("retry-after-ms"), headers.get("retry-after"))
+        let text = read_rest(mut body)
+        http.Client.close_body_quiet(move body)
+        let (detail, limit) = read_error(text)
+        if limit is .Some(reached) {
+            fail ChatError.Refused { detail: reached.clone() }
+        }
+        fail ChatError.Status { status, detail, wait_ms }
+    }
+    let problem = read_answer(mut body, model, mut draft, on_event, stopped)
+    http.Client.close_body_quiet(move body)
+    if draft.failure is .Some(failure) {
+        fail failure.clone()
+    }
+    if problem is .Some(error) {
+        fail error.clone()
+    }
+    if !draft.is_begun() && draft.finish_reason.is_none() && !stopped() {
+        fail ChatError.BadStream { detail: "the answer ended before it began" }
+    }
+    std.mem.replace(mut draft, Draft {}).turn(request.model)
+}
+
+/// Whether the same request may go better in a moment.
+fn is_passing(error: ChatError) -> bool {
+    match error {
+        .Http(_) | .BadStream(_) => true,
+        .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
+        .InvalidHeader(_) | .Refused(_) => false,
+    }
+}
+
+/// Whether a provider turned down what it is given back of its own thinking.
+fn is_about_original(error: ChatError) -> bool {
+    let .Status { status, detail, .. } = error else { return false }
+    let text = detail.lower()
+    status == 400 && (text.contains("signature") || text.contains("encrypted") || text.contains("thinking") || text.contains("reasoning"))
+}
+
+/// Waits, unless the user stops it.
+fn wait(delay_ns: u64, stopped: || -> bool) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + delay_ns
+    while !stopped() && std.sys.Clock.now() < end {
+        let left = end - std.num.min(std.sys.Clock.now(), end)
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(NAP_NS, left).to_i64() })
+    }
+}
+
+/// Asks a model. `on_event` sees text and thinking as they arrive; when it answers false, or
+/// `stopped` true, the turn ends with what there is.
+pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bool, stopped: || -> bool) -> Turn needs {
+    http.Client,
+    std.sys.Clock,
+} fails { ChatError } {
+    let model = model_name(request.model)
+    // The request without what a provider has turned down, once it has.
+    let bare: Option<ChatRequest> = .None
+    let plan = schedule.exponential(FIRST_WAIT_NS)
+    plan = plan.with_recurs(RETRIES) catch { schedule.Error { .. } => schedule.recurs(RETRIES) }
+    let driver = plan.start_at(std.sys.Clock.now())
+    loop {
+        let draft = Draft {}
+        let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
+            .Ok(turn) => return turn,
+            .Err(error) => error,
+        }
+        // What was said cannot be taken back.
+        if draft.is_begun() || stopped() {
+            fail error
+        }
+        if bare.is_none() && is_about_original(error) {
+            bare = .Some(ChatRequest { messages: request.messages.map { message => Message { original: .None, ..message.clone() } }, ..request.clone() })
+            continue
+        }
+        if !is_passing(error) {
+            fail error
+        }
+        let hint: Option<u64> = if error is .Status { wait_ms: .Some(wish), .. } { .Some(wish * 1_000_000) } else { .None }
+        match driver.step(std.sys.Clock.now(), 0, hint) {
+            .Continue { delay_ns, .. } => wait(delay_ns, stopped),
+            .Done => fail error,
+        }
+        if stopped() {
+            fail error
+        }
+    }
+}

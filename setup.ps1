@@ -1,25 +1,17 @@
 $ErrorActionPreference = "Stop"
 
-# Source checkout bootstrap. For released binaries, prefer install.ps1.
+# Builds Gambit from this checkout and installs it. For released programs, use install.ps1.
 
 Set-Location $PSScriptRoot
 
-if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
-  Write-Error "Bun is required. Install it from https://bun.sh, then rerun setup.ps1."
+if (-not (Get-Command blood -ErrorAction SilentlyContinue)) {
+  Write-Error "Blood 0.0.25 is required. Install it from https://github.com/anomalyco/blood, then run setup.ps1 again."
   exit 1
 }
 
-bun install
-bun run tsc --noEmit
-bun build --compile --outfile=gambit.exe src/gambit.tsx
+New-Item -ItemType Directory -Force -Path out | Out-Null
+blood build gambit.app.main --release -o out\gambit.exe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$binDir = if ($env:GAMBIT_BIN_DIR) { $env:GAMBIT_BIN_DIR } else { Join-Path $HOME ".local\bin" }
-New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-Copy-Item -Force ".\gambit.exe" (Join-Path $binDir "gambit.exe")
-
-Write-Host ""
-Write-Host "Installed gambit.exe to $binDir"
-if (($env:Path -split ";") -notcontains $binDir) {
-  Write-Host "Add this directory to PATH before running gambit from a new terminal:"
-  Write-Host "  $binDir"
-}
+.\out\gambit.exe install @args
+exit $LASTEXITCODE

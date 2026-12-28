@@ -1,0 +1,632 @@
+/// The task that runs turns and everything else that waits: files, network and the user's answers.
+namespace gambit.tui
+
+/// What both threads look at while a turn runs.
+pub struct Controls {
+    pub stop: std.sync.Atomic<bool>,
+    pub mode: std.sync.Atomic<u8>,
+    /// The mode to go back to when the plan is approved.
+    pub before_plan: std.sync.Atomic<u8>,
+    /// Tokens the model takes in, or 0.
+    pub window: std.sync.Atomic<u64>,
+    /// The user chose to stop at the spending limit. Nobody asks again until they send something.
+    pub halted: std.sync.Atomic<bool>,
+}
+
+const MODES: [gambit.permissions.Mode; 4] = [
+    gambit.permissions.Mode.Normal, gambit.permissions.Mode.Plan, gambit.permissions.Mode.AutoAccept, gambit.permissions.Mode.AcceptEdits,
+]
+
+pub fn mode_number(mode: gambit.permissions.Mode) -> u8 {
+    for i in 0..MODES.len() {
+        if MODES[i] == mode {
+            return i.to_u8()
+        }
+    }
+    0
+}
+
+pub fn Controls.new(mode: gambit.permissions.Mode) -> Controls {
+    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64), halted: std.sync.Atomic.new(false) }
+}
+
+fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.mode.load(.Acquire).to_u64()] }
+
+fn current_window(controls: Controls) -> u64 { controls.window.load(.Acquire) }
+
+/// Notes the mode to go back to after Plan mode.
+fn keep_mode(controls: Controls) { controls.before_plan.store(controls.mode.load(.Acquire), .Release) }
+
+fn mode_before_plan(controls: Controls) -> gambit.permissions.Mode { MODES[controls.before_plan.load(.Acquire).to_u64()] }
+
+fn is_halted(controls: Controls) -> bool { controls.halted.load(.Acquire) }
+
+fn set_halted(controls: Controls, on: bool) { controls.halted.store(on, .Release) }
+
+fn is_stopping(controls: Controls) -> bool { controls.stop.load(.Acquire) }
+
+/// The way back to the UI.
+@derive(Copy)
+pub struct Line {
+    pub inbox: view std.sync.Sink<Msg>,
+    pub waker: terminal.Waker,
+}
+
+fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
+    let _ = line.inbox.try_send(move msg)
+    let _ = line.waker.wake()
+}
+
+/// Shows a turn in the UI, saves it, and asks the user.
+layer Screen(
+    desk: view Desk,
+    ready: view gambit.launch.Ready,
+    session: view gambit.session.Session,
+): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    fn show(event: gambit.agent.Event) {
+        let line = desk.line
+        session.add_event(event) catch {
+            error => tell(line, Msg.Fault { text: error.message.clone() })
+        }
+        match event {
+            .Text(text) => tell(line, Msg.TextDelta { text: text.clone() }),
+            .Reasoning(text) => tell(line, Msg.ReasoningDelta { text: text.clone() }),
+            .Said(_) | .Thought { .. } => (),
+            .ToolStart { call, preamble } => tell(line, Msg.ToolStart {
+                call: Call { name: call.function.name.clone(), arguments: call.function.arguments.clone(), preamble: preamble.clone() },
+            }),
+            .ToolEnd { output, status, .. } => tell(line, Msg.ToolEnd { output: output.clone(), status }),
+            .Compacting => tell(line, Msg.Compacting),
+            .Compacted { saving, .. } => tell(line, Msg.Note { text: saving.text() }),
+            .Heard(letter) => tell(line, Msg.Heard { letter: letter.clone() }),
+            .Notice(text) => tell(line, Msg.Note { text: text.clone() }),
+            .Warning(text) => tell(line, Msg.Warn { text: text.clone() }),
+            .Spent { usage, context } => tell(line, Msg.Spent { usage, context }),
+        }
+    }
+
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
+        desk.judge(ready, "", call, limits, advice)
+    }
+
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { desk.consult(ready, "", call) }
+
+    fn read_guard() -> gambit.permissions.ReadGuard { ready.judge.read_guard() }
+
+    fn stopped() -> bool { is_stopping(desk.controls) }
+}
+
+/// Shows what agents do until the channel is closed.
+pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let line = Line { inbox, waker }
+    loop {
+        let item = news.recv() catch { std.sync.ChannelClosed { .. } => return }
+        tell(line, Msg.Agent { id: item.id.clone(), event: item.event.clone() })
+    }
+}
+
+/// Answers the calls of agents, asking the user when it has to, until the channel is closed.
+pub fn answer_agents(
+    board: gambit.agent.Board,
+    answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
+    inbox: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    controls: Controls,
+    ready: gambit.launch.Ready,
+) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking }
+    loop {
+        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        board.answer(ask.ticket, if ask.is_question {
+            gambit.agent.Response.Consulted { result: desk.consult(ready, ask.who, ask.call) }
+        } else {
+            gambit.agent.Response.Judged { verdict: desk.judge(ready, ask.who, ask.call, ask.limits, ask.advice) }
+        })
+    }
+}
+
+/// A point in time where the user is: the date with the time, and the time alone.
+pub fn local_time(time: std.time.Timestamp) -> (str, str) needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(time) ?? 0
+    let local = std.time.utc(std.time.Timestamp { ns: time.ns + offset * 1_000_000_000 })
+    let clock = clock_text(local.time.hour.to_u64(), local.time.minute.to_u64())
+    ("${std.time.format_civil(local, "%b %d")}, ${clock}", clock)
+}
+
+/// A saved time as the user reads it, or as it was saved when it makes no sense.
+fn local_text(saved: str) -> str needs { std.sys.Clock } {
+    let time = std.time.parse_rfc3339(saved) ?? return saved.clone()
+    local_time(time).0
+}
+
+/// The branch checked out in `root`. Empty outside a repository, `?` when it cannot be read.
+pub fn branch_of(root: str) -> str needs { std.sys.Fs } {
+    let name: Option<str> = try { git.refs.head_branch(git.discover(root)?)? } catch {
+        std.sys.IoError { .. } => .None,
+        error => .Some(if error is .NotARepo { "" } else { "?" }),
+    }
+    name ?? ""
+}
+
+/// Runs one turn and tells the UI how it ended. Answers with the conversation after it.
+fn run_turn(
+    desk: Desk,
+    board: gambit.agent.Board,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    start: gambit.launch.TurnStart,
+    source: str,
+) -> (Vec<gambit.providers.Message>, gambit.loops.Outcome) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let (line, controls) = (desk.line, desk.controls)
+    if ready.missing() is .Some(why) {
+        tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(why.clone()), interrupted: false })
+        return (messages, .Failed)
+    }
+    if !start.files.is_empty() {
+        tell(line, Msg.Attached { files: start.files.clone() })
+    }
+    let history = messages
+    let mode = current_mode(controls)
+    ready.brief(session, mode)
+    let prompt = ""
+    if !start.prompt.is_empty() {
+        set_halted(controls, false)
+        let moment = gambit.launch.Moment { mode, running: board.running_lines(session.id), cut_off: board.take_cut_off(session.id), told: board.take_told(session.id), source: source.clone() }
+        let begun = gambit.launch.begin_turn(ready, session, start, moment, { => is_stopping(controls) }) catch {
+            gambit.session.SessionError { message } | gambit.launch.HeldBack { message } => {
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(message.clone()), interrupted: false })
+                return (history, .Failed)
+            }
+        }
+        for text in begun.warnings {
+            tell(line, Msg.Warn { text: text.clone() })
+        }
+        history.append_move(begun.before.clone())
+        prompt = begun.prompt.clone()
+    }
+    ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), opening: start.opening.clone() }
+    ready.agent.begin_changes()
+    ready.agent.window = current_window(controls)
+    tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
+    let reach = gambit.agent.reach_of(ready.agent, board.mcp)
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Screen(desk, ready, session) } {
+        gambit.agent.run_turn(ready.agent, board, history, prompt, start.review)
+    }
+    tell(line, Msg.TurnDone {
+        context: outcome.context_tokens,
+        // Counted step by step already.
+        cost: 0.0,
+        error: outcome.error.clone(),
+        interrupted: outcome.interrupted,
+    })
+    ready.end_turn(session.id)
+    look_around(line, ready.agent.workspace.root)
+    tell_known(line, ready)
+    let ended: gambit.loops.Outcome = if outcome.interrupted { .Interrupted } else if outcome.error.is_some() { .Failed } else { .Done }
+    (outcome.messages.clone(), ended)
+}
+
+/// Summarizes older messages because the user wants it. Answers with the conversation after it.
+fn compact(
+    desk: Desk,
+    board: gambit.agent.Board,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    focus: str,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let (line, controls) = (desk.line, desk.controls)
+    ready.agent.window = current_window(controls)
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), Screen(desk, ready, session) } {
+        gambit.agent.compact_now(ready.agent, .Some(board), messages, focus)
+    }
+    if !outcome.done && !is_stopping(controls) {
+        tell(line, Msg.Note { text: gambit.launch.NOTHING_TO_COMPACT.clone() })
+    }
+    tell(line, Msg.TurnDone {
+        context: gambit.agent.request_overhead(ready.agent) + gambit.compaction.count_tokens(outcome.messages),
+        cost: 0.0,
+        error: .None,
+        interrupted: is_stopping(controls),
+    })
+    outcome.messages.clone()
+}
+
+/// Tells the UI what a turn or a command may have changed.
+fn look_around(line: Line, root: str) needs { terminal.TermWakeSys, std.sys.Fs } {
+    tell(line, Msg.Branch { name: branch_of(root) })
+    tell(line, Msg.Files { files: gambit.mentions.workspace_files(root) })
+}
+
+/// Tells the UI which command files and agents there are.
+pub fn tell_known(line: Line, ready: gambit.launch.Ready) needs { terminal.TermWakeSys, std.sys.Fs } {
+    let commands: Vec<SlashCommand> = gambit.commands.installed(ready.agent.workspace.commands).map { command =>
+        SlashCommand { name: "/${command.id}", description: "${command.description}${if command.hint.is_empty() { "" } else { " ${command.hint}" }} (${command.scope})" }
+    }
+    tell(line, Msg.Known { commands, agents: gambit.launch.mentionable(ready).map { role => (role.name.clone(), role.description.clone()) } })
+}
+
+/// Runs a command the user typed and shows it like one of the model's.
+fn run_own_command(line: Line, controls: Controls, ready: gambit.launch.Ready, session: gambit.session.Session, command: str) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let arguments = std.json.encode(gambit.tools.BashArgs { command: command.clone() })
+    tell(line, Msg.ToolStart { call: Call { name: "bash", arguments, own: true } })
+    match try gambit.launch.run_command(ready, session, command, { => is_stopping(controls) }) {
+        .Ok(result) => {
+            let status: gambit.agent.ToolStatus = if result.ok { .Completed } else if is_stopping(controls) { .Cancelled } else { .Failed }
+            tell(line, Msg.ToolEnd { output: result.text.clone(), status })
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: is_stopping(controls) })
+            look_around(line, ready.agent.workspace.root)
+            [gambit.providers.user_message("!${command}"), gambit.providers.assistant_message(.Some(result.text.clone()), [])]
+        }
+        .Err(error) => {
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false })
+            []
+        }
+    }
+}
+
+/// Does what `/loop` asks for. Answers with the conversation after it.
+fn answer_loop(
+    desk: Desk,
+    board: gambit.agent.Board,
+    mut ready: gambit.launch.Ready,
+    session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    argument: str,
+    source: str,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let line = desk.line
+    let said: Result<str, str> = match gambit.launch.read_loop(ready, board, session.id, argument) {
+        .Turn(start) => {
+            tell(line, Msg.LoopRun { label: "", prompt: start.prompt.clone() })
+            return run_turn(desk, board, mut ready, session, messages, start, source).0
+        }
+        .Say(text) => .Ok(text.clone()),
+        .Stop { ids, text } => {
+            for id in ids {
+                board.stop(id)
+            }
+            .Ok(text.clone())
+        }
+        .Add(wanted) => {
+            ready.brief(session, current_mode(desk.controls))
+            let made = provide { Screen(desk, ready, session) } { try gambit.agent.add_loop(ready.agent, board, wanted) }
+            match made {
+                .Ok((_, one)) => .Ok(gambit.launch.describe_new_loop(one)),
+                .Err(error) => .Err(error.message.clone()),
+            }
+        }
+    }
+    let error: Option<str> = match said {
+        .Ok(text) => {
+            tell(line, Msg.Note { text: text.clone() })
+            .None
+        }
+        .Err(text) => .Some(text.clone()),
+    }
+    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
+    messages
+}
+
+/// Runs the loop whose time has come. Answers with the conversation after it.
+fn run_loop(
+    desk: Desk,
+    board: gambit.agent.Board,
+    mut ready: gambit.launch.Ready,
+    mut session: gambit.session.Session,
+    move messages: Vec<gambit.providers.Message>,
+    source: str,
+) -> Vec<gambit.providers.Message> needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let line = desk.line
+    let .Some(run) = board.take_due(session.id) else {
+        tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+        return messages
+    }
+    tell(line, Msg.LoopRun { label: run.label.clone(), prompt: run.prompt.clone() })
+    let start = gambit.launch.start_run(ready, mut session, current_mode(desk.controls), run) catch {
+        gambit.tools.ToolError { message } | gambit.session.SessionError { message } => {
+            board.end_run(run.id, .Failed)
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(message.clone()), interrupted: false })
+            return messages
+        }
+    }
+    tell(line, Msg.GoalSet { goal: session.goal.clone() })
+    match start {
+        .Say { text, is_error } => {
+            board.end_run(run.id, if is_error { .Failed } else { .Done })
+            tell(line, Msg.Note { text: text.clone() })
+            tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+            messages
+        }
+        .Compact(focus) => {
+            let shorter = compact(desk, board, mut ready, session, messages, focus)
+            board.end_run(run.id, if is_stopping(desk.controls) { .Interrupted } else { .Done })
+            shorter
+        }
+        .Turn(first) => {
+            let (after, outcome) = run_turn(desk, board, mut ready, session, messages, first, source)
+            board.end_run(run.id, outcome)
+            after
+        }
+    }
+}
+
+/// Shows the conversation as it is saved now. Answers with what the model sees of it.
+fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> Vec<gambit.providers.Message> needs { terminal.TermWakeSys, std.sys.Fs } {
+    let records = session.records() ?? []
+    let messages = gambit.session.to_messages(records)
+    let used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
+    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used })
+    // An ended turn that has nothing to add. Reports wait until the user goes on.
+    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+    messages
+}
+
+/// Takes jobs until the UI closes the channel. Owns the open conversation.
+pub fn work(
+    requests: std.sync.Channel<Job>,
+    answers: std.sync.Channel<Reply>,
+    asking: std.sync.Semaphore,
+    inbox: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+    controls: Controls,
+    board: gambit.agent.Board,
+    settings: gambit.launch.Ready,
+    first: gambit.session.Session,
+    earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
+) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let line = Line { inbox, waker }
+    let desk = Desk { line, controls, answers, asking }
+    let ready = settings.clone()
+    ready.agent.can_ask = true
+    gambit.hooks.tidy(ready.data_dir)
+    // What the hooks are told about the first prompt.
+    let messages: Vec<gambit.providers.Message> = earlier.recv() ?? []
+    let source = if messages.is_empty() { "startup" } else { "resume" }
+    let session = first.clone()
+    let root = ready.agent.workspace.root.clone()
+    ready.brief(session, current_mode(controls))
+    for problem in ready.agent.hooks.problems {
+        tell(line, Msg.Warn { text: "hooks: ${problem}" })
+    }
+    ready.open_board(board, session)
+    tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
+    loop {
+        let job = requests.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        match job {
+            .Run(prompt) => {
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_message(ready, prompt, board.tasks(session.id)), source).0
+                source = ""
+            }
+            .RunWith { prompt, pictures } => {
+                let start = gambit.launch.start_message(ready, prompt, board.tasks(session.id))
+                start.pictures = pictures.clone()
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                source = ""
+            }
+            .Continue => {
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.TurnStart { prompt: "" }, "").0
+            }
+            .RunSkill { name, task } => match try gambit.launch.start_skill(ready, name, task) {
+                .Ok(start) => {
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .RunWorkflow(argument) => match gambit.launch.read_workflow(ready, session.id, argument) {
+                .Turn(start) => {
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Say { text, ok } => {
+                    if ok {
+                        tell(line, Msg.Note { text: text.clone() })
+                    }
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: if ok { .None } else { .Some(text.clone()) }, interrupted: false })
+                }
+                .Stop => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false }),
+            },
+            .RunSwarm(issue) => {
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_swarm(ready, issue), source).0
+                source = ""
+            }
+            .Custom { name, argument } => match try gambit.launch.start_command(ready, name, argument, { => is_stopping(controls) }) {
+                .Ok(start) => {
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Could not run ${name}: ${error.message}"), interrupted: is_stopping(controls) }),
+            },
+            .RunTeam(goal) => {
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_team(ready, goal), source).0
+                source = ""
+            }
+            .Review(argument) => match gambit.launch.start_review(ready, session, argument, current_mode(controls)) {
+                .Turn(start) => {
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Say { text, is_error } => {
+                    let error: Option<str> = if is_error { .Some(text.clone()) } else { .None }
+                    if !is_error {
+                        tell(line, Msg.Note { text: text.clone() })
+                    }
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
+                }
+            },
+            .Goal(argument) => match try gambit.launch.answer_goal(ready, mut session, argument) {
+                .Ok(.Turn(start)) => {
+                    tell(line, Msg.GoalSet { goal: session.goal.clone() })
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Ok(.Say { text, is_error }) => {
+                    tell(line, Msg.GoalSet { goal: session.goal.clone() })
+                    if !is_error {
+                        tell(line, Msg.Note { text: text.clone() })
+                    }
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: if is_error { .Some(text.clone()) } else { .None }, interrupted: false })
+                }
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Loop(argument) => {
+                messages = answer_loop(desk, board, mut ready, session, std.mem.take(mut messages), argument, source)
+            }
+            .RunLoop => {
+                messages = run_loop(desk, board, mut ready, mut session, std.mem.take(mut messages), source)
+                source = ""
+            }
+            .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),
+            .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
+            .Remember(note) => {
+                messages.push(gambit.providers.user_message("# ${note}"))
+                try { tell(line, Msg.Note { text: gambit.launch.remember(ready, session, note)? }) } catch {
+                    gambit.memory.MemoryError { message } => tell(line, Msg.Fault { text: message.clone() }),
+                    gambit.session.SessionError { message } => tell(line, Msg.Fault { text: message.clone() }),
+                }
+            }
+            .ListMemories => tell(line, Msg.Note { text: gambit.launch.describe_memories(ready) }),
+            .Forget(name) => match try gambit.launch.forget(ready, name) {
+                .Ok(said) => tell(line, Msg.Note { text: said }),
+                .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+            },
+            .SetModel { id, effort, host } => {
+                ready.agent.model = id.clone()
+                ready.agent.reasoning_effort = effort.clone()
+                ready.agent.model_host = host.clone()
+                if !gambit.config.write_model_selection(ready.data_dir, id, effort, host) {
+                    tell(line, Msg.Fault { text: "Could not save the model choice." })
+                }
+            }
+            .SetTheme(id) => if !gambit.config.write_theme(ready.data_dir, id) {
+                tell(line, Msg.Fault { text: "Could not save the theme in config.json." })
+            },
+            .SetSidebar(on) => if !gambit.config.write_sidebar(ready.data_dir, on) {
+                tell(line, Msg.Fault { text: "Could not save the choice in config.json." })
+            },
+            .ListRoles => tell(line, Msg.Note { text: gambit.launch.describe_agents(ready) }),
+            .ListSessions => {
+                let items: Vec<Choice> = []
+                for summary in gambit.session.list(ready.data_dir, root, true) {
+                    items.push(Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${summary.id[0..8]} · updated ${local_text(summary.updated)} · ${summary.messages} msgs" })
+                }
+                tell(line, Msg.Sessions { items })
+            }
+            .Rewind => match try gambit.launch.rewind(ready, board, mut session) {
+                .Ok(true) => messages = show_again(line, ready, session),
+                .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Redo => match try gambit.launch.redo(ready, mut session) {
+                .Ok(said) => if said.is_empty() {
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Nothing to redo. /redo works right after Esc Esc, before the next message."), interrupted: false })
+                } else {
+                    messages = show_again(line, ready, session)
+                    tell(line, Msg.Note { text: said })
+                },
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Fork => {
+                let error: Option<str> = match try session.fork() {
+                    .Ok((copy, count)) => {
+                        tell(line, Msg.Note { text: "Copied ${count} ${if count == 1 { "message" } else { "messages" }} into conversation ${copy.id[0..8]}. /resume opens it." })
+                        .None
+                    }
+                    .Err(error) => .Some(error.message.clone()),
+                }
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
+            }
+            .OpenSession(id) => {
+                match try gambit.launch.open_session(ready, .Id(id.clone())) {
+                    .Ok((opened, records)) => {
+                        messages = gambit.session.to_messages(records)
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
+                        session = opened.clone()
+                        source = "resume"
+                        ready.briefing.refresh()
+                        ready.brief(session, current_mode(controls))
+                        ready.open_board(board, session)
+                    }
+                    .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+                }
+            }
+            .NewSession => {
+                match try gambit.session.start(ready.data_dir, root) {
+                    .Ok(started) => {
+                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
+                        messages = []
+                        session = started.clone()
+                        source = "clear"
+                        ready.briefing.refresh()
+                        ready.brief(session, current_mode(controls))
+                        ready.open_board(board, session)
+                    }
+                    .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+                }
+            }
+            .ListServers => tell(line, Msg.Note { text: gambit.launch.describe_servers(ready, board.mcp) }),
+            .ListHooks => tell(line, Msg.Note { text: gambit.launch.describe_hooks(ready) }),
+        }
+    }
+}
