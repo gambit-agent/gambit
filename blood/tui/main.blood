@@ -69,6 +69,9 @@ fn place_text(root: str) -> str needs { std.sys.Env } {
     if gambit.paths.is_absolute(shown) { root.clone() } else { "~/${shown}" }
 }
 
+/// A saved conversation as it is shown, and as the model sees it. The records are not needed after.
+fn read_back(move records: Vec<gambit.session.Record>) -> (Vec<Block>, Vec<gambit.providers.Message>) { (blocks_of(records), gambit.session.to_messages(records)) }
+
 fn run_tui(options: Options) -> u8 needs {
     gambit.agent.Archive,
     std.sys.Stdio,
@@ -123,8 +126,12 @@ fn run_tui(options: Options) -> u8 needs {
         place: place_text(ready.agent.workspace.root),
         piece: pieces[std.perf.now_ns() / 1_000 % 3],
     })
-    state.blocks = blocks_of(records)
-    state.context = gambit.compaction.count_tokens(gambit.session.to_messages(records))
+    let (blocks, messages) = read_back(move records)
+    state.blocks = blocks
+    state.context = gambit.compaction.count_tokens(messages)
+    // A long conversation is large, so it goes to the worker instead of being kept here as well.
+    let earlier = std.sync.Channel.new<Vec<gambit.providers.Message>>(1)
+    let _ = earlier.try_send(move messages)
     state.branch = branch_of(ready.agent.workspace.root)
     if options.resume is .Some(id) && id.is_empty() {
         open_picker(mut state, .Session)
@@ -148,13 +155,13 @@ fn run_tui(options: Options) -> u8 needs {
     let asking = std.sync.Semaphore.new(1)
     let state_of_board = std.sync.Mutex.new(gambit.agent.BoardState.new())
     let queue = std.sync.Channel.new<u64>(0)
-    let changed = std.sync.WaitFlag.new()
+    let changed = gambit.bell.Bell.new()
     let trees = std.sync.Mutex.new(0u64)
     let news = std.sync.Channel.new<gambit.agent.News>(0)
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
     let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
     let calls = std.sync.Channel.new<u64>(0)
-    let linked = std.sync.WaitFlag.new()
+    let linked = gambit.bell.Bell.new()
     let variables = std.sys.Env.vars()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
     let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks, mcp }
@@ -164,7 +171,7 @@ fn run_tui(options: Options) -> u8 needs {
     let rc: i32 = 0
     scope {
         let worker = fork {
-            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks, mcp }, ready, session, records)
+            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks, mcp }, ready, session, earlier)
         }
         let keeper = fork { gambit.mcp.keep_links(links, calls, linked, variables) }
         let dispatcher = fork { gambit.agent.dispatch(state_of_board, queue, changed, trees, news, asks, mcp) }
@@ -232,16 +239,15 @@ fn run_tui(options: Options) -> u8 needs {
     std.sync.Channel.close(inbox)
     let _ = std.sync.Channel.into_vec<Msg>(move inbox)
     let _ = std.sync.Channel.into_vec<Job>(move requests)
+    let _ = std.sync.Channel.into_vec<Vec<gambit.providers.Message>>(move earlier)
     let _ = std.sync.Channel.into_vec<Reply>(move answers)
     let _ = std.sync.Channel.into_vec<Chore>(move chores)
     let _ = std.sync.Channel.into_vec<Chore>(move lookups)
     let _ = std.sync.Channel.into_vec<u64>(move queue)
     let _ = std.sync.Mutex.into_inner(move state_of_board)
     let _ = std.sync.Mutex.into_inner(move trees)
-    std.sync.WaitFlag.close(move changed)
     let _ = std.sync.Mutex.into_inner(move links)
     let _ = std.sync.Channel.into_vec<u64>(move calls)
-    std.sync.WaitFlag.close(move linked)
     let _ = std.sync.Channel.into_vec<gambit.agent.News>(move news)
     let _ = std.sync.Channel.into_vec<gambit.agent.Ask>(move asks)
     std.sync.Sink.release<Msg>(move inbox_sink)

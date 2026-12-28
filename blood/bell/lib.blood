@@ -1,0 +1,39 @@
+/// A bell that tasks sleep beside until it rings.
+///
+/// Blood's `WaitFlag` can be set only once: from then on nobody who waits for it sleeps any more.
+/// A bell can ring as often as there is news. Whoever is not waiting at that moment does not hear
+/// it, so look at what you wait for after every wait, and never wait without a limit.
+namespace gambit.bell
+
+pub struct Bell {
+    waiting: std.sync.Atomic<u64>,
+    /// One permit for everyone who is to wake up.
+    calls: std.sync.Semaphore,
+}
+
+pub fn Bell.new() -> Bell { Bell { waiting: std.sync.Atomic.new(0u64), calls: std.sync.Semaphore.new(0) } }
+
+/// Wakes everyone who waits now.
+pub fn Bell.ring(bell: Bell) {
+    let count = bell.waiting.swap(0, .AcqRel)
+    if count > 0 {
+        bell.calls.release(count)
+    }
+}
+
+/// Sleeps until the bell rings, or for `limit_ns`.
+pub fn Bell.wait(bell: Bell, limit_ns: u64) {
+    let _ = bell.waiting.fetch_add(1, .AcqRel)
+    if bell.calls.acquire_timeout(1, std.time.Duration { ns: limit_ns.to_i64() }) {
+        return
+    }
+    // Too late for a call, unless one is on its way. That one then wakes somebody for nothing.
+    let count = bell.waiting.load(.Acquire)
+    while count > 0 {
+        let (now, is_done) = bell.waiting.compare_exchange(count, count - 1, .AcqRel, .Acquire)
+        if is_done {
+            return
+        }
+        count = now
+    }
+}

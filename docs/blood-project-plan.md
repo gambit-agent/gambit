@@ -40,6 +40,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.review` | What a review looks at, what its agents are told, and what becomes of their findings | the `git` program |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
+| `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
 | `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
@@ -159,8 +160,6 @@ Done means it works and is tested. Partly says what is missing.
 - The built-in prompt (`blood/prompt/builtin.blood`) only describes what this version can do. Extend
   it with each feature, from `system.prompt.md`.
 - Images in older conversations are left out when they are continued.
-- Rules for tools that are not ported yet (`WebFetch`, `Agent`, MCP) are read but have nothing to
-  apply to. Their limits must be ported together with the tools.
 - Blood's TLS is unaudited, and it carries the API key. This has to change before Blood ships by
   default.
 
@@ -170,6 +169,7 @@ Done means it works and is tested. Partly says what is missing.
 blood test
 blood check && blood lint
 blood build gambit.app.main -o out/gambit
+blood bench blood/tui/transcript_bench_tests.blood   # after changes to how the conversation is drawn
 ```
 
 Commands on one store cancel each other. To run several at once, give each its own: `blood --db DIR ...`.

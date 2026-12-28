@@ -1,0 +1,29 @@
+namespace gambit.bell
+
+test "a bell rings more than once, and nobody is awake in between" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let rounds = std.sync.Atomic.new(0u64)
+        scope {
+            let sleeper = fork {
+                for _ in 0..3 {
+                    bell.wait(20_000_000_000)
+                    let _ = rounds.fetch_add(1, .AcqRel)
+                }
+            }
+            for wanted in 1..=3u64 {
+                // Rung only once it sleeps. With a flag that stays set there is nobody to wait for.
+                while bell.waiting.load(.Acquire) == 0 {
+                    let _ = std.perf.now_ns()
+                }
+                assert rounds.load(.Acquire) == wanted - 1
+                bell.ring()
+            }
+            std.tasks.Task.join_ok(move sleeper)
+        }
+        assert rounds.load(.Acquire) == 3
+        let started = std.perf.now_ns()
+        bell.wait(30_000_000)
+        assert std.perf.now_ns() - started >= 25_000_000 && bell.waiting.load(.Acquire) == 0
+    }
+}

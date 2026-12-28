@@ -247,14 +247,14 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
     http.HostLookup,
 } fails { ChatError } {
     let model = model_name(request.model)
-    let sent = request.clone()
-    let is_bare = false
+    // The request without what a provider has turned down, once it has.
+    let bare: Option<ChatRequest> = .None
     let plan = schedule.exponential(FIRST_WAIT_NS)
     plan = plan.with_recurs(RETRIES) catch { schedule.Error { .. } => schedule.recurs(RETRIES) }
     let driver = plan.start_at(std.sys.Clock.now())
     loop {
         let draft = Draft {}
-        let error = match try attempt(access, sent, model, mut draft, on_event, stopped) {
+        let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
             .Ok(turn) => return turn,
             .Err(error) => error,
         }
@@ -262,11 +262,8 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         if draft.is_begun() || stopped() {
             fail error
         }
-        if !is_bare && is_about_original(error) {
-            is_bare = true
-            for i in 0..sent.messages.len() {
-                sent.messages[i].original = .None
-            }
+        if bare.is_none() && is_about_original(error) {
+            bare = .Some(ChatRequest { messages: request.messages.map { message => Message { original: .None, ..message.clone() } }, ..request.clone() })
             continue
         }
         if !is_passing(error) {

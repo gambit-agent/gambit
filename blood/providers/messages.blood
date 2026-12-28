@@ -14,7 +14,9 @@ struct MessagesBody {
     max_tokens: u64,
     @std.Json(omit_empty)
     system: Vec<TextPart> = [],
-    messages: Vec<Exchange>,
+    /// A list of exchanges, encoded one by one.
+    @std.Json(raw: true)
+    messages: str,
     stream: bool = true,
     @std.Json(omit_empty)
     tools: Vec<MessagesTool> = [],
@@ -24,11 +26,13 @@ struct MessagesBody {
     output_config: Option<OutputConfig> = .None,
 }
 
-@derive(std.Json)
 struct Exchange {
     role: str,
-    content: Vec<std.json.Value>,
+    /// Blocks, each as JSON.
+    content: Vec<str>,
 }
+
+fn Exchange.json(exchange: Exchange) -> str { "{\"role\":\"${exchange.role}\",\"content\":${json_list(exchange.content)}}" }
 
 @derive(std.Json)
 struct MessagesTool {
@@ -104,11 +108,11 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
             let content = original_items(message, model)
             if content.is_empty() {
                 if !text.trim().is_empty() {
-                    content.push(value_of(TextPart { text: text.clone() }))
+                    content.push(std.json.encode(TextPart { text: text.clone() }))
                 }
                 for call in message.tool_calls {
                     let input = if is_object(call.function.arguments) { call.function.arguments.clone() } else { "{}" }
-                    content.push(value_of(ToolUse { id: call.id.clone(), name: call.function.name.clone(), input }))
+                    content.push(std.json.encode(ToolUse { id: call.id.clone(), name: call.function.name.clone(), input }))
                 }
             }
             if !content.is_empty() {
@@ -117,11 +121,11 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
             continue
         }
         let part = if message.role == "tool" {
-            value_of(ToolResultPart { tool_use_id: (message.tool_call_id ?? "").clone(), content: text.clone(), cache_control: mark })
+            std.json.encode(ToolResultPart { tool_use_id: (message.tool_call_id ?? "").clone(), content: text.clone(), cache_control: mark })
         } else if text.trim().is_empty() {
             continue
         } else {
-            value_of(TextPart { text: text.clone(), cache_control: mark })
+            std.json.encode(TextPart { text: text.clone(), cache_control: mark })
         }
         if out.is_empty() || out[out.len() - 1].role != "user" {
             out.push(Exchange { role: "user", content: [part] })
@@ -150,13 +154,15 @@ fn lacks_thinking(messages: Vec<Message>, model: ModelName) -> bool {
 fn is_adaptive(model: ModelName) -> bool { if claude_version(model.name) is .Some(version) { version.is_adaptive() } else { false } }
 
 fn messages_body(request: ChatRequest, model: ModelName) -> str {
-    let (system, content) = exchanges(request.messages, model)
+    let (more, content) = exchanges(request.messages, model)
+    let system: Vec<TextPart> = if request.system.is_empty() { [] } else { [TextPart { text: request.system.clone(), cache_control: .Some(Switch { type: "ephemeral" }) }] }
+    system.append_move(more)
     let max_tokens = std.num.min(request.max_tokens ?? claude_room(model.name), claude_room(model.name))
     let body = MessagesBody {
         model: model.name.clone(),
         max_tokens,
         system,
-        messages: content,
+        messages: json_list(content.map { one => one.json() }),
         tools: request.tools.map { tool => MessagesTool { name: tool.function.name.clone(), description: tool.function.description.clone(), input_schema: tool.function.parameters.clone() } },
     }
     let effort = efforts_of(model).nearest(request.effort)

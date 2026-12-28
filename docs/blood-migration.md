@@ -549,3 +549,34 @@ Where the notes above disagree with it, it is right.
   started through a `.cmd` file, as `npx` is: from `-p`, from an agent and in the terminal UI.
   No program is left running afterwards. All 285 tests pass; `blood check` and `blood lint` are clean.
   The test with real servers is skipped where Bun or `node_modules` is missing.
+
+### Speed and memory (2026-12-27)
+
+Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the released 0.24.0,
+"before" is the Blood version up to the MCP work.
+
+| | TypeScript | before | now |
+|---|---|---|---|
+| `gambit --version` | 153-211 ms | | 30-54 ms |
+| First screen, nobody typing: CPU | 3.6-4.0% | 100% of a core | 0.7-2.2% |
+| First screen: working set | 138 MB | | 14 MB |
+| 200 KB answer that comes at once | 4,389 ms | | 76-156 ms |
+| 100 KB answer over 3 s: CPU time | 4.4 s | 2.6 s | 0.4-0.5 s |
+| After 200 turns: private memory | not measured | 176 MB | 80 MB |
+| Conversation of 20 MB continued: private memory | not measured | 307 MB | 81 MB |
+
+- **The busy core:** `std.sync.WaitFlag` stays set after its first notify, so whoever waited on it a
+  second time never slept. `gambit.bell` rings any number of times and replaces it everywhere.
+- **Memory:** a request borrows the conversation instead of copying it, and the adapters write
+  messages one by one. Of agents that are done, the last 8 keep their history in memory and the
+  others are read from disk when needed. The UI keeps 4,000 laid-out rows of the conversation and
+  lays out older ones again when someone scrolls there. Conversations are read line by line from
+  the bytes of the file.
+- **Drawing:** of an answer that is still coming in, only the end that can change is laid out again.
+  A test compares this with laying out everything, letter by letter.
+- **Looked for leaks:** three long conversations with `/clear` in between ended at 30, 31 and 32 MB;
+  48 agents level off at 63 MB; handles and threads do not grow over 200 turns.
+- The two benchmarks of the transcript run with
+  `blood bench blood/tui/transcript_bench_tests.blood`: 0.07 ms for a frame of 300 turns, 0.4 ms for
+  a piece of a 100 KB answer (3.3 ms before).
+- Not measured: Linux and macOS. All 289 tests pass; `blood check` and `blood lint` are clean.

@@ -466,3 +466,46 @@ test "calls of servers are asked about with their arguments" {
     assert question_for(ran("add-mcp-server", "{\"name\":\"x\",\"type\":\"stdio\",\"command\":\"npx\"}", "", .Completed)).starts_with("Add MCP server: x (stdio)\n{")
     assert question_for(ran("webSearch", "{\"query\":\"q\"}", "", .Completed)).starts_with("Search the web: q\n") && question_for(ran("webFetch", "{\"url\":\"https://a.b\"}", "", .Completed)) == "Load web page: https://a.b"
 }
+
+test "an answer looks the same while it grows as when it is laid out at once" {
+    let text = "# Title\n\nFirst *words* here.\nMore.\n\n- one\n\n- two\n\n  inside two\n\nAfter the list.\n\n```ts\nconst a = 1\n\nconst b = 2\n```\n\n1. x\n2. y\n\n> quote\n\n**Bold** start\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n````md\n```\n\nnot the end\n\n````\n\nÜber `das` Ende\n\nLast line"
+    let grown = new_state(Setup { model: "m" })
+    grown.blocks.push(Block { kind: .Assistant, streaming: true })
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.text.next_grapheme(text, from)
+        grown.blocks[0].text.push(text[from..to])
+        from = to
+        let _ = lay_out(mut grown, 60, 0)
+        // Whatever has come so far looks as it would on its own.
+        let whole = inset(markdown_rows(grown.blocks[0].text, 54), 54)
+        assert grown.laid[0].rows.map({ row => row.text() }) == whole.map({ row => row.text() })
+    }
+    // Most of it was not touched again at the end.
+    assert grown.laid[0].settled > text.len() - 40
+    // Another width begins anew.
+    let _ = lay_out(mut grown, 40, 0)
+    assert grown.laid[0].rows.len() == inset(markdown_rows(text, 34), 34).len()
+    grown.blocks[0].streaming = false
+    let _ = lay_out(mut grown, 60, 0)
+    assert grown.laid[0].rows == inset(markdown_rows(text, 54), 54)
+}
+
+test "rows far from the view are let go of, and look the same when they are needed again" {
+    let s = new_state(Setup { model: "m" })
+    for i in 0..400 {
+        s.blocks.push(Block { kind: .Assistant, text: "Answer ${i}\n\n${"- point\n".repeat(18)}" })
+    }
+    let total = lay_out(mut s, 80, 0)
+    let kept: u64 = 0
+    for laid in s.laid {
+        kept += laid.rows.len()
+    }
+    assert total == 400 * 21 - 1 && kept <= MAX_ROWS && s.laid[0].rows.is_empty() && !s.laid[399].rows.is_empty()
+    // The first answer and part of the second.
+    let first: Vec<str> = rows_between(s, 0, 25).map { placed => placed.row.text().trim().clone() }
+    assert first[0] == "Answer 0" && first[2] == "• point" && first[21] == "Answer 1" && first.len() == 25
+    assert lay_out(mut s, 80, 0) == total
+    // All of it can still be marked and copied.
+    assert rows_between(s, 0, total).len() == total
+}

@@ -64,7 +64,7 @@ pub struct Hub {
     pub state: view std.sync.Mutex<HubState>,
     /// Links that need a task.
     pub queue: view std.sync.Channel<u64>,
-    pub changed: view std.sync.WaitFlag,
+    pub changed: view gambit.bell.Bell,
 }
 
 fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
@@ -100,7 +100,7 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 {
     }
     if is_new {
         let _ = hub.queue.try_send(number)
-        hub.changed.notify_all()
+        hub.changed.ring()
     }
     number
 }
@@ -108,7 +108,7 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 {
 /// Ends the link to a server, so that the next use begins a new one.
 fn Hub.drop_link(hub: Hub, name: str) {
     hub.state.with { mut state => state.links.retain { link => link.server.name != name } }
-    hub.changed.notify_all()
+    hub.changed.ring()
 }
 
 /// Ends all of them, when Gambit does.
@@ -117,14 +117,14 @@ pub fn Hub.close(hub: Hub) {
         state.closing = true
         state.links.clear()
     }
-    hub.changed.notify_all()
+    hub.changed.ring()
 }
 
 /// Waits a moment for the programs to be gone, so that none is left behind.
 pub fn Hub.await_end(hub: Hub, limit_ms: u64) {
     let end = now_ms() + limit_ms
     while now_ms() < end && hub.state.with({ mut state => state.programs > 0 }) {
-        let _ = hub.changed.wait_timeout(LOOK_NS)
+        hub.changed.wait(LOOK_NS)
     }
 }
 
@@ -139,7 +139,7 @@ fn Hub.set_state(hub: Hub, number: u64, new: State) {
             state.links[i].since = now_ms()
         }
     }
-    hub.changed.notify_all()
+    hub.changed.ring()
 }
 
 fn Hub.set_tools(hub: Hub, number: u64, tools: Vec<RemoteTool>) {
@@ -162,7 +162,7 @@ fn Hub.deliver(hub: Hub, number: u64, ticket: u64, reply: Result<str, McpError>)
             }
         }
     }
-    hub.changed.notify_all()
+    hub.changed.ring()
 }
 
 /// How a link stands: its state, the generation of its server, and its session.
@@ -191,7 +191,7 @@ fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || 
         if now_ms() >= end {
             fail failed("MCP server '${name}' did not start within ${limit_ms / 1_000} seconds.")
         }
-        let _ = hub.changed.wait_timeout(LOOK_NS)
+        hub.changed.wait(LOOK_NS)
     }
 }
 
@@ -204,7 +204,7 @@ fn Hub.ask_program(hub: Hub, number: u64, method: str, params: str, limit_ms: u6
             state.links[i].outbox.push(Outgoing { ticket, line: line.clone() })
         }
     }
-    hub.changed.notify_all()
+    hub.changed.ring()
     let end = now_ms() + limit_ms
     loop {
         let reply: Option<Result<str, McpError>> = hub.state.with { mut state =>
@@ -235,7 +235,7 @@ fn Hub.ask_program(hub: Hub, number: u64, method: str, params: str, limit_ms: u6
             }
             fail failed(if is_late { "no answer within ${limit_ms / 1_000} seconds" } else { "[tool cancelled before completion]" })
         }
-        let _ = hub.changed.wait_timeout(LOOK_NS)
+        hub.changed.wait(LOOK_NS)
     }
 }
 
@@ -375,7 +375,7 @@ pub fn Hub.tools(hub: Hub, file: str, stopped: || -> bool) -> Vec<RemoteTool> ne
         if !waiting || stopped() || now_ms() >= end {
             break
         }
-        let _ = hub.changed.wait_timeout(LOOK_NS)
+        hub.changed.wait(LOOK_NS)
     }
     let out: Vec<RemoteTool> = []
     for number in numbers {

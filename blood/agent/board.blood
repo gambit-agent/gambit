@@ -169,7 +169,7 @@ pub fn BoardState.new() -> BoardState { BoardState {} }
 pub struct Board {
     pub state: view std.sync.Mutex<BoardState>,
     pub queue: view std.sync.Channel<u64>,
-    pub changed: view std.sync.WaitFlag,
+    pub changed: view gambit.bell.Bell,
     /// Held while git changes the list of worktrees.
     pub trees: view std.sync.Mutex<u64>,
     /// What agents do, for whoever shows it. Closed when nobody does.
@@ -233,7 +233,7 @@ pub fn Board.add(board: Board, task: Task, work: Work) {
         number
     }
     let _ = board.queue.try_send(number)
-    board.changed.notify_all()
+    board.changed.ring()
 }
 
 /// Says which conversation is open now.
@@ -291,7 +291,7 @@ pub fn Board.stop(board: Board, id: str) {
             at += 1
         }
     }
-    board.changed.notify_all()
+    board.changed.ring()
 }
 
 /// Stops all work of a conversation.
@@ -317,7 +317,7 @@ pub fn Board.post(board: Board, id: str, letter: Letter) -> bool {
         }
         state.entries[i].reads
     }
-    board.changed.notify_all()
+    board.changed.ring()
     taken
 }
 
@@ -384,7 +384,7 @@ fn Board.detach(board: Board, id: str) -> bool {
 fn Board.forget(board: Board, id: str) { board.state.with { mut state => state.entries.retain { entry => entry.task.id != id } } }
 
 /// Waits a moment, or until something on the board changes.
-pub fn Board.pause(board: Board) { let _ = board.changed.wait_timeout(LOOK_AGAIN_NS) }
+pub fn Board.pause(board: Board) { board.changed.wait(LOOK_AGAIN_NS) }
 
 /// Puts a finished agent back to work with `prompt`. False when it is not finished.
 fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
@@ -404,7 +404,7 @@ fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
     }
     let .Some(found) = number else { return false }
     let _ = board.queue.try_send(found)
-    board.changed.notify_all()
+    board.changed.ring()
     true
 }
 
@@ -505,7 +505,7 @@ fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, erro
             state.mail.push(report)
         }
     }
-    board.changed.notify_all()
+    board.changed.ring()
 }
 
 /// Marks work as running, once there is room in its batch. False when it was stopped before.
@@ -532,7 +532,7 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
             .Some(true)
         }
         if answer is .Some(may_run) {
-            board.changed.notify_all()
+            board.changed.ring()
             return may_run
         }
         board.pause()
@@ -542,7 +542,7 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
 /// Answers an agent that asked.
 pub fn Board.answer(board: Board, ticket: u64, response: Response) {
     board.state.with { mut state => state.answers.push((ticket, response.clone())) }
-    board.changed.notify_all()
+    board.changed.ring()
 }
 
 /// Asks the front end about a call of an agent. `.None` when the agent was stopped meanwhile, or
@@ -629,11 +629,26 @@ fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {
     }
 }
 
+/// Agents that keep in memory what they know after they have finished. Others read it back from
+/// their files when someone writes to them.
+const AWAKE: u64 = 8
+
 /// Keeps what an agent knows, so that a later message can go on from it.
 fn Board.remember(board: Board, number: u64, work: AgentWork) {
     board.state.with { mut state =>
         if find_number(state, number) is .Some(i) {
             state.entries[i].work = .Agent(work.clone())
+        }
+        let awake: u64 = 0
+        for k in 0..state.entries.len() {
+            let at = state.entries.len() - 1 - k
+            let task = state.entries[at].task
+            if state.entries[at].work is .Agent(old) && !old.history.is_empty() && task.status.is_over() && !home_of(old, task).is_empty() {
+                awake += 1
+                if awake > AWAKE {
+                    state.entries[at].work = .Agent(AgentWork { history: [], asleep: true, ..old.clone() })
+                }
+            }
         }
     }
 }

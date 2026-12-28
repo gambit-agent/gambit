@@ -8,8 +8,9 @@ namespace gambit.providers
 struct ResponsesBody {
     model: str,
     instructions: str,
-    /// Messages, calls and their results.
-    input: Vec<std.json.Value>,
+    /// A list of messages, calls and their results.
+    @std.Json(raw: true)
+    input: str,
     store: bool = false,
     stream: bool = true,
     tool_choice: str = "auto",
@@ -68,32 +69,30 @@ struct CallResult {
     output: str,
 }
 
-fn value_of<T: std.Json>(item: T) -> std.json.Value { std.json.Value.parse(std.json.encode(item)) ?? std.json.Value.Null }
-
-/// The items of a list that a provider wants back.
-fn original_items(message: Message, model: ModelName) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
+/// The items of a list that a provider wants back, each as JSON.
+fn original_items(message: Message, model: ModelName) -> Vec<str> {
+    let out: Vec<str> = []
     let .Some(original) = message.original else { return out }
     if !fits(original, model) {
         return out
     }
-    let list = std.json.Value.parse(original.items) ?? return out
-    for i in 0..list.len() {
-        if list.at_view(i) is .Some(item) {
-            out.push(item.to_owned())
-        }
+    let list = std.json.Cursor.new(original.items)
+    loop {
+        let next: Option<std.json.Cursor> = list.next_elem() ?? .None
+        let .Some(item) = next else { break }
+        out.push(std.text.from_utf8_lossy(item.raw() ?? break))
     }
     out
 }
 
-fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<std.json.Value>) {
+fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<str>) {
     let instructions: Vec<str> = []
-    let input: Vec<std.json.Value> = []
+    let input: Vec<str> = []
     for message in messages {
         let text = message.content ?? ""
         match message.role {
             "system" => instructions.push(text.clone()),
-            "tool" => input.push(value_of(CallResult { call_id: (message.tool_call_id ?? "").clone(), output: text.clone() })),
+            "tool" => input.push(std.json.encode(CallResult { call_id: (message.tool_call_id ?? "").clone(), output: text.clone() })),
             "assistant" => {
                 let items = original_items(message, model)
                 if !items.is_empty() {
@@ -101,26 +100,27 @@ fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<std.js
                     continue
                 }
                 if !text.is_empty() {
-                    input.push(value_of(Said { role: "assistant", content: text.clone() }))
+                    input.push(std.json.encode(Said { role: "assistant", content: text.clone() }))
                 }
                 for call in message.tool_calls {
-                    input.push(value_of(Called { call_id: call.id.clone(), name: call.function.name.clone(), arguments: call.function.arguments.clone() }))
+                    input.push(std.json.encode(Called { call_id: call.id.clone(), name: call.function.name.clone(), arguments: call.function.arguments.clone() }))
                 }
             }
-            _ => input.push(value_of(Said { role: "user", content: text.clone() })),
+            _ => input.push(std.json.encode(Said { role: "user", content: text.clone() })),
         }
     }
     (std.text.join(instructions, "\n\n"), input)
 }
 
 fn responses_body(request: ChatRequest, model: ModelName) -> str {
-    let (instructions, input) = responses_input(request.messages, model)
+    let (more, input) = responses_input(request.messages, model)
+    let instructions = if request.system.is_empty() { more } else if more.is_empty() { request.system.clone() } else { "${request.system}\n\n${more}" }
     let is_plan = model.provider != Provider.OpenAI
     let efforts = efforts_of(model)
     let body = ResponsesBody {
         model: model.name.clone(),
         instructions: if instructions.is_empty() { "You are a helpful assistant." } else { instructions },
-        input,
+        input: json_list(input),
         tools: request.tools.map { tool => ResponsesTool { name: tool.function.name.clone(), description: tool.function.description.clone(), parameters: tool.function.parameters.clone() } },
     }
     // Models that do not think refuse to send their thoughts.

@@ -4,7 +4,9 @@ namespace gambit.providers
 @derive(std.Json)
 struct ChatBody {
     model: str,
-    messages: Vec<ChatMessage>,
+    /// A list, encoded message by message so that they are never all there twice.
+    @std.Json(raw: true)
+    messages: str,
     stream: bool = true,
     @std.Json(omit_empty)
     stream_options: Option<StreamOptions> = .None,
@@ -91,7 +93,7 @@ fn cache_points(messages: Vec<Message>) -> Vec<u64> {
     out
 }
 
-fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> ChatMessage {
+fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> str {
     let content = match message.content {
         .Some(text) => if is_cache_point {
             json_list([std.json.encode(TextPart { text: text.clone(), cache_control: .Some(Switch { type: "ephemeral" }) })])
@@ -108,18 +110,24 @@ fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> Cha
             out.reasoning_content = .Some(notes[0].reasoning_content.clone())
         }
     }
-    out
+    std.json.encode(out)
 }
 
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude has to be told what to keep.
     let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
     let points: Vec<u64> = if is_claude { cache_points(request.messages) } else { [] }
-    let messages: Vec<ChatMessage> = []
-    for i in 0..request.messages.len() {
-        let is_system = is_claude && request.messages[i].role == "system"
-        messages.push(chat_message(request.messages[i], model, is_system || points.contains(i)))
+    let messages = "["
+    if !request.system.is_empty() {
+        messages.push(chat_message(system_message(request.system.clone()), model, is_claude))
     }
+    for i in 0..request.messages.len() {
+        if messages.len() > 1 {
+            messages.push(",")
+        }
+        messages.push(chat_message(request.messages[i], model, is_claude && request.messages[i].role == "system" || points.contains(i)))
+    }
+    messages.push("]")
     let body = ChatBody { model: model.name.clone(), messages, tools: request.tools.clone(), max_tokens: request.max_tokens }
     let effort = efforts_of(model).nearest(request.effort)
     match model.provider {
