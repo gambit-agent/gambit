@@ -3,7 +3,13 @@ namespace gambit.mcp
 /// Refuses one server and hides two tools of the others.
 layer Gate.Strict: Gate {
     fn before(hub: Hub, number: u64, server: Server) -> Entry { if server.name == "old" { Entry { refused: .Some("too old") } } else { Entry { env: [("SAMPLE_NOTE", "x")] } } }
-    fn after(hub: Hub, number: u64, server: Server, tools: Vec<str>, error: str) -> Vec<str> { if tools.contains("echo") && error.is_empty() { ["fail", "late-tool"] } else { [] } }
+    fn after(hub: Hub, number: u64, server: Server, tools: Vec<str>, error: str) -> Vec<str> { 
+        if !error.is_empty() {
+            return []
+        }
+        // That this one is gone, too, shows that the change was heard of.
+        if tools.contains("late-tool") { ["fail", "late-tool", "slow-task"] } else { ["fail"] }
+     }
 }
 
 test "a server can be refused, and hidden tools are neither listed nor called" {
@@ -30,7 +36,11 @@ test "a server can be refused, and hidden tools are neither listed nor called" {
             said.push(hub.status("old"))
             // Its list changes, and what is hidden stays so.
             said.push(hub.call(file, "new", "mutate-tools", empty_object(), { => false }) catch { McpError { message } => message.clone() })
-            nap(300)
+            for _ in 0..80 {
+                if hub.known_tools().any({ tool => tool.name == "slow-task" }) {
+                    nap(25)
+                }
+            }
             said.push(std.text.join(hub.known_tools().map { tool => tool.name.clone() }, " "))
             hub.close()
             std.sync.Channel.close(queue)
@@ -42,7 +52,7 @@ test "a server can be refused, and hidden tools are neither listed nor called" {
         assert said[0] == "A hook of the user does not allow the tool fail of new."
         assert said[1].contains("echo") && !said[1].contains("fail") && said[2].contains("\"echo\"") && !said[2].contains("\"fail\"")
         assert said[3] == "failed: a hook does not allow the connection: too old" && said[4] == "tools mutated"
-        assert said[5].contains("echo") && !said[5].contains("late-tool")
+        assert said[5].contains("echo") && !said[5].contains("late-tool") && !said[5].contains("slow-task")
     }
 }
 
@@ -52,5 +62,6 @@ test "variables and headers take the place of those in the file" {
     let changed = server.admitted(Entry { env: [("A", "9")], headers: [("authorization", "Bearer new"), ("X-Team", "b")] })
     assert changed.headers() == [("X-API-Key", "k"), ("authorization", "Bearer new"), ("X-Team", "b")]
     assert texts_in(changed.env).contains(("A", "9")) && texts_in(changed.env).contains(("B", "2")) && texts_in(changed.env).len() == 2
+    assert texts_in(server.admitted(Entry { env: [("NEW", "1"), ("new", "2")] }).env).filter({ entry => entry.0.lower() == "new" }) == [("new", "2")]
     assert server.admitted(Entry {}) == server
 }

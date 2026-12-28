@@ -85,7 +85,7 @@ Format each file after a change:
 | `SubagentStopFailure` | An agent ended without an answer | The agent's name | Nothing |
 | `TaskCompleted` | A task of a team is completed, by its member or by the conversation for it | | Refuse it, with what is missing |
 | `PreConnect` | Before Gambit connects to an MCP server | The server's name | Keep it from connecting, give it variables or headers |
-| `PostConnect` | A server is connected, its tools change, or the connection fails or ends | The server's name | Hide tools |
+| `PostConnect` | A server is connected, its tools change, or the connection fails or is lost. Not after `PreConnect` refused it | The server's name | Hide tools |
 | `SessionEnd` | You close Gambit, or another conversation takes the place of one in which you sent a message | `clear`, `resume`, `prompt_input_exit` or `other` | Nothing |
 
 Hooks for tools also run for the calls of agents and workflows. After a Stop hook
@@ -100,11 +100,11 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 - **A held-back automatic compaction** is asked about again with the next request.
   If the conversation gets too long meanwhile, the provider refuses it.
 - **Connections** are made once for all agents, and again after a change of the
-  configuration or a minute after a failure. A server on the network
-  is connected anew when it is used more than five minutes after the last time, so a
-  token should last at least that long. Programs keep the variables they started with. There is no `session_id`,
-  because a connection may outlast the conversation. A server that takes longer than
-  5 seconds to start, hooks included, has its tools in a later turn.
+  configuration or a minute after a failure. One to a server on the network is made
+  anew when it is used and older than five minutes, so a token should last at least
+  that long. Programs keep the variables they started with. A connection may outlast
+  the conversation, so `session_id` and `transcript_path` are empty. A server that
+  takes longer than 5 seconds to start, hooks included, has its tools in a later turn.
 - **Hidden tools** are not offered, not listed and not called. Resources and prompts
   of the server are not affected.
 - **Kinds of failure:** `rate_limit`, `server_error`, `authentication_failed`,
