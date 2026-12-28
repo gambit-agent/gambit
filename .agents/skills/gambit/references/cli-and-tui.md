@@ -52,7 +52,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 
 `gambit install` copies the program that runs to `~/.local/bin` (or `--install-dir`, `GAMBIT_BIN_DIR`, `XDG_BIN_HOME`), also over one that is open. On macOS and Linux it adds that folder to PATH in the settings of the shell, unless `--no-modify-path` is given; on Windows it says what to do.
 
-`gambit update` installs the latest release from GitHub, checks its SHA-256 and replaces the program where it is, also while Gambit runs. Open windows keep their version until they are started again. `gambit update VERSION` goes to a certain one. `--install-dir PATH` or `GAMBIT_BIN_DIR` says where, `GAMBIT_REPO` from which repository (default `gambit-agent/gambit`).
+`gambit update` installs the latest release from GitHub, checks its SHA-256 and replaces the program where it is, also while Gambit runs. Open windows keep their version until they are started again. A pre-release is updated to the next pre-release until there is a newer full release. `gambit update VERSION` goes to a certain one. `--install-dir PATH` or `GAMBIT_BIN_DIR` says where, `GAMBIT_REPO` from which repository (default `gambit-agent/gambit`).
 
 ## Providers and models
 

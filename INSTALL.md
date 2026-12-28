@@ -72,7 +72,7 @@ To install a specific release, run:
 gambit update 0.25.0
 ```
 
-`gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release.
+`gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release. Without a version, a pre-release such as `0.27.0-blood.2` is updated to the next pre-release until there is a full release that is newer.
 
 It shows its progress, verifies the SHA256 and replaces the binary where it is, also while Gambit is open. When the connection drops, it goes on where it was. On WSL it updates the Linux binary inside WSL.
 

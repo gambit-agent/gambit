@@ -23,6 +23,42 @@ test "the latest release never replaces a newer version by itself" {
     assert choose("0.27.0", "0.27.0", .Latest, true) is .Stay(_) && choose("0.27.0", "0.27.0", .Latest, false) is .Install
 }
 
+test "whoever has a pre-release gets the next one, and nobody else does" {
+    let list = "[{\"tag_name\":\"v0.28.0-blood.1\",\"draft\":true},{\"tag_name\":\"v0.27.0-blood.2\"},{\"tag_name\":\"v0.27.0-blood.10\"},{\"tag_name\":\"nightly\"},{\"tag_name\":\"v0.25.0\"}]"
+    assert newest_in(list, "0.27.0-blood.1") == .Some("0.27.0-blood.10") && newest_in(list, "0.27.0-blood.10").is_none() && newest_in("{}", "0.27.0-blood.1").is_none()
+    let .Stay(why) = choose("0.27.0-blood.2", "0.25.0", .Next, true) else { assert false; return }
+    assert why.starts_with("Gambit 0.27.0-blood.2 is the newest pre-release.") && why.ends_with("gambit update 0.25.0")
+}
+
+test "the next pre-release is found in the list, unless there is a full release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let manifest: fn(str) -> str = { version => "{\"version\":\"${version}\",\"platforms\":{\"linux-x64\":{\"checksum\":\"${"ab".repeat(32)}\"}}}" }
+        let (old, new, full) = (manifest("0.25.0"), manifest("0.27.0-blood.2"), manifest("0.27.0"))
+        let list = "[{\"tag_name\":\"v0.27.0-blood.2\",\"draft\":false}]"
+        let setting = Setting { releases: "http://127.0.0.1:${port}/r", list: "http://127.0.0.1:${port}/list", current: "0.27.0-blood.1", platform: "linux-x64", folder: "", transport: Transport { is_local: true, idle_ms: 2_000 } }
+        let answers: Vec<str> = [
+            reply("200 OK", old.len(), old), reply("200 OK", list.len(), list), reply("200 OK", new.len(), new),
+            reply("200 OK", full.len(), full),
+            reply("200 OK", old.len(), old), reply("403 Forbidden", 0, ""),
+            reply("200 OK", old.len(), old),
+        ]
+        let (found, asked) = scope {
+            let server = fork { serve(listener, answers) }
+            let found: Vec<str> = []
+            for one in [setting.clone(), setting.clone(), setting.clone(), Setting { current: "0.24.0", ..setting.clone() }] {
+                let next = find_next(one) catch { error => Release { version: error.message.clone(), checksum: "" } }
+                found.push(next.version)
+            }
+            (found, std.tasks.Task.join_ok(move server))
+        }
+        assert found == ["0.27.0-blood.2", "0.27.0", "0.25.0", "0.25.0"]
+        assert asked[1].starts_with("GET /list ") && asked[2].starts_with("GET /r/download/v0.27.0-blood.2/manifest.json ") && asked.len() == 7
+    }
+}
+
 test "a manifest names the version and the program for this computer" {
     let sum = "AB".repeat(32)
     let text = "{\"version\":\"1.2.3\",\"platforms\":{\"linux-x64\":{\"checksum\":\"${sum}\"}}}"
