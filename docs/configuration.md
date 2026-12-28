@@ -2,6 +2,8 @@
 
 ## Providers
 
+![The list of providers, with OpenRouter connected](images/connect.png)
+
 Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), or **Z.AI Coding Plan**. API-key providers ask for a key, LM Studio accepts a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, or `LMSTUDIO_BASE_URL`.
 
 ## Settings
@@ -20,6 +22,8 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `providers` | `{}` | Keys and logins, see below |
 
 `providers` has the credentials that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
+
+![The list of themes](images/themes.png)
 
 Environment variables, also from a `.env` file in the folder where Gambit starts:
 

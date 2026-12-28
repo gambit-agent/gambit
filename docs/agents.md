@@ -12,6 +12,8 @@ Gambit can hand work to other agents, one or hundreds of them. Ask for it in you
 
 `Ctrl+B` shows all agents at work. `Enter` there opens the conversation of one, and `x` stops it.
 
+![Three agents at work, and what the first one is doing](images/activity.png)
+
 ## Writing to an agent
 
 You can keep working with an agent after it answers. Ask Gambit to follow up, for example "tell the reviewer to skip the tests" or "have it fix what it found", and it uses `sendMessage`:

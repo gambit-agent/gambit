@@ -112,11 +112,13 @@ function Invoke-DownloadFile {
   $ProgressPreference = 'SilentlyContinue'
 
   # Part of Windows since 2018. It shows how far it is. Connections to GitHub sometimes go dead
-  # halfway, so this gives up on one quickly and goes on where it stopped.
+  # halfway or crawl, while the next one is fast. So this gives up on one quickly and goes on where
+  # it stopped. Only the first tries want speed: a slow line has to get there, too.
   $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($curl) {
     for ($attempt = 1; $attempt -le 6; $attempt += 1) {
-      & $curl.Source -fL --progress-bar --connect-timeout 15 --speed-limit 1000 --speed-time 10 -C - -o $Output $Url
+      $least = if ($attempt -le 3) { 100000 } else { 1000 }
+      & $curl.Source -fL --progress-bar --connect-timeout 15 --speed-limit $least --speed-time 10 -C - -o $Output $Url
       if ($LASTEXITCODE -eq 0) {
         return
       }
@@ -124,7 +126,7 @@ function Invoke-DownloadFile {
       if ($LASTEXITCODE -eq 22) {
         break
       }
-      Write-Host 'The download was interrupted. Going on where it stopped...'
+      Write-Host 'The download was interrupted or too slow. Going on where it stopped...'
       Start-Sleep -Seconds 1
     }
     Remove-Item -LiteralPath $Output -Force -ErrorAction SilentlyContinue

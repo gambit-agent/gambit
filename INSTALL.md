@@ -23,7 +23,7 @@ The installer downloads the matching binary for your platform, verifies it again
 curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash
 
 # Bash: specific release
-curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.25.0
+curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.27.0
 
 # Bash: custom install directory
 curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --install-dir "$HOME/bin"
@@ -40,7 +40,7 @@ GAMBIT_BIN_DIR="$HOME/bin" ./install
 
 ```powershell
 # PowerShell: specific release
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.25.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.27.0
 
 # PowerShell: a program you built or downloaded
 .\install.ps1 -Binary .\out\gambit.exe
@@ -72,7 +72,7 @@ To install a specific release, run:
 gambit update 0.25.0
 ```
 
-`gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release.
+`gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release. Without a version, a pre-release such as `0.28.0-blood.1` is updated to the next pre-release until there is a full release that is newer.
 
 It shows its progress, verifies the SHA256 and replaces the binary where it is, also while Gambit is open. When the connection drops, it goes on where it was. On WSL it updates the Linux binary inside WSL.
 

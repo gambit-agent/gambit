@@ -98,7 +98,7 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Next
 
-1. A first pre-release, `0.27.0-blood.1`, and more use on macOS and Linux.
+1. More use on macOS and Linux. `0.27.0` is the first full release in Blood.
 2. Sharp images (Kitty and Sixel), AVIF.
 
 ## Decisions on packages
