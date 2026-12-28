@@ -1,0 +1,55 @@
+# Configuration
+
+## Providers
+
+Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), or **Z.AI Coding Plan**. API-key providers ask for a key, LM Studio accepts a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, or `LMSTUDIO_BASE_URL`.
+
+## Settings
+
+Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/connect`, `/themes`, `/sidebar` and `/cost limit` write to it, and every key is optional:
+
+| Entry | Default | Meaning |
+|---|---|---|
+| `theme` | `"gambit-dark"` | `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `dark-blood` |
+| `sidebar` | `true` | Show the sidebar when there is room |
+| `showThinking` | `false` | Show what the model thinks |
+| `nextSteps` | `true` | End answers with what could come next |
+| `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
+| `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `providers` | `{}` | Keys and logins, see below |
+
+`providers` has the credentials that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
+
+Environment variables, also from a `.env` file in the folder where Gambit starts:
+
+| Variable | Meaning |
+|---|---|
+| `GAMBIT_DATA_HOME` | Folder instead of `~/.gambit` |
+| `WORKSPACE_ROOT` | Workspace instead of the current folder |
+| `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
+| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
+| `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
+| `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
+| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
+| `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
+| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` | Address of OpenRouter, and of LM Studio (`http://localhost:1234/v1`) |
+| `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
+| `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
+
+## Files
+
+Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in the repository:
+
+- `config.json` — settings, including provider credentials (see [Settings](#settings)).
+- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation.
+- `memory/` — memories as Markdown files; `MEMORY.md` there is a generated list.
+- `plans/` — plans of Plan mode.
+- `commands/`, `skills/`, `prompts/`, `agents/` — your own additions.
+- `builtin-skills/<version>/` — files of the built-in skills, written by Gambit.
+- `hooks.json`, `mcp-servers.json`, `permission-rules.json`, `trusted-folders.json`, `model-selection.json` — hooks, MCP servers, permission rules, trusted folders and the chosen model.
+- `usage/` — costs by day.
+- `sessions/` — earlier prompts.
+- `worktrees/` — git worktrees of agents.
+- `cache/`, `tmp/` — lists of models, and files on their way.
+
+Project-level `.gambit/` holds customization only: `skills/`, `agents/`, `commands/`, `prompts/`, `hooks.json`, and `permissions.json`. Commit what the whole team should have, such as `permissions.json` or `agents/`, and ignore the rest.
