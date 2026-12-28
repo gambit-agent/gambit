@@ -21,19 +21,16 @@ Gambit reads and edits your code, runs commands, and hands work to other agents,
 
 ## Install
 
-> [!IMPORTANT]
-> The Blood version described here is 0.27, which is only a pre-release so far. Without a version, the installers get the latest full release, 0.25, which is the older TypeScript version.
-
 Linux, macOS and WSL:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.27.0-blood.2
+curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash
 ```
 
 Windows PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.27.0-blood.2
+irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1 | iex
 ```
 
 This gets the program for your system (x64 or arm64; on Windows x64, on macOS from version 15), checks its SHA256 and puts it in `~/.local/bin`. [INSTALL.md](INSTALL.md) has the other options, updating, and building from source. On Windows, Gambit runs commands in Git Bash, so [Git](https://git-scm.com/downloads/win) has to be installed.
@@ -94,7 +91,7 @@ You can also ask Gambit. It knows its own manual: "how do I stop you from pushin
 
 ## Good to know
 
-- Version 0.27 is a rewrite of the TypeScript version. Conversations, settings, rules and memories in `~/.gambit` go on working. Plugins and workflow scripts in JavaScript do not: both are Lua now. The [changelog](CHANGELOG.md) lists everything.
+- Version 0.27 is a rewrite of the TypeScript version, 0.25. `gambit update` brings you from there to here. Conversations, settings, rules and memories in `~/.gambit` go on working. Plugins and workflow scripts in JavaScript do not: both are Lua now. The [changelog](CHANGELOG.md) lists everything.
 - Blood is a young language, and nobody has audited its encryption code, which protects your API keys on their way to the provider.
 - Images are drawn in coloured blocks for now.
 

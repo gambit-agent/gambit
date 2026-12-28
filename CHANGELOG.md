@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-28
+
 ### Added
 - Language servers: Gambit tells the model about errors right after a change, and gives it a tool to find definitions and uses. It uses the servers that are installed for TypeScript, Python, Go, Rust, C and Blood, and others can be set up. `/lsp` shows them. See [docs/lsp.md](docs/lsp.md).
 - `gambit update` takes a pre-release to the next one, until there is a newer full release.
+- The installers and `gambit update` give up on a connection that crawls, and go on with a new one.
 - Plugins in Lua: a file in `~/.gambit/plugins/` can react to events, give the model tools and add slash commands. `/plugins` lists them. See [docs/plugins.md](docs/plugins.md).
 - Plugins can ask the user something in a dialog, with `ask` and `confirm`, and bring themes, with `plugin.theme`. Their commands can also show something without asking the model.
 - Plugins can keep things between calls and restarts, with `store`.
@@ -25,14 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit update` always downloads the whole program, which is now smaller than the parts were.
 
 ### Removed
-- JavaScript plugins, also those of `.opencode/plugins`. Plugins are written in Lua now.
+- JavaScript plugins, also those of `.opencode/plugins`. Plugins are written in Lua now. Gambit names the ones it finds in its own folders when it starts.
 - `Alt+S`; use `/sidebar`. `Tab` no longer shows thinking; set `showThinking` in `config.json`, or press `Ctrl+O`.
 - The settings `maxDepth` and `animations`, and the variables `GAMBIT_MAX_DELEGATION_DEPTH`, `GAMBIT_MAX_AGENT_STEPS` (use `--max-steps`), `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `SKILL_CATALOG_CHAR_BUDGET`, `OPENROUTER_REFERRER` and `OPENROUTER_TITLE`.
 
 ### Security
+- Hooks for the tools of an MCP server also hear of calls through `call-mcp-tool`, which they used to miss.
+
+## 0.8.0 to 0.25.0 — until 2026-12-27
+
+The last versions in TypeScript.
+
+### Security
 - `gambit update` refuses to run in a folder whose `.env` file sets `GAMBIT_REPO` or `GAMBIT_BIN_DIR`. A downloaded project could have replaced Gambit that way.
 - `schedule` no longer runs shell commands inside a custom command, or a built-in command such as `/permissions` that a custom one is named after, without permission. It asks before it schedules anything, as other tools that start work do.
-- Hooks for the tools of an MCP server also hear of calls through `call-mcp-tool`, which they used to miss.
 - Hooks see the command of a loop's check each time, not only the first. When one asks for permission later, the user is asked.
 
 ### Added
