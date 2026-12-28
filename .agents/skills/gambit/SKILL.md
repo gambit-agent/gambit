@@ -35,7 +35,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 | File | Read it for |
 |---|---|
 | `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, undo, costs, context |
-| `references/tools-and-agents.md` | Tools, background work, agents, `@agent`, teams, loops, `/swarm`, `/review`, worktrees |
+| `references/tools-and-agents.md` | Tools, scripts, background work, agents, `@agent`, teams, loops, `/swarm`, `/review`, worktrees |
 | `references/permissions-and-hooks.md` | Permission modes, rules, trusted folders, hooks |
 | `references/extensibility.md` | Skills, own commands, templates, memory, MCP servers, project docs |
 | `references/acp.md` | Gambit inside editors |

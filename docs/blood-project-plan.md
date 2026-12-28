@@ -28,6 +28,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
 | `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
 | `gambit.memory` | Saved memories, and how the model is told | |
+| `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | |
 | `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
@@ -69,7 +70,8 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `slashCommand` and commands from `.gambit/commands`, prompt templates from `.gambit/prompts`
 - [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
 - [x] MCP servers over stdio and HTTP, of both generations of the protocol, their tools also on demand, `/mcp`, `--mcp-config`. Partly: servers on the network are asked every five minutes whether their tools have changed
-- [ ] `workflow`. Put off until the rest is done; scripts are JavaScript today
+- [x] `runScript`: scripts that call tools (`lua`), several at a time. In the TypeScript version a part of `workflow`, in JavaScript
+- [ ] `workflow`: agents in scripts. Put off until the rest is done
 
 ### Conversation
 

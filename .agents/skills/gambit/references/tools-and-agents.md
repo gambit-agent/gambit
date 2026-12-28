@@ -8,6 +8,7 @@
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once |
+| `runScript` | Run a small Lua script that calls other tools; see below |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |
 | `webSearch` | Search the web. Only while OpenRouter is connected; costs a little under one cent |
@@ -22,6 +23,24 @@
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
 Tools change files only inside the workspace. A result is cut after 60,000 characters. Team tools, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+
+## Scripts
+
+With `runScript` the model writes a small program in Lua that calls tools, works on the results and returns only what matters. That saves a model step for every call and keeps large outputs out of the conversation. The user asks for it in their own words, such as "use a script to find all files without a test".
+
+```lua
+local missing = {}
+for _, file in ipairs(lines(call("glob", { pattern = "app/**/*.ts" }))) do
+  if #lines(call("grep", { pattern = "test\\(", path = file })) == 0 then missing[#missing + 1] = file end
+end
+return missing
+```
+
+- `call(name, arguments)` runs one tool, `call_all({ { name, arguments }, ... })` several at the same time. `lines`, `from_json` and `to_json` help with the results.
+- Scripts can call `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, the tools that follow up on background work, and those of MCP servers, as far as the agent has them. 64 calls at most.
+- Each call goes through hooks, rules and the permission mode like any other, and is shown in the conversation. Starting a script asks nothing by itself.
+- With `call_all`, commands, web pages and MCP tools run side by side. Questions to the user and changes of files come one after the other.
+- Lua has no access to files, programs or the network except through these calls, and there are limits on steps and memory. Scripts cannot start agents. There are no JavaScript scripts.
 
 ## Background work
 

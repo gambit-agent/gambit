@@ -71,37 +71,47 @@ pub layer Outside.Live(reach: view Reach): Outside needs {
         out
     }
 
-    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> {
-        match call.function.name {
-            "webFetch" => {
-                let args = gambit.tools.parse_args<gambit.web.FetchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
-                let loaded = try gambit.web.fetch(args, { => Frontend.stopped() })
-                .Some(web_result(match loaded {
-                    .Ok(text) => Result<gambit.web.Answer, gambit.web.WebError>.Ok(gambit.web.Answer { text }),
-                    .Err(error) => Result<gambit.web.Answer, gambit.web.WebError>.Err(error),
-                }))
-            }
-            "webSearch" => {
-                let args = gambit.tools.parse_args<gambit.web.SearchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
-                .Some(web_result(try gambit.web.search(reach.keys, args)))
-            }
-            _ => if call.function.name.starts_with("mcp__") {
-                for tool in reach.hub.known_tools() {
-                    if tool.id() == call.function.name {
-                        let arguments = std.json.Value.parse(call.function.arguments) ?? std.json.object().finish()
-                        return .Some(mcp_result(try reach.hub.call(reach.servers, tool.server, tool.name, arguments, { => Frontend.stopped() })))
-                    }
-                }
-                .Some(gambit.tools.ToolResult { text: "The server of ${call.function.name} is not connected any more.", ok: false })
-            } else if reach.manages && call.function.name.contains("-mcp-") {
-                match try reach.hub.manage(reach.servers, call.function.name, call.function.arguments, { => Frontend.stopped() }) {
-                    .Ok(.Some(text)) => .Some(gambit.tools.ToolResult { text: text.clone(), ok: true }),
-                    .Ok(.None) => .None,
-                    .Err(error) => .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }),
-                }
-            } else {
-                .None
-            },
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { reach_out(reach, call, { => Frontend.stopped() }) }
+}
+
+/// Runs a call of a tool outside of Gambit. `.None` when it is none.
+fn reach_out(reach: Reach, call: gambit.providers.ToolCall, stopped: || -> bool) -> Option<gambit.tools.ToolResult> needs {
+    std.sys.Fs,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    match call.function.name {
+        "webFetch" => {
+            let args = gambit.tools.parse_args<gambit.web.FetchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
+            let loaded = try gambit.web.fetch(args, { => stopped() })
+            .Some(web_result(match loaded {
+                .Ok(text) => Result<gambit.web.Answer, gambit.web.WebError>.Ok(gambit.web.Answer { text }),
+                .Err(error) => Result<gambit.web.Answer, gambit.web.WebError>.Err(error),
+            }))
         }
+        "webSearch" => {
+            let args = gambit.tools.parse_args<gambit.web.SearchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
+            .Some(web_result(try gambit.web.search(reach.keys, args)))
+        }
+        _ => if call.function.name.starts_with("mcp__") {
+            for tool in reach.hub.known_tools() {
+                if tool.id() == call.function.name {
+                    let arguments = std.json.Value.parse(call.function.arguments) ?? std.json.object().finish()
+                    return .Some(mcp_result(try reach.hub.call(reach.servers, tool.server, tool.name, arguments, { => stopped() })))
+                }
+            }
+            .Some(gambit.tools.ToolResult { text: "The server of ${call.function.name} is not connected any more.", ok: false })
+        } else if reach.manages && call.function.name.contains("-mcp-") {
+            match try reach.hub.manage(reach.servers, call.function.name, call.function.arguments, { => stopped() }) {
+                .Ok(.Some(text)) => .Some(gambit.tools.ToolResult { text: text.clone(), ok: true }),
+                .Ok(.None) => .None,
+                .Err(error) => .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }),
+            }
+        } else {
+            .None
+        },
     }
 }

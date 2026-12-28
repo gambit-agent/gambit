@@ -1,0 +1,45 @@
+namespace gambit.agent
+
+/// Asks for the script in the prompt, then answers with what it was told.
+layer Model.Lua: Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1]
+        let message = if last.role == "user" {
+            let args = std.json.encode(ScriptArgs { description: "test", code: (last.content ?? "").clone() })
+            gambit.providers.assistant_message(.None, [gambit.providers.ToolCall { id: "s", kind: "function", function: gambit.providers.FunctionCall { name: "runScript", arguments: args } }])
+        } else {
+            gambit.providers.assistant_message(last.content.clone(), [])
+        }
+        gambit.providers.Turn { message, usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "calls of a script go through the same gate and are shown, but the model only gets the result" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Model.Lua, Outside.Nothing, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "one\ntwo\nthree\n")?
+        std.sys.write_text("/w/b.txt", "four\n")?
+        let cfg = config("m")
+        let code = "local n = 0 for _, f in ipairs(lines(call('glob', { pattern = '*.txt' }))) do n = n + #lines(call('read', { path = f })) end\ncall('edit', { path = 'a.txt', oldString = 'two', newString = 'TWO' })\nlocal ok, why = pcall(call, 'bash', { command = 'ls' })\nreturn { n, ok, why }"
+        let outcome = run_prompt(cfg, .None, [], code)
+        assert outcome.text == "[4,false,\"bash: no commands\"]" && outcome.messages.len() == 4
+        assert std.sys.Fs.read_text("/w/a.txt")? == "one\nTWO\nthree\n"
+        let shown = std.sys.Stdio.CaptureControl.stdout_text()?
+        for line in ["start runScript -\nstart glob -\nend glob ToolStatus.Completed\nstart read -\n", "end edit ToolStatus.Completed\nstart bash -\nend bash ToolStatus.Failed\nend runScript ToolStatus.Completed\n"] {
+            assert shown.contains(line)
+        }
+        // Neither itself, nor what talks to the user, nor what this agent does not have.
+        for tool in ["runScript", "spawnAgent", "askUserQuestion", "writeMemory", "nope"] {
+            assert run_prompt(cfg, .None, [], "return call('${tool}', {})").text.contains("${tool} is not a tool that scripts can call here")
+        }
+        let reader = AgentConfig { tools: .Some(["read", "runScript"]), ..cfg.clone() }
+        assert run_prompt(reader, .None, [], "return call('write', { path = 'c', content = 'x' })").text.contains("not a tool that scripts can call here") && !std.sys.Fs.exists("/w/c")?
+        // Edits that go out together keep their order.
+        let _ = run_prompt(cfg, .None, [], "call_all({ { 'write', { path = 'c', content = '1' } }, { 'edit', { path = 'c', oldString = '1', newString = '2' } } })")
+        assert std.sys.Fs.read_text("/w/c")? == "2"
+    }
+}

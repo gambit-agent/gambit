@@ -1,0 +1,99 @@
+/// Calls that run side by side for a script. A turn cannot start tasks of its own, because the front
+/// end belongs to it, so the dispatcher runs them. Nobody but the script sees them on the board.
+namespace gambit.agent
+
+struct Errand {
+    number: u64,
+    call: gambit.providers.ToolCall,
+    config: AgentConfig,
+    stop: bool = false,
+    result: Option<gambit.tools.PlainResult> = .None,
+}
+
+/// Whether a call can run beside others: commands, and what waits for the network.
+fn can_run_beside(tool: str) -> bool { tool == "bash" || tool == "webFetch" || tool == "webSearch" || tool.starts_with("mcp__") }
+
+fn Board.errand(board: Board, number: u64) -> Option<Errand> {
+    board.state.with { mut state => if state.errands.find_index({ one => one.number == number }) is .Some(i) { .Some(state.errands[i].clone()) } else { .None } }
+}
+
+fn Board.settle_errand(board: Board, number: u64, result: gambit.tools.PlainResult) {
+    board.state.with { mut state =>
+        if state.errands.find_index({ one => one.number == number }) is .Some(i) {
+            state.errands[i].result = .Some(result.clone())
+        }
+    }
+    board.changed.ring()
+}
+
+fn Board.is_errand_stopped(board: Board, number: u64) -> bool {
+    board.state.with { mut state => if state.errands.find_index({ one => one.number == number }) is .Some(i) { state.errands[i].stop } else { true } }
+}
+
+/// Runs an errand, in a task of the dispatcher.
+fn run_errand(board: Board, errand: Errand) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let number = errand.number
+    let result = if errand.call.function.name == "bash" {
+        gambit.tools.run_bash_plain(errand.config.workspace, errand.call.function.arguments, { => board.is_errand_stopped(number) })
+    } else {
+        outside_result(errand.call, reach_out(reach_of(errand.config, board.mcp), errand.call, { => board.is_errand_stopped(number) }))
+    }
+    board.settle_errand(number, result)
+}
+
+fn outside_result(call: gambit.providers.ToolCall, result: Option<gambit.tools.ToolResult>) -> gambit.tools.PlainResult {
+    if result is .Some(done) { gambit.tools.plain_result_of(done) } else { gambit.tools.plain_failure("There is no tool ${call.function.name} now.") }
+}
+
+/// Runs calls side by side and waits for all. The results come in their order.
+fn Board.run_beside(board: Board, cfg: AgentConfig, calls: Vec<gambit.providers.ToolCall>) -> Vec<gambit.tools.PlainResult> needs { Frontend } {
+    let numbers: Vec<u64> = board.state.with { mut state =>
+        let out: Vec<u64> = []
+        for call in calls {
+            out.push(state.next)
+            state.errands.push(Errand { number: state.next, call: call.clone(), config: cfg.clone() })
+            state.next += 1
+        }
+        out
+    }
+    for number in numbers {
+        if board.queue.try_send(number).is_err() {
+            board.settle_errand(number, gambit.tools.plain_failure("Gambit is being closed."))
+        }
+    }
+    loop {
+        let stopped = Frontend.stopped()
+        let done = board.state.with { mut state =>
+            let left = false
+            for i in 0..state.errands.len() {
+                if numbers.contains(state.errands[i].number) {
+                    state.errands[i].stop = state.errands[i].stop || stopped
+                    left = left || state.errands[i].result.is_none()
+                }
+            }
+            !left
+        }
+        if done {
+            break
+        }
+        board.pause()
+    }
+    board.state.with { mut state =>
+        let out: Vec<gambit.tools.PlainResult> = []
+        for number in numbers {
+            if state.errands.find_index({ one => one.number == number }) is .Some(i) {
+                out.push(state.errands[i].result.clone() ?? gambit.tools.plain_failure("It did not run."))
+            }
+        }
+        state.errands.retain { one => !numbers.contains(one.number) }
+        out
+    }
+}

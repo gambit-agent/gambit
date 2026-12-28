@@ -702,3 +702,20 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   `ultra`.
 - `/permissions allow|ask|deny <rule> [everywhere]` and `/permissions remove <rule>` change the user's
   rules again, also while a turn runs. Accept-edits starts agents without asking, as before.
+
+### Scripts that call tools (2026-12-27)
+
+- **New package:** `gambit.script`, on Blood's `lua`. It knows no tools: it hands calls to a service
+  (`Caller`), which `gambit.agent` fills in (`runScript`). Lua itself cannot reach anything.
+- The TypeScript version had this in `workflow`, in JavaScript with `callTool()`. Its scripts do not
+  run here. Tools of MCP servers can be called too, which was not possible there.
+- Each call of a script is cleared like one of the model (`clear_call`, `close_call`). It is shown and
+  saved with a mark, `toolInScript`, and left out of what the model reads later.
+- Scripts get the bare text: files without line numbers, commands with their exit code.
+- This Lua has no coroutines, so a script does one thing at a time. `call_all` hands commands, pages and
+  MCP calls to the dispatcher of the board, which runs them side by side: a turn cannot start tasks of
+  its own while the front end belongs to it.
+- A message that arrives while a script runs is read after it.
+- **Checked** on Windows 11: four commands of one second in 1.8 s with starting Gambit, stopping with
+  Esc, a refused command, Plan mode, and DeepSeek V4.1 Flash with two tasks. It counted the lines of
+  33 files in one step for $0.0012. Not tried with an MCP server.

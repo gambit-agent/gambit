@@ -1,0 +1,185 @@
+/// `runScript`: a script of the model that calls tools, see `gambit.script`. Each of its calls goes
+/// the way of any other: hooks, limits, rules, the mode and the user.
+namespace gambit.agent
+
+pub const RUN_SCRIPT: str = "runScript"
+/// What a script may call besides the tools of MCP servers. Not what talks to the user, starts
+/// agents or changes what the model knows.
+const SCRIPT_TOOLS: [str; 13] = [
+    "read", "glob", "grep", "edit", "write", "patchFile", "bash", "webFetch", "webSearch", "listTasks", "getTaskStatus", "waitForTasks",
+    "readTaskOutput",
+]
+
+const SCRIPT_DESCRIPTION: str = "Run a small Lua script that calls tools, when what matters is less than what the tools return, or one result decides the next call: filter, count, compare or join over many files, pages or commands. It saves a round trip for every call and keeps their output out of the conversation. Do a single call directly instead."
+
+@derive(std.Json, std.JsonSchema)
+pub struct ScriptArgs {
+    /// What the script finds out or does, a few words shown to the user.
+    pub description: str,
+    /// The script, in Lua.
+    pub code: str,
+}
+
+fn is_for_scripts(tool: str) -> bool {
+    for known in SCRIPT_TOOLS {
+        if known == tool {
+            return true
+        }
+    }
+    tool.starts_with("mcp__")
+}
+
+fn script_def(tools: Vec<gambit.providers.ToolDef>) -> gambit.providers.ToolDef {
+    let names: Vec<str> = []
+    let has_servers = false
+    for tool in tools {
+        let name = tool.function.name
+        if name.starts_with("mcp__") {
+            has_servers = true
+        } else if is_for_scripts(name) {
+            names.push(name.clone())
+        }
+    }
+    let servers = if has_servers { ", and all tools whose names start with mcp__" } else { "" }
+    def<ScriptArgs>(RUN_SCRIPT, "${SCRIPT_DESCRIPTION}\n\n${gambit.script.GUIDE}\nTools for scripts: ${std.text.join(names, ", ")}${servers}. They take the same arguments as always. Up to ${gambit.script.MAX_CALLS} calls; each needs the same permission as without a script.")
+}
+
+/// Shows a call of a script and what came of it. The script reads what is too long to show.
+fn show_inner(call: gambit.providers.ToolCall, result: gambit.tools.PlainResult, status: ToolStatus) needs { Frontend } {
+    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: .None, output: result.shown.clone(), status })
+}
+
+/// Runs one call of a script here.
+fn run_plain(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.ToolCall) -> gambit.tools.PlainResult needs {
+    Frontend,
+    Outside,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let (name, arguments) = (call.function.name.clone(), call.function.arguments.clone())
+    if name == "bash" {
+        return gambit.tools.run_bash_plain(cfg.workspace, arguments, { => Frontend.stopped() })
+    }
+    if can_run_beside(name) {
+        return outside_result(call, Outside.run(call))
+    }
+    if is_delegation(name) {
+        let answer: Option<gambit.tools.ToolResult> = if board is .Some(shared) { run_on_board(cfg, shared, [], name, arguments) } else { .None }
+        return gambit.tools.plain_result_of(answer ?? gambit.tools.ToolResult { text: "There is no background work here.", ok: false })
+    }
+    gambit.tools.execute_plain(cfg.workspace, name, arguments, { path => Frontend.may_read(path) }, { => Frontend.stopped() })
+}
+
+/// Runs the calls of a script.
+layer Caller.Tools(
+    cfg: view AgentConfig,
+    board: view Option<Board>,
+    active: view Vec<gambit.tools.Active>,
+    offered: view Vec<str>,
+    move id: str,
+    cost: view std.sync.Mutex<(u64, f64)>,
+): gambit.script.Caller needs {
+    Frontend,
+    Outside,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn run(calls: Vec<gambit.script.Wanted>) -> Vec<gambit.script.Reply> {
+        let is_alone = calls.len() == 1
+        let cleared: Vec<Result<ClearedCall, gambit.script.Reply>> = []
+        let shown: Vec<gambit.providers.ToolCall> = []
+        // Questions to the user come one after the other.
+        for wanted in calls {
+            let number = cost.with { mut sum =>
+                sum.0 += 1
+                sum.0
+            }
+            let tool = gambit.tools.canonical_id(wanted.name)
+            let call = gambit.providers.ToolCall { id: "${id}-${number}", kind: gambit.providers.IN_SCRIPT.clone(), function: gambit.providers.FunctionCall { name: tool, arguments: wanted.arguments.clone() } }
+            shown.push(call.clone())
+            if !is_for_scripts(call.function.name) || !offered.contains(call.function.name) {
+                cleared.push(.Err(gambit.script.Reply { ok: false, text: "${wanted.name} is not a tool that scripts can call here." }))
+                continue
+            }
+            if is_alone {
+                Frontend.show(Event.ToolStart { call: call.clone(), preamble: .None })
+            }
+            match clear_call(cfg, active, call) {
+                .Ok(one) => cleared.push(.Ok(one.clone())),
+                .Err((result, status)) => {
+                    if !is_alone {
+                        Frontend.show(Event.ToolStart { call: call.clone(), preamble: .None })
+                    }
+                    show_inner(call, gambit.tools.plain_failure(result.text), status)
+                    cleared.push(.Err(gambit.script.Reply { ok: false, text: result.text.clone() }))
+                }
+            }
+        }
+        // What only looks at files or changes them is quick, and has to keep its order. The rest
+        // waits for programs and the network, so it runs side by side.
+        let beside: Vec<gambit.providers.ToolCall> = []
+        for one in cleared {
+            if one is .Ok(ready) && can_run_beside(ready.call.function.name) {
+                beside.push(ready.call.clone())
+            }
+        }
+        let results: Vec<(str, gambit.tools.PlainResult)> = []
+        for one in cleared {
+            if one is .Ok(ready) && (beside.len() < 2 || board.is_none() || !can_run_beside(ready.call.function.name)) {
+                results.push((ready.call.id.clone(), run_plain(cfg, board, ready.call)))
+            }
+        }
+        if beside.len() > 1 && board is .Some(shared) {
+            let done = shared.run_beside(cfg, beside)
+            for i in 0..done.len() {
+                results.push((beside[i].id.clone(), done[i].clone()))
+            }
+        }
+        let out: Vec<gambit.script.Reply> = []
+        for i in 0..cleared.len() {
+            let ready = match cleared[i] {
+                .Err(reply) => {
+                    out.push(reply.clone())
+                    continue
+                }
+                .Ok(one) => one.clone(),
+            }
+            let at = results.find_index { known => known.0 == ready.call.id }
+            let result = if at is .Some(found) { results[found].1.clone() } else { gambit.tools.plain_failure("It did not run.") }
+            cost.with { mut sum => sum.1 += result.cost }
+            let (told, status) = close_call(cfg, ready, gambit.tools.ToolResult { text: result.text.clone(), ok: result.ok })
+            if !is_alone {
+                Frontend.show(Event.ToolStart { call: ready.call.clone(), preamble: .None })
+            }
+            show_inner(ready.call, result, status)
+            out.push(gambit.script.Reply { ok: result.ok, text: told.text, code: result.code })
+        }
+        out
+    }
+    fn stopped() -> bool { Frontend.stopped() }
+}
+
+fn run_script(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, offered: Vec<str>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
+    Frontend,
+    Outside,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let args = gambit.tools.parse_args<ScriptArgs>(call.function.arguments) catch {
+        gambit.tools.ToolError { message } => return plain_result(message, false)
+    }
+    if args.code.trim().is_empty() {
+        return plain_result("The script is empty.", false)
+    }
+    let cost: std.sync.Mutex<(u64, f64)> = std.sync.Mutex.new((0, 0.0))
+    let id = call.id.clone()
+    let outcome = provide { Caller.Tools(cfg, board, active, offered, move id, cost) } { gambit.script.run(args.code) }
+    let spent = std.sync.Mutex.into_inner(move cost).1
+    gambit.tools.ToolResult { text: outcome.text, ok: outcome.ok, cost: spent }
+}

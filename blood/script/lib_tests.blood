@@ -1,0 +1,72 @@
+namespace gambit.script
+
+/// Answers `read` with a file of three lines, `bash` with an exit code, and refuses the rest.
+layer Caller.Test(seen: view std.sync.Mutex<Vec<str>>, stop_after: u64): Caller {
+    fn run(calls: Vec<Wanted>) -> Vec<Reply> {
+        seen.with { mut list => list.push(std.text.join(calls.map { call => "${call.name} ${call.arguments}" }, " + ")) }
+        calls.map { call =>
+            match call.name {
+                "read" => Reply { ok: true, text: "one\n\n\"three\": 3" },
+                "bash" => Reply { ok: true, text: "out", code: .Some(1) },
+                _ => Reply { ok: false, text: "not allowed" },
+            }
+        }
+    }
+    fn stopped() -> bool { seen.with { mut list => list.len() >= stop_after } }
+}
+
+priv fn go(code: str, stop_after: u64 = 1_000) -> (Outcome, Vec<str>) {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let outcome = provide { Caller.Test(seen, stop_after) } { run(code) }
+    (outcome, std.sync.Mutex.into_inner(move seen))
+}
+
+test "a script calls tools and returns only what it wants" {
+    let (outcome, seen) = go("local n = 0\nfor _, line in ipairs(lines(call('read', { path = 'a', limit = 5, deep = { 1, 2 } }))) do if line ~= '' then n = n + 1 end end\nprint('counted', n)\nreturn { count = n, names = { 'a', 'b' }, half = 0.5 }")
+    assert outcome == Outcome { ok: true, text: "counted\t2\n\n{\"count\":2,\"names\":[\"a\",\"b\"],\"half\":0.5}", calls: 1 }
+    assert seen.len() == 1 && seen[0].starts_with("read {") && seen[0].contains("\"path\":\"a\"") && seen[0].contains("\"limit\":5") && seen[0].contains("\"deep\":[1,2]")
+    assert go("local out, code = call('bash', { command = 'x' }) return out .. code").0.text == "out1"
+    assert go("return call('read')").0.text == "one\n\n\"three\": 3"
+}
+
+test "several calls go out together, and a failed one does not stop the others" {
+    let (outcome, seen) = go("local r = call_all({ { 'read', { path = 'a' } }, { 'nope' }, { 'bash', { command = 'x' } } }) return to_json({ r[1].ok, r[2].ok, r[2].text, r[3].code })")
+    assert outcome.text == "[true,false,\"not allowed\",1]" && outcome.calls == 3
+    assert seen == ["read {\"path\":\"a\"} + nope {} + bash {\"command\":\"x\"}"]
+    assert go("return #call_all({})").0 == Outcome { ok: true, text: "0", calls: 0 }
+}
+
+test "JSON goes in and out" {
+    assert go("local v = from_json('{\"a\":[1,{\"b\":null,\"c\":true}],\"n\":1.5}') return { v.a[1] + v.n, v.a[2].b == nil, v.a[2].c }").0.text == "[2.5,true,true]"
+    assert go("return from_json('{oops')").0.text.starts_with("The script failed: from_json: ")
+}
+
+test "a script that fails says why, and what it printed before" {
+    let (outcome, _) = go("print('before') local text = call('nope', {}) return text")
+    assert !outcome.ok && outcome.text == "before\n\nThe script failed: nope: not allowed\nIt had made 1 call, and what they changed stays."
+    assert go("local ok, why = pcall(call, 'nope') return { ok, why }").0.text.contains("nope: not allowed")
+    for (code, wanted) in [
+        ("return x +", "The script failed: "),
+        ("local a\nreturn a.b", "The script failed: "),
+        ("return call(5)", "The script failed: "),
+        ("return call('read', { 'a' })", "with names"),
+        ("return call_all('read')", "needs a list of calls"),
+        ("return print", "a function cannot be"),
+        ("local t = {} t.t = t return t", "The script failed: "),
+        ("while true do end", "The script failed: "),
+        ("return os.execute('ls')", "The script failed: "),
+        ("x = 1", "returned nothing"),
+    ] {
+        let said = go(code).0
+        assert said.text.contains(wanted) && said.ok == (code == "x = 1")
+    }
+}
+
+test "limits hold, also against pcall" {
+    let (many, seen) = go("for i = 1, 100 do pcall(call, 'read') end return 'done'")
+    assert !many.ok && many.text.contains("64 calls at most") && seen.len() == 64
+    let (stopped, some) = go("while true do pcall(call, 'read') end", 3)
+    assert !stopped.ok && stopped.text.contains("stopped by the user") && some.len() == 3
+    let long = go("return string.rep('ä', 40000)").0.text
+    assert long.len() < MAX_ANSWER + 80 && long.contains("[cut off after")
+}

@@ -7,6 +7,8 @@ const MAX_SUBJECT: u64 = 120
 const CHANGE_ROWS: u64 = 14
 /// Output lines shown for a call that is opened.
 const OUTPUT_ROWS: u64 = 8
+/// Lines shown of a script.
+const SCRIPT_ROWS: u64 = 30
 /// The same for a command of the user, who wants to see it.
 const OWN_OUTPUT_ROWS: u64 = 40
 
@@ -93,6 +95,7 @@ pub fn subject_of(call: Call) -> str {
         "bash" => one_line(facts.command),
         "glob" | "grep" => one_line(argument(call, "pattern")),
         "writeMemory" => one_line(argument(call, "description")),
+        "runScript" => one_line(argument(call, "description")),
         "spawnAgent" => {
             let title = argument(call, "description")
             one_line(if title.is_empty() { argument(call, "prompt") } else { title })
@@ -195,22 +198,23 @@ fn activity(name: str) -> u64 {
         "read" | "webFetch" => 2,
         "glob" | "grep" | "webSearch" => 3,
         "write" | "edit" | "patchFile" => 4,
-        _ => 5,
+        "runScript" => 5,
+        _ => 6,
     }
 }
 
-const ACTIVITIES: [(str, str); 6] = [
-    ("command", "commands"), ("thought", "thoughts"), ("read", "reads"), ("search", "searches"), ("edit", "edits"), ("tool call", "tool calls"),
+const ACTIVITIES: [(str, str); 7] = [
+    ("command", "commands"), ("thought", "thoughts"), ("read", "reads"), ("search", "searches"), ("edit", "edits"), ("script", "scripts"), ("tool call", "tool calls"),
 ]
 
 /// Several finished calls in one line.
 pub fn summarize_calls(names: Vec<str>, thoughts: u64) -> str {
-    let counts: [u64; 6] = [0, thoughts, 0, 0, 0, 0]
+    let counts: [u64; 7] = [0, thoughts, 0, 0, 0, 0, 0]
     for name in names {
         counts[activity(name)] += 1
     }
     let parts: Vec<str> = []
-    for i in 0..6u64 {
+    for i in 0..7u64 {
         let (one, many) = ACTIVITIES[i]
         if counts[i] > 0 {
             parts.push("${counts[i]} ${if counts[i] == 1 { one } else { many }}")
@@ -238,6 +242,7 @@ fn action_of(call: Call) -> (str, str) {
         "deleteMemory" => ("Forgot memory", subject),
         "activateSkill" => ("Activated skill ${subject}", ""),
         "slashCommand" => ("Ran command ${subject}", ""),
+        "runScript" => (if call.status.is_none() { "Running a script" } else { "Ran a script" }, subject),
         "spawnAgent" => ("Delegated to ${role_in(call)} agent", subject),
         "runAgents" => ("Delegated to ${agents_in(call)} agents", "Ctrl+B for progress"),
         "review" => ("${if call.status.is_none() { "Reviewing" } else { "Reviewed" }} ${argument(call, "target")}", result_line(call)),
@@ -393,6 +398,16 @@ pub fn open_call_rows(call: Call, cols: u64) -> Vec<Row> {
     let body: Vec<Vec<Piece>> = [[], [Piece { text: title, ink: .Heading }]]
     if call.preamble is .Some(reason) {
         body.push([Piece { text: "└ ${reason}", ink: .Muted }])
+    }
+    if gambit.tools.canonical_id(call.name) == "runScript" {
+        let code = argument(call, "code").trim_end().lines()
+        for i in 0..std.num.min(code.len(), SCRIPT_ROWS) {
+            body.push([Piece { text: code[i].replace("\t", "  "), ink: .Code }])
+        }
+        if code.len() > SCRIPT_ROWS {
+            body.push([Piece { text: "… ${code.len() - SCRIPT_ROWS} more lines", ink: .Muted }])
+        }
+        body.push([])
     }
     let lines = output_of(call)
     // An edit answers with what the heading says already.

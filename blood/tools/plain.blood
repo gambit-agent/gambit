@@ -1,0 +1,95 @@
+/// Tools for a script: what it gets is the bare text, without what helps a model to read it.
+namespace gambit.tools
+
+/// Largest file or output a script gets.
+const MAX_PLAIN: u64 = 4_000_000
+
+@derive(std.Eq, std.Show)
+pub struct PlainResult {
+    pub ok: bool,
+    pub text: str,
+    /// For the user, who does not need to see all a script reads.
+    pub shown: str,
+    /// Exit code of a command.
+    pub code: Option<i64> = .None,
+    pub cost: f64 = 0.0,
+}
+
+pub fn plain_failure(why: str) -> PlainResult { PlainResult { ok: false, text: why.clone(), shown: why.clone() } }
+
+fn summary(text: str) -> str {
+    let count = text.lines().len()
+    "${count} ${if count == 1 { "line" } else { "lines" }}, read by the script"
+}
+
+fn looked_up(move text: str) -> PlainResult { PlainResult { ok: true, shown: summary(text), text } }
+
+pub fn plain_result_of(result: ToolResult) -> PlainResult {
+    if result.ok { PlainResult { cost: result.cost, ..looked_up(result.text.clone()) } } else { PlainResult { cost: result.cost, ..plain_failure(result.text) } }
+}
+
+fn read_plain(ws: Workspace, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let target = readable(ws, args.path)?
+    let is_folder = if (try std.sys.Fs.stat(target.path)) is .Ok(stat) { stat.kind is .Dir } else { false }
+    if is_folder {
+        let names: Vec<str> = (std.sys.Fs.list(target.path) ?? []).map { entry => "${entry.name}${if entry.kind is .Dir { "/" } else { "" }}" }
+        names.sort_by { a, b => std.text.cmp(a, b) }
+        return std.text.join(names, "\n")
+    }
+    let text = read_text(target)?
+    if text.len() > MAX_PLAIN {
+        fail ToolError { message: "${target.display} is larger than ${MAX_PLAIN / 1_000_000} MB. Use grep or bash for it." }
+    }
+    if args.offset.is_none() && args.limit.is_none() {
+        return text
+    }
+    let lines = text.lines()
+    let from = std.num.min(std.num.max(args.offset ?? 1, 1) - 1, lines.len())
+    let to = if args.limit is .Some(count) { std.num.min(from + count, lines.len()) } else { lines.len() }
+    std.text.join(lines.slice(from, to), "\n")
+}
+
+/// Runs a command for a script. One that ran is a result, whatever its exit code.
+pub fn run_bash_plain(ws: Workspace, arguments: str, stopped: || -> bool) -> PlainResult needs { std.sys.Fs, std.sys.Process } {
+    let done = try {
+        let args = parse_args<BashArgs>(arguments)?
+        if args.background ?? false {
+            fail ToolError { message: "Commands of a script cannot run in the background. Start it with bash directly." }
+        }
+        let command = command_of(ws, args)?
+        let cmd = std.sys.command(ws.bash)
+        std.sys.arg(mut cmd, "-lc")
+        std.sys.arg(mut cmd, command.text)
+        std.sys.in_dir(mut cmd, command.folder)
+        run_with_input(cmd, "", (command.timeout_ms ?? DEFAULT_TIMEOUT_MS) * 1_000_000, stopped)?
+    } catch {
+        ToolError { message } => return plain_failure(message)
+    }
+    let shown = "exit_code: ${done.code}\n\nstdout: ${if done.stdout.trim().is_empty() { "<empty>" } else { "\n${clip(done.stdout.trim_end(), 4_000)}" }}\n\nstderr: ${if done.stderr.trim().is_empty() { "<empty>" } else { "\n${clip(done.stderr.trim_end(), 4_000)}" }}"
+    // What went wrong is on the other stream, and a script has no other way to learn of it.
+    let text = if done.code == 0 || done.stderr.trim().is_empty() { done.stdout.clone() } else { "${done.stdout}${done.stderr}" }
+    PlainResult { ok: true, text: if done.timed_out { "${text}\n(stopped: out of time)" } else { text }, shown, code: .Some(done.code) }
+}
+
+/// Runs one of the tools that work on files.
+pub fn execute_plain(ws: Workspace, name: str, arguments: str, visible: |str| -> bool, stopped: || -> bool) -> PlainResult needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    if name == "read" {
+        return match try { read_plain(ws, parse_args<ReadArgs>(arguments)?)? } {
+            .Ok(text) => looked_up(text.clone()),
+            .Err(error) => plain_failure(error.message),
+        }
+    }
+    let result = execute(ws, name, arguments, visible, stopped)
+    if !result.ok {
+        return plain_failure(result.text)
+    }
+    match name {
+        // Nothing found is no line at all.
+        "glob" | "grep" => looked_up(if result.text == NO_FILES || result.text == NO_MATCHES { "" } else { result.text.clone() }),
+        _ => PlainResult { ok: true, text: result.text.clone(), shown: result.text.clone() },
+    }
+}

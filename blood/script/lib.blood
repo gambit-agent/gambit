@@ -1,0 +1,208 @@
+/// Runs a script of the model. It is Lua without files, network or programs: all it can reach are
+/// tools, through `Caller`, and what it returns or prints is all the model gets to read.
+namespace gambit.script
+
+/// Most calls of one script.
+pub const MAX_CALLS: u64 = 64
+/// Longest answer.
+const MAX_ANSWER: u64 = 30_000
+
+/// What a script can call, for the description of the tool.
+pub const GUIDE: str = """
+The script is Lua 5.1 with string, table and math, and without io, os, require and coroutines. It has these functions:
+- call(name, arguments) runs a tool and returns its text: local text = call("read", { path = "package.json" }). For bash it returns what the command printed and its exit code: local out, code = call("bash", { command = "git status --short" }). When a tool fails, the script stops, unless it uses pcall.
+- call_all({ { name, arguments }, ... }) runs tools at the same time and returns a list in the same order, each { ok = true, text = "...", code = 0 }. A failed one has ok = false and says why in text.
+- lines(text) returns the lines as a list.
+- from_json(text) and to_json(value).
+Return a text or a table. Only that and what is printed comes back to you, so return the facts you need and not whole files. read gives the plain text of the whole file, without line numbers.
+"""
+
+/// A call as the script wants it. The arguments are JSON.
+@derive(std.Eq, std.Show)
+pub struct Wanted {
+    pub name: str,
+    pub arguments: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Reply {
+    pub ok: bool,
+    pub text: str,
+    /// Exit code, for commands.
+    pub code: Option<i64> = .None,
+}
+
+/// Whoever runs the tools.
+pub service Caller {
+    /// Runs one call, or several at the same time. The replies come in the order of the calls.
+    fn run(calls: Vec<Wanted>) -> Vec<Reply> from {};
+    /// Whether the user wants it to end.
+    fn stopped() -> bool;
+}
+
+/// What a script did so far.
+struct Progress {
+    printed: str = "",
+    calls: u64 = 0,
+}
+
+fn wanted(name: Option<lua.Value>, arguments: Option<lua.Value>) -> Wanted fails { lua.Error } {
+    let .Some(called) = name else { fail lua.Error.host("the name of a tool is missing") }
+    let .Some(tool) = called.to_str() else { fail lua.Error.host("the name of a tool has to be a text, not a ${called.type_name()}") }
+    let given = arguments ?? .Nil
+    if given is .Nil {
+        return Wanted { name: tool, arguments: "{}" }
+    }
+    let json = to_json(given)?
+    if !json.is_object() {
+        fail lua.Error.host("the arguments of ${tool} have to be a table with names, such as { path = \"a.txt\" }")
+    }
+    Wanted { name: tool, arguments: json.encode() }
+}
+
+fn send(progress: std.sync.Mutex<Progress>, calls: Vec<Wanted>) -> Vec<Reply> needs { Caller } fails { lua.Error } {
+    // Of this kind, so that `pcall` cannot go on with it.
+    if Caller.stopped() {
+        fail lua.Error { kind: .Limit, message: "stopped by the user" }
+    }
+    let made = progress.with { mut now =>
+        now.calls += calls.len()
+        now.calls
+    }
+    if made > MAX_CALLS {
+        fail lua.Error { kind: .Limit, message: "a script can make ${MAX_CALLS} calls at most" }
+    }
+    let replies = Caller.run(calls)
+    if Caller.stopped() {
+        fail lua.Error { kind: .Limit, message: "stopped by the user" }
+    }
+    replies
+}
+
+fn as_table(reply: Reply) -> lua.Value {
+    let entries: Vec<lua.Entry> = [
+        lua.Entry { key: lua.Value.from_str("ok"), value: .Bool(reply.ok) },
+        lua.Entry { key: lua.Value.from_str("text"), value: lua.Value.from_str(reply.text) },
+    ]
+    if reply.code is .Some(code) {
+        entries.push(lua.Entry { key: lua.Value.from_str("code"), value: lua.Value.from_i64(code) })
+    }
+    .Table(entries)
+}
+
+fn as_list(values: Vec<lua.Value>) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    for i in 0..values.len() {
+        entries.push(lua.Entry { key: lua.Value.from_i64(i.to_i64() + 1), value: values[i].clone() })
+    }
+    .Table(entries)
+}
+
+/// The text a function was given.
+fn text_argument(name: str, args: [lua.Value]) -> str fails { lua.Error } {
+    if args.is_empty() {
+        fail lua.Error.host("${name} needs a text")
+    }
+    args[0].to_str() ?? fail lua.Error.host("${name} needs a text, not a ${args[0].type_name()}")
+}
+
+const FUNCTIONS: [str; 5] = ["call", "call_all", "lines", "from_json", "to_json"]
+
+layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Caller } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        let first: Option<lua.Value> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
+        match name {
+            "call" => {
+                let one = wanted(first, if args.len() > 1 { .Some(args[1].clone()) } else { .None })?
+                let reply = send(progress, [one.clone()])?[0].clone()
+                if !reply.ok {
+                    fail lua.Error.host("${one.name}: ${reply.text}")
+                }
+                let out: Vec<lua.Value> = [lua.Value.from_str(reply.text)]
+                if reply.code is .Some(code) {
+                    out.push(lua.Value.from_i64(code))
+                }
+                out
+            }
+            "call_all" => {
+                let .Some(.Table(entries)) = first else { fail lua.Error.host("call_all needs a list of calls, such as { { \"read\", { path = \"a.txt\" } } }") }
+                let calls: Vec<Wanted> = []
+                for entry in entries {
+                    let .Table(parts) = entry.value else { fail lua.Error.host("each call for call_all is a table: { \"read\", { path = \"a.txt\" } }") }
+                    let (called, arguments): (Option<lua.Value>, Option<lua.Value>) = (.None, .None)
+                    for part in parts {
+                        match part.key.as_i64() {
+                            .Some(1) => called = .Some(part.value.clone()),
+                            .Some(2) => arguments = .Some(part.value.clone()),
+                            _ => (),
+                        }
+                    }
+                    calls.push(wanted(called, arguments)?)
+                }
+                if calls.is_empty() {
+                    return [as_list([])]
+                }
+                [as_list(send(progress, calls)?.map { reply => as_table(reply) })]
+            }
+            "lines" => [as_list(text_argument(name, args)?.lines().map { line => lua.Value.from_str(line) })],
+            "from_json" => {
+                let text = text_argument(name, args)?
+                [from_json(std.json.Value.parse(text) catch { bad => fail lua.Error.host("from_json: ${bad.format()}") })]
+            }
+            "to_json" => [lua.Value.from_str(to_json(first ?? .Nil)?.encode())],
+            _ => fail lua.Error.host("there is no function ${name}"),
+        }
+    }
+    fn print(line: str) {
+        progress.with { mut now =>
+            if now.printed.len() <= MAX_ANSWER {
+                now.printed.push("${line}\n")
+            }
+        }
+    }
+}
+
+/// What a script came to.
+@derive(std.Eq, std.Show)
+pub struct Outcome {
+    pub ok: bool,
+    pub text: str,
+    pub calls: u64,
+}
+
+fn evaluate(code: str) -> str needs { lua.Host } fails { lua.Error } {
+    let vm = lua.Vm.new()?
+    for name in FUNCTIONS {
+        vm.register_fn(name)?
+    }
+    returned(vm.eval_with_host(std.bytes.of_str(code))?)?
+}
+
+fn returned(value: lua.Value) -> str fails { lua.Error } {
+    if value is .Nil {
+        return ""
+    }
+    if value.to_str() is .Some(text) {
+        return text.clone()
+    }
+    // Not indented: that would take several times as many tokens.
+    to_json(value)?.encode()
+}
+
+/// Runs a script to its end.
+pub fn run(code: str) -> Outcome needs { Caller } {
+    let progress = std.sync.Mutex.new(Progress {})
+    let ended: Result<str, lua.Error> = provide { Functions(progress) } { try evaluate(code) }
+    let done = std.sync.Mutex.into_inner(move progress)
+    let printed = done.printed.trim_end().clone()
+    let (ok, last) = match ended {
+        .Ok(text) => (true, text.clone()),
+        .Err(error) => (false, "The script failed: ${error.message}${if done.calls > 0 { "\nIt had made ${done.calls} ${if done.calls == 1 { "call" } else { "calls" }}, and what they changed stays." } else { "" }}"),
+    }
+    let text = if printed.is_empty() || last.is_empty() { "${printed}${last}" } else { "${printed}\n\n${last}" }
+    if text.is_empty() {
+        text = "The script returned nothing. Return or print what you need."
+    }
+    let cut = text.floor_char_boundary(std.num.min(MAX_ANSWER, text.len()))
+    Outcome { ok, text: if cut < text.len() { "${text[0..cut]}\n[cut off after ${MAX_ANSWER} characters: return less]" } else { text }, calls: done.calls }
+}
