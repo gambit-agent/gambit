@@ -38,7 +38,7 @@ fn run_turns(
     http.Tls,
     http.HostLookup,
 } {
-    let reach = gambit.agent.reach_of(ready.agent, board.mcp)
+    let reach = gambit.agent.reach_of(ready.agent, board)
     provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Headless(settings, ready.judge, session) } {
         if focus is .Some(text) {
             let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
@@ -115,11 +115,17 @@ fn run_with_agents(
     let linked = gambit.bell.Bell.new()
     let variables = std.sys.Env.vars()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let lsp_state = std.sync.Mutex.new(ready.language_servers(variables))
+    let lsp_calls = std.sync.Channel.new<u64>(0)
+    let lsp_changed = gambit.bell.Bell.new()
+    let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
+    let outer = gambit.agent.Outer { mcp, lsp }
     let outcome = scope {
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
-        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, mcp) }
-        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }) }
-        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }
+        let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
+        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
         // The prompt says it already.
         let _ = board.take_cut_off(session.id)
@@ -130,10 +136,13 @@ fn run_with_agents(
         changed.ring()
         std.tasks.Task.join_ok(move dispatcher)
         std.sync.Channel.close(asks)
-        board.mcp.close()
+        board.outer.mcp.close()
         std.sync.Channel.close(calls)
+        board.outer.lsp.close()
+        std.sync.Channel.close(lsp_calls)
         std.tasks.Task.join_ok(move clerk)
         std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move linguist)
         outcome
     }
     let _ = std.sync.Mutex.into_inner(move state)
@@ -143,7 +152,9 @@ fn run_with_agents(
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
     let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move lsp_state)
     std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move lsp_calls)
     outcome
 }
 
@@ -216,7 +227,7 @@ fn execute(options: Options) -> u8 needs {
         print_line(UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
     }
     let started = std.sys.Clock.now()
-    let input = provide { gambit.hooks.Asker.Nobody } { gambit.launch.read_typed(ready, mut session, undo_path(prompt.trim()), settings.mode, .None)? }
+    let input = provide { gambit.hooks.Asker.Nobody } { gambit.launch.read_typed(ready, mut session, undo_path(prompt.trim()), settings.mode, .None, .None)? }
     // The prompt may have been a goal.
     ready.brief(session, settings.mode)
     if !(input is .Answered { .. }) && ready.missing() is .Some(why) {

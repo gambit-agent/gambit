@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Language servers: Gambit tells the model about errors right after a change, and gives it a tool to find definitions and uses. It uses the servers that are installed for TypeScript, Python, Go, Rust, C and Blood, and others can be set up. `/lsp` shows them. See [docs/lsp.md](docs/lsp.md).
 - Plugins in Lua: a file in `~/.gambit/plugins/` can react to events, give the model tools and add slash commands. `/plugins` lists them. See [docs/plugins.md](docs/plugins.md).
 - Plugins can ask the user something in a dialog, with `ask` and `confirm`, and bring themes, with `plugin.theme`. Their commands can also show something without asking the model.
 - Plugins can keep things between calls and restarts, with `store`.

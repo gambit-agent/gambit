@@ -1,0 +1,519 @@
+/// The servers that run, shared by the conversation and its agents: one of each kind, however many
+/// ask.
+///
+/// A task of its own speaks to each server, see `keep_servers`. Whoever wants something leaves a
+/// message there and waits. Servers start when they are first needed and end when nobody has
+/// needed them for a while, because some take a lot of memory.
+namespace gambit.lsp
+
+/// How long a server may take to begin, and how long to wait until it has read the project.
+const START_MS: u64 = 60_000
+const READING_MS: u64 = 20_000
+const ASK_MS: u64 = 30_000
+const IDLE_MS: u64 = 600_000
+/// A server that failed is left alone for this long, and for good after this many times.
+const COOL_DOWN_MS: u64 = 60_000
+const MAX_FAILURES: u64 = 3
+const LOOK_NS: u64 = 25_000_000
+/// Servers often tell the errors of grammar first, and the rest a moment later.
+const SETTLE_MS: u64 = 80
+const LEAST_PATIENCE_MS: u64 = 100
+/// Files that are open at the same time.
+const MAX_OPEN: u64 = 60
+/// Larger files are not worth the wait.
+const MAX_FILE: u64 = 2_000_000
+const MAX_TOLD_PER_FILE: u64 = 10
+const MAX_TOLD: u64 = 30
+
+@derive(std.Eq, std.Show)
+enum State {
+    Starting,
+    Ready,
+    Failed { why: str },
+}
+
+/// A file the server knows.
+struct Doc {
+    key: str,
+    uri: str,
+    version: u64,
+    /// Of its text.
+    mark: u64,
+    /// Number of the moment it was last sent; see `HubState.moment`.
+    sent: u64,
+}
+
+struct Report {
+    key: str,
+    problems: Vec<Problem>,
+    moment: u64,
+    at: u64,
+}
+
+struct Link {
+    number: u64,
+    server: Server,
+    program: str,
+    state: State = .Starting,
+    since: u64,
+    used: u64,
+    outbox: Vec<str> = [],
+    replies: Vec<(u64, Result<str, str>)> = [],
+    docs: Vec<Doc> = [],
+    reports: Vec<Report> = [],
+    /// Pieces of longer work that go on.
+    busy: u64 = 0,
+    /// How long to wait for its report on a change. It adapts to the server.
+    patience: u64 = 1_000,
+}
+
+/// A file that someone changed, and what they were told about it.
+struct Watch {
+    /// The agent, or empty for the conversation.
+    who: str,
+    path: str,
+    key: str,
+    link: u64,
+    /// There was no report since the last change.
+    waits: bool = true,
+    /// The problems they were told last.
+    told: u64 = 0,
+}
+
+/// A server that is installed.
+struct Known {
+    server: Server,
+    program: str,
+    /// The project has files for it.
+    is_wanted: bool,
+}
+
+pub struct HubState {
+    root: str,
+    /// Servers run code of the project, so there are none in folders the user does not trust.
+    is_on: bool,
+    file: str,
+    variables: Vec<(str, str)>,
+    known: Option<Vec<Known>> = .None,
+    missing: Vec<Server> = [],
+    problems: Vec<str> = [],
+    links: Vec<Link> = [],
+    failures: Vec<(str, u64)> = [],
+    watches: Vec<Watch> = [],
+    next: u64 = 1,
+    /// Counts what is sent and what comes, to tell what was first.
+    moment: u64 = 1,
+    programs: u64 = 0,
+    closing: bool = false,
+}
+
+/// `file` is where the user sets up servers, and `variables` those of the environment.
+pub fn HubState.new(root: str, is_on: bool, file: str, variables: Vec<(str, str)>) -> HubState { HubState { root: root.clone(), is_on, file: file.clone(), variables: variables.clone() } }
+
+/// The parts of the hub. Whoever starts Gambit owns them.
+@derive(Copy)
+pub struct Hub {
+    pub state: view std.sync.Mutex<HubState>,
+    /// Links that need a task.
+    pub queue: view std.sync.Channel<u64>,
+    pub changed: view gambit.bell.Bell,
+}
+
+fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+fn find_link(state: HubState, number: u64) -> Option<u64> { state.links.find_index({ link => link.number == number }) }
+
+fn HubState.tick(mut state: HubState) -> u64 {
+    state.moment += 1
+    state.moment
+}
+
+/// Finds out which servers are installed, once.
+fn Hub.look_around(hub: Hub) needs { std.sys.Fs } {
+    let (is_done, root, file, variables) = hub.state.with { mut state => (state.known.is_some() || !state.is_on, state.root.clone(), state.file.clone(), state.variables.clone()) }
+    if is_done {
+        return
+    }
+    let problems: Vec<str> = []
+    let known: Vec<Known> = []
+    let missing: Vec<Server> = []
+    for server in read_servers(file, mut problems) {
+        if !server.is_on {
+            continue
+        }
+        if gambit.pipes.find_program(server.command, variables) is .Some(program) {
+            known.push(Known { server: server.clone(), program, is_wanted: is_marked(server, root) })
+        } else {
+            missing.push(server.clone())
+        }
+    }
+    hub.state.with { mut state =>
+        state.known = .Some(known.clone())
+        state.missing = missing.clone()
+        state.problems = problems.clone()
+    }
+}
+
+/// The folder the servers are for.
+pub fn Hub.root(hub: Hub) -> str { hub.state.with { mut state => state.root.clone() } }
+
+/// Whether there is a server for this project, worked on from `root`.
+pub fn Hub.is_useful(hub: Hub, root: str) -> bool needs { std.sys.Fs } {
+    hub.look_around()
+    hub.state.with { mut state => state.is_on && gambit.paths.same(state.root, root) && (state.known ?? []).any({ known => known.is_wanted }) }
+}
+
+/// The link to the server for a file, begun when there is none. `.None` when no server is for it,
+/// or when it has failed.
+fn Hub.link_for(hub: Hub, path: str) -> Option<u64> needs { std.sys.Fs } {
+    hub.look_around()
+    let ending = ending_of(path)
+    let now = now_ms()
+    let (number, is_new): (Option<u64>, bool) = hub.state.with { mut state =>
+        if !state.is_on || state.closing || !gambit.paths.contains(state.root, path) {
+            return (.None, false)
+        }
+        let all = state.known ?? []
+        let .Some(at) = all.find_index({ known => known.server.extensions.contains(ending) }) else { return (.None, false) }
+        let known = all[at].clone()
+        if state.links.find_index({ link => link.server.name == known.server.name }) is .Some(i) {
+            state.links[i].used = now
+            if !(state.links[i].state is .Failed(_)) {
+                return (.Some(state.links[i].number), false)
+            }
+            let failures = state.failures.filter({ entry => entry.0 == known.server.name }).len()
+            if failures >= MAX_FAILURES || now - state.links[i].since < COOL_DOWN_MS {
+                return (.None, false)
+            }
+            let old = state.links[i].number
+            state.links.retain { link => link.number != old }
+        }
+        let number = state.next
+        state.next += 1
+        state.links.push(Link { number, server: known.server.clone(), program: known.program.clone(), since: now, used: now })
+        (.Some(number), true)
+    }
+    if is_new && number is .Some(begun) {
+        let _ = hub.queue.try_send(begun)
+    }
+    number
+}
+
+/// Tells the server what is in a file now, if it does not know.
+fn HubState.sync(mut state: HubState, number: u64, path: str, content: str) {
+    let .Some(i) = find_link(state, number) else { return }
+    let key = key_of(path)
+    let mark = std.hash.fnv1a(std.bytes.of_str(content))
+    let moment = state.tick()
+    if state.links[i].docs.find_index({ doc => doc.key == key }) is .Some(d) {
+        if state.links[i].docs[d].mark == mark {
+            return
+        }
+        state.links[i].docs[d].version += 1
+        state.links[i].docs[d].mark = mark
+        state.links[i].docs[d].sent = moment
+        let about = "{\"uri\":${quoted(state.links[i].docs[d].uri)},\"version\":${state.links[i].docs[d].version}}"
+        state.links[i].outbox.push(notice("textDocument/didChange", "{\"textDocument\":${about},\"contentChanges\":[{\"text\":${quoted(content)}}]}"))
+        state.links[i].outbox.push(notice("textDocument/didSave", "{\"textDocument\":{\"uri\":${quoted(state.links[i].docs[d].uri)}}}"))
+        return
+    }
+    if state.links[i].docs.len() >= MAX_OPEN {
+        let oldest: u64 = 0
+        for d in 1..state.links[i].docs.len() {
+            if state.links[i].docs[d].sent < state.links[i].docs[oldest].sent {
+                oldest = d
+            }
+        }
+        let gone = state.links[i].docs[oldest].uri.clone()
+        state.links[i].docs.retain { doc => doc.uri != gone }
+        state.links[i].outbox.push(notice("textDocument/didClose", "{\"textDocument\":{\"uri\":${quoted(gone)}}}"))
+    }
+    let uri = uri_of(path)
+    state.links[i].docs.push(Doc { key, uri: uri.clone(), version: 1, mark, sent: moment })
+    state.links[i].outbox.push(notice("textDocument/didOpen", "{\"textDocument\":{\"uri\":${quoted(uri)},\"languageId\":${quoted(language_of(path))},\"version\":1,\"text\":${quoted(content)}}}"))
+}
+
+/// The text of a file that a server can be told, or `.None`.
+fn content_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let known = std.sys.Fs.stat(path) ?? return .None
+    if known.len > MAX_FILE { .None } else { gambit.files.read(path) }
+}
+
+/// Notes that `who`, an agent or the conversation, has changed a file.
+pub fn Hub.note_change(hub: Hub, who: str, path: str) needs { std.sys.Fs } {
+    let .Some(number) = hub.link_for(path) else { return }
+    let key = key_of(path)
+    let .Some(content) = content_of(path) else {
+        hub.state.with { mut state =>
+            state.watches.retain { watch => watch.key != key }
+            if find_link(state, number) is .Some(i) && state.links[i].docs.find_index({ doc => doc.key == key }) is .Some(d) {
+                let gone = state.links[i].docs[d].uri.clone()
+                state.links[i].docs.retain { doc => doc.uri != gone }
+                state.links[i].outbox.push(notice("textDocument/didClose", "{\"textDocument\":{\"uri\":${quoted(gone)}}}"))
+                state.links[i].outbox.push(notice("workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":${quoted(gone)},\"type\":3}]}"))
+            }
+        }
+        return
+    }
+    hub.state.with { mut state =>
+        state.sync(number, path, content)
+        if find_link(state, number) is .Some(i) {
+            state.links[i].outbox.push(notice("workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":${quoted(uri_of(path))},\"type\":2}]}"))
+        }
+        if state.watches.find_index({ watch => watch.who == who && watch.key == key }) is .Some(w) {
+            state.watches[w].waits = true
+            state.watches[w].link = number
+        } else {
+            state.watches.push(Watch { who: who.clone(), path: path.clone(), key, link: number })
+        }
+    }
+}
+
+/// Forgets the files that `who` has changed, when their work begins or ends.
+pub fn Hub.forget(hub: Hub, who: str) { hub.state.with { mut state => state.watches.retain { watch => watch.who != who } } }
+
+/// What a look at the files of someone says: whether to wait on, and for how long at most.
+@derive(Copy)
+struct Look {
+    waits: bool = false,
+    patience: u64 = 0,
+}
+
+fn HubState.look(mut state: HubState, who: str, is_last: bool) -> Look {
+    let out = Look {}
+    let now = now_ms()
+    for w in 0..state.watches.len() {
+        if state.watches[w].who != who || !state.watches[w].waits {
+            continue
+        }
+        let .Some(i) = find_link(state, state.watches[w].link) else {
+            state.watches[w].waits = false
+            continue
+        }
+        match state.links[i].state {
+            .Failed(_) => {
+                state.watches[w].waits = false
+                continue
+            }
+            // It may take long, so only the last look waits for it.
+            .Starting => {
+                if is_last {
+                    out.waits = true
+                    out.patience = 3_000
+                }
+                continue
+            }
+            .Ready => (),
+        }
+        let key = state.watches[w].key
+        let sent = if state.links[i].docs.find_index({ doc => doc.key == key }) is .Some(d) { state.links[i].docs[d].sent } else { 0 }
+        let is_told = if state.links[i].reports.find_index({ report => report.key == key }) is .Some(r) {
+            state.links[i].reports[r].moment > sent && now - state.links[i].reports[r].at >= SETTLE_MS
+        } else { false }
+        if is_told {
+            state.watches[w].waits = false
+        } else {
+            out.waits = true
+            out.patience = std.num.max(out.patience, if is_last { state.links[i].patience * 3 } else { state.links[i].patience })
+        }
+    }
+    out
+}
+
+/// Waits a moment for reports on the files that `who` has changed, and tells the errors they were
+/// not told yet. `is_last` waits longer, because nobody looks again.
+pub fn Hub.new_errors(hub: Hub, who: str, is_last: bool, stopped: || -> bool) -> Option<str> {
+    let began = now_ms()
+    let has_waited = false
+    let is_late = false
+    loop {
+        let look = hub.state.with { mut state => state.look(who, is_last) }
+        if !look.waits {
+            break
+        }
+        if stopped() {
+            return .None
+        }
+        has_waited = true
+        if now_ms() - began >= look.patience {
+            is_late = true
+            break
+        }
+        hub.changed.wait(LOOK_NS)
+    }
+    let took = now_ms() - began
+    hub.state.with { mut state =>
+        if has_waited && !is_last {
+            for w in 0..state.watches.len() {
+                if state.watches[w].who == who && find_link(state, state.watches[w].link) is .Some(i) {
+                    // One that never answers must not hold up every step.
+                    let next = if is_late && state.watches[w].waits { state.links[i].patience / 2 } else { std.num.min(std.num.max(took * 3, 300), 1_500) }
+                    state.links[i].patience = std.num.max(next, LEAST_PATIENCE_MS)
+                }
+            }
+        }
+        state.tell(who)
+    }
+}
+
+fn is_error(problem: Problem) -> bool { problem.severity == 1 }
+
+/// `src/a.ts:3:7 message (code)`.
+fn problem_line(root: str, path: str, problem: Problem) -> str {
+    "${gambit.paths.display(root, path)}:${problem.line}:${problem.column} ${problem.message}${if problem.code.is_empty() { "" } else { " (${problem.code})" }}"
+}
+
+fn HubState.tell(mut state: HubState, who: str) -> Option<str> {
+    let lines: Vec<str> = []
+    let left_out: u64 = 0
+    for w in 0..state.watches.len() {
+        if state.watches[w].who != who {
+            continue
+        }
+        let key = state.watches[w].key.clone()
+        let .Some(i) = find_link(state, state.watches[w].link) else { continue }
+        let .Some(r) = state.links[i].reports.find_index({ report => report.key == key }) else { continue }
+        // An older report may be about errors that the last change has removed.
+        if state.links[i].docs.any({ doc => doc.key == key && doc.sent > state.links[i].reports[r].moment }) {
+            continue
+        }
+        let errors: Vec<Problem> = state.links[i].reports[r].problems.filter { problem => is_error(problem) }
+        // Lines move with every change, so they do not make an error a new one.
+        let mark: u64 = if errors.is_empty() { 0 } else { std.hash.fnv1a(std.bytes.of_str(std.text.join(errors.map { error => "${error.code} ${error.message}" }, "\n"))) }
+        if mark == state.watches[w].told {
+            continue
+        }
+        state.watches[w].told = mark
+        for e in 0..errors.len() {
+            if e < MAX_TOLD_PER_FILE && lines.len() < MAX_TOLD {
+                lines.push("- ${problem_line(state.root, state.watches[w].path, errors[e])}")
+            } else {
+                left_out += 1
+            }
+        }
+    }
+    if lines.is_empty() {
+        return .None
+    }
+    if left_out > 0 {
+        lines.push("… and ${left_out} more")
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// Asks a server and answers with the result as JSON, or with what went wrong.
+fn Hub.ask(hub: Hub, number: u64, name: str, method: str, params: str, stopped: || -> bool) -> Result<str, str> {
+    let began = now_ms()
+    let is_reading = false
+    loop {
+        let (state, busy, since) = hub.state.with { mut state =>
+            match find_link(state, number) {
+                .Some(i) => (state.links[i].state.clone(), state.links[i].busy, state.links[i].since),
+                .None => (State.Failed("it was closed"), 0u64, 0u64),
+            }
+        }
+        match state {
+            .Failed(why) => return .Err("The language server ${name} does not work: ${why}"),
+            .Starting => if now_ms() - began > START_MS {
+                return .Err("The language server ${name} did not start within ${START_MS / 1_000} seconds.")
+            },
+            // Work often begins a moment after the start.
+            .Ready => if busy == 0 && now_ms() - since > 300 {
+                break
+            } else if now_ms() - since > READING_MS {
+                is_reading = busy > 0
+                break
+            },
+        }
+        if stopped() {
+            return .Err("[tool cancelled before completion]")
+        }
+        hub.changed.wait(LOOK_NS)
+    }
+    let ticket = hub.state.with { mut state =>
+        let ticket = state.next
+        state.next += 1
+        if find_link(state, number) is .Some(i) {
+            state.links[i].outbox.push(request(ticket, method, params))
+            state.links[i].used = now_ms()
+        }
+        ticket
+    }
+    let end = now_ms() + ASK_MS
+    loop {
+        let reply: Option<Result<str, str>> = hub.state.with { mut state =>
+            let .Some(i) = find_link(state, number) else { return .Some(.Err("The language server ${name} was closed.")) }
+            if state.links[i].state is .Failed(why) {
+                return .Some(.Err("The language server ${name} does not work: ${why}"))
+            }
+            let .Some(r) = state.links[i].replies.find_index({ reply => reply.0 == ticket }) else { return .None }
+            let found = state.links[i].replies[r].1.clone()
+            state.links[i].replies.retain { reply => reply.0 != ticket }
+            .Some(found)
+        }
+        if reply is .Some(answer) {
+            return match answer {
+                .Ok(result) => .Ok(result.clone()),
+                .Err(why) => .Err("${why}${if is_reading { " The server is still reading the project; try again in a moment." } else { "" }}"),
+            }
+        }
+        if stopped() || now_ms() >= end {
+            hub.state.with { mut state =>
+                if find_link(state, number) is .Some(i) {
+                    state.links[i].outbox.push(notice("$/cancelRequest", "{\"id\":${ticket}}"))
+                }
+            }
+            return .Err(if stopped() { "[tool cancelled before completion]" } else { "The language server ${name} did not answer within ${ASK_MS / 1_000} seconds." })
+        }
+        hub.changed.wait(LOOK_NS)
+    }
+}
+
+/// Ends all servers, when Gambit does.
+pub fn Hub.close(hub: Hub) {
+    hub.state.with { mut state =>
+        state.closing = true
+        state.links.clear()
+    }
+    hub.changed.ring()
+}
+
+/// Waits a moment for the programs to be gone.
+pub fn Hub.await_end(hub: Hub, limit_ms: u64) {
+    let end = now_ms() + limit_ms
+    while now_ms() < end && hub.state.with({ mut state => state.programs > 0 }) {
+        hub.changed.wait(LOOK_NS)
+    }
+}
+
+/// How the servers stand, for `/lsp`.
+pub fn Hub.describe(hub: Hub) -> str needs { std.sys.Fs } {
+    hub.look_around()
+    hub.state.with { mut state =>
+        if !state.is_on {
+            return "Language servers are off: this folder is not trusted, or config.json says \"lsp\": false."
+        }
+        let lines: Vec<str> = []
+        for known in state.known ?? [] {
+            let how = if state.links.find_index({ link => link.server.name == known.server.name }) is .Some(i) {
+                match state.links[i].state {
+                    .Starting => "starting",
+                    .Ready => if state.links[i].busy > 0 { "running, reads the project" } else { "running, ${state.links[i].docs.len()} files open" },
+                    .Failed(why) => "failed: ${why}",
+                }
+            } else if known.is_wanted { "starts when it is needed" } else { "installed, but this project has no files for it" }
+            lines.push("- ${known.server.name} (${known.server.command}): ${how}")
+        }
+        if lines.is_empty() {
+            lines.push("No language server that Gambit knows is installed.")
+        }
+        if !state.missing.is_empty() {
+            lines.push("\nNot installed: ${std.text.join(state.missing.map { server => "${server.command} (${server.name})" }, ", ")}")
+        }
+        for problem in state.problems {
+            lines.push("\n${problem}")
+        }
+        lines.push("\nOthers can be set up in ${gambit.paths.to_slash(state.file)}.")
+        std.text.join(lines, "\n")
+    }
+}

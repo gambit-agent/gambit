@@ -1,0 +1,290 @@
+/// The tool with which the model asks language servers.
+namespace gambit.lsp
+
+pub const TOOL: str = "lsp"
+pub const DESCRIPTION: str = "Ask the project's language server, which knows the code instead of matching text: where a name is defined, every use of it, its type and docs, the symbols of a file or of the project, and the errors in a file. Better than grep for names that are common or defined in several places. Files you change are checked by themselves, so ask for problems only for others."
+
+const MAX_PLACES: u64 = 100
+const MAX_SYMBOLS: u64 = 300
+const MAX_HOVER: u64 = 6_000
+
+@derive(std.Eq, std.Show, Copy, std.Json, std.JsonSchema)
+pub enum Operation {
+    definition,
+    references,
+    implementation,
+    hover,
+    symbols,
+    search,
+    problems,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct LspArgs {
+    /// definition, references, implementation and hover are about a name in a file. symbols lists what a file defines, search finds symbols of the project by name, problems tells the errors and warnings of a file.
+    pub operation: Operation,
+    /// The file. For search, any file of the language.
+    pub path: str,
+    /// The name as it is written in the file, or for search a part of a name.
+    pub symbol: Option<str> = .None,
+    /// Line of the name, counted from 1. Without it, the first place in the file.
+    pub line: Option<u64> = .None,
+}
+
+/// How far into a line something is, in UTF-16 units.
+fn units_before(line: str, at: u64) -> u64 { std.utf16.utf8_to_utf16(line[0..at]).len() }
+
+fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128 }
+
+/// Where `name` stands in a line as a word of its own.
+fn word_at(line: str, name: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < line.len() {
+        let at = from + (line[from..].find(name) ?? return .None)
+        let end = at + name.len()
+        let is_begun = at > 0 && is_word(line.byte(at - 1)) && is_word(name.byte(0))
+        let goes_on = end < line.len() && is_word(line.byte(end)) && is_word(name.byte(name.len() - 1))
+        if !is_begun && !goes_on {
+            return .Some(at)
+        }
+        from = end
+    }
+    .None
+}
+
+/// The place of `name` as line and unit, counted from 0: in the line, near it, or anywhere when no
+/// line is given.
+fn place_of(content: str, name: str, line: Option<u64>) -> Result<(u64, u64), str> {
+    let lines = content.lines()
+    if line is .Some(wanted) {
+        // Line numbers are easily off by a little after a change.
+        for distance in 0..=3u64 {
+            for at in [wanted + distance, wanted - std.num.min(distance, wanted)] {
+                if at >= 1 && at <= lines.len() && word_at(lines[at - 1], name) is .Some(found) {
+                    return .Ok((at - 1, units_before(lines[at - 1], found)))
+                }
+            }
+        }
+        return .Err("\"${name}\" is not in or near line ${wanted}.")
+    }
+    for i in 0..lines.len() {
+        if word_at(lines[i], name) is .Some(found) {
+            return .Ok((i, units_before(lines[i], found)))
+        }
+    }
+    .Err("\"${name}\" is not in this file.")
+}
+
+/// Places by file and line, as a server lists them: one, several, or links.
+fn read_places(result: std.json.Value) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let all: Vec<std.json.Value> = if result.is_array() { items(result) } else { [result.clone()] }
+    for one in all {
+        let is_link = !field(one, "targetUri").is_null()
+        let path = path_of(text(one, if is_link { "targetUri" } else { "uri" }))
+        let range = if is_link { field(one, "targetSelectionRange") } else { field(one, "range") }
+        let place = (path, number(field(range, "start"), "line") + 1)
+        if !place.0.is_empty() && !out.contains(place) {
+            out.push(place)
+        }
+    }
+    out
+}
+
+/// Places with the text of their lines. Files the user keeps from being read are left out.
+fn describe_places(root: str, places: Vec<(str, u64)>, visible: |str, str| -> bool) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let (path, lines): (str, Vec<str>) = ("", [])
+    let hidden: u64 = 0
+    for place in places {
+        let full = gambit.paths.resolve(root, place.0)
+        let shown = gambit.paths.display(root, full)
+        let is_inside = gambit.paths.contains(root, full)
+        if !visible(shown, full) {
+            hidden += 1
+            continue
+        }
+        if out.len() >= MAX_PLACES {
+            break
+        }
+        if full != path {
+            path = full.clone()
+            lines = if is_inside { (content_of(full) ?? "").lines().map { line => line.clone() } } else { [] }
+        }
+        let line = if place.1 <= lines.len() { ": ${gambit.files.shorten(lines[place.1 - 1].trim(), 200)}" } else { "" }
+        out.push("${shown}:${place.1}${line}")
+    }
+    if places.len() > out.len() + hidden {
+        out.push("… and ${places.len() - out.len() - hidden} more")
+    }
+    if hidden > 0 {
+        out.push("${hidden} in files that must not be read")
+    }
+    if out.is_empty() { "None found." } else { std.text.join(out, "\n") }
+}
+
+/// What a server says about a name: a text, a table with one, or several.
+fn hover_text(contents: std.json.Value) -> str {
+    if contents.as_str() is .Some(plain) {
+        return plain.trim().clone()
+    }
+    if contents.is_array() {
+        return std.text.join(items(contents).map({ part => hover_text(part) }).filter { part => !part.is_empty() }, "\n\n")
+    }
+    let language = text(contents, "language")
+    let value = text(contents, "value").trim().clone()
+    if language.is_empty() || value.is_empty() { value } else { "```${language}\n${value}\n```" }
+}
+
+const KINDS: [str; 26] = [
+    "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "function", "variable",
+    "constant", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter",
+]
+
+fn kind_of(symbol: std.json.Value) -> str {
+    let kind = number(symbol, "kind")
+    if kind >= 1 && kind <= KINDS.len() { KINDS[kind - 1].clone() } else { "symbol" }
+}
+
+fn add_symbols(symbols: std.json.Value, depth: u64, mut out: Vec<str>) {
+    for one in items(symbols) {
+        let range = field(one, "range")
+        let whole = if range.is_null() { field(field(one, "location"), "range") } else { range }
+        let detail = gambit.files.shorten(gambit.files.one_line(text(one, "detail")), 100)
+        out.push("${"  ".repeat(depth)}${number(field(whole, "start"), "line") + 1}-${number(field(whole, "end"), "line") + 1} ${kind_of(one)} ${text(one, "name")}${if detail.is_empty() { "" } else { " ${detail}" }}")
+        // What is inside of functions is of no interest from outside.
+        if depth < 3 && kind_of(one) != "function" && kind_of(one) != "method" {
+            add_symbols(field(one, "children"), depth + 1, mut out)
+        }
+    }
+}
+
+fn first_of(lines: Vec<str>, most: u64) -> str {
+    if lines.is_empty() {
+        return "None found."
+    }
+    let out: Vec<str> = lines.slice(0, std.num.min(lines.len(), most))
+    if lines.len() > most {
+        out.push("… and ${lines.len() - most} more")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Symbols of the project, a line each.
+fn found_symbols(root: str, symbols: std.json.Value, visible: |str, str| -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in items(symbols) {
+        let place = field(one, "location")
+        let full = gambit.paths.resolve(root, path_of(text(place, "uri")))
+        let shown = gambit.paths.display(root, full)
+        if visible(shown, full) {
+            let within = text(one, "containerName")
+            out.push("${shown}:${number(field(field(place, "range"), "start"), "line") + 1} ${kind_of(one)} ${text(one, "name")}${if within.is_empty() { "" } else { " in ${within}" }}")
+        }
+    }
+    out
+}
+
+/// Runs the tool. `visible` says which files may be shown, by their name in the project and their
+/// whole path.
+pub fn Hub.answer(hub: Hub, args: LspArgs, visible: |str, str| -> bool, stopped: || -> bool) -> Result<str, str> needs { std.sys.Fs } {
+    let root = hub.state.with { mut state => state.root.clone() }
+    let path = gambit.paths.resolve(root, args.path)
+    if !gambit.paths.contains(root, path) {
+        return .Err("${args.path} is not in the project.")
+    }
+    if !visible(gambit.paths.display(root, path), path) {
+        return .Err("${args.path} must not be read.")
+    }
+    let .Some(content) = content_of(path) else { return .Err("${args.path} cannot be read.") }
+    let .Some(link) = hub.link_for(path) else {
+        return .Err("There is no language server at work for ${args.path}. /lsp tells the user which there are. Use grep and read instead.")
+    }
+    let name = hub.state.with { mut state =>
+        state.sync(link, path, content)
+        if find_link(state, link) is .Some(i) { state.links[i].server.name.clone() } else { "" }
+    }
+    let file = "\"textDocument\":{\"uri\":${quoted(uri_of(path))}}"
+    let symbol = (args.symbol ?? "").trim().clone()
+    if args.operation is .problems {
+        return hub.problems_of(link, path, stopped)
+    }
+    if args.operation is .symbols {
+        let lines: Vec<str> = []
+        match hub.ask(link, name, "textDocument/documentSymbol", "{${file}}", stopped) {
+            .Ok(result) => add_symbols(std.json.Value.parse(result) ?? std.json.Value.Null, 0, mut lines),
+            .Err(why) => return .Err(why.clone()),
+        }
+        return .Ok(first_of(lines, MAX_SYMBOLS))
+    }
+    if args.operation is .search {
+        return if symbol.is_empty() { .Err("search needs a symbol.") } else {
+            match hub.ask(link, name, "workspace/symbol", "{\"query\":${quoted(symbol)}}", stopped) {
+                .Ok(result) => .Ok(first_of(found_symbols(root, std.json.Value.parse(result) ?? std.json.Value.Null, visible), MAX_PLACES)),
+                .Err(why) => .Err(why.clone()),
+            }
+        }
+    }
+    let method = match args.operation {
+        .definition => "textDocument/definition",
+        .references => "textDocument/references",
+        .implementation => "textDocument/implementation",
+        _ => "textDocument/hover",
+    }
+    if symbol.is_empty() {
+        return .Err("This needs a symbol: the name as it is written in the file.")
+    }
+    let (line, unit) = match place_of(content, symbol, args.line) {
+        .Ok(place) => place,
+        .Err(why) => return .Err(why.clone()),
+    }
+    let more = if args.operation is .references { ",\"context\":{\"includeDeclaration\":true}" } else { "" }
+    let result = match hub.ask(link, name, method, "{${file},\"position\":{\"line\":${line},\"character\":${unit}}${more}}", stopped) {
+        .Ok(result) => std.json.Value.parse(result) ?? std.json.Value.Null,
+        .Err(why) => return .Err(why.clone()),
+    }
+    if args.operation is .hover {
+        let said = hover_text(field(result, "contents"))
+        return .Ok(if said.is_empty() { "The server knows nothing about it." } else { gambit.files.shorten(said, MAX_HOVER) })
+    }
+    .Ok(describe_places(root, read_places(result), visible))
+}
+
+/// All a server has to say about a file.
+fn Hub.problems_of(hub: Hub, link: u64, path: str, stopped: || -> bool) -> Result<str, str> {
+    let key = key_of(path)
+    let end = now_ms() + ASK_MS
+    loop {
+        let (root, found): (str, Option<Result<Vec<Problem>, str>>) = hub.state.with { mut state =>
+            let root = state.root.clone()
+            let .Some(i) = find_link(state, link) else { return (root, .Some(.Err("The language server was closed."))) }
+            if state.links[i].state is .Failed(why) {
+                return (root, .Some(.Err("The language server does not work: ${why}")))
+            }
+            let sent = if state.links[i].docs.find_index({ doc => doc.key == key }) is .Some(d) { state.links[i].docs[d].sent } else { 0 }
+            if state.links[i].reports.find_index({ report => report.key == key }) is .Some(r) && state.links[i].reports[r].moment > sent && now_ms() - state.links[i].reports[r].at >= SETTLE_MS && state.links[i].busy == 0 {
+                return (root, .Some(.Ok(state.links[i].reports[r].problems.clone())))
+            }
+            (root, .None)
+        }
+        if found is .Some(answer) {
+            return match answer {
+                .Ok(problems) => .Ok(first_of(problems.map { problem =>
+                    "${match problem.severity {
+                        1 => "error",
+                        2 => "warning",
+                        _ => "hint",
+                    }} ${problem_line(root, path, problem)}"
+                }, MAX_PLACES)),
+                .Err(why) => .Err(why.clone()),
+            }
+        }
+        if stopped() {
+            return .Err("[tool cancelled before completion]")
+        }
+        if now_ms() >= end {
+            return .Err("The language server has not said anything about this file.")
+        }
+        hub.changed.wait(LOOK_NS)
+    }
+}

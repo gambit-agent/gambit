@@ -50,6 +50,8 @@ network.
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
+| `gambit.lsp` | Client for language servers: errors in changed files, and the tool `lsp` | `gambit.pipes` |
+| `gambit.pipes` | Programs that are spoken to over their standard input and output | `std.sys` |
 | `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |

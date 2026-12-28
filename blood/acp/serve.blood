@@ -164,7 +164,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
             desk.say(id, elsewhere(word))
             return Ended {}
         }
-        let typed = provide { Asker.InEditor(desk, id.clone()) } { gambit.launch.read_typed(ready, mut room.session, input.text, setup.mode, .Some(board.mcp.to_owned()))? }
+        let typed = provide { Asker.InEditor(desk, id.clone()) } { gambit.launch.read_typed(ready, mut room.session, input.text, setup.mode, .Some(board.outer.mcp.to_owned()), .Some(board.outer.lsp.to_owned()))? }
         match typed {
             .Answered { text, .. } => {
                 desk.say(id, text)
@@ -203,7 +203,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), opening: start.opening.clone() }
     ready.agent.begin_changes()
     board.note_mode(setup.mode)
-    let reach = gambit.agent.reach_of(ready.agent, board.mcp)
+    let reach = gambit.agent.reach_of(ready.agent, board)
     let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Editor(desk, ready, room.session) } {
         gambit.agent.run_turn(ready.agent, board, std.mem.take(mut room.messages), begun.prompt, start.review)
     }
@@ -281,12 +281,18 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let calls = std.sync.Channel.new<u64>(0)
     let linked = gambit.bell.Bell.new()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let lsp_state = std.sync.Mutex.new(ready.language_servers(variables))
+    let lsp_calls = std.sync.Channel.new<u64>(0)
+    let lsp_changed = gambit.bell.Bell.new()
+    let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
+    let outer = gambit.agent.Outer { mcp, lsp }
     scope {
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
-        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, mcp) }
-        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }) }
+        let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
+        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) }
         let scout = fork { introduce(desk, ready, session.id) }
-        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
         work(desk, place, board, move room)
         board.close()
@@ -296,10 +302,13 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         std.tasks.Task.cancel(move scout)
         std.tasks.Task.join_ok(move dispatcher)
         std.sync.Channel.close(asks)
-        board.mcp.close()
+        board.outer.mcp.close()
         std.sync.Channel.close(calls)
+        board.outer.lsp.close()
+        std.sync.Channel.close(lsp_calls)
         std.tasks.Task.join_ok(move clerk)
         std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move linguist)
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move trees)
@@ -308,7 +317,9 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
     let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move lsp_state)
     std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move lsp_calls)
 }
 
 fn invalid(message: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params(message.clone()) }

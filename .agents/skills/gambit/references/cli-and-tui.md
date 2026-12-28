@@ -46,7 +46,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The run waits for background agents and goes on with their results.
 - `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose`, `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`.
 - The exit code is 0 when it worked, otherwise not 0.
-- `/agents`, `/compact`, `/context`, `/cost`, `/goal`, `/hooks`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/review`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
+- `/agents`, `/compact`, `/context`, `/cost`, `/goal`, `/hooks`, `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/review`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 
 ## Installing and updating
 
@@ -96,7 +96,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
-| `/agents`, `/hooks`, `/plugins`, `/mcp` | Show what is set up. They change nothing |
+| `/agents`, `/hooks`, `/plugins`, `/mcp`, `/lsp` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
 

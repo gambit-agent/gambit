@@ -10,6 +10,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
+| `lsp` | `true` | Use the language servers that are installed |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `providers` | `{}` | Keys and logins, see below |

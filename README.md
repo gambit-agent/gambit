@@ -84,6 +84,7 @@ Rules allow, ask about or forbid single commands, files, sites and tools in ever
 | [Hooks](docs/hooks.md) | Your own commands before and after what Gambit does |
 | [Plugins](docs/plugins.md) | Tools, commands and reactions of your own, in Lua |
 | [MCP](docs/mcp.md) | Connecting servers with more tools |
+| [Language servers](docs/lsp.md) | Errors after a change, and finding code by meaning |
 | [Scripts and CI](docs/headless.md) | `gambit -p` and its options |
 | [Reviewing pull requests](docs/pull-request-reviews.md) | The GitHub Actions workflow |
 | [Editors](docs/acp.md) | `gambit acp` for Zed and others |

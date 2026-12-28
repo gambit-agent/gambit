@@ -1,0 +1,135 @@
+/// The tasks that speak to the servers.
+namespace gambit.lsp
+
+fn Hub.is_stopped(hub: Hub, number: u64) -> bool { hub.state.with { mut state => state.closing || find_link(state, number).is_none() } }
+
+fn Hub.set_state(hub: Hub, number: u64, new: State) {
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            if new is .Failed(_) {
+                let name = state.links[i].server.name.clone()
+                state.failures.push((name, 1))
+                state.links[i].docs.clear()
+                state.links[i].reports.clear()
+            }
+            state.links[i].state = new.clone()
+            state.links[i].since = now_ms()
+        }
+    }
+    hub.changed.ring()
+}
+
+/// Takes in what a server said. Answers with what it has to be told.
+fn Hub.take(hub: Hub, number: u64, heard: Heard) -> Option<str> {
+    if heard is .Asked(answer) {
+        return .Some(answer.clone())
+    }
+    let is_news = hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { return false }
+        match heard {
+            .Answer { id, reply } => state.links[i].replies.push((id, reply.clone())),
+            .Report { path, version, problems } => {
+                let key = key_of(path)
+                // About an earlier text.
+                if version is .Some(old) && state.links[i].docs.any({ doc => doc.key == key && doc.version > old }) {
+                    return false
+                }
+                let report = Report { key: key.clone(), problems: problems.clone(), moment: state.tick(), at: now_ms() }
+                if state.links[i].reports.find_index({ known => known.key == key }) is .Some(r) {
+                    state.links[i].reports[r] = report
+                } else {
+                    state.links[i].reports.push(report)
+                }
+            }
+            .Begun => state.links[i].busy += 1,
+            .Ended => state.links[i].busy -= std.num.min(state.links[i].busy, 1),
+            _ => return false,
+        }
+        true
+    }
+    if is_news {
+        hub.changed.ring()
+    }
+    .None
+}
+
+/// Whether nobody has needed the server for a while. Its link is gone then.
+fn Hub.is_idle(hub: Hub, number: u64) -> bool {
+    hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { return true }
+        let is_idle = state.links[i].outbox.is_empty() && now_ms() - state.links[i].used > IDLE_MS
+        if is_idle {
+            state.links.retain { link => link.number != number }
+        }
+        is_idle
+    }
+}
+
+fn keep_server(hub: Hub, number: u64) needs { std.sys.Fs, std.sys.Process } {
+    let found = hub.state.with { mut state =>
+        let known: Option<(Server, str, str, Vec<(str, str)>)> = if find_link(state, number) is .Some(i) { .Some((state.links[i].server.clone(), state.links[i].program.clone(), state.root.clone(), state.variables.clone())) } else { .None }
+        known
+    }
+    let .Some((server, program, root, variables)) = found else { return }
+    let pipe = gambit.pipes.start(gambit.pipes.Program { name: program, args: server.args.clone(), folder: root.clone(), env: server.env.clone() }, .Sized, variables) catch {
+        gambit.pipes.PipeError { message } => return hub.set_state(number, .Failed(message.clone()))
+    }
+    hub.state.with { mut state => state.programs += 1 }
+    // No other request has this number.
+    pipe.send(request(0, "initialize", hello(server, root)))
+    let end = now_ms() + START_MS
+    let is_ready = false
+    while pipe.is_open && !hub.is_stopped(number) && !hub.is_idle(number) {
+        if is_ready {
+            let letters = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.take(mut state.links[i].outbox) } else { [] } }
+            for letter in letters {
+                pipe.send(letter)
+            }
+        } else if now_ms() > end {
+            hub.set_state(number, .Failed("it did not start within ${START_MS / 1_000} seconds"))
+            break
+        }
+        for line in pipe.hear(LOOK_NS) {
+            let heard = read_message(line, root)
+            if heard is .Answer { id: 0, reply } {
+                if reply is .Err(why) {
+                    hub.set_state(number, .Failed(why.clone()))
+                    break
+                }
+                pipe.send(notice("initialized", "{}"))
+                pipe.send(notice("workspace/didChangeConfiguration", "{\"settings\":{}}"))
+                is_ready = true
+                hub.set_state(number, .Ready)
+            } else if hub.take(number, heard) is .Some(answer) {
+                pipe.send(answer)
+            }
+        }
+    }
+    if !pipe.is_open {
+        hub.set_state(number, .Failed(pipe.last_words()))
+    } else {
+        // Politely, so that it can save what it has worked out.
+        pipe.send(request(1, "shutdown", "null"))
+        pipe.send(notice("exit", "null"))
+        let last = now_ms() + 300
+        while pipe.is_open && now_ms() < last {
+            let _ = pipe.hear(LOOK_NS)
+        }
+    }
+    gambit.pipes.Pipe.end(move pipe)
+    hub.state.with { mut state => state.programs -= 1 }
+    hub.changed.ring()
+}
+
+/// Looks after servers, each in a task of its own, until the queue is closed.
+pub fn keep_servers(state: std.sync.Mutex<HubState>, queue: std.sync.Channel<u64>, changed: gambit.bell.Bell) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let number = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
+            running.push(fork { keep_server(Hub { state, queue, changed }, number) })
+        }
+        Hub.close(Hub { state, queue, changed })
+        std.Vec.drain_with(move running, { move task => std.tasks.Task.join_ok(move task) })
+    }
+}

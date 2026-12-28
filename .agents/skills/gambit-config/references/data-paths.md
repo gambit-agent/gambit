@@ -10,6 +10,7 @@ trusted-folders.json       trusted repositories
 hooks.json                 hooks for all projects
 plugins/                   plugins for all projects, Lua files
 mcp-servers.json           MCP servers
+lsp-servers.json           language servers
 agents/<name>.md           own agents
 commands/**/*.md           slash commands
 prompts/*.md               prompt templates

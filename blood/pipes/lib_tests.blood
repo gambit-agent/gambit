@@ -1,0 +1,43 @@
+namespace gambit.pipes
+
+test "scripts of Windows get their arguments as they are" {
+    assert script_line("C:/a b/npx.cmd", ["-y", "x&calc", "50%", "a\"b", "c\\"])? == "/e:ON /v:OFF /d /c \"\"C:/a b/npx.cmd\" \"-y\" \"x&calc\" \"50%%cd:~,%\" \"a\"\"b\" \"c\\\\\"\""
+    assert (try script_line("x.cmd", ["a\nb"])).is_err()
+}
+
+test "messages with their size are found, also in pieces" {
+    let (partial, out): (std.bytes.Bytes, Vec<str>) = (std.bytes.Bytes.new(), [])
+    let one = "{\"é\":1}"
+    partial.push_str("Content-Length: ${one.len()}\r\nContent-Type: x\r\n\r\n${one}content-length: 2\r\n\r\n{}Content-Length: 4\r\n\r\n{\"")
+    assert take_messages(.Sized, mut partial, mut out) && out == [one.clone(), "{}"]
+    partial.push_str("a\"")
+    assert take_messages(.Sized, mut partial, mut out) && out.len() == 3 && out[2] == "{\"a\"" && partial.len() == 0
+    partial.push_str("no head at all\r\n\r\n")
+    assert !take_messages(.Sized, mut partial, mut out)
+}
+
+test "a program is spoken to, and says why it ended" {
+    provide { std.sys.Host } {
+        let variables = std.sys.Env.vars()
+        let script = "while IFS= read -r line; do case $$line in end) echo bye >&2; exit 1;; *) echo \"$$KIND $$line\";; esac; done"
+        let pipe = start(Program { name: gambit.paths.bash_program(), args: ["-c", script], env: [("KIND", "echo")] }, .Lines, variables)?
+        pipe.send("héllo")
+        let heard: Vec<str> = []
+        for _ in 0..200 {
+            heard.append_move(pipe.hear(25_000_000))
+            if !heard.is_empty() {
+                break
+            }
+        }
+        assert heard == ["echo héllo"]
+        pipe.send("end")
+        for _ in 0..200 {
+            if pipe.is_open {
+                let _ = pipe.hear(25_000_000)
+            }
+        }
+        assert !pipe.is_open && pipe.last_words() == "the server ended: bye"
+        Pipe.end(move pipe)
+        assert find_program("no-such-program-here", variables).is_none()
+    }
+}

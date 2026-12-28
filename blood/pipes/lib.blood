@@ -1,0 +1,208 @@
+/// Starting a program, and passing messages to it and back.
+namespace gambit.pipes
+
+/// Most a program's last words may take.
+const MAX_COMPLAINT: u64 = 1_500
+/// Longest message.
+const MAX_MESSAGE: u64 = 32 * 1024 * 1024
+const MAX_HEAD: u64 = 8 * 1024
+
+/// How one message is told from the next.
+@derive(std.Eq, std.Show, Copy)
+pub enum Framing {
+    /// Each is a line.
+    Lines,
+    /// Each comes after a head with its `Content-Length`.
+    Sized,
+}
+
+/// Why a program cannot be started.
+@derive(std.Eq, std.Show)
+pub struct PipeError {
+    pub message: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Program {
+    pub name: str,
+    pub args: Vec<str> = [],
+    /// Its folder, or empty for Gambit's own.
+    pub folder: str = "",
+    /// Variables besides those of Gambit, or in their place.
+    pub env: Vec<(str, str)> = [],
+}
+
+pub struct Pipe {
+    child: std.sys.IoChild,
+    framing: Framing,
+    /// What came of a message that is not whole yet.
+    partial: std.bytes.Bytes,
+    complaints: std.bytes.Bytes,
+    pub is_open: bool = true,
+}
+
+/// Where a program is. On Windows some, such as npx, are scripts that only a whole path finds.
+/// `variables` are those of the environment.
+pub fn find_program(name: str, variables: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    let known = std.sys.EnvMap.from(variables) ?? return .None
+    provide { std.sys.Env.Fixed(move known) } { std.sys.which(name, .AllowScripts) }
+}
+
+/// What `cmd.exe` has to be told to run a script with exactly these arguments. It reads its line in
+/// its own way: everything goes between quotes, a quote is written twice, and a percent sign is cut
+/// off from the name of a variable by an empty one.
+fn script_line(script: str, args: Vec<str>) -> str fails { PipeError } {
+    let words: Vec<str> = ["\"${script}\""]
+    for arg in args {
+        if arg.contains("\n") || arg.contains("\r") {
+            fail PipeError { message: "arguments of ${script} cannot have line breaks." }
+        }
+        // Backslashes before a quote would be taken for part of it.
+        let slashes: u64 = 0
+        while slashes < arg.len() && arg.byte(arg.len() - 1 - slashes) == '\\' {
+            slashes += 1
+        }
+        words.push("\"${arg.replace("\"", "\"\"").replace("%", "%%cd:~,%")}${"\\".repeat(slashes)}\"")
+    }
+    "/e:ON /v:OFF /d /c \"${std.text.join(words, " ")}\""
+}
+
+fn command_for(wanted: Program, variables: Vec<(str, str)>) -> std.sys.Command needs { std.sys.Fs } fails { PipeError } {
+    let program = find_program(wanted.name, variables) ?? wanted.name.clone()
+    let ending = program.lower()
+    let cmd = if ending.ends_with(".cmd") || ending.ends_with(".bat") {
+        let shell = std.sys.command("cmd.exe")
+        shell.raw_win_args = .Some(script_line(program, wanted.args)?)
+        shell
+    } else {
+        let plain = std.sys.command(program)
+        for arg in wanted.args {
+            std.sys.arg(mut plain, arg)
+        }
+        plain
+    }
+    if !wanted.folder.is_empty() {
+        std.sys.in_dir(mut cmd, wanted.folder)
+    }
+    if !wanted.env.is_empty() {
+        let all: Vec<str> = []
+        for (key, value) in variables {
+            if !wanted.env.any({ entry => entry.0 == key }) {
+                all.push("${key}=${value}")
+            }
+        }
+        for (key, value) in wanted.env {
+            all.push("${key}=${value}")
+        }
+        cmd.env = .Some(all)
+    }
+    cmd
+}
+
+/// Starts a program. `variables` are those of the environment, which it inherits. End it with
+/// `Pipe.end`.
+pub fn start(wanted: Program, framing: Framing, variables: Vec<(str, str)>) -> Pipe needs { std.sys.Fs, std.sys.Process } fails { PipeError } {
+    let cmd = command_for(wanted, variables)?
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => fail PipeError { message: "${cmd.program} cannot be started (${std.text.show(kind)})" }
+    }
+    Pipe { child, framing, partial: std.bytes.Bytes.new(), complaints: std.bytes.Bytes.new() }
+}
+
+/// Ends the program and everything it has started.
+pub fn Pipe.end(move pipe: Pipe) needs { std.sys.Process } {
+    let Pipe { child, .. } = move pipe
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn Pipe.send(mut pipe: Pipe, message: str) {
+    let whole = match pipe.framing {
+        .Lines => "${message}\n",
+        .Sized => "Content-Length: ${message.len()}\r\n\r\n${message}",
+    }
+    if pipe.is_open && (try pipe.child.write_all(std.bytes.of_str(whole))).is_err() {
+        pipe.is_open = false
+    }
+}
+
+/// Takes the whole messages out of what has come. False when it is no message at all.
+fn take_messages(framing: Framing, mut partial: std.bytes.Bytes, mut out: Vec<str>) -> bool {
+    let bytes = partial.view_of()
+    let from: u64 = 0
+    let is_good = true
+    match framing {
+        .Lines => for at in 0..bytes.len {
+            if bytes[at] == '\n' {
+                let line = std.text.from_utf8_lossy(bytes[from..at]).trim().clone()
+                from = at + 1
+                if !line.is_empty() {
+                    out.push(line)
+                }
+            }
+        },
+        .Sized => while from < bytes.len {
+            let head = std.text.from_utf8_lossy(bytes[from..std.num.min(bytes.len, from + MAX_HEAD)])
+            let end = head.find("\r\n\r\n") ?? {
+                is_good = bytes.len - from < MAX_HEAD
+                break
+            }
+            let size: Option<u64> = .None
+            for line in head[0..end].lines() {
+                let at = line.find(":") ?? continue
+                if line[0..at].trim().lower() == "content-length" {
+                    size = try std.num.parse_u64(line[at + 1..].trim())
+                }
+            }
+            let length = size ?? MAX_MESSAGE + 1
+            if length > MAX_MESSAGE {
+                is_good = false
+                break
+            }
+            let start = from + end + 4
+            if bytes.len < start + length {
+                break
+            }
+            out.push(std.text.from_utf8_lossy(bytes[start..start + length]))
+            from = start + length
+        },
+    }
+    if bytes.len - from > MAX_MESSAGE + MAX_HEAD {
+        is_good = false
+    }
+    if from > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[from..])
+        partial = rest
+    }
+    is_good
+}
+
+/// Reads what comes within a moment, as whole messages.
+pub fn Pipe.hear(mut pipe: Pipe, wait_ns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    match try pipe.child.read_stdout_within(mut pipe.partial, wait_ns) {
+        .Ok(count) => pipe.is_open = pipe.is_open && count > 0,
+        .Err(error) => if !(error.kind is .TimedOut | .WouldBlock) {
+            pipe.is_open = false
+        },
+    }
+    // Read so that the program does not get stuck, and kept for when it ends.
+    let _: u64 = pipe.child.read_stderr_within(mut pipe.complaints, 1_000) ?? 0
+    if pipe.complaints.len() > 4 * MAX_COMPLAINT {
+        let last = std.text.from_utf8_lossy(pipe.complaints)
+        pipe.complaints = std.bytes.Bytes.new()
+        pipe.complaints.push_str(last[last.floor_char_boundary(last.len() - std.num.min(MAX_COMPLAINT, last.len()))..])
+    }
+    if !take_messages(pipe.framing, mut pipe.partial, mut out) {
+        pipe.is_open = false
+    }
+    out
+}
+
+/// What the program said before it ended.
+pub fn Pipe.last_words(pipe: Pipe) -> str {
+    let text = std.text.from_utf8_lossy(pipe.complaints).trim().clone()
+    let start = text.floor_char_boundary(text.len() - std.num.min(MAX_COMPLAINT, text.len()))
+    if text.is_empty() { "the server ended" } else { "the server ended: ${text[start..]}" }
+}

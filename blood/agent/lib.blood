@@ -8,6 +8,9 @@ pub const DEFAULT_MAX_STEPS: u64 = 200
 /// How deep agents may start agents.
 pub const DEFAULT_MAX_DEPTH: u64 = 5
 
+/// How often a finished answer is sent back because of errors that were found late.
+const MAX_LATE_LOOKS: u64 = 2
+
 /// Result given to the model for calls that never ran because the user stopped the turn.
 pub const CANCELLED_RESULT: str = "[tool cancelled before completion]"
 
@@ -293,7 +296,7 @@ fn clear_call(cfg: AgentConfig, active: Vec<gambit.tools.Active>, asked: gambit.
 
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
 /// they put something else in the place of the result.
-fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, std.sys.Fs, std.sys.Process } {
+fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process } {
     if !result.ok && Frontend.stopped() {
         return (result, .Cancelled, false)
     }
@@ -308,6 +311,12 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
     notes.append_move(after.context.clone())
     if !notes.is_empty() {
         result.text = "${result.text}\n\n${gambit.hooks.context_text(notes)}"
+    }
+    // Last, because a hook may have formatted the file.
+    if result.ok && gambit.permissions.is_file_change(gambit.tools.canonical_id(ready.call.function.name)) {
+        for path in gambit.tools.call_facts(ready.call.function.name, ready.call.function.arguments).paths {
+            Outside.changed(gambit.paths.resolve(cfg.workspace.root, path))
+        }
     }
     let status: ToolStatus = if result.ok { .Completed } else { .Failed }
     (result, status, after.result.is_some())
@@ -487,6 +496,7 @@ pub fn run_prompt(
     let failure = Failure.Limit
     let cut_off = false
     let sent_back: u64 = 0
+    let late_looks: u64 = 0
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
@@ -597,6 +607,12 @@ pub fn run_prompt(
                 messages.push(gambit.providers.user_message("Give your answer by calling ${ANSWER_TOOL} now."))
                 continue
             }
+            // Errors may come later than the change they are about.
+            if late_looks < MAX_LATE_LOOKS && Outside.errors(true) is .Some(found) {
+                late_looks += 1
+                messages.push(hear(Letter.Problems { text: found }))
+                continue
+            }
             // Something arrived during the last step.
             if board is .Some(shared) && shared.has_mail(cfg.me) {
                 continue
@@ -674,6 +690,9 @@ pub fn run_prompt(
         }
         if given.is_some() {
             break
+        }
+        if Outside.errors(false) is .Some(found) {
+            messages.push(hear(Letter.Problems { text: found }))
         }
     }
     if error is .Some(why) {

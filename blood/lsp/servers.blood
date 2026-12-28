@@ -1,0 +1,151 @@
+/// Which server is for which files. Gambit knows some, and `~/.gambit/lsp-servers.json` adds others
+/// or changes these.
+namespace gambit.lsp
+
+/// A server, as the file has it.
+@derive(std.Eq, std.Json)
+pub struct ServerEntry {
+    pub command: Option<str> = .None,
+    pub args: Option<Vec<str>> = .None,
+    /// Endings of file names, such as `.ts`.
+    pub extensions: Option<Vec<str>> = .None,
+    /// One of these in the project's folder means that the server is of use there.
+    pub rootFiles: Option<Vec<str>> = .None,
+    pub env: Option<std.json.Value> = .None,
+    pub initializationOptions: Option<std.json.Value> = .None,
+    pub enabled: Option<bool> = .None,
+}
+
+@derive(std.Eq)
+pub struct Server {
+    pub name: str,
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub extensions: Vec<str>,
+    pub marks: Vec<str> = [],
+    env: Vec<(str, str)> = [],
+    /// JSON, or empty.
+    options: str = "",
+    pub is_on: bool = true,
+}
+
+/// The servers Gambit knows. It uses those that are installed.
+fn known_servers() -> Vec<Server> {
+    [
+        Server { name: "typescript", command: "typescript-language-server", args: ["--stdio"], extensions: [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"], marks: ["package.json", "tsconfig.json", "jsconfig.json"] },
+        Server { name: "rust", command: "rust-analyzer", extensions: [".rs"], marks: ["Cargo.toml"] },
+        Server { name: "go", command: "gopls", extensions: [".go"], marks: ["go.mod", "go.work"] },
+        Server { name: "python", command: "pyright-langserver", args: ["--stdio"], extensions: [".py", ".pyi"], marks: ["pyproject.toml", "setup.py", "requirements.txt", "pyrightconfig.json"] },
+        Server { name: "c", command: "clangd", extensions: [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh"], marks: ["compile_commands.json", "CMakeLists.txt", ".clangd"] },
+        Server { name: "blood", command: "blood", args: ["lsp"], extensions: [".blood"], marks: ["workspace.blood", "package.blood"] },
+    ]
+}
+
+/// What servers call the language of a file.
+fn language_of(path: str) -> str {
+    let ending = ending_of(path)
+    match ending {
+        ".ts" | ".mts" | ".cts" => "typescript",
+        ".tsx" => "typescriptreact",
+        ".js" | ".mjs" | ".cjs" => "javascript",
+        ".jsx" => "javascriptreact",
+        ".rs" => "rust",
+        ".py" | ".pyi" => "python",
+        ".rb" => "ruby",
+        ".cc" | ".cpp" | ".cxx" | ".hpp" | ".hh" => "cpp",
+        ".h" => "c",
+        ".cs" => "csharp",
+        ".sh" => "shellscript",
+        ".kt" => "kotlin",
+        ".ex" | ".exs" => "elixir",
+        _ => if ending.is_empty() { "plaintext" } else { ending[1..].clone() },
+    }
+}
+
+fn ending_of(path: str) -> str {
+    let name = gambit.paths.to_slash(path)
+    let from = (name.rfind("/") ?? 0)
+    let at = name.rfind(".") ?? return ""
+    if at < from { "" } else { name[at..].lower() }
+}
+
+fn texts_of(value: Option<std.json.Value>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if value is .Some(object) && object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push((keys.get(i).clone(), (values.get(i).as_str() ?? values.get(i).encode()).clone()))
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+struct ServersFile {
+    servers: std.json.Value = std.json.Value.Null,
+}
+
+/// The servers with the changes of the file. What is wrong with it is told in `problems`.
+pub fn read_servers(file: str, mut problems: Vec<str>) -> Vec<Server> needs { std.sys.Fs } {
+    let out = known_servers()
+    let .Some(text) = gambit.files.read(file) else { return out }
+    let read = std.json.decode<ServersFile>(text) catch {
+        bad => {
+            problems.push("${file}: ${bad.format()}")
+            return out
+        }
+    }
+    let .Object { keys, values } = read.servers else {
+        problems.push("${file}: it has no \"servers\" object")
+        return out
+    }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let entry = std.json.decode<ServerEntry>(values.get(i).encode()) catch {
+            bad => {
+                problems.push("${file}: ${name}: ${bad.format()}")
+                continue
+            }
+        }
+        let at = out.find_index({ known => known.name == name }) ?? {
+            out.push(Server { name: name.clone(), command: "", extensions: [] })
+            out.len() - 1
+        }
+        if entry.command is .Some(command) {
+            out[at].command = command.clone()
+            out[at].args = []
+        }
+        if entry.args is .Some(args) {
+            out[at].args = args.clone()
+        }
+        if entry.extensions is .Some(endings) {
+            out[at].extensions = endings.map { ending => if ending.starts_with(".") { ending.lower() } else { ".${ending.lower()}" } }
+        }
+        if entry.rootFiles is .Some(marks) {
+            out[at].marks = marks.clone()
+        }
+        out[at].env = texts_of(entry.env)
+        if entry.initializationOptions is .Some(options) {
+            out[at].options = options.encode()
+        }
+        out[at].is_on = entry.enabled ?? true
+        if out[at].is_on && (out[at].command.trim().is_empty() || out[at].extensions.is_empty()) {
+            problems.push("${file}: ${name} needs a \"command\" and \"extensions\"")
+            out[at].is_on = false
+        }
+    }
+    out
+}
+
+/// Whether one of the server's files is in the folder or right below it.
+fn is_marked(server: Server, root: str) -> bool needs { std.sys.Fs } {
+    if server.marks.is_empty() {
+        return true
+    }
+    let folders: Vec<str> = [root.clone()]
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if entry.kind is .Dir && !entry.name.starts_with(".") && entry.name != "node_modules" && folders.len() < 200 {
+            folders.push(gambit.paths.join(root, entry.name))
+        }
+    }
+    folders.any { folder => server.marks.any({ mark => gambit.files.exists(gambit.paths.join(folder, mark)) }) }
+}

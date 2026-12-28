@@ -175,6 +175,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 |---|---|
 | `read` | Read a file or folder, in pages of 2,000 lines |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
+| `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once |
 | `runScript` | Run a small Lua script that calls other tools |
