@@ -1,0 +1,73 @@
+namespace gambit.markdown
+
+priv fn drawn(source: str, cols: u64) -> str {
+    let lines = draw_diagram(source, cols) ?? []
+    let out: Vec<str> = lines.map { line => line.text().trim_end().clone() }
+    for text in out {
+        assert width_of(text) <= cols
+    }
+    std.text.join(out, "\n")
+}
+
+const CHOICE: str = "flowchart LR\n  A[Composer] --> B{Run active?}\n  B -->|yes| C[Steering queue]\n  B -->|no| D[Start turn]"
+
+test "a flowchart goes to the right, or down where that is too wide" {
+    assert drawn(CHOICE, 100) == """
+                                     ┌────────────────┐
+                              ┌ yes ▶│ Steering queue │
+┌──────────┐  ╱─────────────╲ │      └────────────────┘
+│ Composer │─▶│ Run active? │─┤
+└──────────┘  ╲─────────────╱ │        ┌────────────┐
+                              └─ no ──▶│ Start turn │
+                                       └────────────┘
+""".trim_end()
+    assert drawn(CHOICE, 50).contains("┌─────────┴────────┐\n        yes                 │\n") && drawn(CHOICE, 14).is_empty()
+    assert drawn("flowchart RL\nA[Left] -.-> B[Right]", 60).contains("│ Right │◀╌│ Left │")
+    assert drawn("flowchart BT\nA --> B\nA --> C", 60).starts_with("┌───┐   ┌───┐\n│ B │   │ C │\n└───┘   └───┘\n  ▲       ▲\n  └───┬───┘")
+}
+
+test "groups have frames, and links both ways are one" {
+    let server = drawn("graph TD\nsubgraph Server\nA[API] --> B[(DB)]\nend\nU[User] --> A\nA --> A", 80)
+    assert server.contains("┌─ Server ") && server.contains("│ API │↺") && server.contains("╭────╮")
+    let states = drawn("stateDiagram-v2\n[*] --> Idle\nIdle --> Busy: start\nBusy --> Idle: stop\nBusy --> [*]", 80)
+    assert states.contains("       ●\n") && states.contains("▲\n start / stop\n       ▼") && states.ends_with("◉")
+}
+
+test "a sequence diagram has a line for everyone" {
+    let text = drawn("sequenceDiagram\nautonumber\nparticipant C as Composer\nactor R as Runner\nC->>R: submit\nR-->>C: done\nloop Every minute\nR->>R: look\nalt ok\nR-xC: sorry\nelse broken\nend\nend\nNote over C,R: both know", 80)
+    for part in ["│ Composer │", "╭────────╮", "1. submit", "▶│", "◀╌╌", "┌─ loop Every minute ─", "───╮", "┌─ alt ok ─", "├╌ broken ╌", "✕──", "both know"] {
+        assert text.contains(part)
+    }
+    // Long messages are broken before the diagram is given up on.
+    let long = "sequenceDiagram\nA->>B: a long message that needs a lot of room to be read"
+    assert drawn(long, 80).contains("a long message that needs a lot of room to be read") && drawn(long, 26).contains("a long") && drawn(long, 12).is_empty()
+}
+
+test "what cannot be drawn stays text" {
+    for source in ["", "flowchart TD", "classDiagram\nAnimal <|-- Duck", "gantt\ntitle x", "flowchart LR\nA --> [", "sequenceDiagram\nend"] {
+        assert drawn(source, 80).is_empty()
+    }
+    assert drawn("pie showData title Tools\n\"Read\" : 40\n\"Write files\" : 10.5", 60).starts_with("Tools\n\nRead         ███")
+    let block = "```mermaid\ngraph LR\nA --> B\n```"
+    assert render(block, 60)[1].text() == "│ A │─▶│ B │" && render("- item\n\n  ```mermaid\n  graph LR\n  A --> B\n  ```", 60).any({ line => line.text().contains("│ A │─▶│ B │") })
+    // Not while it is being written.
+    assert render("```mermaid\ngraph LR\nA --> B", 60)[0].text() == "│ mermaid"
+}
+
+test "no chart breaks the drawing" {
+    let seed: u64 = 7
+    for _ in 0..60u64 {
+        let source = "flowchart TD"
+        for _ in 0..1 + seed % 40 {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            let (a, b) = (seed / 7 % 14, seed / 131 % 14)
+            source.push("\nN${a} ${if seed % 5 == 0 { "-.->|to ${b}|" } else if seed % 3 == 0 { "<-->" } else { "-->" }} N${b}")
+        }
+        if seed % 4 == 0 {
+            source.push("\nsubgraph S\nN1\nN2\nend")
+        }
+        for cols in [40u64, 90, 160] {
+            let _ = drawn(source, cols)
+        }
+    }
+}

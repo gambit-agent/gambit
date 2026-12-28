@@ -45,7 +45,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
 | `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
-| `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
+| `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `mermaid`, `ui.tokens` |
 | `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
 | `gambit.update` | `gambit update` | `http`, `cli` derive |
 | `gambit.cli` | `gambit -p` | `cli` derive |
@@ -105,7 +105,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
 - [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B) with a search (`/`); the conversation of an agent
 - [x] Change viewer (Ctrl+G or `/diff`), in one column or side by side
-- [ ] Diagrams (`mermaid`)
+- [x] `mermaid` diagrams: flowcharts, state and sequence diagrams, pies. Others show their source
 - [x] Trust question, form for questions, plan review
 - [x] Thinking is saved with the conversation
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited

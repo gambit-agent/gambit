@@ -643,3 +643,14 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - Thinking is a record of its own, before the text or the calls it led to. What a provider wants back
   of it is kept with the number of calls in the same answer, and left out when one of them is missing:
   a signed answer has to be whole.
+
+### Diagrams (2026-12-27)
+
+- Blood's `mermaid` parses diagrams and decides where boxes stand. `gambit.markdown` turns that into
+  cells and draws the links itself, each source in a track of its own, because curves and slanted lines
+  mean nothing on a grid. The 2,800 lines of the TypeScript version became about 900, and state
+  diagrams and pies are drawn now too.
+- A chart to the right that is too wide is drawn downwards, then with narrower boxes. What still does
+  not fit, class diagrams and mistakes show the source. A block is only drawn once it is complete.
+- `blood bench blood/markdown/diagram_bench_tests.blood`: 0.01 ms for a usual chart, 0.2 ms for the
+  largest.

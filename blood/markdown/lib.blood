@@ -15,6 +15,8 @@ struct Layout {
     nests: Vec<Nest> = [],
     /// Number of the current item in each open list; 0 for bullets.
     numbers: Vec<u64> = [],
+    /// The text ends inside of a code block, which is still being written.
+    is_open: bool = false,
 }
 
 fn spaces(count: u64) -> str {
@@ -316,7 +318,15 @@ fn take_block(mut l: Layout, mut inlines: md.Inlines, batch: md.Batch, block: md
         .Code { info, text } => {
             separate(mut l)
             let words = std.text.from_utf8_lossy(info.slice(batch.text)).trim().split(" ")
-            put_code(mut l, words[0], std.text.from_utf8_lossy(text.slice(batch.text)))
+            let source = std.text.from_utf8_lossy(text.slice(batch.text))
+            // While it is being written, every new line would move the drawing around.
+            if words[0].lower() == "mermaid" && !l.is_open && draw_diagram(source, room(l)) is .Some(lines) {
+                for line in lines {
+                    put(mut l, line.spans, false)
+                }
+                return
+            }
+            put_code(mut l, words[0], source)
         }
         .Raw(text) => {
             separate(mut l)
@@ -329,9 +339,25 @@ fn take_block(mut l: Layout, mut inlines: md.Inlines, batch: md.Batch, block: md
     }
 }
 
+/// Whether the text ends inside of a code block.
+fn is_unfinished(text: str) -> bool {
+    let fence = ""
+    for line in text.lines() {
+        let plain = line.trim_start()
+        if !fence.is_empty() {
+            if plain.starts_with(fence) && plain.replace(fence[0..1], "").trim().is_empty() {
+                fence = ""
+            }
+        } else if plain.starts_with("```") || plain.starts_with("~~~") {
+            fence = plain[0..3].clone()
+        }
+    }
+    !fence.is_empty()
+}
+
 /// Markdown as rows of at most `cols` columns.
 pub fn render(text: str, cols: u64) -> Vec<Line> {
-    let l = Layout { cols }
+    let l = Layout { cols, is_open: is_unfinished(text) }
     md.parse_events(text, .Gfm, { batch, mut inlines =>
         for block in batch.events {
             take_block(mut l, mut inlines, batch, block)
