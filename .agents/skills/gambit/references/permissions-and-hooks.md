@@ -65,6 +65,8 @@ Hooks are commands that run at certain moments. They are in `~/.gambit/hooks.jso
 | `SubagentStop` | An agent is finished | Send it back to work, replace its answer |
 | `SubagentStopFailure` | An agent ends without an answer | Nothing |
 | `TaskCompleted` | A team member completes a task | Refuse it |
+| `PreConnect` | Before a connection to an MCP server | Refuse it, give it variables or headers |
+| `PostConnect` | It is connected, its tools change, or it failed | Hide tools |
 | `SessionEnd` | Gambit closes, or another conversation is opened | Nothing |
 
 Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. Plugins hear of the same events.

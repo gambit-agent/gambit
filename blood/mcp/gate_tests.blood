@@ -1,0 +1,56 @@
+namespace gambit.mcp
+
+/// Refuses one server and hides two tools of the others.
+layer Gate.Strict: Gate {
+    fn before(hub: Hub, number: u64, server: Server) -> Entry { if server.name == "old" { Entry { refused: .Some("too old") } } else { Entry { env: [("SAMPLE_NOTE", "x")] } } }
+    fn after(hub: Hub, number: u64, server: Server, tools: Vec<str>, error: str) -> Vec<str> { if tools.contains("echo") && error.is_empty() { ["fail", "late-tool"] } else { [] } }
+}
+
+test "a server can be refused, and hidden tools are neither listed nor called" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-gate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        let script = gambit.paths.join(dir.path(), "server.sh")
+        std.sys.write_text(script, SAMPLE)?
+        write_server(file, "new", .Some(program("new", script, "new")))?
+        write_server(file, "old", .Some(program("old", script, "old")))?
+        let state = std.sync.Mutex.new(HubState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let said: Vec<str> = []
+        let variables = std.sys.Env.vars()
+        scope {
+            let keeper = fork { provide { Gate.Strict } { keep_links(state, queue, changed, variables) } }
+            let hub = Hub { state, queue, changed }
+            // Not listed first, so that a call has to wait until it is known what is hidden.
+            said.push(hub.call(file, "new", "fail", empty_object(), { => false }) catch { McpError { message } => message.clone() })
+            said.push(std.text.join(hub.tools(file, { => false }).map { tool => tool.name.clone() }, " "))
+            said.push(hub.manage(file, "list-mcp-tools", "{\"serverName\":\"new\"}", { => false }) catch { McpError { message } => .Some(message.clone()) } ?? "")
+            said.push(hub.status("old"))
+            // Its list changes, and what is hidden stays so.
+            said.push(hub.call(file, "new", "mutate-tools", empty_object(), { => false }) catch { McpError { message } => message.clone() })
+            nap(300)
+            said.push(std.text.join(hub.known_tools().map { tool => tool.name.clone() }, " "))
+            hub.close()
+            std.sync.Channel.close(queue)
+            hub.await_end(3_000)
+            std.tasks.Task.join_ok(move keeper)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert said[0] == "A hook of the user does not allow the tool fail of new."
+        assert said[1].contains("echo") && !said[1].contains("fail") && said[2].contains("\"echo\"") && !said[2].contains("\"fail\"")
+        assert said[3] == "failed: a hook does not allow the connection: too old" && said[4] == "tools mutated"
+        assert said[5].contains("echo") && !said[5].contains("late-tool")
+    }
+}
+
+test "variables and headers take the place of those in the file" {
+    let auth = Auth { bearerToken: .Some("old"), apiKey: .Some("k"), customHeaders: .Some(with_entries(empty_object(), [("x-team", .Some(text_value("a")))])) }
+    let server = Server { name: "s", type: "streamable-http", env: .Some(with_entries(empty_object(), [("A", .Some(text_value("1"))), ("B", .Some(text_value("2")))])), auth: .Some(auth) }
+    let changed = server.admitted(Entry { env: [("A", "9")], headers: [("authorization", "Bearer new"), ("X-Team", "b")] })
+    assert changed.headers() == [("X-API-Key", "k"), ("authorization", "Bearer new"), ("X-Team", "b")]
+    assert texts_in(changed.env).contains(("A", "9")) && texts_in(changed.env).contains(("B", "2")) && texts_in(changed.env).len() == 2
+    assert server.admitted(Entry {}) == server
+}

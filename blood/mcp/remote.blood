@@ -126,6 +126,7 @@ fn begin_remote(hub: Hub, number: u64, server: Server) needs {
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
+    Gate,
 } fails { McpError } {
     let stopped = false
     let ask = Posted { line: request_line(new_ticket(hub), "server/discover", dress(empty_object(), .Modern)), method: "server/discover", era: .Modern }
@@ -152,9 +153,9 @@ fn begin_remote(hub: Hub, number: u64, server: Server) needs {
         if find_link(state, number) is .Some(i) {
             state.links[i].era = era
             state.links[i].session = session.clone()
-            state.links[i].tools = tools.clone()
         }
     }
+    hub.admit_tools(number, server, tools)
     hub.set_state(number, .Ready)
 }
 
@@ -166,19 +167,22 @@ fn keep_link(hub: Hub, number: u64, variables: Vec<(str, str)>) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    Gate,
 } {
     let found: Option<Server> = hub.state.with { mut state => if find_link(state, number) is .Some(i) { .Some(state.links[i].server.clone()) } else { .None } }
-    let .Some(server) = found else { return }
+    let .Some(wanted) = found else { return }
+    let .Some(server) = hub.ask_gate(number, wanted) else { return }
     if server.is_local() {
         keep_program(hub, number, server, variables)
     } else if (try begin_remote(hub, number, server)) is .Err(error) {
-        hub.set_state(number, .Failed(error.message.clone()))
+        hub.lose(number, server, error.message)
     }
 }
 
 /// Looks after links, each in a task of its own, until the queue is closed. `variables` are those
 /// of the environment, which programs inherit.
 pub fn keep_links(state: std.sync.Mutex<HubState>, queue: std.sync.Channel<u64>, changed: gambit.bell.Bell, variables: Vec<(str, str)>) needs {
+    Gate,
     std.tasks.Tasks,
     http.Tls,
     std.sys.Net,

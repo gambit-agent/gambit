@@ -180,19 +180,19 @@ fn Pipe.list_tools(mut pipe: Pipe, hub: Hub, number: u64, name: str, era: Era) -
 }
 
 /// Starts a program and passes messages on until it ends or is no longer wanted.
-fn keep_program(hub: Hub, number: u64, server: Server, variables: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process } {
+fn keep_program(hub: Hub, number: u64, server: Server, variables: Vec<(str, str)>) needs { Gate, std.sys.Fs, std.sys.Process } {
     let cmd = command_for(server, variables) catch {
-        McpError { message } => return hub.set_state(number, .Failed(message.clone()))
+        McpError { message } => return hub.lose(number, server, message)
     }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(cmd, options) catch {
-        std.sys.IoError { kind, .. } => return hub.set_state(number, .Failed("${cmd.program} cannot be started (${std.text.show(kind)})"))
+        std.sys.IoError { kind, .. } => return hub.lose(number, server, "${cmd.program} cannot be started (${std.text.show(kind)})")
     }
     hub.state.with { mut state => state.programs += 1 }
     let pipe = Pipe { child, partial: std.bytes.Bytes.new(), complaints: std.bytes.Bytes.new() }
     match try begin_program(mut pipe, hub, number, server) {
         .Ok(era) => pass_messages(mut pipe, hub, number, server, era),
-        .Err(error) => hub.set_state(number, .Failed(error.message.clone())),
+        .Err(error) => hub.lose(number, server, error.message),
     }
     let Pipe { child, .. } = move pipe
     std.sys.IoChild.abort(move child)
@@ -200,9 +200,9 @@ fn keep_program(hub: Hub, number: u64, server: Server, variables: Vec<(str, str)
     hub.changed.ring()
 }
 
-fn begin_program(mut pipe: Pipe, hub: Hub, number: u64, server: Server) -> Era fails { McpError } {
+fn begin_program(mut pipe: Pipe, hub: Hub, number: u64, server: Server) -> Era needs { Gate } fails { McpError } {
     let era = pipe.greet(hub, number)?
-    hub.set_tools(number, pipe.list_tools(hub, number, server.name, era)?)
+    hub.admit_tools(number, server, pipe.list_tools(hub, number, server.name, era)?)
     if era == Era.Modern {
         // Older servers tell of changes without being asked. There is no reply to this.
         pipe.send(request_line(new_ticket(hub), "subscriptions/listen", dress(with_entries(empty_object(), [("notifications", .Some(with_entries(empty_object(), [("toolsListChanged", .Some(.Bool(true)))])))]), era)))
@@ -216,7 +216,7 @@ fn begin_program(mut pipe: Pipe, hub: Hub, number: u64, server: Server) -> Era f
     era
 }
 
-fn pass_messages(mut pipe: Pipe, hub: Hub, number: u64, server: Server, era: Era) {
+fn pass_messages(mut pipe: Pipe, hub: Hub, number: u64, server: Server, era: Era) needs { Gate } {
     while pipe.is_open && !hub.is_stopped(number) {
         let letters: Vec<Outgoing> = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.take(mut state.links[i].outbox) } else { [] } }
         for letter in letters {
@@ -233,11 +233,11 @@ fn pass_messages(mut pipe: Pipe, hub: Hub, number: u64, server: Server, era: Era
         if pipe.has_changed {
             pipe.has_changed = false
             if (try pipe.list_tools(hub, number, server.name, era)) is .Ok(tools) {
-                hub.set_tools(number, tools)
+                hub.admit_tools(number, server, tools)
             }
         }
     }
     if !pipe.is_open {
-        hub.set_state(number, .Failed(pipe.last_words()))
+        hub.lose(number, server, pipe.last_words())
     }
 }
