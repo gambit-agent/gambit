@@ -30,6 +30,8 @@ pub struct Reply {
     pub text: str,
     /// Exit code, for commands.
     pub code: Option<i64> = .None,
+    /// The text is JSON that the script gets as a value.
+    pub is_json: bool = false,
 }
 
 /// Whoever runs the tools.
@@ -60,11 +62,15 @@ fn wanted(name: Option<lua.Value>, arguments: Option<lua.Value>) -> Wanted fails
     Wanted { name: tool, arguments: json.encode() }
 }
 
-fn send(progress: std.sync.Mutex<Progress>, calls: Vec<Wanted>) -> Vec<Reply> needs { Caller } fails { lua.Error } {
-    // Of this kind, so that `pcall` cannot go on with it.
+/// Ends the script when the user wants that. Of this kind, so that `pcall` cannot go on with it.
+fn stop_if_asked() needs { Caller } fails { lua.Error } {
     if Caller.stopped() {
         fail lua.Error { kind: .Limit, message: "stopped by the user" }
     }
+}
+
+fn send(progress: std.sync.Mutex<Progress>, calls: Vec<Wanted>) -> Vec<Reply> needs { Caller } fails { lua.Error } {
+    stop_if_asked()?
     let made = progress.with { mut now =>
         now.calls += calls.len()
         now.calls
@@ -73,9 +79,7 @@ fn send(progress: std.sync.Mutex<Progress>, calls: Vec<Wanted>) -> Vec<Reply> ne
         fail lua.Error { kind: .Limit, message: "a script can make ${MAX_CALLS} calls at most" }
     }
     let replies = Caller.run(calls)
-    if Caller.stopped() {
-        fail lua.Error { kind: .Limit, message: "stopped by the user" }
-    }
+    stop_if_asked()?
     replies
 }
 
@@ -108,7 +112,7 @@ fn text_argument(name: str, args: [lua.Value]) -> str fails { lua.Error } {
 
 const FUNCTIONS: [str; 5] = ["call", "call_all", "lines", "from_json", "to_json"]
 
-layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Caller } {
+layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Caller, Crew } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         let first: Option<lua.Value> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
         match name {
@@ -127,8 +131,12 @@ layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Calle
             "call_all" => {
                 let .Some(.Table(entries)) = first else { fail lua.Error.host("call_all needs a list of calls, such as { { \"read\", { path = \"a.txt\" } } }") }
                 let calls: Vec<Wanted> = []
-                for entry in entries {
-                    let .Table(parts) = entry.value else { fail lua.Error.host("each call for call_all is a table: { \"read\", { path = \"a.txt\" } }") }
+                if entries.is_empty() {
+                    return [as_list([])]
+                }
+                let .Some(listed) = items_of(entries) else { fail lua.Error.host("call_all needs a list of calls") }
+                for one in listed {
+                    let .Table(parts) = one else { fail lua.Error.host("each call for call_all is a table: { \"read\", { path = \"a.txt\" } }") }
                     let (called, arguments): (Option<lua.Value>, Option<lua.Value>) = (.None, .None)
                     for part in parts {
                         match part.key.as_i64() {
@@ -139,9 +147,6 @@ layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Calle
                     }
                     calls.push(wanted(called, arguments)?)
                 }
-                if calls.is_empty() {
-                    return [as_list([])]
-                }
                 [as_list(send(progress, calls)?.map { reply => as_table(reply) })]
             }
             "lines" => [as_list(text_argument(name, args)?.lines().map { line => lua.Value.from_str(line) })],
@@ -150,7 +155,7 @@ layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Calle
                 [from_json(std.json.Value.parse(text) catch { bad => fail lua.Error.host("from_json: ${bad.format()}") })]
             }
             "to_json" => [lua.Value.from_str(to_json(first ?? .Nil)?.encode())],
-            _ => fail lua.Error.host("there is no function ${name}"),
+            _ => call_crew(name, args)? ?? fail lua.Error.host("there is no function ${name}"),
         }
     }
     fn print(line: str) {
@@ -170,10 +175,18 @@ pub struct Outcome {
     pub calls: u64,
 }
 
-fn evaluate(code: str) -> str needs { lua.Host } fails { lua.Error } {
+/// `flow` are the arguments of a workflow, or `.None` for a script that only calls tools.
+fn evaluate(code: str, flow: Option<str>) -> str needs { lua.Host } fails { lua.Error } {
     let vm = lua.Vm.new()?
     for name in FUNCTIONS {
         vm.register_fn(name)?
+    }
+    if flow is .Some(args) {
+        for name in FLOW_FUNCTIONS {
+            vm.register_fn(name)?
+        }
+        let _ = vm.eval_with_host(std.bytes.of_str(PRELUDE))?
+        vm.set_global("args", from_json(std.json.Value.parse(args) ?? .Null))?
     }
     returned(vm.eval_with_host(std.bytes.of_str(code))?)?
 }
@@ -190,9 +203,11 @@ fn returned(value: lua.Value) -> str fails { lua.Error } {
 }
 
 /// Runs a script to its end.
-pub fn run(code: str) -> Outcome needs { Caller } {
+pub fn run(code: str) -> Outcome needs { Caller } { provide { Crew.Nobody } { run_with(code, .None) } }
+
+fn run_with(code: str, flow: Option<str>) -> Outcome needs { Caller, Crew } {
     let progress = std.sync.Mutex.new(Progress {})
-    let ended: Result<str, lua.Error> = provide { Functions(progress) } { try evaluate(code) }
+    let ended: Result<str, lua.Error> = provide { Functions(progress) } { try evaluate(code, flow) }
     let done = std.sync.Mutex.into_inner(move progress)
     let printed = done.printed.trim_end().clone()
     let (ok, last) = match ended {

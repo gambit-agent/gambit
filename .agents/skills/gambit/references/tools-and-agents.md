@@ -19,10 +19,11 @@
 | `spawnAgent`, `runAgents`, `sendMessage` | Start agents and write to them |
 | `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
+| `workflow` | Run a script that has many agents work; see below |
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace. A result is cut after 60,000 characters. Team tools, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+Tools change files only inside the workspace. A result is cut after 60,000 characters. Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
 
 ## Scripts
 
@@ -40,7 +41,7 @@ return missing
 - Scripts can call `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, the tools that follow up on background work, and those of MCP servers, as far as the agent has them. 64 calls at most.
 - Each call goes through hooks, rules and the permission mode like any other, and is shown in the conversation. Starting a script asks nothing by itself.
 - With `call_all`, commands, web pages and MCP tools run side by side. Questions to the user and changes of files come one after the other.
-- Lua has no access to files, programs or the network except through these calls, and there are limits on steps and memory. Scripts cannot start agents. There are no JavaScript scripts.
+- Lua has no access to files, programs or the network except through these calls, and there are limits on steps and memory. Only workflows can have agents work. There are no JavaScript scripts.
 
 ## Background work
 
@@ -70,6 +71,26 @@ Commands and agents can run in the background. `Ctrl+B` shows them. When an agen
 - One team per conversation, at most 60 tasks, and 30 messages per member.
 - `Ctrl+B` shows the members. Open one to write to it.
 - The team ends when nobody has work left, and one report tells the results. It does not go on after a restart.
+
+## Workflows
+
+`/workflow <task>` has the model write a script that decides which agents work, on what and in which order, and run it. It suits work with many like parts, such as checking every claim in a document, looking at each module of a program, or having findings confirmed by a second agent. It costs as much as all its agents.
+
+```lua
+phase("Check")
+local checked = pipeline(args.claims,
+  function(claim) return ask("Is this true for the code here? " .. claim, { role = "explorer", label = "check" }) end,
+  function(answer, claim) return ask("Try to refute this answer about '" .. claim .. "':\n" .. answer, { role = "reviewer", label = "refute" }) end)
+return checked
+```
+
+- The script is Lua with the functions of scripts, and `agent` (one, waits), `agents` (several at once), `pipeline` (each item goes through all steps by itself; a step returns `ask(...)`, and `steps` of an item has what each step came to), `phase`, `log`, `args` and `spent`.
+- An agent can have a `label`, `role`, `model`, `effort`, a `schema` for its answer, and `worktree = true`.
+- 8 agents work at the same time unless told otherwise, 16 at most; 200 in one workflow. `tokenBudget` keeps more from starting once so many tokens are used, and the spending limit counts too.
+- In Normal mode Gambit asks once, with the whole script. What the agents do is judged by the same mode and rules.
+- `Ctrl+B` shows the workflow and its agents. `Enter` opens either. `x` or `/workflow stop` stops it with all its agents. A message sent meanwhile puts it into the background, and the result is reported.
+- `/workflow edit <change>` changes the last script of the conversation and runs it again.
+- A workflow does not go on after a restart. What its agents found can still be read.
 
 ## Loops
 

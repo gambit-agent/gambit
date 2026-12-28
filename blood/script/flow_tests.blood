@@ -1,0 +1,90 @@
+namespace gambit.script
+
+/// Agents that answer with their prompt in capitals, the last one first. "bad" fails, and those with
+/// a schema answer with JSON.
+struct Desk {
+    waiting: Vec<(u64, str, str)> = [],
+    count: u64 = 0,
+    seen: Vec<str> = [],
+}
+
+layer Crew.Test(desk: view std.sync.Mutex<Desk>): Crew {
+    fn begin(prompt: str, options: str) -> Result<u64, str> {
+        desk.with { mut now =>
+            if now.count >= 6 {
+                return .Err("too many agents")
+            }
+            now.count += 1
+            now.waiting.push((now.count, prompt.clone(), options.clone()))
+            now.seen.push("+${prompt}")
+            .Ok(now.count)
+        }
+    }
+    fn next() -> Option<(u64, Reply)> {
+        desk.with { mut now =>
+            if now.waiting.is_empty() {
+                return .None
+            }
+            let (number, prompt, options) = now.waiting[now.waiting.len() - 1].clone()
+            now.waiting.truncate(now.waiting.len() - 1)
+            now.seen.push("-${prompt}")
+            .Some((number, if prompt.contains("bad") { Reply { ok: false, text: "it broke" } } else if options.contains("schema") { Reply { ok: true, text: "{\"n\":[1,2]}", is_json: true } } else { Reply { ok: true, text: prompt.upper() } }))
+        }
+    }
+    fn phase(title: str) { desk.with { mut now => now.seen.push("# ${title}") } }
+    fn log(text: str) { desk.with { mut now => now.seen.push("log ${text}") } }
+    fn spent() -> u64 { 42 }
+}
+
+priv fn flow(code: str, args: str = "") -> (Outcome, Vec<str>) {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let desk = std.sync.Mutex.new(Desk {})
+    let outcome = provide { Caller.Test(seen, 1_000), Crew.Test(desk) } { run_flow(code, args) }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    (outcome, std.sync.Mutex.into_inner(move desk).seen)
+}
+
+test "agents work one by one or together" {
+    let (one, seen) = flow("phase('Look') local a = agent('one', { label = 'x' }) log(a) log({ 1 }) return a .. spent() .. args.name", "{\"name\":\"n\"}")
+    assert one == Outcome { ok: true, text: "ONE42n", calls: 0 } && seen == ["# Look", "+one", "-one", "log ONE", "log [1]"]
+    let (many, order) = flow("local r = agents({ ask('a'), 'bad', ask('c', { schema = { type = 'object' } }) }) return { r[1].result, r[2].ok, r[2].error, r[3].result.n[2] }")
+    assert many.text == "[\"A\",false,\"it broke\",2]" && order == ["+a", "+bad", "+c", "-c", "-bad", "-a"]
+    assert flow("return agents({})").0.text == "{}"
+    // The last one was done first.
+    assert flow("return agents({ ask('a'), ask('b') })").0.text == "[{\"ok\":true,\"result\":\"A\"},{\"ok\":true,\"result\":\"B\"}]"
+}
+
+test "each item of a pipeline goes on by itself" {
+    let (outcome, seen) = flow("local r = pipeline({ 'a', 'b' }, function(v) return ask(v .. '1') end, function(v, item, i) return ask(item .. i .. v) end, function(v) return v .. '!' end) return { r[1].result, r[2].result }")
+    assert outcome.text == "[\"A1A1!\",\"B2B1!\"]"
+    // The second is through before the first has begun its second step.
+    assert seen == ["+a1", "+b1", "-b1", "+b2B1", "-b2B1", "-a1", "+a1A1", "-a1A1"]
+    let (steps, _) = flow("local r = pipeline({ 'a' }, function(v) return ask(v) end, function(v) return v .. '?' end, function(v) return ask('last') end) return { r[1].steps[1], r[1].steps[2], r[1].steps[3], r[1].result, to_json(r) }")
+    assert steps.text == "[\"A\",\"A?\",\"LAST\",\"LAST\",\"[{\\\"ok\\\":true,\\\"result\\\":\\\"LAST\\\"}]\"]"
+    let (groups, _) = flow("local r = pipeline({ 'a', 'bad' }, function(v) return { ask(v .. 'x'), ask('y') } end, function(v) return (v[1].result or v[1].error) .. #v end) return { r[1].result, r[2].result }")
+    assert groups.text == "[\"AX2\",\"it broke2\"]"
+    let (mixed, _) = flow("local r = pipeline({ 'bad', 'b', 'c' }, function(v) if v == 'c' then error('no c') end return ask(v) end) return { r[1].ok, r[1].error, r[2].result, r[3].error }")
+    assert mixed.text == "[false,\"it broke\",\"B\",\"no c\"]"
+}
+
+test "mistakes in a workflow are explained" {
+    for (code, wanted) in [
+        ("return pipeline({ 'a' }, function(v) return agent(v) end)[1].error", "return ask(...)"),
+        ("return agent('bad')", "The script failed: it broke"),
+        ("return agent()", "need a prompt"),
+        ("return agents({ 5 })", "a list of ask(prompt, options)"),
+        ("return pipeline({ 1 }, 'x')", "have to be functions"),
+        ("local l = {} for i = 1, 9 do l[i] = 'p' .. i end return agents(l)", "too many agents"),
+        ("return ask('a', 'b')", "have to be a table"),
+    ] {
+        let said = flow(code).0.text
+        if !said.contains(wanted) {
+            assert said == wanted
+        }
+    }
+    // A script without agents does not have these functions.
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let plain = provide { Caller.Test(seen, 1_000) } { run("return agent('x')") }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    assert !plain.ok
+}

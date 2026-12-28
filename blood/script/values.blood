@@ -6,15 +6,22 @@ const MAX_DEPTH: u64 = 64
 
 fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
 
-/// Whether a table is a list: its keys are 1, 2, 3 and so on. An empty one is taken for an object,
-/// because that is what tools want.
-fn is_list(entries: Vec<lua.Entry>) -> bool {
-    for i in 0..entries.len() {
-        if entries[i].key.as_i64() != .Some(i.to_i64() + 1) {
-            return false
+/// The values of a table that is a list, in their order: its keys are 1, 2, 3 and so on. A script can
+/// fill one in any order. An empty table is taken for an object, because that is what tools want.
+fn items_of(entries: Vec<lua.Entry>) -> Option<Vec<lua.Value>> {
+    let places: Vec<Option<lua.Value>> = entries.map { _ => Option<lua.Value>.None }
+    for entry in entries {
+        let key = entry.key.as_i64() ?? return .None
+        if key < 1 || key > entries.len().to_i64() {
+            return .None
         }
+        places[(key - 1).to_u64()] = .Some(entry.value.clone())
     }
-    !entries.is_empty()
+    let out: Vec<lua.Value> = []
+    for place in places {
+        out.push((place ?? return .None).clone())
+    }
+    if out.is_empty() { .None } else { .Some(out) }
 }
 
 fn number(n: f64) -> std.json.Value {
@@ -36,10 +43,10 @@ pub fn to_json(value: lua.Value, depth: u64 = 0) -> std.json.Value fails { lua.E
         .Str(bytes) => .Str(text_of(bytes)),
         .Function => fail lua.Error.host("a function cannot be passed on or returned"),
         .Table(entries) => {
-            if is_list(entries) {
+            if items_of(entries) is .Some(values) {
                 let items: Vec<str> = []
-                for entry in entries {
-                    items.push(to_json(entry.value, depth + 1)?.encode())
+                for one in values {
+                    items.push(to_json(one, depth + 1)?.encode())
                 }
                 return std.json.Value.parse("[${std.text.join(items, ",")}]") ?? .Null
             }

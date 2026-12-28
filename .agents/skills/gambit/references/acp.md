@@ -25,7 +25,7 @@ If Zed does not find it, use the absolute path to `gambit` or `gambit.exe`. `dev
 ## Commands
 
 - Answer with text: `/help`, `/model [id]`, `/clear`, `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`.
-- Start a turn: `/goal`, `/review`, `/skill`, `/swarm`, `/team` and commands from files.
+- Start a turn: `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and commands from files.
 - Only in the terminal UI: `/connect`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`. Typed anyway, they say what to use instead.
 
 New command files are offered after a session is opened or resumed again.

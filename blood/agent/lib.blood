@@ -580,8 +580,15 @@ pub fn run_prompt(
         let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
         let preamble = extract_tool_preamble(said, shows_thinking)
         for call in calls {
-            if cfg.answer.is_some() && call.function.name == ANSWER_TOOL && (try std.json.Value.parse(call.function.arguments)).is_ok() {
-                given = .Some(call.function.arguments.clone())
+            if cfg.answer is .Some(wanted) && call.function.name == ANSWER_TOOL && (try std.json.Value.parse(call.function.arguments)) is .Ok(answer) {
+                let missing = missing_fields(wanted, answer)
+                if missing.is_empty() || reminders >= 2 {
+                    given = .Some(call.function.arguments.clone())
+                } else {
+                    // Whoever reads the answer counts on them.
+                    reminders += 1
+                    messages.push(gambit.providers.tool_message(call.id.clone(), "Your answer has no ${std.text.join(missing, ", ")}. Call ${ANSWER_TOOL} again with all fields."))
+                }
                 continue
             }
             let real = unwrap_call(waiting, call) catch {
@@ -618,6 +625,23 @@ pub fn run_prompt(
         }
     }
     RunOutcome { text: given ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
+}
+
+/// The fields an answer has to have and does not.
+fn missing_fields(tool: gambit.providers.ToolDef, answer: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let schema = std.json.Value.parse(tool.function.parameters) ?? return out
+    if schema.get_view("required") is .Some(names) {
+        for i in 0..names.len() {
+            if names.at_view(i) is .Some(name) && name.as_str() is .Some(field) {
+                let is_there = if answer.get_view(field) is .Some(value) { !value.is_null() } else { false }
+                if !is_there {
+                    out.push(field.clone())
+                }
+            }
+        }
+    }
+    out
 }
 
 /// About how many tokens the system prompt and the tools take in every request.

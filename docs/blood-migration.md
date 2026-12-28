@@ -719,3 +719,21 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - **Checked** on Windows 11: four commands of one second in 1.8 s with starting Gambit, stopping with
   Esc, a refused command, Plan mode, and DeepSeek V4.1 Flash with two tasks. It counted the lines of
   33 files in one step for $0.0012. Not tried with an MCP server.
+
+### Workflows (2026-12-27)
+
+- A workflow is a task on the board, like a review: its script runs beside the conversation, and its
+  agents are tasks below it. So the activity list, stopping, the background, reports and saving came
+  for free. `gambit.script` holds what scripts can do (`Crew`), `gambit.agent` who does it.
+- `pipeline` works without coroutines: a step returns `ask(...)` instead of waiting. Gambit runs the
+  next step of an item whenever its agent is done. Calling `agent()` in a step is an error that says so,
+  because it would hold up all others.
+- `parallel()` of the TypeScript version became `agents()` and `call_all()`, which take lists. Its
+  scripts, in JavaScript, do not run. `/workflow clear` is gone: `/compact` does more.
+- The definition of the tool is only sent when the model asks for it (`findTools`).
+- An agent whose answer a program reads is sent back when required fields are missing. Reviews have
+  that, too.
+- **Checked** on Windows 11: three agents at a time in two steps, failing agents, a message in between,
+  stopping, the question in Normal mode, and DeepSeek V4.1 Flash, which wrote its own pipeline of
+  explorers and checkers for three packages (28 to 34 seconds, $0.002). Worktrees in workflows, the
+  token budget and `/workflow edit` with a real model have not been tried.

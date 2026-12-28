@@ -71,7 +71,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
 - [x] MCP servers over stdio and HTTP, of both generations of the protocol, their tools also on demand, `/mcp`, `--mcp-config`. Partly: servers on the network are asked every five minutes whether their tools have changed
 - [x] `runScript`: scripts that call tools (`lua`), several at a time. In the TypeScript version a part of `workflow`, in JavaScript
-- [ ] `workflow`: agents in scripts. Put off until the rest is done
+- [x] `workflow`: agents in scripts, in Lua: one, several, or each item of a list through all steps. Partly: a workflow does not go on after a restart
 
 ### Conversation
 
@@ -116,7 +116,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Messages to a running turn; the up arrow takes back one that waits
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
 - [x] `/swarm`
-- [ ] `/workflow`
+- [x] `/workflow [edit|stop] <task>`
 
 ### Around it
 

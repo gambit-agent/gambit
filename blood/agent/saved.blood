@@ -46,6 +46,13 @@ pub struct SavedTask {
     agent: Option<SavedAgent> = .None,
     repeats: Option<gambit.loops.Loop> = .None,
     review: Option<gambit.review.Plan> = .None,
+    pub flow: Option<SavedFlow> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SavedFlow {
+    pub script: str,
+    args: str = "",
 }
 
 fn tasks_folder(data_dir: str, session: str) -> str {
@@ -94,7 +101,9 @@ fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
     let .Some((task, work, output)) = found else { return }
     let repeats: Option<gambit.loops.Loop> = if work is .Loop { one, .. } { .Some(one.clone()) } else { .None }
     let review: Option<gambit.review.Plan> = if work is .Review(kept) && kept.fixed.is_empty() { .Some(kept.plan.clone()) } else { .None }
+    let flow: Option<SavedFlow> = if work is .Workflow(kept) { .Some(SavedFlow { script: kept.script.clone(), args: kept.args.clone() }) } else { .None }
     let (folder, agent): (str, Option<SavedAgent>) = match work {
+        .Workflow(kept) => (if kept.config.data_dir.is_empty() { "" } else { task_folder(kept.config.data_dir, task.session, task.id) }, .None),
         .Review(kept) => (if kept.config.data_dir.is_empty() { "" } else { task_folder(kept.config.data_dir, task.session, task.id) }, .None),
         .Loop { config, .. } => (if config.data_dir.is_empty() { "" } else { task_folder(config.data_dir, task.session, task.id) }, .None),
         .Agent(assigned) => (home_of(assigned, task), .Some(saved_agent(assigned))),
@@ -106,7 +115,7 @@ fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
     }
     let end = if task.finished > 0 { task.finished } else { std.perf.now_ns() }
     let ran = if task.started > 0 && end > task.started { end - task.started } else { 0 }
-    let saved = SavedTask { task: Task { started: 0, finished: 0, ..task.clone() }, ran_ns: ran, output, agent, repeats, review }
+    let saved = SavedTask { task: Task { started: 0, finished: 0, ..task.clone() }, ran_ns: ran, output, agent, repeats, review, flow }
     if (try gambit.files.save(gambit.paths.join(folder, "task.json"), "${std.json.encode(saved)}\n")) is .Err(error) {
         tell_news(board, task.id, Event.Warning { text: "This task could not be saved: ${std.text.show(error.kind)}" })
     }
@@ -193,6 +202,8 @@ pub fn Board.restore(board: Board, base: AgentConfig, saved: Vec<SavedTask>) nee
             }
             .None => if one.review is .Some(plan) {
                 Work.Review(ReviewWork { plan: plan.clone(), config: base.clone(), is_checked: true })
+            } else if one.flow is .Some(flow) {
+                Work.Workflow(FlowWork { script: flow.script.clone(), args: flow.args.clone(), config: base.clone() })
             } else {
                 Work.Command { workspace: base.workspace.clone(), command: gambit.tools.Command { text: task.title.clone(), folder: base.workspace.root.clone(), timeout_ms: .None }, data_dir: base.data_dir.clone() }
             },

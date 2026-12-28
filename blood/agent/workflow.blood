@@ -1,0 +1,314 @@
+/// Workflows on the board: a task that runs a script, which has agents work and calls tools. What
+/// scripts can do is decided in `gambit.script`.
+namespace gambit.agent
+
+pub const WORKFLOW: str = "workflow"
+const FLOW_WIDTH: u64 = 8
+/// Characters of its name that are shown.
+const MAX_TITLE: u64 = 60
+
+const WORKFLOW_DESCRIPTION: str = "Run a script that has many agents work, in an order the script decides: the same steps for each item of a list, several views on one question, findings that others check, work repeated until it is good enough. For a few independent agents use runAgents, and for tools alone runScript. It costs as much as all its agents. When the user writes meanwhile, it goes on in the background and its result is reported."
+
+@derive(std.Json, std.JsonSchema)
+pub struct WorkflowArgs {
+    /// Short name, such as "check claims".
+    pub name: str,
+    /// What it does and what comes out, one line for the user.
+    pub description: str,
+    /// The script, in Lua.
+    pub script: str,
+    /// Values for the script, as an object. It finds them in args.
+    pub args: Option<std.json.Value> = .None,
+    /// Agents that work at the same time. Defaults to 8, 16 at most.
+    pub concurrency: Option<u64> = .None,
+    /// No more agents begin once all together have used this many tokens.
+    pub tokenBudget: Option<u64> = .None,
+    /// Return at once. Its result is reported when it is done.
+    pub background: Option<bool> = .None,
+}
+
+/// A workflow on the board.
+@derive(std.Eq, std.Show)
+pub struct FlowWork {
+    pub script: str,
+    /// JSON, or empty.
+    pub args: str = "",
+    pub width: u64 = FLOW_WIDTH,
+    /// 0 for no limit.
+    pub budget: u64 = 0,
+    pub config: AgentConfig,
+}
+
+fn workflow_def() -> gambit.providers.ToolDef { def<WorkflowArgs>(WORKFLOW, "${WORKFLOW_DESCRIPTION}\n\n${gambit.script.FLOW_GUIDE}") }
+
+/// The options of an agent, as the script gives them.
+@derive(std.Json)
+struct HandOptions {
+    label: str = "",
+    role: Option<str> = .None,
+    model: Option<str> = .None,
+    effort: Option<str> = .None,
+    worktree: Option<bool> = .None,
+    schema: Option<std.json.Value> = .None,
+}
+
+/// An agent of a workflow.
+struct Hand {
+    id: str,
+    has_schema: bool,
+    /// The script knows how it ended.
+    told: bool = false,
+}
+
+struct FlowState {
+    hands: Vec<Hand> = [],
+    phase: str = "",
+    /// Where agents with a worktree left their changes.
+    notes: Vec<str> = [],
+}
+
+/// The JSON an agent gave as its answer, and what Gambit added below it. JSON has no empty lines
+/// inside when models write it as arguments.
+fn split_answer(output: str) -> (str, str) {
+    if (try std.json.Value.parse(output)).is_ok() {
+        return (output.clone(), "")
+    }
+    let at = output.find("\n\n") ?? return (output.clone(), "")
+    (output[0..at].clone(), output[at..].trim().clone())
+}
+
+layer Crew.OnBoard(board: view Board, number: u64, task: view Task, work: view FlowWork, state: view std.sync.Mutex<FlowState>): gambit.script.Crew needs {
+    std.sys.Fs,
+    std.sys.Random,
+} {
+    fn begin(prompt: str, options: str) -> Result<u64, str> {
+        let wanted = std.json.decode<HandOptions>(options) catch { bad => return .Err("the options of an agent cannot be read: ${bad.format()}") }
+        let count = state.with { mut now => now.hands.len() }
+        if count >= gambit.script.MAX_AGENTS {
+            return .Err("a workflow can have ${gambit.script.MAX_AGENTS} agents at most")
+        }
+        if work.budget > 0 && tokens_of_hands(board, state) >= work.budget {
+            return .Err("the workflow has used up its ${work.budget} tokens")
+        }
+        if wanted.schema is .Some(schema) && !(schema.get_view("type") is .Some(kind) && kind.as_str() == .Some("object")) {
+            return .Err("the schema of an answer has to describe an object: { type = \"object\", properties = { ... } }")
+        }
+        let label = gambit.files.shorten(gambit.files.one_line(wanted.label), MAX_TITLE)
+        let args = AgentArgs {
+            role: wanted.role.clone(), prompt: prompt.clone(), description: if label.is_empty() { .None } else { .Some(label) },
+            isolation: if wanted.worktree ?? false { .Some(.worktree) } else { .None },
+        }
+        let (hand, assigned) = prepare_agent(work.config, [], args, false, task.id, work.width) catch {
+            gambit.tools.ToolError { message } => return .Err(message.clone())
+        }
+        let config = assigned.config.clone()
+        if wanted.model is .Some(model) && !model.trim().is_empty() {
+            config = AgentConfig { model: model.trim().clone(), model_host: .None, window: 0, ..config }
+            hand.model = model.trim().clone()
+        }
+        if wanted.effort is .Some(effort) {
+            config.reasoning_effort = .Some(effort.clone())
+        }
+        if wanted.schema is .Some(schema) {
+            config.answer = .Some(gambit.providers.tool_def(ANSWER_TOOL.clone(), "Give your final answer. Call it once, when you are done.", schema.encode()))
+        }
+        board.add(hand, Work.Agent(AgentWork { config, ..assigned }))
+        state.with { mut now => now.hands.push(Hand { id: hand.id.clone(), has_schema: wanted.schema.is_some() }) }
+        note_flow(board, number, state)
+        .Ok(count + 1)
+    }
+
+    fn next() -> Option<(u64, gambit.script.Reply)> {
+        loop {
+            if board.is_stopped(number) {
+                return .None
+            }
+            let waiting = false
+            let hands = state.with { mut now => now.hands.map { hand => (hand.id.clone(), hand.told, hand.has_schema) } }
+            for i in 0..hands.len() {
+                let (id, told, has_schema) = hands[i].clone()
+                if told {
+                    continue
+                }
+                let .Some(hand) = board.task(id) else { continue }
+                if !hand.status.is_over() {
+                    waiting = true
+                    continue
+                }
+                state.with { mut now => now.hands[i].told = true }
+                note_flow(board, number, state)
+                if !(hand.status is .Completed) {
+                    return .Some((i + 1, gambit.script.Reply { ok: false, text: if hand.error.is_empty() { "the agent was stopped" } else { hand.error.clone() } }))
+                }
+                let output = board.output(id)
+                if !has_schema {
+                    return .Some((i + 1, gambit.script.Reply { ok: true, text: output }))
+                }
+                let (answer, note) = split_answer(output)
+                if !note.is_empty() {
+                    state.with { mut now => now.notes.push("${hand.title}: ${note}") }
+                }
+                return .Some((i + 1, gambit.script.Reply { ok: true, text: answer, is_json: true }))
+            }
+            if !waiting {
+                return .None
+            }
+            board.pause()
+        }
+    }
+
+    fn phase(title: str) {
+        state.with { mut now => now.phase = gambit.files.shorten(gambit.files.one_line(title), MAX_TITLE) }
+        tell_news(board, task.id, Event.Notice { text: "Phase: ${gambit.files.one_line(title)}" })
+        note_flow(board, number, state)
+    }
+
+    fn log(text: str) { tell_news(board, task.id, Event.Notice { text: text.clone() }) }
+
+    fn spent() -> u64 { tokens_of_hands(board, state) }
+}
+
+fn ids_of(state: std.sync.Mutex<FlowState>) -> Vec<str> { state.with { mut now => now.hands.map { hand => hand.id.clone() } } }
+
+fn tokens_of_hands(board: Board, state: std.sync.Mutex<FlowState>) -> u64 {
+    let sum: u64 = 0
+    for id in ids_of(state) {
+        if board.task(id) is .Some(hand) {
+            sum += hand.usage.prompt_tokens + hand.usage.completion_tokens
+        }
+    }
+    sum
+}
+
+/// Says in one line how far it is.
+fn note_flow(board: Board, number: u64, state: std.sync.Mutex<FlowState>) {
+    let (phase, all, done) = state.with { mut now => (now.phase.clone(), now.hands.len(), now.hands.filter({ hand => hand.told }).len()) }
+    let agents = if all == 0 { "" } else { "${done} of ${all} ${if all == 1 { "agent" } else { "agents" }} done" }
+    board.note_progress(number, if phase.is_empty() { agents } else if agents.is_empty() { phase } else { "${phase}: ${agents}" })
+}
+
+/// Runs a workflow that is on the board.
+fn carry_flow(board: Board, number: u64, task: Task, work: FlowWork) needs {
+    Archive,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    // Whoever looks at it sees the script first.
+    let shown = "Runs this script:\n\n${work.script.trim()}"
+    tell_news(board, task.id, Event.Heard { letter: Letter.Starter { text: shown.clone() } })
+    let cfg = work.config
+    let home = Home { folder: if cfg.data_dir.is_empty() || task.session.is_empty() { "" } else { task_folder(cfg.data_dir, task.session, task.id) } }
+    if !home.folder.is_empty() {
+        let _ = Archive.told(home.folder, shown)
+    }
+    let (direct, waiting) = offered_tools(cfg, known_tools(cfg, .Some(board.mcp.to_owned())), true)
+    let offered: Vec<str> = direct.map { tool => tool.function.name.clone() }
+    offered.append_move(waiting.map { tool => tool.function.name.clone() })
+    let reach = reach_of(cfg, board.mcp)
+    let state = std.sync.Mutex.new(FlowState {})
+    let cost: std.sync.Mutex<(u64, f64)> = std.sync.Mutex.new((0, 0.0))
+    let shared: Option<Board> = .Some(board)
+    let id = task.id.clone()
+    // Limits of skills are among the bounds already.
+    let active: Vec<gambit.tools.Active> = []
+    let outcome = provide { Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home) } {
+        provide { Caller.Tools(cfg, shared, active, offered, move id, cost), Crew.OnBoard(board, number, task, work, state) } { gambit.script.run_flow(work.script, work.args) }
+    }
+    let tokens = tokens_of_hands(board, state)
+    let ended = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move cost)
+    // A script that fails leaves nobody at work.
+    for hand in ended.hands {
+        if !hand.told {
+            board.stop(hand.id)
+        }
+    }
+    let (output, error) = flow_answer(outcome, ended, tokens)
+    board.finish(number, if outcome.ok { .Completed } else { .Failed }, output, error, std.sys.Clock.now())
+}
+
+/// What a workflow came to: the text, and what went wrong.
+fn flow_answer(outcome: gambit.script.Outcome, state: FlowState, tokens: u64) -> (str, str) {
+    let agents = state.hands.len()
+    let facts = "${agents} ${if agents == 1 { "agent" } else { "agents" }}, ${outcome.calls} tool ${if outcome.calls == 1 { "call" } else { "calls" }}, ${tokens} tokens"
+    let notes = if state.notes.is_empty() { "" } else { "\n\n${std.text.join(state.notes, "\n\n")}" }
+    if outcome.ok {
+        return ("${outcome.text}\n\n(${facts})${notes}", "")
+    }
+    // What agents found is worth keeping.
+    let done: Vec<str> = state.hands.filter({ hand => hand.told }).map { hand => hand.id.clone() }
+    let kept = if done.is_empty() { "" } else { "\n\nAgents that were done; readTaskOutput has their answers: ${std.text.join(done, ", ")}" }
+    ("(${facts})${kept}${notes}", outcome.text.clone())
+}
+
+/// Runs a workflow as a call of a tool. Waits for it unless a message comes: then it goes on by
+/// itself.
+fn run_workflow(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: WorkflowArgs) -> str needs { Frontend, std.sys.Random } fails { gambit.tools.ToolError } {
+    if !cfg.me.is_empty() {
+        fail gambit.tools.ToolError { message: "Only the conversation itself can run workflows." }
+    }
+    if args.script.trim().is_empty() {
+        fail gambit.tools.ToolError { message: "The script is empty." }
+    }
+    let id = new_id()?
+    let bounds = cfg.bounds.clone()
+    if !limits.is_empty() {
+        bounds.push(limits.clone())
+    }
+    let background = args.background ?? false
+    let name = gambit.files.shorten(gambit.files.one_line(args.name), MAX_TITLE)
+    let work = FlowWork {
+        script: args.script.clone(),
+        args: if args.args is .Some(values) { values.encode() } else { "" },
+        width: std.num.min(std.num.max(args.concurrency ?? FLOW_WIDTH, 1), MAX_WIDTH),
+        budget: args.tokenBudget ?? 0,
+        config: AgentConfig { me: id.clone(), role: WORKFLOW.clone(), bounds, given: Given {}, can_ask: false, ..cfg.clone() },
+    }
+    board.add(Task {
+        id: id.clone(),
+        kind: .Workflow,
+        title: if name.is_empty() { "Workflow" } else { name },
+        status: .Waiting,
+        background,
+        session: cfg.session.clone(),
+        model: cfg.model.clone(),
+        progress: gambit.files.one_line(args.description),
+    }, Work.Workflow(work))
+    if background {
+        return "Started the workflow as task ${id}. Its result will be reported to you when it is done."
+    }
+    match wait_for(cfg, board, [id.clone()], false, .None) {
+        .Stopped => {
+            board.stop(id)
+            fail gambit.tools.ToolError { message: "[the workflow was stopped by the user]" }
+        }
+        .Interrupted => if board.detach(id) {
+            return "The workflow (task ${id}) goes on in the background. Its result will be reported to you when it is done.\n\n${interrupt_note(cfg)}"
+        },
+        _ => (),
+    }
+    let output = board.output(id)
+    let .Some(task) = board.task(id) else { fail gambit.tools.ToolError { message: "Task not found: ${id}" } }
+    match task.status {
+        .Completed => output,
+        .Cancelled => fail gambit.tools.ToolError { message: "The workflow was cancelled." },
+        _ => fail gambit.tools.ToolError { message: "${task.error}\n\n${output}" },
+    }
+}
+
+/// The script of the last workflow of a conversation.
+pub fn last_workflow(data_dir: str, session: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    for one in saved_tasks(data_dir, session) {
+        if one.flow is .Some(flow) {
+            found = .Some(flow.script.clone())
+        }
+    }
+    found
+}
