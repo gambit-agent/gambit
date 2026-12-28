@@ -18,6 +18,8 @@ Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit instal
 
 Type `/` for the list.
 
+![The start screen with the list of commands](images/commands.png)
+
 | Command | What it does |
 |---|---|
 | `/help` | Show commands and keys |
@@ -78,11 +80,19 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
 
 ## What you see
 
+![A conversation with two edits. The sidebar shows the todo list, the changed files and the cost](images/conversation.png)
+
 - **Sidebar.** On terminals of at least 112 columns, the right side shows the todo list of the current work, the files Gambit changed and what runs in the background. `/sidebar` hides and shows it. Narrower terminals show the current step above the message field.
 - **Changes.** `Ctrl+G` or `/diff` opens a full-screen view of every file changed in this conversation. `G` in there switches to everything that is not committed, `S` to two versions side by side. When Gambit asks before an edit, the prompt shows what would change.
+
+  ![The view of all changes, with one file open](images/changes.png)
+
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
 - **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured blocks; `Ctrl+Y` enlarges them.
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
+- **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
+
+  ![A question with three answers and a preview of the first](images/question.png)
 
 ## Several jobs at once
 
@@ -141,6 +151,8 @@ For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 
 ## Context
 
+![What fills the window: instructions, project docs, tools, messages, replies and tool results](images/context.png)
+
 `/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. All of it is sent with every request, so a smaller context also costs less.
 
 ## Long conversations
@@ -148,6 +160,8 @@ For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 When a conversation nears the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
 
 ## Costs
+
+![What the conversation has cost, with requests, tokens and the share from the cache](images/cost.png)
 
 The footer, or the sidebar when it is open, shows what the conversation has cost: every request of the conversation and its agents, web searches, compaction and prompt suggestions. `/cost` breaks it down by purpose, agent and model, with the totals of today and the last 30 days.
 

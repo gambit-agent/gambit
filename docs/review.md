@@ -2,6 +2,8 @@
 
 `/review` has agents with fresh eyes check a change before it goes in. They do not see what the author said about it, so "all tests pass" cannot colour what they look for. It works in the terminal UI, in editors and with `gambit -p "/review"`. For pull requests on GitHub, see [Reviewing pull requests](pull-request-reviews.md).
 
+![The result of a review: one important problem, with the line, who it hits and why](images/review.png)
+
 ## What to review
 
 | Command | Reviews |

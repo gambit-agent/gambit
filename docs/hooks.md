@@ -32,6 +32,10 @@ Run the type check before every commit, and hold the commit back if it fails:
 }
 ```
 
+Here a hook keeps Gambit from pushing. The model reads the reason and tells you:
+
+![A git push that a hook has stopped, with its reason](images/hook.png)
+
 Do not finish while tests fail, and say something when Gambit is waiting
 (macOS; the second entry is for Windows):
 

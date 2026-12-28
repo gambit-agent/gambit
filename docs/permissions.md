@@ -9,9 +9,17 @@ Gambit starts in **Auto** in a folder you trust, and in **Normal** in any other.
 | Plan | No. Gambit looks around and hands you a plan first | Only those that just read, such as `git log` |
 | Auto | Without asking | Without asking |
 
+![In Normal mode Gambit shows a change and asks before it edits the file](images/permission.png)
+
+In Plan mode you read the plan before anything happens:
+
+![A plan in four steps, to approve or reject](images/plan.png)
+
 Rules, below, come before the mode. Nothing here is a sandbox: a command that runs can do what you can do.
 
 ## Trusted folders
+
+![The question whether to trust a folder](images/trust.png)
 
 The first time you open a repository, Gambit asks whether you trust it. Until you do, its hooks and plugins do not run and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to run the hooks of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
 
