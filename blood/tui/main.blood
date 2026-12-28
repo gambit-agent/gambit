@@ -9,6 +9,7 @@ fn pass_on(
     requests: std.sync.Sink<Job>,
     answers: std.sync.Sink<Reply>,
     chores: std.sync.Sink<Chore>,
+    lookups: std.sync.Sink<Chore>,
     board: gambit.agent.Board,
 ) {
     // Plan mode is also begun and ended by the worker, whose news may still be on its way.
@@ -36,7 +37,9 @@ fn pass_on(
         board.stop(id)
     }
     for chore in std.mem.take(mut s.chores) {
-        let _ = chores.try_send(chore.clone())
+        // Some providers take long to answer, which should hold up nothing else.
+        let is_slow = chore is .ListModels(_) || chore is .ListHosts(_)
+        let _ = if is_slow { lookups.try_send(chore.clone()) } else { chores.try_send(chore.clone()) }
     }
     for job in std.mem.take(mut s.jobs) {
         if requests.try_send(job.clone()).is_err() {
@@ -111,6 +114,7 @@ fn run_tui(options: Options) -> u8 needs {
     let state = new_state(Setup {
         model: ready.agent.model.clone(),
         effort: ready.agent.reasoning_effort.clone(),
+        host: ready.agent.model_host.clone(),
         mode,
         theme: theme_index(ready.theme ?? ""),
         show_thinking: ready.agent.show_reasoning,
@@ -138,6 +142,8 @@ fn run_tui(options: Options) -> u8 needs {
     let answer_sink = answers.sink()
     let chores = std.sync.Channel.new<Chore>(0)
     let chore_sink = chores.sink()
+    let lookups = std.sync.Channel.new<Chore>(0)
+    let lookup_sink = lookups.sink()
     let controls = Controls.new(mode)
     let asking = std.sync.Semaphore.new(1)
     let state_of_board = std.sync.Mutex.new(gambit.agent.BoardState.new())
@@ -147,7 +153,7 @@ fn run_tui(options: Options) -> u8 needs {
     let news = std.sync.Channel.new<gambit.agent.News>(0)
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
     let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks }
-    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, board)
+    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
     let rc: i32 = 0
@@ -163,16 +169,17 @@ fn run_tui(options: Options) -> u8 needs {
         let loader = fork {
             assist(chores, inbox_sink, waker, ready)
         }
+        let scout = fork { look_up(lookups, inbox_sink, waker, ready.agent.keys) }
         rc = tui.run(mut rt, mut state, run_config, wake, inbox,
             { mut s, mut v => {
                 read_clock(mut s, v.now())
                 look_at_board(mut s, board)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
                 draw(mut s, mut v)
             } },
             { mut s, move msg => {
                 apply_msg(mut s, move msg)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
                 tui.Action.Redraw
             } },
             { mut s, ev, bytes => {
@@ -189,7 +196,7 @@ fn run_tui(options: Options) -> u8 needs {
                     }
                     _ => tui.Action.None,
                 }
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
                 action
             } },
         )
@@ -200,10 +207,12 @@ fn run_tui(options: Options) -> u8 needs {
         std.sync.Channel.close(answers)
         std.sync.Channel.close(requests)
         std.sync.Channel.close(chores)
+        std.sync.Channel.close(lookups)
         std.sync.Channel.close(queue)
         std.sync.Channel.close(news)
         std.sync.Channel.close(asks)
         std.tasks.Task.cancel(move loader)
+        std.tasks.Task.cancel(move scout)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move dispatcher)
         std.tasks.Task.cancel(move watcher)
@@ -214,6 +223,7 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<Job>(move requests)
     let _ = std.sync.Channel.into_vec<Reply>(move answers)
     let _ = std.sync.Channel.into_vec<Chore>(move chores)
+    let _ = std.sync.Channel.into_vec<Chore>(move lookups)
     let _ = std.sync.Channel.into_vec<u64>(move queue)
     let _ = std.sync.Mutex.into_inner(move state_of_board)
     let _ = std.sync.Mutex.into_inner(move trees)
@@ -224,6 +234,7 @@ fn run_tui(options: Options) -> u8 needs {
     std.sync.Sink.release<Job>(move request_sink)
     std.sync.Sink.release<Reply>(move answer_sink)
     std.sync.Sink.release<Chore>(move chore_sink)
+    std.sync.Sink.release<Chore>(move lookup_sink)
     if rc == 0 { 0 } else { 1 }
 }
 

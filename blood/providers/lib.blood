@@ -1,18 +1,22 @@
-/// Provider wire types and the OpenRouter chat-completions streaming client.
+/// Models of all providers behind one request and one answer.
 ///
-/// Phase 1 of the Blood rewrite: one OpenAI-compatible chat-completions client
-/// over `pkg/http`'s SSE streaming (`http.stream_request_sse`). The request and
-/// response types are plain structs with `@derive(std.Json)`; there is no
-/// provider SDK underneath.
+/// `ChatRequest` and `Turn` are the same whoever answers. How a provider wants them on the wire is
+/// in `chat.blood` (OpenRouter, LM Studio, Z.AI), `responses.blood` (OpenAI, ChatGPT) and
+/// `messages.blood` (Anthropic); `stream.blood` sends them.
 namespace gambit.providers
 
-/// Token and cost accounting for one model step (OpenRouter reports `cost` in USD).
+/// Tokens and cost of one model step.
 @derive(std.Eq, std.Show, Copy, std.Json)
 pub struct Usage {
+    /// All tokens read, whether they came from the provider's cache or not.
     pub prompt_tokens: u64 = 0
     pub completion_tokens: u64 = 0,
     pub total_tokens: u64 = 0,
+    /// US dollars.
     pub cost: f64 = 0.0,
+    /// Tokens read from the provider's cache, and put into it.
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
 }
 
 /// Sums two usage records.
@@ -22,6 +26,8 @@ pub fn usage_add(a: Usage, b: Usage) -> Usage {
         completion_tokens: a.completion_tokens + b.completion_tokens,
         total_tokens: a.total_tokens + b.total_tokens,
         cost: a.cost + b.cost,
+        cache_read: a.cache_read + b.cache_read,
+        cache_write: a.cache_write + b.cache_write,
     }
 }
 
@@ -42,6 +48,15 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
+/// What a model wants to be given back word for word, such as its thinking with the signature that
+/// proves it unchanged. Only good for the provider it came from.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Original {
+    pub model: str,
+    /// A JSON list in the provider's own form.
+    pub items: str,
+}
+
 /// One chat message in the transcript.
 @derive(std.Eq, std.Show, std.Json)
 pub struct Message {
@@ -51,6 +66,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     @std.Json(omit_empty)
     pub tool_call_id: Option<str>,
+    /// For answers of a model. Has to go when the message is changed.
+    @std.Json(omit_empty)
+    pub original: Option<Original> = .None,
 }
 
 pub fn system_message(move text: str) -> Message {
@@ -94,69 +112,53 @@ pub fn tool_def(move name: str, move description: str, move parameters: str) -> 
     }
 }
 
-/// OpenRouter's reasoning setting for models that think before answering.
-@derive(std.Eq, std.Show, std.Json)
-pub struct Reasoning {
-    pub enabled: bool,
-    pub effort: str,
-}
-
-/// Efforts OpenRouter accepts for `reasoning.effort`, in the same order the
-/// TypeScript model settings check them.
-pub const OPENROUTER_REASONING_EFFORTS: [str; 6] = ["xhigh", "high", "medium", "low", "minimal", "none"]
-
-/// Builds the `reasoning` request member for an effort value, or `.None` when
-/// the effort is absent or not one OpenRouter knows (the TypeScript settings
-/// builder drops it the same way).
-pub fn reasoning_for(effort: Option<str>) -> Option<Reasoning> {
-    let value = match effort {
-        .Some(v) => v,
-        .None => return Option.None
-    }
-    let trimmed = value.trim()
-    if trimmed.is_empty() {
-        return Option.None
-    }
-    let i: u64 = 0
-    while i < OPENROUTER_REASONING_EFFORTS.len() {
-        if trimmed == OPENROUTER_REASONING_EFFORTS[i] {
-            return Option.Some(Reasoning { enabled: true, effort: trimmed.clone() })
-        }
-        i += 1
-    }
-    Option.None
-}
-
-/// One chat-completions request body.
-@derive(std.Eq, std.Show, std.Json)
+/// One question to a model.
+@derive(std.Eq, std.Show)
 pub struct ChatRequest {
+    /// With its provider, such as `anthropic:claude-opus-5-6`; see `model_name`.
     pub model: str,
     pub messages: Vec<Message>,
-    pub stream: bool,
-    @std.Json(omit_empty)
-    pub tools: Vec<ToolDef>,
-    @std.Json(omit_empty)
-    pub reasoning: Option<Reasoning>,
+    pub tools: Vec<ToolDef> = [],
+    /// How hard to think. The nearest the model knows is taken.
+    pub effort: Option<str> = .None,
     /// Most tokens to answer with.
-    @std.Json(omit_empty)
     pub max_tokens: Option<u64> = .None,
+    /// The only host OpenRouter may send this to.
+    pub host: Option<str> = .None,
+    /// Requests with the same name share what the provider has cached.
+    pub conversation: str = "",
 }
 
-/// Where to reach the provider and which model to ask.
+/// How to get to a provider.
 @derive(std.Eq, std.Show)
-pub struct ProviderConfig {
-    pub base_url: str = "https://openrouter.ai/api/v1",
-    pub api_key: str,
-    pub model: str,
+pub struct Access {
+    pub base_url: str,
+    /// Key or token. Empty when none is needed.
+    pub key: str = "",
+    /// ChatGPT account the token is for.
+    pub account: str = "",
 }
 
 /// Failure of one chat step.
 @derive(std.Eq, std.Show)
 pub enum ChatError {
     Http { detail: str },
-    Status { status: u16, detail: str },
+    /// `wait_ms` is how long the provider wants to be left alone.
+    Status { status: u16, detail: str, wait_ms: Option<u64> },
     BadStream { detail: str },
     InvalidHeader { detail: str },
+    /// Asking again would not help: no key, nothing left of a plan, or the model declined.
+    Refused { detail: str },
+}
+
+pub fn ChatError.text(error: ChatError) -> str {
+    match error {
+        .Http(detail) => "request failed: ${detail}",
+        .Status { status, detail, .. } => "provider answered ${status}: ${detail}",
+        .BadStream(detail) => "bad stream: ${detail}",
+        .InvalidHeader(detail) => "invalid header: ${detail}",
+        .Refused(detail) => detail.clone(),
+    }
 }
 
 /// Marginal progress while a step streams, so a front end can repaint.
@@ -164,31 +166,6 @@ pub enum ChatError {
 pub enum Event {
     Text { text: str },
     Reasoning { text: str },
-}
-
-/// One tool call fragment as it arrives in a chunk.
-pub struct ToolDelta {
-    pub index: u64 = 0,
-    pub id: Option<str> = .None,
-    pub name: Option<str> = .None,
-    pub arguments: str = "",
-}
-
-/// One tool call being assembled across chunks.
-pub struct PartialCall {
-    pub id: Option<str> = .None,
-    pub name: Option<str> = .None,
-    pub arguments: str = "",
-}
-
-/// One parsed stream chunk (one `data:` line of the SSE response).
-pub struct Chunk {
-    pub content: Option<str> = .None,
-    pub reasoning: Option<str> = .None,
-    pub tool_calls: Vec<ToolDelta> = [],
-    pub finish_reason: Option<str> = .None,
-    pub usage: Option<Usage> = .None,
-    pub model: Option<str> = .None,
 }
 
 /// The finished assistant turn after all chunks have streamed.
@@ -202,294 +179,77 @@ pub struct Turn {
     pub reasoning: str,
 }
 
-/// Parses one SSE `data:` payload into a chunk. Missing fields take their defaults.
-pub fn parse_chunk(data: str) -> Chunk fails { std.json.Bad } {
-    let out = Chunk {}
-    let doc = std.json.Cursor.new(data)
-    out.model = doc.opt_str("model")?
-    if doc.get_field("choices")? is .Some(choices) {
-        let it = choices
-        if it.next_elem()? is .Some(choice) {
-            if choice.get_field("delta")? is .Some(delta) {
-                out.content = delta.opt_str("content")?
-                out.reasoning = delta.opt_str("reasoning")?
-                if delta.get_field("tool_calls")? is .Some(calls) {
-                    let calls_it = calls
-                    loop {
-                        let .Some(call) = calls_it.next_elem()? else { break }
-                        let d = ToolDelta { index: call.u64_or("index", 0)? }
-                        d.id = call.opt_str("id")?
-                        if call.get_field("function")? is .Some(f) {
-                            d.name = f.opt_str("name")?
-                            d.arguments = f.opt_str("arguments")? ?? ""
-                        }
-                        out.tool_calls.push(move d)
-                    }
-                }
-            }
-            out.finish_reason = choice.opt_str("finish_reason")?
-        }
-    }
-    if doc.get_field("usage")? is .Some(u) {
-        out.usage = .Some(Usage {
-            prompt_tokens: u.opt_u64("prompt_tokens")? ?? 0,
-            completion_tokens: u.opt_u64("completion_tokens")? ?? 0,
-            total_tokens: u.opt_u64("total_tokens")? ?? 0,
-            cost: u.opt_f64("cost")? ?? 0.0,
-        })
-    }
-    out
-}
-
-/// Streaming accumulators kept across chunks of one turn.
-pub struct Accum {
-    pub text: str = "",
-    pub reasoning: str = "",
-    pub calls: Vec<PartialCall> = [],
-    pub finish_reason: Option<str> = .None,
-    pub usage: Usage = Usage {},
-    pub model: Option<str> = .None,
-    pub error: Option<str> = .None,
-}
-
-/// Applies one chunk to `acc`, emitting events through `on_event`.
-/// Returns false when the caller asked to stop.
-pub fn apply_chunk(mut acc: Accum, move chunk: Chunk, on_event: |Event| -> bool) -> bool {
-    let Chunk { content, reasoning, tool_calls, finish_reason, usage, model } = move chunk
-    match model {
-        .Some(m) => { acc.model = .Some(m) }
-        .None => ()
-    }
-    match content {
-        .Some(text) => {
-            if !text.is_empty() {
-                acc.text.push(text.clone())
-                if !on_event(.Text { text }) {
-                    return false
-                }
-            }
-        }
-        .None => ()
-    }
-    match reasoning {
-        .Some(text) => {
-            if !text.is_empty() {
-                acc.reasoning.push(text.clone())
-                if !on_event(.Reasoning { text }) {
-                    return false
-                }
-            }
-        }
-        .None => ()
-    }
-    for d in tool_calls {
-        let index = d.index
-        let need = index + 1u64
-        if acc.calls.len() < need {
-            acc.calls.reserve(need - acc.calls.len())
-            while acc.calls.len() < need {
-                acc.calls.push(PartialCall {})
-            }
-        }
-        if d.id is .Some(id) {
-            if !id.is_empty() {
-                acc.calls[index].id = .Some(id.clone())
-            }
-        }
-        if d.name is .Some(name) {
-            if !name.is_empty() {
-                acc.calls[index].name = .Some(name.clone())
-            }
-        }
-        if !d.arguments.is_empty() {
-            acc.calls[index].arguments.push(d.arguments.clone())
-        }
-    }
-    match finish_reason {
-        .Some(r) => { acc.finish_reason = .Some(r) }
-        .None => ()
-    }
-    match usage {
-        .Some(u) => { acc.usage = u }
-        .None => ()
-    }
-    true
-}
-
-/// Builds the assistant message from the accumulated call fragments.
-pub fn turn_from(move acc: Accum) -> Turn {
-    let calls: Vec<ToolCall> = []
-    let i: u64 = 0
-    for p in acc.calls {
-        if p.name is .Some(name) {
-            if !name.is_empty() {
-                let id = p.id ?? "call_${std.text.show(i)}"
-                calls.push(ToolCall {
-                    id: id.clone(),
-                    kind: "function",
-                    function: FunctionCall { name: name.clone(), arguments: p.arguments.clone() },
-                })
-            }
-        }
-        i += 1
-    }
-    let content: Option<str> = if acc.text.is_empty() { Option.None } else { Option.Some(acc.text) }
-    let message = if calls.is_empty() {
-        assistant_message(content, [])
-    } else {
-        assistant_message(content, move calls)
-    }
-    Turn {
-        message,
-        usage: acc.usage,
-        finish_reason: acc.finish_reason,
-        model: acc.model,
-        reasoning: acc.reasoning,
-    }
-}
-
-@derive(std.Json)
-struct PricingEntry {
-    prompt: Option<std.json.Value> = .None,
-    completion: Option<std.json.Value> = .None,
-}
-
-@derive(std.Json)
-struct ModelEntry {
-    id: str = "",
-    name: Option<str> = .None,
-    context_length: Option<u64> = .None,
-    pricing: Option<PricingEntry> = .None,
-    supported_parameters: Option<Vec<str>> = .None,
-}
-
-/// A model the provider offers.
+/// One tool call being assembled.
 @derive(std.Eq, std.Show)
-pub struct ModelInfo {
-    pub id: str,
-    pub name: str,
-    /// Tokens it can take in; 0 when unknown.
-    pub context_length: u64 = 0,
-    /// US dollars per token.
-    pub input_price: Option<f64> = .None,
-    pub output_price: Option<f64> = .None,
-    pub reasoning: bool = false,
+struct PartialCall {
+    id: str = "",
+    name: str = "",
+    arguments: str = "",
 }
 
-/// Prices come as text or as numbers.
-fn read_price(value: Option<std.json.Value>) -> Option<f64> {
-    let .Some(given) = value else { return .None }
-    if given.as_f64() is .Some(number) {
-        return .Some(number)
+/// An answer while it arrives.
+struct Draft {
+    text: str = "",
+    reasoning: str = "",
+    calls: Vec<PartialCall> = [],
+    finish_reason: Option<str> = .None,
+    usage: Usage = Usage {},
+    model: Option<str> = .None,
+    /// What `Original.items` will hold, one JSON value each.
+    items: Vec<str> = [],
+    /// Why the answer cannot be used.
+    failure: Option<ChatError> = .None,
+}
+
+/// Adds text, and passes it on. False when the listener wants no more.
+fn Draft.say(mut draft: Draft, text: str, on_event: |Event| -> bool) -> bool {
+    if text.is_empty() {
+        return true
     }
-    let text = given.as_str() ?? return .None
-    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+    draft.text.push(text)
+    on_event(.Text { text: text.clone() })
 }
 
-/// Reads a `/models` response, ordered by id. Entries that make no sense are left out.
-pub fn parse_models(text: str) -> Vec<ModelInfo> {
-    let out: Vec<ModelInfo> = []
-    let entries = std.json.Cursor.new(text).get_field("data") ?? return out
-    let .Some(list) = entries else { return out }
-    let rest = list
-    loop {
-        let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
-        let .Some(element) = next else { break }
-        let entry = element.decode<ModelEntry>() ?? ModelEntry {}
-        if entry.id.is_empty() {
+fn Draft.think(mut draft: Draft, text: str, on_event: |Event| -> bool) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    draft.reasoning.push(text)
+    on_event(.Reasoning { text: text.clone() })
+}
+
+/// Whether anything has arrived that would be lost by asking again.
+fn Draft.is_begun(draft: Draft) -> bool { !draft.text.is_empty() || !draft.reasoning.is_empty() || !draft.calls.is_empty() }
+
+fn is_object(text: str) -> bool { if (try std.json.Value.parse(text)) is .Ok(value) { value.is_object() } else { false } }
+
+/// JSON values as one JSON list.
+fn json_list(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
+
+fn Draft.turn(move draft: Draft, model: str) -> Turn {
+    let calls: Vec<ToolCall> = []
+    let is_whole = true
+    for i in 0..draft.calls.len() {
+        let part = draft.calls[i]
+        if part.name.is_empty() {
             continue
         }
-        let parameters = entry.supported_parameters ?? []
-        let pricing = entry.pricing ?? PricingEntry {}
-        out.push(ModelInfo {
-            id: entry.id.clone(),
-            name: (entry.name ?? entry.id).clone(),
-            context_length: entry.context_length ?? 0,
-            input_price: read_price(pricing.prompt),
-            output_price: read_price(pricing.completion),
-            reasoning: parameters.contains("reasoning") || parameters.contains("include_reasoning"),
+        let arguments = if part.arguments.trim().is_empty() { "{}" } else { part.arguments.clone() }
+        // An answer that was cut off may end in the middle of a call.
+        is_whole = is_whole && is_object(arguments)
+        calls.push(ToolCall {
+            id: if part.id.is_empty() { "call_${i}" } else { part.id.clone() },
+            kind: "function",
+            function: FunctionCall { name: part.name.clone(), arguments },
         })
     }
-    out.sort_by { a, b => a.id.cmp(b.id) }
-    out
-}
-
-/// The models of the OpenAI-compatible `/models` endpoint.
-pub fn list_models(base_url: str, api_key: str) -> Vec<ModelInfo> needs {
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-} fails { ChatError } {
-    let request = http.ClientRequest.get("${base_url}/models")
-    request.headers.set("Authorization", "Bearer ${api_key}") catch {
-        _ => fail ChatError.InvalidHeader { detail: "api key rejected as a header value" }
+    let content: Option<str> = if draft.text.is_empty() { .None } else { .Some(draft.text) }
+    let original: Option<Original> = if draft.items.is_empty() || !is_whole { .None } else { .Some(Original { model: model.clone(), items: json_list(draft.items) }) }
+    Turn {
+        message: Message { original, ..assistant_message(content, calls) },
+        usage: draft.usage,
+        finish_reason: draft.finish_reason,
+        model: draft.model,
+        reasoning: draft.reasoning,
     }
-    let body = http.get_text(request, http.StreamConfig {}) catch {
-        err => fail ChatError.Http { detail: err.describe() }
-    }
-    parse_models(body)
-}
-
-/// Streams one chat-completions step. `on_event` sees text and reasoning deltas;
-/// returning false from it cancels the stream.
-pub fn stream_chat(
-    cfg: ProviderConfig,
-    move req: ChatRequest,
-    on_event: |Event| -> bool,
-) -> Turn needs {
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-} fails { ChatError } {
-    let body = std.json.encode(req)
-    let url = "${cfg.base_url}/chat/completions"
-    let request = http.ClientRequest.post(url)
-    request.headers.set("Authorization", "Bearer ${cfg.api_key}") catch {
-        _ => fail ChatError.InvalidHeader { detail: "api key rejected as a header value" }
-    }
-    request.headers.set("Content-Type", "application/json") catch {
-        _ => fail ChatError.InvalidHeader { detail: "content type rejected as a header value" }
-    }
-    request.headers.set("Accept", "text/event-stream") catch {
-        _ => fail ChatError.InvalidHeader { detail: "accept rejected as a header value" }
-    }
-    request.headers.set("HTTP-Referer", "https://github.com/gambit-agent/gambit") catch {
-        _ => fail ChatError.InvalidHeader { detail: "referer rejected as a header value" }
-    }
-    request.headers.set("X-Title", "Gambit") catch {
-        _ => fail ChatError.InvalidHeader { detail: "title rejected as a header value" }
-    }
-    request.timeout = http.ClientTimeout.streaming()
-    request.body = .Json { data: body }
-    let acc = Accum {}
-    let head = http.stream_request_sse(request, http.StreamConfig {}, |ev| {
-        if ev.data == "[DONE]" {
-            return false
-        }
-        match try parse_chunk(ev.data) {
-            .Ok(chunk) => apply_chunk(mut acc, move chunk, on_event),
-            .Err(e) => {
-                acc.error = .Some("bad chunk: ${e.format()}")
-                false
-            }
-        }
-    }) catch {
-        err => fail ChatError.Http { detail: err.describe() }
-    }
-    if head.status < 200 || head.status >= 300 {
-        let detail = match acc.error {
-            .Some(e) => e,
-            .None => "provider answered ${std.text.show(head.status)}"
-        }
-        fail ChatError.Status { status: head.status, detail }
-    }
-    match acc.error {
-        .Some(e) => fail ChatError.BadStream { detail: e.clone() },
-        .None => ()
-    }
-    turn_from(move acc)
 }

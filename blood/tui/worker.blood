@@ -143,51 +143,6 @@ pub fn branch_of(root: str) -> str needs { std.sys.Fs } {
     name ?? ""
 }
 
-fn tell_models(line: Line, ready: gambit.launch.Ready) needs {
-    terminal.TermWakeSys,
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-} {
-    match try gambit.providers.list_models(ready.agent.base_url, ready.agent.api_key) {
-        .Ok(models) => tell(line, Msg.Models { models }),
-        .Err(error) => tell(line, Msg.NoModels { reason: gambit.agent.format_chat_error(error) }),
-    }
-}
-
-/// Does what must not wait for a turn, beside the worker: loads the lists of files and models once
-/// at the start, then takes chores until the UI closes the channel.
-pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready) needs {
-    terminal.TermWakeSys,
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-    std.sys.Fs,
-    std.sys.Process,
-} {
-    let line = Line { inbox, waker }
-    tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
-    tell_models(line, ready)
-    loop {
-        let chore = chores.recv() catch {
-            std.sync.ChannelClosed { .. } => return
-        }
-        match chore {
-            .Copy(text) => if !copy_text(text) {
-                tell(line, Msg.Fault { text: "Could not copy the text: no program for the clipboard was found." })
-            },
-            .ReadAgent { session, id } => {
-                let records = gambit.session.agent_records(gambit.agent.task_folder(ready.data_dir, session, id))
-                tell(line, Msg.AgentRead { id: id.clone(), blocks: blocks_of(records) })
-            }
-        }
-    }
-}
-
 /// Runs one turn and tells the UI how it ended. Answers with the conversation after it.
 fn run_turn(
     desk: Desk,
@@ -209,6 +164,10 @@ fn run_turn(
     std.sys.Process,
 } {
     let (line, controls) = (desk.line, desk.controls)
+    if ready.missing() is .Some(why) {
+        tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(why.clone()), interrupted: false })
+        return (messages, .Failed)
+    }
     if !start.files.is_empty() {
         tell(line, Msg.Attached { files: start.files.clone() })
     }
@@ -233,7 +192,7 @@ fn run_turn(
     ready.agent.active = start.active.clone()
     ready.agent.window = current_window(controls)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
-    let outcome = provide { gambit.agent.Model.Live, Screen(desk, ready, session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys), Screen(desk, ready, session) } {
         gambit.agent.run_turn(ready.agent, board, history, prompt, start.review)
     }
     tell(line, Msg.TurnDone {
@@ -269,7 +228,7 @@ fn compact(
 } {
     let (line, controls) = (desk.line, desk.controls)
     ready.agent.window = current_window(controls)
-    let outcome = provide { gambit.agent.Model.Live, Screen(desk, ready, session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys), Screen(desk, ready, session) } {
         gambit.agent.compact_now(ready.agent, .Some(board), messages, focus)
     }
     if !outcome.done && !is_stopping(controls) {
@@ -516,10 +475,11 @@ pub fn work(
                 .Ok(said) => tell(line, Msg.Note { text: said }),
                 .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
             },
-            .SetModel { id, effort } => {
+            .SetModel { id, effort, host } => {
                 ready.agent.model = id.clone()
                 ready.agent.reasoning_effort = effort.clone()
-                if !gambit.config.write_model_selection(ready.data_dir, id, effort) {
+                ready.agent.model_host = host.clone()
+                if !gambit.config.write_model_selection(ready.data_dir, id, effort, host) {
                     tell(line, Msg.Fault { text: "Could not save the model choice." })
                 }
             }
@@ -530,7 +490,6 @@ pub fn work(
                 tell(line, Msg.Fault { text: "Could not save the choice in config.json." })
             },
             .ListRoles => tell(line, Msg.Note { text: gambit.launch.describe_agents(ready) }),
-            .ListModels => tell_models(line, ready),
             .ListSessions => {
                 let items: Vec<Choice> = []
                 for summary in gambit.session.list(ready.data_dir, root, true) {

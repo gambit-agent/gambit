@@ -494,3 +494,25 @@ Where the notes above disagree with it, it is right.
   version to 0.25.0 and from 0.25.0 to this one through a mock release, on Windows; the static
   program on Linux. All 244 tests pass on Windows and, for the first time, on Linux. Not run: the
   workflow, and anything on a Mac.
+
+### Providers (2026-12-27)
+
+- `gambit.providers` was an OpenRouter client. Now a request names a model with its provider
+  (`anthropic:claude-opus-5-6`; bare ids are OpenRouter's), and one of three adapters puts it on the
+  wire: chat completions, responses or messages. All of them share the HTTP side, the retries and the
+  way an answer is put together. There is no SDK underneath.
+- What a model thought, with its signature or encrypted, is kept with the message and goes back word
+  for word, but only to the same provider. When a provider turns that down, the request is sent
+  once more without it. The TypeScript version did not do this for ChatGPT.
+- **New package:** `gambit.accounts`. Keys are read from `config.json` for every request, so a provider
+  connected in one window works in all, for running agents too. Renewing a ChatGPT login takes a lock:
+  each renewal uses up a token. Lists of models are kept for a day in `~/.gambit/cache`.
+- `config.json` is written to a new file that then takes the place of the old one, and on Unix only
+  its owner may read it.
+- Changed on purpose: a ChatGPT or Codex answer that names a used-up plan says when it starts again in
+  hours, not as a date; LM Studio is asked with what window a model is loaded; Gambit opens without a
+  key or a model and says what is missing when it is needed.
+- **Checked** on Windows 11: chains of tool calls with four models through OpenRouter, and through its
+  endpoints in the forms of Anthropic and OpenAI by way of a local proxy, thinking and signatures
+  included. Not checked, for want of accounts: Anthropic, OpenAI, Z.AI and ChatGPT directly, and
+  LM Studio. Signing in and renewing logins are tested against a server of the tests.

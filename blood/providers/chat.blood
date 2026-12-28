@@ -1,0 +1,301 @@
+/// Chat completions, the form most providers understand: OpenRouter, LM Studio and Z.AI.
+namespace gambit.providers
+
+@derive(std.Json)
+struct ChatBody {
+    model: str,
+    messages: Vec<ChatMessage>,
+    stream: bool = true,
+    @std.Json(omit_empty)
+    stream_options: Option<StreamOptions> = .None,
+    @std.Json(omit_empty)
+    tools: Vec<ToolDef> = [],
+    @std.Json(omit_empty)
+    max_tokens: Option<u64> = .None,
+    /// OpenRouter's setting for models that think.
+    @std.Json(omit_empty)
+    reasoning: Option<Reasoning> = .None,
+    @std.Json(omit_empty)
+    provider: Option<Routing> = .None,
+    /// LM Studio's setting, and Z.AI's for newer models.
+    @std.Json(omit_empty)
+    reasoning_effort: Option<str> = .None,
+    /// Z.AI's setting for older models.
+    @std.Json(omit_empty)
+    thinking: Option<Switch> = .None,
+}
+
+@derive(std.Json, Copy)
+struct StreamOptions { include_usage: bool = true }
+
+@derive(std.Json)
+struct Reasoning {
+    enabled: bool = true,
+    effort: str,
+}
+
+@derive(std.Json)
+struct Routing {
+    order: Vec<str>,
+    allow_fallbacks: bool = false,
+}
+
+@derive(std.Json)
+struct Switch { type: str }
+
+@derive(std.Json)
+struct ChatMessage {
+    role: str,
+    /// Text, parts, or null.
+    @std.Json(raw: true)
+    content: str,
+    @std.Json(omit_empty)
+    tool_calls: Vec<ToolCall> = [],
+    @std.Json(omit_empty)
+    tool_call_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    reasoning_details: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    reasoning_content: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct TextPart {
+    type: str = "text",
+    text: str,
+    @std.Json(omit_empty)
+    cache_control: Option<Switch> = .None,
+}
+
+/// What Z.AI wants back of its thinking.
+@derive(std.Json)
+struct PlainThinking { reasoning_content: str }
+
+/// Whether an answer may go back in its own words to the model that is asked now.
+fn fits(original: Original, model: ModelName) -> bool {
+    let from = model_name(original.model)
+    from.provider == model.provider && (model.provider != Provider.OpenRouter || from.name == model.name)
+}
+
+/// The last two messages that are not the model's own. Up to there the provider keeps what it read,
+/// and the next request finds it.
+fn cache_points(messages: Vec<Message>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..messages.len() {
+        let at = messages.len() - 1 - i
+        let role = messages[at].role
+        if (role == "user" || role == "tool") && !(messages[at].content ?? "").is_empty() && out.len() < 2 {
+            out.push(at)
+        }
+    }
+    out
+}
+
+fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> ChatMessage {
+    let content = match message.content {
+        .Some(text) => if is_cache_point {
+            json_list([std.json.encode(TextPart { text: text.clone(), cache_control: .Some(Switch { type: "ephemeral" }) })])
+        } else {
+            std.json.encode(text)
+        },
+        .None => "null",
+    }
+    let out = ChatMessage { role: message.role.clone(), content, tool_calls: message.tool_calls.clone(), tool_call_id: message.tool_call_id.clone() }
+    if message.original is .Some(original) && fits(original, model) {
+        if model.provider == Provider.OpenRouter {
+            out.reasoning_details = if (try std.json.Value.parse(original.items)) is .Ok(value) { .Some(value.clone()) } else { .None }
+        } else if (try std.json.decode<Vec<PlainThinking>>(original.items)) is .Ok(notes) && !notes.is_empty() {
+            out.reasoning_content = .Some(notes[0].reasoning_content.clone())
+        }
+    }
+    out
+}
+
+fn chat_body(request: ChatRequest, model: ModelName) -> str {
+    // Only Claude has to be told what to keep.
+    let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
+    let points: Vec<u64> = if is_claude { cache_points(request.messages) } else { [] }
+    let messages: Vec<ChatMessage> = []
+    for i in 0..request.messages.len() {
+        let is_system = is_claude && request.messages[i].role == "system"
+        messages.push(chat_message(request.messages[i], model, is_system || points.contains(i)))
+    }
+    let body = ChatBody { model: model.name.clone(), messages, tools: request.tools.clone(), max_tokens: request.max_tokens }
+    let effort = efforts_of(model).nearest(request.effort)
+    match model.provider {
+        .OpenRouter => {
+            if effort is .Some(chosen) {
+                body.reasoning = .Some(Reasoning { effort: chosen.clone() })
+            }
+            if request.host is .Some(host) {
+                body.provider = .Some(Routing { order: [host.clone()] })
+            }
+        }
+        .ZAI => {
+            body.stream_options = .Some(StreamOptions {})
+            if effort is .Some(chosen) {
+                if glm_takes_effort(model.name) == .Some(true) {
+                    // Between low and high there is nothing, nor between high and max.
+                    let wish = (request.effort ?? "").clone()
+                    body.reasoning_effort = .Some(if wish == "medium" { "high" } else if wish == "xhigh" { "max" } else { chosen.clone() })
+                } else {
+                    body.thinking = .Some(Switch { type: if chosen == "none" { "disabled" } else { "enabled" } })
+                }
+            }
+        }
+        _ => {
+            body.stream_options = .Some(StreamOptions {})
+            // A saved choice may name an effort for a model that does not say what it knows.
+            let known = Efforts { known: ["none", "low", "medium", "high"] }
+            body.reasoning_effort = known.nearest(request.effort)
+        }
+    }
+    std.json.encode(body)
+}
+
+/// A piece of OpenRouter's record of the thinking.
+@derive(std.Json, std.Eq)
+struct Detail {
+    type: str = "",
+    @std.Json(omit_empty)
+    id: Option<str> = .None,
+    @std.Json(omit_empty)
+    format: Option<str> = .None,
+    @std.Json(omit_empty)
+    index: Option<u64> = .None,
+    @std.Json(omit_empty)
+    text: Option<str> = .None,
+    @std.Json(omit_empty)
+    summary: Option<str> = .None,
+    @std.Json(omit_empty)
+    data: Option<str> = .None,
+    @std.Json(omit_empty)
+    signature: Option<str> = .None,
+}
+
+fn join_text(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a.is_none() && b.is_none() { .None } else { .Some("${a ?? ""}${b ?? ""}") }
+}
+
+/// Puts the pieces of one thought together again.
+fn add_detail(mut details: Vec<Detail>, next: Detail) {
+    if !details.is_empty() {
+        let last = details[details.len() - 1].clone()
+        if last.type == next.type && last.index == next.index && next.data.is_none() {
+            details[details.len() - 1] = Detail {
+                text: join_text(last.text, next.text),
+                summary: join_text(last.summary, next.summary),
+                signature: if next.signature.is_some() { next.signature.clone() } else { last.signature.clone() },
+                id: if last.id.is_some() { last.id.clone() } else { next.id.clone() },
+                format: if last.format.is_some() { last.format.clone() } else { next.format.clone() },
+                ..last
+            }
+            return
+        }
+    }
+    details.push(next.clone())
+}
+
+/// Reads the answer as it arrives.
+struct ChatReader { details: Vec<Detail> = [] }
+
+fn read_cost(usage: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    let cost = usage.opt_f64("cost")? ?? 0.0
+    // With a key of the user's own, OpenRouter takes a fee and the provider the rest.
+    if usage.opt_bool("is_byok")? ?? false {
+        if usage.opt_field("cost_details")? is .Some(details) {
+            cost += details.opt_f64("upstream_inference_cost")? ?? 0.0
+        }
+    }
+    cost
+}
+
+fn read_chat_usage(usage: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    let out = Usage {
+        prompt_tokens: usage.opt_u64("prompt_tokens")? ?? 0,
+        completion_tokens: usage.opt_u64("completion_tokens")? ?? 0,
+        total_tokens: usage.opt_u64("total_tokens")? ?? 0,
+        cost: read_cost(usage)?,
+    }
+    if usage.opt_field("prompt_tokens_details")? is .Some(details) {
+        out.cache_read = details.opt_u64("cached_tokens")? ?? 0
+        out.cache_write = details.opt_u64("cache_write_tokens")? ?? 0
+    }
+    out
+}
+
+fn read_call_delta(mut draft: Draft, delta: std.json.Cursor) fails { std.json.Bad } {
+    let index = delta.u64_or("index", 0)?
+    // Nobody makes so many calls at once.
+    if index > 1_000 {
+        return
+    }
+    for _ in draft.calls.len()..index + 1 {
+        draft.calls.push(PartialCall {})
+    }
+    if delta.opt_str("id")? is .Some(id) && !id.is_empty() {
+        draft.calls[index].id = id.clone()
+    }
+    if delta.opt_field("function")? is .Some(function) {
+        if function.opt_str("name")? is .Some(name) && !name.is_empty() {
+            draft.calls[index].name = name.clone()
+        }
+        draft.calls[index].arguments.push(function.opt_str("arguments")? ?? "")
+    }
+}
+
+/// Takes one event. False when no more is wanted.
+fn ChatReader.take(mut reader: ChatReader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    if data == "[DONE]" {
+        return false
+    }
+    let doc = std.json.Cursor.new(data)
+    if doc.opt_str("model")? is .Some(model) {
+        draft.model = .Some(model.clone())
+    }
+    if doc.opt_field("error")? is .Some(error) {
+        draft.failure = .Some(.BadStream(error.opt_str("message")? ?? "the provider reported an error"))
+        return false
+    }
+    if doc.opt_field("usage")? is .Some(usage) {
+        draft.usage = read_chat_usage(usage)?
+    }
+    let .Some(choices) = doc.opt_field("choices")? else { return true }
+    let rest = choices
+    let .Some(choice) = rest.next_elem()? else { return true }
+    if choice.opt_str("finish_reason")? is .Some(reason) {
+        draft.finish_reason = .Some(reason.clone())
+    }
+    let .Some(delta) = choice.opt_field("delta")? else { return true }
+    if delta.opt_field("reasoning_details")? is .Some(list) {
+        let pieces = list
+        loop {
+            let .Some(piece) = pieces.next_elem()? else { break }
+            add_detail(mut reader.details, piece.decode<Detail>()?)
+        }
+    }
+    let thought = delta.opt_str("reasoning")? ?? delta.opt_str("reasoning_content")? ?? ""
+    if !draft.think(thought, on_event) || !draft.say(delta.opt_str("content")? ?? "", on_event) {
+        return false
+    }
+    if delta.opt_field("tool_calls")? is .Some(list) {
+        let calls = list
+        loop {
+            let .Some(call) = calls.next_elem()? else { break }
+            read_call_delta(mut draft, call)?
+        }
+    }
+    true
+}
+
+/// Keeps what this provider wants back.
+fn ChatReader.finish(reader: ChatReader, mut draft: Draft, model: ModelName) {
+    match model.provider {
+        .OpenRouter => draft.items = reader.details.map { detail => std.json.encode(detail) },
+        .ZAI => if !draft.reasoning.is_empty() {
+            draft.items = [std.json.encode(PlainThinking { reasoning_content: draft.reasoning.clone() })]
+        },
+        // Local models make nothing of it.
+        _ => (),
+    }
+}

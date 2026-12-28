@@ -74,30 +74,24 @@ pub service Frontend {
 /// Whoever answers.
 pub service Model {
     /// One model step. When it is `shown`, text goes to the front end while it arrives.
-    fn step(
-        provider: gambit.providers.ProviderConfig,
-        request: gambit.providers.ChatRequest,
-        shown: bool,
-    ) -> gambit.providers.Turn fails { gambit.providers.ChatError };
-    /// Tokens the model takes in, or 0 when that cannot be found out.
-    fn window(provider: gambit.providers.ProviderConfig) -> u64;
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError };
+    /// Tokens the model `id` takes in, or 0 when that cannot be found out.
+    fn window(id: str) -> u64;
 }
 
-/// The configured provider, over the network.
-pub layer Model.Live: Model needs {
+/// The model's provider, over the network.
+pub layer Model.Live(keys: view gambit.accounts.Keys): Model needs {
     Frontend,
+    std.sys.Fs,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
 } {
-    fn step(
-        provider: gambit.providers.ProviderConfig,
-        request: gambit.providers.ChatRequest,
-        shown: bool,
-    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
-        gambit.providers.stream_chat(provider, request.clone(), { event =>
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let access = keys.access(gambit.providers.model_name(request.model).provider)?
+        let turn = gambit.providers.stream_chat(access, request, { event =>
             if shown {
                 match event {
                     .Text(text) => Frontend.show(Event.Text { text: text.clone() }),
@@ -105,32 +99,29 @@ pub layer Model.Live: Model needs {
                 }
             }
             !Frontend.stopped()
-        })?
+        }, { => Frontend.stopped() })?
+        turn.usage.cost = keys.cost(request.model, turn.usage)
+        turn
     }
 
-    fn window(provider: gambit.providers.ProviderConfig) -> u64 {
-        for model in gambit.providers.list_models(provider.base_url, provider.api_key) ?? [] {
-            if model.id == provider.model {
-                return model.context_length
-            }
-        }
-        0
-    }
+    fn window(id: str) -> u64 { keys.window(id) }
 }
 
 /// Configuration for one agent run.
 @derive(std.Eq, std.Show)
 pub struct AgentConfig {
     pub workspace: gambit.tools.Workspace,
+    /// With its provider; see `gambit.providers.model_name`.
     pub model: str,
-    pub api_key: str,
-    pub base_url: str = "https://openrouter.ai/api/v1",
+    /// The only host OpenRouter may use for it.
+    pub model_host: Option<str> = .None,
+    pub keys: gambit.accounts.Keys = gambit.accounts.Keys {},
     pub max_steps: u64 = DEFAULT_MAX_STEPS,
     pub system_prompt: str = "",
     /// Whether the front end shows thinking traces. When it does, a step with
     /// reasoning is never folded into a tool preamble.
     pub show_reasoning: bool = false,
-    /// OpenRouter reasoning effort for this run (from `model-selection.json`).
+    /// How hard the model should think (from `model-selection.json`).
     pub reasoning_effort: Option<str> = .None,
     /// Ids of the only tools to offer, or `.None` for all.
     pub tools: Option<Vec<str>> = .None,
@@ -395,7 +386,6 @@ pub fn run_prompt(
     if cfg.active is .Some(active) {
         limits.add(active)
     }
-    let provider = provider_of(cfg, cfg.model)
     let room = Room { window: cfg.window, overhead: overhead_of(cfg, tools) }
     while !Frontend.stopped() {
         if steps - first_step >= cfg.max_steps {
@@ -420,14 +410,15 @@ pub fn run_prompt(
         let request = gambit.providers.ChatRequest {
             model: cfg.model.clone(),
             messages: sent,
-            stream: true,
             tools: tools.clone(),
-            reasoning: gambit.providers.reasoning_for(cfg.reasoning_effort),
+            effort: cfg.reasoning_effort.clone(),
+            host: cfg.model_host.clone(),
+            conversation: if cfg.me.is_empty() { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
         }
-        let turn = match try Model.step(provider, request, true) {
+        let turn = match try Model.step(request, true) {
             .Ok(turn) => turn,
             .Err(failure) => {
-                error = .Some(format_chat_error(failure))
+                error = .Some(failure.text())
                 break
             }
         }
@@ -441,7 +432,7 @@ pub fn run_prompt(
             Frontend.show(Event.Said { text: said.clone() })
         }
         if !said.is_empty() || !calls.is_empty() {
-            messages.push(gambit.providers.assistant_message(turn.message.content.clone(), calls.clone()))
+            messages.push(if Frontend.stopped() { gambit.providers.assistant_message(turn.message.content.clone(), []) } else { turn.message.clone() })
         }
         if calls.is_empty() {
             if !said.is_empty() {
@@ -518,12 +509,3 @@ pub fn request_overhead(cfg: AgentConfig) -> u64 needs { std.sys.Fs } {
 }
 
 fn overhead_of(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>) -> u64 { (cfg.system_prompt.len() + std.json.encode(tools).len()) / 4 }
-
-pub fn format_chat_error(error: gambit.providers.ChatError) -> str {
-    match error {
-        .Http(detail) => "request failed: ${detail}",
-        .Status { status, detail } => "provider answered ${status}: ${detail}",
-        .BadStream(detail) => "bad stream: ${detail}",
-        .InvalidHeader(detail) => "invalid header: ${detail}",
-    }
-}

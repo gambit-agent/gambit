@@ -1,0 +1,390 @@
+/// Signing in to ChatGPT with a code on a web page, and renewing such logins.
+namespace gambit.accounts
+
+const ISSUER: str = "https://auth.openai.com"
+/// The name under which OpenAI knows programs that sign in this way.
+const CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+/// A login is renewed this long before it runs out.
+const MARGIN_MS: u64 = 60_000
+const CODE_LIFE_MS: u64 = 900_000
+
+/// What the user has to do to sign in.
+@derive(std.Eq, std.Show)
+pub struct SignIn {
+    /// Where to type `code`.
+    pub page: str,
+    pub code: str,
+    /// How long to wait between two questions whether it is done.
+    pub pause_ms: u64 = 5_000,
+    id: str,
+    /// Milliseconds since 1970.
+    ends_at: u64,
+    issuer: str,
+}
+
+@derive(std.Json)
+struct DeviceAnswer {
+    device_auth_id: str = "",
+    user_code: str = "",
+    interval: Option<std.json.Value> = .None,
+    expires_in: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+struct ApprovedAnswer {
+    authorization_code: str = "",
+    code_verifier: str = "",
+}
+
+@derive(std.Json)
+struct TokenAnswer {
+    id_token: Option<str> = .None,
+    access_token: Option<str> = .None,
+    refresh_token: Option<str> = .None,
+    expires_in: Option<u64> = .None,
+}
+
+fn refused(detail: str) -> gambit.providers.ChatError { .Refused(detail.clone()) }
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// A number that may be written as text.
+fn number_in(value: Option<std.json.Value>) -> Option<u64> {
+    let .Some(given) = value else { return .None }
+    if given.as_u64() is .Some(number) {
+        return .Some(number)
+    }
+    let text = given.as_str() ?? return .None
+    try { .Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Sends something and answers with the status and the body.
+fn post(issuer: str, path: str, move body: http.ClientBody) -> (u16, str) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { gambit.providers.ChatError } {
+    let request = http.ClientRequest.post("${issuer}${path}")
+    request.headers.set("User-Agent", "gambit") catch { _ => fail refused("the request could not be made") }
+    if body is .Text { .. } {
+        request.headers.set("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail refused("the request could not be made") }
+    }
+    request.body = body
+    let is_test = issuer.starts_with("http://127.0.0.1")
+    let stream = http.HttpStream.open(request, http.StreamConfig { allow_http: is_test, allow_private_ips: is_test }) catch {
+        error => fail gambit.providers.ChatError.Http { detail: error.describe() }
+    }
+    let status = stream.status()
+    let text = try stream.read_all_text()
+    http.HttpStream.close(move stream)
+    match text {
+        .Ok(answer) => (status, answer.clone()),
+        .Err(error) => fail gambit.providers.ChatError.Http { detail: error.describe() },
+    }
+}
+
+/// Fields as a web form sends them.
+fn form_body(fields: Vec<(str, str)>) -> http.ClientBody {
+    let out = ""
+    for (name, value) in fields {
+        if !out.is_empty() {
+            out.push("&")
+        }
+        std.enc.push_percent(mut out, name, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Form)
+    }
+    .Text { data: out }
+}
+
+/// Asks for a code that the user types on a page of OpenAI.
+pub fn begin_sign_in() -> SignIn needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { gambit.providers.ChatError } { begin_at(ISSUER)? }
+
+fn begin_at(issuer: str) -> SignIn needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { gambit.providers.ChatError } {
+    let (status, text) = post(issuer, "/api/accounts/deviceauth/usercode", .Json { data: "{\"client_id\":\"${CLIENT_ID}\"}" })?
+    if status != 200 {
+        fail refused("ChatGPT did not start the sign-in (${status}).")
+    }
+    let answer = std.json.decode<DeviceAnswer>(text) ?? DeviceAnswer {}
+    if answer.device_auth_id.is_empty() || answer.user_code.is_empty() {
+        fail refused("ChatGPT gave no code to sign in with.")
+    }
+    let life = (number_in(answer.expires_in) ?? 0) * 1_000
+    SignIn {
+        page: "${issuer}/codex/device",
+        code: answer.user_code.clone(),
+        // A little slower than asked for, which it otherwise takes amiss.
+        pause_ms: std.num.max(number_in(answer.interval) ?? 5, 1) * 1_000 + 3_000,
+        id: answer.device_auth_id.clone(),
+        ends_at: wall_ms() + (if life == 0 { CODE_LIFE_MS } else { life }),
+        issuer: issuer.clone(),
+    }
+}
+
+/// Asks whether the user has typed the code. `.None` while they have not.
+pub fn SignIn.poll(sign_in: SignIn) -> Option<Credential> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { gambit.providers.ChatError } {
+    if wall_ms() >= sign_in.ends_at {
+        fail refused("The code has run out. Use /connect chatgpt to try again.")
+    }
+    let question = std.json.object()
+    question.push("device_auth_id", .Str(sign_in.id.clone()))
+    question.push("user_code", .Str(sign_in.code.clone()))
+    let (status, text) = post(sign_in.issuer, "/api/accounts/deviceauth/token", .Json { data: question.finish().encode() })?
+    if status == 403 || status == 404 {
+        return .None
+    }
+    if status != 200 {
+        fail refused("ChatGPT refused the sign-in (${status}).")
+    }
+    let approved = std.json.decode<ApprovedAnswer>(text) ?? ApprovedAnswer {}
+    if approved.authorization_code.is_empty() || approved.code_verifier.is_empty() {
+        fail refused("ChatGPT left something out of its answer to the sign-in.")
+    }
+    let (code, answer) = post(sign_in.issuer, "/oauth/token", form_body([
+        ("grant_type", "authorization_code"),
+        ("code", approved.authorization_code.clone()),
+        ("redirect_uri", "${sign_in.issuer}/deviceauth/callback"),
+        ("client_id", CLIENT_ID.clone()),
+        ("code_verifier", approved.code_verifier.clone()),
+    ]))?
+    .Some(login_from(code, answer, "")?)
+}
+
+/// The login in an answer of OpenAI. `old` is the token that was used up for it, which stays good
+/// when no new one is given. What went wrong is told without the answer: it may hold tokens.
+fn login_from(status: u16, text: str, old: str) -> Credential needs { std.sys.Clock } fails { gambit.providers.ChatError } {
+    if status != 200 {
+        fail refused("The ChatGPT login could not be renewed (${status}). Sign in again with /connect chatgpt.")
+    }
+    let answer = std.json.decode<TokenAnswer>(text) ?? TokenAnswer {}
+    let access = (answer.access_token ?? "").clone()
+    let renewal = (answer.refresh_token ?? old).clone()
+    let account = account_in(answer.id_token ?? "") ?? account_in(access) ?? ""
+    if access.is_empty() || renewal.is_empty() || account.is_empty() {
+        fail refused("ChatGPT left something out of its answer to the sign-in.")
+    }
+    Credential {
+        accessToken: .Some(access),
+        refreshToken: .Some(renewal),
+        expiresAt: .Some(wall_ms() + (answer.expires_in ?? 3_600) * 1_000),
+        accountId: .Some(account),
+    }
+}
+
+/// What a token says about itself. Who made it is for OpenAI to check.
+fn claims_in(token: str) -> Option<std.json.Value> {
+    let parts: Vec<str> = token.split(".").map { part => part.clone() }
+    if parts.len() != 3 {
+        return .None
+    }
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad)? } catch { std.Malformed { .. } => return .None }
+    try { .Some(std.json.Value.parse(std.text.from_utf8_lossy(bytes))?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The ChatGPT account a token is for.
+fn account_in(token: str) -> Option<str> {
+    let .Some(claims) = claims_in(token) else { return .None }
+    if text_at(claims, "chatgpt_account_id") is .Some(id) {
+        return .Some(id)
+    }
+    if claims.get_view("https://api.openai.com/auth") is .Some(about) && text_at(about, "chatgpt_account_id") is .Some(id) {
+        return .Some(id)
+    }
+    if claims.get_view("organizations") is .Some(list) && list.at_view(0) is .Some(first) {
+        return text_at(first, "id")
+    }
+    .None
+}
+
+fn text_at(value: std.json.Value, name: str) -> Option<str> { if value.get_view(name) is .Some(found) { filled(found.as_str()) } else { .None } }
+
+/// Whether a login still holds, by its own word or by what was noted with it.
+fn is_good(credential: Credential, now_ms: u64) -> bool {
+    let token = (credential.accessToken ?? "").clone()
+    if token.is_empty() || (credential.expiresAt ?? now_ms + 2 * MARGIN_MS) <= now_ms + MARGIN_MS {
+        return false
+    }
+    if claims_in(token) is .Some(claims) && claims.get_view("exp") is .Some(end) && end.as_u64() is .Some(seconds) {
+        return seconds * 1_000 > now_ms + MARGIN_MS
+    }
+    true
+}
+
+fn login_access(credential: Credential) -> gambit.providers.Access {
+    let access = access_with(.ChatGPT, Credential { apiKey: .None, ..credential.clone() })
+    if access.account.is_empty() {
+        access.account = account_in(access.key) ?? ""
+    }
+    access
+}
+
+/// A new login for one that has run out.
+fn renew(issuer: str, token: str) -> Credential needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { gambit.providers.ChatError } {
+    if token.is_empty() {
+        fail refused("The ChatGPT login has run out. Sign in again with /connect chatgpt.")
+    }
+    let (status, text) = post(issuer, "/oauth/token", form_body([
+        ("grant_type", "refresh_token"), ("refresh_token", token.clone()), ("client_id", CLIENT_ID.clone()),
+    ]))?
+    login_from(status, text, token)?
+}
+
+/// Takes the lock for logins. Two renewals at once could spoil each other: each uses up a token.
+/// Without the lock, as on a disk that is read-only, it goes on all the same.
+fn Keys.lock_logins(keys: Keys) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(keys.data_dir)?
+        .Some(std.sys.Fs.lock_path_within(gambit.paths.join(keys.data_dir, "login.lock"), std.time.Duration { ns: 60_000_000_000 })?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn unlock(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match lock {
+        .Some(held) => std.sys.Fs.Lock.release(move held),
+        .None => (),
+    }
+}
+
+fn Keys.chatgpt_access(keys: Keys) -> gambit.providers.Access needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { gambit.providers.ChatError } {
+    let .Some(known) = keys.credential(.ChatGPT) else { fail refused("ChatGPT is not connected. Use /connect chatgpt.") }
+    if is_good(known, wall_ms()) {
+        return login_access(known)
+    }
+    let lock = keys.lock_logins()
+    // Someone else may have renewed it meanwhile.
+    let latest = keys.credential(.ChatGPT) ?? known
+    let result: Result<Credential, gambit.providers.ChatError> = if is_good(latest, wall_ms()) { .Ok(latest.clone()) } else { try renew(ISSUER, (latest.refreshToken ?? "").clone()) }
+    if result is .Ok(fresh) && fresh != latest {
+        let _ = keys.keep(.ChatGPT, .Some(fresh.clone()))
+    }
+    unlock(move lock)
+    login_access(result?)
+}
+
+/// The login of the `codex` program, which keeps it in a file of its own.
+@derive(std.Json)
+struct CodexTokens {
+    access_token: Option<str> = .None,
+    refresh_token: Option<str> = .None,
+    account_id: Option<str> = .None,
+}
+
+/// The whole file, and the login in it.
+fn read_codex(path: str) -> (std.json.Value, Credential) needs { std.sys.Fs } fails { gambit.providers.ChatError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail refused("No login of codex was found at ${path}. Run codex login first.") }
+    let file = std.json.Value.parse(text) catch { _ => fail refused("The login of codex at ${path} cannot be read. Run codex login again.") }
+    let tokens = if file.get_view("tokens") is .Some(found) { std.json.decode<CodexTokens>(found.encode()) ?? CodexTokens {} } else { CodexTokens {} }
+    (file, Credential { accessToken: tokens.access_token.clone(), refreshToken: tokens.refresh_token.clone(), accountId: tokens.account_id.clone() })
+}
+
+/// `object` with some of its entries set to new texts.
+fn with_texts(object: std.json.Value, entries: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !entries.any({ entry => entry.0 == keys.get(i) }) {
+                out.push(keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    for (name, value) in entries {
+        out.push(name, .Str(value.clone()))
+    }
+    out.finish()
+}
+
+fn save_codex(path: str, file: std.json.Value, login: Credential) needs { std.sys.Fs, std.sys.Clock } {
+    let old = file.get("tokens") ?? std.json.object().finish()
+    let tokens = with_texts(old, [
+        ("access_token", (login.accessToken ?? "").clone()), ("refresh_token", (login.refreshToken ?? "").clone()), ("account_id", (login.accountId ?? "").clone()),
+    ])
+    let out = std.json.object()
+    out.push("tokens", tokens)
+    if with_texts(file, [("last_refresh", std.time.format_rfc3339(std.sys.Clock.wall()))]) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "tokens" {
+                out.push(keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    // Codex signs in again when this is lost.
+    let text = std.json.format_pretty(out.finish().encode()) ?? return
+    std.sys.Fs.write_atomic(path, "${text}\n") ?? ()
+}
+
+fn Keys.codex_access(keys: Keys) -> gambit.providers.Access needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { gambit.providers.ChatError } {
+    let given = keys.variable("OPENAI_CODEX_ACCESS_TOKEN")
+    if given.is_none() {
+        given = keys.variable("CODEX_ACCESS_TOKEN")
+    }
+    if given is .Some(token) {
+        return login_access(Credential { accessToken: .Some(token) })
+    }
+    let path = keys.variable("CODEX_AUTH_FILE") ?? gambit.paths.join(gambit.paths.join(keys.home, ".codex"), "auth.json")
+    let (_, known) = read_codex(path)?
+    if is_good(known, wall_ms()) {
+        return login_access(known)
+    }
+    let lock = keys.lock_logins()
+    let result = try renew_codex(path)
+    unlock(move lock)
+    login_access(result?)
+}
+
+fn renew_codex(path: str) -> Credential needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { gambit.providers.ChatError } {
+    let (file, latest) = read_codex(path)?
+    // Someone else may have renewed it meanwhile.
+    if is_good(latest, wall_ms()) {
+        return latest
+    }
+    let fresh = renew(ISSUER, (latest.refreshToken ?? "").clone()) catch { _ => fail refused("The login of codex has run out. Run codex login again.") }
+    save_codex(path, file, fresh)
+    fresh
+}

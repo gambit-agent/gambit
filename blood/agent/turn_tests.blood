@@ -3,15 +3,14 @@ namespace gambit.agent
 /// Reads `a.txt` and tries to run a command, then answers with what it was told.
 layer Model.Script: Model {
     fn step(
-        provider: gambit.providers.ProviderConfig,
         request: gambit.providers.ChatRequest,
         shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let last = request.messages[request.messages.len() - 1]
-        if provider.model == "broken" {
-            fail gambit.providers.ChatError.Status { status: 500, detail: "down" }
+        if request.model == "broken" {
+            fail gambit.providers.ChatError.Status { status: 500, detail: "down", wait_ms: .None }
         }
-        let message = if last.role == "user" || provider.model == "endless" {
+        let message = if last.role == "user" || request.model == "endless" {
             gambit.providers.assistant_message(.Some("Checking the file"), [
                 gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } },
                 gambit.providers.ToolCall { id: "2", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"ls\"}" } },
@@ -21,7 +20,7 @@ layer Model.Script: Model {
         }
         gambit.providers.Turn { message, usage: gambit.providers.Usage { total_tokens: 10, cost: 0.5 }, finish_reason: .None, model: .None, reasoning: "" }
     }
-    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
+    fn window(id: str) -> u64 { 0 }
 }
 
 /// Prints what it is shown and allows everything but commands.
@@ -49,7 +48,6 @@ priv fn bump(count: std.sync.Atomic<u64>) -> u64 { count.fetch_add(1, .Relaxed) 
 /// often it wrote a note.
 layer Model.Small(notes: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<u64>): Model {
     fn step(
-        provider: gambit.providers.ProviderConfig,
         request: gambit.providers.ChatRequest,
         shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
@@ -60,7 +58,7 @@ layer Model.Small(notes: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<
         }
         let size = gambit.compaction.count_tokens(request.messages)
         if size > 40_000 {
-            fail gambit.providers.ChatError.Status { status: 400, detail: "too long: ${size}" }
+            fail gambit.providers.ChatError.Status { status: 400, detail: "too long: ${size}", wait_ms: .None }
         }
         let step = bump(steps)
         let calls: Vec<gambit.providers.ToolCall> = []
@@ -70,7 +68,7 @@ layer Model.Small(notes: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<
         let text = if calls.is_empty() { std.json.encode(request.messages.slice(1, 3)) } else { "reading" }
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage, finish_reason: .None, model: .None, reasoning: "" }
     }
-    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 40_000 }
+    fn window(id: str) -> u64 { 40_000 }
 }
 
 /// Prints compactions only.
@@ -89,7 +87,6 @@ layer Frontend.Room: Frontend needs { std.sys.Stdio } {
 /// Activates a skill, then runs two commands.
 layer Model.Skilled: Model {
     fn step(
-        provider: gambit.providers.ProviderConfig,
         request: gambit.providers.ChatRequest,
         shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
@@ -106,7 +103,7 @@ layer Model.Skilled: Model {
         }
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
-    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
+    fn window(id: str) -> u64 { 0 }
 }
 
 /// Refuses every call and prints the limits it was asked with.
@@ -137,7 +134,7 @@ layer Frontend.Impatient: Frontend {
 }
 
 priv fn config(model: str) -> AgentConfig {
-    AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: model.clone(), api_key: "k", max_steps: 3 }
+    AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: model.clone(), max_steps: 3 }
 }
 
 test "a turn runs tools until the model answers" {
@@ -179,7 +176,7 @@ test "a skill limits the rest of the turn until one without a limit is used" {
         gambit.files.save("/w/.agents/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: d\nallowed-tools: Read\n---\nx")?
         gambit.files.save("/w/.agents/skills/free/SKILL.md", "---\nname: free\ndescription: d\n---\nx")?
         let cfg = AgentConfig {
-            workspace: gambit.tools.Workspace { root: "/w", shelves: gambit.skills.shelves("/w", "/data", .None) }, model: "m", api_key: "k", max_steps: 9,
+            workspace: gambit.tools.Workspace { root: "/w", shelves: gambit.skills.shelves("/w", "/data", .None) }, model: "m", max_steps: 9,
         }
         assert run_prompt(cfg, .None, [], "go").error.is_none()
         let started = AgentConfig { active: .Some(gambit.tools.Active { source: "own", allowed: ["Read"] }), ..cfg }
@@ -216,7 +213,6 @@ test "a long turn stays inside the model's window and keeps its task" {
 /// Asks a question, then stops.
 layer Model.Curious(steps: view std.sync.Atomic<u64>): Model {
     fn step(
-        provider: gambit.providers.ProviderConfig,
         request: gambit.providers.ChatRequest,
         shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
@@ -229,7 +225,7 @@ layer Model.Curious(steps: view std.sync.Atomic<u64>): Model {
         let text = "${offered}: ${last.content ?? ""}"
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
-    fn window(provider: gambit.providers.ProviderConfig) -> u64 { 0 }
+    fn window(id: str) -> u64 { 0 }
 }
 
 test "questions go to the front end, when someone is there" {
@@ -265,7 +261,7 @@ test "hooks change calls, add notes and keep the model at work" {
 """)?
         let hooks = gambit.hooks.load(root, root, gambit.paths.bash_program(), false)
         assert hooks.problems.is_empty() && hooks.list.len() == 4
-        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", api_key: "k", max_steps: 9, hooks }
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", max_steps: 9, hooks }
         provide { std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
             let outcome = run_prompt(cfg, .None, [], "look")
             assert outcome.error.is_none()

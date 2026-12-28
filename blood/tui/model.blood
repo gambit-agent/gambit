@@ -58,10 +58,9 @@ pub enum Job {
     ListMemories,
     Forget { name: str },
     /// Use a model from now on, and remember it.
-    SetModel { id: str, effort: Option<str> },
+    SetModel { id: str, effort: Option<str>, host: Option<str> },
     SetTheme { id: str },
     SetSidebar { on: bool },
-    ListModels,
     ListSessions,
     OpenSession { id: str },
     NewSession,
@@ -79,6 +78,18 @@ pub enum Chore {
     Copy { text: str },
     /// Read what an agent said and did in an earlier run of Gambit.
     ReadAgent { session: str, id: str },
+    /// Ask the connected providers for their models. With `codex` also with the login of that program.
+    ListModels { codex: bool },
+    /// Ask OpenRouter which hosts have one of its models.
+    ListHosts { model: str },
+    ListProviders,
+    /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
+    Connect { provider: str, typed: str, trusting: bool },
+    /// Sign in on a web page.
+    SignIn { provider: str },
+    /// The user does not want to sign in any more.
+    StopSignIn,
+    Disconnect { provider: str },
 }
 
 /// The user's answer to what was asked.
@@ -135,9 +146,19 @@ pub enum Msg {
     Click { hit: Hit },
     /// Something the user should know, but that stops nothing.
     Warn { text: str },
-    /// What the provider offers.
-    Models { models: Vec<gambit.providers.ModelInfo> },
+    /// What a provider offers, in place of what was known before.
+    Models { provider: gambit.providers.Provider, models: Vec<gambit.providers.ModelInfo> },
     NoModels { reason: str },
+    /// All providers have been asked.
+    ModelsDone,
+    /// Hosts for a model of OpenRouter, or nothing when they could not be had.
+    Hosts { model: str, hosts: Option<Vec<gambit.providers.Host>> },
+    Providers { rows: Vec<ProviderRow> },
+    Connected { name: str },
+    Disconnected { name: str },
+    ConnectFailed { reason: str },
+    /// Where to sign in, and with what code.
+    SignInCode { page: str, code: str },
     Sessions { items: Vec<Choice> },
     /// Another conversation is open now.
     Opened { id: str, blocks: Vec<Block>, tokens: u64 },
@@ -164,16 +185,24 @@ pub enum Msg {
 @derive(std.Eq, std.Show, Copy)
 pub enum PickerKind {
     Model,
-    /// How hard the chosen model should think.
-    Effort,
+    /// How hard the chosen model should think, and where it runs.
+    Options,
     Session,
     Theme,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Loading {
+    Running,
+    Done,
+    Failed,
 }
 
 /// What a session starts with.
 pub struct Setup {
     pub model: str,
     pub effort: Option<str> = .None,
+    pub host: Option<str> = .None,
     pub mode: gambit.permissions.Mode = .AutoAccept,
     pub theme: u64 = 0,
     pub show_thinking: bool = false,
@@ -190,6 +219,8 @@ pub struct AppState {
     pub input: tui.TextInputState,
     pub model: str,
     pub effort: Option<str>,
+    /// The only host OpenRouter may use for the model.
+    pub host: Option<str>,
     pub mode: gambit.permissions.Mode,
     pub theme: u64,
     pub show_thinking: bool,
@@ -299,8 +330,14 @@ pub struct AppState {
     pub picker_query: tui.TextInputState,
     pub picker_items: Vec<Choice> = [],
     pub picker_index: u64 = 0,
-    /// Model waiting for its effort.
+    /// Model waiting for its options, and the hosts it can run on.
     pub pending_model: str = "",
+    pub hosts: Vec<gambit.providers.Host> = [],
+    pub hosts_state: Loading = .Done,
+    /// The chosen host, counted from 1. 0 leaves it to OpenRouter.
+    pub host_index: u64 = 0,
+    pub connect: Option<Connect> = .None,
+    pub connect_input: tui.TextInputState,
     /// Theme to go back to when the picker is closed without choosing.
     pub theme_before: u64 = 0,
 
@@ -319,8 +356,10 @@ pub fn new_state(move setup: Setup) -> AppState {
         input: tui.TextInputState.multiline(),
         picker_query: tui.TextInputState.single_line(),
         form_input: tui.TextInputState.multiline(),
+        connect_input: tui.TextInputState.single_line(),
         model: setup.model.clone(),
         effort: setup.effort.clone(),
+        host: setup.host.clone(),
         mode: setup.mode,
         theme: setup.theme,
         show_thinking: setup.show_thinking,
@@ -446,16 +485,37 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         }
         .Click(hit) => apply_click(mut s, hit),
         .Warn(text) => notice(mut s, "Warning: ${text}"),
-        .Models(models) => {
-            s.models = models.clone()
+        .Models { provider, models } => {
+            s.models.retain { known => gambit.providers.model_name(known.id).provider != provider }
+            s.models.append_move(models.clone())
             if s.picker == .Some(PickerKind.Model) {
                 s.picker_loading = false
+                s.picker_error = ""
                 s.picker_items = model_choices(s)
+            }
+        }
+        .ModelsDone => {
+            if s.picker == .Some(PickerKind.Model) {
+                s.picker_loading = false
+            }
+        }
+        .Hosts { model, hosts } => take_hosts(mut s, model, hosts),
+        .Providers(rows) => take_providers(mut s, rows),
+        .Connected(name) => {
+            s.connect = .None
+            notice(mut s, "Connected to ${name}.")
+            s.chores.push(.ListModels(false))
+        }
+        .Disconnected(name) => notice(mut s, "Disconnected ${name}."),
+        .ConnectFailed(reason) => connect_failed(mut s, reason),
+        .SignInCode { page, code } => {
+            if s.connect.clone() is .Some(connect) && connect.page == ConnectPage.SignIn {
+                s.connect = .Some(Connect { address: page.clone(), code: code.clone(), ..connect })
             }
         }
         .NoModels(reason) => {
             // Only of interest to someone who is choosing one.
-            if s.picker == .Some(PickerKind.Model) {
+            if s.picker == .Some(PickerKind.Model) && s.models.is_empty() {
                 s.picker_loading = false
                 s.picker_error = "Failed to load models: ${reason}"
             }

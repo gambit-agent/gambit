@@ -22,7 +22,8 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
-| `gambit.providers` | OpenRouter client | `http`, `std.Json` |
+| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages | `http`, `schedule`, `std.Json` |
+| `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.skills` | Installed skills and their instructions | |
@@ -79,9 +80,10 @@ Done means it works and is tested. Partly says what is missing.
 
 ### Providers
 
-- [x] OpenRouter with a saved key
-- [ ] Retry after network errors (`schedule`)
-- [ ] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.ai, `/connect`
+- [x] OpenRouter, with the choice of a host for a model
+- [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, `/connect`; `codex/` models with the login of the `codex` program
+- [x] New attempts after network errors and when a provider is busy (`schedule`)
+- [x] What a model thought goes back to it with the next request. Partly: only until Gambit is closed
 
 ### Terminal UI
 
@@ -102,7 +104,7 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
-- [ ] Commands: `/connect /context /cost /diff /mcp /goal /swarm /workflow /fork /tree /redo`
+- [ ] Commands: `/context /cost /diff /mcp /goal /swarm /workflow /fork /tree /redo`
 
 ### Around it
 
@@ -113,12 +115,12 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`. Partly: a slash command file named `review` cannot replace it yet, because those are missing
 - [ ] ACP server (`jsonrpc`), trajectory export
-- [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow has not run yet, there is no release, and the subcommands `install`, `acp` and others are missing
+- [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet, and the subcommands `install`, `acp` and others are missing
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order
 
-1. Providers, MCP, web tools.
+1. MCP, web tools.
 2. Goals, the rest of the UI.
 3. ACP, trajectories, installers, cutover.
 

@@ -1,0 +1,348 @@
+/// OpenAI's responses, for OpenAI itself and for ChatGPT subscriptions.
+///
+/// Nothing is stored there. What the model thought comes back encrypted, and goes with the next
+/// request.
+namespace gambit.providers
+
+@derive(std.Json)
+struct ResponsesBody {
+    model: str,
+    instructions: str,
+    /// Messages, calls and their results.
+    input: Vec<std.json.Value>,
+    store: bool = false,
+    stream: bool = true,
+    tool_choice: str = "auto",
+    parallel_tool_calls: bool = true,
+    @std.Json(omit_empty)
+    tools: Vec<ResponsesTool> = [],
+    @std.Json(omit_empty)
+    include: Vec<str> = [],
+    @std.Json(omit_empty)
+    reasoning: Option<Thinking> = .None,
+    @std.Json(omit_empty)
+    text: Option<Verbosity> = .None,
+    @std.Json(omit_empty)
+    max_output_tokens: Option<u64> = .None,
+    @std.Json(omit_empty)
+    prompt_cache_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct Thinking {
+    effort: str,
+    summary: str = "auto",
+}
+
+@derive(std.Json)
+struct Verbosity { verbosity: str }
+
+@derive(std.Json)
+struct ResponsesTool {
+    type: str = "function",
+    name: str,
+    description: str,
+    @std.Json(raw: true)
+    parameters: str,
+    strict: bool = false,
+}
+
+@derive(std.Json)
+struct Said {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+struct Called {
+    type: str = "function_call",
+    call_id: str,
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+struct CallResult {
+    type: str = "function_call_output",
+    call_id: str,
+    output: str,
+}
+
+fn value_of<T: std.Json>(item: T) -> std.json.Value { std.json.Value.parse(std.json.encode(item)) ?? std.json.Value.Null }
+
+/// The items of a list that a provider wants back.
+fn original_items(message: Message, model: ModelName) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(original) = message.original else { return out }
+    if !fits(original, model) {
+        return out
+    }
+    let list = std.json.Value.parse(original.items) ?? return out
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    out
+}
+
+fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<std.json.Value>) {
+    let instructions: Vec<str> = []
+    let input: Vec<std.json.Value> = []
+    for message in messages {
+        let text = message.content ?? ""
+        match message.role {
+            "system" => instructions.push(text.clone()),
+            "tool" => input.push(value_of(CallResult { call_id: (message.tool_call_id ?? "").clone(), output: text.clone() })),
+            "assistant" => {
+                let items = original_items(message, model)
+                if !items.is_empty() {
+                    input.append_move(items)
+                    continue
+                }
+                if !text.is_empty() {
+                    input.push(value_of(Said { role: "assistant", content: text.clone() }))
+                }
+                for call in message.tool_calls {
+                    input.push(value_of(Called { call_id: call.id.clone(), name: call.function.name.clone(), arguments: call.function.arguments.clone() }))
+                }
+            }
+            _ => input.push(value_of(Said { role: "user", content: text.clone() })),
+        }
+    }
+    (std.text.join(instructions, "\n\n"), input)
+}
+
+fn responses_body(request: ChatRequest, model: ModelName) -> str {
+    let (instructions, input) = responses_input(request.messages, model)
+    let is_plan = model.provider != Provider.OpenAI
+    let efforts = efforts_of(model)
+    let body = ResponsesBody {
+        model: model.name.clone(),
+        instructions: if instructions.is_empty() { "You are a helpful assistant." } else { instructions },
+        input,
+        tools: request.tools.map { tool => ResponsesTool { name: tool.function.name.clone(), description: tool.function.description.clone(), parameters: tool.function.parameters.clone() } },
+    }
+    // Models that do not think refuse to send their thoughts.
+    if is_plan || !efforts.known.is_empty() {
+        body.include = ["reasoning.encrypted_content"]
+        body.reasoning = .Some(Thinking { effort: efforts.nearest(request.effort) ?? efforts.usual })
+    }
+    if is_plan {
+        body.text = .Some(Verbosity { verbosity: "low" })
+    } else {
+        // Subscriptions do not let one say how long an answer may be.
+        body.max_output_tokens = request.max_tokens
+    }
+    if !request.conversation.is_empty() {
+        body.prompt_cache_key = .Some(request.conversation.clone())
+    }
+    std.json.encode(body)
+}
+
+/// A call that is being written, by the names it goes by.
+struct OpenCall {
+    item: str,
+    call: str,
+    at: u64,
+}
+
+struct ResponsesReader {
+    open: Vec<OpenCall> = [],
+    /// The summary being shown: its item and part, and how much of it is out.
+    summary: str = "",
+    shown: u64 = 0,
+    /// Finished items, which hold everything once more.
+    done: Vec<str> = [],
+}
+
+fn ResponsesReader.find(reader: ResponsesReader, event: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let id = event.opt_str("item_id")? ?? event.opt_str("call_id")? ?? ""
+    for open in reader.open {
+        if open.item == id || open.call == id {
+            return .Some(open.at)
+        }
+    }
+    if reader.open.len() == 1 { .Some(reader.open[0].at) } else { .None }
+}
+
+/// Shows more of the summary of a thought. `is_whole` means that `text` begins at its start, where
+/// some of it may have been shown already.
+fn ResponsesReader.summarize(mut reader: ResponsesReader, mut draft: Draft, part: str, text: str, is_whole: bool, on_event: |Event| -> bool) -> bool {
+    if text.is_empty() || reader.done.contains(part) {
+        return true
+    }
+    let gap = ""
+    if reader.summary != part {
+        gap = if draft.reasoning.is_empty() { "" } else { "\n\n" }
+        reader.summary = part.clone()
+        reader.shown = 0
+    }
+    let more = if is_whole { if text.len() > reader.shown && text.is_char_boundary(reader.shown) { text[reader.shown..].clone() } else { "" } } else { text.clone() }
+    if is_whole {
+        reader.done.push(part.clone())
+    }
+    if more.is_empty() {
+        return true
+    }
+    reader.shown += more.len()
+    draft.think("${gap}${more}", on_event)
+}
+
+fn part_name(event: std.json.Cursor) -> str fails { std.json.Bad } {
+    let place = event.opt_u64("output_index")? ?? 0
+    "${place}:${event.opt_u64("summary_index")? ?? 0}"
+}
+
+/// A finished thought as it has to be given back. Its id means nothing where nothing is stored.
+@derive(std.Json)
+struct KeptThought {
+    type: str = "reasoning",
+    summary: std.json.Value,
+    encrypted_content: str,
+}
+
+@derive(std.Json)
+struct KeptText {
+    type: str = "message",
+    role: str = "assistant",
+    content: std.json.Value,
+}
+
+fn ResponsesReader.close_item(mut reader: ResponsesReader, mut draft: Draft, event: std.json.Cursor, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    let .Some(item) = event.opt_field("item")? else { return true }
+    match item.str_or("type", "")? {
+        "reasoning" => {
+            let place = event.opt_u64("output_index")? ?? 0
+            if item.opt_field("summary")? is .Some(list) {
+                let parts = list
+                let index: u64 = 0
+                loop {
+                    let .Some(part) = parts.next_elem()? else { break }
+                    if !reader.summarize(mut draft, "${place}:${index}", part.str_or("text", "")?, true, on_event) {
+                        return false
+                    }
+                    index += 1
+                }
+                if item.opt_str("encrypted_content")? is .Some(secret) {
+                    draft.items.push(std.json.encode(KeptThought { summary: list.decode<std.json.Value>()?, encrypted_content: secret.clone() }))
+                }
+            }
+        }
+        "message" => if item.opt_field("content")? is .Some(content) {
+            draft.items.push(std.json.encode(KeptText { content: content.decode<std.json.Value>()? }))
+        },
+        "function_call" => {
+            let id = item.opt_str("call_id")? ?? ""
+            let at = draft.calls.len()
+            for open in reader.open {
+                if open.call == id {
+                    at = open.at
+                }
+            }
+            let call = PartialCall { id: id.clone(), name: item.str_or("name", "")?, arguments: item.str_or("arguments", "")? }
+            if at < draft.calls.len() {
+                if call.arguments.is_empty() {
+                    call.arguments = draft.calls[at].arguments.clone()
+                }
+                draft.calls[at] = call.clone()
+            } else {
+                draft.calls.push(call.clone())
+            }
+            draft.items.push(std.json.encode(Called { call_id: id, name: call.name.clone(), arguments: call.arguments.clone() }))
+        }
+        _ => (),
+    }
+    true
+}
+
+fn read_responses_usage(usage: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    let (input, output) = (usage.opt_u64("input_tokens")? ?? 0, usage.opt_u64("output_tokens")? ?? 0)
+    let out = Usage { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, cost: usage.opt_f64("cost")? ?? 0.0 }
+    if usage.opt_field("input_tokens_details")? is .Some(details) {
+        out.cache_read = details.opt_u64("cached_tokens")? ?? 0
+        out.cache_write = details.opt_u64("cache_write_tokens")? ?? 0
+    }
+    out
+}
+
+/// Takes one event. False when no more is wanted.
+fn ResponsesReader.take(mut reader: ResponsesReader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    if data == "[DONE]" {
+        return false
+    }
+    let event = std.json.Cursor.new(data)
+    match event.str_or("type", "")? {
+        "response.output_text.delta" => return draft.say(event.str_or("delta", "")?, on_event),
+        "response.refusal.delta" => return draft.say(event.str_or("delta", "")?, on_event),
+        "response.reasoning_summary_text.delta" => return reader.summarize(mut draft, part_name(event)?, event.str_or("delta", "")?, false, on_event),
+        "response.reasoning_summary_text.done" => return reader.summarize(mut draft, part_name(event)?, event.str_or("text", "")?, true, on_event),
+        "response.output_item.added" => if event.opt_field("item")? is .Some(item) && item.str_or("type", "")? == "function_call" {
+            let call = PartialCall { id: item.str_or("call_id", "")?, name: item.str_or("name", "")?, arguments: item.str_or("arguments", "")? }
+            reader.open.push(OpenCall { item: item.str_or("id", "")?, call: call.id.clone(), at: draft.calls.len() })
+            draft.calls.push(call)
+        },
+        "response.function_call_arguments.delta" => if reader.find(event)? is .Some(at) {
+            draft.calls[at].arguments.push(event.str_or("delta", "")?)
+        },
+        "response.function_call_arguments.done" => if reader.find(event)? is .Some(at) && event.opt_str("arguments")? is .Some(whole) && !whole.is_empty() {
+            draft.calls[at].arguments = whole.clone()
+        },
+        "response.output_item.done" => return reader.close_item(mut draft, event, on_event)?,
+        "response.completed" | "response.done" | "response.incomplete" => {
+            let .Some(response) = event.opt_field("response")? else { return false }
+            draft.model = response.opt_str("model")?
+            if response.opt_field("usage")? is .Some(usage) {
+                draft.usage = read_responses_usage(usage)?
+            }
+            let reason: Option<str> = .None
+            if response.opt_field("incomplete_details")? is .Some(details) {
+                reason = details.opt_str("reason")?
+            }
+            draft.finish_reason = .Some(reason ?? (if draft.calls.is_empty() { "stop" } else { "tool_calls" }))
+            return false
+        }
+        "error" | "response.failed" => {
+            // The details are at the top, under `error`, or under `response.error`.
+            let place = event
+            if event.opt_field("response")? is .Some(response) {
+                place = response
+            }
+            if place.opt_field("error")? is .Some(error) {
+                place = error
+            }
+            draft.failure = .Some(match usage_limit(place)? {
+                .Some(text) => .Refused(text),
+                .None => .BadStream(place.opt_str("message")? ?? "the provider reported an error"),
+            })
+            return false
+        }
+        _ => (),
+    }
+    true
+}
+
+/// Says that a plan is used up and when it starts again, or `.None` for any other error.
+fn usage_limit(error: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    // Elsewhere the code is a number.
+    let code: Option<str> = error.opt_str("code") ?? .None
+    let kind = "${error.opt_str("type")? ?? ""} ${code ?? ""}"
+    if !kind.contains("usage_limit") {
+        return .None
+    }
+    let plan = if error.opt_str("plan_type")? is .Some(name) { " (${name} plan)" } else { "" }
+    let reset = if error.opt_u64("resets_in_seconds")? is .Some(seconds) { " It resets in ${span_text(seconds)}." } else { "" }
+    .Some("ChatGPT usage limit reached${plan}.${reset}")
+}
+
+fn span_text(seconds: u64) -> str {
+    let minutes = (seconds + 59) / 60
+    let hours = minutes / 60
+    if hours >= 48 {
+        "${hours / 24} days"
+    } else if hours > 0 {
+        "${hours} h ${minutes % 60} min"
+    } else {
+        "${minutes} min"
+    }
+}

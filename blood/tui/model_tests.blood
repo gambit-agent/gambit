@@ -34,7 +34,8 @@ priv fn ran(name: str, arguments: str, output: str, status: gambit.agent.ToolSta
 }
 
 priv fn model(id: str, name: str, reasoning: bool) -> gambit.providers.ModelInfo {
-    gambit.providers.ModelInfo { id: id.clone(), name: name.clone(), context_length: 1_000_000, input_price: .Some(0.000004), output_price: .Some(0.00002), reasoning }
+    let efforts: Vec<str> = if reasoning { gambit.providers.routed_efforts().known } else { [] }
+    gambit.providers.ModelInfo { id: id.clone(), name: name.clone(), context_length: 1_000_000, prices: [gambit.providers.Price { input: 0.000004, output: 0.00002 }], efforts, usual_effort: "medium" }
 }
 
 const EDITED: str = "Edited src/a.ts.\n\nDiff:\n```diff\ndiff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,3 @@\n one\n-const a = 1\n+const a = 2\n three\n```"
@@ -64,7 +65,7 @@ test "messages look like the original" {
 
 test "the status line shows the turn, the window and the cost" {
     let s = state()
-    apply_msg(mut s, .Models([model("deepseek/deepseek-chat", "DeepSeek", true)]))
+    apply_msg(mut s, .Models { provider: .OpenRouter, models: [model("deepseek/deepseek-chat", "DeepSeek", true)] })
     apply_msg(mut s, .Branch("main"))
     assert screen(mut s, 90, 12).contains("deepseek-chat.high 1.1k/1.0M")
     s.blocks.push(Block { kind: .User, text: "x" })
@@ -175,7 +176,7 @@ test "the command menu filters, completes and runs" {
     let s = state()
     s.input.set_text("/")
     let menu = screen(mut s, 90, 30)
-    assert menu.contains("/ — 18 commands") && menu.contains("/help  command · Show commands and keys") && menu.contains("/themes")
+    assert menu.contains("/ — 19 commands") && menu.contains("/help  command · Show commands and keys") && menu.contains("/themes")
     s.input.set_text("/pe")
     let _ = press(mut s, terminal.KEY_TAB)
     assert s.input.text() == "/permissions"
@@ -328,13 +329,12 @@ test "changing to Auto-accept settles a question, unless a rule asked it" {
 test "the model picker describes models, and asks how hard one should think" {
     let s = state()
     let _ = enter(mut s, "/model")
-    assert s.jobs == [Job.ListModels] && screen(mut s, 100, 40).contains("Loading models…")
+    assert s.chores == [Chore.ListModels(true)] && screen(mut s, 100, 40).contains("Loading models…")
     apply_msg(mut s, .NoModels("provider answered 401"))
     assert screen(mut s, 100, 40).contains("Failed to load models: provider answered 401")
     let _ = press(mut s, terminal.KEY_ESCAPE)
-    s.jobs.clear()
     let _ = enter(mut s, "/model")
-    apply_msg(mut s, .Models([model("a/plain", "A: Plain", false), model("a/plain:free", "A: Plain (free)", false), model("b/think", "B: Think", true)]))
+    apply_msg(mut s, .Models { provider: .OpenRouter, models: [model("a/plain", "A: Plain", false), model("a/plain:free", "A: Plain (free)", false), model("b/think", "B: Think", true)] })
     let text = screen(mut s, 100, 40)
     assert text.contains("▶ [OR] A: Plain") && text.contains("OpenRouter routed catalog · pricing input $4/M · output $20/M")
     type_text(mut s, "a/plain")
@@ -343,12 +343,26 @@ test "the model picker describes models, and asks how hard one should think" {
     type_text(mut s, "reasoning")
     assert picker_rows(s).len() == 1
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert s.picker == .Some(PickerKind.Effort) && screen(mut s, 100, 40).contains("Reasoning effort")
+    assert s.picker == .Some(PickerKind.Options) && s.chores[s.chores.len() - 1] == Chore.ListHosts("b/think")
+    let options = screen(mut s, 100, 40)
+    assert options.contains("Reasoning effort") && options.contains("Loading providers…") && options.contains("▶ Auto routing")
     let _ = press(mut s, terminal.KEY_RIGHT)
+    // Late news about another model changes nothing.
+    apply_msg(mut s, .Hosts { model: "a/plain", hosts: .None })
+    apply_msg(mut s, .Hosts { model: "b/think", hosts: .Some([gambit.providers.Host { id: "fast/fp8", name: "Fast", quantization: "fp8", price: .Some(gambit.providers.Price { input: 0.000001, output: 0.000002 }) }]) })
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let hosts = screen(mut s, 100, 40)
+    assert hosts.contains("▶ fast/fp8") && hosts.contains("Fast · fp8 · input $1/M · output $2/M")
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert s.model == "b/think" && s.effort == .Some("xhigh") && s.jobs[1] == Job.SetModel { id: "b/think", effort: .Some("xhigh") }
-    let _ = enter(mut s, "/model a/plain")
-    assert s.effort.is_none() && s.jobs[2] == Job.SetModel { id: "a/plain", effort: .None }
+    assert s.model == "b/think" && s.effort == .Some("xhigh") && s.jobs == [Job.SetModel { id: "b/think", effort: .Some("xhigh"), host: .Some("fast/fp8") }]
+    // The next time it begins there.
+    let _ = enter(mut s, "/model b/think")
+    apply_msg(mut s, .Hosts { model: "b/think", hosts: .Some([gambit.providers.Host { id: "fast/fp8", name: "Fast" }]) })
+    assert s.host_index == 1 && s.picker_items[s.picker_index].id == "xhigh"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = enter(mut s, "/model unknown/model")
+    assert s.effort.is_none() && s.jobs[1] == Job.SetModel { id: "unknown/model", effort: .None, host: .None }
     assert price_text(0.0000001) == "$0.10/M" && price_text(0.00000132) == "$1.32/M" && price_text(0.0) == "$0/M" && price_text(0.0000011) == "$1.1/M"
 }
 

@@ -44,8 +44,8 @@ fn choice_rows(rows: Vec<Choice>, selected: u64, most: u64, cols: u64) -> Vec<(R
 fn draw_picker(mut s: AppState, mut v: tui.View<Msg>, kind: PickerKind, width: u64, height: u64) {
     let theme = s.theme
     let (title, hint, loading, wanted): (str, str, str, u64) = match kind {
-        .Model => ("Select model", "Search by model, provider, or feature", "Loading models…", 88),
-        .Effort => ("Model options", "", "", 60),
+        .Model => ("Select model", "Search by model, provider, feature, or connector", "Loading models…", 88),
+        .Options => ("Model options", "", "", 60),
         .Session => ("Resume Conversation", "Search saved conversations", "Loading saved conversations…", 92),
         .Theme => ("Select theme", "Search themes", "", 60),
     }
@@ -67,18 +67,8 @@ fn draw_picker(mut s: AppState, mut v: tui.View<Msg>, kind: PickerKind, width: u
         padding: .y(1),
     }) { mut v =>
         draw_ends(mut v, theme, [Piece { text: title, ink: .Accent, bold: true }], [Piece { text: "esc", ink: .Status, dim: true }])
-        if kind == PickerKind.Effort {
-            draw_row(mut v, theme, Row { pieces: [Piece { text: "    Model · ${s.pending_model}", ink: .Status, dim: true }] })
-            draw_row(mut v, theme, Row {})
-            draw_row(mut v, theme, Row { pieces: [Piece { text: "    Reasoning effort", ink: .Status, dim: true }] })
-            v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4), gap: 2 }) { mut v =>
-                for i in 0..rows.len() {
-                    draw_pieces(mut v, theme, [Piece { text: rows[i].label.clone(), ink: .Accent, bold: i == selected, dim: i != selected, underline: i == selected }])
-                    v.on_click(Msg.Click { hit: .Entry(i) })
-                }
-            }
-            draw_row(mut v, theme, Row {})
-            draw_ends(mut v, theme, key_hints([("Enter", "apply"), ("←→", "effort")]), key_hints([("Esc", "close")]))
+        if kind == PickerKind.Options {
+            draw_options(s, mut v, rows, selected, if popup > 2 { popup - 2 } else { 1 }, room)
             return
         }
         draw_row(mut v, theme, Row {})
@@ -101,7 +91,11 @@ fn draw_picker(mut s: AppState, mut v: tui.View<Msg>, kind: PickerKind, width: u
             draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${empty}", ink: .Status, dim: true }] })
         } else {
             if kind == PickerKind.Model {
-                draw_row(mut v, theme, Row { pieces: [Piece { text: "    [OR]", ink: .Accent, dim: true }, Piece { text: " OpenRouter", ink: .Status, dim: true }] })
+                draw_row(mut v, theme, Row { pieces: [
+                    Piece { text: "    [OR]", ink: .Accent, dim: true }, Piece { text: " OpenRouter  ", ink: .Status, dim: true },
+                    Piece { text: "[OPENAI]", ink: .Accent, dim: true }, Piece { text: " direct connectors  ", ink: .Status, dim: true },
+                    Piece { text: "[CODEX]", ink: .Accent, dim: true }, Piece { text: " local login", ink: .Status, dim: true },
+                ] })
                 draw_row(mut v, theme, Row {})
             }
             v.col(tui.Box { width: .Fill, height: .Hug, padding: .x(1) }) { mut v =>
@@ -112,8 +106,53 @@ fn draw_picker(mut s: AppState, mut v: tui.View<Msg>, kind: PickerKind, width: u
             }
         }
         draw_row(mut v, theme, Row {})
+        if kind == PickerKind.Model && !has_routed(s) && !s.picker_loading {
+            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "    Connect OpenRouter with /connect openrouter to load its catalog.", ink: .Warning }], if popup > 2 { popup - 2 } else { 1 }) })
+            draw_row(mut v, theme, Row {})
+        }
         draw_ends(mut v, theme, key_hints([("Enter", "select"), ("↑↓", "move")]), key_hints([("Esc", "close")]))
     }
+}
+
+/// How hard the model should think, and which host it should run on.
+fn draw_options(s: AppState, mut v: tui.View<Msg>, efforts: Vec<Choice>, selected: u64, cols: u64, room: u64) {
+    let theme = s.theme
+    draw_row(mut v, theme, Row { pieces: fit([Piece { text: "    Model · ${s.pending_model}", ink: .Status, dim: true }], cols) })
+    draw_row(mut v, theme, Row {})
+    if !efforts.is_empty() {
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "    Reasoning effort", ink: .Status, dim: true }] })
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4), gap: 2 }) { mut v =>
+            for i in 0..efforts.len() {
+                draw_pieces(mut v, theme, [Piece { text: efforts[i].label.clone(), ink: .Accent, bold: i == selected, dim: i != selected, underline: i == selected }])
+                v.on_click(Msg.Click { hit: .Entry(i) })
+            }
+        }
+        draw_row(mut v, theme, Row {})
+    }
+    let with_hosts = is_routed(s.pending_model)
+    if with_hosts {
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "    Provider", ink: .Status, dim: true }] })
+        match s.hosts_state {
+            .Running => draw_row(mut v, theme, Row { pieces: [Piece { text: "    Loading providers…", ink: .Status, dim: true }] }),
+            .Failed => draw_row(mut v, theme, Row { pieces: [Piece { text: "    Provider suggestions unavailable.", ink: .Warning }] }),
+            .Done => (),
+        }
+        v.col(tui.Box { width: .Fill, height: .Hug, padding: .x(1) }) { mut v =>
+            for (row, index) in choice_rows(host_choices(s), s.host_index, std.num.max(1, std.num.min(room, 8) / 2), cols) {
+                draw_row(mut v, theme, row)
+                v.on_click(Msg.Click { hit: .Host(index) })
+            }
+        }
+        draw_row(mut v, theme, Row {})
+    }
+    let hints: Vec<(str, str)> = [("Enter", "apply")]
+    if !efforts.is_empty() {
+        hints.push(("←→", "effort"))
+    }
+    if with_hosts {
+        hints.push(("↑↓", "provider"))
+    }
+    draw_ends(mut v, theme, key_hints(hints), key_hints([("Esc", "close")]))
 }
 
 fn draw_question(theme: u64, question: Question, mut v: tui.View<Msg>, width: u64, height: u64) {

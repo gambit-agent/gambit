@@ -1,0 +1,164 @@
+/// How hard models can be told to think.
+///
+/// The picker offers what a model knows, and requests are brought to it: an effort may also be left
+/// from another model or come from a saved choice.
+namespace gambit.providers
+
+/// From least to most.
+const EFFORT_ORDER: [str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+@derive(std.Eq, std.Show)
+pub struct Efforts {
+    /// Empty for a model that cannot be told.
+    pub known: Vec<str> = [],
+    /// What the model does when nothing is said.
+    pub usual: str = "",
+}
+
+/// What OpenRouter accepts for every model that thinks.
+pub fn routed_efforts() -> Efforts { Efforts { known: ["none", "minimal", "low", "medium", "high", "xhigh"], usual: "medium" } }
+
+fn rank(effort: str) -> Option<u64> {
+    for i in 0..EFFORT_ORDER.len() {
+        if EFFORT_ORDER[i] == effort {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The strongest effort the model knows that is not above the wish, or its weakest.
+pub fn Efforts.nearest(efforts: Efforts, wished: Option<str>) -> Option<str> {
+    let wish = (wished ?? "").trim().clone()
+    if efforts.known.contains(wish) {
+        return .Some(wish)
+    }
+    let .Some(most) = rank(wish) else { return .None }
+    let best: Option<str> = .None
+    for i in 0..EFFORT_ORDER.len() {
+        let one = EFFORT_ORDER[i]
+        if efforts.known.contains(one) && (i <= most || best.is_none()) {
+            best = .Some(one.clone())
+        }
+    }
+    best
+}
+
+/// `claude-opus-5-6` taken apart.
+@derive(std.Eq, std.Show)
+struct ClaudeVersion {
+    family: str,
+    major: u64,
+    minor: u64 = 0,
+}
+
+/// A part of a version. Dates, which stand in the same place, are longer.
+fn version_part(text: str) -> Option<u64> { if text.len() <= 2 { try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } } else { .None } }
+
+/// Both `claude-opus-4-5-20251101` and the older `claude-3-7-sonnet`; OpenRouter writes `4.5`.
+fn claude_version(id: str) -> Option<ClaudeVersion> {
+    let lower = id.lower()
+    let at = lower.find("claude-") ?? return .None
+    let rest = lower[at + 7..].clone().replace(".", "-").replace(":", "-")
+    let parts: Vec<str> = rest.split("-").map { part => part.clone() }
+    if parts.len() < 2 {
+        return .None
+    }
+    let second = version_part(parts[1])
+    if version_part(parts[0]) is .Some(major) {
+        return if parts.len() > 2 && second is .Some(minor) { .Some(ClaudeVersion { family: parts[2].clone(), major, minor }) } else { .None }
+    }
+    let .Some(major) = second else { return .None }
+    let minor = if parts.len() > 2 { version_part(parts[2]) ?? 0 } else { 0 }
+    .Some(ClaudeVersion { family: parts[0].clone(), major, minor })
+}
+
+/// Models that decide by themselves how much to think. Older ones take a number of tokens.
+fn ClaudeVersion.is_adaptive(version: ClaudeVersion) -> bool { version.major >= 5 || (version.major == 4 && version.minor >= 6) }
+
+fn anthropic_efforts(name: str) -> Efforts {
+    let .Some(version) = claude_version(name) else { return Efforts {} }
+    if version.major >= 5 || (version.major == 4 && version.minor >= 7) {
+        // Since 5.5, and 5.6 for Sonnet, they think less unless told otherwise.
+        let is_medium = version.major == 5 && match version.family {
+            "opus" | "haiku" => version.minor >= 5,
+            "sonnet" => version.minor >= 6,
+            _ => false,
+        }
+        return Efforts { known: ["low", "medium", "high", "xhigh", "max"], usual: if is_medium { "medium" } else { "high" } }
+    }
+    if version.is_adaptive() {
+        return Efforts { known: ["low", "medium", "high", "max"], usual: "high" }
+    }
+    if version.major == 4 || (version.major == 3 && version.minor == 7) {
+        return Efforts { known: ["none", "low", "medium", "high"], usual: "none" }
+    }
+    Efforts {}
+}
+
+/// Claude 4.0 to 4.5 only think between tool calls when asked to.
+fn wants_interleaving(name: str, effort: Option<str>) -> bool {
+    let .Some(version) = claude_version(name) else { return false }
+    version.major == 4 && version.minor <= 5 && (effort ?? "none") != "none"
+}
+
+fn is_or_begins(name: str, start: str) -> bool { name == start || name.starts_with("${start}-") }
+
+fn openai_efforts(name: str) -> Efforts {
+    let id = name.lower()
+    if is_or_begins(id, "gpt-5.6") {
+        return Efforts { known: ["none", "low", "medium", "high", "xhigh", "max"], usual: "medium" }
+    }
+    if is_or_begins(id, "gpt-5-pro") {
+        return Efforts { known: ["high"], usual: "high" }
+    }
+    for minor in ["2", "3", "4", "5"] {
+        if is_or_begins(id, "gpt-5.${minor}-pro") {
+            return Efforts { known: ["medium", "high", "xhigh"], usual: if minor == "5" { "high" } else { "medium" } }
+        }
+        if is_or_begins(id, "gpt-5.${minor}") {
+            return Efforts { known: ["none", "low", "medium", "high", "xhigh"], usual: "medium" }
+        }
+    }
+    if is_or_begins(id, "gpt-5") && !id.contains("-chat-") {
+        return Efforts { known: ["minimal", "low", "medium", "high"], usual: "medium" }
+    }
+    let is_o = id.len() >= 2 && id.starts_with("o") && id.byte(1) >= '1' && id.byte(1) <= '9' && (id.len() == 2 || id.byte(2) == '-')
+    if is_o { Efforts { known: ["low", "medium", "high"], usual: "medium" } } else { Efforts {} }
+}
+
+/// Whether a GLM model takes an effort, which can then not be turned off. Older ones only have a
+/// switch, and the oldest nothing.
+fn glm_takes_effort(name: str) -> Option<bool> {
+    let id = name.lower()
+    if !id.starts_with("glm-") {
+        return .None
+    }
+    let parts: Vec<str> = id[4..].clone().replace(".", "-").split("-").map { part => part.clone() }
+    let major = version_part(parts[0]) ?? return .None
+    let minor = if parts.len() > 1 { version_part(parts[1]) ?? 0 } else { 0 }
+    if major < 4 || (major == 4 && minor < 5) {
+        return .None
+    }
+    .Some(major > 5 || (major == 5 && minor >= 3))
+}
+
+/// What a model directly from its provider can be told. OpenRouter's catalog says it for its own.
+pub fn efforts_of(model: ModelName) -> Efforts {
+    match model.provider {
+        .OpenRouter => routed_efforts(),
+        .Anthropic => anthropic_efforts(model.name),
+        .OpenAI => openai_efforts(model.name),
+        .ChatGPT | .Codex => {
+            let own = openai_efforts(model.name)
+            if own.known.is_empty() { Efforts { known: ["none", "low", "medium", "high", "xhigh"], usual: "medium" } } else { own }
+        }
+        .ZAI => match glm_takes_effort(model.name) {
+            .Some(true) => Efforts { known: ["low", "high", "max"], usual: "max" },
+            .Some(false) => Efforts { known: ["none", "high"], usual: "high" },
+            .None => Efforts {},
+        },
+        // It does not say which models think.
+        .LMStudio => if model.name.lower().contains("gpt-oss") { Efforts { known: ["low", "medium", "high"], usual: "medium" } } else { Efforts {} },
+    }
+}

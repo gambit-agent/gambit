@@ -1,9 +1,6 @@
 /// What can be chosen in the dialogs, and what choosing does.
 namespace gambit.tui
 
-/// Efforts OpenRouter takes, from least to most.
-const EFFORTS: [str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"]
-
 /// Dollars per million tokens, as short as it can be said.
 fn price_text(per_token: f64) -> str {
     let price = per_token * 1_000_000.0
@@ -22,23 +19,26 @@ fn price_text(per_token: f64) -> str {
 /// Literal dollar sign for text with values in it.
 const DOLLAR: str = "$"
 
+fn prices_text(price: gambit.providers.Price) -> str { "input ${price_text(price.input)} · output ${price_text(price.output)}" }
+
 fn describe_model(s: AppState, model: gambit.providers.ModelInfo) -> str {
-    let parts: Vec<str> = ["OpenRouter routed catalog"]
-    let prices: Vec<str> = []
-    if model.input_price is .Some(price) {
-        prices.push("input ${price_text(price)}")
+    let from = gambit.providers.definition(gambit.providers.model_name(model.id).provider)
+    let way = match from.provider {
+        .OpenRouter => "routed catalog",
+        .Codex => "local CLI connector",
+        _ => "direct connector",
     }
-    if model.output_price is .Some(price) {
-        prices.push("output ${price_text(price)}")
+    let parts: Vec<str> = ["${from.name} ${way}"]
+    if !model.prices.is_empty() {
+        parts.push("pricing ${prices_text(model.prices[0])}")
     }
-    if !prices.is_empty() {
-        parts.push("pricing ${std.text.join(prices, " · ")}")
-    }
-    if model.reasoning {
+    if !model.efforts.is_empty() {
         parts.push("features reasoning")
     }
     if model.id == s.model {
-        parts.push(if s.effort is .Some(effort) { "current, effort ${effort}" } else { "current" })
+        let effort = if s.effort is .Some(effort) { ", effort ${effort}" } else { "" }
+        let host = if s.host is .Some(host) { ", provider ${host}" } else { "" }
+        parts.push("current${effort}${host}")
     }
     if model.id != model.name {
         parts.push("id ${model.id}")
@@ -49,9 +49,64 @@ fn describe_model(s: AppState, model: gambit.providers.ModelInfo) -> str {
 fn model_choices(s: AppState) -> Vec<Choice> {
     let out: Vec<Choice> = []
     for model in s.models {
-        out.push(Choice { id: model.id.clone(), label: "[OR] ${model.name}", detail: describe_model(s, model) })
+        let from = gambit.providers.definition(gambit.providers.model_name(model.id).provider)
+        let badge = if from.provider == gambit.providers.Provider.OpenRouter { "OR" } else { from.id.upper() }
+        out.push(Choice { id: model.id.clone(), label: "[${badge}] ${model.name}", detail: describe_model(s, model) })
     }
     out
+}
+
+/// Whether OpenRouter chooses who runs this model.
+fn is_routed(model: str) -> bool { gambit.providers.model_name(model).provider == gambit.providers.Provider.OpenRouter }
+
+fn has_routed(s: AppState) -> bool { s.models.any({ model => is_routed(model.id) }) }
+
+fn find_info(s: AppState, id: str) -> Option<gambit.providers.ModelInfo> {
+    for model in s.models {
+        if model.id == id {
+            return .Some(model.clone())
+        }
+    }
+    .None
+}
+
+/// Who could run the chosen model, after leaving it to OpenRouter.
+fn host_choices(s: AppState) -> Vec<Choice> {
+    let out: Vec<Choice> = [Choice { id: "", label: "Auto routing", detail: "Let OpenRouter choose the best available provider" }]
+    for host in s.hosts {
+        let parts: Vec<str> = []
+        if host.name != host.id {
+            parts.push(host.name.clone())
+        }
+        if !host.quantization.is_empty() {
+            parts.push(host.quantization.clone())
+        }
+        if host.price is .Some(price) {
+            parts.push(prices_text(price))
+        }
+        out.push(Choice { id: host.id.clone(), label: host.id.clone(), detail: std.text.join(parts, " · ") })
+    }
+    out
+}
+
+fn take_hosts(mut s: AppState, model: str, hosts: Option<Vec<gambit.providers.Host>>) {
+    if s.picker != .Some(PickerKind.Options) || s.pending_model != model {
+        return
+    }
+    let .Some(found) = hosts else {
+        s.hosts_state = .Failed
+        return
+    }
+    s.hosts_state = .Done
+    s.hosts = found.clone()
+    s.host_index = 0
+    if model == s.model && s.host is .Some(host) {
+        for i in 0..found.len() {
+            if found[i].id == host {
+                s.host_index = i + 1
+            }
+        }
+    }
 }
 
 pub fn open_picker(mut s: AppState, kind: PickerKind) {
@@ -64,11 +119,10 @@ pub fn open_picker(mut s: AppState, kind: PickerKind) {
     match kind {
         .Model => {
             s.picker_items = model_choices(s)
-            // Asked for once at the start; this is for when that failed.
-            if s.models.is_empty() {
-                s.picker_loading = true
-                s.jobs.push(.ListModels)
-            }
+            // Asked for at the start already. This gets what has been connected since, and the
+            // models that come with the login of codex.
+            s.picker_loading = s.models.is_empty()
+            s.chores.push(.ListModels(true))
         }
         .Session => {
             s.picker_loading = true
@@ -81,13 +135,22 @@ pub fn open_picker(mut s: AppState, kind: PickerKind) {
             }
             s.picker_index = s.theme
         }
-        .Effort => {
-            s.picker_index = 3
-            for i in 0..EFFORTS.len() {
-                s.picker_items.push(Choice { id: EFFORTS[i].clone(), label: EFFORTS[i].clone() })
-                if s.effort == .Some(EFFORTS[i]) {
+        .Options => {
+            let about = find_info(s, s.pending_model)
+            let (efforts, usual): (Vec<str>, str) = if about is .Some(model) { (model.efforts.clone(), model.usual_effort.clone()) } else { ([], "") }
+            let wished = if s.effort is .Some(effort) && efforts.contains(effort) { effort.clone() } else { usual }
+            for i in 0..efforts.len() {
+                s.picker_items.push(Choice { id: efforts[i].clone(), label: efforts[i].clone() })
+                if efforts[i] == wished {
                     s.picker_index = i
                 }
+            }
+            s.hosts = []
+            s.host_index = 0
+            s.hosts_state = .Done
+            if is_routed(s.pending_model) {
+                s.hosts_state = .Running
+                s.chores.push(.ListHosts(s.pending_model.clone()))
             }
         }
     }
@@ -116,31 +179,36 @@ pub fn picker_rows(s: AppState) -> Vec<Choice> {
     out
 }
 
-fn use_model(mut s: AppState, id: str, effort: Option<str>) {
+fn use_model(mut s: AppState, id: str, effort: Option<str>, host: Option<str>) {
     s.model = id.clone()
     s.effort = effort.clone()
-    s.jobs.push(.SetModel { id: id.clone(), effort: effort.clone() })
+    s.host = host.clone()
+    s.jobs.push(.SetModel { id: id.clone(), effort: effort.clone(), host: host.clone() })
 }
 
-/// Chooses a model by id. One that can think asks how hard first.
+/// Chooses a model by id. One with options asks about them first.
 pub fn choose_model(mut s: AppState, id: str) {
-    for model in s.models {
-        if model.id == id && model.reasoning {
-            s.pending_model = id.clone()
-            return open_picker(mut s, .Effort)
-        }
+    if find_info(s, id) is .Some(model) && (!model.efforts.is_empty() || is_routed(id)) {
+        s.pending_model = id.clone()
+        return open_picker(mut s, .Options)
     }
-    use_model(mut s, id, .None)
+    use_model(mut s, id, .None, .None)
+}
+
+/// Takes the model with the options as they are.
+fn apply_options(mut s: AppState) {
+    s.picker = .None
+    let effort: Option<str> = if s.picker_items.is_empty() { .None } else { .Some(s.picker_items[s.picker_index % s.picker_items.len()].id.clone()) }
+    let host: Option<str> = if s.host_index == 0 || s.host_index > s.hosts.len() { .None } else { .Some(s.hosts[s.host_index - 1].id.clone()) }
+    let model = s.pending_model.clone()
+    use_model(mut s, model, effort, host)
 }
 
 fn choose(mut s: AppState, kind: PickerKind, id: str) {
     s.picker = .None
     match kind {
         .Model => choose_model(mut s, id),
-        .Effort => {
-            let model = s.pending_model.clone()
-            use_model(mut s, model, .Some(id.clone()))
-        }
+        .Options => apply_options(mut s),
         .Session => s.jobs.push(.OpenSession(id.clone())),
         .Theme => {
             s.theme = theme_index(id)
@@ -156,11 +224,31 @@ fn close_picker(mut s: AppState) {
     s.picker = .None
 }
 
+/// Left and right change the effort, up and down the host.
+fn options_key(mut s: AppState, ev: tui.KeyEvent) {
+    let (efforts, hosts) = (s.picker_items.len(), s.hosts.len())
+    if ev.code == terminal.KEY_ESCAPE {
+        close_picker(mut s)
+    } else if ev.code == terminal.KEY_ENTER {
+        apply_options(mut s)
+    } else if ev.code == terminal.KEY_LEFT && s.picker_index > 0 {
+        s.picker_index -= 1
+    } else if ev.code == terminal.KEY_RIGHT && s.picker_index + 1 < efforts {
+        s.picker_index += 1
+    } else if ev.code == terminal.KEY_UP && s.host_index > 0 {
+        s.host_index -= 1
+    } else if ev.code == terminal.KEY_DOWN && s.host_index < hosts {
+        s.host_index += 1
+    }
+}
+
 fn picker_key(mut s: AppState, kind: PickerKind, ev: tui.KeyEvent) {
+    if kind == PickerKind.Options {
+        return options_key(mut s, ev)
+    }
     let rows = picker_rows(s)
-    let sideways = kind == PickerKind.Effort
-    let down = ev.code == terminal.KEY_DOWN || is_ctrl(ev, 'n') || (sideways && ev.code == terminal.KEY_RIGHT)
-    let up = ev.code == terminal.KEY_UP || is_ctrl(ev, 'p') || (sideways && ev.code == terminal.KEY_LEFT)
+    let down = ev.code == terminal.KEY_DOWN || is_ctrl(ev, 'n')
+    let up = ev.code == terminal.KEY_UP || is_ctrl(ev, 'p')
     if ev.code == terminal.KEY_ESCAPE {
         return close_picker(mut s)
     }
@@ -173,7 +261,7 @@ fn picker_key(mut s: AppState, kind: PickerKind, ev: tui.KeyEvent) {
             choose(mut s, kind, rows[s.picker_index % rows.len()].id)
         }
         return
-    } else if !sideways && s.picker_query.handle_key(ev) is .Changed {
+    } else if s.picker_query.handle_key(ev) is .Changed {
         s.picker_index = 0
         rows = picker_rows(s)
     }
