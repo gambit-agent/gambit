@@ -49,6 +49,8 @@ pub enum Job {
     /// Run a prompt with the instructions of a skill.
     RunSkill { name: str, task: str },
     RunTeam { goal: str },
+    /// Run a command file, such as `/git/commit`.
+    Custom { name: str, argument: str },
     /// What the user wrote after `/review`.
     Review { argument: str },
     /// What the user wrote after `/goal`.
@@ -89,6 +91,8 @@ pub enum Job {
 pub enum Chore {
     /// Put text on the clipboard.
     Copy { text: str },
+    /// Keep what was sent for later sessions.
+    KeepInput { text: str },
     /// Read what an agent said and did in an earlier run of Gambit.
     ReadAgent { session: str, id: str },
     /// Ask the connected providers for their models. With `codex` also with the login of that program.
@@ -199,6 +203,10 @@ pub enum Msg {
     Compacting,
     /// Tokens that the system prompt and the tools take in every request.
     Overhead { tokens: u64 },
+    /// Command files, and the agents that a message can name.
+    Known { commands: Vec<SlashCommand>, agents: Vec<(str, str)> },
+    /// What was sent in earlier sessions, oldest first.
+    Earlier { inputs: Vec<str> },
     /// Files of the workspace, to suggest for mentions.
     Files { files: Vec<str> },
     /// Files attached to the prompt just sent.
@@ -317,16 +325,27 @@ pub struct AppState {
     /// Selected row of the slash-command menu.
     pub menu_index: u64 = 0,
     pub files: Vec<str> = [],
+    /// Command files, and agents with what they are for.
+    pub commands: Vec<SlashCommand> = [],
+    pub agents: Vec<(str, str)> = [],
     /// The mention being typed, and the files that fit it.
     pub mention: Option<gambit.mentions.Typing> = .None,
     pub mention_items: Vec<str> = [],
     /// Start of a mention whose suggestions the user closed.
     pub mention_closed: Option<u64> = .None,
-    /// Prompts submitted in this session, oldest first.
+    /// Prompts sent in this session and earlier ones, oldest first.
     pub input_history: Vec<str> = [],
     /// Row of `input_history` in the composer, or `.None` for the draft.
     pub history_pos: Option<u64> = .None,
     pub history_draft: str = "",
+    /// Not yet handed on, to be kept for later sessions.
+    pub typed: Vec<str> = [],
+    pub search: Option<Search> = .None,
+    /// A message set aside.
+    pub stashed: str = "",
+    /// Long pasted texts, which the composer shows as labels.
+    pub pastes: Vec<Pasted> = [],
+    pub paste_count: u64 = 0,
     /// The message that the last answer offered for the next step.
     pub offer: str = "",
 
@@ -624,6 +643,18 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             // What the conversation takes stays the same.
             s.context = s.context - std.num.min(s.overhead, s.context) + tokens
             s.overhead = tokens
+        }
+        .Known { commands, agents } => {
+            s.commands = commands.clone()
+            s.agents = agents.clone()
+        }
+        .Earlier(inputs) => {
+            // Something may have been sent already.
+            let own = std.mem.replace(mut s.input_history, inputs.clone())
+            if s.history_pos is .Some(at) {
+                s.history_pos = .Some(at + inputs.len())
+            }
+            s.input_history.append_move(own)
         }
         .Files(files) => {
             s.files = files.clone()

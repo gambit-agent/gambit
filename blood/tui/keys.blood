@@ -51,6 +51,7 @@ Wheel  scroll                    Drag  copy text
 Click  open or fold              Ctrl+B  agents and commands
 Esc  stop                        Ctrl+C  stop, twice to exit
 Esc Esc  undo the last message   Ctrl+G  look through the changes
+Ctrl+R  search earlier prompts   Ctrl+S  set the prompt aside
 Shift+Tab  permission mode       Ctrl+O  show what tools did
 # note  save a memory           ! command  run it yourself
 @ path  attach a file
@@ -60,10 +61,11 @@ Shift+Tab  permission mode       Ctrl+O  show what tools did
 pub fn menu_open(text: str) -> bool { text.starts_with("/") && !text.contains(" ") }
 
 /// Commands whose name starts with what was typed.
-pub fn menu_items(text: str) -> Vec<SlashCommand> {
-    let out: Vec<SlashCommand> = []
+pub fn menu_items(text: str, own: Vec<SlashCommand>) -> Vec<SlashCommand> {
+    // A file named like a built-in command only counts where it takes its place.
+    let out: Vec<SlashCommand> = own.filter { command => command.name.starts_with(text) && (command.name == "/review" || !COMMANDS.any({ known => known.0 == command.name })) }
     for (name, description) in COMMANDS {
-        if name.starts_with(text) {
+        if name.starts_with(text) && !out.any({ command => command.name == name }) {
             out.push(SlashCommand { name: name.clone(), description: description.clone() })
         }
     }
@@ -163,8 +165,20 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         drawer_key(mut s, ev)
         return .Redraw
     }
-    if is_ctrl(ev, 'g') {
+    if is_ctrl(ev, 'g') && s.search.is_none() {
         open_viewer(mut s, 0)
+        return .Redraw
+    }
+    if s.search.is_some() {
+        search_key(mut s, ev)
+        return .Redraw
+    }
+    if is_ctrl(ev, 'r') {
+        begin_search(mut s)
+        return .Redraw
+    }
+    if is_ctrl(ev, 's') {
+        stash(mut s)
         return .Redraw
     }
     if is_ctrl(ev, 'b') {
@@ -210,10 +224,10 @@ fn escape(mut s: AppState) {
     if !again {
         return
     }
-    let draft = s.input.text().trim().clone()
+    let draft = draft_text(s).trim().clone()
     if !draft.is_empty() {
         remember_input(mut s, draft)
-        s.input.clear()
+        clear_draft(mut s)
     } else if s.blocks.any({ block => block.kind == BlockKind.User }) && !s.jobs.contains(Job.Rewind) {
         // What was asked meanwhile is part of it.
         s.waiting = []
@@ -238,6 +252,22 @@ fn scroll_page(mut s: AppState, down: bool) {
     scroll_lines(mut s, page, down)
 }
 
+/// Agents whose names begin with what is typed. `@agent-x` always means the agent.
+fn agents_for(s: AppState, query: str) -> Vec<str> {
+    let typed = std.text.lower(query)
+    let wanted = if typed.starts_with("agent-") { typed[6..].clone() } else { typed.clone() }
+    if typed.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    for (name, _) in s.agents {
+        if std.text.lower(name).starts_with(wanted) {
+            out.push(if s.files.contains(name) || typed.starts_with("agent-") { "agent-${name}" } else { name.clone() })
+        }
+    }
+    out
+}
+
 /// Looks for the mention the cursor is in, and for files that fit it when that changed.
 pub fn refresh_mention(mut s: AppState) {
     let text = s.input.text().clone()
@@ -253,7 +283,8 @@ pub fn refresh_mention(mut s: AppState) {
         return
     }
     if s.mention_closed != .Some(now.start) {
-        s.mention_items = gambit.mentions.suggest(s.files, now.query, MAX_SUGGESTIONS)
+        s.mention_items = agents_for(s, now.query)
+        s.mention_items.append_move(gambit.mentions.suggest(s.files, now.query, MAX_SUGGESTIONS))
     }
 }
 
@@ -287,7 +318,7 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
         return .Redraw
     }
     let text = s.input.text().clone()
-    let items: Vec<SlashCommand> = if menu_open(text) { menu_items(text) } else { [] }
+    let items: Vec<SlashCommand> = if menu_open(text) { menu_items(text, s.commands) } else { [] }
     if !items.is_empty() {
         let picked = items[s.menu_index % items.len()].name.clone()
         if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
@@ -323,7 +354,7 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
         }
         .Submit => return submit(mut s),
         .Cancel => {
-            s.input.clear()
+            clear_draft(mut s)
             s.history_pos = .None
         }
         .None => (),
@@ -331,37 +362,20 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
     .Redraw
 }
 
-/// Walks the prompts sent before. Past the latest comes back the unsent draft.
-fn browse_history(mut s: AppState, down: bool) {
-    let count = s.input_history.len()
-    let next: Option<u64> = match s.history_pos {
-        .None => {
-            if down || count == 0 {
-                return
-            }
-            s.history_draft = s.input.text().clone()
-            .Some(count - 1)
-        }
-        .Some(at) => if down { if at + 1 < count { .Some(at + 1) } else { .None } } else { .Some(if at > 0 { at - 1 } else { 0 }) },
-    }
-    s.history_pos = next
-    let text = if next is .Some(at) { s.input_history[at].clone() } else { s.history_draft.clone() }
-    s.input.set_text(text)
-}
-
 /// Sends what is in the composer, or runs it as a command.
 pub fn submit(mut s: AppState) -> tui.Action {
-    let text = s.input.text().trim().clone()
+    let text = draft_text(s).trim().clone()
     if text.is_empty() {
         return .Redraw
     }
     if s.zoom is .Some(id) && !text.starts_with("/") {
-        s.input.clear()
+        clear_draft(mut s)
         write_to_agent(mut s, id, text)
         return .Redraw
     }
     if text.starts_with("/") {
-        s.input.clear()
+        clear_draft(mut s)
+        remember_input(mut s, text)
         s.menu_index = 0
         return run_command(mut s, text)
     }
@@ -369,7 +383,7 @@ pub fn submit(mut s: AppState) -> tui.Action {
         notice(mut s, "A turn is still running. Press Esc to stop it.")
         return .Redraw
     }
-    s.input.clear()
+    clear_draft(mut s)
     if s.busy {
         // The model reads it before its next step.
         s.waiting.push(text.clone())
@@ -407,13 +421,6 @@ fn show_input(mut s: AppState, text: str) {
     remember_input(mut s, text)
 }
 
-fn remember_input(mut s: AppState, text: str) {
-    s.history_pos = .None
-    if s.input_history.is_empty() || s.input_history[s.input_history.len() - 1] != text {
-        s.input_history.push(text.clone())
-    }
-}
-
 fn begin_turn(mut s: AppState, move job: Job) {
     s.busy = true
     s.busy_since = s.now
@@ -444,6 +451,16 @@ fn start_team(mut s: AppState, command: str, goal: str) {
     } else {
         show_input(mut s, command)
         begin_turn(mut s, .RunTeam(goal.clone()))
+    }
+}
+
+/// Runs a command file.
+fn run_custom(mut s: AppState, command: str, name: str, argument: str) {
+    if s.busy {
+        notice(mut s, "Stop the current turn first (Esc).")
+    } else {
+        show_input(mut s, command)
+        begin_turn(mut s, .Custom { name: name.clone(), argument: argument.clone() })
     }
 }
 
@@ -486,6 +503,9 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             for (known, description) in COMMANDS {
                 lines.push("${known}  ${description}")
             }
+            for own in s.commands {
+                lines.push("${own.name}  ${own.description}")
+            }
             notice(mut s, "${std.text.join(lines, "\n")}\n\n${KEYS_HELP}")
         }
         "/model" => if argument.is_empty() { open_picker(mut s, .Model) } else { choose_model(mut s, argument) },
@@ -498,7 +518,9 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
         },
         "/skill" => start_skill(mut s, command, argument),
         "/team" => start_team(mut s, command, argument),
-        "/review" => if s.busy {
+        "/review" => if s.commands.any({ known => known.name == "/review" }) {
+            run_custom(mut s, command, name, argument)
+        } else if s.busy {
             notice(mut s, "Stop the current turn first (Esc).")
         } else {
             show_input(mut s, command)
@@ -550,7 +572,11 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
                 s.jobs.push(.NewSession)
             }
         }
-        _ => notice(mut s, "Unknown command ${name}. Try /help."),
+        _ => if s.commands.any({ command => command.name == name || command.name.ends_with(name) }) {
+            run_custom(mut s, command, name, argument)
+        } else {
+            notice(mut s, "Unknown command ${name}. Try /help.")
+        },
     }
     .Redraw
 }
@@ -572,6 +598,7 @@ pub fn paste(mut s: AppState, text: str) {
         let _ = s.picker_query.paste(text)
         s.picker_index = 0
     } else {
-        let _ = s.input.paste(text)
+        let shown = fold_paste(mut s, text.replace("\r\n", "\n").replace("\r", "\n"))
+        let _ = s.input.paste(shown)
     }
 }

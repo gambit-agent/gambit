@@ -1,0 +1,188 @@
+/// The message being written: long pastes, earlier messages, searching them, and setting one aside.
+namespace gambit.tui
+
+/// A paste this long is shown as a label.
+const PASTE_LINES: u64 = 10
+const PASTE_LETTERS: u64 = 1_000
+
+/// A label in the composer and the pasted text it stands for.
+@derive(std.Eq, std.Show)
+pub struct Pasted {
+    pub label: str,
+    pub text: str,
+}
+
+/// Looking for an earlier message (Ctrl+R).
+@derive(std.Eq, std.Show)
+pub struct Search {
+    pub query: str = "",
+    /// The message found, by its place in `input_history`.
+    pub at: Option<u64> = .None,
+    /// What was in the composer before.
+    pub draft: str = "",
+}
+
+/// What to put into the composer for a text: the text, or a label when it is long.
+fn fold_paste(mut s: AppState, text: str) -> str {
+    let lines = text.lines().len()
+    if lines < PASTE_LINES && text.len() < PASTE_LETTERS {
+        return text.clone()
+    }
+    s.paste_count += 1
+    let label = "[Pasted text #${s.paste_count} +${if lines > 1 { "${lines} lines" } else { "${text.len()} chars" }}]"
+    s.pastes.push(Pasted { label: label.clone(), text: text.clone() })
+    label
+}
+
+/// The message with the pasted texts in place of their labels. A label that was edited is just text.
+pub fn draft_text(s: AppState) -> str {
+    let shown = s.input.text()
+    if s.pastes.is_empty() {
+        return shown.clone()
+    }
+    let out = ""
+    let at: u64 = 0
+    // In one pass, so that a label inside of a pasted text stays as it is.
+    while at < shown.len() {
+        let next = shown[at..].find("[Pasted text #") ?? break
+        out.push(shown[at..at + next])
+        at += next
+        match s.pastes.find_index({ paste => shown[at..].starts_with(paste.label) }) {
+            .Some(i) => {
+                out.push(s.pastes[i].text)
+                at += s.pastes[i].label.len()
+            }
+            .None => {
+                out.push("[")
+                at += 1
+            }
+        }
+    }
+    out.push(shown[at..])
+    out
+}
+
+/// Replaces what is in the composer.
+fn set_draft(mut s: AppState, text: str) {
+    clear_draft(mut s)
+    let shown = fold_paste(mut s, text)
+    s.input.set_text(shown)
+}
+
+fn clear_draft(mut s: AppState) {
+    s.input.clear()
+    s.pastes = []
+    s.paste_count = 0
+}
+
+/// Walks the messages sent before. Past the latest comes back the unsent draft. Commands are left
+/// out, because their menu would take the arrows.
+fn browse_history(mut s: AppState, down: bool) {
+    let count = s.input_history.len()
+    let at = s.history_pos ?? count
+    if down {
+        if s.history_pos.is_none() {
+            return
+        }
+        at += 1
+        while at < count && s.input_history[at].starts_with("/") {
+            at += 1
+        }
+        let text = if at < count { s.input_history[at].clone() } else { s.history_draft.clone() }
+        set_draft(mut s, text)
+        s.history_pos = if at < count { .Some(at) } else { .None }
+        return
+    }
+    while at > 0 {
+        at -= 1
+        if !s.input_history[at].starts_with("/") {
+            if s.history_pos.is_none() {
+                s.history_draft = draft_text(s)
+            }
+            let text = s.input_history[at].clone()
+            set_draft(mut s, text)
+            s.history_pos = .Some(at)
+            return
+        }
+    }
+}
+
+fn remember_input(mut s: AppState, text: str) {
+    s.history_pos = .None
+    if s.input_history.is_empty() || s.input_history[s.input_history.len() - 1] != text {
+        s.input_history.push(text.clone())
+        // Somebody may have typed a key behind it.
+        if !text.starts_with("/connect") {
+            s.typed.push(text.clone())
+        }
+    }
+}
+
+/// The latest message before `end` that contains the query, whatever the case.
+fn find_input(s: AppState, query: str, end: u64) -> Option<u64> {
+    if query.is_empty() {
+        return .None
+    }
+    let wanted = query.lower()
+    for i in 0..end {
+        let at = end - 1 - i
+        if s.input_history[at].lower().contains(wanted) {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+fn begin_search(mut s: AppState) { s.search = .Some(Search { draft: draft_text(s) }) }
+
+fn search_key(mut s: AppState, ev: tui.KeyEvent) {
+    let .Some(search) = std.mem.take(mut s.search) else { return }
+    let count = s.input_history.len()
+    if ev.code == terminal.KEY_ESCAPE || is_ctrl(ev, 'g') {
+        set_draft(mut s, search.draft)
+        return
+    }
+    // The message found stays in the composer, to be sent or changed.
+    if ev.code == terminal.KEY_ENTER || ev.code == terminal.KEY_TAB {
+        return
+    }
+    let next = if is_ctrl(ev, 'r') {
+        let older = find_input(s, search.query, search.at ?? count)
+        Search { at: if older.is_some() { older } else { search.at }, ..search }
+    } else if ev.code == terminal.KEY_BACKSPACE {
+        let query = search.query[0..search.query.floor_char_boundary(search.query.len() - std.num.min(1, search.query.len()))].clone()
+        Search { at: find_input(s, query, count), query, ..search }
+    } else if ev.code >= 32 && ev.code < 0xE000 && (ev.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        let query = search.query.clone()
+        std.text.push_char(mut query, std.text.Char(ev.code))
+        Search { at: find_input(s, query, count), query, ..search }
+    } else {
+        search
+    }
+    if next.at is .Some(at) {
+        let found = s.input_history[at].clone()
+        set_draft(mut s, found)
+    }
+    s.search = .Some(next)
+}
+
+/// Sets the message aside, or brings it back (Ctrl+S).
+fn stash(mut s: AppState) {
+    let text = draft_text(s).trim().clone()
+    if !text.is_empty() {
+        s.stashed = text
+        clear_draft(mut s)
+    } else if !s.stashed.is_empty() {
+        let kept = std.mem.replace(mut s.stashed, "")
+        set_draft(mut s, kept)
+    }
+}
+
+/// The line above the composer about searching and what was set aside.
+fn composer_note(s: AppState) -> Option<Row> {
+    if s.search is .Some(search) {
+        let found = if search.query.is_empty() { "type to look for an earlier message" } else if search.at.is_none() { "nothing found" } else { "Ctrl+R older · Enter take it · Esc back" }
+        return .Some(Row { pieces: [Piece { text: "  Search · ", ink: .Accent }, Piece { text: "${search.query}▏", ink: .User }, Piece { text: "  ${found}", ink: .Muted }] })
+    }
+    if s.stashed.is_empty() { .None } else { .Some(Row { pieces: [Piece { text: "  Set aside · ", ink: .Accent }, Piece { text: gambit.files.shorten(gambit.files.one_line(s.stashed), 60), ink: .User }, Piece { text: "  Ctrl+S brings it back", ink: .Muted }] }) }
+}

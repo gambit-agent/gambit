@@ -212,6 +212,7 @@ fn run_turn(
         interrupted: outcome.interrupted,
     })
     look_around(line, ready.agent.workspace.root)
+    tell_known(line, ready)
     let ended: gambit.loops.Outcome = if outcome.interrupted { .Interrupted } else if outcome.error.is_some() { .Failed } else { .Done }
     (outcome.messages.clone(), ended)
 }
@@ -256,6 +257,14 @@ fn compact(
 fn look_around(line: Line, root: str) needs { terminal.TermWakeSys, std.sys.Fs } {
     tell(line, Msg.Branch { name: branch_of(root) })
     tell(line, Msg.Files { files: gambit.mentions.workspace_files(root) })
+}
+
+/// Tells the UI which command files and agents there are.
+pub fn tell_known(line: Line, ready: gambit.launch.Ready) needs { terminal.TermWakeSys, std.sys.Fs } {
+    let commands: Vec<SlashCommand> = gambit.commands.installed(ready.agent.workspace.commands).map { command =>
+        SlashCommand { name: "/${command.id}", description: "${command.description}${if command.hint.is_empty() { "" } else { " ${command.hint}" }} (${command.scope})" }
+    }
+    tell(line, Msg.Known { commands, agents: gambit.launch.mentionable(ready).map { role => (role.name.clone(), role.description.clone()) } })
 }
 
 /// Runs a command the user typed and shows it like one of the model's.
@@ -445,7 +454,7 @@ pub fn work(
         }
         match job {
             .Run(prompt) => {
-                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_prompt(ready, prompt), source).0
+                messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_message(ready, prompt, board.tasks(session.id)), source).0
                 source = ""
             }
             .Continue => {
@@ -457,6 +466,13 @@ pub fn work(
                     source = ""
                 }
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Custom { name, argument } => match try gambit.launch.start_command(ready, name, argument, { => is_stopping(controls) }) {
+                .Ok(start) => {
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Could not run ${name}: ${error.message}"), interrupted: is_stopping(controls) }),
             },
             .RunTeam(goal) => {
                 messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_team(ready, goal), source).0

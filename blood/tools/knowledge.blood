@@ -1,4 +1,4 @@
-/// `writeMemory`, `deleteMemory` and `activateSkill`.
+/// `writeMemory`, `deleteMemory`, `activateSkill` and `slashCommand`.
 namespace gambit.tools
 
 /// Something that leaves only some tools, such as a skill in use.
@@ -37,4 +37,50 @@ pub fn activate(ws: Workspace, name: str) -> (str, Active) needs { std.sys.Fs } 
         gambit.skills.SkillError { message } => fail ToolError { message: message.clone() }
     }
     (skill.instructions(), Active { source: "skill \"${skill.name}\"", allowed: skill.allowed_tools.clone() })
+}
+
+/// How long a shell command inside of a command may take.
+const SHELL_LIMIT_NS: u64 = 120_000_000_000
+
+pub fn find_command(ws: Workspace, name: str) -> gambit.commands.Command needs { std.sys.Fs } fails { ToolError } {
+    gambit.commands.find(gambit.commands.installed(ws.commands), name) catch {
+        gambit.commands.CommandError { message } => fail ToolError { message: message.clone() }
+    }
+}
+
+fn limit_of(command: gambit.commands.Command) -> Active { Active { source: "/${command.id}", allowed: command.allowed_tools.clone() } }
+
+/// A command for the model. Shell commands in it do not run by themselves: the model has to run
+/// them with `bash`, where the user's rules apply.
+fn read_command(ws: Workspace, args: SlashCommandArgs) -> (str, Active) needs { std.sys.Fs } fails { ToolError } {
+    let command = find_command(ws, args.name)?
+    if command.by_user_only {
+        fail ToolError { message: "Only the user can start /${command.id}." }
+    }
+    let arguments = args.arguments ?? ""
+    let out = ""
+    for part in gambit.commands.parts_of(command.fill(arguments)) {
+        out.push(match part {
+            .Text(text) => text.clone(),
+            .Shell(line) => "[run this with bash and use its output here: ${line}]",
+        })
+    }
+    ("${command.heading(arguments)}\n\n${out.trim()}", limit_of(command))
+}
+
+/// A command the user started, with the output of the shell commands in it.
+pub fn run_command_file(ws: Workspace, name: str, arguments: str, stopped: || -> bool) -> (str, Active) needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let command = find_command(ws, name)?
+    let out = ""
+    for part in gambit.commands.parts_of(command.fill(arguments)) {
+        out.push(match part {
+            .Text(text) => text.clone(),
+            .Shell(line) => {
+                let printed = run_quietly(ws, line, SHELL_LIMIT_NS, stopped)?
+                let (said, failed) = (printed.stdout.trim_end(), printed.stderr.trim_end())
+                "\n```text\ncommand: ${line}\nexit_code: ${printed.code}\n${if said.is_empty() { "stdout: <empty>" } else { "stdout:\n${clip(said, MAX_RESULT_CHARS)}" }}\n${if failed.is_empty() { "stderr: <empty>" } else { "stderr:\n${clip(failed, MAX_RESULT_CHARS)}" }}\n```\n"
+            }
+        })
+    }
+    ("${command.heading(arguments)}\n\n${out.trim()}", limit_of(command))
 }

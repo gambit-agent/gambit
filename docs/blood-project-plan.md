@@ -41,6 +41,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
+| `gambit.commands` | Commands and templates people write as files, and filling them in | |
 | `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
 | `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
@@ -62,7 +63,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
 - [x] `webFetch`, `webSearch`, with rules by site
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
-- [ ] `slashCommand` and commands from `.gambit/commands`
+- [x] `slashCommand` and commands from `.gambit/commands`, prompt templates from `.gambit/prompts`
 - [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
 - [x] MCP servers over stdio and HTTP, of both generations of the protocol, their tools also on demand, `/mcp`, `--mcp-config`. Partly: servers on the network are asked every five minutes whether their tools have changed
 - [ ] `workflow`. Put off until the rest is done; scripts are JavaScript today
@@ -98,9 +99,9 @@ Done means it works and is tested. Partly says what is missing.
 - [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 14 themes with `/themes`
 - [x] Welcome screen with the turning chess piece
 - [x] Highlighted code, Markdown with tables
-- [x] Multi-line composer and pasting. Partly: long pastes are not folded into `[Pasted text]`
-- [x] `@file` mentions with suggestions, `!` commands. Partly: no `@agent`, no prompt templates
-- [ ] Ctrl+R search, Ctrl+S stash
+- [x] Multi-line composer; long pastes are folded into `[Pasted text]`. Partly: a label cannot be opened again
+- [x] `@file` and `@agent` mentions with suggestions, `@template`, `!` commands
+- [x] Prompts of earlier sessions with the arrows and Ctrl+R; Ctrl+S sets one aside
 - [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
 - [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B); the conversation of an agent
 - [x] Change viewer (Ctrl+G or `/diff`), in one column or side by side
@@ -119,7 +120,7 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] `--agent`, `--image`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
-- [x] `/review [fix] [deep] [all] [target]`. Partly: a slash command file named `review` cannot replace it yet, because those are missing
+- [x] `/review [fix] [deep] [all] [target]`
 - [ ] ACP server (`jsonrpc`), trajectory export
 - [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet, and the subcommands `install`, `acp` and others are missing
 - [ ] Remove `src/` and the Bun toolchain
@@ -148,6 +149,9 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Known differences from the TypeScript version
 
+- When the model runs a command file with `slashCommand`, shell commands in it are not run for it: it
+  is told to run them with `bash`, where the user's rules apply. The TypeScript version asked once for
+  all of them.
 - Only a step that the answer itself offers is suggested. The TypeScript version pays a second
   request to guess one when there is none.
 - `/goal run the tests` keeps its first word: `run` is a command only when it stands alone.

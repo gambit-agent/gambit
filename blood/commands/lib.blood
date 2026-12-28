@@ -1,0 +1,289 @@
+/// Finding commands in `.gambit/commands` and templates in `.gambit/prompts`, of the project and the
+/// user, and filling in what was typed after them.
+namespace gambit.commands
+
+const CATALOG_BUDGET: u64 = 15_000
+const MAX_DEPTH: u64 = 6
+
+const INTRO: str = "Execute a custom slash command defined in .gambit/commands (project) or ~/.gambit/commands (user). Use only when a listed command directly matches the task; the result is rendered command content to follow."
+
+/// A folder that holds commands or templates.
+@derive(std.Eq, std.Show)
+pub struct Shelf {
+    pub dir: str,
+    /// `project` or `user`.
+    pub scope: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Command {
+    /// With its folders, such as `git/commit`.
+    pub id: str,
+    pub name: str,
+    pub scope: str,
+    pub description: str,
+    /// What to type after it, such as `<issue>`.
+    pub hint: str = "",
+    /// The only tools a turn may use with it. Empty for no limit.
+    pub allowed_tools: Vec<str> = [],
+    pub model: str = "",
+    /// Only the user may start it.
+    pub by_user_only: bool = false,
+    pub body: str,
+}
+
+/// Why a command cannot be used.
+@derive(std.Eq, std.Show)
+pub struct CommandError {
+    pub message: str,
+}
+
+fn both(root: str, data_dir: str, folder: str) -> Vec<Shelf> {
+    [
+        Shelf { dir: gambit.paths.resolve(root, ".gambit/${folder}"), scope: "project" },
+        Shelf { dir: gambit.paths.join(data_dir, folder), scope: "user" },
+    ]
+}
+
+pub fn shelves(root: str, data_dir: str) -> Vec<Shelf> { both(root, data_dir, "commands") }
+
+pub fn template_shelves(root: str, data_dir: str) -> Vec<Shelf> { both(root, data_dir, "prompts") }
+
+fn first_line(text: str) -> str {
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            let from: u64 = 0
+            while from < line.len() && line.byte(from) == '#' {
+                from += 1
+            }
+            return line[from..].trim().clone()
+        }
+    }
+    ""
+}
+
+/// `folder` is where it is below the shelf, as in `git/`.
+fn parse_command(shelf: Shelf, text: str, folder: str, name: str) -> Command {
+    let doc = gambit.files.parse(text)
+    let description = gambit.files.one_line(doc.get("description"))
+    Command {
+        id: "${folder}${name}",
+        name: name.clone(),
+        scope: shelf.scope.clone(),
+        description: if description.is_empty() { first_line(doc.body) } else { description },
+        hint: gambit.files.one_line(doc.get("argument-hint")),
+        allowed_tools: gambit.files.split_tools(doc.get("allowed-tools")),
+        model: doc.get("model"),
+        by_user_only: std.text.lower(doc.get("disable-model-invocation")) == "true",
+        body: doc.body.trim().clone(),
+    }
+}
+
+fn collect(shelf: Shelf, dir: str, prefix: str, depth: u64, mut out: Vec<Command>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = gambit.paths.join(dir, entry.name)
+        if entry.kind is .Dir && depth < MAX_DEPTH {
+            collect(shelf, path, "${prefix}${entry.name}/", depth + 1, mut out)
+        } else if entry.kind is .File && entry.name.ends_with(".md") && gambit.files.read(path) is .Some(text) {
+            let name = entry.name[0..entry.name.len() - 3].clone()
+            out.push(parse_command(shelf, text, prefix, name))
+        }
+    }
+}
+
+/// The commands that can be used, by id. One of the project hides those of the user with its name.
+pub fn installed(shelves: Vec<Shelf>) -> Vec<Command> needs { std.sys.Fs } {
+    let out: Vec<Command> = []
+    for shelf in shelves {
+        let found: Vec<Command> = []
+        collect(shelf, shelf.dir, "", 0, mut found)
+        out.append_move(found.filter { command => !out.any({ other => other.name == command.name && other.scope != command.scope }) })
+    }
+    out.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    out
+}
+
+/// The command someone means: by its id, or by its name alone when only one has it.
+pub fn find(commands: Vec<Command>, name: str) -> Command fails { CommandError } {
+    let wanted = if name.trim().starts_with("/") { name.trim()[1..].clone() } else { name.trim().clone() }
+    for command in commands {
+        if command.id == wanted {
+            return command.clone()
+        }
+    }
+    let named = commands.filter { command => command.name == wanted }
+    if named.len() == 1 {
+        return named[0].clone()
+    }
+    let options: Vec<str> = named.map { command => "/${command.id}" }
+    fail CommandError { message: if options.is_empty() { "No command is named /${wanted}." } else { "Several commands are named /${wanted}. Use one of: ${std.text.join(options, ", ")}" } }
+}
+
+/// What the model reads to choose a command. Empty when there is none for it.
+pub fn catalog(commands: Vec<Command>) -> str {
+    let open = commands.filter { command => !command.by_user_only && !command.description.is_empty() }
+    if open.is_empty() {
+        return ""
+    }
+    let out = "${INTRO}\nAvailable commands:"
+    for i in 0..open.len() {
+        let command = open[i]
+        let hint = if command.hint.is_empty() { "" } else { " [args: ${command.hint}]" }
+        let tools = if command.allowed_tools.is_empty() { "" } else { " [tools: ${std.text.join(command.allowed_tools, ", ")}]" }
+        let line = "\n/${command.id}${hint} - ${command.description} (${command.scope})${tools}"
+        if out.len() + line.len() > CATALOG_BUDGET {
+            return "${out}\n... (${open.len() - i} more commands)"
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Splits what was typed after a command. Quotes hold words together.
+fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let (quote, is_open): (u8, bool) = (0, false)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else {
+                word.push(text[i..i + 1])
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            is_open = true
+        } else if std.text.is_ascii_space(c) {
+            if is_open || !word.is_empty() {
+                out.push(std.mem.replace(mut word, ""))
+            }
+            is_open = false
+        } else {
+            word.push(text[i..i + 1])
+        }
+    }
+    if is_open || !word.is_empty() {
+        out.push(word)
+    }
+    out
+}
+
+/// The body with `$ARGUMENTS`, `$1`, `$2` and so on filled in. What is filled in is never looked
+/// through again.
+pub fn Command.fill(command: Command, arguments: str) -> str {
+    let words = split_words(arguments)
+    let body = command.body
+    let out = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let next = body[at..].find("$$") ?? break
+        out.push(body[at..at + next])
+        at += next + 1
+        if body[at..].starts_with("ARGUMENTS") {
+            out.push(arguments.trim())
+            at += 9
+            continue
+        }
+        let end = at
+        while end < body.len() && std.text.is_ascii_digit(body.byte(end)) {
+            end += 1
+        }
+        let number = std.num.parse_u64(body[at..end]) ?? 0
+        if number == 0 {
+            out.push("$$")
+            continue
+        }
+        if number <= words.len() {
+            out.push(words[number - 1])
+        }
+        at = end
+    }
+    out.push(body[at..])
+    out
+}
+
+/// A template with `{{ARGUMENTS}}`, `{{1}}` and named values such as `{{issue}}` from `issue=12`
+/// filled in.
+pub fn Command.fill_template(command: Command, arguments: str) -> str {
+    let words = split_words(arguments)
+    let body = command.body
+    let out = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let next = body[at..].find("{{") ?? break
+        let end = body[at + next..].find("}}") ?? break
+        out.push(body[at..at + next])
+        let key = std.text.lower(body[at + next + 2..at + next + end])
+        let number = std.num.parse_u64(key) ?? 0
+        if key == "arguments" {
+            out.push(arguments.trim())
+        } else if number > 0 {
+            out.push(if number <= words.len() { words[number - 1].clone() } else { "" })
+        } else {
+            for word in words {
+                if std.text.lower(word).starts_with("${key}=") {
+                    out.push(word[key.len() + 1..])
+                    break
+                }
+            }
+        }
+        at += next + end + 2
+    }
+    out.push(body[at..])
+    out.trim().clone()
+}
+
+/// A body taken apart: text, and shell commands whose output goes between.
+@derive(std.Eq, std.Show)
+pub enum Part {
+    Text { text: str },
+    Shell { command: str },
+}
+
+/// Finds `` !`command` `` anywhere, and `! command` on a line of its own.
+pub fn parts_of(body: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let text = ""
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        if i > 0 {
+            text.push("\n")
+        }
+        let line = lines[i]
+        let plain = line.trim()
+        if plain.starts_with("!") && !plain.starts_with("!`") && plain.len() > 1 && !plain[1..].trim().is_empty() && !plain.starts_with("![") {
+            out.push(.Text(std.mem.replace(mut text, "")))
+            out.push(.Shell(plain[1..].trim().clone()))
+            continue
+        }
+        let at: u64 = 0
+        while at < line.len() {
+            let next = line[at..].find("!`") ?? break
+            let end = line[at + next + 2..].find("`") ?? break
+            text.push(line[at..at + next])
+            let command = line[at + next + 2..at + next + 2 + end].trim().clone()
+            if !command.is_empty() {
+                out.push(.Text(std.mem.replace(mut text, "")))
+                out.push(.Shell(command))
+            }
+            at += next + end + 3
+        }
+        text.push(line[at..])
+    }
+    out.push(.Text(text))
+    out.filter { part => if part is .Text(words) { !words.is_empty() } else { true } }
+}
+
+/// What the model reads before the content.
+pub fn Command.heading(command: Command, arguments: str) -> str {
+    let lines: Vec<str> = ["Command · /${command.id}", "Scope · ${command.scope}"]
+    if !arguments.trim().is_empty() {
+        lines.push("Arguments · ${arguments.trim()}")
+    }
+    if !command.allowed_tools.is_empty() {
+        lines.push("Allowed tools · ${std.text.join(command.allowed_tools, ", ")}")
+    }
+    std.text.join(lines, "\n")
+}

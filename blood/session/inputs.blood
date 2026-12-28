@@ -1,0 +1,70 @@
+/// What the user typed in earlier sessions, in the files of the TypeScript version: one per run of
+/// Gambit in `~/.gambit/sessions`.
+namespace gambit.session
+
+const MAX_INPUTS: u64 = 1_000
+/// Only the latest files are read.
+const MAX_INPUT_FILES: u64 = 20
+
+@derive(std.Json)
+struct InputLine {
+    sessionId: str = "",
+    id: str = "",
+    role: str = "",
+    content: str = "",
+    timestamp: str = "",
+}
+
+/// Where this run of Gambit keeps what is typed.
+@derive(std.Eq, std.Show)
+pub struct InputLog {
+    dir: str,
+    id: str,
+}
+
+/// A log for this run. Its file is made with the first input.
+pub fn InputLog.new(data_dir: str) -> InputLog needs { std.sys.Random } {
+    let id = if (try std.Uuid.v4()) is .Ok(made) { made.text() } else { "none" }
+    InputLog { dir: gambit.paths.join(data_dir, "sessions"), id }
+}
+
+/// Everything typed before, oldest first.
+pub fn InputLog.earlier(log: InputLog) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<(i64, str)> = []
+    for entry in std.sys.Fs.list(log.dir) ?? [] {
+        if entry.kind is .File && entry.name.starts_with("history-") && entry.name.ends_with(".jsonl") {
+            let path = gambit.paths.join(log.dir, entry.name)
+            let known = std.sys.Fs.stat(path) ?? continue
+            files.push((known.modified.ns, path))
+        }
+    }
+    files.sort_by { a, b => b.0.cmp(a.0) }
+    let lines: Vec<(i64, str)> = []
+    for i in 0..std.num.min(files.len(), MAX_INPUT_FILES) {
+        for text in (std.sys.Fs.read_text(files[i].1) ?? "").lines() {
+            let parsed: Option<InputLine> = try { .Some(std.json.decode<InputLine>(text)?) } catch { std.json.Bad { .. } => .None }
+            if parsed is .Some(line) && line.role == "user" && !line.content.trim().is_empty() {
+                let time = std.time.parse_rfc3339(line.timestamp) ?? continue
+                lines.push((time.ns, line.content.clone()))
+            }
+        }
+    }
+    lines.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = lines.map { line => line.1.clone() }
+    out.slice(out.len() - std.num.min(out.len(), MAX_INPUTS), out.len())
+}
+
+/// Keeps what was just sent. False when it cannot be saved.
+pub fn InputLog.keep(log: InputLog, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id = std.Uuid.v4() ?? return false
+    let line = InputLine { sessionId: log.id.clone(), id: id.text(), role: "user", content: text.clone(), timestamp: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    try {
+        std.sys.Fs.make_dir_all(log.dir)?
+        let fd = std.sys.Fs.open(gambit.paths.join(log.dir, "history-${log.id}.jsonl"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(line)}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

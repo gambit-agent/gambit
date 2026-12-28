@@ -624,3 +624,14 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - One `Esc` no longer clears a draft; two do, and the up arrow brings it back.
 - **Checked** on Windows 11 in the terminal UI: two edits undone and redone, the viewer in both
   layouts, `/fork` and `/tree`.
+
+### Composer, command files and mentions (2026-12-27)
+
+- **New package:** `gambit.commands` for `.gambit/commands` and `.gambit/prompts` of the project and
+  the user. They show up in the `/` menu and in `/help`, and also work with `gambit -p` and in loops. A
+  file named `review` takes the place of `/review`.
+- `@reviewer` in a message tells the model to give that agent its work, and which task it had before.
+- What was typed is kept in `~/.gambit/sessions` in the form of the TypeScript version, except for
+  `/connect`, because a key may follow it.
+- **Checked** on Windows 11 in the terminal UI. Memory after a resumed 20 MB conversation (85 MB), the
+  idle CPU and the time per turn are what they were after the performance pass.

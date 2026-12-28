@@ -1,0 +1,38 @@
+namespace gambit.commands
+
+priv fn command(body: str) -> Command { Command { id: "x", name: "x", scope: "user", description: "d", body: body.clone() } }
+
+test "commands are found in folders, and those of the project come first" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/w/.gambit/commands/fix.md", "---\ndescription: Fix an issue\nargument-hint: <issue>\nallowed-tools: Read, Bash(git add:*)\n---\nFix $$1.")?
+        gambit.files.save("/w/.gambit/commands/git/commit.md", "# Commit it\nNow.")?
+        gambit.files.save("/d/commands/fix.md", "mine")?
+        gambit.files.save("/d/commands/a/deploy.md", "---\ndisable-model-invocation: true\n---\nGo")?
+        gambit.files.save("/d/commands/b/deploy.md", "Go")?
+        gambit.files.save("/d/commands/notes.txt", "no")?
+        let all = installed(shelves("/w", "/d"))
+        assert all.map({ one => one.id.clone() }) == ["a/deploy", "b/deploy", "fix", "git/commit"]
+        assert all[2].scope == "project" && all[2].allowed_tools == ["Read", "Bash(git add:*)"] && all[3].description == "Commit it"
+        assert find(all, "/commit")?.id == "git/commit" && find(all, "a/deploy")?.by_user_only
+        let why: Vec<str> = []
+        for name in ["deploy", "nope"] {
+            try { let _ = find(all, name)? } catch { CommandError { message } => why.push(message.clone()) }
+        }
+        assert why == ["Several commands are named /deploy. Use one of: /a/deploy, /b/deploy", "No command is named /nope."]
+        let listed = catalog(all)
+        assert listed.contains("\n/fix [args: <issue>] - Fix an issue (project) [tools: Read, Bash(git add:*)]") && !listed.contains("a/deploy") && catalog([]).is_empty()
+        assert installed(shelves("/none", "/none")).is_empty()
+    }
+}
+
+test "what was typed is filled in once" {
+    assert command("Fix $$1 and $$2 ($$3) of $$ARGUMENTS, $$0 $$HOME $$").fill("'a b' $$1") == "Fix a b and $$1 () of 'a b' $$1, $$0 $$HOME $$"
+    assert command("{{1}} {{ARGUMENTS}} {{Issue}} {{none}}| {{ open").fill_template("\"{{2}}\" issue=12") == "{{2}} \"{{2}}\" issue=12 12 | {{ open"
+}
+
+test "shell commands are told from text" {
+    assert parts_of("Now:\n! git status\nand !`git log -1` too\n![image](x)\nWow!") == [
+        Part.Text("Now:\n"), .Shell("git status"), .Text("\nand "), .Shell("git log -1"), .Text(" too\n![image](x)\nWow!"),
+    ]
+    assert parts_of("plain") == [Part.Text("plain")]
+}

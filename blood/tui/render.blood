@@ -142,7 +142,7 @@ fn menu_title(typed: str, counted: str) -> Row {
 
 /// How many entries of the menu above the composer are scrolled out of view.
 fn first_suggestion(s: AppState) -> u64 {
-    let count = if s.mention_items.is_empty() { menu_items(s.input.text()).len() } else { s.mention_items.len() }
+    let count = if s.mention_items.is_empty() { menu_items(s.input.text(), s.commands).len() } else { s.mention_items.len() }
     if count == 0 {
         return 0
     }
@@ -150,16 +150,26 @@ fn first_suggestion(s: AppState) -> u64 {
     if selected >= MENU_ROWS { selected + 1 - MENU_ROWS } else { 0 }
 }
 
+/// What the agent `item` of the menu is for, or nothing for a file.
+fn agent_about(s: AppState, item: str) -> str {
+    let name = if item.starts_with("agent-") { item[6..].clone() } else { item.clone() }
+    match s.agents.find_index({ agent => agent.0 == name }) {
+        .Some(at) => if item != name || !s.files.contains(name) { s.agents[at].1.clone() } else { "" },
+        .None => "",
+    }
+}
+
 /// Suggested files, scrolled so that the selected one is in view.
 fn mention_rows(s: AppState, query: str) -> Vec<Row> {
     let count = s.mention_items.len()
     let selected = s.menu_index % count
     let position = if count > MENU_ROWS { " · ${selected + 1}/${count}" } else { "" }
-    let out: Vec<Row> = [menu_title("@${query}", "${count} ${if count == 1 { "file" } else { "files" }}${position}")]
+    let out: Vec<Row> = [menu_title("@${query}", "${count} ${if s.mention_items.any({ item => !agent_about(s, item).is_empty() }) { if count == 1 { "match" } else { "matches" } } else if count == 1 { "file" } else { "files" }}${position}")]
     let from = first_suggestion(s)
     for i in from..std.num.min(count, from + MENU_ROWS) {
         out.push(if i == selected {
-            Row { ground: .Some(.Accent), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Background, bold: true }] }
+            let about = agent_about(s, s.mention_items[i])
+            Row { ground: .Some(.Accent), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Background, bold: true }, Piece { text: if about.is_empty() { "" } else { "  agent · ${about}" }, ink: .Background }] }
         } else {
             Row { ground: .Some(.Panel), pieces: [Piece { text: " ${s.mention_items[i]}", ink: .Body }] }
         })
@@ -176,7 +186,7 @@ fn menu_rows(s: AppState) -> Vec<Row> {
     if !menu_open(typed) || s.picker.is_some() {
         return []
     }
-    let items = menu_items(typed)
+    let items = menu_items(typed, s.commands)
     if items.is_empty() {
         return []
     }
@@ -209,6 +219,9 @@ fn strip_rows(s: AppState, with_sidebar: bool, cols: u64) -> Vec<Row> {
     }
     if !with_sidebar && !s.todos.is_empty() {
         out.push(Row { pieces: fit([Piece { text: "  Todos ", ink: .Accent }, Piece { text: summarize_todos(s.todos), ink: .Muted }], cols) })
+    }
+    if composer_note(s) is .Some(note) {
+        out.push(Row { pieces: fit(note.pieces, cols) })
     }
     for i in s.waiting.len() - std.num.min(s.waiting.len(), 3)..s.waiting.len() {
         out.push(Row { pieces: fit([Piece { text: "  Next step · ", ink: .Accent }, Piece { text: gambit.files.one_line(s.waiting[i]), ink: .User }], cols) })
