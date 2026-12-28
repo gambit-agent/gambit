@@ -109,7 +109,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `mermaid` diagrams: flowcharts, state and sequence diagrams, pies. Others show their source
 - [x] Trust question, form for questions, plan review
 - [x] Thinking is saved with the conversation
-- [x] Messages to a running turn. Partly: a waiting one cannot be edited
+- [x] Messages to a running turn; the up arrow takes back one that waits
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
 - [x] `/swarm`
 - [ ] `/workflow`
