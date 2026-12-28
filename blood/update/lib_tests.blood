@@ -59,6 +59,25 @@ test "the next pre-release is found in the list, unless there is a full release"
     }
 }
 
+test "a connection that crawls is given up for a new one, but not forever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let transport = Transport { is_local: true, idle_ms: 5_000, patience_ms: 100 }
+        let (first, asked) = scope {
+            let server = fork { serve(listener, [reply("200 OK", 20, "0123456789~abcdefghij"), reply("206 Partial Content", 3, "end")]) }
+            let got: Vec<u8> = []
+            let is_slow = fetch_rest("http://127.0.0.1:${port}/a", transport, 1_000, mut got, { _, _ => () }) is .Broken(why) && why == "the connection was too slow"
+            let kept = got.len()
+            // Whoever wants no speed gets all of it.
+            let is_done = fetch_rest("http://127.0.0.1:${port}/a", transport, 0, mut got, { _, _ => () }) is .Done
+            ((is_slow, kept >= 10 && kept < 20, is_done), std.tasks.Task.join_ok(move server))
+        }
+        assert first == (true, true, true) && asked[1].contains("Range: bytes=1")
+    }
+}
+
 test "a manifest names the version and the program for this computer" {
     let sum = "AB".repeat(32)
     let text = "{\"version\":\"1.2.3\",\"platforms\":{\"linux-x64\":{\"checksum\":\"${sum}\"}}}"
@@ -69,7 +88,7 @@ test "a manifest names the version and the program for this computer" {
 
 /// Answers one request after the other, each with what `answers` says for it. Hangs up after what
 /// it has sent, however much it promised. Answers with the requests it got.
-priv fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+priv fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
     let out: Vec<str> = []
     for answer in answers {
         let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return out }
@@ -81,7 +100,13 @@ priv fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sy
             }
         }
         out.push(std.text.from_utf8_lossy(asked))
-        std.sys.Net.send(fd, std.bytes.of_str(answer)) ?? ()
+        // What comes after the mark crawls.
+        let at = answer.find("~") ?? answer.len()
+        std.sys.Net.send(fd, std.bytes.of_str(answer[0..at])) ?? ()
+        for i in at + 1..std.num.max(answer.len(), at + 1) {
+            let _ = std.sys.Clock.sleep(std.time.millis(40))
+            std.sys.Net.send(fd, std.bytes.of_str(answer[i..i + 1])) ?? ()
+        }
         std.sys.Net.close_quiet(move fd)
     }
     out

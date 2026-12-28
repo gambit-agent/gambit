@@ -1,7 +1,12 @@
-/// Downloads that survive connections that go dead halfway, which happens with GitHub now and then.
+/// Downloads that survive connections that go dead halfway or crawl, which happens with GitHub now
+/// and then. The next connection is mostly fast.
 namespace gambit.update
 
 const ATTEMPTS: u64 = 6
+/// The first attempts want this many bytes a second. The others do not: a slow line has to get
+/// there, too.
+const PICKY_ATTEMPTS: u64 = 3
+const LEAST_SPEED: u64 = 100_000
 const MAX_REDIRECTS: u64 = 5
 const MAX_BYTES: u64 = 500_000_000
 
@@ -17,6 +22,8 @@ pub struct Transport {
     pub is_local: bool = false,
     /// Silence after which a connection counts as dead.
     pub idle_ms: u64 = 10_000,
+    /// How long a connection may be too slow.
+    pub patience_ms: u64 = 10_000,
 }
 
 /// How one connection ended.
@@ -29,8 +36,9 @@ enum Fetched {
     Refused { why: str },
 }
 
-/// Fetches what is still missing of `url` into `got`.
-fn fetch_rest(url: str, transport: Transport, mut got: Vec<u8>, seen: |u64, u64| -> ()) -> Fetched needs {
+/// Fetches what is still missing of `url` into `got`, unless it comes with fewer than `least` bytes
+/// a second.
+fn fetch_rest(url: str, transport: Transport, least: u64, mut got: Vec<u8>, seen: |u64, u64| -> ()) -> Fetched needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -68,11 +76,21 @@ fn fetch_rest(url: str, transport: Transport, mut got: Vec<u8>, seen: |u64, u64|
         }
         let total = got.len() + (std.num.parse_u64(stream.header("Content-Length") ?? "0") ?? 0)
         let result: Fetched = .Done
+        let (since, before) = (std.sys.Clock.now(), got.len())
         loop {
             match try stream.next_chunk() {
                 .Ok(.Some(bytes)) => {
                     got.append_move(bytes)
                     seen(got.len(), total)
+                    let took_ms = (std.sys.Clock.now() - since) / 1_000_000
+                    if took_ms >= transport.patience_ms && got.len() < total {
+                        if (got.len() - before) * 1_000 / took_ms < least {
+                            result = .Broken("the connection was too slow")
+                            break
+                        }
+                        since = std.sys.Clock.now()
+                        before = got.len()
+                    }
                 }
                 .Ok(.None) => break,
                 .Err(error) => {
@@ -105,7 +123,7 @@ pub fn download(url: str, transport: Transport, seen: |u64, u64| -> ()) -> Optio
         if attempt > 0 {
             let _ = std.sys.Clock.sleep(std.time.millis(if transport.is_local { 10 } else { 1_000 }))
         }
-        match fetch_rest(url, transport, mut got, seen) {
+        match fetch_rest(url, transport, if attempt < PICKY_ATTEMPTS { LEAST_SPEED } else { 0 }, mut got, seen) {
             .Done => return .Some(got),
             .Missing => return .None,
             .Refused(why) => fail UpdateError { message: "The download failed: ${why}." },
