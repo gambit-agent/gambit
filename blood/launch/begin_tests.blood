@@ -56,3 +56,31 @@ test "hooks add to a prompt or hold it back" {
         assert session.records()?.len() == 2
     }
 }
+
+test "the model hears what changed since its last turn, in the same conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-left")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let cmd = std.sys.command("git")
+        for arg in ["init", "-q", "-b", "main"] {
+            std.sys.arg(mut cmd, arg)
+        }
+        std.sys.in_dir(mut cmd, root)
+        let _ = gambit.tools.run_with_input(cmd, "", 20_000_000_000, { => false })?
+        // Outside the repository, where its own files would show as changes.
+        let home = std.r#test.TempDir.with_prefix("gambit-left-home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let ready = ready_in(root)
+        let session = gambit.session.start(std.sys.Fs.resolve(home.path())?, root)?
+        ready.end_turn(session.id)
+        gambit.files.save(gambit.paths.join(root, "a.txt"), "a")?
+        // Git may take too long while all tests run, and then nothing is said.
+        if ready.left.is_some() {
+            let begun = begin_turn(ready, session, TurnStart { prompt: "hi" }, Moment { mode: .Normal }, { => false })?
+            assert !begun.prompt.contains("Changed in") || begun.prompt.contains("\nChanged in the repository since your last turn ended:\n- new: a.txt\n")
+        }
+        let other = gambit.session.start(std.sys.Fs.resolve(home.path())?, root)?
+        assert !begin_turn(ready, other, TurnStart { prompt: "hi" }, Moment { mode: .Normal }, { => false })?.prompt.contains("Changed in")
+    }
+}

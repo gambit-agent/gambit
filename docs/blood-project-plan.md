@@ -80,7 +80,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Step limit, `--max-cost`
 - [x] System prompt: `system.prompt.md` of the workspace, `AGENTS.md`, memories, skills, environment
 - [x] Built-in skills `gambit` and `gambit-config`, in every folder. They describe this version: change them with each feature, then run `blood run gambit.pack.main`
-- [x] Turn context: time, mode, plan file, running work. Partly: not what changed in the repository since the last turn
+- [x] Turn context: time, mode, plan file, running work, and what changed in the repository since the last turn
 - [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
 - [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
@@ -107,7 +107,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Multi-line composer; long pastes are folded into `[Pasted text]`, which `Ctrl+Y` opens
 - [x] `@file` and `@agent` mentions with suggestions, `@template`, `!` commands
 - [x] Prompts of earlier sessions with the arrows and Ctrl+R; Ctrl+S sets one aside
-- [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
+- [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Over SSH the terminal copies (OSC 52)
 - [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B) with a search (`/`); the conversation of an agent
 - [x] Change viewer (Ctrl+G or `/diff`), in one column or side by side
 - [x] `mermaid` diagrams: flowcharts, state and sequence diagrams, pies. Others show their source

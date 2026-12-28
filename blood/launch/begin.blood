@@ -64,7 +64,7 @@ fn time_text() -> str needs { std.sys.Clock } {
 
 /// What the model is told with a prompt. It is saved with the prompt instead of being in the system
 /// prompt, where a clock would cost the provider's cache with every request.
-fn moment_text(ready: Ready, moment: Moment) -> str needs { std.sys.Clock } {
+fn moment_text(ready: Ready, moment: Moment, changed: Vec<str>) -> str needs { std.sys.Clock } {
     let lines: Vec<str> = ["Time: ${time_text()}", "Permission mode: ${mode_name(moment.mode)}"]
     if moment.mode is .Plan {
         lines.push("Plan file: ${ready.agent.workspace.plan}")
@@ -72,6 +72,12 @@ fn moment_text(ready: Ready, moment: Moment) -> str needs { std.sys.Clock } {
     if !moment.running.is_empty() {
         lines.push("Working in the background:")
         for line in moment.running {
+            lines.push(line.clone())
+        }
+    }
+    if !changed.is_empty() {
+        lines.push("Changed in the repository since your last turn ended:")
+        for line in changed {
             lines.push(line.clone())
         }
     }
@@ -125,12 +131,27 @@ pub fn begin_turn(ready: Ready, session: gambit.session.Session, start: TurnStar
         session.add_hidden(text)?
         before.push(gambit.providers.user_message(text.clone()))
     }
-    let notes = moment_text(ready, moment)
+    // The first message needs no comparison: the system prompt says how things are.
+    let changed: Vec<str> = match ready.left {
+        .Some((of, before)) => if of == session.id { gambit.review.changes_since(ready.agent.workspace.root, before) } else { [] },
+        .None => [],
+    }
+    let notes = moment_text(ready, moment, changed)
     if !context.is_empty() {
         notes = "${notes}\n\n${gambit.hooks.context_text(context)}"
     }
     session.add_prompt(start.prompt, notes, start.pictures)?
     Begun { before, prompt: gambit.session.with_context(start.prompt, notes), warnings }
+}
+
+/// Notes how a turn leaves the repository, so that the next message can say what changed since.
+/// Call it when the turn ends: what happens later was not part of it.
+pub fn Ready.end_turn(mut ready: Ready, session: str) needs { std.sys.Fs, std.sys.Process } {
+    let earlier: Option<gambit.review.Standing> = if ready.left is .Some((_, before)) { .Some(before.clone()) } else { .None }
+    ready.left = match gambit.review.stand(ready.agent.workspace.root, earlier) {
+        .Some(now) => .Some((session.clone(), now)),
+        .None => .None,
+    }
 }
 
 /// Has the project's own hooks and rules count from now on.
