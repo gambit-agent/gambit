@@ -16,6 +16,25 @@ curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | 
 
 The installer downloads the matching binary for your platform, verifies it against the release `manifest.json`, installs it to the user-local bin directory, and adds that directory to PATH when possible.
 
+## Package managers
+
+The package is called `gambit-agent` where `gambit` is another program, such as the tools for game theory. The command is always `gambit`.
+
+Homebrew, on macOS 15 or later and on Linux:
+
+```bash
+brew install gambit-agent/tap/gambit-agent
+```
+
+Scoop, on Windows:
+
+```powershell
+scoop bucket add gambit https://github.com/gambit-agent/scoop-bucket
+scoop install gambit/gambit
+```
+
+New releases get there within a few hours. Update with `brew upgrade gambit-agent` or `scoop update gambit`. `gambit update` leaves programs of package managers alone and says so.
+
 ## Options
 
 ```bash
