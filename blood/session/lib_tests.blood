@@ -152,3 +152,25 @@ test "what was typed in earlier sessions comes back in order" {
         assert InputLog.new("/nowhere").earlier().is_empty()
     }
 }
+
+test "what a model thought goes back to it, with the whole answer or not at all" {
+    provide { Machine } {
+        let session = start("/data", "/repo")?
+        let own = gambit.providers.Original { model: "anthropic:m", items: "[1]" }
+        session.add_prompt("go", "")?
+        session.add_event(.Thought { text: "hm", original: .Some(own.clone()), calls: 1 })?
+        session.add_event(.ToolEnd { call: call("c1", "read", "{}"), preamble: .None, output: "x", status: .Completed })?
+        // One of these two calls was never saved.
+        session.add_event(.Thought { text: "", original: .Some(own.clone()), calls: 2 })?
+        session.add_event(.ToolEnd { call: call("c2", "read", "{}"), preamble: .None, output: "x", status: .Completed })?
+        session.add_event(.Thought { text: "so", original: .Some(own.clone()), calls: 0 })?
+        session.add_event(.Said { text: "Done." })?
+        session.add_event(.Thought { text: "stopped here", original: .Some(own.clone()), calls: 0 })?
+        session.add_event(.Thought { text: "", original: .None, calls: 0 })?
+        let records = session.records()?
+        let messages = to_messages(records)
+        assert records.len() == 8 && messages.map({ one => one.role.clone() }) == ["user", "assistant", "tool", "assistant", "tool", "assistant"]
+        assert messages[1].original == .Some(own.clone()) && messages[1].tool_calls.len() == 1 && messages[3].original.is_none()
+        assert messages[5].original == .Some(own.clone()) && messages[5].content == .Some("Done.")
+    }
+}

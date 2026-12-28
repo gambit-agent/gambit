@@ -89,7 +89,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] OpenRouter, with the choice of a host for a model
 - [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, `/connect`; `codex/` models with the login of the `codex` program
 - [x] New attempts after network errors and when a provider is busy (`schedule`)
-- [x] What a model thought goes back to it with the next request. Partly: only until Gambit is closed
+- [x] What a model thought goes back to it with the next request, also after a restart
 
 ### Terminal UI
 
@@ -103,15 +103,15 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `@file` and `@agent` mentions with suggestions, `@template`, `!` commands
 - [x] Prompts of earlier sessions with the arrows and Ctrl+R; Ctrl+S sets one aside
 - [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
-- [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B); the conversation of an agent
+- [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B) with a search (`/`); the conversation of an agent
 - [x] Change viewer (Ctrl+G or `/diff`), in one column or side by side
-- [ ] Search in the drawer
 - [ ] Diagrams (`mermaid`)
 - [x] Trust question, form for questions, plan review
-- [ ] Thinking is not saved, so it is missing when a conversation is opened again
+- [x] Thinking is saved with the conversation
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
-- [ ] Commands: `/swarm`, `/workflow`
+- [x] `/swarm`
+- [ ] `/workflow`
 
 ### Around it
 

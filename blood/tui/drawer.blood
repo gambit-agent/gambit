@@ -19,6 +19,9 @@ const LIVE_ROWS: u64 = 8
 pub struct Drawer {
     pub index: u64 = 0,
     pub filter: Filter = .All,
+    /// Only tasks with these words in them, and whether they are being typed.
+    pub query: str = "",
+    pub typing: bool = false,
     /// What the selected task has printed or answered.
     pub output: str = "",
     /// Show more of the output instead of what the agent did.
@@ -47,6 +50,12 @@ fn is_listed(filter: Filter, status: gambit.agent.TaskStatus) -> bool {
     }
 }
 
+/// Whether the words are somewhere in what is known about a task.
+fn is_about(task: gambit.agent.Task, query: str) -> bool {
+    let all: Vec<str> = [task.title.clone(), gambit.agent.name_of(task.kind).clone(), task.status.word().clone(), task.role.clone(), task.model.clone(), task.progress.clone(), task.error.clone(), task.id.clone()]
+    std.text.join(all, " ").lower().contains(query.trim().lower())
+}
+
 fn add_with_children(tasks: Vec<gambit.agent.Task>, id: str, mut out: Vec<gambit.agent.Task>) {
     for task in tasks {
         if task.started_by == id {
@@ -60,9 +69,10 @@ fn add_with_children(tasks: Vec<gambit.agent.Task>, id: str, mut out: Vec<gambit
 /// follows it.
 fn drawer_tasks(s: AppState) -> Vec<gambit.agent.Task> {
     let filter = if s.drawer is .Some(drawer) { drawer.filter } else { Filter.All }
+    let query = if s.drawer is .Some(drawer) { drawer.query.clone() } else { "" }
     let out: Vec<gambit.agent.Task> = []
     for active in [true, false] {
-        let group = s.tasks.filter { task => !task.status.is_over() == active && is_listed(filter, task.status) }
+        let group = s.tasks.filter { task => !task.status.is_over() == active && is_listed(filter, task.status) && is_about(task, query) }
         if !active {
             group.reverse()
         }
@@ -81,6 +91,18 @@ fn drawer_key(mut s: AppState, ev: tui.KeyEvent) {
     let .Some(drawer) = s.drawer.clone() else { return }
     let rows = drawer_tasks(s)
     let selected: Option<gambit.agent.Task> = if rows.is_empty() { .None } else { .Some(rows[drawer.index % rows.len()].clone()) }
+    if drawer.typing {
+        search_drawer(mut s, drawer, ev)
+        return
+    }
+    if ev.code == '/' {
+        s.drawer = .Some(Drawer { typing: true, ..drawer })
+        return
+    }
+    if ev.code == terminal.KEY_ESCAPE && !drawer.query.is_empty() {
+        s.drawer = .Some(Drawer { index: 0, query: "", ..drawer })
+        return
+    }
     if ev.code == terminal.KEY_ESCAPE || is_ctrl(ev, 'b') || ev.code == 'q' {
         s.drawer = .None
         return
@@ -100,7 +122,7 @@ fn drawer_key(mut s: AppState, ev: tui.KeyEvent) {
             .Done => .Failed,
             .Failed => .All,
         }
-        s.drawer = .Some(Drawer { filter: next })
+        s.drawer = .Some(Drawer { filter: next, query: drawer.query.clone() })
         return
     }
     if ev.code == 'o' {
@@ -117,6 +139,20 @@ fn drawer_key(mut s: AppState, ev: tui.KeyEvent) {
         s.drawer = .None
         show_agent(mut s, .Some(task.id.clone()))
     }
+}
+
+/// A key while the words to look for are typed. The arrows still move through the list.
+fn search_drawer(mut s: AppState, drawer: Drawer, ev: tui.KeyEvent) {
+    let count = drawer_tasks(s).len()
+    s.drawer = .Some(if ev.code == terminal.KEY_ESCAPE {
+        Drawer { index: 0, query: "", typing: false, ..drawer.clone() }
+    } else if ev.code == terminal.KEY_ENTER {
+        Drawer { typing: false, ..drawer.clone() }
+    } else if (ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN) && count > 0 {
+        Drawer { index: moved(drawer.index, count, ev.code == terminal.KEY_DOWN), ..drawer.clone() }
+    } else {
+        Drawer { index: 0, query: typed_after(drawer.query, ev), ..drawer.clone() }
+    })
 }
 
 /// Two rows for a task: what it is, and what it is doing.
@@ -295,7 +331,7 @@ fn draw_drawer(s: AppState, drawer: Drawer, mut v: tui.View<Msg>, width: u64, he
     let details: Vec<Row> = if tasks.is_empty() {
         [
             heading_row("NOTHING HERE", right), Row {},
-            Row { pieces: fit([Piece { text: if drawer.filter is .All { "Agents and background commands show up here." } else { "No task matches this filter. Press f to change it." }, ink: .Muted }], right) },
+            Row { pieces: fit([Piece { text: if !drawer.query.is_empty() { "No task matches. Press / to change the search, Esc to end it." } else if drawer.filter is .All { "Agents and background commands show up here." } else { "No task matches this filter. Press f to change it." }, ink: .Muted }], right) },
         ]
     } else {
         detail_rows(s, tasks[selected], drawer, frame, right, if wide { body } else { body - list_rows })
@@ -324,7 +360,11 @@ fn draw_drawer(s: AppState, drawer: Drawer, mut v: tui.View<Msg>, width: u64, he
             }
             draw_pieces(mut v, theme, tabs)
         }
-        draw_row(mut v, theme, Row { pieces: [Piece { text: "─".repeat(inner), ink: .Border }] })
+        draw_row(mut v, theme, Row { pieces: if drawer.typing || !drawer.query.is_empty() {
+            [Piece { text: "/ ", ink: .Accent, bold: true }, Piece { text: "${drawer.query}${if drawer.typing { "▏" } else { "" }}", ink: .User }, Piece { text: "  ${tasks.len()} ${if tasks.len() == 1 { "match" } else { "matches" }}", ink: .Muted }]
+        } else {
+            [Piece { text: "─".repeat(inner), ink: .Border }]
+        } })
         if wide {
             for i in 0..body {
                 let pieces: Vec<Piece> = []
@@ -367,6 +407,6 @@ fn draw_drawer(s: AppState, drawer: Drawer, mut v: tui.View<Msg>, width: u64, he
             }
         }
         draw_row(mut v, theme, Row { pieces: [Piece { text: "─".repeat(inner), ink: .Border }] })
-        draw_row(mut v, theme, Row { pieces: key_hints([("↑↓", "select"), ("Enter", "open agent"), ("x", "stop"), ("o", "output"), ("c", "copy"), ("f", "filter"), ("Esc", "close")]) })
+        draw_row(mut v, theme, Row { pieces: key_hints([("↑↓", "select"), ("Enter", "open agent"), ("x", "stop"), ("o", "output"), ("c", "copy"), ("f", "filter"), ("/", "search"), ("Esc", "close")]) })
     }
 }

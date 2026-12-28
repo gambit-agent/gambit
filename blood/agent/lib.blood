@@ -26,6 +26,9 @@ pub enum Event {
     Text { text: str }
     /// More of the model's thinking.
     Reasoning { text: str }
+    /// What the model thought in a step, before what it said or did then. `original` is what its
+    /// provider wants back, together with that many `calls`.
+    Thought { text: str, original: Option<gambit.providers.Original>, calls: u64 }
     /// The model finished a step with this text, which now belongs to the conversation.
     Said { text: str }
     /// A tool call is about to run. `preamble` is the model's one-line reason, when it gave one.
@@ -136,6 +139,8 @@ pub struct AgentConfig {
     pub compaction_model: Option<str> = .None,
     /// The skill the user started this turn with.
     pub active: Option<gambit.tools.Active> = .None,
+    /// A call that is made when a prompt comes, before the model gets to it.
+    pub opening: Option<gambit.providers.ToolCall> = .None,
     /// The conversation all this is about.
     pub session: str = "",
     /// Task of the agent that runs, or empty for the conversation itself.
@@ -394,6 +399,7 @@ pub fn run_prompt(
     move prompt: str,
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
+    let opening: Option<gambit.providers.ToolCall> = if prompt.is_empty() { .None } else { cfg.opening.clone() }
     if !prompt.is_empty() {
         messages.push(gambit.providers.user_message(move prompt))
     }
@@ -417,6 +423,15 @@ pub fn run_prompt(
     let limits = SkillLimits {}
     if cfg.active is .Some(active) {
         limits.add(active)
+    }
+    if opening is .Some(first) {
+        // Every call in a conversation has an id of its own.
+        let call = gambit.providers.ToolCall { id: new_id() ?? first.id.clone(), ..first.clone() }
+        Frontend.show(Event.ToolStart { call: call.clone(), preamble: .None })
+        let (result, status) = run_call(cfg, board, call, mut limits)
+        messages.push(gambit.providers.assistant_message(.None, [call.clone()]))
+        messages.push(gambit.providers.tool_message(call.id.clone(), result.text.clone()))
+        Frontend.show(Event.ToolEnd { call, preamble: .None, output: result.text.clone(), status })
     }
     let room = Room { window: cfg.window, overhead: overhead_of(cfg, tools) }
     while !Frontend.stopped() {
@@ -463,6 +478,9 @@ pub fn run_prompt(
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
+        if !Frontend.stopped() && (!turn.reasoning.trim().is_empty() || turn.message.original.is_some()) {
+            Frontend.show(Event.Thought { text: turn.reasoning.trim().clone(), original: turn.message.original.clone(), calls: calls.len() })
+        }
         if !said.is_empty() {
             Frontend.show(Event.Said { text: said.clone() })
         }

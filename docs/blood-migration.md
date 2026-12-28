@@ -635,3 +635,11 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   `/connect`, because a key may follow it.
 - **Checked** on Windows 11 in the terminal UI. Memory after a resumed 20 MB conversation (85 MB), the
   idle CPU and the time per turn are what they were after the performance pass.
+
+### Swarm, search and saved thinking (2026-12-27)
+
+- `/swarm` makes the call that asks three explorers before the model gets to the prompt. Such an
+  `opening` call goes through hooks and permissions like one of the model.
+- Thinking is a record of its own, before the text or the calls it led to. What a provider wants back
+  of it is kept with the number of calls in the same answer, and left out when one of them is missing:
+  a signed answer has to be whole.

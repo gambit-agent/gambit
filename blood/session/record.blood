@@ -8,6 +8,19 @@ namespace gambit.session
 /// Longest tool result kept, so transcripts stay bounded.
 const MAX_SAVED_RESULT: u64 = 16_384
 
+/// Larger ones are not worth reading again with every start.
+const MAX_ORIGINAL: u64 = 100_000
+
+/// Thinking in the words of a provider. It is only good while its answer is whole.
+@derive(std.Json)
+pub struct KeptOriginal {
+    pub model: str,
+    /// A JSON list.
+    pub items: str,
+    /// Tool calls in the same answer.
+    pub calls: u64,
+}
+
 /// What a record says beyond its text. Fields this version does not use stay in the file.
 @derive(std.Json)
 pub struct Metadata {
@@ -28,6 +41,9 @@ pub struct Metadata {
     pub toolOnDemand: Option<bool> = .None,
     @std.Json(omit_empty)
     pub reasoningText: Option<str> = .None,
+    /// What a provider wants back of the model's thinking, with the text or the calls that follow.
+    @std.Json(omit_empty)
+    pub original: Option<KeptOriginal> = .None,
     @std.Json(omit_empty)
     pub turnContext: Option<str> = .None,
     /// The record stands for the messages before it.
@@ -85,6 +101,14 @@ pub fn record_of(event: gambit.agent.Event) -> Option<Record> needs {
     std.sys.Random,
 } fails { std.os.Errno } {
     match event {
+        .Thought { text, original, calls } => {
+            let kept: Option<KeptOriginal> = match original {
+                .Some(own) => if own.items.len() <= MAX_ORIGINAL { .Some(KeptOriginal { model: own.model.clone(), items: own.items.clone(), calls }) } else { .None },
+                .None => .None,
+            }
+            let shown: Option<str> = if text.is_empty() { .None } else { .Some(saved_result(text)) }
+            if shown.is_none() && kept.is_none() { .None } else { .Some(new_record("assistant", "", .Some(Metadata { reasoningText: shown, original: kept }))?) }
+        }
         .Said(text) => .Some(new_record("assistant", text, .None)?),
         .ToolEnd { call, preamble, output, status } => {
             let arguments = call.function.arguments
@@ -180,11 +204,21 @@ fn called_function(data: Metadata) -> gambit.providers.FunctionCall {
     gambit.providers.FunctionCall { name: "useTool", arguments: wrapped.finish().encode() }
 }
 
+/// Gives an answer its original, unless some of its calls were not saved: it has to be whole.
+fn seal(mut out: Vec<gambit.providers.Message>, owner: Option<u64>, mut kept: Option<KeptOriginal>) {
+    let .Some(original) = std.mem.take(mut kept) else { return }
+    if owner is .Some(at) && out[at].tool_calls.len() == original.calls {
+        out[at].original = .Some(gambit.providers.Original { model: original.model, items: original.items })
+    }
+}
+
 /// The conversation as the model sees it.
 pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
     let out: Vec<gambit.providers.Message> = []
     // The assistant message that owns the tool results being read.
     let owner: Option<u64> = .None
+    // For the answer that is being read.
+    let kept: Option<KeptOriginal> = .None
     for record in records {
         // The goal is part of the system prompt.
         if is_local(record) || is_goal(record) {
@@ -211,7 +245,15 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
             }
             "assistant" => {
                 let text = spoken_text(record)
+                let begins = if record.metadata is .Some(data) { text.trim().is_empty() && (data.original.is_some() || data.reasoningText.is_some()) } else { false }
+                if begins || kept.is_none() || owner.is_some() {
+                    seal(mut out, owner, mut kept)
+                }
                 owner = .None
+                if begins && record.metadata is .Some(data) {
+                    kept = data.original.clone()
+                    continue
+                }
                 // Providers refuse empty messages; tool records after it make their own.
                 if !text.trim().is_empty() {
                     out.push(gambit.providers.assistant_message(.Some(text), []))
@@ -219,6 +261,7 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
                 }
             }
             "user" => {
+                seal(mut out, owner, mut kept)
                 owner = .None
                 if record.metadata is .Some(data) && data.keptMessages is .Some(kept) {
                     out = gambit.compaction.restore(out, record.content, kept)
@@ -228,6 +271,7 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
                 out.push(gambit.providers.user_message(with_context(record.content, context)))
             }
             _ => {
+                seal(mut out, owner, mut kept)
                 owner = .None
                 let is_notice = match record.metadata {
                     .Some(data) => data.runtimeNotice ?? false,
@@ -241,5 +285,6 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
             }
         }
     }
+    seal(mut out, owner, mut kept)
     out
 }
