@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit update` always downloads the whole program, which is now smaller than the parts were.
 
 ### Removed
-- JavaScript plugins, also those of `.opencode/plugins`. Plugins are written in Lua now. Gambit names the ones it finds in its own folders when it starts.
+- JavaScript plugins. Plugins are written in Lua now. Gambit names the ones it finds in its own folders when it starts.
 - `Alt+S`; use `/sidebar`. `Tab` no longer shows thinking; set `showThinking` in `config.json`, or press `Ctrl+O`.
 - The settings `maxDepth` and `animations`, and the variables `GAMBIT_MAX_DELEGATION_DEPTH`, `GAMBIT_MAX_AGENT_STEPS` (use `--max-steps`), `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `SKILL_CATALOG_CHAR_BUDGET`, `OPENROUTER_REFERRER` and `OPENROUTER_TITLE`.
 
@@ -244,7 +244,7 @@ The last versions in TypeScript.
 ### Added
 - Conversation forking (`:fork`) and tree visualization (`:tree`).
 - Slash command system with user and project scopes.
-- Plugin hooks (`tool.execute.before`, `command.execute.before`, etc.) loaded from `.gambit/plugins/` and `.opencode/plugins/`.
+- Plugin hooks (`tool.execute.before`, `command.execute.before`, etc.) loaded from `.gambit/plugins/`.
 - Memory persistence (`writeMemory`, `MemoryStore`) with typed markdown records.
 - Task runtime with shell and agent delegation (`spawnAgent`).
 
