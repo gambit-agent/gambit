@@ -1,0 +1,69 @@
+/// `/goal`: what the conversation is to reach.
+namespace gambit.launch
+
+pub const GOAL_USAGE: str = "Usage: /goal <what to reach> works until it is reached. /goal set <goal> only keeps it in mind, /goal run goes on with it, /goal clear drops it, and /goal shows it."
+
+const GOAL_RULES: str = """
+Work autonomously until this goal is fully met. Keep going across tool calls and intermediate fixes instead of stopping at partial progress.
+
+You may end your turn while background jobs for the goal are running; go on when they report. A question or request from the user in between does not end the goal: deal with it, then go on.
+
+Before finishing, verify the result when feasible. If the goal cannot be completed, stop only after clearly stating the blocker and the next action needed from the user.
+"""
+
+@derive(std.Eq, std.Show)
+pub enum GoalCommand {
+    Show,
+    Clear,
+    Set { goal: str },
+    /// Without a goal, the one that is set.
+    Run { goal: str },
+}
+
+/// Reads what follows `/goal`. The words for commands count only where they cannot be part of a
+/// goal, as in "run the tests until they pass".
+pub fn parse_goal(argument: str) -> GoalCommand {
+    let text = argument.trim().clone()
+    match std.text.lower(text) {
+        "" | "show" => return .Show,
+        "clear" | "reset" | "none" | "off" => return .Clear,
+        "run" | "start" | "continue" => return .Run(""),
+        "set" => return .Set(""),
+        _ => (),
+    }
+    if std.text.lower(text).starts_with("set ") { .Set(text[4..].trim().clone()) } else { .Run(text) }
+}
+
+pub fn describe_goal(goal: str) -> str { if goal.is_empty() { "No goal is set. ${GOAL_USAGE}" } else { "Goal: ${goal}" } }
+
+/// Does what `/goal` asks for.
+pub fn answer_goal(ready: Ready, mut session: gambit.session.Session, argument: str) -> CommandStart needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.session.SessionError } {
+    match parse_goal(argument) {
+        .Show => .Say { text: describe_goal(session.goal), is_error: false },
+        .Clear => {
+            session.set_goal("")?
+            .Say { text: "The conversation has no goal any more.", is_error: false }
+        }
+        .Set(goal) => {
+            if goal.is_empty() {
+                return .Say { text: GOAL_USAGE.clone(), is_error: true }
+            }
+            session.set_goal(goal)?
+            .Say { text: "Goal saved: ${session.goal}", is_error: false }
+        }
+        .Run(goal) => {
+            if goal.is_empty() && session.goal.is_empty() {
+                return .Say { text: "No goal is set. ${GOAL_USAGE}", is_error: true }
+            }
+            let start = start_prompt(ready, if goal.is_empty() { session.goal.clone() } else { goal.clone() })
+            if !goal.is_empty() {
+                session.set_goal(goal)?
+            }
+            .Turn(TurnStart { prompt: if goal.is_empty() { "/goal run" } else { "/goal ${goal}" }, hidden: .Some("Goal: ${start.prompt}\n\n${GOAL_RULES.trim()}"), ..start })
+        }
+    }
+}

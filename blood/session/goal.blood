@@ -1,0 +1,41 @@
+/// The goal of a conversation, kept as a hidden record in the form of the TypeScript version. The
+/// last one counts, and one without text says that there is none any more.
+namespace gambit.session
+
+const GOAL_HEADER: str = "Current conversation goal:\n"
+const GOAL_INSTRUCTION: str = "\n\nUse this as durable task context until the user changes or clears it."
+
+/// A goal as the model is told it, or nothing.
+pub fn goal_text(goal: str) -> str { if goal.is_empty() { "" } else { "${GOAL_HEADER}${goal}${GOAL_INSTRUCTION}" } }
+
+fn is_goal(record: Record) -> bool { record.role == "system" && (record.hidden ?? false) && record.content.starts_with(GOAL_HEADER) }
+
+/// The goal that a conversation was left with, or nothing.
+pub fn goal_in(records: Vec<Record>) -> str {
+    for i in 0..records.len() {
+        let record = records[records.len() - 1 - i]
+        if is_goal(record) {
+            let text = record.content[GOAL_HEADER.len()..].clone()
+            return text[0..text.find(GOAL_INSTRUCTION) ?? text.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+/// Sets the goal, or takes it back when `goal` is empty.
+pub fn Session.set_goal(mut session: Session, goal: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { SessionError } {
+    let wanted = one_line(goal)
+    if wanted == session.goal {
+        return
+    }
+    let text = if wanted.is_empty() { GOAL_HEADER.clone() } else { goal_text(wanted) }
+    let record = new_record("system", text, .None) catch {
+        errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+    }
+    append(session, Record { hidden: .Some(true), ..record })?
+    session.goal = wanted
+}

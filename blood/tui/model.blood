@@ -47,6 +47,8 @@ pub enum Job {
     RunTeam { goal: str },
     /// What the user wrote after `/review`.
     Review { argument: str },
+    /// What the user wrote after `/goal`.
+    Goal { argument: str },
     /// What the user wrote after `/loop`.
     Loop { argument: str },
     /// Run the loop whose time has come.
@@ -162,7 +164,9 @@ pub enum Msg {
     SignInCode { page: str, code: str },
     Sessions { items: Vec<Choice> },
     /// Another conversation is open now.
-    Opened { id: str, blocks: Vec<Block>, tokens: u64 },
+    Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str },
+    /// What the conversation is to reach now, or nothing.
+    GoalSet { goal: str },
     Branch { name: str },
     /// Something an agent did.
     Agent { id: str, event: gambit.agent.Event },
@@ -209,6 +213,7 @@ pub struct Setup {
     pub show_thinking: bool = false,
     pub sidebar: bool = true,
     pub session: str = "",
+    pub goal: str = "",
     /// Folder shown in the header.
     pub place: str = "",
     pub piece: ChessPiece = .Pawn,
@@ -226,6 +231,8 @@ pub struct AppState {
     pub theme: u64,
     pub show_thinking: bool,
     pub session: str,
+    /// What the conversation is to reach.
+    pub goal: str,
     pub place: str,
     pub branch: str = "",
     /// Tokens that the system prompt and the tools take in every request.
@@ -293,6 +300,8 @@ pub struct AppState {
     /// Row of `input_history` in the composer, or `.None` for the draft.
     pub history_pos: Option<u64> = .None,
     pub history_draft: str = "",
+    /// The message that the last answer offered for the next step.
+    pub offer: str = "",
 
     /// Agents and commands of this conversation, as they are now.
     pub tasks: Vec<gambit.agent.Task> = [],
@@ -366,6 +375,7 @@ pub fn new_state(move setup: Setup) -> AppState {
         show_thinking: setup.show_thinking,
         sidebar: setup.sidebar,
         session: setup.session.clone(),
+        goal: setup.goal.clone(),
         place: setup.place.clone(),
         piece: setup.piece,
     }
@@ -433,6 +443,29 @@ fn stamp_answer(mut s: AppState) {
     })
 }
 
+/// What the last answer offers as the next step, unless the user has said something since.
+fn last_offer(blocks: Vec<Block>) -> str {
+    for i in 0..blocks.len() {
+        let block = blocks[blocks.len() - 1 - i]
+        if block.kind == BlockKind.User {
+            return ""
+        }
+        if block.kind == BlockKind.Assistant {
+            return gambit.prompt.offered_message(block.text)
+        }
+    }
+    ""
+}
+
+/// The next step while it can be taken with one key. Agents may still change what comes next, while
+/// a server or a loop just goes on.
+pub fn open_offer(s: AppState) -> str {
+    let working = s.team.is_some() || s.tasks.any { task =>
+        !task.status.is_over() && (task.kind == gambit.agent.TaskKind.Agent || task.kind == gambit.agent.TaskKind.Review)
+    }
+    if s.busy || working || s.zoom.is_some() || !s.input.is_empty() { "" } else { s.offer.clone() }
+}
+
 /// Applies one message from the worker.
 pub fn apply_msg(mut s: AppState, move msg: Msg) {
     match msg {
@@ -470,6 +503,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 fault(mut s, message)
             } else {
                 stamp_answer(mut s)
+                s.offer = last_offer(s.blocks)
             }
         }
         .Ask(question) => s.question = .Some(question.clone()),
@@ -527,8 +561,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.picker_items = items.clone()
             }
         }
-        .Opened { id, blocks, tokens } => {
+        .GoalSet(goal) => s.goal = goal.clone(),
+        .Opened { id, blocks, tokens, goal } => {
             s.session = id.clone()
+            s.goal = goal.clone()
+            s.offer = ""
             s.zoom = .None
             s.views = []
             s.waiting = []

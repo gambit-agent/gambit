@@ -580,3 +580,13 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   `blood bench blood/tui/transcript_bench_tests.blood`: 0.07 ms for a frame of 300 turns, 0.4 ms for
   a piece of a 100 KB answer (3.3 ms before).
 - Not measured: Linux and macOS. All 289 tests pass; `blood check` and `blood lint` are clean.
+
+### Goals and next steps (2026-12-27)
+
+- The goal is a hidden record in the transcript, in the form the TypeScript version reads. Records are
+  only ever added, so the last one counts and an empty one clears the goal. The model has it from the
+  system prompt, and so do agents, which is why no summary can lose it.
+- `/goal` works from the terminal UI, `gambit -p` and loops through one function, `answer_goal`.
+- Replies end with a `**Next**` part where someone can answer. The first message it offers stands in the
+  composer, and Tab or the right arrow takes it over; `"nextSteps": false` in `config.json` turns it off.
+- Opening a conversation reads its file once instead of twice.

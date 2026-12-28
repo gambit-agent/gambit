@@ -333,7 +333,7 @@ fn run_loop(
     desk: Desk,
     board: gambit.agent.Board,
     mut ready: gambit.launch.Ready,
-    session: gambit.session.Session,
+    mut session: gambit.session.Session,
     move messages: Vec<gambit.providers.Message>,
     source: str,
 ) -> Vec<gambit.providers.Message> needs {
@@ -353,13 +353,14 @@ fn run_loop(
         return messages
     }
     tell(line, Msg.LoopRun { label: run.label.clone(), prompt: run.prompt.clone() })
-    let start = gambit.launch.start_run(ready, session, current_mode(desk.controls), run) catch {
-        gambit.tools.ToolError { message } => {
+    let start = gambit.launch.start_run(ready, mut session, current_mode(desk.controls), run) catch {
+        gambit.tools.ToolError { message } | gambit.session.SessionError { message } => {
             board.end_run(run.id, .Failed)
             tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(message.clone()), interrupted: false })
             return messages
         }
     }
+    tell(line, Msg.GoalSet { goal: session.goal.clone() })
     match start {
         .Say { text, is_error } => {
             board.end_run(run.id, if is_error { .Failed } else { .Done })
@@ -455,11 +456,26 @@ pub fn work(
                     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
                 }
             },
+            .Goal(argument) => match try gambit.launch.answer_goal(ready, mut session, argument) {
+                .Ok(.Turn(start)) => {
+                    tell(line, Msg.GoalSet { goal: session.goal.clone() })
+                    messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), start, source).0
+                    source = ""
+                }
+                .Ok(.Say { text, is_error }) => {
+                    tell(line, Msg.GoalSet { goal: session.goal.clone() })
+                    if !is_error {
+                        tell(line, Msg.Note { text: text.clone() })
+                    }
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: if is_error { .Some(text.clone()) } else { .None }, interrupted: false })
+                }
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
             .Loop(argument) => {
                 messages = answer_loop(desk, board, mut ready, session, std.mem.take(mut messages), argument, source)
             }
             .RunLoop => {
-                messages = run_loop(desk, board, mut ready, session, std.mem.take(mut messages), source)
+                messages = run_loop(desk, board, mut ready, mut session, std.mem.take(mut messages), source)
                 source = ""
             }
             .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),
@@ -502,7 +518,7 @@ pub fn work(
                 match try gambit.launch.open_session(ready, .Id(id.clone())) {
                     .Ok((opened, records)) => {
                         messages = gambit.session.to_messages(records)
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages) })
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone() })
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
@@ -515,7 +531,7 @@ pub fn work(
             .NewSession => {
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
-                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0 })
+                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "" })
                         messages = []
                         session = started.clone()
                         source = "clear"

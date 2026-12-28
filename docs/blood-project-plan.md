@@ -73,7 +73,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] System prompt: `system.prompt.md` of the workspace, `AGENTS.md`, memories, skills, environment
 - [ ] Built-in skills `gambit` and `gambit-config`. They describe the TypeScript version, so they move with the cutover
 - [x] Turn context: time, mode, plan file, running work. Partly: not what changed in the repository since the last turn
-- [ ] Next steps, goals
+- [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
 - [ ] Undo and redo of file changes, fork, tree
 - [ ] Usage records, `/cost`, `/context`, spending limits per conversation
@@ -101,13 +101,13 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Ctrl+R search, Ctrl+S stash
 - [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
 - [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B); the conversation of an agent
-- [ ] Change viewer (Ctrl+G), goal in the sidebar, search in the drawer
+- [ ] Change viewer (Ctrl+G), search in the drawer
 - [ ] Diagrams (`mermaid`), side-by-side changes
 - [x] Trust question, form for questions, plan review
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
-- [ ] Commands: `/context /cost /diff /goal /swarm /workflow /fork /tree /redo`
+- [ ] Commands: `/context /cost /diff /swarm /workflow /fork /tree /redo`
 
 ### Around it
 
@@ -144,6 +144,10 @@ Done means it works and is tested. Partly says what is missing.
 - `blood/tui/themes.blood` was generated from `src/ui/theme.ts`. Change it by hand from now on.
 
 ## Known differences from the TypeScript version
+
+- Only a step that the answer itself offers is suggested. The TypeScript version pays a second
+  request to guess one when there is none.
+- `/goal run the tests` keeps its first word: `run` is a command only when it stands alone.
 
 - The changes in the sidebar add up what each edit did instead of comparing files.
 - `@` suggests what git would track instead of skipping a fixed list of folders. Names with spaces or

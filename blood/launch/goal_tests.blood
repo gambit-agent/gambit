@@ -1,0 +1,26 @@
+namespace gambit.launch
+
+test "/goal reads its words, and leaves goals that begin with them alone" {
+    assert parse_goal("") is .Show && parse_goal(" Off ") is .Clear && parse_goal("continue") == GoalCommand.Run("")
+    assert parse_goal("set ship it") == GoalCommand.Set("ship it") && parse_goal("set") == GoalCommand.Set("")
+    assert parse_goal("run the tests until they pass") == GoalCommand.Run("run the tests until they pass")
+}
+
+test "/goal sets, runs and drops a goal" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/w/a.txt", "inside")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        assert answer_goal(ready, mut session, "run")? is .Say { is_error: true, .. }
+        assert answer_goal(ready, mut session, "set")? is .Say { is_error: true, .. }
+        assert answer_goal(ready, mut session, "set tidy up")? is .Say { is_error: false, .. } && session.goal == "tidy up"
+        let .Turn(saved) = answer_goal(ready, mut session, "run")? else { assert false; return }
+        assert saved.prompt == "/goal run" && (saved.hidden ?? "").starts_with("Goal: tidy up\n\nWork autonomously")
+        let .Turn(next) = answer_goal(ready, mut session, "shorten @a.txt")? else { assert false; return }
+        assert next.prompt == "/goal shorten @a.txt" && next.files == ["a.txt"] && (next.hidden ?? "").contains("inside") && session.goal == "shorten @a.txt"
+        assert answer_goal(ready, mut session, "")? == CommandStart.Say { text: "Goal: shorten @a.txt", is_error: false }
+        let _ = answer_goal(ready, mut session, "clear")?
+        assert session.goal.is_empty()
+    }
+}

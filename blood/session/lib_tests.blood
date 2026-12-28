@@ -20,7 +20,7 @@ test "a turn is saved as it happens and comes back as the model saw it" {
         session.add_event(.ToolEnd { call: list.clone(), preamble: .None, output: "", status: .Cancelled })?
         session.add_event(.Said { text: "It says hi." })?
 
-        let messages = to_messages(open("/data", "/repo", session.id)?.records()?)
+        let messages = to_messages(open("/data", "/repo", session.id)?.1)
         assert messages == [
             gambit.providers.user_message("what is in a.txt?"),
             gambit.providers.assistant_message(.Some("Looking"), [read, list]),
@@ -44,7 +44,7 @@ test "transcripts of the TypeScript version can be continued" {
     provide { Machine } {
         std.sys.Fs.make_dir_all("/data/conversations/${id}")?
         std.sys.write_text("/data/conversations/${id}/transcript.jsonl", lines)?
-        let messages = to_messages(open("/data", "/repo", id)?.records()?)
+        let messages = to_messages(open("/data", "/repo", id)?.1)
         assert messages.len() == 5
         assert messages[0].content == .Some("hi\n\n<turn_context>\nMode: Plan\n</turn_context>")
         assert messages[1].content == .Some("Sure") && messages[1].tool_calls.len() == 2
@@ -122,5 +122,23 @@ test "a call through useTool is saved as what it was about, and replayed as it w
         assert data.toolName == .Some("mcp__git__push") && data.toolOnDemand == .Some(true)
         let made = to_messages(records)[0].tool_calls[0].clone()
         assert made.kind == "function" && made.function == gambit.providers.FunctionCall { name: "useTool", arguments: "{\"name\":\"mcp__git__push\",\"arguments\":{\"a\":1}}" }
+    }
+}
+
+test "the last goal counts, and the model has it from the system prompt only" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        session.add_user("hi")?
+        session.set_goal("  make it\n fast ")?
+        assert session.goal == "make it fast" && open("/data", "/repo", session.id)?.0 == session
+        session.set_goal("make it small")?
+        let (again, records) = open("/data", "/repo", session.id)?
+        assert again.goal == "make it small" && records.len() == 3 && to_messages(records).len() == 1
+        assert records[2].content == goal_text("make it small") && goal_text("x") == "Current conversation goal:\nx\n\nUse this as durable task context until the user changes or clears it."
+        again.set_goal("")?
+        assert open("/data", "/repo", session.id)?.0.goal.is_empty() && goal_text("").is_empty()
+        // Someone who writes the same words sets nothing.
+        assert goal_in([Record { role: "user", content: goal_text("x") }]).is_empty()
     }
 }
