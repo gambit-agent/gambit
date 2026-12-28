@@ -130,6 +130,8 @@ plugin.command {
 }
 ```
 
+![A dialog of a plugin, in a theme of a plugin](images/plugin-dialog.png)
+
 A question is a text, or a table. Up to four can be asked at once, and each gives one result.
 
 | Field | |

@@ -5,6 +5,8 @@ A language server knows a project's code the way an editor does. Gambit uses the
 - **Errors after a change.** When Gambit edits a file, the server checks it, and the model hears of errors before its next step. If some turn up after it has finished, it goes back to work, twice at most.
 - **Finding code.** The model gets the tool `lsp`: definitions, uses, implementations, types and docs of a name, the symbols of a file or project, and the problems in a file.
 
+![An error found right after an edit, and fixed](images/language-server.png)
+
 `/lsp` shows which servers there are and how they stand.
 
 ## Servers
