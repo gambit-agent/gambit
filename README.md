@@ -27,13 +27,13 @@ Gambit reads and edits your code, runs commands, and hands work to other agents,
 Linux, macOS and WSL:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.27.0-blood.1
+curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.27.0-blood.2
 ```
 
 Windows PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.27.0-blood.1
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.27.0-blood.2
 ```
 
 This gets the program for your system (x64 or arm64; on Windows x64, on macOS from version 15), checks its SHA256 and puts it in `~/.local/bin`. [INSTALL.md](INSTALL.md) has the other options, updating, and building from source. On Windows, Gambit runs commands in Git Bash, so [Git](https://git-scm.com/downloads/win) has to be installed.
