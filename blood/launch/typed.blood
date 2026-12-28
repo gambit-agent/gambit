@@ -1,0 +1,146 @@
+/// Commands where there is no terminal UI, such as `/memory`, `!` and `#`: in `gambit -p` and in
+/// editors.
+namespace gambit.launch
+
+/// All commands of the terminal UI. How one is used stands behind the colon.
+pub const COMMANDS: [(str, str); 28] = [
+    ("/help", "Show commands and keys"),
+    ("/clear", "Start a new conversation"),
+    ("/model", "Choose a model"),
+    ("/connect", "Connect a provider of models, or disconnect it"),
+    ("/resume", "Open a saved conversation"),
+    ("/compact", "Summarize older messages: /compact [what matters]"),
+    ("/context", "Show what fills the model's window"),
+    ("/cost", "Show what it cost: /cost [limit <amount>|off] [everywhere]"),
+    ("/diff", "Look through what has changed (Ctrl+G)"),
+    ("/redo", "Bring back what Esc Esc just undid, files included"),
+    ("/fork", "Copy this conversation into a new one"),
+    ("/tree", "Show which conversation was forked from which"),
+    ("/skill", "Use a skill: /skill <name> [task]"),
+    ("/memory", "Show saved memories: /memory [forget <name>]"),
+    ("/review", "Have a change checked: /review [fix] [deep] [all] [target]"),
+    ("/goal", "Work until something is reached: /goal [set|run|clear] <goal>"),
+    ("/team", "Have a team of agents work on something: /team <goal>"),
+    ("/swarm", "Have three explorers look into something first: /swarm <issue>"),
+    ("/loop", "Repeat a prompt: /loop 10m <prompt>; alone, list the loops"),
+    ("/tasks", "Show agents and commands (Ctrl+B)"),
+    ("/agents", "List the kinds of agents"),
+    ("/sidebar", "Show or hide the sidebar"),
+    ("/permissions", "Show the rules that apply here"),
+    ("/hooks", "Show the hooks that run, and what is wrong with others"),
+    ("/mcp", "Show the MCP servers and how they stand"),
+    ("/mode", "Change what Gambit may do without asking"),
+    ("/themes", "Choose the colours"),
+    ("/quit", "Exit Gambit"),
+]
+
+/// What was typed.
+@derive(std.Eq, std.Show)
+pub enum Typed {
+    /// A turn of the model.
+    Turn { start: TurnStart },
+    /// Summarize the conversation.
+    Compact { focus: str },
+    /// Something Gambit answered itself.
+    Answered { text: str, ok: bool },
+}
+
+/// The MCP servers as they are set up.
+fn list_servers(ready: Ready) -> str needs { std.sys.Fs } {
+    let servers = gambit.mcp.read_servers(ready.agent.mcp_file) catch { gambit.mcp.McpError { message } => return message.clone() }
+    if servers.is_empty() {
+        return "No MCP servers configured."
+    }
+    std.text.join(servers.map { server => "${server.name}  ${server.describe()}${if server.is_enabled() { "" } else { "  (disabled)" }}" }, "\n")
+}
+
+/// Splits off the first word.
+pub fn split_word(text: str) -> (str, str) {
+    let at = text.find(" ") ?? text.len()
+    (text[0..at].clone(), text[at..].trim().clone())
+}
+
+fn answer_memory(ready: Ready, argument: str) -> Typed needs { std.sys.Fs } fails { gambit.memory.MemoryError } {
+    let (action, name) = split_word(argument)
+    match action {
+        "" | "list" => .Answered { text: describe_memories(ready), ok: true },
+        "forget" => if name.is_empty() {
+            .Answered { text: MEMORY_USAGE.clone(), ok: false }
+        } else {
+            .Answered { text: forget(ready, name)?, ok: true }
+        },
+        _ => .Answered { text: MEMORY_USAGE.clone(), ok: false },
+    }
+}
+
+/// Reads what someone typed where there is no terminal UI: a command, or a message for the model.
+pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str, mode: gambit.permissions.Mode, hub: Option<gambit.mcp.Hub>) -> Typed needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError } {
+    let text = prompt.trim().clone()
+    if text.starts_with("!") {
+        let command = text[1..].trim().clone()
+        if command.is_empty() {
+            return .Answered { text: "Usage: !<command>", ok: false }
+        }
+        let result = run_command(ready, session, command, { => false })?
+        return .Answered { text: result.text.clone(), ok: result.ok }
+    }
+    if text.starts_with("#") {
+        let note = text[1..].trim().clone()
+        if note.is_empty() {
+            return .Answered { text: "Usage: # <memory entry>", ok: false }
+        }
+        return .Answered { text: remember(ready, session, note)?, ok: true }
+    }
+    let (word, argument) = split_word(text)
+    if !gambit.loops.is_command(word) {
+        return .Turn(start_message(ready, prompt, []))
+    }
+    // A command file named review comes before the built-in one.
+    if word == "/review" && has_command(ready, word) {
+        return .Turn(start_command(ready, word, argument, { => false })?)
+    }
+    match word {
+        "/memory" => answer_memory(ready, argument)?,
+        "/compact" => .Compact(argument),
+        "/agents" => .Answered { text: describe_agents(ready), ok: true },
+        "/tree" => .Answered { text: gambit.session.tree(ready.data_dir, ready.agent.workspace.root), ok: true },
+        "/mcp" => .Answered { text: list_servers(ready), ok: true },
+        "/hooks" => .Answered { text: describe_hooks(ready), ok: true },
+        "/permissions" => .Answered { text: describe_rules(ready), ok: true },
+        "/skill" => {
+            let (name, task) = split_word(argument)
+            if name.is_empty() {
+                .Answered { text: "Usage: /skill <name> [task]", ok: false }
+            } else {
+                .Turn(start_skill(ready, name, task)?)
+            }
+        }
+        "/goal" => match answer_goal(ready, mut session, argument)? {
+            .Turn(start) => .Turn(start.clone()),
+            .Say { text, is_error } => .Answered { text: text.clone(), ok: !is_error },
+        },
+        "/cost" => {
+            let titles: Vec<(str, str)> = gambit.agent.saved_tasks(ready.data_dir, session.id).map { saved => (saved.task.id.clone(), saved.task.title.clone()) }
+            let (text, ok) = gambit.usage.answer_cost(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }, titles, argument)
+            .Answered { text, ok }
+        }
+        "/context" => {
+            .Answered { text: measure(ready, session, hub, ready.agent.window).report(), ok: true }
+        }
+        "/review" => match start_review(ready, session, argument, mode) {
+            .Turn(start) => .Turn(start.clone()),
+            .Say { text, is_error } => .Answered { text: text.clone(), ok: !is_error },
+        },
+        "/loop" => .Answered { text: "Loops need an interactive Gambit that stays open. For a script, let cron or the Windows Task Scheduler call gambit -p \"<prompt>\".", ok: false },
+        "/swarm" => if argument.is_empty() || argument == "help" { .Answered { text: SWARM_USAGE.clone(), ok: argument == "help" } } else { .Turn(start_swarm(ready, argument)) },
+        "/team" => if argument.is_empty() || argument == "help" { .Answered { text: TEAM_USAGE.clone(), ok: argument == "help" } } else { .Turn(start_team(ready, argument)) },
+        _ => if has_command(ready, word) {
+            .Turn(start_command(ready, word, argument, { => false })?)
+        } else { .Answered { text: "Unknown command ${word}. In a run without a user interface there are /agents, /compact, /context, /cost, /goal, /hooks, /mcp, /memory, /permissions, /review, /skill, /swarm, /team and /tree, and those in .gambit/commands.", ok: false } },
+    }
+}

@@ -41,6 +41,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
+| `gambit.acp` | `gambit acp`: conversations inside of editors | `jsonrpc` |
 | `gambit.pictures` | Images made ready for models, and small versions to show | `image` |
 | `gambit.commands` | Commands and templates people write as files, and filling them in | |
 | `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
@@ -80,7 +81,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
 - [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
-- [x] Usage records shared with the TypeScript version, `/cost`, `/context`, spending limits per conversation or for all
+- [x] Usage records shared with the TypeScript version, `/cost`, `/context` with all parts of the original, spending limits per conversation or for all
 - [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Partly: drawn with half blocks only, no Kitty or Sixel graphics, and no AVIF
 - [x] Hooks from `hooks.json`, all events. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
 - [ ] Plugins. They are JavaScript; needs a decision
@@ -123,14 +124,15 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
-- [ ] ACP server (`jsonrpc`), trajectory export
-- [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet, and the subcommands `install`, `acp` and others are missing
+- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: MCP servers of the editor are not connected, and agents cannot ask questions there
+- [ ] Trajectory export
+- [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet, and the subcommand `install` and others are missing
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order
 
 1. Goals, the rest of the UI.
-2. ACP, trajectories, cutover.
+2. Trajectories, cutover.
 
 ## Decisions on packages
 

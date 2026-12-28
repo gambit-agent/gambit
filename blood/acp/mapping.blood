@@ -1,0 +1,183 @@
+/// Gambit's prompts, calls and settings in the words of the protocol, and back.
+namespace gambit.acp
+
+/// Longest output of a tool sent to an editor.
+const MAX_OUTPUT: u64 = 16_384
+const NO_MODEL: str = "__gambit_no_model__"
+
+/// Commands that only make sense in the terminal UI, or are the editor's job.
+const ELSEWHERE: [str; 14] = ["/connect", "/resume", "/themes", "/fork", "/loop", "/diff", "/redo", "/sidebar", "/tasks", "/mode", "/quit", "/help", "/model", "/clear"]
+
+fn is_elsewhere(name: str) -> bool {
+    for one in ELSEWHERE {
+        if one == name {
+            return true
+        }
+    }
+    false
+}
+
+/// A prompt as Gambit takes it.
+struct Input {
+    text: str = "",
+    /// Only what the user typed. Files may contain any `@name`.
+    typed: str = "",
+    pictures: Vec<gambit.providers.Picture> = [],
+}
+
+/// Why a prompt cannot be used.
+struct BadInput { message: str }
+
+fn read_prompt(blocks: Vec<PromptBlock>) -> Input fails { BadInput } {
+    let parts: Vec<str> = []
+    let typed: Vec<str> = []
+    let pictures: Vec<gambit.providers.Picture> = []
+    for block in blocks {
+        match block.type {
+            "text" => {
+                parts.push(block.text.clone())
+                typed.push(block.text.clone())
+            }
+            "resource_link" => parts.push("[${block.title ?? block.name}](${block.uri ?? ""})"),
+            "resource" => {
+                let (uri, text): (str, Option<str>) = if block.resource is .Some(resource) { (resource.uri.clone(), resource.text.clone()) } else { ("", .None) }
+                let .Some(content) = text else { fail BadInput { message: "Binary embedded resources are not supported: ${uri}" } }
+                parts.push("Resource ${uri}:\n${content}")
+            }
+            "image" => {
+                let bytes = std.enc.base64_decode_vec(std.bytes.of_str(block.data), .Standard) ?? []
+                let address = (block.uri ?? "image").split("/")
+                pictures.push(gambit.pictures.from_bytes(bytes, address[address.len() - 1]) catch {
+                    gambit.pictures.PictureError { message } => fail BadInput { message: message.clone() }
+                })
+            }
+            _ => fail BadInput { message: "ACP ${block.type} prompt content is not supported." },
+        }
+    }
+    Input { text: std.text.join(parts.filter { part => !part.is_empty() }, "\n\n").trim().clone(), typed: std.text.join(typed, "\n"), pictures }
+}
+
+/// What kind of thing a tool does, for the icon in the editor.
+fn kind_of(tool: str) -> str {
+    match gambit.tools.canonical_id(tool) {
+        "read" | "glob" => "read",
+        "grep" | "webSearch" => "search",
+        "edit" | "write" | "patchFile" => "edit",
+        "bash" => "execute",
+        "webFetch" => "fetch",
+        "spawnAgent" | "runAgents" | "sendMessage" | "startTeam" | "review" | "reviewVerify" => "think",
+        _ => "other",
+    }
+}
+
+fn clip(text: str) -> str { if text.len() <= MAX_OUTPUT { text.clone() } else { "${text[0..text.floor_char_boundary(MAX_OUTPUT)]}\n[truncated]" } }
+
+fn text_part(text: str) -> ToolContent { ToolContent { content: .Some(TextContent { text: clip(text) }) } }
+
+/// What a call does to a file, as the editor shows it. Empty for other calls.
+fn change_in(root: str, call: gambit.providers.ToolCall) -> Vec<ToolContent> {
+    let tool = gambit.tools.canonical_id(call.function.name)
+    if tool == "edit" && (try gambit.tools.parse_args<gambit.tools.EditArgs>(call.function.arguments)) is .Ok(args) {
+        return [ToolContent { type: "diff", path: .Some(gambit.paths.resolve(root, args.path)), oldText: .Some(args.oldString.clone()), newText: .Some(args.newString.clone()) }]
+    }
+    if tool == "write" && (try gambit.tools.parse_args<gambit.tools.WriteArgs>(call.function.arguments)) is .Ok(args) {
+        return [ToolContent { type: "diff", path: .Some(gambit.paths.resolve(root, args.path)), newText: .Some(clip(args.content)) }]
+    }
+    []
+}
+
+/// A call as an editor hears of it. `who` is the agent that makes it, or empty.
+fn begun(root: str, call: gambit.providers.ToolCall, who: str) -> ToolBegun {
+    let title = gambit.launch.call_name(call)
+    let paths = gambit.tools.call_facts(call.function.name, call.function.arguments).paths
+    ToolBegun {
+        toolCallId: call.id.clone(),
+        title: if who.is_empty() { title } else { "${who}: ${title}" },
+        kind: kind_of(call.function.name),
+        rawInput: std.json.Value.parse(call.function.arguments) ?? std.json.object().finish(),
+        locations: paths.map { path => Location { path: gambit.paths.resolve(root, path) } },
+        content: change_in(root, call),
+    }
+}
+
+fn plan_of(call: gambit.providers.ToolCall) -> Option<PlanUpdate> {
+    if call.function.name != "updateTodos" {
+        return .None
+    }
+    let args = gambit.tools.parse_args<gambit.tools.TodosArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return .None }
+    .Some(PlanUpdate { entries: args.todos.map { todo => PlanEntry { content: todo.content.clone(), status: match todo.status {
+        .completed => "completed",
+        .in_progress => "in_progress",
+        .pending => "pending",
+    } } } })
+}
+
+/// What the user can set for a conversation.
+fn options_of(setup: Setup) -> Vec<ConfigOption> {
+    let models: Vec<ConfigChoice> = setup.models.map { model => ConfigChoice { value: model.id.clone(), name: model.name.clone(), description: .Some(model.id.clone()) } }
+    if setup.model.is_empty() {
+        models.insert(0, ConfigChoice { value: NO_MODEL.clone(), name: "Select a model", description: .Some("Choose a model before sending a prompt.") }) ?? ()
+    } else if !models.any({ model => model.value == setup.model }) {
+        models.insert(0, ConfigChoice { value: setup.model.clone(), name: setup.model.clone(), description: .None }) ?? ()
+    }
+    let efforts: Vec<ConfigChoice> = [ConfigChoice { value: "default", name: "Default" }]
+    for effort in gambit.providers.efforts_of(gambit.providers.model_name(setup.model)).known {
+        efforts.push(ConfigChoice { value: effort.clone(), name: "${std.text.upper(effort[0..1])}${effort[1..]}" })
+    }
+    [
+        ConfigOption { id: "model", name: "Model", category: "model", currentValue: if setup.model.is_empty() { NO_MODEL.clone() } else { setup.model.clone() }, options: models },
+        ConfigOption {
+            id: "permission-mode", name: "Permission mode", category: "mode", currentValue: setup.mode.label(),
+            options: [
+                ConfigChoice { value: "Normal", name: "Normal", description: .Some("Ask before write and execution tools.") },
+                ConfigChoice { value: "Accept-edits", name: "Accept edits", description: .Some("Ask only before commands.") },
+                ConfigChoice { value: "Auto-accept", name: "Auto-accept", description: .Some("Allow all tool calls.") },
+                ConfigChoice { value: "Plan", name: "Plan", description: .Some("Restrict tools to planning-safe operations.") },
+            ],
+        },
+        ConfigOption { id: "reasoning-effort", name: "Reasoning effort", category: "thought_level", currentValue: if setup.effort is .Some(effort) { effort.clone() } else { "default" }, options: efforts },
+    ]
+}
+
+/// A line of the list of commands: what it does, and how it is used.
+fn available(name: str, description: str) -> AvailableCommand {
+    let at = description.find(": ${name}") ?? description.len()
+    let use = if at < description.len() { description[at + 2 + name.len()..].trim().clone() } else { "" }
+    AvailableCommand { name: name[1..].clone(), description: description[0..at].clone(), input: if use.is_empty() { .None } else { .Some(CommandHint { hint: use }) } }
+}
+
+/// The commands that work here: Gambit's own, and those from files.
+fn commands_for(files: Vec<gambit.commands.Command>) -> Vec<AvailableCommand> {
+    let out: Vec<AvailableCommand> = [
+        AvailableCommand { name: "help", description: "List these commands" },
+        AvailableCommand { name: "model", description: "Show or change the model", input: .Some(CommandHint { hint: "[model]" }) },
+        AvailableCommand { name: "clear", description: "Forget the conversation so far" },
+    ]
+    for (name, description) in gambit.launch.COMMANDS {
+        if !is_elsewhere(name) && !files.any({ file => "/${file.id}" == name }) {
+            out.push(available(name, description))
+        }
+    }
+    for file in files {
+        out.push(AvailableCommand { name: file.id.clone(), description: file.description.clone(), input: if file.hint.is_empty() { .None } else { .Some(CommandHint { hint: file.hint.clone() }) } })
+    }
+    out
+}
+
+fn help_text(commands: Vec<AvailableCommand>) -> str {
+    let lines: Vec<str> = commands.map { command => "- /${command.name}${if command.input is .Some(input) { " ${input.hint}" } else { "" }} — ${command.description}" }
+    "Available commands\n\n${std.text.join(lines, "\n")}"
+}
+
+/// Answers for commands that belong to the terminal UI or to the editor.
+fn elsewhere(name: str) -> str {
+    match name {
+        "/connect" => "Run /connect in Gambit's terminal UI. New keys are used from the next message on.",
+        "/resume" => "Use the editor's history of threads.",
+        "/fork" => "Start a new thread in the editor.",
+        "/themes" => "The editor decides about colours.",
+        "/loop" => "Loops need Gambit's terminal UI, which starts their turns.",
+        "/mode" => "Use the selector for the permission mode in the editor.",
+        _ => "${name} works in Gambit's terminal UI only.",
+    }
+}

@@ -19,7 +19,10 @@ pub enum Part {
     Summary,
     Messages,
     Files,
+    Images,
     Replies,
+    /// Thinking that goes back to the model in its own words.
+    Reasoning,
     Results,
 }
 
@@ -33,7 +36,9 @@ pub fn Part.name(part: Part) -> str {
         .Summary => "Summary of earlier messages",
         .Messages => "Messages",
         .Files => "Attached files",
+        .Images => "Images",
         .Replies => "Replies",
+        .Reasoning => "Reasoning kept",
         .Results => "Tool results",
     }
 }
@@ -61,6 +66,10 @@ pub struct Breakdown {
     /// Tools that are only named in a request, and what they would take.
     pub waiting: u64 = 0,
     pub waiting_tokens: u64 = 0,
+    /// Size of the last request and its reply, as the provider counted it. 0 when there was none.
+    pub measured: u64 = 0,
+    /// MCP servers that have not been asked for their tools yet.
+    pub unasked: Vec<str> = [],
 }
 
 fn tokens_in(letters: u64) -> u64 { (letters + 3) / 4 }
@@ -81,7 +90,7 @@ fn result_kind(tool: str) -> str {
 }
 
 /// A call in a few words: the tool, and what it was about.
-fn call_name(call: gambit.providers.ToolCall) -> str {
+pub fn call_name(call: gambit.providers.ToolCall) -> str {
     let arguments = std.json.Value.parse(call.function.arguments) ?? std.json.Value.Null
     for key in ["path", "command", "pattern", "url", "query", "name", "description", "prompt"] {
         if arguments.get_view(key) is .Some(value) && value.to_owned().as_str() is .Some(text) {
@@ -110,9 +119,10 @@ fn largest(move sizes: Vec<Sized>) -> Vec<Sized> {
     sizes
 }
 
-/// Adds what the messages take.
-fn measure_messages(messages: Vec<gambit.providers.Message>, mut parts: Vec<(Part, u64)>, mut results: Vec<Sized>, mut items: Vec<Sized>) {
+/// Adds what the messages take for this model.
+fn measure_messages(messages: Vec<gambit.providers.Message>, model: str, mut parts: Vec<(Part, u64)>, mut results: Vec<Sized>, mut items: Vec<Sized>) {
     let (summary, asked, files, replies, output): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let (images, thought): (u64, u64) = (0, 0)
     // Calls whose results come next.
     let calls: Vec<gambit.providers.ToolCall> = []
     for message in messages {
@@ -129,6 +139,7 @@ fn measure_messages(messages: Vec<gambit.providers.Message>, mut parts: Vec<(Par
             note(mut items, name, size + more)
         } else if message.role == "assistant" {
             replies += size
+            thought += gambit.providers.kept_thinking(message, model)
             note(mut items, "Reply: ${text}", size)
             if !message.tool_calls.is_empty() {
                 calls = message.tool_calls.clone()
@@ -144,13 +155,48 @@ fn measure_messages(messages: Vec<gambit.providers.Message>, mut parts: Vec<(Par
             let words = sent.content[0..sent.content.find("\n\n<turn_context>") ?? sent.content.len()].clone()
             let who = if words.starts_with("[Gambit status notice") { "Report" } else if words.trim_start().starts_with("<skill_content") { "Skill" } else { "You" }
             note(mut items, "${who}: ${words}", size - attached)
+            let pictures = message.pictures.len() * gambit.compaction.IMAGE_TOKENS
+            images += pictures
+            note(mut items, "Images: ${std.text.join(message.pictures.map { picture => picture.name.clone() }, ", ")}", pictures)
         }
     }
-    parts.append_move([(Part.Summary, summary), (Part.Messages, asked), (Part.Files, files), (Part.Replies, replies), (Part.Results, output)])
+    parts.append_move([(Part.Summary, summary), (Part.Messages, asked), (Part.Files, files), (Part.Images, images), (Part.Replies, replies), (Part.Reasoning, tokens_in(thought)), (Part.Results, output)])
 }
 
-/// Takes a conversation apart. `outside` are the tools of the web and of MCP servers.
-pub fn measure(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// The size of the last request of a conversation and its reply, or 0.
+fn last_counted(ready: Ready, session: str) -> u64 needs { std.sys.Fs } {
+    let size: u64 = 0
+    for entry in (gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.clone() }).entries() {
+        if entry.source == "conversation" && entry.input > 0 {
+            size = entry.input + entry.output
+        }
+    }
+    size
+}
+
+/// The servers whose tools nobody knows yet, because no turn has needed them.
+fn unasked_servers(ready: Ready, hub: Option<gambit.mcp.Hub>) -> Vec<str> needs { std.sys.Fs } {
+    let servers = gambit.mcp.read_servers(ready.agent.mcp_file) catch { gambit.mcp.McpError { .. } => return [] }
+    let out: Vec<str> = []
+    for server in servers {
+        if server.is_enabled() && (if hub is .Some(known) { !known.is_begun(server.name) } else { true }) {
+            out.push(server.name.clone())
+        }
+    }
+    out
+}
+
+/// Takes a conversation apart. Without a hub, the tools of MCP servers are not known.
+pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit.mcp.Hub>, window: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let messages = gambit.session.to_messages(session.records() ?? [])
+    Breakdown {
+        measured: last_counted(ready, session.id), unasked: unasked_servers(ready, hub),
+        ..take_apart(ready, messages, gambit.agent.known_tools(ready.agent, hub), window)
+    }
+}
+
+/// The sizes of a request. `outside` are the tools of the web and of MCP servers.
+fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let (direct, waiting) = gambit.agent.offered_tools(ready.agent, outside, true)
     let (own, servers): (u64, u64) = (0, 0)
     let tools: Vec<Sized> = []
@@ -169,7 +215,7 @@ pub fn measure(ready: Ready, messages: Vec<gambit.providers.Message>, outside: V
         (Part.Instructions, tokens_in(instructions)), (Part.Docs, tokens_in(docs)), (Part.Memory, tokens_in(memory)), (Part.Tools, own), (Part.Servers, servers),
     ]
     let (results, items): (Vec<Sized>, Vec<Sized>) = ([], [])
-    measure_messages(messages, mut parts, mut results, mut items)
+    measure_messages(messages, ready.agent.model, mut parts, mut results, mut items)
     parts = parts.filter { part => part.1 > 0 }
     let used: u64 = 0
     for (_, size) in parts {
@@ -253,7 +299,14 @@ pub fn Breakdown.details(b: Breakdown) -> str {
     if b.waiting > 0 {
         out.push("${b.waiting} more tools are loaded only when needed, which keeps ${gambit.usage.count_text(b.waiting_tokens)} tokens out of every request.")
     }
-    out.push("Sizes are estimates.")
+    let notes = "Sizes are estimates."
+    if b.measured > 0 {
+        notes.push(" The provider counted ${gambit.usage.count_text(b.measured)} tokens for the last request and its reply.")
+    }
+    if !b.unasked.is_empty() {
+        notes.push(" The tools of ${if b.unasked.len() == 1 { "the MCP server" } else { "the MCP servers" }} ${std.text.join(b.unasked, ", ")} are not included, because no message has needed them yet.")
+    }
+    out.push(notes)
     let advice = b.advice()
     if !advice.is_empty() {
         out.push(std.text.join(advice.map { line => "- ${line}" }, "\n"))

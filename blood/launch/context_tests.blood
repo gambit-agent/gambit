@@ -17,7 +17,7 @@ test "a request is taken apart by what is in it" {
             gambit.providers.tool_message("2", "r".repeat(400)),
             gambit.providers.tool_message("3", "r".repeat(400)),
         ]
-        let b = measure(ready, messages, [], 0)
+        let b = take_apart(ready, messages, [], 0)
         assert b.size_of(.Docs) == 2_000 && b.size_of(.Replies) == 100 && b.size_of(.Summary) == 0 && b.size_of(.Tools) > 1_000
         assert b.size_of(.Files) >= 1_000 && b.size_of(.Files) < 1_060 && b.size_of(.Messages) < 20
         assert b.results.map({ one => one.name.clone() }) == ["File reads", "Searches"]
@@ -41,5 +41,35 @@ test "advice is given only when there is something to gain" {
     let text = std.text.join(full.advice(), "\n")
     for part in ["Nearly full", "`/mcp`", "AGENTS.md", "above all commands", "bash: bun test"] {
         assert text.contains(part)
+    }
+}
+
+test "images, kept thinking, the provider's count and servers nobody asked are told" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        ready.agent.model = "openrouter/a/b"
+        ready.agent.mcp_file = "/w/mcp-servers.json"
+        let asked = gambit.providers.user_message("what is this?")
+        asked.pictures = [gambit.providers.Picture { name: "shot.png", mime: "image/png", data: "A".repeat(90_000) }]
+        let answer = gambit.providers.assistant_message(.Some("a cat"), [])
+        answer.original = .Some(gambit.providers.Original { model: "openrouter/a/b", items: "[{\"type\":\"reasoning.text\",\"text\":\"${"t".repeat(400)}\"},{\"type\":\"reasoning.encrypted\",\"data\":\"${"x".repeat(900)}\"}]" })
+        let messages: Vec<gambit.providers.Message> = [asked, answer]
+        let b = take_apart(ready, messages, [], 100_000)
+        assert b.size_of(.Images) == 1_500 && b.size_of(.Reasoning) == 100 && b.items[0].name == "Images: shot.png"
+        // Another model does not get the thinking of this one.
+        ready.agent.model = "openrouter/c/d"
+        assert take_apart(ready, messages, [], 100_000).size_of(.Reasoning) == 0
+
+        let session = gambit.session.Session { id: "s1", data_dir: ready.data_dir.clone(), project: "/w" }
+        let book = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: "s1" }
+        for (source, input) in [("conversation", 5_000u64), ("conversation", 9_000), ("summary", 70_000)] {
+            let problem = book.record(gambit.usage.Entry { source: source.clone(), modelId: "m", input, output: 500 })
+            assert problem.is_empty()
+        }
+        gambit.files.save(ready.agent.mcp_file, "{\"servers\":{\"files\":{\"command\":\"x\"},\"off\":{\"command\":\"x\",\"enabled\":false}}}")?
+        let text = measure(ready, session, .None, 100_000).details()
+        assert text.contains("The provider counted 9.5k tokens for the last request")
+        assert text.contains("The tools of the MCP server files are not included")
     }
 }

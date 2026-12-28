@@ -667,3 +667,22 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - **Checked** on Windows 11: a vision model named the shapes in a dropped image and with `--image`;
   `/swarm` starts three agents. The clipboard was only read, not tried with an image on it, and its
   commands for macOS and Linux have not been run.
+
+### Editors and the context window (2026-12-27)
+
+- **New package:** `gambit.acp`, on Blood's `jsonrpc`. One task reads what the editor sends, and each
+  conversation runs in a task of its own with its own agents and MCP servers. So one `gambit acp`
+  serves several folders and turns at the same time, where the TypeScript version was bound to the
+  first folder.
+- What a typed line means moved from `gambit.cli` to `gambit.launch` (`read_typed`), which `-p` and
+  editors share. Only commands that work in an editor are offered there.
+- New for editors: thinking, the todo list as a plan, changes as diffs, how full the window is, what
+  the conversation has cost, the Accept-edits mode, and the question at the spending limit.
+- A conversation that is closed during a turn can be opened again only after that turn has ended.
+  Otherwise two tasks would write to the same record.
+- `/context` counts images and the thinking that goes back to the model, says what the provider counted
+  for the last request, and names MCP servers whose tools are not known yet. The bar uses the shades
+  of the original: in some themes, files and messages had the same colour.
+- **Checked** on Windows 11 with the client of the official ACP package against a local stand-in for a
+  model: permissions, two folders at once, cancel, close, resume, and that no process stays behind.
+  Not tried in an editor.
