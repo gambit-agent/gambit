@@ -1,0 +1,311 @@
+/// Remembers files as they were before Gambit's own tools changed them.
+///
+/// Each conversation has a folder with a line per change in `log.jsonl`, and the contents before
+/// under their hashes, compressed. What shell commands change is not seen.
+namespace gambit.changes
+
+/// Files above this size are listed, but cannot be brought back.
+const MAX_BYTES: u64 = 10_000_000
+/// How long a conversation's changes are kept after the last one.
+const KEPT_NS: i64 = 2_592_000_000_000_000
+/// The content of a file that cannot be read as text.
+const UNREADABLE: str = "unreadable"
+
+/// Where changes are noted, and since when the work that makes them goes on.
+@derive(std.Eq, std.Show)
+pub struct Log {
+    pub folder: str,
+    /// Nanoseconds since 1970: the start of the turn, or of the agent.
+    pub since: i64 = 0,
+}
+
+/// One change. Contents are given by their hashes, and are `null` for a file that is not there.
+@derive(std.Json)
+struct Entry {
+    path: str,
+    before: Option<str>,
+    after: Option<str>,
+    since: i64,
+    /// Permissions before, to bring a deleted script back as one.
+    @std.Json(omit_empty)
+    mode: Option<u64> = .None,
+    /// The content before was too large to keep.
+    @std.Json(omit_empty)
+    is_lost: Option<bool> = .None,
+}
+
+/// Why a file was left as it is.
+@derive(std.Eq, std.Show, Copy)
+pub enum Reason {
+    /// By the user, a command or another program.
+    ChangedSince,
+    /// By work that is not undone.
+    OtherWork,
+    Failed,
+    TooLarge,
+}
+
+/// What undoing took away from a file.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Redo {
+    pub path: str,
+    /// Hash of the content that is gone, or `null` when undoing brought a deleted file back.
+    pub content: Option<str>,
+    /// Hash of the file as undoing left it.
+    pub undone: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Undone {
+    pub restored: Vec<str> = [],
+    pub skipped: Vec<(str, Reason)> = [],
+    pub redo: Vec<Redo> = [],
+}
+
+/// A file before the conversation and now.
+@derive(std.Eq, std.Show)
+pub struct FileChange {
+    /// From the workspace root.
+    pub path: str,
+    pub before: Option<str>,
+    pub after: Option<str>,
+}
+
+/// The folder for the changes of a conversation.
+pub fn folder_of(data_dir: str, session: str) -> str {
+    gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "changes")
+}
+
+fn log_path(folder: str) -> str { gambit.paths.join(folder, "log.jsonl") }
+
+fn blob_path(folder: str, hash: str) -> str { gambit.paths.join(folder, "${hash}.zst") }
+
+fn hash_of(text: Option<str>) -> Option<str> {
+    match text {
+        .Some(content) => .Some(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(content)))),
+        .None => .None,
+    }
+}
+
+/// Hash of a file as it is now.
+fn hash_now(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !gambit.files.exists(path) {
+        return .None
+    }
+    if gambit.files.read(path) is .Some(text) { hash_of(.Some(text)) } else { .Some(UNREADABLE.clone()) }
+}
+
+/// Keeps a content. False when it is too large.
+fn keep(folder: str, text: Option<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(content) = text else { return true }
+    if content.len() > MAX_BYTES {
+        return false
+    }
+    let path = blob_path(folder, hash_of(text) ?? "")
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(path, std.compress.zstd.compress(std.bytes.of_str(content)))?
+    }
+    true
+}
+
+/// A kept content. The outer `.None` stands for one that is not there any more.
+fn recall(folder: str, hash: Option<str>) -> Option<Option<str>> needs { std.sys.Fs } {
+    let .Some(name) = hash else { return .Some(.None) }
+    let packed = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(blob_path(folder, name), mut packed) ?? return .None
+    let raw = std.compress.zstd.decompress(packed.view_of(), MAX_BYTES) ?? return .None
+    .Some(.Some(std.text.from_utf8_lossy(raw)))
+}
+
+fn append(folder: str, entry: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let fd = std.sys.Fs.open(log_path(folder), .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(entry)}\n"))?
+}
+
+/// The permissions of a file, where there are any.
+pub fn mode_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let known = std.sys.Fs.stat(path) ?? return .None
+    if known.mode == 0u16 { .None } else { .Some(known.mode.to_u64()) }
+}
+
+/// Notes a change that was just made. `mode` is that of the file before. False when the change cannot
+/// be undone later because the disk is full, for example.
+pub fn Log.note(log: Log, path: str, before: Option<str>, after: Option<str>, mode: Option<u64>) -> bool needs { std.sys.Fs } {
+    if before == after {
+        return true
+    }
+    try {
+        let kept = keep(log.folder, before)?
+        append(log.folder, Entry { path: path.clone(), before: hash_of(before), after: hash_of(after), since: log.since, mode, is_lost: if kept { .None } else { .Some(true) } })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn entries(folder: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for line in (gambit.files.read(log_path(folder)) ?? "").lines() {
+        let parsed: Option<Entry> = try { .Some(std.json.decode<Entry>(line)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(entry) {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// Writes a file, or deletes it. A new one gets the permissions `mode`.
+fn put(path: str, text: Option<str>, mode: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(content) = text else {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+        return
+    }
+    if mode is .Some(bits) && !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? "")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, (bits & 511).to_u32())?
+        defer std.sys.Fs.close_quiet(move fd)
+        return std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+    }
+    gambit.files.save(path, content)?
+}
+
+/// The files of some entries, each once, in the order they were first changed.
+fn files_in(all: Vec<Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in all {
+        if !out.any({ path => gambit.paths.same(path, entry.path) }) {
+            out.push(entry.path.clone())
+        }
+    }
+    out
+}
+
+/// Takes one file back to before its first change of work that began at `time` or later.
+fn undo_file(folder: str, changes: Vec<Entry>, time: i64, mut out: Undone) -> bool needs { std.sys.Fs } {
+    let from = changes.find_index({ change => change.since >= time }) ?? return false
+    let first = changes[from]
+    let last = changes[changes.len() - 1]
+    for i in from..changes.len() {
+        if changes[i].since < time {
+            out.skipped.push((first.path.clone(), .OtherWork))
+            return false
+        }
+    }
+    let now = hash_now(first.path)
+    // It may be back already, for example after a patch that failed halfway.
+    if now == first.before {
+        return true
+    }
+    if now != last.after {
+        out.skipped.push((first.path.clone(), .ChangedSince))
+        return false
+    }
+    let before: Option<Option<str>> = if first.is_lost ?? false { .None } else { recall(folder, first.before) }
+    let .Some(content) = before else {
+        out.skipped.push((first.path.clone(), .TooLarge))
+        return false
+    }
+    try {
+        let _ = keep(folder, if now.is_some() { gambit.files.read(first.path) } else { .None })?
+        put(first.path, content, first.mode)?
+        out.restored.push(first.path.clone())
+        out.redo.push(Redo { path: first.path.clone(), content: now, undone: first.before.clone() })
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            out.skipped.push((first.path.clone(), .Failed))
+            false
+        }
+    }
+}
+
+/// Takes back every change of work that began at `time` or later. A file that someone else changed
+/// too is left alone: their change would be lost.
+pub fn undo_since(folder: str, time: i64) -> Undone needs { std.sys.Fs } {
+    let all = entries(folder)
+    let out = Undone {}
+    let left: Vec<str> = []
+    for path in files_in(all) {
+        if undo_file(folder, all.filter({ entry => gambit.paths.same(entry.path, path) }), time, mut out) {
+            left.push(path.clone())
+        }
+    }
+    // What is undone is no change any more.
+    let kept: Vec<str> = []
+    for entry in all {
+        if entry.since < time || !left.any({ path => gambit.paths.same(path, entry.path) }) {
+            kept.push("${std.json.encode(entry)}\n")
+        }
+    }
+    if kept.len() < all.len() {
+        std.sys.Fs.write_atomic(log_path(folder), std.bytes.of_str(std.text.join(kept, ""))) ?? ()
+    }
+    out
+}
+
+/// Puts back what an undo took away, as a new change that can be undone again.
+pub fn Log.redo(log: Log, taken: Vec<Redo>) -> Undone needs { std.sys.Fs } {
+    let out = Undone {}
+    for one in taken {
+        if hash_now(one.path) != one.undone {
+            out.skipped.push((one.path.clone(), .ChangedSince))
+            continue
+        }
+        let .Some(content) = recall(log.folder, one.content) else {
+            out.skipped.push((one.path.clone(), .TooLarge))
+            continue
+        }
+        let before = gambit.files.read(one.path)
+        let mode = mode_of(one.path)
+        try {
+            put(one.path, content, .None)?
+            let _ = log.note(one.path, before, content, mode)
+            out.restored.push(one.path.clone())
+        } catch {
+            std.sys.IoError { .. } => out.skipped.push((one.path.clone(), .Failed))
+        }
+    }
+    out
+}
+
+/// What the conversation changed altogether in the workspace, by file.
+pub fn list(folder: str, root: str) -> Vec<FileChange> needs { std.sys.Fs } {
+    let all = entries(folder)
+    let out: Vec<FileChange> = []
+    for path in files_in(all) {
+        let at = all.find_index({ entry => gambit.paths.same(entry.path, path) }) ?? continue
+        if !gambit.paths.contains(root, path) || hash_now(path) == all[at].before {
+            continue
+        }
+        if recall(folder, all[at].before) is .Some(before) {
+            out.push(FileChange { path: gambit.paths.display(root, path), before: before.clone(), after: gambit.files.read(path) })
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// A change as git writes it.
+pub fn FileChange.patch(change: FileChange) -> str {
+    let old_name = if change.before.is_some() { "a/${change.path}" } else { "/dev/null" }
+    let new_name = if change.after.is_some() { "b/${change.path}" } else { "/dev/null" }
+    let body = std.text.from_utf8_lossy(diff.format_unified(change.before ?? "", change.after ?? "", old_name, new_name, 3))
+    if body.is_empty() { "" } else { "diff --git a/${change.path} b/${change.path}\n${body}" }
+}
+
+/// Forgets the changes of conversations that nobody has worked in for a month.
+pub fn tidy(data_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for entry in std.sys.Fs.list(gambit.paths.join(data_dir, "conversations")) ?? [] {
+        let folder = folder_of(data_dir, entry.name)
+        let written = std.sys.Fs.stat(log_path(folder)) ?? continue
+        if written.modified.ns + KEPT_NS < now {
+            std.sys.Fs.remove_tree(folder) ?? ()
+        }
+    }
+}

@@ -77,6 +77,15 @@ fn connect_typed(line: Line, keys: gambit.accounts.Keys, about: gambit.providers
     keep_connection(line, keys, about, credential)
 }
 
+/// The files a conversation has changed, as they were before it and are now.
+fn changed_files(ready: gambit.launch.Ready, session: str) -> Vec<ChangedFile> needs { std.sys.Fs } {
+    let out: Vec<ChangedFile> = []
+    for change in gambit.changes.list(gambit.changes.folder_of(ready.data_dir, session), ready.agent.workspace.root) {
+        out.append_move(read_change(change.patch()))
+    }
+    out
+}
+
 /// Takes a conversation apart as it is saved, which also works while a turn runs.
 fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, model: str, window: u64, mode: gambit.permissions.Mode) -> gambit.launch.Breakdown needs {
     std.sys.Fs,
@@ -135,6 +144,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
     let line = Line { inbox, waker }
     let keys = ready.agent.keys.clone()
     tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
+    gambit.changes.tidy(ready.data_dir)
     let signing: Option<gambit.accounts.SignIn> = .None
     loop {
         let pause = if signing is .Some(sign_in) { sign_in.pause_ms * 1_000_000 } else { LONG_NS }
@@ -170,6 +180,22 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 let (text, ok) = gambit.usage.answer_cost(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.clone() }, titles, argument)
                 tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
             }
+            .ReadChanges { session, all } => {
+                let root = ready.agent.workspace.root
+                let files: Option<Vec<ChangedFile>> = if all {
+                    if gambit.review.uncommitted(root) is .Some(patch) { .Some(read_change(patch)) } else { .None }
+                } else {
+                    .Some(changed_files(ready, session))
+                }
+                tell(line, Msg.ChangesRead { all, files })
+            }
+            .CountChanges(session) => {
+                let changes: Vec<Changed> = changed_files(ready, session).map { file =>
+                    Changed { path: file.path.clone(), added: count_lines([file.clone()], .Added), removed: count_lines([file.clone()], .Removed), is_new: file.is_new, is_gone: file.is_gone }
+                }
+                tell(line, Msg.ChangesCounted { session: session.clone(), changes })
+            }
+            .ShowTree => tell(line, Msg.Note { text: "Conversations:\n\n${gambit.session.tree(ready.data_dir, ready.agent.workspace.root)}" }),
             .Context { session, model, window, mode } => {
                 let chart = measure_window(ready, hub, session, model, window, mode)
                 tell(line, Msg.Page { text: chart.details(), chart: .Some(chart) })

@@ -76,6 +76,12 @@ pub enum Job {
     ListServers,
     /// Summarize older messages.
     Compact { focus: str },
+    /// Go back to before the last message, with the files changed since.
+    Rewind,
+    /// Undo that.
+    Redo,
+    /// Copy the conversation into a new one.
+    Fork,
 }
 
 /// Work that must not wait for a running turn.
@@ -92,6 +98,12 @@ pub enum Chore {
     ListProviders,
     /// Tell what a conversation has cost, or set its limit. `titles` are those of its tasks.
     Cost { session: str, argument: str, titles: Vec<(str, str)> },
+    /// Read what a conversation has changed, or everything that is not committed.
+    ReadChanges { session: str, all: bool },
+    /// The same, only counted, for the sidebar.
+    CountChanges { session: str },
+    /// Show which conversation was forked from which.
+    ShowTree,
     /// Tell what fills the window of the model.
     Context { session: str, model: str, window: u64, mode: gambit.permissions.Mode },
     /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
@@ -192,6 +204,9 @@ pub enum Msg {
     /// Files attached to the prompt just sent.
     Attached { files: Vec<str> },
     Note { text: str },
+    /// Changed files for the viewer. `.None` outside a repository.
+    ChangesRead { all: bool, files: Option<Vec<ChangedFile>> },
+    ChangesCounted { session: str, changes: Vec<Changed> },
     /// An answer to a command, as Markdown.
     Page { text: str, chart: Option<gambit.launch.Breakdown> },
     Fault { text: str },
@@ -276,6 +291,8 @@ pub struct AppState {
     pub reply: Option<Reply> = .None,
     /// When Ctrl+C was last pressed; a second press soon after quits.
     pub ctrl_c_at: Option<u64> = .None,
+    /// The same for Esc, which twice undoes the last message.
+    pub esc_at: Option<u64> = .None,
 
     /// Top visible line of the transcript.
     pub scroll: u32 = 0,
@@ -337,6 +354,10 @@ pub struct AppState {
     pub sidebar: bool = true,
     pub todos: Vec<gambit.tools.Todo> = [],
     pub changes: Vec<Changed> = [],
+    /// They are being counted, and something has changed since that began.
+    pub counting_changes: bool = false,
+    pub changes_stale: bool = false,
+    pub viewer: Option<Viewer> = .None,
     /// The team at work.
     pub team: Option<gambit.teams.Team> = .None,
     /// Tokens the conversation itself has used.
@@ -502,6 +523,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.busy = false
             s.stopping = false
             s.compacting = false
+            // Commands may have changed the same files.
+            if !s.changes.is_empty() {
+                count_changes(mut s)
+            }
             // Results wait until the user goes on, unless the turn ended by itself.
             s.paused = interrupted || error.is_some()
             s.interrupted = interrupted
@@ -582,6 +607,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.views = []
             s.waiting = []
             s.changes = []
+            s.counting_changes = false
+            count_changes(mut s)
             s.used = used
             s.blocks = blocks.clone()
             s.todos = todos_of(blocks)
@@ -618,6 +645,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.compacting = false
             notice(mut s, text)
         }
+        .ChangesRead { all, files } => take_files(mut s, all, files),
+        .ChangesCounted { session, changes } => take_counted(mut s, session, changes),
         .Page { text, chart } => {
             // It may arrive in the middle of an answer.
             change(mut s, "", { mut blocks => {

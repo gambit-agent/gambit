@@ -197,6 +197,7 @@ fn run_turn(
         prompt = begun.prompt.clone()
     }
     ready.agent.active = start.active.clone()
+    ready.agent.begin_changes()
     ready.agent.window = current_window(controls)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     let reach = gambit.agent.reach_of(ready.agent, board.mcp)
@@ -388,6 +389,17 @@ fn run_loop(
     }
 }
 
+/// Shows the conversation as it is saved now. Answers with what the model sees of it.
+fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> Vec<gambit.providers.Message> needs { terminal.TermWakeSys, std.sys.Fs } {
+    let records = session.records() ?? []
+    let messages = gambit.session.to_messages(records)
+    let used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
+    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used })
+    // An ended turn that has nothing to add. Reports wait until the user goes on.
+    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+    messages
+}
+
 /// Takes jobs until the UI closes the channel. Owns the open conversation.
 pub fn work(
     requests: std.sync.Channel<Job>,
@@ -520,6 +532,30 @@ pub fn work(
                     items.push(Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${summary.id[0..8]} · updated ${local_text(summary.updated)} · ${summary.messages} msgs" })
                 }
                 tell(line, Msg.Sessions { items })
+            }
+            .Rewind => match try gambit.launch.rewind(ready, board, mut session) {
+                .Ok(true) => messages = show_again(line, ready, session),
+                .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Redo => match try gambit.launch.redo(ready, mut session) {
+                .Ok(said) => if said.is_empty() {
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Nothing to redo. /redo works right after Esc Esc, before the next message."), interrupted: false })
+                } else {
+                    messages = show_again(line, ready, session)
+                    tell(line, Msg.Note { text: said })
+                },
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
+            .Fork => {
+                let error: Option<str> = match try session.fork() {
+                    .Ok((copy, count)) => {
+                        tell(line, Msg.Note { text: "Copied ${count} ${if count == 1 { "message" } else { "messages" }} into conversation ${copy.id[0..8]}. /resume opens it." })
+                        .None
+                    }
+                    .Err(error) => .Some(error.message.clone()),
+                }
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: false })
             }
             .OpenSession(id) => {
                 match try gambit.launch.open_session(ready, .Id(id.clone())) {

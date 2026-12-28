@@ -606,3 +606,21 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - Columns of Markdown tables are aligned as they say.
 - **Checked** on Windows 11 with a stand-in for OpenRouter that charges $0.40 a request: raising and
   lifting the limit, stopping agents at it.
+
+### Undo, redo and the change viewer (2026-12-27)
+
+- **New package:** `gambit.changes`. `write`, `edit` and `patchFile` note every change in the folder
+  `changes` of the conversation: a line in `log.jsonl`, and the content before it, compressed, under
+  its hash. The TypeScript version kept this in memory. On disk, undoing works after a restart, and
+  the sidebar and the viewer show the whole conversation, compared with the files as they are now.
+  Folders that nobody has touched for a month are removed at the start.
+- `Esc Esc` cuts the last message of the user and all after it out of the transcript, stops agents
+  started since, and puts files back. What was cut is kept in `undone.json` until the conversation
+  goes on. A file that somebody else changed as well is left alone, and the notice says so.
+- What the user writes into a running turn is part of that turn, not a step of its own to undo.
+- `/fork` copies a conversation, `/tree` shows where each one came from.
+- The viewer (`Ctrl+G`, `/diff`) shows this conversation's changes or everything that is not
+  committed, in one column or side by side. In all diffs, the part of a line that changed is marked.
+- One `Esc` no longer clears a draft; two do, and the up arrow brings it back.
+- **Checked** on Windows 11 in the terminal UI: two edits undone and redone, the viewer in both
+  layouts, `/fork` and `/tree`.

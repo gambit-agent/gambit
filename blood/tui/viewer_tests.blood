@@ -1,0 +1,117 @@
+namespace gambit.tui
+
+const PATCH: str = """
+diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,4 +1,4 @@
+ one
+-const size = 1
++const size = 22
+ three
+ four
+@@ -20,3 +20,4 @@
+ twenty
++added
+ end
+ last
+diff --git a/old.bin b/new.bin
+similarity index 100%
+rename from old.bin
+rename to new.bin
+diff --git a/n.txt b/n.txt
+new file mode 100644
+--- /dev/null
++++ b/n.txt
+@@ -0,0 +1 @@
++hello
+"""
+
+test "a patch is read file by file, with what changed inside of a line" {
+    let files = read_change(PATCH)
+    assert files.map({ file => file.path.clone() }) == ["src/a.ts", "new.bin", "n.txt"]
+    assert files[1].old_path == "old.bin" && files[1].lines.is_empty() && files[2].is_new
+    let (before, after) = (files[0].lines[1].clone(), files[0].lines[2].clone())
+    assert before.text[before.mark_from..before.mark_to] == "1" && after.text[after.mark_from..after.mark_to] == "22"
+    assert files[0].lines[3].old == 3 && files[0].lines[5].number == 20
+    // Whole words, and nothing for lines that have little in common.
+    assert differing_parts("let total = 1", "let totals = 1") == .Some(((4u64, 9u64), (4u64, 10u64)))
+    assert differing_parts("return a", "throw new Error()").is_none()
+}
+
+test "rows are one below the other or side by side, with gaps" {
+    let lines = read_change(PATCH)[0].lines.clone()
+    assert view_rows(lines, false) == [ViewRow.One(0), .One(1), .One(2), .One(3), .One(4), .Gap(15), .One(5), .One(6), .One(7), .One(8)]
+    assert view_rows(lines, true) == [
+        ViewRow.Two(.Some(0), .Some(0)), .Two(.Some(1), .Some(2)), .Two(.Some(3), .Some(3)), .Two(.Some(4), .Some(4)), .Gap(15),
+        .Two(.Some(5), .Some(5)), .Two(.None, .Some(6)), .Two(.Some(7), .Some(7)), .Two(.Some(8), .Some(8)),
+    ]
+}
+
+test "the viewer shows files, and everything that is not committed" {
+    let s = state()
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'g', mods: terminal.MOD_CTRL })
+    assert s.chores == [Chore.ReadChanges { session: "0fa4a5c1", all: true }] && screen(mut s, 100, 20).contains("Reading…")
+    apply_msg(mut s, .ChangesRead { all: true, files: .None })
+    assert screen(mut s, 100, 20).contains("not in a git repository")
+    let _ = press(mut s, 'g')
+    apply_msg(mut s, .ChangesRead { all: true, files: .None })
+    apply_msg(mut s, .ChangesRead { all: false, files: .Some(read_change(PATCH)) })
+    let text = screen(mut s, 130, 20)
+    assert text.contains("Changes in this conversation  src/a.ts") && text.contains("+2 -1  1 of 3") && text.contains("⋯ 15 unchanged lines") && text.contains(" R new.bin")
+    let _ = press(mut s, 's')
+    let both = screen(mut s, 130, 20).lines().filter { line => line.contains("size = 1") }
+    assert both.len() == 1 && both[0].contains("size = 22")
+    let _ = press(mut s, terminal.KEY_RIGHT)
+    assert screen(mut s, 130, 20).contains("No text to show")
+    apply_msg(mut s, .Click(.File(2)))
+    assert screen(mut s, 130, 20).contains("+ hello") && screen(mut s, 60, 8).contains("n.txt")
+    // A question comes before it.
+    apply_msg(mut s, .Ask(Question { subject: "Execute shell command: make" }))
+    assert screen(mut s, 100, 30).contains("Permission Required")
+    let _ = press(mut s, 'y')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.viewer.is_none() && !s.stopping
+}
+
+test "the sidebar counts changes once at a time, and opens them" {
+    let s = state()
+    for _ in 0..3u64 {
+        apply_msg(mut s, .ToolStart(Call { name: "write", arguments: "{\"path\":\"a\",\"content\":\"x\"}" }))
+        apply_msg(mut s, .ToolEnd { output: "Wrote 1 bytes to new file a.", status: .Completed })
+    }
+    assert s.chores == [Chore.CountChanges("0fa4a5c1")]
+    apply_msg(mut s, .ChangesCounted { session: "0fa4a5c1", changes: [Changed { path: "a", added: 1, removed: 0, is_new: true }] })
+    assert s.chores.len() == 2 && s.changes.len() == 1
+    apply_msg(mut s, .ChangesCounted { session: "another", changes: [] })
+    assert s.changes.len() == 1
+    apply_msg(mut s, .Click(.Changed(0)))
+    assert s.viewer.is_some() && s.chores[2] == Chore.ReadChanges { session: "0fa4a5c1", all: false }
+}
+
+test "Esc stops, and a second one undoes the last message" {
+    let s = state()
+    s.now = 1_000_000_000
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.jobs.is_empty()
+    let _ = enter(mut s, "do it")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.stopping && s.jobs == [Job.Run("do it")]
+    s.now += 100_000_000
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.jobs == [Job.Run("do it"), Job.Rewind]
+    apply_msg(mut s, done(true))
+    // Too slow for that, and then a draft that goes first.
+    s.now += 900_000_000
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    s.input.set_text("half a thought")
+    s.now += 900_000_000
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.input.text() == "half a thought"
+    s.now += 100_000_000
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.input.is_empty() && s.jobs.len() == 2
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.text() == "half a thought"
+}

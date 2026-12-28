@@ -5,8 +5,6 @@ namespace gambit.tui
 const MAX_SUBJECT: u64 = 120
 /// Changed lines shown for an edit.
 const CHANGE_ROWS: u64 = 14
-/// Unchanged lines around them.
-const CHANGE_CONTEXT: u64 = 1
 /// Output lines shown for a call that is opened.
 const OUTPUT_ROWS: u64 = 8
 /// The same for a command of the user, who wants to see it.
@@ -182,121 +180,6 @@ fn change_of(call: Call) -> Option<str> {
         lines.push("+${line}")
     }
     .Some("--- /dev/null\n+++ b/${argument(call, "path")}\n@@ -0,0 +1,${lines.len()} @@\n${std.text.join(lines, "\n")}\n")
-}
-
-@derive(std.Eq, std.Show, Copy)
-enum ChangeKind {
-    Same,
-    Added,
-    Removed,
-}
-
-/// One line of a change.
-struct ChangeLine {
-    kind: ChangeKind,
-    number: u64,
-    text: str,
-}
-
-struct ChangedFile {
-    path: str,
-    is_new: bool = false,
-    is_gone: bool = false,
-    lines: Vec<ChangeLine> = [],
-}
-
-fn read_change(patch: str) -> Vec<ChangedFile> {
-    let files: Vec<ChangedFile> = []
-    let rows = diff.patch_rows(patch)
-    let old_name: str = ""
-    while rows.next() is .Some(row) {
-        match row {
-            .OldFile { label, .. } => old_name = std.text.from_utf8_lossy(label.slice(patch)),
-            .NewFile { label, .. } => {
-                let name = std.text.from_utf8_lossy(label.slice(patch))
-                let gone = name == "/dev/null"
-                let shown = if gone { old_name.clone() } else { name }
-                let path = if shown.starts_with("a/") || shown.starts_with("b/") { shown[2..].clone() } else { shown }
-                files.push(ChangedFile { path, is_new: old_name == "/dev/null", is_gone: gone })
-            }
-            .Context { new_line, text, .. } => add_line(mut files, .Same, new_line, std.text.from_utf8_lossy(text.slice(patch))),
-            .Add { new_line, text, .. } => add_line(mut files, .Added, new_line, std.text.from_utf8_lossy(text.slice(patch))),
-            .Delete { old_line, text, .. } => add_line(mut files, .Removed, old_line, std.text.from_utf8_lossy(text.slice(patch))),
-            _ => (),
-        }
-    }
-    files
-}
-
-fn add_line(mut files: Vec<ChangedFile>, kind: ChangeKind, number: u64, text: str) {
-    if files.is_empty() {
-        files.push(ChangedFile { path: "" })
-    }
-    files[files.len() - 1].lines.push(ChangeLine { kind, number, text: text.trim_end().clone() })
-}
-
-fn count_lines(files: Vec<ChangedFile>, kind: ChangeKind) -> u64 {
-    let count: u64 = 0
-    for file in files {
-        for line in file.lines {
-            if line.kind == kind {
-                count += 1
-            }
-        }
-    }
-    count
-}
-
-fn has_change_near(lines: Vec<ChangeLine>, at: u64) -> bool {
-    let from = if at > CHANGE_CONTEXT { at - CHANGE_CONTEXT } else { 0 }
-    for i in from..std.num.min(at + CHANGE_CONTEXT + 1, lines.len()) {
-        if lines[i].kind != ChangeKind.Same {
-            return true
-        }
-    }
-    false
-}
-
-/// A change as rows, cut off after `most`.
-pub fn change_rows(patch: str, most: u64) -> Vec<Row> { draw_change(read_change(patch), most) }
-
-fn draw_change(files: Vec<ChangedFile>, most: u64) -> Vec<Row> {
-    let out: Vec<Row> = []
-    let hidden: u64 = 0
-    for file in files {
-        if files.len() > 1 && out.len() < most {
-            out.push(Row { pieces: [Piece { text: file.path.clone(), ink: .Heading }] })
-        }
-        let highlighter = gambit.markdown.Highlighter.new(gambit.markdown.language_of(file.path))
-        for i in 0..file.lines.len() {
-            let line = file.lines[i]
-            let spans = highlighter.line(line.text.replace("\t", "    "))
-            if !has_change_near(file.lines, i) {
-                continue
-            }
-            if out.len() >= most {
-                hidden += if line.kind == ChangeKind.Same { 0 } else { 1 }
-                continue
-            }
-            let (sign, ink, ground): (str, Ink, Option<Ink>) = match line.kind {
-                .Same => (" ", .LineNumber, .None),
-                .Added => ("+", .Added, .Some(.SuccessGround)),
-                .Removed => ("-", .Removed, .Some(.ErrorGround)),
-            }
-            let digits = std.text.show(line.number)
-            let pad = if digits.len() < 3 { blanks(3 - digits.len()) } else { "" }
-            let pieces: Vec<Piece> = [Piece { text: "${pad}${digits} ${sign} ", ink }]
-            for span in spans {
-                let piece = piece_of(span)
-                pieces.push(if line.kind == ChangeKind.Same { Piece { ink: .Muted, ..piece } } else { piece })
-            }
-            out.push(Row { pieces, ground })
-        }
-    }
-    if hidden > 0 {
-        out.push(Row { pieces: [Piece { text: "    … ${hidden} more changed ${if hidden == 1 { "line" } else { "lines" }} · Ctrl+O shows more", ink: .Muted }] })
-    }
-    out
 }
 
 /// Whether a call is folded into a line such as `+ 2 commands, 1 read`.

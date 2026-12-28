@@ -3,6 +3,8 @@ namespace gambit.tui
 
 /// A second Ctrl+C within this time quits.
 const QUIT_WINDOW_NS: u64 = 800_000_000
+/// The same for a second Esc, which undoes.
+const UNDO_WINDOW_NS: u64 = 400_000_000
 /// Most files suggested for a mention.
 const MAX_SUGGESTIONS: u64 = 20
 
@@ -12,7 +14,7 @@ pub struct SlashCommand {
     pub description: str,
 }
 
-const COMMANDS: [(str, str); 23] = [
+const COMMANDS: [(str, str); 27] = [
     ("/help", "Show commands and keys"),
     ("/clear", "Start a new conversation"),
     ("/model", "Choose a model"),
@@ -21,6 +23,10 @@ const COMMANDS: [(str, str); 23] = [
     ("/compact", "Summarize older messages: /compact [what matters]"),
     ("/context", "Show what fills the model's window"),
     ("/cost", "Show what it cost: /cost [limit <amount>|off] [everywhere]"),
+    ("/diff", "Look through what has changed (Ctrl+G)"),
+    ("/redo", "Bring back what Esc Esc just undid, files included"),
+    ("/fork", "Copy this conversation into a new one"),
+    ("/tree", "Show which conversation was forked from which"),
     ("/skill", "Use a skill: /skill <name> [task]"),
     ("/memory", "Show saved memories: /memory [forget <name>]"),
     ("/review", "Have a change checked: /review [fix] [deep] [all] [target]"),
@@ -44,6 +50,7 @@ Up / Down  earlier prompts       PageUp / PageDown  scroll
 Wheel  scroll                    Drag  copy text
 Click  open or fold              Ctrl+B  agents and commands
 Esc  stop                        Ctrl+C  stop, twice to exit
+Esc Esc  undo the last message   Ctrl+G  look through the changes
 Shift+Tab  permission mode       Ctrl+O  show what tools did
 # note  save a memory           ! command  run it yourself
 @ path  attach a file
@@ -148,8 +155,16 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         picker_key(mut s, kind, ev)
         return .Redraw
     }
+    if s.viewer.is_some() {
+        viewer_key(mut s, ev)
+        return .Redraw
+    }
     if s.drawer.is_some() {
         drawer_key(mut s, ev)
+        return .Redraw
+    }
+    if is_ctrl(ev, 'g') {
+        open_viewer(mut s, 0)
         return .Redraw
     }
     if is_ctrl(ev, 'b') {
@@ -173,8 +188,8 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         show_agent(mut s, .None)
         return .Redraw
     }
-    if ev.code == terminal.KEY_ESCAPE && s.busy {
-        stop_turn(mut s)
+    if ev.code == terminal.KEY_ESCAPE {
+        escape(mut s)
         return .Redraw
     }
     if ev.code == terminal.KEY_PAGE_UP || ev.code == terminal.KEY_PAGE_DOWN {
@@ -182,6 +197,29 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         return .Redraw
     }
     composer_key(mut s, ev)
+}
+
+/// Once stops the turn. Twice clears the draft, which the arrow brings back, or undoes the last
+/// message.
+fn escape(mut s: AppState) {
+    let again = if s.esc_at is .Some(at) { s.now >= at && s.now - at <= UNDO_WINDOW_NS } else { false }
+    s.esc_at = if again { .None } else { .Some(s.now) }
+    if s.busy && !s.stopping {
+        stop_turn(mut s)
+    }
+    if !again {
+        return
+    }
+    let draft = s.input.text().trim().clone()
+    if !draft.is_empty() {
+        remember_input(mut s, draft)
+        s.input.clear()
+    } else if s.blocks.any({ block => block.kind == BlockKind.User }) && !s.jobs.contains(Job.Rewind) {
+        // What was asked meanwhile is part of it.
+        s.waiting = []
+        s.letters = []
+        begin_turn(mut s, .Rewind)
+    }
 }
 
 fn question_key(mut s: AppState, ev: tui.KeyEvent) {
@@ -474,6 +512,13 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
         },
         "/memory" => manage_memories(mut s, argument),
         "/tasks" => open_drawer(mut s),
+        "/diff" => open_viewer(mut s, 0),
+        "/tree" => s.chores.push(.ShowTree),
+        "/redo" | "/fork" => if s.busy {
+            notice(mut s, "Stop the current turn first (Esc).")
+        } else {
+            begin_turn(mut s, if name == "/redo" { .Redo } else { .Fork })
+        },
         "/cost" => {
             let titles: Vec<(str, str)> = s.tasks.map { task => (task.id.clone(), task.title.clone()) }
             s.chores.push(.Cost { session: s.session.clone(), argument, titles })

@@ -1,0 +1,151 @@
+/// Taking a conversation back, bringing it forward again, and copying it.
+namespace gambit.session
+
+/// What taking a conversation back removed. Kept beside the transcript until it goes on.
+@derive(std.Json)
+pub struct Removed {
+    /// Id of the last record afterwards. When another follows, it is too late to bring this back.
+    pub after: str = "",
+    /// The lines of the transcript that went.
+    pub gone: str = "",
+    pub files: Vec<gambit.changes.Redo> = [],
+}
+
+fn removed_path(session: Session) -> str { gambit.paths.join(folder(session), "undone.json") }
+
+/// Whether the user sent this record to start something. What they wrote into a running turn is
+/// not such a start.
+fn starts_turn(record: Record) -> bool {
+    if record.role != "user" || (record.hidden ?? false) || is_local(record) {
+        return false
+    }
+    let told = if record.metadata is .Some(data) { data.turnContext.is_some() } else { false }
+    told || record.content.starts_with("!") || record.content.starts_with("#")
+}
+
+/// Where the last message of the user begins, with what was hidden in front of it, and the message.
+pub fn last_start(records: Vec<Record>) -> Option<(u64, str)> {
+    for i in 0..records.len() {
+        let at = records.len() - 1 - i
+        if !starts_turn(records[at]) {
+            continue
+        }
+        let from = at
+        while from > 0 && (records[from - 1].hidden ?? false) && !(if records[from - 1].metadata is .Some(data) { data.compactionSummary ?? false } else { false }) {
+            from -= 1
+        }
+        return .Some((from, records[at].content.clone()))
+    }
+    .None
+}
+
+fn trouble(error: std.sys.IoError) -> SessionError { failure("Could not save the conversation", error) }
+
+/// Removes the record `id` and all after it. Answers with their lines.
+pub fn Session.cut(session: Session, id: str) -> str needs { std.sys.Fs } fails { SessionError } {
+    let path = session.transcript_path()
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail SessionError { message: "Could not read the conversation." }
+    }
+    // Quotes inside of texts are escaped, so this is found in records alone.
+    let at = text.find("\"id\":\"${id}\"") catch { std.NotFound { .. } => fail SessionError { message: "The message is not in the conversation any more." } }
+    let start = text[0..at].rfind("\n") ?? 0
+    let from = if start == 0 { 0 } else { start + 1 }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text[0..from])) catch { error => fail trouble(error) }
+    text[from..].clone()
+}
+
+/// Saves what Gambit tells both the user and the model. Answers with the id of the record.
+pub fn Session.add_status(session: Session, text: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { SessionError } {
+    let record = new_record("system", text, .Some(Metadata { runtimeNotice: .Some(true) })) catch {
+        errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+    }
+    append(session, record)?
+    record.id.clone()
+}
+
+pub fn Session.keep_removed(session: Session, removed: Removed) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.Fs.write_atomic(removed_path(session), std.bytes.of_str(std.json.encode(removed))) catch { error => fail trouble(error) }
+}
+
+/// What was removed last, unless the conversation has gone on since.
+pub fn Session.last_removed(session: Session) -> Option<Removed> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(removed_path(session)) ?? return .None
+    let removed = std.json.decode<Removed>(text) ?? return .None
+    let records = session.records() ?? []
+    if records.is_empty() || records[records.len() - 1].id != removed.after { .None } else { .Some(removed) }
+}
+
+/// Makes the transcript what it was before `removed` went.
+pub fn Session.bring_back(mut session: Session, removed: Removed) needs { std.sys.Fs } fails { SessionError } {
+    // Only what Gambit said about it stands there instead.
+    let _ = session.cut(removed.after)?
+    try {
+        let fd = std.sys.Fs.open(session.transcript_path(), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(removed.gone))?
+    } catch {
+        error => fail trouble(error)
+    }
+    std.sys.Fs.remove(removed_path(session)) ?? ()
+    session.goal = goal_in(session.records()?)
+}
+
+/// Copies the conversation into a new one. Answers with it and how many messages it has.
+pub fn Session.fork(session: Session) -> (Session, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let records = session.records()?
+    if records.is_empty() {
+        fail SessionError { message: "There is nothing to fork yet." }
+    }
+    let copy = Session { goal: session.goal.clone(), ..start(session.data_dir, session.project)? }
+    copy.project = session.project.clone()
+    let meta = Meta {
+        forkedFrom: .Some(session.id.clone()),
+        forkPointMessageId: .Some(records[records.len() - 1].id.clone()),
+        createdAt: std.time.format_rfc3339(std.sys.Clock.wall()),
+        project: .Some(session.project.clone()),
+    }
+    try {
+        let text = std.sys.Fs.read_text(session.transcript_path())?
+        std.sys.Fs.make_dir_all(folder(copy))?
+        std.sys.Fs.write_atomic(gambit.paths.join(folder(copy), "meta.json"), std.bytes.of_str("${std.json.encode(meta)}\n"))?
+        std.sys.Fs.write_atomic(copy.transcript_path(), std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SessionError { message: "Could not copy the conversation: ${std.text.show(kind)}" },
+        std.Malformed { .. } => fail SessionError { message: "Could not copy the conversation: it is damaged." },
+    }
+    (copy, records.filter({ record => !(record.hidden ?? false) }).len())
+}
+
+fn add_branch(all: Vec<Summary>, one: Summary, prefix: str, connector: str, mut lines: Vec<str>) {
+    let title = if one.title.len() > 50 { "${one.title[0..one.title.floor_char_boundary(47)]}…" } else { one.title.clone() }
+    lines.push("${prefix}${connector}${one.id[0..one.id.floor_char_boundary(8)]} ${title} (${one.messages} msgs)")
+    let below = match connector {
+        "" => "",
+        "└── " => "${prefix}    ",
+        _ => "${prefix}│   ",
+    }
+    let forks = all.filter { other => other.parent == one.id }
+    for i in 0..forks.len() {
+        add_branch(all, forks[i], below, if i + 1 == forks.len() { "└── " } else { "├── " }, mut lines)
+    }
+}
+
+/// All conversations of the project, with those that were forked below the ones they came from.
+pub fn tree(data_dir: str, root: str) -> str needs { std.sys.Fs } {
+    let all = list(data_dir, root, true)
+    if all.is_empty() {
+        return "No conversations found."
+    }
+    let lines: Vec<str> = []
+    for one in all {
+        if !all.any({ other => other.id == one.parent }) {
+            add_branch(all, one, "", "", mut lines)
+        }
+    }
+    std.text.join(lines, "\n")
+}

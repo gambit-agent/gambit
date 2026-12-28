@@ -41,6 +41,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
+| `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
 | `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `ui.tokens` |
@@ -76,7 +77,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Turn context: time, mode, plan file, running work. Partly: not what changed in the repository since the last turn
 - [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
-- [ ] Undo and redo of file changes, fork, tree
+- [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context`, spending limits per conversation or for all
 - [ ] Images
 - [x] Hooks from `hooks.json`, all events. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
@@ -102,13 +103,14 @@ Done means it works and is tested. Partly says what is missing.
 - [ ] Ctrl+R search, Ctrl+S stash
 - [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
 - [x] Sidebar with todos, changes, running work and cost; activity drawer (Ctrl+B); the conversation of an agent
-- [ ] Change viewer (Ctrl+G), search in the drawer
-- [ ] Diagrams (`mermaid`), side-by-side changes
+- [x] Change viewer (Ctrl+G or `/diff`), in one column or side by side
+- [ ] Search in the drawer
+- [ ] Diagrams (`mermaid`)
 - [x] Trust question, form for questions, plan review
 - [ ] Thinking is not saved, so it is missing when a conversation is opened again
 - [x] Messages to a running turn. Partly: a waiting one cannot be edited
 - [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
-- [ ] Commands: `/diff /swarm /workflow /fork /tree /redo`
+- [ ] Commands: `/swarm`, `/workflow`
 
 ### Around it
 
@@ -149,7 +151,6 @@ Done means it works and is tested. Partly says what is missing.
 - Only a step that the answer itself offers is suggested. The TypeScript version pays a second
   request to guess one when there is none.
 - `/goal run the tests` keeps its first word: `run` is a command only when it stands alone.
-- The changes in the sidebar add up what each edit did instead of comparing files.
 - `@` suggests what git would track instead of skipping a fixed list of folders. Names with spaces or
   brackets work too: `@"my notes.txt"`, `@app/[id]/page.tsx`.
 - Compaction adds the summary to the conversation's file instead of removing the older messages from

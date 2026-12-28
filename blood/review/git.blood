@@ -221,3 +221,39 @@ pub fn changed_since(root: str, before: Option<Snapshot>) -> Vec<str> needs { st
     out.sort()
     out
 }
+
+const MAX_NEW_FILES: u64 = 100
+const MAX_NEW_BYTES: u64 = 256_000
+
+/// Everything that is not committed, as one patch. `.None` outside a repository.
+pub fn uncommitted(root: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    try {
+        if ask_git(root, ["rev-parse", "--show-toplevel"])?.is_none() {
+            return .None
+        }
+        let options: Vec<str> = ["--no-color", "--no-ext-diff", "--relative", "-M"]
+        let against: Vec<str> = ["diff", "HEAD"]
+        against.append_move(options.clone())
+        let tracked = run_git(root, against)?
+        let patch = tracked.stdout.clone()
+        if tracked.code != 0 {
+            // Before the first commit there is no HEAD to compare with.
+            let staged: Vec<str> = ["diff", "--cached"]
+            staged.append_move(options)
+            patch = read_git(root, staged)?
+        }
+        let names = read_git(root, ["ls-files", "--others", "--exclude-standard"])?.lines()
+        for i in 0..std.num.min(names.len(), MAX_NEW_FILES) {
+            let path = gambit.paths.join(root, names[i])
+            let known = std.sys.Fs.stat(path) ?? continue
+            // Binary and very large files are only named.
+            let text = if known.len > MAX_NEW_BYTES { "" } else { gambit.files.read(path) ?? "" }
+            let change = gambit.changes.FileChange { path: names[i].clone(), before: .None, after: .Some(text.clone()) }
+            let shown = change.patch()
+            patch = "${patch}${if shown.is_empty() || text.contains("\0") { "diff --git a/${names[i]} b/${names[i]}\nnew file mode 100644\n--- /dev/null\n+++ b/${names[i]}\n" } else { shown }}"
+        }
+        .Some(patch)
+    } catch {
+        GitTrouble { .. } => .None
+    }
+}
