@@ -1,0 +1,153 @@
+/// Searching through OpenRouter.
+///
+/// It searches on behalf of a model. The search is made here in a request of its own, by a cheap
+/// model that only passes the query on. So it works whichever model the conversation uses, one call
+/// is one search, and the results are Gambit's to check, show and save.
+namespace gambit.web
+
+const SEARCH_MODELS: [str; 3] = ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6-luna", "mistralai/mistral-5-flash"]
+/// Characters of each result: enough to judge a page by.
+const MAX_EXCERPT: u64 = 2_000
+
+@derive(std.Eq, std.Show)
+struct Result {
+    address: str,
+    title: str,
+    excerpt: str,
+}
+
+@derive(std.Eq, std.Show)
+struct Found {
+    results: Vec<Result>,
+    /// US dollars, when OpenRouter says.
+    cost: Option<f64>,
+}
+
+@derive(std.Json)
+struct SearchBody {
+    models: Vec<str>,
+    messages: Vec<Asked>,
+    reasoning: Effort = Effort {},
+    max_tokens: u64 = 500,
+    tools: Vec<SearchTool>,
+}
+
+@derive(std.Json)
+struct Asked {
+    role: str = "user",
+    content: str,
+}
+
+@derive(std.Json)
+struct Effort { effort: str = "none" }
+
+@derive(std.Json)
+struct SearchTool {
+    type: str = "openrouter:web_search",
+    parameters: SearchSettings,
+}
+
+@derive(std.Json)
+struct SearchSettings {
+    /// Other engines cost up to ten times as much.
+    engine: str = "exa",
+    max_results: u64,
+    max_uses: u64 = 1,
+    max_characters: u64 = MAX_EXCERPT,
+    @std.Json(omit_empty)
+    allowed_domains: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct SearchAnswer {
+    choices: Option<Vec<SearchChoice>> = .None,
+    usage: Option<SearchUsage> = .None,
+    error: Option<SearchFailure> = .None,
+}
+
+@derive(std.Json)
+struct SearchChoice { message: Option<SearchMessage> = .None }
+
+@derive(std.Json)
+struct SearchMessage { annotations: Option<Vec<Annotation>> = .None }
+
+@derive(std.Json)
+struct Annotation { url_citation: Option<Citation> = .None }
+
+@derive(std.Json)
+struct Citation {
+    url: Option<str> = .None,
+    title: Option<str> = .None,
+    content: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct SearchUsage {
+    cost: Option<f64> = .None,
+    server_tool_use_details: Option<Searches> = .None,
+}
+
+@derive(std.Json, Copy)
+struct Searches { web_search_requests: Option<u64> = .None }
+
+@derive(std.Json)
+struct SearchFailure { message: Option<str> = .None }
+
+fn search_body(query: str, count: u64, hosts: Vec<str>) -> str {
+    std.json.encode(SearchBody {
+        models: SEARCH_MODELS.to_vec(),
+        messages: [Asked { content: "Search the web for exactly this query, then reply only with \"done\": ${query}" }],
+        tools: [SearchTool { parameters: SearchSettings { max_results: count, allowed_domains: hosts.clone() } }],
+    })
+}
+
+fn explain(status: u16, said: Option<str>) -> str {
+    let message = (said ?? "OpenRouter answered ${status}.").clone()
+    match status {
+        401 => "OpenRouter does not accept the saved key. The user can replace it with /connect openrouter.",
+        402 => "the OpenRouter account or key has no credits left. (${message})",
+        _ => message,
+    }
+}
+
+fn read_answer(status: u16, body: str) -> Found fails { WebError } {
+    let answer = std.json.decode<SearchAnswer>(body) ?? SearchAnswer {}
+    if answer.error is .Some(error) {
+        fail failed("The web search failed: ${explain(status, error.message)}")
+    }
+    if status < 200 || status >= 300 {
+        fail failed("The web search failed: ${explain(status, .None)}")
+    }
+    let results: Vec<Result> = []
+    for choice in answer.choices ?? [] {
+        let message = choice.message.clone() ?? SearchMessage {}
+        for note in message.annotations ?? [] {
+            let one = note.url_citation.clone() ?? Citation {}
+            let address = (one.url ?? "").clone()
+            if address.is_empty() || results.any({ known => known.address == address }) {
+                continue
+            }
+            let title = (one.title ?? "").trim().clone()
+            results.push(Result { title: if title.is_empty() { address.clone() } else { title }, excerpt: (one.content ?? "").trim().clone(), address })
+        }
+    }
+    let usage = answer.usage.clone() ?? SearchUsage {}
+    let searches = usage.server_tool_use_details.clone() ?? Searches {}
+    if results.is_empty() && (searches.web_search_requests ?? 0) == 0 {
+        fail failed("The web search failed: OpenRouter did not run the search. Try again, or word the query differently.")
+    }
+    Found { results, cost: usage.cost }
+}
+
+fn ask_openrouter(access: gambit.providers.Access, query: str, count: u64, hosts: Vec<str>) -> Found needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { WebError } {
+    let (status, body) = gambit.providers.post_json(.OpenRouter, access, "chat/completions", search_body(query, count, hosts)) catch {
+        error => fail failed("The web search failed: ${error.text()}")
+    }
+    read_answer(status, body)?
+}

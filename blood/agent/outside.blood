@@ -1,0 +1,52 @@
+/// Tools that reach beyond the workspace: the web.
+namespace gambit.agent
+
+pub service Outside {
+    /// The tools there are now.
+    fn tools() -> Vec<gambit.providers.ToolDef> from {};
+    /// Runs a call of one of them. `.None` when it is not theirs.
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> from {};
+}
+
+/// Without any, for tests.
+pub layer Outside.Nothing: Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { [] }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { .None }
+}
+
+fn web_result(result: Result<gambit.web.Answer, gambit.web.WebError>) -> gambit.tools.ToolResult {
+    match result {
+        .Ok(answer) => gambit.tools.ToolResult { text: answer.text.clone(), ok: true, cost: answer.cost },
+        .Err(error) => gambit.tools.ToolResult { text: error.message.clone(), ok: false },
+    }
+}
+
+pub layer Outside.Live(keys: view gambit.accounts.Keys): Outside needs {
+    Frontend,
+    std.sys.Fs,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    fn tools() -> Vec<gambit.providers.ToolDef> { gambit.web.tools(keys.is_connected(.OpenRouter)) }
+
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> {
+        match call.function.name {
+            "webFetch" => {
+                let args = gambit.tools.parse_args<gambit.web.FetchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
+                let loaded = try gambit.web.fetch(args, { => Frontend.stopped() })
+                .Some(web_result(match loaded {
+                    .Ok(text) => Result<gambit.web.Answer, gambit.web.WebError>.Ok(gambit.web.Answer { text }),
+                    .Err(error) => Result<gambit.web.Answer, gambit.web.WebError>.Err(error),
+                }))
+            }
+            "webSearch" => {
+                let args = gambit.tools.parse_args<gambit.web.SearchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
+                .Some(web_result(try gambit.web.search(keys, args)))
+            }
+            _ => .None,
+        }
+    }
+}

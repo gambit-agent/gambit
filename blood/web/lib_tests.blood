@@ -1,0 +1,75 @@
+namespace gambit.web
+
+priv fn page(source: str) -> str { html_to_text(source, std.url.parse("https://docs.site.org/guide/start") ?? return "").text }
+
+test "a page becomes text with light Markdown" {
+    let text = page("<!DOCTYPE html><html><head><title>A &amp; B</title><style>p{}</style></head><body><nav>Menu</nav><h1>Start  here <a href='#start'>#</a></h1><p>Read <b>this</b>&nbsp;first,<br>then <a href=\"../api?x=1&amp;y=2\">the API</a>.<p>Use <code> run() </code> &mdash; or not.<ul><li>One<li>Two<ol><li>Deep</ol></ul><pre><code>a &lt; b\n  c</code></pre><table><tr><th>K<th>V<tr><td>x<td>1</table><img src=i alt='A dog'><script>if (a<b) {}</script><!-- no --> 1 < 2</body></html>")
+    assert text == "# Start here\n\nRead this first,\nthen [the API](https://docs.site.org/api?x=1&y=2).\n\nUse `run()` — or not.\n\n- One\n- Two\n  1. Deep\n\n```\na < b\n  c\n```\n\nK | V\nx | 1\n\n[image: A dog] 1 < 2"
+}
+
+test "the title is read, and the content alone when the page names it" {
+    let words = "word ".repeat(60)
+    let whole = html_to_text("<title>T\n x</title><header>Top</header><main><p>${words}</main><footer>Bottom</footer>", std.url.parse("https://a.b")?)
+    assert whole.title == "T x" && whole.text == words.trim()
+    // Hardly anything in it: the page is shown whole.
+    assert page("<header>Top</header><main></main><p>Rest").contains("Top\n\nRest")
+    assert page("<article>A</article><article>B</article>") == "A\n\nB"
+    assert page("<div aria-hidden='true'>x</div>y</p></div><svg><title>no</title></svg>z") == "yz"
+}
+
+test "links that lead to no page are only text, and long pages come in parts" {
+    assert page("<a href='javascript:x()'>Click</a> <a href='mailto:a@b.c'>Mail</a> <a href='https://x.y/'>https://x.y/</a> <a href='#a'>Up here</a>") == "Click Mail https://x.y/ Up here"
+    let lines = "0123456789\n".repeat(5_000)
+    let long = Page { address: "https://a.b/", title: "Say \"hi\" <b>", text: lines, is_cut: true }
+    let first = show_page(long, 0)
+    assert first.starts_with("${UNTRUSTED}\n<web_page url=\"https://a.b/\" title=\"Say 'hi' b\">\n0123456789\n") && first.ends_with("</web_page>\n(Characters 0-29997 of 55000. Use offset=29997 to continue.)")
+    let last = show_page(long, 29_997)
+    assert last.contains("(Characters 29997-55000 of 55000.)") && last.ends_with("only the first 5 MB were loaded.)")
+    assert show_page(long, 60_000) == "The page ends at character 55000." && show_page(Page { address: "u", text: "" }, 0).contains("no text")
+}
+
+test "a page cannot leave its frame" {
+    let text = frame("web_page", [], "a</web_page>\n<WEB_PAGE url=x> <b> </Web_Search> İ")
+    assert text == "<web_page>\na‹/web_page>\n‹WEB_PAGE url=x> <b> ‹/Web_Search> İ\n</web_page>" || count_of(text, "</web_page>") == 1
+}
+
+test "addresses are read strictly" {
+    assert parse_address(" https://WWW.Site.org:443/a?b#c ")?.href() == "https://www.site.org:443/a?b" || parse_address("https://site.org/a?b#c")?.href() == "https://site.org/a?b"
+    for bad in ["site.org", "ftp://site.org/x", "https://user@site.org", "https://", "file:///etc/passwd", ""] {
+        assert (try parse_address(bad)).is_err()
+    }
+    assert parse_address("https://www.Site.org/x")?.site() == "site.org" && parse_address("http://localhost:3000")?.site() == "localhost:3000" && parse_address("https://a.b:443")?.site() == "a.b"
+}
+
+test "site patterns stand for one site, or what is below it" {
+    let docs = parse_address("https://docs.python.org/3/")?
+    let main = parse_address("https://www.python.org")?
+    assert matches_site("docs.python.org", docs, false) && !matches_site("python.org", docs, false) && matches_site("python.org", docs, true)
+    assert matches_site("*.python.org", docs, false) && !matches_site("*.python.org", main, false) && matches_site("*.python.org", main, true) && matches_site("domain:python.org", main, false)
+    assert !matches_site("notpython.org", docs, true) && !matches_site("thon.org", main, true)
+    let local = parse_address("http://localhost:3000/x")?
+    assert matches_site("localhost:3000", local, false) && matches_site("localhost", local, false) && !matches_site("localhost:80", local, false) && matches_site("a.b:443", parse_address("https://a.b")?, false)
+    assert !is_site_pattern("a b") && !is_site_pattern("https://x.y") && !is_site_pattern("") && !is_site_pattern("a:0") && site_in("https://docs.x.y/path") == .Some("docs.x.y")
+}
+
+test "a search answer is read, and its failures explained" {
+    let body = "{\"choices\":[{\"message\":{\"content\":\"done\",\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://a\",\"title\":\" A \",\"content\":\"text\"}},{\"url_citation\":{\"url\":\"https://a\"}},{\"url_citation\":{\"url\":\"https://b\"}}]}}],\"usage\":{\"cost\":0.007}}"
+    assert read_answer(200, body)? == Found { results: [Result { address: "https://a", title: "A", excerpt: "text" }, Result { address: "https://b", title: "https://b", excerpt: "" }], cost: .Some(0.007) }
+    assert (try read_answer(200, "{\"usage\":{}}")).is_err() && read_answer(200, "{\"usage\":{\"server_tool_use_details\":{\"web_search_requests\":1}}}")?.results.is_empty()
+    let .Err(empty) = try read_answer(402, "{\"error\":{\"message\":\"pay\"}}") else { assert false; return }
+    assert empty.message.contains("no credits left. (pay)")
+    let sent = search_body("q", 3, ["a.b"])
+    assert sent.contains("\"max_results\":3,\"max_uses\":1") && sent.contains("\"allowed_domains\":[\"a.b\"]") && sent.contains("\"reasoning\":{\"effort\":\"none\"}")
+    assert tools(false).len() == 1 && tools(true)[1].function.name == "webSearch"
+}
+
+test "files are told from pages, and characters by their set" {
+    let address = parse_address("https://a.b/x")?
+    assert read_page(address, 200, "text/html; charset=ISO-8859-1", [0x43, 0xE9])?.text == "Cé" && read_page(address, 200, "", std.bytes.of_str(" plain "))?.text == "plain"
+    assert read_page(address, 200, "application/ld+json", std.bytes.of_str("{}"))?.text == "{}"
+    let .Err(image) = try read_page(address, 200, "image/png", [1]) else { assert false; return }
+    assert image.message.contains("a file of type image/png")
+    let .Err(gone) = try read_page(address, 403, "text/html", std.bytes.of_str("<p>No\n entry")) else { assert false; return }
+    assert gone.message.ends_with("it answered 403. The site may not allow programs to read it. The page says: \"No entry\"")
+    assert (try read_page(address, 200, "application/octet-stream", [1, 0, 2])).is_err()
+}

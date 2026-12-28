@@ -25,6 +25,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages | `http`, `schedule`, `std.Json` |
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
+| `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.skills` | Installed skills and their instructions | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
@@ -55,7 +56,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `bash`: time limit, stops when the user stops, `background`
 - [x] `updateTodos`
 - [x] `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
-- [ ] `webFetch`, `webSearch` (`http`, `html`)
+- [x] `webFetch`, `webSearch`, with rules by site
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
 - [ ] `slashCommand` and commands from `.gambit/commands`
 - [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
@@ -120,7 +121,7 @@ Done means it works and is tested. Partly says what is missing.
 
 ## Order
 
-1. MCP, web tools.
+1. MCP.
 2. Goals, the rest of the UI.
 3. ACP, trajectories, installers, cutover.
 

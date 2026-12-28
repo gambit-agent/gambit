@@ -212,16 +212,19 @@ fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hook
     outcome
 }
 
+fn plain_result(text: str, ok: bool) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: text.clone(), ok } }
+
 /// Runs one call the model asked for, if it may run, between the hooks for it.
-fn run_call(cfg: AgentConfig, board: Option<Board>, asked: gambit.providers.ToolCall, mut limits: SkillLimits) -> (str, ToolStatus) needs {
+fn run_call(cfg: AgentConfig, board: Option<Board>, asked: gambit.providers.ToolCall, mut limits: SkillLimits) -> (gambit.tools.ToolResult, ToolStatus) needs {
     Frontend,
+    Outside,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
 } {
     if Frontend.stopped() {
-        return (CANCELLED_RESULT, .Cancelled)
+        return (plain_result(CANCELLED_RESULT, false), .Cancelled)
     }
     let call = asked.clone()
     let about = gambit.hooks.Occasion {
@@ -229,7 +232,7 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, asked: gambit.providers.Tool
     }
     let before = run_hooks(cfg, about.clone())
     if before.blocked is .Some(why) {
-        return ("A hook of the user stopped this call: ${why}", .Failed)
+        return (plain_result("A hook of the user stopped this call: ${why}", false), .Failed)
     }
     if before.arguments is .Some(changed) {
         call.function.arguments = changed.clone()
@@ -242,30 +245,34 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, asked: gambit.providers.Tool
     }
     let advice = gambit.permissions.Advice { asks: before.asks, allows: before.allows, reason: before.reason.clone() }
     if Frontend.authorize(call, bounds, advice) is .Deny(reason) {
-        return (reason.clone(), .Failed)
+        return (plain_result(reason, false), .Failed)
     }
     // The user may have stopped the turn instead of answering.
     if Frontend.stopped() {
-        return (CANCELLED_RESULT, .Cancelled)
+        return (plain_result(CANCELLED_RESULT, false), .Cancelled)
     }
     let result = do_call(cfg, board, active, call)
     if result.active is .Some(skill) {
         limits.add(skill)
     }
     if !result.ok && Frontend.stopped() {
-        return (result.text.clone(), .Cancelled)
+        return (result, .Cancelled)
     }
     about.event = if result.ok { "PostToolUse" } else { "PostToolUseFailure" }
     about.data.push((if result.ok { "tool_response" } else { "error" }, gambit.hooks.text_value(result.text)))
     let after = run_hooks(cfg, about)
     let notes = before.context.clone()
     notes.append_move(after.context.clone())
-    let output = if notes.is_empty() { result.text.clone() } else { "${result.text}\n\n${gambit.hooks.context_text(notes)}" }
-    (output, if result.ok { .Completed } else { .Failed })
+    if !notes.is_empty() {
+        result.text = "${result.text}\n\n${gambit.hooks.context_text(notes)}"
+    }
+    let status: ToolStatus = if result.ok { .Completed } else { .Failed }
+    (result, status)
 }
 
 fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
     Frontend,
+    Outside,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
@@ -273,6 +280,9 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
 } {
     if gambit.tools.is_asking(call.function.name) {
         return if cfg.can_ask { Frontend.consult(call) } else { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
+    }
+    if Outside.run(call) is .Some(done) {
+        return done.clone()
     }
     if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments) is .Some(done) {
         return done.clone()
@@ -351,7 +361,7 @@ pub fn run_prompt(
     board: Option<Board>,
     move history: Vec<gambit.providers.Message>,
     move prompt: str,
-) -> RunOutcome needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
     if !prompt.is_empty() {
         messages.push(gambit.providers.user_message(move prompt))
@@ -365,6 +375,7 @@ pub fn run_prompt(
     let cut_off = false
     let sent_back: u64 = 0
     let tools = gambit.tools.tool_defs(cfg.workspace)
+    tools.append_move(Outside.tools())
     if board.is_some() {
         tools.append_move(delegation_defs(cfg))
     }
@@ -490,7 +501,13 @@ pub fn run_prompt(
                 continue
             }
             Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-            let (output, status) = run_call(cfg, board, call, mut limits)
+            let (result, status) = run_call(cfg, board, call, mut limits)
+            let output = result.text.clone()
+            if result.cost > 0.0 {
+                let extra = gambit.providers.Usage { cost: result.cost }
+                usage = gambit.providers.usage_add(usage, extra)
+                Frontend.show(Event.Spent { usage: extra, context: context_tokens })
+            }
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
             Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output, status })
             // Only the first call of a step has the step's text as its reason.

@@ -516,3 +516,17 @@ Where the notes above disagree with it, it is right.
   endpoints in the forms of Anthropic and OpenAI by way of a local proxy, thinking and signatures
   included. Not checked, for want of accounts: Anthropic, OpenAI, Z.AI and ChatGPT directly, and
   LM Studio. Signing in and renewing logins are tested against a server of the tests.
+
+### Web tools (2026-12-27)
+
+- **New package:** `gambit.web`. `webFetch` loads a page over `http` and turns it into text with light
+  Markdown; `webSearch` lets OpenRouter search. Blood has no parser for the HTML found on the web, so
+  the package reads tags itself. Unlike before, elements that a page never closes end where a browser
+  would end them.
+- Rules such as `WebFetch(docs.python.org)` work now, `A` offers them, and what a search costs counts
+  towards the conversation and `--max-cost`.
+- Tools that reach outside the workspace come from the service `Outside`, which tests leave empty. MCP
+  servers will come in the same way.
+- Different from before: a message sent while a page loads is read when the page is there, and reading
+  on in a long page loads it again.
+- **Checked** on Windows 11: pages of Bun, Wikipedia and Hacker News, an image, and a search.

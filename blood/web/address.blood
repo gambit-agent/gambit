@@ -1,0 +1,111 @@
+/// Addresses and sites, also as rules name them.
+namespace gambit.web
+
+/// An address that may be loaded.
+@derive(std.Eq, std.Show)
+pub struct Address {
+    pub url: std.url.Url,
+}
+
+/// Reads an address the model gave. Fails with what to do about a wrong one.
+pub fn parse_address(text: str) -> Address fails { WebError } {
+    let url = std.url.parse(text.trim()) catch { _ => fail failed("\"${text}\" is not a full address. It must start with https:// or http://.") }
+    if url.scheme != "https" && url.scheme != "http" {
+        fail failed(if url.host.is_empty() { "\"${text}\" is not a full address. It must start with https:// or http://." } else { "Only https:// and http:// addresses can be loaded, not ${url.scheme}://." })
+    }
+    // Also a way to make an address look like another site: https://github.com@example.com
+    if !url.userinfo.is_empty() {
+        fail failed("Addresses with a user name or password are not loaded.")
+    }
+    if url.host.is_empty() {
+        fail failed("\"${text}\" names no site.")
+    }
+    url.fragment = .None
+    Address { url: std.url.parse(url.href()) ?? url }
+}
+
+pub fn Address.href(address: Address) -> str {
+    let whole = address.url.href()
+    let end = whole.find("#") ?? whole.len()
+    whole[0..end].clone()
+}
+
+fn plain_host(host: str) -> str {
+    let name = host.lower()
+    if name.ends_with(".") {
+        name = name[0..name.len() - 1].clone()
+    }
+    if name.starts_with("www.") { name[4..].clone() } else { name }
+}
+
+fn usual_port(scheme: str) -> u16 { if scheme == "https" { 443 } else { 80 } }
+
+fn Address.port(address: Address) -> u16 { address.url.port ?? usual_port(address.url.scheme) }
+
+/// Name of the site, with its port when that is not the usual one.
+pub fn Address.site(address: Address) -> str {
+    let port = address.port()
+    let host = plain_host(address.url.host)
+    if port == usual_port(address.url.scheme) { host } else { "${host}:${port}" }
+}
+
+/// `docs.python.org`, `*.python.org` or `localhost:3000`, also as `domain:docs.python.org`.
+@derive(std.Eq, std.Show)
+struct SitePattern {
+    below_only: bool,
+    host: str,
+    port: Option<u16>,
+}
+
+fn parse_pattern(text: str) -> Option<SitePattern> {
+    let rest = text.trim().clone()
+    if rest.lower().starts_with("domain:") {
+        rest = rest[7..].clone()
+    }
+    let below_only = rest.starts_with("*.")
+    if below_only {
+        rest = rest[2..].clone()
+    }
+    let at = rest.find(":") ?? rest.len()
+    let host = plain_host(rest[0..at])
+    let port: Option<u16> = .None
+    if at < rest.len() {
+        let number = std.num.parse_u64(rest[at + 1..]) ?? return .None
+        if number == 0 || number > 65_535 {
+            return .None
+        }
+        port = .Some(number.to_u16())
+    }
+    for c in ["/", "*", "?", "#", "@", "[", "]", " ", "\t", "\n"] {
+        if host.contains(c) {
+            return .None
+        }
+    }
+    if host.is_empty() { .None } else { .Some(SitePattern { below_only, host, port }) }
+}
+
+pub fn is_site_pattern(text: str) -> bool { parse_pattern(text).is_some() }
+
+/// Whether a rule for `pattern` is about an address. With `loose`, a site also stands for everything
+/// below it.
+pub fn matches_site(pattern: str, address: Address, loose: bool) -> bool {
+    let .Some(site) = parse_pattern(pattern) else { return false }
+    if site.port is .Some(port) && port != address.port() {
+        return false
+    }
+    let host = plain_host(address.url.host)
+    if host.ends_with(".${site.host}") { loose || site.below_only } else { host == site.host && (loose || !site.below_only) }
+}
+
+/// The host in what the model calls a site, which may be a whole address.
+fn site_in(text: str) -> Option<str> {
+    let rest = text.trim().clone()
+    for start in ["https://", "http://"] {
+        if rest.lower().starts_with(start) {
+            rest = rest[start.len()..].clone()
+        }
+    }
+    let end = rest.find("/") ?? rest.len()
+    let .Some(site) = parse_pattern(rest[0..end]) else { return .None }
+    .Some(site.host.clone())
+}
