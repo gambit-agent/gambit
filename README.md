@@ -3,7 +3,7 @@
 
 > A fast coding agent for the terminal, written in Blood.
 
-<img width="2288" height="1423" alt="gambit" src="https://github.com/user-attachments/assets/aebecb71-4de4-479c-a3c1-6db35bf9511a" />
+<img width="1760" alt="Gambit in a terminal: the start screen, a question and its answer, the model list and /context" src="docs/images/demo.webp" />
 
 [![Blood](https://img.shields.io/badge/Blood-0.0.25-8a0303?labelColor=14151a)](https://github.com/anomalyco/blood)
 [![License](https://img.shields.io/github/license/gambit-agent/gambit?labelColor=14151a)](LICENSE)
