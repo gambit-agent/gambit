@@ -1,12 +1,13 @@
 # Repository Guidelines
 
-Gambit is a coding agent for the terminal, written in Blood 0.0.25 (https://github.com/anomalyco/blood). Read Blood's skill before you write code in it: the language is young and changes.
+Gambit is a coding agent for the terminal, written in Blood 0.0.25 (https://github.com/anomalyco/blood). Read Blood's skill in `.agents/skills/blood` before you write code in it: the language is young and changes.
 
 ## Project Structure
 
 - `blood/<name>/` is the package `gambit.<name>`. `package.blood` says what it does, what it depends on and what it may do (`caps`). Tests are next to the code in `*_tests.blood`.
 - `workspace.blood` and `package.lock` hold the workspace and its dependencies.
 - `.agents/skills/gambit` and `gambit-config` are built into the program and describe it to users.
+- `.agents/skills/blood` is a copy of the skill in Blood's repository, for work on Gambit. It is not built into the program: update it from there, do not edit it here.
 - `docs/` has the guides; [`docs/architecture.md`](docs/architecture.md) lists the packages and shows how a turn runs. `docs/blood-project-plan.md` has what is missing, and why packages were or were not used.
 - `install`, `install.ps1` and `.github/workflows/` are for releases.
 
