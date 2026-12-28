@@ -1,0 +1,130 @@
+/// What hooks have to do with requests to the model, and with turns that fail.
+namespace gambit.agent
+
+/// How a request goes out.
+struct RequestPlan {
+    model: str,
+    effort: Option<str>,
+    host: Option<str>,
+    /// Why it must not.
+    refused: Option<str> = .None,
+    /// For the model, or empty.
+    note: str = "",
+}
+
+/// Why a turn did not end with an answer.
+enum Failure {
+    Provider { error: gambit.providers.ChatError },
+    /// Steps or money.
+    Limit,
+    /// A hook held a request back.
+    Blocked,
+    Interrupted,
+    Other,
+}
+
+/// The words of Claude Code, as far as it has any.
+fn Failure.word(failure: Failure) -> str {
+    match failure {
+        .Provider(error) => match error {
+            .Status { status, .. } => match status {
+                400 | 413 | 422 => "invalid_request",
+                401 | 403 => "authentication_failed",
+                402 => "billing_error",
+                404 => "model_not_found",
+                429 => "rate_limit",
+                _ => if status >= 500 { "server_error" } else { "unknown" },
+            },
+            _ => "unknown",
+        },
+        .Limit => "limit",
+        .Blocked => "blocked",
+        .Interrupted => "interrupted",
+        .Other => "unknown",
+    }
+}
+
+fn number_value(number: u64) -> std.json.Value { std.json.Value.from_i64(number.to_i64()) }
+
+/// Asks the hooks before a request. `purpose` is `step` or `summary`, `spent` what the turn has
+/// cost, and `tokens` about how much goes out.
+fn plan_request(cfg: AgentConfig, purpose: str, step: u64, spent: f64, tokens: || -> u64) -> RequestPlan needs { Frontend, std.sys.Fs, std.sys.Process } {
+    let plan = RequestPlan { model: cfg.model.clone(), effort: cfg.reasoning_effort.clone(), host: cfg.model_host.clone() }
+    if !cfg.hooks.has("PreModel") {
+        return plan
+    }
+    let said = run_hooks(cfg, gambit.hooks.Occasion {
+        event: "PreModel",
+        subject: cfg.model.clone(),
+        data: [
+            ("purpose", gambit.hooks.text_value(purpose)), ("model", gambit.hooks.text_value(cfg.model)),
+            ("effort", gambit.hooks.text_value(cfg.reasoning_effort ?? "")), ("step", number_value(step)), ("context_tokens", number_value(tokens())),
+            ("turn_cost_usd", std.json.Value.from_f64(spent)),
+        ],
+    })
+    if said.blocked is .Some(why) {
+        plan.refused = .Some("A hook stopped the request to the model: ${why}")
+    }
+    if !said.model.is_empty() && said.model != plan.model {
+        plan.model = said.model.clone()
+        // It belongs to the other model.
+        plan.host = .None
+    }
+    if !said.effort.is_empty() {
+        plan.effort = .Some(said.effort.clone())
+    }
+    plan.note = gambit.hooks.context_text(said.context)
+    plan
+}
+
+/// Tells the hooks what came back.
+fn tell_answer(cfg: AgentConfig, purpose: str, model: str, answer: Result<gambit.providers.Turn, gambit.providers.ChatError>, took_ns: u64) needs { Frontend, std.sys.Fs, std.sys.Process } {
+    if !cfg.hooks.has("PostModel") {
+        return
+    }
+    let data: Vec<(str, std.json.Value)> = [("purpose", gambit.hooks.text_value(purpose)), ("model", gambit.hooks.text_value(model)), ("duration_ms", number_value(took_ns / 1_000_000))]
+    match answer {
+        .Ok(turn) => {
+            let usage = std.json.object()
+            usage.push("input_tokens", number_value(turn.usage.prompt_tokens))
+            usage.push("output_tokens", number_value(turn.usage.completion_tokens))
+            usage.push("cache_read_tokens", number_value(turn.usage.cache_read))
+            usage.push("cache_write_tokens", number_value(turn.usage.cache_write))
+            usage.push("cost_usd", std.json.Value.from_f64(turn.usage.cost))
+            data.push(("usage", usage.finish()))
+            data.push(("assistant_message", gambit.hooks.text_value(turn.message.content ?? "")))
+            data.push(("tool_calls", number_value(turn.message.tool_calls.len())))
+        }
+        .Err(error) => {
+            data.push(("error", gambit.hooks.text_value(Failure.Provider { error: error.clone() }.word())))
+            data.push(("error_details", gambit.hooks.text_value(error.text())))
+        }
+    }
+    let _ = run_hooks(cfg, gambit.hooks.Occasion { event: "PostModel", subject: model.clone(), data })
+}
+
+/// Tells the hooks that a turn, or an agent, ended without an answer.
+fn tell_failure(cfg: AgentConfig, failure: Failure, details: str, answers: Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process } {
+    let is_agent = !cfg.me.is_empty()
+    let word = failure.word()
+    let _ = run_hooks(cfg, gambit.hooks.Occasion {
+        event: if is_agent { "SubagentStopFailure" } else { "StopFailure" },
+        subject: if is_agent { cfg.role.clone() } else { word.clone() },
+        data: [
+            ("error", gambit.hooks.text_value(word)), ("error_details", gambit.hooks.text_value(details)),
+            ("last_assistant_message", gambit.hooks.text_value(if answers.is_empty() { "" } else { answers[answers.len() - 1] })),
+        ],
+    })
+}
+
+/// What a hook says to the model, as a message of the conversation.
+fn hear_hook(text: str) -> gambit.providers.Message needs { Frontend } {
+    let letter = Letter.Hook { text: text.clone() }
+    Frontend.show(Event.Heard { letter: letter.clone() })
+    gambit.providers.user_message(letter_text(letter))
+}
+
+/// The outcome of an agent that never got to work.
+fn not_run(why: str) -> RunOutcome {
+    RunOutcome { text: "", usage: gambit.providers.Usage {}, context_tokens: 0, steps: 0, error: .Some(why.clone()), interrupted: false, messages: [] }
+}

@@ -35,6 +35,11 @@ pub struct Outcome {
     pub reason: str = "",
     /// Arguments to use instead, as JSON.
     pub arguments: Option<str> = .None,
+    /// What the model gets to read instead of a tool's result or an agent's answer.
+    pub result: Option<str> = .None,
+    /// The model to ask instead, and how hard it should think. Empty to leave them.
+    pub model: str = "",
+    pub effort: str = "",
     /// Notes for the model.
     pub context: Vec<str> = [],
     /// Finish, whatever other hooks still want done.
@@ -76,6 +81,36 @@ pub fn matches_tool(matcher: str, name: str) -> bool {
     }
     let .Some(pattern) = compile(matcher) else { return false }
     regex.is_match(pattern, tool) || regex.is_match(pattern, claude_name(tool))
+}
+
+/// Whether a matcher means a call. One through `call-mcp-tool` is also one of the server's tool.
+fn matches_call(matcher: str, facts: gambit.tools.CallFacts) -> bool { matches_tool(matcher, facts.tool) || (!facts.also.is_empty() && matches_tool(matcher, facts.also)) }
+
+/// What the server's tool gets of a call through `call-mcp-tool`; otherwise the arguments as they are.
+fn inner_arguments(facts: gambit.tools.CallFacts, arguments: str) -> str {
+    if facts.also.is_empty() {
+        return arguments.clone()
+    }
+    let given = std.json.Value.parse(arguments) ?? std.json.Value.Null
+    if field(given, "arguments") is .Some(inner) { inner.encode() } else { "{}" }
+}
+
+/// The arguments of the whole call, with others for the server's tool.
+fn outer_arguments(facts: gambit.tools.CallFacts, arguments: str, inner: str) -> str {
+    if facts.also.is_empty() {
+        return inner.clone()
+    }
+    let given = std.json.Value.parse(arguments) ?? std.json.Value.Null
+    let out = std.json.object()
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "arguments" {
+                out.push(keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    out.push("arguments", std.json.Value.parse(inner) ?? std.json.object().finish())
+    out.finish().encode()
 }
 
 pub fn matches_subject(matcher: str, subject: str) -> bool {
@@ -153,10 +188,16 @@ pub struct Answer {
 /// What already happened cannot be blocked: the reason is a note about it.
 fn can_block(event: str) -> bool {
     match event {
-        "SessionStart" | "PostToolUse" | "PostToolUseFailure" | "Notification" | "SubagentStart" => false,
-        _ => true,
+        "SessionStart" | "PostToolUse" | "PostToolUseFailure" | "Notification" | "PostCompact" => false,
+        _ => !is_afterwards(event),
     }
 }
+
+/// Whether the model gets to read notes about an event.
+fn takes_notes(event: str) -> bool { event != "Notification" && !is_afterwards(event) }
+
+/// Whether the model has yet to read what came of it.
+fn has_result(event: str) -> bool { event == "PostToolUse" || event == "PostToolUseFailure" || event == "SubagentStop" }
 
 fn json_in(stdout: str) -> Option<std.json.Value> {
     if !stdout.starts_with("{") {
@@ -179,7 +220,7 @@ pub fn read_answer(event: str, answer: Answer) -> Outcome {
         note = text_field(said, "additionalContext").trim().clone()
     }
     // For these, plain output is meant for the model.
-    if note.is_empty() && answer.code == 0 && parsed.is_none() && (event == "SessionStart" || event == "UserPromptSubmit") {
+    if note.is_empty() && answer.code == 0 && parsed.is_none() && (event == "SessionStart" || event == "UserPromptSubmit" || event == "PreCompact") {
         note = answer.stdout.trim().clone()
     }
     if !note.is_empty() {
@@ -187,6 +228,18 @@ pub fn read_answer(event: str, answer: Answer) -> Outcome {
     }
     if field(specific, "updatedInput") is .Some(changed) && changed.is_object() {
         out.arguments = .Some(changed.encode())
+    }
+    if has_result(event) {
+        // Claude Code has a name of its own for the tools of servers.
+        for name in ["updatedMCPToolOutput", "updatedToolOutput"] {
+            if field(specific, name) is .Some(changed) {
+                out.result = .Some((changed.as_str() ?? changed.encode()).clone())
+            }
+        }
+    }
+    if event == "PreModel" {
+        out.model = text_field(specific, "updatedModel").trim().clone()
+        out.effort = text_field(specific, "updatedEffort").trim().clone()
     }
     let decision = if event == "PreToolUse" { text_field(specific, "permissionDecision") } else { "" }
     let why = text_field(specific, "permissionDecisionReason").trim().clone()
@@ -231,6 +284,15 @@ fn combine(outcomes: Vec<Outcome>) -> Outcome {
         out.allows = out.allows || one.allows
         if one.arguments.is_some() {
             out.arguments = one.arguments.clone()
+        }
+        if one.result.is_some() {
+            out.result = one.result.clone()
+        }
+        if !one.model.is_empty() {
+            out.model = one.model.clone()
+        }
+        if !one.effort.is_empty() {
+            out.effort = one.effort.clone()
         }
         for text in one.context {
             out.context.push(text.clone())
@@ -342,8 +404,12 @@ fn run_one(hooks: Hooks, hook: Hook, input: str, folder: str, stopped: || -> boo
     if hook.strict && can_block(hook.event) { Outcome { blocked: .Some("${name} ${problem}.") } } else { Outcome { warnings: ["${name} ${problem}. It was passed over."] } }
 }
 
-/// What everything that hears of something is told, as JSON.
-fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, folder: str) -> str {
+/// What came of something, under the names of the different events.
+fn is_result_key(key: str) -> bool { key == "tool_response" || key == "error" || key == "last_assistant_message" }
+
+/// What everything that hears of something is told, as JSON. `result` is what an earlier hook has
+/// made of the result: one that shortens must not bring back what another took out.
+fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, folder: str, result: Option<str>) -> str {
     let told = std.json.object()
     told.push("session_id", text_value(hooks.session))
     told.push("transcript_path", text_value(hooks.transcript))
@@ -355,12 +421,12 @@ fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, fold
         told.push("agent_type", text_value(about.role))
     }
     if !about.tool.is_empty() {
-        told.push("tool_name", text_value(claude_name(facts.tool)))
+        told.push("tool_name", text_value(if facts.also.is_empty() { claude_name(facts.tool) } else { facts.also.clone() }))
         told.push("gambit_tool", text_value(facts.tool))
-        told.push("tool_input", hook_input(about.arguments))
+        told.push("tool_input", hook_input(inner_arguments(facts, about.arguments)))
     }
     for (key, value) in about.data {
-        told.push(key, value)
+        told.push(key, if result is .Some(text) && has_result(about.event) && is_result_key(key) { text_value(text) } else { value.clone() })
     }
     told.finish().encode()
 }
@@ -368,6 +434,7 @@ fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, fold
 /// Runs the hooks for something, one after the other.
 pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: Occasion, stopped: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let outcomes: Vec<Outcome> = []
+    let result: Option<str> = .None
     let input: str = ""
     let facts = gambit.tools.call_facts(about.tool, about.arguments)
     let folder = if about.folder.is_empty() { hooks.root.clone() } else { about.folder.clone() }
@@ -376,32 +443,43 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
             continue
         }
         let concerns = if about.tool.is_empty() { matches_subject(hook.matcher, about.subject) } else {
-            matches_tool(hook.matcher, about.tool) && (hook.condition.is_empty() || (if judge is .Some(known) { known.may_concern(hook.condition, facts) } else { true }))
+            matches_call(hook.matcher, facts) && (hook.condition.is_empty() || (if judge is .Some(known) { known.may_concern(hook.condition, facts) } else { true }))
         }
         if !concerns {
             continue
         }
         if input.is_empty() {
-            input = told_about(hooks, about, facts, folder)
+            input = told_about(hooks, about, facts, folder, result)
         }
-        outcomes.push(run_one(hooks, hook, input, folder, stopped))
+        let said = run_one(hooks, hook, input, folder, stopped)
+        if said.result.is_some() {
+            result = said.result.clone()
+            input = ""
+        }
+        outcomes.push(said)
     }
     for plugin in hooks.plugins {
         for i in 0..plugin.listeners.len() {
             let listener = plugin.listeners[i].clone()
-            let concerns = if about.tool.is_empty() { matches_subject(listener.matcher, about.subject) } else { matches_tool(listener.matcher, about.tool) }
+            let concerns = if about.tool.is_empty() { matches_subject(listener.matcher, about.subject) } else { matches_call(listener.matcher, facts) }
             if listener.event != about.event || !concerns || stopped() {
                 continue
             }
             if input.is_empty() {
-                input = told_about(hooks, about, facts, folder)
+                input = told_about(hooks, about, facts, folder, result)
             }
-            outcomes.push(tell_plugin(hooks, plugin, i, about.event, input, folder, stopped))
+            let said = tell_plugin(hooks, plugin, i, about.event, input, folder, stopped)
+            if said.result.is_some() {
+                result = said.result.clone()
+                input = ""
+            }
+            outcomes.push(said)
         }
     }
     let outcome = combine(outcomes)
     if outcome.arguments is .Some(changed) {
-        outcome.arguments = .Some(tool_input(std.json.Value.parse(changed) ?? std.json.Value.Null, about.arguments))
+        let inner = tool_input(std.json.Value.parse(changed) ?? std.json.Value.Null, inner_arguments(facts, about.arguments))
+        outcome.arguments = .Some(outer_arguments(facts, about.arguments, inner))
     }
     outcome
 }

@@ -82,3 +82,62 @@ test "a project's plugins need trust, and unknown events are named" {
         assert careful.plugins.len() == 1 && careful.describe_plugins().contains("not trusted")
     }
 }
+
+test "a call through call-mcp-tool is one of the server's tool" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let hooks = with_plugin("plugin.on('PreToolUse', 'mcp__github', function(event)\n  if event.tool_name ~= 'mcp__github__create_issue' then return end\n  if event.tool_input.title == 'no' then return { block = 'Not this one.' } end\n  return { args = { title = event.tool_input.title .. '!' } }\nend)")
+        let direct = hooks.run(.None, about("mcp__github__create_issue", "{\"title\":\"a\"}"), { => false })
+        assert direct.arguments == .Some("{\"title\":\"a!\"}")
+        let around = hooks.run(.None, about("call-mcp-tool", "{\"serverName\":\"github\",\"toolName\":\"create_issue\",\"arguments\":{\"title\":\"a\",\"body\":\"b\"}}"), { => false })
+        assert around.arguments == .Some("{\"serverName\":\"github\",\"toolName\":\"create_issue\",\"arguments\":{\"body\":\"b\",\"title\":\"a!\"}}")
+        assert hooks.run(.None, about("call-mcp-tool", "{\"serverName\":\"github\",\"toolName\":\"create_issue\",\"arguments\":{\"title\":\"no\"}}"), { => false }).blocked == .Some("Not this one.")
+        assert hooks.run(.None, about("call-mcp-tool", "{\"serverName\":\"gitlab\",\"toolName\":\"create_issue\"}"), { => false }) == Outcome {}
+    }
+}
+
+test "results are replaced one after the other, so that nothing taken out comes back" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let hooks = with_plugin("plugin.on('PostToolUse', function(event) return { result = (event.tool_response:gsub('sk%-%w+', '[key]')) } end)\nplugin.on('PostToolUse', 'Bash', function(event) return { result = lines(event.tool_response)[1], context = 'Shortened.' } end)\nplugin.on('SubagentStop', function(event) return { result = event.last_assistant_message:upper() } end)")
+        let after = Occasion { event: "PostToolUse", tool: "bash", arguments: "{}", data: [("tool_response", text_value("key sk-abc\nmore"))] }
+        let said = hooks.run(.None, after, { => false })
+        assert said.result == .Some("key [key]") && said.context == ["Shortened."]
+        assert hooks.run(.None, Occasion { event: "SubagentStop", data: [("last_assistant_message", text_value("ok"))] }, { => false }).result == .Some("OK")
+    }
+}
+
+test "a plugin can only return what an event is for" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let cases: Vec<(str, str, str)> = [
+            ("PreModel", "{ model = 'openrouter:x/small', effort = 'low', context = 'Be brief.' }", ""), ("PreModel", "{ block = 'Enough.' }", ""),
+            ("PostModel", "'noted'", "no notes about PostModel"), ("SessionEnd", "{ block = 'Stay.' }", "nothing for SessionEnd. It can return warn"),
+            ("Stop", "{ args = {} }", "nothing for Stop"), ("PreToolUse", "{ result = 'x' }", "nothing for PreToolUse"),
+        ]
+        for (event, answer, wanted) in cases {
+            let said = with_plugin("plugin.on('${event}', function() return ${answer} end)").run(.None, Occasion { event: event.clone() }, { => false })
+            assert if wanted.is_empty() { said.warnings.is_empty() } else { said.warnings.len() == 1 && said.warnings[0].contains(wanted) }
+            if answer.contains("small") {
+                assert said.model == "openrouter:x/small" && said.effort == "low" && said.context == ["Be brief."]
+            }
+            assert !answer.contains("Enough") || said.blocked == .Some("Enough.")
+        }
+    }
+}
+
+const COUNTER: str = "plugin.on('PostToolUse', function()\n  local before = store.get('seen')\n  store.update('seen', function(count) return (count or 0) + 1 end)\n  local said = run('echo x >> ran; echo hi')\n  store.set('last', { said = said, before = before or 'none' })\n  store.set('gone', 1)\n  store.set('gone', nil)\nend)\nplugin.command { name = 'seen', run = function() local last = store.get('last') return store.get('seen') .. last.said .. last.before .. tostring(store.get('gone')) end }"
+
+test "a plugin keeps things, once each, although it starts over for its commands" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let hooks = Hooks { root: root.clone(), bash: gambit.paths.bash_program(), data_dir: root.clone(), ..with_plugin(COUNTER) }
+        let after = Occasion { event: "PostToolUse", tool: "edit", arguments: "{}" }
+        assert hooks.run(.None, after, { => false }) == Outcome {} && hooks.run(.None, after, { => false }) == Outcome {}
+        assert hooks.expand_command("/seen", "", { => false }) == .Some(Result<str, str>.Ok("2hi1nil"))
+        assert std.sys.Fs.read_text(gambit.paths.join(root, "ran"))?.lines().len() == 2
+        // What cannot be read is not written over.
+        gambit.files.save(hooks.plugins[0].store_file(root), "{oops")?
+        let said = hooks.run(.None, after, { => false })
+        assert said.warnings.len() == 1 && said.warnings[0].contains("p.json cannot be read") && gambit.files.read(hooks.plugins[0].store_file(root)) == .Some("{oops")
+    }
+}

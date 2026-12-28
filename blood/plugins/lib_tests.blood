@@ -47,3 +47,36 @@ test "folders are read in order, and the first of a name counts" {
         assert plugins.len() == 1 && plugins[0].file.starts_with("/u") && problems.len() == 2
     }
 }
+
+test "many can count in one store at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-count")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = gambit.paths.join(std.sys.Fs.resolve(dir.path())?, "p.json")
+        scope {
+            let first = fork { count_up(file, 40) }
+            let second = fork { count_up(file, 40) }
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move second)
+        }
+        assert keep(file, "{\"op\":\"get\",\"key\":\"n\"}").text.contains("\"value\":80")
+    }
+}
+
+priv fn count_up(file: str, times: u64) needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < times {
+        let now = std.json.Value.parse(keep(file, "{\"op\":\"get\",\"key\":\"n\"}").text) ?? std.json.Value.Null
+        let next = (field(now, "value").as_i64() ?? 0) + 1
+        if keep(file, "{\"op\":\"swap\",\"key\":\"n\",\"value\":${next},\"mark\":\"${text(now, "mark")}\"}").text.contains("true") {
+            done += 1
+        }
+    }
+}
+
+test "plugins of projects do not share what they keep" {
+    let mine = Plugin { name: "rules", file: "", code: "" }
+    let theirs = Plugin { project: "/w/.gambit/plugins", ..mine.clone() }
+    assert mine.store_file("/d").ends_with("rules.json") && theirs.store_file("/d") != mine.store_file("/d")
+    assert theirs.store_file("/d") != Plugin { project: "/v/.gambit/plugins", ..mine.clone() }.store_file("/d")
+}

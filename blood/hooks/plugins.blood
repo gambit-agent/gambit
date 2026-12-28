@@ -2,8 +2,25 @@
 namespace gambit.hooks
 
 /// What a listener can return besides a text, which is a note for the model.
-const FIELDS: [str; 7] = ["block", "ask", "allow", "args", "context", "warn", "finish"]
-const FIELD_NAMES: str = "block, ask, allow, args, context, warn and finish"
+fn fields_of(event: str) -> Vec<str> {
+    let out: Vec<str> = ["warn"]
+    if takes_notes(event) {
+        out.append_move(["context", "block"])
+    }
+    if event == "PreToolUse" {
+        out.append_move(["ask", "allow", "args"])
+    }
+    if event == "PreModel" {
+        out.append_move(["model", "effort"])
+    }
+    if has_result(event) {
+        out.push("result")
+    }
+    if event == "Stop" || event == "SubagentStop" {
+        out.push("finish")
+    }
+    out
+}
 
 @derive(std.Json)
 struct ShellArgs {
@@ -24,23 +41,36 @@ struct Replay {
 }
 
 /// Answers `run` with what is known, and stops the plugin at the first command that has not run.
-layer Caller.Replay(state: view std.sync.Mutex<Replay>): gambit.script.Caller {
+/// The store, in `file`, answers at once, but only the first time.
+layer Caller.Replay(state: view std.sync.Mutex<Replay>, move file: str): gambit.script.Caller needs { std.sys.Fs } {
     fn run(calls: Vec<gambit.script.Wanted>) -> Vec<gambit.script.Reply> {
-        calls.map { call =>
-            if call.name != gambit.plugins.RUN {
-                gambit.script.Reply { ok: false, text: "only a tool of a plugin can call tools; use run(\"a command\") here" }
-            } else {
-                state.with { mut now =>
-                    now.asked += 1
-                    if now.asked <= now.answers.len() {
-                        now.answers[now.asked - 1].clone()
-                    } else {
-                        now.wanted = .Some(call.arguments.clone())
-                        gambit.script.Reply { ok: false, text: "" }
-                    }
+        let out: Vec<gambit.script.Reply> = []
+        for call in calls {
+            let is_store = call.name == gambit.script.STORE
+            if call.name != gambit.plugins.RUN && !is_store {
+                out.push(gambit.script.Reply { ok: false, text: "only a tool of a plugin can call tools; use run(\"a command\") here" })
+                continue
+            }
+            let (known, is_waiting) = state.with { mut now =>
+                now.asked += 1
+                let is_known = now.asked <= now.answers.len()
+                let known: Option<gambit.script.Reply> = if is_known { .Some(now.answers[now.asked - 1].clone()) } else { .None }
+                if !is_known && !is_store && now.wanted.is_none() {
+                    now.wanted = .Some(call.arguments.clone())
                 }
+                (known, now.wanted.is_some())
+            }
+            if known is .Some(reply) {
+                out.push(reply.clone())
+            } else if is_waiting {
+                out.push(gambit.script.Reply { ok: false, text: "" })
+            } else {
+                let reply = gambit.plugins.keep(file, call.arguments)
+                state.with { mut now => now.answers.push(reply.clone()) }
+                out.push(reply)
             }
         }
+        out
     }
     fn stopped() -> bool { state.with { mut now => now.wanted.is_some() } }
 }
@@ -69,9 +99,11 @@ fn run_for_plugin(hooks: Hooks, arguments: str, event: str, folder: str, stopped
 /// second time, because it knows neither the time nor files.
 fn ask_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, question: Question, event: str, folder: str, stopped: || -> bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process } {
     let answers: Vec<gambit.script.Reply> = []
+    let file = plugin.store_file(hooks.data_dir)
     loop {
         let state = std.sync.Mutex.new(Replay { answers: answers.clone() })
-        let said = provide { Caller.Replay(state) } {
+        let place = file.clone()
+        let said = provide { Caller.Replay(state, move place) } {
             match question {
                 .Event { number, told } => plugin.tell(number, told.clone()),
                 .Command { name, argument } => match plugin.command(name, argument) {
@@ -80,7 +112,9 @@ fn ask_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, question: Question, e
                 },
             }
         }
-        let .Some(wanted) = std.sync.Mutex.into_inner(move state).wanted else { return said }
+        let done = std.sync.Mutex.into_inner(move state)
+        let .Some(wanted) = done.wanted else { return said }
+        answers = done.answers.clone()
         if stopped() {
             return .Err("was stopped")
         }
@@ -105,6 +139,9 @@ fn read_said(event: str, told: std.json.Value, said: std.json.Value) -> Result<O
     }
     if said.as_str() is .Some(note) {
         if !note.trim().is_empty() {
+            if !takes_notes(event) {
+                return .Err("returned a text, but the model gets no notes about ${event}. { warn = \"...\" } is for the user")
+            }
             out.context.push(clip(note.trim()))
         }
         return .Ok(out)
@@ -112,8 +149,8 @@ fn read_said(event: str, told: std.json.Value, said: std.json.Value) -> Result<O
     let .Object { keys, .. } = said else { return .Err("returned neither a table with names nor a text") }
     for i in 0..keys.len() {
         // A guard with a slip of the pen must not go unnoticed.
-        if !FIELDS.any({ known => known == keys.get(i) }) {
-            return .Err("returned \"${keys.get(i)}\", which means nothing. It can return ${FIELD_NAMES}")
+        if !fields_of(event).any({ known => known == keys.get(i) }) {
+            return .Err("returned \"${keys.get(i)}\", which means nothing for ${event}. It can return ${std.text.join(fields_of(event), ", ")}")
         }
     }
     let note = text_field(said, "context").trim().clone()
@@ -148,6 +185,11 @@ fn read_said(event: str, told: std.json.Value, said: std.json.Value) -> Result<O
             out.arguments = .Some(merged.finish().encode())
         }
     }
+    if field(said, "result") is .Some(changed) {
+        out.result = .Some((changed.as_str() ?? changed.encode()).clone())
+    }
+    out.model = text_field(said, "model").trim().clone()
+    out.effort = text_field(said, "effort").trim().clone()
     out.is_final = (event == "Stop" || event == "SubagentStop") && reason_in(said, "finish").is_some()
     if reason_in(said, "block") is .Some(given) {
         let why = if given.is_empty() { "The plugin gave no reason." } else { given }

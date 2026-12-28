@@ -11,6 +11,9 @@ struct Room {
     messages: Vec<gambit.providers.Message>,
     /// Something to tell the user before the first answer.
     note: str = "",
+    /// How the conversation was opened, until its first turn begins; see `gambit.launch.Moment`.
+    source: str = "",
+    begun: bool = false,
 }
 
 /// Tells the editor which commands there are, and which models once they are known.
@@ -99,8 +102,17 @@ fn forget(mut room: Room) needs { std.sys.Fs } fails { gambit.session.SessionErr
     room.messages = []
 }
 
+/// Tells the hooks that the conversation ends here, if anything was said in it.
+fn leave(mut room: Room, reason: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if std.mem.replace(mut room.begun, false) {
+        for text in gambit.launch.end_session(room.ready, room.session, .Normal, reason) {
+            std.sys.Stdio.eprintln("Warning: ${text}")
+        }
+    }
+}
+
 /// Works on one prompt.
-fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Input, source: str) -> Ended needs {
+fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Input) -> Ended needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
@@ -140,7 +152,9 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 return Ended {}
             }
             "/clear" | "/reset" => {
+                leave(mut room, "clear")
                 forget(mut room)?
+                room.source = "clear"
                 desk.say(id, "Forgot the conversation so far.")
                 return Ended {}
             }
@@ -161,7 +175,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 }
                 room.messages = done.messages.clone()
                 if !done.done {
-                    desk.say(id, gambit.launch.NOTHING_TO_COMPACT)
+                    desk.say(id, gambit.launch.not_compacted(done))
                 }
                 return Ended { reason: if desk.is_stopping(id) { "cancelled" } else { "end_turn" } }
             }
@@ -177,8 +191,10 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
         return Ended { error: why.clone() }
     }
 
-    let moment = gambit.launch.Moment { mode: setup.mode, running: board.running_lines(id), cut_off: board.take_cut_off(id), told: board.take_told(id), source: source.clone() }
+    let moment = gambit.launch.Moment { mode: setup.mode, running: board.running_lines(id), cut_off: board.take_cut_off(id), told: board.take_told(id), source: room.source.clone() }
     let begun = gambit.launch.begin_turn(ready, room.session, start, moment, { => desk.is_stopping(id) })?
+    room.begun = true
+    room.source = ""
     for text in begun.warnings {
         std.sys.Stdio.eprintln("Warning: ${text}")
     }
@@ -214,12 +230,11 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
     http.HostLookup,
 } {
     let room = opened
-    let source = if room.messages.is_empty() { "startup" } else { "resume" }
+    room.source = if room.messages.is_empty() { "startup" } else { "resume" }
     while desk.next(place) is .Some(asked) {
-        let ended = run_prompt(desk, board, mut room, asked.input, source) catch {
+        let ended = run_prompt(desk, board, mut room, asked.input) catch {
             gambit.session.SessionError { message } | gambit.memory.MemoryError { message } | gambit.tools.ToolError { message } | gambit.launch.HeldBack { message } => Ended { error: message.clone() }
         }
-        source = ""
         // Before the answer, because the next prompt may follow at once.
         desk.finish(place)
         if ended.error.is_empty() {
@@ -228,6 +243,7 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
             desk.refuse(asked.request, jsonrpc.RpcError.internal_error(ended.error.clone()))
         }
     }
+    leave(mut room, "other")
 }
 
 /// Runs the conversation at `place` with its agents and MCP servers.

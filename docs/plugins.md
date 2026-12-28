@@ -46,6 +46,16 @@ plugin.command {
 
 `plugin.on(event, matcher, function)` runs the function when something happens. The matcher can be left out. Events, matchers and what the function is given are those of [hooks](hooks.md#events), and plugins hear of an event after the hooks do. That includes the calls of agents.
 
+What plugins often use:
+
+| Event | For |
+|---|---|
+| `PreToolUse`, `PostToolUse` | Stop, change or approve a call; replace what it returned |
+| `PreModel`, `PostModel` | Budgets, another model for some requests, records of tokens and cost |
+| `SubagentStart`, `SubagentStop` | Stop an agent before it starts; replace its answer |
+| `PreCompact`, `PostCompact` | Say what a summary has to keep, or add it again |
+| `Stop`, `StopFailure`, `SessionEnd` | Send the model back to work; clean up |
+
 The function returns nothing, a text as a note for the model, or a table:
 
 | Field | |
@@ -53,9 +63,13 @@ The function returns nothing, a text as a note for the model, or a table:
 | `block = "why"` | Stops it. For `Stop`: what is still to be done. What already happened cannot be stopped, so there it is a note |
 | `ask = "why"`, `allow = "why"` | `PreToolUse`: the user has to be asked, or need not be. A rule that denies still counts |
 | `args = { … }` | `PreToolUse`: arguments to change. The others stay |
+| `result = "…"` | `PostToolUse`, `PostToolUseFailure`, `SubagentStop`: what the model reads instead |
+| `model = "…"`, `effort = "…"` | `PreModel`: the model to ask instead, as `/model` names it, and how hard it thinks |
 | `context = "…"` | A note for the model |
 | `warn = "…"` | A message for the user |
 | `finish = true` | `Stop`, `SubagentStop`: finish, whatever hooks still want done |
+
+`PostModel`, `StopFailure`, `SubagentStopFailure`, `SessionEnd` and `Notification` can only return `warn`.
 
 If the function fails or returns something else, Gambit warns you and goes on. So a guard with a mistake in it does not guard: try it out.
 
@@ -72,14 +86,36 @@ If the function fails or returns something else, Gambit warns you and goes on. S
 
 `plugin.command { name, description, run }` adds `/name`. The function gets what was typed after it and returns the message for the model. A command file of the same name comes first. The model cannot start these commands itself.
 
+## Keeping things
+
+Variables do not last from one call to the next. `store` does, also after a restart:
+
+```lua
+-- No more than 5 dollars a day.
+plugin.on("PostModel", function(event)
+  if event.usage then
+    store.update(run("date +%F"), function(spent) return (spent or 0) + event.usage.cost_usd end)
+  end
+end)
+
+plugin.on("PreModel", function()
+  if (store.get(run("date +%F")) or 0) >= 5 then return { block = "Enough for today." } end
+end)
+```
+
+- `store.get(key)` returns a value or `nil`, and `store.set(key, value)` keeps a text, number, boolean or table. `nil` removes it.
+- `store.update(key, function(old) … return new end)` is for values that several agents change at the same time: nothing gets lost. The function may run more than once.
+- Each plugin has a store of its own, of up to 1 MB, in `~/.gambit/plugin-data/`. It is a plain JSON file, so do not keep secrets in it.
+
 ## What a plugin can use
 
 | | Events, commands | Tools |
 |---|---|---|
 | `run("command")` returns output, exit code and errors | Yes. Runs with `bash` in the project's folder, without asking, like a hook | No |
 | `call`, `call_all` | No | Yes |
+| `store.get`, `store.set`, `store.update` | Yes | Yes |
 | `lines(text)`, `from_json(text)`, `to_json(value)` | Yes | Yes |
 
-It is Lua 5.1 with `string`, `table` and `math`, without files, network, clock or `require`. The file runs afresh for every call, so variables do not last. Keep what has to last in a file, with `run` or `call`. When a function calls `run`, Gambit may start the function over to go on with the answer. Each command still runs once.
+It is Lua 5.1 with `string`, `table` and `math`, without files, network, clock or `require`. The file runs afresh for every call. When a function calls `run`, Gambit may start the function over to go on with the answer. Each command still runs once, and each change of the store is made once.
 
 A plugin has your permissions: what it does with `run` is not checked. Read one before you install it.

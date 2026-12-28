@@ -54,11 +54,17 @@ Hooks are commands that run at certain moments. They are in `~/.gambit/hooks.jso
 | `SessionStart` | Before the first message | Add context |
 | `UserPromptSubmit` | A message is sent | Hold it back, add context |
 | `PreToolUse` | Before a tool call | Block, ask, allow, change the arguments, add context |
-| `PostToolUse`, `PostToolUseFailure` | After a call | Add context |
+| `PostToolUse`, `PostToolUseFailure` | After a call | Replace the result, add context |
+| `PreModel` | Before a request to the model | Stop it, choose another model or effort, add context |
+| `PostModel` | After it, with tokens and cost | Nothing |
+| `PreCompact`, `PostCompact` | Around a summary of older messages | Hold it back or say what it has to keep; add context |
 | `Notification` | Gambit waits for the user | Nothing |
 | `Stop` | An answer is finished | Send the model back to work |
-| `SubagentStart` | An agent starts | Add context |
-| `SubagentStop` | An agent is finished | Send it back to work |
+| `StopFailure` | A turn ends without an answer | Nothing |
+| `SubagentStart` | An agent starts | Stop it, add context |
+| `SubagentStop` | An agent is finished | Send it back to work, replace its answer |
+| `SubagentStopFailure` | An agent ends without an answer | Nothing |
 | `TaskCompleted` | A team member completes a task | Refuse it |
+| `SessionEnd` | Gambit closes, or another conversation is opened | Nothing |
 
-Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. JavaScript plugins do not exist in this version.
+Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. Plugins hear of the same events.

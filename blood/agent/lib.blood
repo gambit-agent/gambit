@@ -222,7 +222,8 @@ fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hook
     about.agent = cfg.me.clone()
     about.role = cfg.role.clone()
     about.folder = cfg.workspace.root.clone()
-    let outcome = cfg.hooks.run(cfg.judge, about, { => Frontend.stopped() })
+    let is_over = gambit.hooks.is_afterwards(about.event)
+    let outcome = cfg.hooks.run(cfg.judge, about, { => !is_over && Frontend.stopped() })
     for text in outcome.warnings {
         Frontend.show(Event.Warning { text: text.clone() })
     }
@@ -276,22 +277,26 @@ fn clear_call(cfg: AgentConfig, active: Vec<gambit.tools.Active>, asked: gambit.
     .Ok(ClearedCall { call, about, notes: before.context.clone() })
 }
 
-/// Runs the hooks after a call, and adds what they and those before had to say.
-fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult) -> (gambit.tools.ToolResult, ToolStatus) needs { Frontend, std.sys.Fs, std.sys.Process } {
+/// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
+/// they put something else in the place of the result.
+fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, std.sys.Fs, std.sys.Process } {
     if !result.ok && Frontend.stopped() {
-        return (result, .Cancelled)
+        return (result, .Cancelled, false)
     }
     let about = ready.about.clone()
     about.event = if result.ok { "PostToolUse" } else { "PostToolUseFailure" }
     about.data.push((if result.ok { "tool_response" } else { "error" }, gambit.hooks.text_value(result.text)))
     let after = run_hooks(cfg, about)
+    if after.result is .Some(changed) {
+        result.text = changed.clone()
+    }
     let notes = ready.notes.clone()
     notes.append_move(after.context.clone())
     if !notes.is_empty() {
         result.text = "${result.text}\n\n${gambit.hooks.context_text(notes)}"
     }
     let status: ToolStatus = if result.ok { .Completed } else { .Failed }
-    (result, status)
+    (result, status, after.result.is_some())
 }
 
 /// Runs one call the model asked for, if it may run, between the hooks for it. `offered` are the
@@ -319,7 +324,8 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     if result.active is .Some(skill) {
         limits.add(skill)
     }
-    close_call(cfg, ready, result)
+    let (told, status, _) = close_call(cfg, ready, result)
+    (told, status)
 }
 
 /// What a tool may show, which only searches ask.
@@ -356,11 +362,12 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     }
 }
 
-/// What the hooks for the end of the work still want done.
-fn left_to_do(cfg: AgentConfig, board: Option<Board>, said: str, sent_back: u64) -> Option<str> needs { Frontend, std.sys.Fs, std.sys.Process } {
+/// What the hooks for the end of the work still want done, and the answer they put in the place of
+/// an agent's.
+fn left_to_do(cfg: AgentConfig, board: Option<Board>, said: str, sent_back: u64) -> (Option<str>, Option<str>) needs { Frontend, std.sys.Fs, std.sys.Process } {
     let event = if cfg.me.is_empty() { "Stop" } else { "SubagentStop" }
     if !cfg.hooks.has(event) {
-        return .None
+        return (.None, .None)
     }
     let running: Vec<str> = []
     if board is .Some(shared) {
@@ -382,9 +389,9 @@ fn left_to_do(cfg: AgentConfig, board: Option<Board>, said: str, sent_back: u64)
     let wanted = outcome.unfinished()
     if wanted.is_some() && sent_back >= gambit.hooks.MAX_SENT_BACK {
         Frontend.show(Event.Warning { text: "A hook wanted more work ${gambit.hooks.MAX_SENT_BACK} times in a row. Stopped anyway." })
-        return .None
+        return (.None, outcome.result.clone())
     }
-    wanted
+    (wanted, outcome.result.clone())
 }
 
 @derive(std.Json)
@@ -463,6 +470,7 @@ pub fn run_prompt(
     let first_step: u64 = 0
     let answers: Vec<str> = []
     let error: Option<str> = .None
+    let failure = Failure.Limit
     let cut_off = false
     let sent_back: u64 = 0
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
@@ -475,6 +483,8 @@ pub fn run_prompt(
     let offered: Vec<str> = tools.map { tool => tool.function.name.clone() }
     offered.append_move(waiting.map { tool => tool.function.name.clone() })
     let given: Option<str> = .None
+    // What a hook made of an agent's answer.
+    let changed: Option<str> = .None
     let reminders: u64 = 0
     let limits = SkillLimits {}
     if cfg.given.active is .Some(active) {
@@ -505,32 +515,45 @@ pub fn run_prompt(
         }
         steps += 1
         let _ = read_mail(cfg, board, mut messages)
-        messages = room.fit(cfg, board, std.mem.take(mut messages), steps, context_tokens, mut usage)
+        let plan = plan_request(cfg, "step", steps, usage.cost, { => std.num.max(context_tokens, room.overhead + gambit.compaction.count_tokens(messages)) })
+        if plan.refused is .Some(why) {
+            error = .Some(why.clone())
+            failure = .Blocked
+            break
+        }
+        if !plan.note.is_empty() {
+            // It stays in the conversation: taken out again, it would cost what the provider has cached.
+            messages.push(hear_hook(plan.note))
+        }
+        messages = room.fit(cfg, board, plan.model, std.mem.take(mut messages), steps, context_tokens, mut usage)
         if Frontend.stopped() {
             break
         }
         // Lent to the request instead of copied: a long conversation takes many megabytes.
         let request = gambit.providers.ChatRequest {
-            model: cfg.model.clone(),
+            model: plan.model.clone(),
             system: cfg.system_prompt.clone(),
             messages: std.mem.take(mut messages),
             tools: tools.clone(),
-            effort: cfg.reasoning_effort.clone(),
-            host: cfg.model_host.clone(),
+            effort: plan.effort.clone(),
+            host: plan.host.clone(),
             conversation: if cfg.me.is_empty() { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
         }
+        let asked = std.perf.now_ns()
         let answer = try Model.step(request, true)
         messages = std.mem.take(mut request.messages)
+        tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
         let turn = match answer {
             .Ok(turn) => turn,
-            .Err(failure) => {
-                error = .Some(failure.text())
+            .Err(problem) => {
+                error = .Some(problem.text())
+                failure = .Provider(problem.clone())
                 break
             }
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         context_tokens = turn.usage.total_tokens
-        spend(cfg, board, if cfg.me.is_empty() { .Conversation } else { .Agent }, cfg.model, turn.usage, context_tokens)
+        spend(cfg, board, if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
@@ -554,6 +577,7 @@ pub fn run_prompt(
                 reminders += 1
                 if reminders > 2 {
                     error = .Some("it gave no answer that can be read")
+                    failure = .Other
                     break
                 }
                 messages.push(gambit.providers.user_message("Give your answer by calling ${ANSWER_TOOL} now."))
@@ -579,11 +603,11 @@ pub fn run_prompt(
                     },
                 }
             }
-            if left_to_do(cfg, board, said, sent_back) is .Some(wanted) {
+            let (wanted, instead) = left_to_do(cfg, board, said, sent_back)
+            changed = instead
+            if wanted is .Some(text) {
                 sent_back += 1
-                let letter = Letter.Hook { text: wanted.clone() }
-                Frontend.show(Event.Heard { letter: letter.clone() })
-                messages.push(gambit.providers.user_message(letter_text(letter)))
+                messages.push(hear_hook(text))
                 continue
             }
             if may_leave(cfg, board) {
@@ -638,7 +662,12 @@ pub fn run_prompt(
             break
         }
     }
-    RunOutcome { text: given ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
+    if error is .Some(why) {
+        tell_failure(cfg, if Frontend.stopped() { .Interrupted } else { failure }, why, answers)
+    } else if Frontend.stopped() {
+        tell_failure(cfg, .Interrupted, "", answers)
+    }
+    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
 /// The fields an answer has to have and does not.

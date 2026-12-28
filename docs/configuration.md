@@ -50,6 +50,7 @@ Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in
 - `usage/` — costs by day.
 - `sessions/` — earlier prompts.
 - `worktrees/` — git worktrees of agents.
+- `plugin-data/` — what plugins keep, a file for each.
 - `cache/`, `tmp/` — lists of models, and files on their way.
 
 Project-level `.gambit/` holds customization only: `skills/`, `agents/`, `commands/`, `prompts/`, `plugins/`, `hooks.json`, and `permissions.json`. Commit what the whole team should have, such as `permissions.json` or `agents/`, and ignore the rest.

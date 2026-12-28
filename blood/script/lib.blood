@@ -6,6 +6,9 @@ namespace gambit.script
 pub const MAX_CALLS: u64 = 64
 /// Longest answer.
 const MAX_ANSWER: u64 = 30_000
+/// What a plugin asks for when it uses its store. No tool, so it does not count as a call of one.
+pub const STORE: str = "__store"
+const MAX_STORE_CALLS: u64 = 1_000
 
 /// What a script can call, for the description of the tool.
 pub const GUIDE: str = """
@@ -46,6 +49,7 @@ pub service Caller {
 struct Progress {
     printed: str = "",
     calls: u64 = 0,
+    stored: u64 = 0,
 }
 
 fn wanted(name: Option<lua.Value>, arguments: Option<lua.Value>) -> Wanted fails { lua.Error } {
@@ -71,9 +75,14 @@ fn stop_if_asked() needs { Caller } fails { lua.Error } {
 
 fn send(progress: std.sync.Mutex<Progress>, calls: Vec<Wanted>) -> Vec<Reply> needs { Caller } fails { lua.Error } {
     stop_if_asked()?
-    let made = progress.with { mut now =>
-        now.calls += calls.len()
-        now.calls
+    let (made, stored) = progress.with { mut now =>
+        for one in calls {
+            if one.name == STORE { now.stored += 1 } else { now.calls += 1 }
+        }
+        (now.calls, now.stored)
+    }
+    if stored > MAX_STORE_CALLS {
+        fail lua.Error { kind: .Limit, message: "the store can be used ${MAX_STORE_CALLS} times at most in one go" }
     }
     if made > MAX_CALLS {
         fail lua.Error { kind: .Limit, message: "a script can make ${MAX_CALLS} calls at most" }

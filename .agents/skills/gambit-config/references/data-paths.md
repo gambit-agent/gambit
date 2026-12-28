@@ -22,10 +22,11 @@ sessions/                  earlier prompts
 usage/<day>.jsonl          costs by day
 worktrees/                 worktrees of agents
 cache/                     lists of models
+plugin-data/<name>.json    what plugins keep
 tmp/                       input of hooks
 ```
 
-Gambit writes the last eight and `builtin-skills` itself: do not edit those. Two folders stay in the home folder whatever `GAMBIT_DATA_HOME` says: `~/.agents/skills/` and `~/.claude/agents/`.
+Gambit writes the last nine and `builtin-skills` itself: do not edit those. Two folders stay in the home folder whatever `GAMBIT_DATA_HOME` says: `~/.agents/skills/` and `~/.claude/agents/`.
 
 ## Of a project
 
