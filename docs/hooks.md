@@ -6,7 +6,7 @@ note for the model, or send it back to work.
 
 They live in `~/.gambit/hooks.json` (or `GAMBIT_DATA_HOME/hooks.json`) for
 every project and in `.gambit/hooks.json` for one. A project's hooks only run in a
-[trusted folder](../README.md#trusted-folders). `/hooks` lists what is active.
+[trusted folder](permissions.md#trusted-folders). `/hooks` lists what is active.
 Changes apply after a restart.
 
 The format is that of Claude Code: the `hooks` part of its `settings.json` can be
@@ -89,7 +89,7 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 | `command` | Runs with `bash`, in the project folder. On Windows this is Git Bash. |
 | `shell` | `powershell` runs it there instead. |
 | `args` | A list. Starts `command` directly with these arguments, without a shell. |
-| `if` | Only for the three tool events: a [permission rule](../README.md#permission-rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
+| `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
 | `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit` and `Notification`. |
 | `async` | `true` does not wait for it. It cannot change anything then. |
 | `onFailure` | `block` counts a crash or timeout as a no, on events that can refuse the request. By default, and on events that cannot block, Gambit warns you and goes on. |

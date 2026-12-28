@@ -141,7 +141,7 @@ conversation. A dispatcher starts them, each in a task of its own.
 ## Files
 
 `~/.gambit/` (or `GAMBIT_DATA_HOME`) has everything Gambit keeps; the
-[README](../README.md#runtime-data) lists it. Conversations are JSON lines that are only added to.
+[Configuration](configuration.md#files) lists it. Conversations are JSON lines that are only added to.
 Version 0.25 and earlier wrote the same files, so their conversations can be continued.
 
 ## Safety

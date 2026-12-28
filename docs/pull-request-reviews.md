@@ -28,7 +28,7 @@ To decide yourself when it changes, put a commit in place of `main` **and** set 
 ```yaml
     uses: gambit-agent/gambit/.github/workflows/review.yml@<commit>
     with:
-      gambit-version: 0.23.0
+      gambit-version: 0.25.0
 ```
 
 Without the secret, nothing is reviewed and no check fails.
@@ -52,4 +52,4 @@ The job that reviews can read the repository and nothing else, and git keeps no 
 
 ## Without GitHub Actions
 
-In an open Gambit, a [loop](../README.md#loops) does the same on your computer, for forks as well if you want: ``/loop 10m `gh pr list --json number,headRefOid` review the pull requests that are new or have new commits``. It costs nothing while there are none.
+In an open Gambit, a [loop](guide.md#loops) does the same on your computer, for forks as well if you want: ``/loop 10m `gh pr list --json number,headRefOid` review the pull requests that are new or have new commits``. It costs nothing while there are none.

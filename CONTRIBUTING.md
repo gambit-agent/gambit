@@ -53,6 +53,13 @@ We follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(
 - [ ] Changes to installing or releases are in `INSTALL.md` and `CHANGELOG.md`.
 - [ ] Commit messages follow Conventional Commits.
 
+## Releases
+
+Maintainers run the **Release** workflow by hand and give it a version. It checks, tests and builds on every system, and publishes the programs with a `manifest.json` of SHA256 checksums.
+
+- `0.27.0` becomes the latest release, which `gambit update` and the installers give to everyone.
+- A version with a dash, such as `0.27.0-blood.1`, becomes a pre-release that only those get who ask for it.
+
 ## Security
 
 - Never commit secrets or API keys. Use `.env` (gitignored) for local variables.
