@@ -156,7 +156,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 return Ended {}
             }
             .Compact(focus) => {
-                let done = provide { gambit.agent.Model.Live(ready.agent.keys), Editor(desk, ready, room.session) } {
+                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), Editor(desk, ready, room.session) } {
                     gambit.agent.compact_now(ready.agent, .Some(board), std.mem.take(mut room.messages), focus)
                 }
                 room.messages = done.messages.clone()
@@ -187,7 +187,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     ready.agent.begin_changes()
     board.note_mode(setup.mode)
     let reach = gambit.agent.reach_of(ready.agent, board.mcp)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys), gambit.agent.Outside.Live(reach), Editor(desk, ready, room.session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Editor(desk, ready, room.session) } {
         gambit.agent.run_turn(ready.agent, board, std.mem.take(mut room.messages), begun.prompt, start.review)
     }
     room.messages = outcome.messages.clone()
@@ -231,6 +231,7 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
 
 /// Runs the conversation at `place` with its agents and MCP servers.
 fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
+    http.Client,
     gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,
@@ -251,6 +252,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
     let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
     let news = std.sync.Channel.new<gambit.agent.News>(0)
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
     // Editors hear of agents through the calls that start them.
@@ -261,15 +263,16 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
     scope {
         let keeper = fork { gambit.mcp.keep_links(links, calls, linked, variables) }
-        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, news, asks, mcp) }
-        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, news, asks, mcp }) }
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, mcp) }
+        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }) }
         let scout = fork { introduce(desk, ready, session.id) }
-        let board = gambit.agent.Board { state, queue, changed, trees, news, asks, mcp }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }
         ready.open_board(board, session)
         work(desk, place, board, move room)
         board.close()
         board.stop_all(session.id)
         std.sync.Channel.close(queue)
+        changed.ring()
         std.tasks.Task.cancel(move scout)
         std.tasks.Task.join_ok(move dispatcher)
         std.sync.Channel.close(asks)
@@ -280,6 +283,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
     std.sync.Channel.release(move queue)
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
@@ -463,6 +467,7 @@ fn take_message(desk: Desk, line: Vec<u8>) -> Option<u64> needs { std.sys.Stdio,
 
 /// Serves an editor on standard input and output until it goes away.
 pub fn run() -> u8 needs {
+    http.Client,
     gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,

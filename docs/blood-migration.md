@@ -746,3 +746,33 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   leaves out all tools the starter lacks, not only those of servers.
 - `gambit install` shares the replacing of a running program with `gambit update`. It does nothing when
   the same program is there already. On Windows it does not change PATH; `install.ps1` does.
+
+### Faster steps, a thousand agents (2026-12-27)
+
+Measured on Windows with a stand-in model that answers at once, so that only Gambit's own time counts:
+
+| | Before | After |
+|---|---|---|
+| `-p` with one short answer | 0.56 s | 0.07 s |
+| 200 edits, one per step | 5.1 s | 0.85 s |
+| 500 edits in one step | 2.1 s | 1.4 s |
+| 200 agents, 16 at a time, 3 edits each | 2.3 s, 513 MB | 1.2 s, 92 MB |
+| 1,000 agents, 32 at a time, 3 edits each | not allowed | 5.2 s, 165 MB |
+
+- **Connections stay open.** `gambit.providers.stream_chat` uses the pool of `http.Client`. Its reactor starts tasks of its
+  own, which Blood refuses inside the layers of a turn, so the dispatcher makes the requests and the turn reads the
+  answer from the board (`blood/agent/wire.blood`). That saves a new TLS connection with every step.
+- **Edits wait for each other.** Several agents that edited the same file at the same moment could lose changes: of 64
+  agents with one edit each, 40 edits were gone. `gambit.tools.Drafts` hands out a file to one at a time.
+- **No reading back what was just written.** The first time a new file is opened, a virus scanner takes 5 to 6 ms.
+  `gambit.files.Recent` remembers the last files written, and uses the text only while size, times and file id are the same.
+- **The costs are counted, not read again.** The book of a conversation was read before every request, so that the time
+  grew with the square of the number of requests. `gambit.usage.Tally` reads it only after somebody else has written to it.
+- **Waiting agents take no task.** `Board.take_place` starts an agent only when its batch has room, and `Board.finish` calls
+  the next one. One task writes down all that wait. Answers wake only the turn they are for (`Bell.ring_one`).
+- **Prompts are kept once** on the board instead of with every agent.
+- **Rules are prepared once per search**, and one path is resolved once per call. Searches no longer read through links,
+  which could lead out of the workspace.
+- **Limits:** 50 agents in one `runAgents` call (8 at a time, 64 at most), 1,000 in a workflow (16 at a time, 64 at most).
+
+The first run after files have changed is slower: the scanner looks at each file once.

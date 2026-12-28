@@ -10,18 +10,22 @@ pub struct Target {
     pub path: str,
     /// How results name it.
     pub display: str,
+    /// Where it is after following links.
+    real: str = "",
 }
 
-/// Whether `path` is inside `dir`, also after following links: a link inside the workspace must
-/// not lead out of it.
-fn really_inside(dir: str, path: str) -> bool needs { std.sys.Fs } {
+/// Where `path` really is, when that is inside `dir`: a link inside the workspace must not lead out
+/// of it.
+fn inside(dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
     if !gambit.paths.contains(dir, path) {
-        return false
+        return .None
     }
     try {
-        gambit.paths.contains(std.sys.Fs.resolve(dir)?, std.sys.Fs.resolve(path)?)
+        let real = std.sys.Fs.resolve(path)?
+        // No link is left in it. When it is in `dir` all the same, then `dir` has none either.
+        if gambit.paths.contains(dir, real) || gambit.paths.contains(std.sys.Fs.resolve(dir)?, real) { .Some(real) } else { .None }
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -33,12 +37,12 @@ pub fn writable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
     }
     let full = gambit.paths.resolve(ws.root, name)
     if is_plan(ws, full) {
-        return Target { display: gambit.paths.to_slash(full), path: full }
+        return Target { display: gambit.paths.to_slash(full), real: std.sys.Fs.resolve(full) ?? full.clone(), path: full }
     }
-    if !really_inside(ws.root, full) {
+    let .Some(real) = inside(ws.root, full) else {
         fail ToolError { message: "Access denied: path escapes workspace root." }
     }
-    Target { display: gambit.paths.display(ws.root, full), path: full }
+    Target { display: gambit.paths.display(ws.root, full), path: full, real }
 }
 
 /// Like `writable`, but also allows the folders that may only be read.
@@ -48,8 +52,8 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
     }
     let full = gambit.paths.resolve(ws.root, path.trim())
     for dir in ws.readable {
-        if really_inside(dir, full) {
-            return Target { display: gambit.paths.to_slash(full), path: full }
+        if inside(dir, full) is .Some(real) {
+            return Target { display: gambit.paths.to_slash(full), path: full, real }
         }
     }
     writable(ws, path) catch {
@@ -95,7 +99,7 @@ fn clip_line(line: str) -> str {
     "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}... (line truncated to ${MAX_LINE_CHARS} chars)"
 }
 
-fn read_path(ws: Workspace, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = readable(ws, args.path)?
     let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path)) catch {
         std.sys.IoError { .. } => fail ToolError { message: "File not found: ${target.display}" }
@@ -106,7 +110,7 @@ fn read_path(ws: Workspace, args: ReadArgs) -> str needs { std.sys.Fs } fails { 
     if !(stat.kind is .File) {
         fail ToolError { message: "Path is not a regular file: ${target.display}" }
     }
-    let lines = read_text(target)?.lines()
+    let lines = latest_text(target)?.lines()
     let total = lines.len()
     let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
     let rows: Vec<str> = []
@@ -132,9 +136,29 @@ fn read_text(target: Target) -> str needs { std.sys.Fs } fails { ToolError } {
     }
 }
 
+fn text_on_disk(target: Target) -> Option<str> needs { std.sys.Fs } fails { ToolError } { if gambit.files.exists(target.path) { .Some(read_text(target)?) } else { .None } }
+
+/// The text of a file, without opening one that Gambit has just written.
+fn latest_text(target: Target) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
+    match Drafts.recall(target.real) {
+        .Some(text) => text.clone(),
+        .None => read_text(target)?,
+    }
+}
+
+/// Writes a file, which is there already when `is_there`.
+fn store(target: Target, text: str, is_there: bool) needs { Drafts, std.sys.Fs } fails { std.sys.IoError } {
+    if is_there && !target.real.is_empty() {
+        gambit.files.replace(target.real, text)?
+    } else {
+        gambit.files.save(target.path, text)?
+    }
+    Drafts.keep(target.real, text)
+}
+
 /// Saves a file and notes the change. `before` is what was in it.
-fn save(ws: Workspace, target: Target, before: Option<str>, text: str) needs { std.sys.Fs } fails { ToolError } {
-    gambit.files.save(target.path, text) catch {
+fn save(ws: Workspace, target: Target, before: Option<str>, text: str) needs { Drafts, std.sys.Fs } fails { ToolError } {
+    store(target, text, before.is_some()) catch {
         std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot write ${target.display}: ${std.text.show(kind)}" }
     }
     if ws.changes is .Some(log) {
@@ -143,8 +167,11 @@ fn save(ws: Workspace, target: Target, before: Option<str>, text: str) needs { s
     }
 }
 
-fn write_file(ws: Workspace, args: WriteArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+fn write_file(ws: Workspace, args: WriteArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = writable(ws, args.path)?
+    let claimed: Vec<str> = [target.real.clone()]
+    Drafts.claim(claimed)
+    defer Drafts.release(claimed)
     let before = current_text(target)?
     save(ws, target, before, args.content)?
     match before {
@@ -155,7 +182,7 @@ fn write_file(ws: Workspace, args: WriteArgs) -> str needs { std.sys.Fs } fails 
 
 /// Matches like the exact text would, but forgives typographic quotes and trailing spaces, and
 /// keeps the file's line endings.
-fn edit_file(ws: Workspace, args: EditArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+fn edit_file(ws: Workspace, args: EditArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     if args.oldString == args.newString {
         fail ToolError { message: "No changes to apply: oldString and newString are identical." }
     }
@@ -163,7 +190,10 @@ fn edit_file(ws: Workspace, args: EditArgs) -> str needs { std.sys.Fs } fails { 
         fail ToolError { message: "oldString must not be empty. Use write for full-file creation or replacement." }
     }
     let target = writable(ws, args.path)?
-    let content = read_text(target)?
+    let claimed: Vec<str> = [target.real.clone()]
+    Drafts.claim(claimed)
+    defer Drafts.release(claimed)
+    let content = latest_text(target)?
     let all = args.replaceAll ?? false
     let found = diff.edit_matches(content, args.oldString).spans.len()
     if found == 0 {

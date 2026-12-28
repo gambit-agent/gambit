@@ -1,0 +1,44 @@
+namespace gambit.agent
+
+test "agents that change the same file wait for each other" {
+    assert with_board({ board =>
+        let (one, two): (Vec<str>, Vec<str>) = (["/w/a", "/w/b"], ["/w/b", "/w/c"])
+        assert board.claim_files(one) && !board.claim_files(two)
+        // Nothing was taken by the one who has to wait.
+        let free: Vec<str> = ["/w/c"]
+        assert board.claim_files(free)
+        board.release_files(free)
+        board.release_files(one)
+        assert board.claim_files(two)
+        board.release_files(two)
+        assert board.state.with { mut state => state.claimed.is_empty() && !state.is_awaited }
+    })
+}
+
+priv fn on_files(ws: gambit.tools.Workspace, name: str, arguments: str) -> gambit.tools.ToolResult needs { gambit.tools.Drafts, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    gambit.tools.execute(ws, name, arguments, { _, _ => true }, { => false })
+}
+
+priv fn change_files(board: Board) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shared: Option<Board> = .Some(board)
+    let ws = gambit.tools.Workspace { root: "/w" }
+    provide { gambit.tools.Drafts.OnBoard(shared) } {
+        assert on_files(ws, "write", "{\"path\":\"a.txt\",\"content\":\"one\"}").ok
+        assert gambit.tools.Drafts.recall("/w/a.txt") == .Some("one")
+        assert on_files(ws, "edit", "{\"path\":\"a.txt\",\"oldString\":\"one\",\"newString\":\"two\"}").ok
+        assert gambit.tools.Drafts.recall("/w/a.txt") == .Some("two")
+        std.sys.write_text("/w/a.txt", "three") ?? ()
+        assert gambit.tools.Drafts.recall("/w/a.txt").is_none()
+        assert on_files(ws, "read", "{\"path\":\"a.txt\"}").text.contains("three")
+        assert on_files(ws, "edit", "{\"path\":\"a.txt\",\"oldString\":\"three\",\"newString\":\"four\"}").ok
+        assert gambit.files.read("/w/a.txt") == .Some("four")
+    }
+    assert board.state.with { mut state => state.claimed.is_empty() }
+}
+
+test "what was just written is remembered until somebody else writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert with_board({ board => change_files(board) })
+    }
+}

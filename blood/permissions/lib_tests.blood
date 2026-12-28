@@ -79,6 +79,18 @@ test "a link to a forbidden file is that file" {
     }
 }
 
+test "searches leave out what may not be read, by either name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }])
+        assert guard.denied.len() == 2
+        assert !guard.allows(".env", "/w/.env") && !guard.allows("web/.env", "/w/web/.env")
+        assert !guard.allows("linked/x", "/secret/x") && !guard.allows("innocent.txt", "/w/.env")
+        assert guard.allows("a.ts", "/w/a.ts") && guard.allows("b.ts", "/w/b.ts")
+        assert ReadGuard.open().allows(".env", "/w/.env") && !ReadGuard.shut().allows("a.ts", "/w/a.ts")
+    }
+}
+
 test "the agent cannot quietly change the rules of the project" {
     provide { std.sys.MemFs } {
         assert ruled(["allow Edit"], on_file("write", ".gambit/permissions.json")) == .Some(.Ask)
@@ -163,7 +175,7 @@ test "an unreadable rules file asks, hides files, and is not overwritten" {
         let judge = Judge.new("/home/u/.gambit", "/w")
         let ruling = judge.ruling(bash("ls")) ?? Ruling { action: .Allow, rule: "" }
         assert ruling.action == Action.Ask && ruling.rule.starts_with("Could not read the permission rules")
-        assert !judge.may_read("a.txt")
+        assert !judge.read_guard().allows("a.txt", "/w/a.txt")
         assert (try judge.store.add(.Allow, "Edit", false)).is_err()
         assert std.sys.Fs.read_text("/home/u/.gambit/permission-rules.json")? == broken
     }

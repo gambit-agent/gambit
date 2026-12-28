@@ -116,20 +116,27 @@ fn parse_glob(text: str) -> walk.Glob {
     if std.os.target() is .Linux { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
 }
 
-/// Whether a path rule names `target`. A pattern without a slash matches the name in any folder,
-/// as in a `.gitignore`. Others start at the project, at `~/` or at the root of the disk. A folder
-/// covers what is in it.
-pub fn matches_path(place: Place, pattern: str, target: str) -> bool needs { std.sys.Fs } {
+/// A path rule, ready to compare many files with it.
+struct PathRule {
+    itself: walk.Glob,
+    inside_it: walk.Glob,
+    is_absolute: bool,
+    is_anchored: bool,
+}
+
+/// A pattern without a slash matches the name in any folder, as in a `.gitignore`. Others start at
+/// the project, at `~/` or at the root of the disk. A folder covers what is in it.
+fn PathRule.new(home: Option<str>, pattern: str) -> Option<PathRule> {
     if pattern.trim().is_empty() {
-        return false
+        return .None
     }
     let written = gambit.paths.to_slash(pattern.trim())
     let expanded = written.clone()
     if written.starts_with("./") {
         expanded = written[2..].clone()
-    } else if written.starts_with("~/") && place.home is .Some(home) {
+    } else if written.starts_with("~/") && home is .Some(folder) {
         let below = written[2..].clone()
-        expanded = gambit.paths.to_slash(gambit.paths.join(home, below))
+        expanded = gambit.paths.to_slash(gambit.paths.join(folder, below))
     }
     let base = expanded.clone()
     for ending in ["/**", "/"] {
@@ -137,34 +144,62 @@ pub fn matches_path(place: Place, pattern: str, target: str) -> bool needs { std
             base = base[0..base.len() - ending.len()].clone()
         }
     }
-    let absolute = gambit.paths.is_absolute(expanded)
+    let is_absolute = gambit.paths.is_absolute(expanded)
     // `secrets/` names a folder anywhere, `src/lib` and `src/**` one place.
-    let anchored = absolute || written[0..written.len() - 1].contains("/")
+    let is_anchored = is_absolute || written[0..written.len() - 1].contains("/")
     // A leading slash ties a glob to where the path starts.
-    let glob = if anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
-    let itself = parse_glob(glob)
-    let inside_it = parse_glob("${glob}/**")
-
-    let full = gambit.paths.resolve(place.root, target)
-    // A link to a forbidden file is that file.
-    let real = std.sys.Fs.resolve(full) ?? full.clone()
-    let real_root = std.sys.Fs.resolve(place.root) ?? place.root.clone()
-    for (root, path) in [(place.root.clone(), full), (real_root, real)] {
-        let inside = gambit.paths.contains(root, path)
-        // Outside the project, only names and absolute paths can match.
-        if !absolute && anchored && !inside {
-            continue
-        }
-        let name = if absolute || !inside { gambit.paths.to_slash(path) } else { gambit.paths.display(root, path) }
-        let from_start = if name.starts_with("/") { name[1..].clone() } else { name }
-        if itself.matches(from_start, .File) || inside_it.matches(from_start, .File) {
-            return true
-        }
-    }
-    false
+    let glob = if is_anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
+    .Some(PathRule { itself: parse_glob(glob), inside_it: parse_glob("${glob}/**"), is_absolute, is_anchored })
 }
 
+/// One name of a file: its full path, and the one from the project when it is inside.
+struct FileName {
+    full: str,
+    from_root: Option<str>,
+}
+
+fn FileName.new(root: str, path: str) -> FileName {
+    FileName { full: gambit.paths.to_slash(path), from_root: if gambit.paths.contains(root, path) { .Some(gambit.paths.display(root, path)) } else { .None } }
+}
+
+fn PathRule.matches(rule: PathRule, file: FileName) -> bool {
+    // Outside the project, only names and absolute paths can match.
+    if !rule.is_absolute && rule.is_anchored && file.from_root.is_none() {
+        return false
+    }
+    let name = if rule.is_absolute { file.full.clone() } else { file.from_root ?? file.full.clone() }
+    let from_start = if name.starts_with("/") { name[1..].clone() } else { name }
+    rule.itself.matches(from_start, .File) || rule.inside_it.matches(from_start, .File)
+}
+
+/// A file as a call names it and as it is after following links: a link to a forbidden file is that
+/// file.
+fn names_of(place: Place, target: str) -> Vec<FileName> needs { std.sys.Fs } {
+    let full = gambit.paths.resolve(place.root, target)
+    let real = std.sys.Fs.resolve(full) ?? full.clone()
+    // No link is left in it. When it is in the project all the same, then that has none either.
+    let real_root = if gambit.paths.contains(place.root, real) { place.root.clone() } else { std.sys.Fs.resolve(place.root) ?? place.root.clone() }
+    let out: Vec<FileName> = [FileName.new(place.root, full)]
+    if real != full {
+        out.push(FileName.new(real_root, real))
+    }
+    out
+}
+
+fn is_named(place: Place, pattern: str, names: Vec<FileName>) -> bool {
+    let .Some(rule) = PathRule.new(place.home, pattern) else { return false }
+    names.any { name => rule.matches(name) }
+}
+
+/// Whether a path rule names `target`.
+pub fn matches_path(place: Place, pattern: str, target: str) -> bool needs { std.sys.Fs } { is_named(place, pattern, names_of(place, target)) }
+
 fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool needs { std.sys.Fs } {
+    rule_names(place, rule, call, call.paths.map { path => names_of(place, path) })
+}
+
+/// The same with the names of `call.paths`.
+fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Vec<FileName>>) -> bool {
     let (name, limit) = split_rule(rule.text)
     if !names_tool(name, call.tool) && (call.also.is_empty() || !names_tool(name, call.also)) {
         return false
@@ -182,26 +217,31 @@ fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool 
     if !call.roles.is_empty() {
         return if stops { call.roles.contains(argument) } else { !call.roles.any({ role => role != argument }) }
     }
-    for path in call.paths {
-        if matches_path(place, argument, path) == stops {
+    for names in files {
+        if is_named(place, argument, names) == stops {
             return stops
         }
     }
-    !stops && !call.paths.is_empty()
+    !stops && !files.is_empty()
 }
 
 /// What the rules say about a call, or `.None` when they say nothing.
 pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) -> Option<Ruling> needs { std.sys.Fs } {
+    let changes = is_file_change(call.tool)
+    if !changes && rules.is_empty() {
+        return .None
+    }
+    let files = call.paths.map { path => names_of(place, path) }
     for action in ACTIONS {
-        if action == Action.Ask && is_file_change(call.tool) {
-            for path in call.paths {
-                if matches_path(place, PROJECT_RULES, path) || matches_path(place, PROJECT_HOOKS, path) {
+        if action == Action.Ask && changes {
+            for names in files {
+                if is_named(place, PROJECT_RULES, names) || is_named(place, PROJECT_HOOKS, names) {
                     return .Some(Ruling { action, rule: "changes to permission rules and hooks" })
                 }
             }
         }
         for rule in rules {
-            if rule.action == action && rule_matches(place, rule, call) {
+            if rule.action == action && rule_names(place, rule, call, files) {
                 return .Some(Ruling { action, rule: rule.text.clone() })
             }
         }
@@ -214,15 +254,40 @@ pub fn names_tool(name: str, tool: str) -> bool {
     one_of(tool, rule_tools(name)) || (name.starts_with("mcp__") && tool.starts_with("${name}__"))
 }
 
-/// Whether searches may show a file: no rule keeps it from being read.
-pub fn may_read(place: Place, rules: Vec<Rule>, path: str) -> bool needs { std.sys.Fs } {
+/// Which files searches may show. Made once for a search, however many files it visits.
+pub struct ReadGuard {
+    root: str = "",
+    real_root: str = "",
+    denied: Vec<PathRule> = [],
+    is_shut: bool = false,
+}
+
+/// Lets a search see every file.
+pub fn ReadGuard.open() -> ReadGuard { ReadGuard {} }
+
+/// Shows nothing at all.
+pub fn ReadGuard.shut() -> ReadGuard { ReadGuard { is_shut: true } }
+
+fn ReadGuard.new(place: Place, rules: Vec<Rule>) -> ReadGuard needs { std.sys.Fs } {
+    let denied: Vec<PathRule> = []
     for rule in rules {
         let (name, limit) = split_rule(rule.text)
-        if rule.action == Action.Deny && limit is .Some(pattern) && one_of("read", rule_tools(name)) && matches_path(place, pattern, path) {
-            return false
+        if rule.action == Action.Deny && limit is .Some(pattern) && one_of("read", rule_tools(name)) && PathRule.new(place.home, pattern) is .Some(one) {
+            denied.push(one.clone())
         }
     }
-    true
+    let real_root = if denied.is_empty() { "" } else { std.sys.Fs.resolve(place.root) ?? place.root.clone() }
+    ReadGuard { root: place.root.clone(), real_root, denied }
+}
+
+/// Whether no rule keeps a file from being read. `name` is its path from the workspace, `real` where
+/// it is after following links.
+pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool {
+    if guard.is_shut || guard.denied.is_empty() {
+        return !guard.is_shut
+    }
+    let (named, found) = (FileName.new(guard.root, gambit.paths.resolve(guard.root, name)), FileName.new(guard.real_root, real))
+    !guard.denied.any { rule => rule.matches(named) || rule.matches(found) }
 }
 
 /// The rule "always allow" would add for a call, or `.None` when none is safe to offer.

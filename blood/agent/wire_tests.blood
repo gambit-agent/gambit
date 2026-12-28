@@ -1,0 +1,33 @@
+namespace gambit.agent
+
+priv fn a_request() -> gambit.providers.ChatRequest {
+    gambit.providers.ChatRequest { model: "m", system: "", messages: [gambit.providers.user_message("hi")], tools: [], effort: .None, host: .None, conversation: "" }
+}
+
+test "an answer is heard while it comes, and a turn can be stopped" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let heard: Vec<str> = []
+            let turn = gambit.providers.Turn { model: .Some("m"), message: gambit.providers.assistant_message(.Some("ab"), []), usage: gambit.providers.Usage {}, reasoning: "", finish_reason: .Some("stop") }
+            let done = scope {
+                // Stands for the dispatcher.
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    for text in ["a", "b"] {
+                        board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].events.push(gambit.providers.Event.Text(text.clone())) } }
+                        board.changed.ring_one(number)
+                    }
+                    board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].result = .Some(.Ok(turn.clone())) } }
+                    board.changed.ring_one(number)
+                }
+                let done = try board.ask_model(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, a_request(), { event => if event is .Text(text) { heard.push(text.clone()) } }, { => false })
+                std.tasks.Task.join_ok(move sender)
+                done
+            }
+            assert done is .Ok(answer) && answer.message.content == .Some("ab") && heard == ["a", "b"]
+            assert board.state.with { mut state => state.wires.is_empty() }
+            std.sync.Channel.close(board.queue)
+            assert (try board.ask_model(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, a_request(), { _ => () }, { => false })).is_err()
+        })
+    }
+}

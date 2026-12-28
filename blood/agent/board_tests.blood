@@ -18,17 +18,19 @@ priv fn with_board(body: |Board| -> ()) -> bool {
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
     let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
     let news = std.sync.Channel.new<News>(0)
     let asks = std.sync.Channel.new<Ask>(0)
     let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
     let calls = std.sync.Channel.new<u64>(0)
     let linked = gambit.bell.Bell.new()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
-    let board = Board { state, queue, changed, trees, news, asks, mcp }
+    let board = Board { state, queue, changed, trees, tally, news, asks, mcp }
     board.open("s")
     body(board)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
     std.sync.Channel.release(move queue)
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
@@ -95,19 +97,51 @@ test "stopping reaches what was started, and is no news" {
     assert ran
 }
 
-test "a batch runs only so many at once" {
-    let ran = with_board({ board =>
-        for id in ["a", "b", "c"] {
-            board.add(task(id, "", false), work("batch", 2))
+/// Whom the queue calls next, or 0.
+priv fn called(board: Board) -> u64 { if board.queue.try_recv() is .Ok(number) { number } else { 0 } }
+
+priv fn begins(board: Board, number: u64) -> u64 { if board.take_place(number) is .Begin(begun) { begun } else { 0 } }
+
+test "a batch runs only so many at once, and nobody is forgotten" {
+    assert with_board({ board =>
+        for id in ["a", "b", "c", "d", "e"] {
+            board.add(task(id, "", false), work("x", 2))
         }
-        assert board.begin(1, 1) && board.begin(2, 1)
-        // The third would wait, so it is stopped instead.
-        board.stop("c")
-        assert !board.begin(3, 1)
+        assert begins(board, 1) == 1 && begins(board, 2) == 2 && board.begin(1, 1) && board.begin(2, 1)
+        // The others are written down by one task, and wait without one of their own.
+        assert board.take_place(3) is .Write
+        for number in [4u64, 5, 3] {
+            assert board.take_place(number) is .Wait
+        }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { write_waiting(board) }
+        while called(board) > 0 {}
+        for number in [3u64, 4, 5] {
+            assert begins(board, number) == 0 && board.take_place(number) is .Wait
+        }
         board.finish(1, .Completed, "", "", 2)
-        assert seen(board, "b").status == TaskStatus.Running
+        assert called(board) == 3 && begins(board, 3) == 3 && begins(board, 3) == 0
+        // One that is stopped before its turn is ended all the same, and takes nobody's place.
+        board.stop("d")
+        assert called(board) == 4 && begins(board, 4) == 4 && !board.begin(4, 3)
+        board.finish(4, .Cancelled, "", "", 3)
+        board.finish(2, .Completed, "", "", 3)
+        assert called(board) == 5 && begins(board, 5) == 5
+        assert seen(board, "d").status == TaskStatus.Cancelled
     })
-    assert ran
+}
+
+test "what every agent is told is kept once" {
+    assert with_board({ board =>
+        let .Agent(plain) = work("", 0) else { assert false; return }
+        for id in ["a", "b"] {
+            let config = AgentConfig { agent_prompt: "guide", review_prompt: "review", system_prompt: "main", ..plain.config.clone() }
+            board.add(task(id, "", false), Work.Agent(AgentWork { config, ..plain.clone() }))
+        }
+        let kept = board.state.with { mut state => state.entries.map { entry => if entry.work is .Agent(agent) { agent.config.agent_prompt.len() + agent.config.system_prompt.len() } else { 9 } } }
+        assert kept == [0, 0]
+        let .Some((_, .Agent(found))) = board.work_of(2) else { assert false; return }
+        assert found.config.agent_prompt == "guide" && found.config.review_prompt == "review"
+    })
 }
 
 test "long results are shortened where they matter least" {

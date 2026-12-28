@@ -27,7 +27,9 @@ layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: vie
             .Compacting => board.note_progress(number, "Compacting its context"),
             .Spent { usage, .. } => {
                 board.note_usage(number, usage)
-                board.save(number)
+                if board.is_cost_old(number, std.perf.now_ns()) {
+                    board.save(number)
+                }
             }
             _ => (),
         }
@@ -42,7 +44,7 @@ layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: vie
         let ask = Ask { ticket: 0, who: task.title.clone(), call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: true }
         if board.ask(number, ask) is .Some(response) && response is .Consulted(result) { result.clone() } else { gambit.tools.ToolResult { text: CANCELLED_RESULT.clone(), ok: false } }
     }
-    fn may_read(path: str) -> bool { if judge is .Some(known) { known.may_read(path) } else { true } }
+    fn read_guard() -> gambit.permissions.ReadGuard { if judge is .Some(known) { known.read_guard() } else { gambit.permissions.ReadGuard.open() } }
     fn stopped() -> bool { board.is_stopped(number) }
 }
 
@@ -122,7 +124,7 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         cfg.begin_changes()
     }
     let reach = reach_of(cfg, board.mcp)
-    let outcome = provide { Model.Live(cfg.keys), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home) } {
+    let outcome = provide { Model.Live(cfg.keys, board), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home) } {
         if work.history.is_empty() {
             let started = run_hooks(cfg, gambit.hooks.Occasion { event: "SubagentStart", subject: work.role.name.clone() })
             if !started.context.is_empty() {
@@ -187,6 +189,7 @@ fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
 }
 
 fn run_work(board: Board, number: u64) needs {
+    http.Client,
     Archive,
     http.Tls,
     std.sys.Net,
@@ -197,6 +200,9 @@ fn run_work(board: Board, number: u64) needs {
     std.sys.Fs,
     std.sys.Process,
 } {
+    if board.send_request(number) {
+        return
+    }
     if board.errand(number) is .Some(errand) {
         return run_errand(board, errand)
     }
@@ -249,10 +255,12 @@ pub fn dispatch(
     queue: std.sync.Channel<u64>,
     changed: gambit.bell.Bell,
     trees: std.sync.Mutex<u64>,
+    tally: std.sync.Mutex<gambit.usage.Tally>,
     news: std.sync.Channel<News>,
     asks: std.sync.Channel<Ask>,
     mcp: gambit.mcp.Hub,
 ) needs {
+    http.Client,
     Archive,
     std.tasks.Tasks,
     http.Tls,
@@ -266,10 +274,15 @@ pub fn dispatch(
 } {
     scope {
         let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        running.push(fork { keep_time(Board { state, queue, changed, trees, news, asks, mcp }) })
+        running.push(fork { keep_time(Board { state, queue, changed, trees, tally, news, asks, mcp }) })
         loop {
             let number = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
-            running.push(fork { run_work(Board { state, queue, changed, trees, news, asks, mcp }, number) })
+            let board = Board { state, queue, changed, trees, tally, news, asks, mcp }
+            match board.take_place(number) {
+                .Begin(begun) => running.push(fork { run_work(Board { state, queue, changed, trees, tally, news, asks, mcp }, begun) }),
+                .Write => running.push(fork { write_waiting(Board { state, queue, changed, trees, tally, news, asks, mcp }) }),
+                .Wait => (),
+            }
         }
         std.Vec.drain_with(move running, { move task => std.tasks.Task.join_ok(move task) })
     }

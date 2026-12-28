@@ -66,8 +66,8 @@ pub service Frontend {
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict from {};
     /// Runs a call that is a question to the user, or about Plan mode; see `gambit.tools.is_asking`.
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult from {};
-    /// Whether searches may show a file, given its path from the workspace root.
-    fn may_read(path: str) -> bool;
+    /// Which files searches may show.
+    fn read_guard() -> gambit.permissions.ReadGuard;
     /// Whether the user asked to stop.
     fn stopped() -> bool;
 }
@@ -81,7 +81,7 @@ pub service Model {
 }
 
 /// The model's provider, over the network.
-pub layer Model.Live(keys: view gambit.accounts.Keys): Model needs {
+pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model needs {
     Frontend,
     std.sys.Fs,
     http.Tls,
@@ -92,14 +92,13 @@ pub layer Model.Live(keys: view gambit.accounts.Keys): Model needs {
 } {
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let access = keys.access(gambit.providers.model_name(request.model).provider)?
-        let turn = gambit.providers.stream_chat(access, request, { event =>
+        let turn = board.ask_model(access, request, { event =>
             if shown {
                 match event {
                     .Text(text) => Frontend.show(Event.Text { text: text.clone() }),
                     .Reasoning(text) => Frontend.show(Event.Reasoning { text: text.clone() }),
                 }
             }
-            !Frontend.stopped()
         }, { => Frontend.stopped() })?
         turn.usage.cost = keys.cost(request.model, turn.usage)
         turn
@@ -317,6 +316,11 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     close_call(cfg, ready, result)
 }
 
+/// What a tool may show, which only searches ask.
+fn guard_for(tool: str) -> gambit.permissions.ReadGuard needs { Frontend } {
+    if gambit.tools.is_search(tool) { Frontend.read_guard() } else { gambit.permissions.ReadGuard.shut() }
+}
+
 fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
     Frontend,
     Outside,
@@ -334,13 +338,16 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments) is .Some(done) {
         return done.clone()
     }
-    gambit.tools.execute(
-        cfg.workspace,
-        call.function.name,
-        call.function.arguments,
-        { path => Frontend.may_read(path) },
-        { => Frontend.stopped() },
-    )
+    let guard = guard_for(call.function.name)
+    provide { gambit.tools.Drafts.OnBoard(board) } {
+        gambit.tools.execute(
+            cfg.workspace,
+            call.function.name,
+            call.function.arguments,
+            { name, real => guard.allows(name, real) },
+            { => Frontend.stopped() },
+        )
+    }
 }
 
 /// What the hooks for the end of the work still want done.
@@ -482,7 +489,7 @@ pub fn run_prompt(
             error = .Some("step limit reached (${cfg.max_steps} steps)")
             break
         }
-        if out_of_money(cfg, usage.cost) is .Some(why) {
+        if out_of_money(cfg, board, usage.cost) is .Some(why) {
             error = .Some(why.clone())
             break
         }
@@ -516,7 +523,7 @@ pub fn run_prompt(
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         context_tokens = turn.usage.total_tokens
-        spend(cfg, if cfg.me.is_empty() { .Conversation } else { .Agent }, cfg.model, turn.usage, context_tokens)
+        spend(cfg, board, if cfg.me.is_empty() { .Conversation } else { .Agent }, cfg.model, turn.usage, context_tokens)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
@@ -613,7 +620,7 @@ pub fn run_prompt(
             if result.cost > 0.0 {
                 let extra = gambit.providers.Usage { cost: result.cost }
                 usage = gambit.providers.usage_add(usage, extra)
-                spend(cfg, .Search, real.function.name, extra, context_tokens)
+                spend(cfg, board, .Search, real.function.name, extra, context_tokens)
             }
             messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
             Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status })

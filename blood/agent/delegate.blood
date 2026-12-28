@@ -1,8 +1,9 @@
 /// The tools that put work on the board and follow it up.
 namespace gambit.agent
 
-const DEFAULT_WIDTH: u64 = 4
-const MAX_WIDTH: u64 = 16
+const DEFAULT_WIDTH: u64 = 8
+const MAX_WIDTH: u64 = 64
+const MAX_BATCH: u64 = 50
 /// Longest answer of all agents of a batch together.
 const MAX_BATCH_OUTPUT: u64 = 40_000
 const DEFAULT_OUTPUT: u64 = 65_536
@@ -42,11 +43,11 @@ pub struct SpawnAgentArgs {
 
 @derive(std.Json, std.JsonSchema)
 pub struct RunAgentsArgs {
-    /// The agents, 20 at most.
+    /// The agents, 50 at most.
     pub agents: Vec<AgentArgs>,
     /// Return task IDs immediately. Defaults to waiting for results.
     pub background: Option<bool> = .None,
-    /// Concurrent agents in this batch. Defaults to 4, 16 at most.
+    /// Concurrent agents in this batch. Defaults to 8, 64 at most.
     pub concurrency: Option<u64> = .None,
 }
 
@@ -195,15 +196,13 @@ fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: 
         board.await_task(id, true)
     }
     let result: Waited = .Done
+    let wanted: std.Set<str> = std.Set.new()
+    for id in ids {
+        let _ = wanted.insert(id.clone())
+    }
     loop {
-        let over: u64 = 0
-        for id in ids {
-            if board.task(id) is .Some(task) && !task.status.is_over() {
-                continue
-            }
-            over += 1
-        }
-        if over == ids.len() || (any && over > 0) {
+        let over = board.count_over(wanted)
+        if over == wanted.len() || (any && over > 0) {
             break
         }
         if Frontend.stopped() {
@@ -369,8 +368,8 @@ fn run_agents(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
     std.sys.Fs,
     std.sys.Random,
 } fails { gambit.tools.ToolError } {
-    if args.agents.is_empty() || args.agents.len() > 20 {
-        fail gambit.tools.ToolError { message: "Give 1 to 20 agents." }
+    if args.agents.is_empty() || args.agents.len() > MAX_BATCH {
+        fail gambit.tools.ToolError { message: "Give 1 to ${MAX_BATCH} agents." }
     }
     let background = args.background ?? false
     let width = std.num.min(std.num.max(args.concurrency ?? DEFAULT_WIDTH, 1), MAX_WIDTH)

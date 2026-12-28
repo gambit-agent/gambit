@@ -2,9 +2,14 @@ namespace gambit.tools
 
 const W: Workspace = Workspace { root: "/w" }
 
+/// Runs a tool for someone who works alone.
+priv fn alone(ws: Workspace, name: str, arguments: str, visible: |str, str| -> bool, stopped: || -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { Drafts.Alone } { execute(ws, name, arguments, visible, stopped) }
+}
+
 /// Runs a tool in `/w` with every file visible.
 priv fn call(name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    execute(W, name, arguments, { _ => true }, { => false })
+    alone(W, name, arguments, { _, _ => true }, { => false })
 }
 
 priv fn ok(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -100,8 +105,8 @@ test "extra folders can be read but not changed" {
         std.sys.Fs.make_dir_all("/skills/x")?
         std.sys.write_text("/skills/x/SKILL.md", "steps")?
         let ws = Workspace { root: "/w", readable: ["/skills"] }
-        assert execute(ws, "read", "{\"path\":\"/skills/x/SKILL.md\"}", { _ => true }, { => false }).ok
-        assert !execute(ws, "write", "{\"path\":\"/skills/x/SKILL.md\",\"content\":\"\"}", { _ => true }, { => false }).ok
+        assert alone(ws, "read", "{\"path\":\"/skills/x/SKILL.md\"}", { _, _ => true }, { => false }).ok
+        assert !alone(ws, "write", "{\"path\":\"/skills/x/SKILL.md\",\"content\":\"\"}", { _, _ => true }, { => false }).ok
     }
 }
 
@@ -165,7 +170,7 @@ test "searches leave out files that may not be read" {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/a.txt", "key")?
         std.sys.write_text("/w/secret.txt", "key")?
-        let visible = execute(W, "grep", "{\"pattern\":\"key\"}", { path => !path.contains("secret") }, { => false })
+        let visible = alone(W, "grep", "{\"pattern\":\"key\"}", { path, _ => !path.contains("secret") }, { => false })
         assert visible.text == "a.txt:1:key"
     }
 }
@@ -175,10 +180,10 @@ test "bash reports its exit code and output" {
         let dir = std.r#test.TempDir.with_prefix("gambit-bash")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
-        let out = execute(ws, "bash", "{\"command\":\"echo hi; echo no >&2; exit 3\"}", { _ => true }, { => false })
+        let out = alone(ws, "bash", "{\"command\":\"echo hi; echo no >&2; exit 3\"}", { _, _ => true }, { => false })
         assert out.ok
         assert out.text == "exit_code: 3\n\nstdout:\nhi\n\n\nstderr:\nno\n"
-        let missing = execute(Workspace { root: ws.root.clone(), bash: "no-such-shell" }, "bash", "{\"command\":\"ls\"}", { _ => true }, { => false })
+        let missing = alone(Workspace { root: ws.root.clone(), bash: "no-such-shell" }, "bash", "{\"command\":\"ls\"}", { _, _ => true }, { => false })
         assert !missing.ok && missing.text.starts_with("Cannot start no-such-shell")
     }
 }
@@ -189,11 +194,11 @@ test "a running command ends when told to, out of time, or done with a job left 
         defer std.r#test.TempDir.close_quiet(move dir)
         let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
         let started = std.sys.Clock.now()
-        let stopped = execute(ws, "bash", "{\"command\":\"sleep 30; echo late > late.txt\"}", { _ => true }, { => std.sys.Clock.now() - started > 300_000_000 })
+        let stopped = alone(ws, "bash", "{\"command\":\"sleep 30; echo late > late.txt\"}", { _, _ => true }, { => std.sys.Clock.now() - started > 300_000_000 })
         assert !stopped.ok && stopped.text == "[command stopped by the user]"
-        let slow = execute(ws, "bash", "{\"command\":\"echo early; sleep 30\",\"timeoutMs\":1500}", { _ => true }, { => false })
+        let slow = alone(ws, "bash", "{\"command\":\"echo early; sleep 30\",\"timeoutMs\":1500}", { _, _ => true }, { => false })
         assert slow.text.starts_with("exit_code: 124") && slow.text.contains("early") && slow.text.contains("timed out after 1500 ms")
-        let server = execute(ws, "bash", "{\"command\":\"sleep 30 & echo started\"}", { _ => true }, { => false })
+        let server = alone(ws, "bash", "{\"command\":\"sleep 30 & echo started\"}", { _, _ => true }, { => false })
         assert server.text.starts_with("exit_code: 0") && server.text.contains("started")
         assert std.sys.Clock.now() - started < 15_000_000_000
         assert !std.sys.Fs.exists("${ws.root}/late.txt")?
@@ -205,7 +210,7 @@ test "long output neither blocks nor floods" {
         let dir = std.r#test.TempDir.with_prefix("gambit-long")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
-        let out = execute(ws, "bash", "{\"command\":\"head -c 3000000 /dev/zero | tr '\\\\0' x; echo end >&2\"}", { _ => true }, { => false })
+        let out = alone(ws, "bash", "{\"command\":\"head -c 3000000 /dev/zero | tr '\\\\0' x; echo end >&2\"}", { _, _ => true }, { => false })
         assert out.ok && out.text.contains("[truncated ") && out.text.ends_with("stderr:\nend\n") && out.text.len() < 70_000
     }
 }
@@ -223,7 +228,7 @@ test "a preview shows the change without making it" {
 }
 
 priv fn run_in(ws: Workspace, name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    execute(ws, name, arguments, { _ => true }, { => false })
+    alone(ws, name, arguments, { _, _ => true }, { => false })
 }
 
 test "memories and skills are tools once there is a place for them" {

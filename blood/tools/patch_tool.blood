@@ -8,8 +8,8 @@ struct Change {
     after: Option<str>,
 }
 
-fn current_text(target: Target) -> Option<str> needs { std.sys.Fs } fails { ToolError } {
-    if gambit.files.exists(target.path) { .Some(read_text(target)?) } else { .None }
+fn current_text(target: Target) -> Option<str> needs { Drafts, std.sys.Fs } fails { ToolError } {
+    if gambit.files.exists(target.path) { .Some(latest_text(target)?) } else { .None }
 }
 
 /// The files a patch changes, as it names them. Permission rules look at these.
@@ -29,7 +29,7 @@ pub fn patch_targets(args: PatchArgs) -> Vec<str> {
 }
 
 /// What one section of the patch does, as changes and a line for the model.
-fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs { std.sys.Fs } fails { ToolError } {
+fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     match (file.old_path.clone(), file.new_path.clone()) {
         (.Some(old), .None) => {
             let target = writable(ws, old)?
@@ -75,11 +75,12 @@ fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs {
     }
 }
 
-fn put(path: str, text: Option<str>) -> bool needs { std.sys.Fs } {
+/// Writes a file or deletes it.
+fn put(target: Target, text: Option<str>, is_there: bool) -> bool needs { Drafts, std.sys.Fs } {
     try {
         match text {
-            .Some(content) => gambit.files.save(path, content)?,
-            .None => std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?,
+            .Some(content) => store(target, content, is_there)?,
+            .None => std.sys.Fs.remove_os(std.path.OsPath.from_str(target.path))?,
         }
         true
     } catch {
@@ -88,15 +89,15 @@ fn put(path: str, text: Option<str>) -> bool needs { std.sys.Fs } {
 }
 
 /// Makes the changes in order. When one fails, puts the earlier ones back.
-fn commit(changes: Vec<Change>) needs { std.sys.Fs } fails { ToolError } {
+fn commit(changes: Vec<Change>) needs { Drafts, std.sys.Fs } fails { ToolError } {
     for i in 0..changes.len() {
-        if put(changes[i].target.path, changes[i].after) {
+        if put(changes[i].target, changes[i].after, changes[i].before.is_some()) {
             continue
         }
         let stuck: Vec<str> = []
         for back in 0..i {
             let change = changes[i - 1 - back]
-            if !put(change.target.path, change.before) {
+            if !put(change.target, change.before, change.after.is_some()) {
                 stuck.push(change.target.display.clone())
             }
         }
@@ -105,7 +106,7 @@ fn commit(changes: Vec<Change>) needs { std.sys.Fs } fails { ToolError } {
     }
 }
 
-fn apply_patch(ws: Workspace, args: PatchArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+fn apply_patch(ws: Workspace, args: PatchArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     if args.patch.is_empty() {
         fail ToolError { message: "Parameter \"patch\" must be a non-empty string." }
     }
@@ -113,6 +114,12 @@ fn apply_patch(ws: Workspace, args: PatchArgs) -> str needs { std.sys.Fs } fails
         .Some(path) => if path.trim().is_empty() { .None } else { .Some(writable(ws, path)?) },
         .None => .None,
     }
+    let claimed: Vec<str> = []
+    for name in patch_targets(args) {
+        claimed.push(writable(ws, name)?.real.clone())
+    }
+    Drafts.claim(claimed)
+    defer Drafts.release(claimed)
     let files = split_patch(args.patch)
     if files.is_empty() {
         let .Some(target) = only else {

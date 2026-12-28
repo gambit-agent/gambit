@@ -26,6 +26,7 @@ fn run_turns(
     move history: Vec<gambit.providers.Message>,
     prompt: str,
     review: Option<gambit.review.Plan>,
+    focus: Option<str>,
 ) -> gambit.agent.RunOutcome needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -38,7 +39,11 @@ fn run_turns(
     http.HostLookup,
 } {
     let reach = gambit.agent.reach_of(ready.agent, board.mcp)
-    provide { gambit.agent.Model.Live(ready.agent.keys), gambit.agent.Outside.Live(reach), Headless(settings, ready.judge, session) } {
+    provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Headless(settings, ready.judge, session) } {
+        if focus is .Some(text) {
+            let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
+            return answered(settings.format, if done.done { "Compacted the conversation." } else { gambit.launch.NOTHING_TO_COMPACT.clone() }, true, done.usage)
+        }
         let outcome = gambit.agent.run_turn(ready.agent, board, history, prompt.clone(), review)
         let told = false
         while outcome.error.is_none() {
@@ -80,7 +85,9 @@ fn run_with_agents(
     move history: Vec<gambit.providers.Message>,
     prompt: str,
     review: Option<gambit.review.Plan>,
+    focus: Option<str>,
 ) -> gambit.agent.RunOutcome needs {
+    http.Client,
     gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,
@@ -98,6 +105,7 @@ fn run_with_agents(
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
     let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
     let news = std.sync.Channel.new<gambit.agent.News>(0)
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
     // Nobody watches the agents here.
@@ -109,16 +117,17 @@ fn run_with_agents(
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
     let outcome = scope {
         let keeper = fork { gambit.mcp.keep_links(links, calls, linked, variables) }
-        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, news, asks, mcp) }
-        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, news, asks, mcp }) }
-        let board = gambit.agent.Board { state, queue, changed, trees, news, asks, mcp }
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, mcp) }
+        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }) }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }
         ready.open_board(board, session)
         // The prompt says it already.
         let _ = board.take_cut_off(session.id)
-        let outcome = run_turns(ready, settings, session, board, history, prompt, review)
+        let outcome = run_turns(ready, settings, session, board, history, prompt, review, focus)
         board.close()
         board.stop_all(session.id)
         std.sync.Channel.close(queue)
+        changed.ring()
         std.tasks.Task.join_ok(move dispatcher)
         std.sync.Channel.close(asks)
         board.mcp.close()
@@ -129,6 +138,7 @@ fn run_with_agents(
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
     std.sync.Channel.release(move queue)
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
@@ -139,6 +149,7 @@ fn run_with_agents(
 
 /// Runs the prompt. Failures come back as the message to print.
 fn execute(options: Options) -> u8 needs {
+    http.Client,
     gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,
@@ -210,12 +221,7 @@ fn execute(options: Options) -> u8 needs {
     }
     let outcome = match input {
         .Answered { text, ok } => answered(format, text, ok, gambit.providers.Usage {}),
-        .Compact(focus) => {
-            let done = provide { gambit.agent.Model.Live(ready.agent.keys), Headless(settings, ready.judge, session) } {
-                gambit.agent.compact_now(ready.agent, .None, gambit.session.to_messages(records), focus)
-            }
-            answered(format, if done.done { "Compacted the conversation." } else { gambit.launch.NOTHING_TO_COMPACT.clone() }, true, done.usage)
-        }
+        .Compact(focus) => run_with_agents(ready, settings, session, gambit.session.to_messages(records), "", .None, .Some(focus)),
         .Turn(asked) => {
             let start = asked.clone()
             for path in options.image {
@@ -232,7 +238,7 @@ fn execute(options: Options) -> u8 needs {
             history.append_move(begun.before.clone())
             ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), opening: start.opening.clone() }
             ready.agent.begin_changes()
-            run_with_agents(ready, settings, session, history, begun.prompt, start.review)
+            run_with_agents(ready, settings, session, history, begun.prompt, start.review, .None)
         }
     }
     report(settings, session.id, ready.agent.model, outcome, (std.sys.Clock.now() - started) / 1_000_000)
@@ -289,6 +295,7 @@ fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 
 /// Runs the prompt in the arguments of the program.
 pub fn run(args: Vec<str>) -> u8 needs {
+    http.Client,
     gambit.agent.Archive,
     std.tasks.Tasks,
     std.sys.Stdio,

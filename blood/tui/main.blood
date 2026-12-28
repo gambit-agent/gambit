@@ -84,6 +84,7 @@ fn place_text(root: str) -> str needs { std.sys.Env } {
 fn read_back(move records: Vec<gambit.session.Record>) -> (Vec<Block>, Vec<gambit.providers.Message>) { (blocks_of(records), gambit.session.to_messages(records)) }
 
 fn run_tui(options: Options) -> u8 needs {
+    http.Client,
     gambit.agent.Archive,
     std.sys.Stdio,
     std.sys.Fs,
@@ -179,6 +180,7 @@ fn run_tui(options: Options) -> u8 needs {
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
     let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
     let news = std.sync.Channel.new<gambit.agent.News>(0)
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
     let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
@@ -186,20 +188,20 @@ fn run_tui(options: Options) -> u8 needs {
     let linked = gambit.bell.Bell.new()
     let variables = std.sys.Env.vars()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
-    let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks, mcp }
+    let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, mcp }
     pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
     let rc: i32 = 0
     scope {
         let worker = fork {
-            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks, mcp }, ready, session, earlier)
+            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, mcp }, ready, session, earlier)
         }
         let keeper = fork { gambit.mcp.keep_links(links, calls, linked, variables) }
-        let dispatcher = fork { gambit.agent.dispatch(state_of_board, queue, changed, trees, news, asks, mcp) }
+        let dispatcher = fork { gambit.agent.dispatch(state_of_board, queue, changed, trees, tally, news, asks, mcp) }
         let watcher = fork { watch_agents(news, inbox_sink, waker) }
         let clerk = fork {
-            answer_agents(gambit.agent.Board { state: state_of_board, queue, changed, trees, news, asks, mcp }, answers, asking, inbox_sink, waker, controls, ready)
+            answer_agents(gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, mcp }, answers, asking, inbox_sink, waker, controls, ready)
         }
         let loader = fork {
             assist(chores, inbox_sink, waker, ready, gambit.mcp.Hub { state: links, queue: calls, changed: linked })
@@ -248,6 +250,7 @@ fn run_tui(options: Options) -> u8 needs {
         std.sync.Channel.close(chores)
         std.sync.Channel.close(lookups)
         std.sync.Channel.close(queue)
+        changed.ring()
         std.sync.Channel.close(news)
         std.sync.Channel.close(asks)
         // Programs of MCP servers would otherwise go on without anyone.
@@ -270,6 +273,7 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<u64>(move queue)
     let _ = std.sync.Mutex.into_inner(move state_of_board)
     let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
     let _ = std.sync.Mutex.into_inner(move links)
     let _ = std.sync.Channel.into_vec<u64>(move calls)
     let _ = std.sync.Channel.into_vec<gambit.agent.News>(move news)
@@ -284,6 +288,7 @@ fn run_tui(options: Options) -> u8 needs {
 
 /// Opens the terminal UI with the arguments of the program.
 pub fn run(args: Vec<str>) -> u8 needs {
+    http.Client,
     gambit.agent.Archive,
     std.sys.Stdio,
     std.sys.Fs,
