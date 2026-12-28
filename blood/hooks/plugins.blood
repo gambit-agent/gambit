@@ -46,17 +46,50 @@ enum Question {
 struct Replay {
     answers: Vec<gambit.script.Reply>,
     asked: u64 = 0,
-    wanted: Option<str> = .None,
+    /// `run` or `ask`, and with what.
+    wanted: Option<(str, str)> = .None,
 }
 
-/// Answers `run` with what is known, and stops the plugin at the first command that has not run.
+/// Whoever puts a question of a plugin to the user.
+pub service Asker {
+    /// `arguments` is what `gambit.tools.read_dialog` takes. Answers with `answers_json`, or
+    /// `.None` when nobody is there or the user does not want to answer.
+    fn ask(arguments: str) -> Option<str> from {};
+}
+
+/// Nobody is there.
+pub layer Asker.Nobody: Asker {
+    fn ask(arguments: str) -> Option<str> { .None }
+}
+
+/// The question as front ends take it, or what is wrong with it.
+pub fn question_of(plugin: str, arguments: str) -> Result<str, str> {
+    let given = std.json.Value.parse(arguments) ?? std.json.Value.Null
+    let out = std.json.object()
+    out.push("plugin", text_value(plugin))
+    out.push("questions", field(given, "questions") ?? std.json.Value.Null)
+    let whole = out.finish().encode()
+    match try gambit.tools.read_dialog(whole) {
+        .Ok(_) => .Ok(whole),
+        .Err(error) => .Err(error.message.clone()),
+    }
+}
+
+fn ask_for_plugin(plugin: str, arguments: str) -> gambit.script.Reply needs { Asker } {
+    match question_of(plugin, arguments) {
+        .Ok(whole) => gambit.script.Reply { ok: true, text: Asker.ask(whole) ?? "{}" },
+        .Err(why) => gambit.script.Reply { ok: false, text: why.clone() },
+    }
+}
+
+/// Answers `run` and `ask` with what is known, and stops the plugin at the first that is not.
 /// The store, in `file`, answers at once, but only the first time.
 layer Caller.Replay(state: view std.sync.Mutex<Replay>, move file: str): gambit.script.Caller needs { std.sys.Fs } {
     fn run(calls: Vec<gambit.script.Wanted>) -> Vec<gambit.script.Reply> {
         let out: Vec<gambit.script.Reply> = []
         for call in calls {
             let is_store = call.name == gambit.script.STORE
-            if call.name != gambit.plugins.RUN && !is_store {
+            if call.name != gambit.plugins.RUN && call.name != gambit.plugins.ASK && !is_store {
                 out.push(gambit.script.Reply { ok: false, text: "only a tool of a plugin can call tools; use run(\"a command\") here" })
                 continue
             }
@@ -65,7 +98,7 @@ layer Caller.Replay(state: view std.sync.Mutex<Replay>, move file: str): gambit.
                 let is_known = now.asked <= now.answers.len()
                 let known: Option<gambit.script.Reply> = if is_known { .Some(now.answers[now.asked - 1].clone()) } else { .None }
                 if !is_known && !is_store && now.wanted.is_none() {
-                    now.wanted = .Some(call.arguments.clone())
+                    now.wanted = .Some((call.name.clone(), call.arguments.clone()))
                 }
                 (known, now.wanted.is_some())
             }
@@ -103,10 +136,10 @@ fn run_for_plugin(hooks: Hooks, arguments: str, event: str, folder: str, stopped
     }
 }
 
-/// Asks a plugin. For each command it runs it starts over, with the answers up to there known: Lua
+/// Asks a plugin. For each command it runs and each question it asks it starts over, with the answers up to there known: Lua
 /// cannot wait while the user may stop the command. Nothing in it can come out differently the
 /// second time, because it knows neither the time nor files.
-fn ask_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, question: Question, event: str, folder: str, stopped: || -> bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process } {
+fn ask_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, question: Question, event: str, folder: str, stopped: || -> bool) -> Result<std.json.Value, str> needs { Asker, std.sys.Fs, std.sys.Process } {
     let answers: Vec<gambit.script.Reply> = []
     let file = plugin.store_file(hooks.data_dir)
     loop {
@@ -115,19 +148,16 @@ fn ask_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, question: Question, e
         let said = provide { Caller.Replay(state, move place) } {
             match question {
                 .Event { number, told } => plugin.tell(number, told.clone()),
-                .Command { name, argument } => match plugin.command(name, argument) {
-                    .Ok(text) => Result<std.json.Value, str>.Ok(text_value(text)),
-                    .Err(why) => Result<std.json.Value, str>.Err(why.clone()),
-                },
+                .Command { name, argument } => plugin.command(name, argument),
             }
         }
         let done = std.sync.Mutex.into_inner(move state)
-        let .Some(wanted) = done.wanted else { return said }
+        let .Some((what, wanted)) = done.wanted else { return said }
         answers = done.answers.clone()
         if stopped() {
             return .Err("was stopped")
         }
-        answers.push(run_for_plugin(hooks, wanted, event, folder, stopped))
+        answers.push(if what == gambit.plugins.ASK { ask_for_plugin(plugin.name, wanted) } else { run_for_plugin(hooks, wanted, event, folder, stopped) })
     }
 }
 
@@ -240,7 +270,7 @@ fn read_said(event: str, told: std.json.Value, said: std.json.Value) -> Result<O
 }
 
 /// Tells a plugin of something that one of its listeners is for.
-fn tell_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, number: u64, event: str, input: str, folder: str, stopped: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+fn tell_plugin(hooks: Hooks, plugin: gambit.plugins.Plugin, number: u64, event: str, input: str, folder: str, stopped: || -> bool) -> Outcome needs { Asker, std.sys.Fs, std.sys.Process } {
     let told = std.json.Value.parse(input) ?? std.json.Value.Null
     let answer = ask_plugin(hooks, plugin, Question.Event { number, told: told.clone() }, event, folder, stopped)
     if stopped() {
@@ -295,6 +325,9 @@ pub fn Hooks.describe_plugins(hooks: Hooks) -> str {
         for tool in plugin.tools {
             lines.push("- the tool ${plugin.tool_id(tool.name)}: ${gambit.files.shorten(gambit.files.one_line(tool.description), 100)}")
         }
+        for theme in plugin.themes {
+            lines.push("- the theme ${theme.name}")
+        }
         for listener in plugin.listeners {
             lines.push("- on ${listener.event}${if listener.matcher.is_empty() { "" } else { " for ${listener.matcher}" }}")
         }
@@ -310,11 +343,14 @@ pub fn Hooks.describe_plugins(hooks: Hooks) -> str {
     std.text.join(lines, "\n")
 }
 
-/// What a plugin's command makes of what the user typed after it: the message for the model.
-pub fn Hooks.expand_command(hooks: Hooks, name: str, argument: str, stopped: || -> bool) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Process } {
+/// What a plugin's command makes of what the user typed after it.
+pub fn Hooks.expand_command(hooks: Hooks, name: str, argument: str, stopped: || -> bool) -> Option<Result<gambit.plugins.Said, str>> needs { Asker, std.sys.Fs, std.sys.Process } {
     let (plugin, command) = gambit.plugins.find_command(hooks.plugins, name) ?? return .None
     .Some(match ask_plugin(hooks, plugin, Question.Command { name: command.name.clone(), argument: argument.clone() }, "/${command.name}", hooks.root, stopped) {
-        .Ok(said) => Result<str, str>.Ok((said.as_str() ?? "").clone()),
-        .Err(why) => Result<str, str>.Err("The plugin ${plugin.name} failed: ${why}"),
+        .Ok(value) => match gambit.plugins.read_said(value) {
+            .Ok(said) => Result<gambit.plugins.Said, str>.Ok(said.clone()),
+            .Err(why) => Result<gambit.plugins.Said, str>.Err("The plugin ${plugin.name} ${why}."),
+        },
+        .Err(why) => Result<gambit.plugins.Said, str>.Err("The plugin ${plugin.name} failed: ${why}"),
     })
 }

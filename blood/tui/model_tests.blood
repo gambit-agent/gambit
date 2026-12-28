@@ -381,13 +381,13 @@ test "a theme is tried on while choosing, and Escape goes back" {
     let _ = enter(mut s, "/themes")
     type_text(mut s, "drac")
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert THEMES[s.theme].id == "dracula" && s.jobs == [Job.SetTheme("dracula")]
-    assert theme_index("no-such-theme") == 0
-    assert THEMES[theme_index("dark-blood")].name == "Dark Blood"
+    assert s.themes[s.theme].id == "dracula" && s.jobs == [Job.SetTheme("dracula")]
+    assert theme_index(s.themes, "no-such-theme") == 0
+    assert s.themes[theme_index(s.themes, "dark-blood")].name == "Dark Blood"
     let _ = enter(mut s, "/themes")
     type_text(mut s, "blood")
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert THEMES[s.theme].id == "dark-blood" && s.jobs == [Job.SetTheme("dracula"), Job.SetTheme("dark-blood")]
+    assert s.themes[s.theme].id == "dark-blood" && s.jobs == [Job.SetTheme("dracula"), Job.SetTheme("dark-blood")]
 }
 
 test "a saved conversation opens from the picker" {
@@ -568,7 +568,8 @@ test "/cost and /context are answered while a turn runs" {
 
 test "parts next to each other in the chart look different in every theme" {
     let parts: Vec<gambit.launch.Part> = [.Instructions, .Docs, .Memory, .Tools, .Servers, .Summary, .Messages, .Files, .Images, .Replies, .Reasoning, .Results]
-    for theme in 0..THEMES.len() {
+    for palette in THEMES {
+        let theme = palette.look()
         for i in 1..parts.len() {
             assert hex_of(theme, part_ink(parts[i - 1])) != hex_of(theme, part_ink(parts[i]))
         }
@@ -582,15 +583,17 @@ fn is_blue(color: u32) -> bool {
 }
 
 test "Dark Blood has no blue, and every other theme keeps its colours for code" {
-    let blood = theme_index("dark-blood")
-    for hex in THEMES[blood].colors {
+    let none: Vec<str> = []
+    let themes = all_themes([], mut none)
+    let (blood, first) = (themes[theme_index(themes, "dark-blood")].look(), themes[0].look())
+    for hex in blood.colors {
         assert !is_blue(hex)
     }
     for ink in [Ink.CodeKeyword, .CodeString, .CodeNumber, .CodeName, .CodeType, .CodeMark, .CodeComment] {
         assert !is_blue(hex_of(blood, ink))
     }
     assert hex_of(blood, .CodeKeyword) == 0xE8324C && hex_of(blood, .CodeString) == 0xD1BC8C
-    assert hex_of(0, .CodeKeyword) == hex_of(0, .Tool) && hex_of(0, .CodeMark) == hex_of(0, .Code)
+    assert hex_of(first, .CodeKeyword) == hex_of(first, .Tool) && hex_of(first, .CodeMark) == hex_of(first, .Code)
 }
 
 test "a Windows console gets the colours of the theme and not the nearest of 16" {
@@ -616,4 +619,23 @@ test "a script and its calls end one by one" {
     s.open_all = true
     let opened = screen(mut s, 100, 30)
     assert opened.contains("count lines") && opened.contains("local n = 1") && opened.contains("return n")
+}
+
+test "a plugin brings a theme, and mistakes in one are named" {
+    let .Ok(good) = gambit.plugins.read("p", "p.lua", "plugin.theme { name = 'Deep Sea', base = 'nord', colors = { accent = '#00ccff', code_keyword = '#ff0000' } }") else { assert false; return }
+    let .Ok(bad) = gambit.plugins.read("q", "q.lua", "plugin.theme { name = 'Odd', colors = { acent = '#00ccff' } } plugin.theme { name = 'Nord' } plugin.theme { name = 'Lost', base = 'atlantis' }") else { assert false; return }
+    let problems: Vec<str> = []
+    let themes = all_themes([good, bad], mut problems)
+    assert themes.len() == THEMES.len() + 1 && themes[themes.len() - 1].id == "deep-sea"
+    let look = themes[themes.len() - 1].look()
+    let nord = themes[theme_index(themes, "nord")].look()
+    assert hex_of(look, .Accent) == 0x00CCFF && hex_of(look, .Body) == hex_of(nord, .Body)
+    assert hex_of(look, .CodeKeyword) == 0xFF0000 && hex_of(look, .CodeString) == hex_of(nord, .CodeString)
+    let all = std.text.join(problems, "\n")
+    assert problems.len() == 3 && all.contains("the color \"acent\"") && all.contains("another theme called Nord") && all.contains("starts from \"atlantis\"")
+    let s = new_state(Setup { model: "m", session: "s", themes })
+    let _ = enter(mut s, "/themes")
+    type_text(mut s, "sea")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.look.colors[3] == 0x00CCFF && s.jobs == [Job.SetTheme("deep-sea")]
 }

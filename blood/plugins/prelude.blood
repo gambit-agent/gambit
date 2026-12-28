@@ -1,11 +1,13 @@
-/// The Lua that runs before a plugin and gives it `plugin`, `run` and `store`.
+/// The Lua that runs before a plugin and gives it `plugin`, `run`, `ask` and `store`.
 namespace gambit.plugins
 
 /// What `run` asks for. No tool has such a name.
 pub const RUN: str = "__run"
+/// And `ask`.
+pub const ASK: str = "__ask"
 
 const PRELUDE: str = """
-local listeners, tools, commands = {}, {}, {}
+local listeners, tools, commands, themes = {}, {}, {}, {}
 
 local function check(ok, message)
   if not ok then error(message, 3) end
@@ -38,12 +40,41 @@ function plugin.command(given)
   add(commands, "command", given)
 end
 
+function plugin.theme(given)
+  check(type(given) == "table" and type(given.name) == "string" and (given.colors == nil or type(given.colors) == "table"),
+    "plugin.theme needs a table with name and colors")
+  themes[#themes + 1] = given
+end
+
 function run(command)
   if type(command) ~= "string" then error('run needs a command, such as run("git status")', 2) end
   local reply = call_all({ { "__run", { command = command } } })[1]
   if not reply.ok then error(reply.text, 2) end
   local result = from_json(reply.text)
   return result.text, result.code, result.error
+end
+
+function ask(...)
+  local questions = { ... }
+  if #questions == 0 then error('ask needs a question, such as ask("Which version?")', 2) end
+  for i, one in ipairs(questions) do
+    if type(one) == "string" then one = { question = one } end
+    if type(one) ~= "table" or type(one.question) ~= "string" then error("ask needs a text, or a table with a question", 2) end
+    local copy, options = {}, {}
+    for name, value in pairs(one) do copy[name] = value end
+    for k, option in ipairs(one.options or {}) do options[k] = type(option) == "table" and option or { label = tostring(option) } end
+    copy.options = #options > 0 and options or nil
+    questions[i] = copy
+  end
+  local reply = call_all({ { "__ask", { questions = questions } } })[1]
+  if not reply.ok then error(reply.text, 2) end
+  local answers = from_json(reply.text).answers
+  if not answers then return nil end
+  return answers[1], answers[2], answers[3], answers[4]
+end
+
+function confirm(question)
+  return ask({ question = question, options = { "Yes", "No" }, default = "No" }) == "Yes"
 end
 
 local function keep(request)
@@ -75,10 +106,11 @@ function store.update(key, change)
 end
 
 function __about()
-  local out = { listeners = {}, tools = {}, commands = {} }
+  local out = { listeners = {}, tools = {}, commands = {}, themes = {} }
   for i, one in ipairs(listeners) do out.listeners[i] = { event = one.event, matcher = one.matcher } end
   for i, one in ipairs(tools) do out.tools[i] = { name = one.name, description = one.description, parameters = one.parameters } end
   for i, one in ipairs(commands) do out.commands[i] = { name = one.name, description = one.description } end
+  for i, one in ipairs(themes) do out.themes[i] = { name = one.name, base = one.base, colors = one.colors } end
   return out
 end
 

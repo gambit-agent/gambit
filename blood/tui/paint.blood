@@ -32,23 +32,91 @@ pub fn Row.text(row: Row) -> str {
     out
 }
 
-/// The number of a theme, or of the first one when no theme has this id.
-pub fn theme_index(id: str) -> u64 {
-    for i in 0..THEMES.len() {
-        if THEMES[i].id == id {
-            return i
+/// The number of a theme in `themes`, or of the first one when none has this id.
+pub fn theme_index(themes: Vec<Palette>, id: str) -> u64 { themes.find_index({ theme => theme.id == id }) ?? 0 }
+
+/// The themes there are: Gambit's own, then those of plugins. What is wrong with one is told in
+/// `problems`.
+pub fn all_themes(plugins: Vec<gambit.plugins.Plugin>, mut problems: Vec<str>) -> Vec<Palette> {
+    let out: Vec<Palette> = []
+    for theme in THEMES {
+        out.push(theme.clone())
+    }
+    for plugin in plugins {
+        for theme in plugin.themes {
+            match palette_of(theme) {
+                .Ok(made) => if out.any({ other => other.id == made.id }) {
+                    problems.push("${plugin.file}: there is another theme called ${theme.name}")
+                } else {
+                    out.push(made.clone())
+                },
+                .Err(why) => problems.push("${plugin.file}: the theme ${theme.name} ${why}"),
+            }
         }
     }
-    0
+    out
+}
+
+/// A theme of a plugin: the one it starts from, with other colours.
+fn palette_of(theme: gambit.plugins.Theme) -> Result<Palette, str> {
+    let base = if theme.base.is_empty() { "gambit-dark" } else { theme.base.clone() }
+    let made: Option<Palette> = .None
+    for one in THEMES {
+        if one.id == base {
+            made = .Some(one.clone())
+        }
+    }
+    let .Some(out) = made else { return .Err("starts from \"${base}\", which is none of Gambit's own themes") }
+    out.id = theme.id.clone()
+    out.name = theme.name.clone()
+    for (name, value) in theme.colors {
+        for i in 0..INK_NAMES.len() {
+            if INK_NAMES[i] == name {
+                out.colors[i] = value
+            }
+        }
+    }
+    // Those for code go by the others unless they are given.
+    let syntax = out.syntax ?? syntax_of(out.look())
+    let has_syntax = out.syntax.is_some()
+    for (name, value) in theme.colors {
+        if INK_NAMES.any({ known => known == name }) {
+            continue
+        }
+        if !syntax.set(name, value) {
+            return .Err("has the color \"${name}\", which does not exist. Colors: ${color_names()}")
+        }
+        has_syntax = true
+    }
+    if has_syntax {
+        out.syntax = .Some(syntax)
+    }
+    .Ok(out)
+}
+
+/// What a theme without colours of its own for code uses.
+fn syntax_of(look: Look) -> Syntax {
+    Syntax { keyword: hex_of(look, .CodeKeyword), literal: hex_of(look, .CodeString), name: hex_of(look, .CodeName), kind: hex_of(look, .CodeType), mark: hex_of(look, .CodeMark), comment: hex_of(look, .CodeComment) }
+}
+
+fn color_names() -> str {
+    let names: Vec<str> = []
+    for name in INK_NAMES {
+        names.push(name.clone())
+    }
+    for name in SYNTAX_NAMES {
+        names.push(name.clone())
+    }
+    std.text.join(names, ", ")
 }
 
 /// Nearer to the background.
-fn dimmed(theme: u64, ink: Ink) -> u32 { blend(hex_of(theme, ink), hex_of(theme, .Background), 0.45) }
+fn dimmed(theme: Look, ink: Ink) -> u32 { blend(hex_of(theme, ink), hex_of(theme, .Background), 0.45) }
 
 /// Nearer to the text of the user, the strongest there is.
-fn brighter(theme: u64, ink: Ink) -> u32 { blend(hex_of(theme, ink), hex_of(theme, .User), 0.5) }
+fn brighter(theme: Look, ink: Ink) -> u32 { blend(hex_of(theme, ink), hex_of(theme, .User), 0.5) }
 
-fn hex_of(theme: u64, ink: Ink) -> u32 {
+fn hex_of(theme: Look, ink: Ink) -> u32 {
     match ink {
         .AddedMark => blend(hex_of(theme, .SuccessGround), hex_of(theme, .Added), 0.32),
         .RemovedMark => blend(hex_of(theme, .ErrorGround), hex_of(theme, .Removed), 0.32),
@@ -59,17 +127,17 @@ fn hex_of(theme: u64, ink: Ink) -> u32 {
         .AccentBright => brighter(theme, .Accent),
         .SuccessDim => dimmed(theme, .Success),
         .SuccessBright => brighter(theme, .Success),
-        .CodeKeyword => if THEMES[theme].syntax is .Some(own) { own.keyword } else { hex_of(theme, .Tool) },
-        .CodeString => if THEMES[theme].syntax is .Some(own) { own.literal } else { hex_of(theme, .Success) },
-        .CodeNumber => if THEMES[theme].syntax is .Some(own) { own.literal } else { hex_of(theme, .Warning) },
-        .CodeName => if THEMES[theme].syntax is .Some(own) { own.name } else { hex_of(theme, .CodeAccent) },
-        .CodeType => if THEMES[theme].syntax is .Some(own) { own.kind } else { hex_of(theme, .Info) },
-        .CodeComment => if THEMES[theme].syntax is .Some(own) { own.comment } else { hex_of(theme, .Muted) },
-        .CodeMark => if THEMES[theme].syntax is .Some(own) { own.mark } else { hex_of(theme, .Code) },
+        .CodeKeyword => if theme.syntax is .Some(own) { own.keyword } else { hex_of(theme, .Tool) },
+        .CodeString => if theme.syntax is .Some(own) { own.literal } else { hex_of(theme, .Success) },
+        .CodeNumber => if theme.syntax is .Some(own) { own.literal } else { hex_of(theme, .Warning) },
+        .CodeName => if theme.syntax is .Some(own) { own.name } else { hex_of(theme, .CodeAccent) },
+        .CodeType => if theme.syntax is .Some(own) { own.kind } else { hex_of(theme, .Info) },
+        .CodeComment => if theme.syntax is .Some(own) { own.comment } else { hex_of(theme, .Muted) },
+        .CodeMark => if theme.syntax is .Some(own) { own.mark } else { hex_of(theme, .Code) },
         _ => {
             for i in 0..INKS.len() {
                 if INKS[i] == ink {
-                    return THEMES[theme].colors[i]
+                    return theme.colors[i]
                 }
             }
             0
@@ -86,7 +154,7 @@ pub fn with_colors(move caps: terminal.Caps, os: std.os.Os) -> terminal.Caps {
     caps
 }
 
-pub fn color(theme: u64, ink: Ink) -> tui.Color { tui.Color.hex(hex_of(theme, ink)) }
+pub fn color(theme: Look, ink: Ink) -> tui.Color { tui.Color.hex(hex_of(theme, ink)) }
 
 /// A colour between two, `share` of the way.
 pub fn blend(from: u32, to: u32, share: f32) -> u32 {
@@ -99,10 +167,10 @@ pub fn blend(from: u32, to: u32, share: f32) -> u32 {
     out
 }
 
-fn pen(theme: u64, ink: Ink) -> tui.InkPen { tui.InkPen { foreground: color(theme, ink) } }
+fn pen(theme: Look, ink: Ink) -> tui.InkPen { tui.InkPen { foreground: color(theme, ink) } }
 
 /// The theme for the toolkit's own widgets.
-pub fn widget_theme(base: tui.Theme, theme: u64) -> tui.Theme {
+pub fn widget_theme(base: tui.Theme, theme: Look) -> tui.Theme {
     tui.Theme {
         sunken: color(theme, .Background),
         base: color(theme, .Background),
@@ -127,7 +195,7 @@ pub fn widget_theme(base: tui.Theme, theme: u64) -> tui.Theme {
 /// Text without what could steer the terminal: replies and tool output are not to be trusted.
 fn safe(text: str) -> str { if terminal.has_term_hazard(text) { terminal.sanitize(text) } else { text.clone() } }
 
-fn style_of(theme: u64, piece: Piece) -> tui.Style {
+fn style_of(theme: Look, piece: Piece) -> tui.Style {
     if piece.colors is .Some((front, behind)) {
         return tui.Style { foreground: tui.Color.hex(front), background: tui.Color.hex(behind) }
     }
@@ -143,7 +211,7 @@ fn style_of(theme: u64, piece: Piece) -> tui.Style {
 }
 
 /// Text that hugs its content.
-pub fn draw_pieces(mut v: tui.View<Msg>, theme: u64, pieces: Vec<Piece>) {
+pub fn draw_pieces(mut v: tui.View<Msg>, theme: Look, pieces: Vec<Piece>) {
     v.rich(tui.TextOptions {}) { mut v =>
         for piece in pieces {
             v.span(safe(piece.text), style_of(theme, piece))
@@ -152,7 +220,7 @@ pub fn draw_pieces(mut v: tui.View<Msg>, theme: u64, pieces: Vec<Piece>) {
 }
 
 /// A row over the whole width.
-pub fn draw_row(mut v: tui.View<Msg>, theme: u64, row: Row) {
+pub fn draw_row(mut v: tui.View<Msg>, theme: Look, row: Row) {
     let ground = if row.ground is .Some(ink) { color(theme, ink) } else { tui.Color {} }
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: ground, clip: true }) { mut v =>
         if row.pieces.is_empty() {

@@ -214,6 +214,17 @@ fn SkillLimits.add(mut limits: SkillLimits, active: gambit.tools.Active) {
     }
 }
 
+/// Puts questions of plugins to whoever answers those of the model.
+layer Asker.InTurn: gambit.hooks.Asker needs { Frontend } {
+    fn ask(arguments: str) -> Option<str> { ask_front(arguments) }
+}
+
+fn ask_front(arguments: str) -> Option<str> needs { Frontend } {
+    let call = gambit.providers.ToolCall { id: "plugin", kind: "function", function: gambit.providers.FunctionCall { name: gambit.tools.PLUGIN_QUESTION.clone(), arguments: arguments.clone() } }
+    let said = Frontend.consult(call)
+    if said.ok { .Some(said.text.clone()) } else { .None }
+}
+
 /// Runs the hooks for something in this conversation or agent, and passes on their warnings.
 fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hooks.Outcome needs { Frontend, std.sys.Fs, std.sys.Process } {
     if !cfg.hooks.has(about.event) {
@@ -222,8 +233,11 @@ fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hook
     about.agent = cfg.me.clone()
     about.role = cfg.role.clone()
     about.folder = cfg.workspace.root.clone()
-    let is_over = gambit.hooks.is_afterwards(about.event)
-    let outcome = cfg.hooks.run(cfg.judge, about, { => !is_over && Frontend.stopped() })
+    let outcome = if gambit.hooks.is_afterwards(about.event) {
+        provide { gambit.hooks.Asker.Nobody } { cfg.hooks.run(cfg.judge, about, { => false }) }
+    } else {
+        provide { Asker.InTurn } { cfg.hooks.run(cfg.judge, about, { => Frontend.stopped() }) }
+    }
     for text in outcome.warnings {
         Frontend.show(Event.Warning { text: text.clone() })
     }

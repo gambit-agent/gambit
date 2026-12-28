@@ -44,11 +44,11 @@ fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, mov
     while desk.answers.try_recv().is_ok() {}
     tell(desk.line, move msg)
     // The question is on the screen meanwhile.
-    let _ = ready.agent.hooks.run(.None, gambit.hooks.Occasion {
+    let _ = provide { gambit.hooks.Asker.Nobody } { ready.agent.hooks.run(.None, gambit.hooks.Occasion {
         event: "Notification",
         subject: kind.clone(),
         data: [("notification_type", gambit.hooks.text_value(kind)), ("title", gambit.hooks.text_value("Gambit")), ("message", gambit.hooks.text_value(message))],
-    }, { => desk.answers.is_closed() })
+    }, { => desk.answers.is_closed() }) }
     match try desk.answers.recv() {
         .Ok(reply) => .Some(reply),
         .Err(_) => .None,
@@ -159,6 +159,22 @@ fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: st
     if book.set_limit(limit) { said("The user raised the limit.") } else { refused("The new limit could not be saved.") }
 }
 
+/// Puts questions of plugins on the screen where no turn does so.
+layer Asker.AtDesk(desk: view Desk, ready: view gambit.launch.Ready): gambit.hooks.Asker needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    fn ask(arguments: str) -> Option<str> {
+        let answer = desk.ask_dialog(ready, "", arguments)
+        if answer.ok { .Some(answer.text.clone()) } else { .None }
+    }
+}
+
+fn Desk.ask_dialog(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: str) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    let dialog = gambit.tools.read_dialog(arguments) catch { error => return refused(error.message) }
+    match desk.ask(ready, "question", dialog.questions[0].question, Msg.AskDialog { who: who.clone(), dialog: dialog.clone() }) {
+        .Some(.Answers(given)) => said(dialog.answers_json(given)),
+        _ => refused("The user did not answer."),
+    }
+}
+
 /// Runs a call that only the user can answer, or that changes the mode with their consent.
 fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
     terminal.TermWakeSys,
@@ -175,6 +191,7 @@ fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.p
             said(gambit.tools.plan_start_text(ready.agent.workspace))
         }
         "exitPlanMode" => desk.review_plan(ready),
+        name if name == gambit.tools.PLUGIN_QUESTION => desk.ask_dialog(ready, who, call.function.arguments),
         "spendingLimit" => desk.at_limit(ready, who, call.function.arguments),
         _ => {
             let questions = gambit.tools.read_questions(call.function.arguments) catch {

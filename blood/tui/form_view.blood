@@ -10,6 +10,14 @@ struct FormRow {
     hit: Option<Hit> = .None,
 }
 
+const PLUGIN_HELP: [str; 5] = [
+    "A plugin asks this, not the model.",
+    "↑↓ move · Number keys pick or toggle · Space toggles a choice",
+    "Enter or Tab goes on · Shift+Tab goes back",
+    "Esc cancels. The plugin hears that there is no answer.",
+    "PgUp / PgDn scroll long questions.",
+]
+
 const FORM_HELP: [str; 8] = [
     "↑↓ move · Number keys pick or toggle · Ctrl+Space toggles a choice",
     "Click an option to pick or toggle it. Click a reviewed answer to edit it.",
@@ -51,7 +59,11 @@ fn option_rows(mut s: AppState, form: Form, cols: u64) -> (Vec<FormRow>, u64, u6
     let indent: u64 = if several { 9 } else { 5 }
     let out: Vec<FormRow> = []
     let (from, to): (u64, u64) = (0, 0)
-    for i in 0..question.options.len() + 1 {
+    // With nothing to choose from there is only the field.
+    if question.options.is_empty() {
+        return (field_rows(mut s, form, 2, cols).map({ row => FormRow { row: row.clone(), hit: .Some(.Note(0)) } }), 0, 1)
+    }
+    for i in 0..form.rows() {
         let here = draft.focus == i
         let is_other = i == question.options.len()
         let label = if is_other { "Other" } else { question.options[i].label.clone() }
@@ -69,10 +81,12 @@ fn option_rows(mut s: AppState, form: Form, cols: u64) -> (Vec<FormRow>, u64, u6
             ] }, hit: .Some(.Option(i)) })
             first = false
         }
-        let below: Vec<Row> = if here {
+        let below: Vec<Row> = if here && (is_other || form.takes_notes()) {
             field_rows(mut s, form, indent, cols)
         } else if is_other {
             text_rows(draft.other, .Info, indent, cols)
+        } else if !form.takes_notes() && question.options[i].description.is_empty() {
+            []
         } else {
             text_rows(draft.note(i) ?? question.options[i].description, if draft.note(i).is_some() { .Info } else { .Muted }, indent, cols)
         }
@@ -130,14 +144,17 @@ fn form_hint(form: Form, compact: bool) -> str {
         "Esc cancel"
     }
     if form.is_typing() {
-        return "${if form.index > 0 { "Shift+Tab back · " } else { "" }}↑↓ move · ${escape}"
+        return "${if form.index > 0 { "Shift+Tab back · " } else { "" }}${if options > 0 { "↑↓ move · " } else { "" }}${escape}"
     }
     let parts: Vec<str> = []
     if !compact {
         parts.push("↑↓ move")
     }
-    parts.push("1–${options + 1} ${if allows_several(form.question()) { "toggle" } else { "pick" }}")
-    if !compact {
+    parts.push("1–${std.num.min(form.rows(), 9)} ${if allows_several(form.question()) { "toggle" } else { "pick" }}")
+    if !compact && !form.takes_notes() && allows_several(form.question()) {
+        parts.push("Space toggle")
+    }
+    if !compact && form.takes_notes() {
         parts.push("Ctrl+A rewrite")
     }
     if form.index > 0 {
@@ -148,7 +165,7 @@ fn form_hint(form: Form, compact: bool) -> str {
     std.text.join(parts, " · ")
 }
 
-fn draw_form_row(mut v: tui.View<Msg>, theme: u64, row: FormRow) {
+fn draw_form_row(mut v: tui.View<Msg>, theme: Look, row: FormRow) {
     draw_row(mut v, theme, row.row)
     if row.hit is .Some(hit) {
         v.on_click(Msg.Click { hit: hit.clone() })
@@ -184,7 +201,7 @@ fn preview_rows(form: Form, cols: u64) -> Vec<Row> {
 
 fn draw_form(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
     let .Some(form) = s.form.clone() else { return }
-    let theme = s.theme
+    let theme = s.look.clone()
     let question = form.question()
     let reviewing = form.page is .Review
     let asking = !reviewing && !form.help
@@ -202,7 +219,17 @@ fn draw_form(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
     let side: Vec<Row> = []
     let side_at: u64 = 0
     if form.help {
-        for line in FORM_HELP {
+        let lines: Vec<str> = []
+        if form.takes_notes() {
+            for line in FORM_HELP {
+                lines.push(line.clone())
+            }
+        } else {
+            for line in PLUGIN_HELP {
+                lines.push(line.clone())
+            }
+        }
+        for line in lines {
             for row in text_rows(line, .Body, 0, cols) {
                 rows.push(FormRow { row: row.clone() })
             }
@@ -249,8 +276,8 @@ fn draw_form(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
 
     let chip = if form.help { "Shortcuts" } else if reviewing { "Review answers" } else { question.header.clone() }
     let count = form.questions.len()
-    let place = if form.help { "" } else if reviewing { "${count} of ${count} answered" } else { "${form.index + 1} of ${count} · ${if allows_several(question) { "Choose any" } else { "Choose one" }}" }
-    let next = if reviewing { "send" } else if form.page is .Edit || form.index + 1 == count { "review" } else { "next" }
+    let place = if form.help { "" } else if reviewing { "${count} of ${count} answered" } else { "${if form.takes_notes() || count > 1 { "${form.index + 1} of ${count} · " } else { "" }}${if question.options.is_empty() { "Type an answer" } else if allows_several(question) { "Choose any" } else { "Choose one" }}" }
+    let next = if reviewing || (!form.takes_notes() && form.index + 1 == count) { "send" } else if form.page is .Edit || form.index + 1 == count { "review" } else { "next" }
     v.overlay("form", tui.Overlay {
         width: .fixed(popup.to_u16()),
         background: color(theme, .Header),
@@ -260,8 +287,9 @@ fn draw_form(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
     }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
             draw_pieces(mut v, theme, [Piece { text: " ${chip} ", ink: .Tool, ground: .Some(.SelectedGround), bold: true }])
-            if !form.who.is_empty() {
-                draw_pieces(mut v, theme, fit([Piece { text: " ${form.who}", ink: .Status }], cols / 3))
+            let from = if form.plugin.is_empty() { form.who.clone() } else { "plugin ${form.plugin}${if form.who.is_empty() { "" } else { " · ${form.who}" }}" }
+            if !from.is_empty() {
+                draw_pieces(mut v, theme, fit([Piece { text: " ${from}", ink: .Status }], cols / 3))
             }
             v.spacer(.Fill, .fixed(1))
             draw_pieces(mut v, theme, [Piece { text: place }])
