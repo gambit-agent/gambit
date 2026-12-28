@@ -87,7 +87,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context` with all parts of the original, spending limits per conversation or for all
 - [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Partly: drawn with half blocks only, no Kitty or Sixel graphics, and no AVIF
 - [x] Hooks from `hooks.json`, all events. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
-- [ ] Plugins. They are JavaScript; needs a decision
+- [x] JavaScript plugins: dropped (decided 2026-12-28). Plugins come later, in Lua or in Blood
 
 ### Providers
 
@@ -128,14 +128,14 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
 - [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: MCP servers of the editor are not connected, and agents cannot ask questions there
-- [ ] Trajectory export
+- [x] Trajectory export: not ported (2026-12-28). No command of the TypeScript version reaches it
 - [x] One `gambit` program, `gambit install`, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order
 
 1. Goals, the rest of the UI.
-2. Trajectories, cutover.
+2. Cutover: delete `src/` and the Bun tooling.
 
 ## Decisions on packages
 
