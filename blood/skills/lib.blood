@@ -12,9 +12,17 @@ const INTRO: str = "Activate an installed Agent Skill when a task matches its ca
 pub enum Scope {
     Project,
     User,
+    /// Part of the program.
+    BuiltIn,
 }
 
-pub fn Scope.name(scope: Scope) -> str { if scope is .Project { "project" } else { "user" } }
+pub fn Scope.name(scope: Scope) -> str {
+    match scope {
+        .Project => "project",
+        .User => "user",
+        .BuiltIn => "builtin",
+    }
+}
 
 /// A folder that holds skills.
 @derive(std.Eq, std.Show)
@@ -78,6 +86,10 @@ fn parse_skill(text: str, folder: str, dir: str, scope: Scope) -> Option<Skill> 
 pub fn installed(shelves: Vec<Shelf>) -> Vec<Skill> needs { std.sys.Fs } {
     let out: Vec<Skill> = []
     for shelf in shelves {
+        if shelf.scope is .BuiltIn {
+            out.append_move(built_in(shelf).filter { skill => !out.any({ other => other.name == skill.name }) })
+            continue
+        }
         let folders = std.sys.Fs.list(shelf.dir) ?? []
         folders.sort_by { a, b => std.text.cmp(a.name, b.name) }
         for entry in folders {
@@ -147,6 +159,12 @@ fn escape(text: str) -> str { text.replace("&", "&amp;").replace("\"", "&quot;")
 
 /// The skill as the model gets it: its instructions, where it is, and what comes with it.
 pub fn Skill.instructions(skill: Skill) -> str needs { std.sys.Fs } {
+    let problem = ""
+    if skill.scope is .BuiltIn {
+        unpack(skill) catch {
+            std.sys.IoError { kind, .. } => problem = "The files of this skill could not be written to ${skill.dir}: ${std.text.show(kind)}. Say so when an answer needs one of them."
+        }
+    }
     let files: Vec<str> = []
     collect(skill.dir, "", 0, mut files)
     let lines: Vec<str> = ["<skill_content name=\"${escape(skill.name)}\" scope=\"${skill.scope.name()}\">"]
@@ -159,6 +177,9 @@ pub fn Skill.instructions(skill: Skill) -> str needs { std.sys.Fs } {
     lines.push(if skill.body.is_empty() { "(empty skill body)" } else { skill.body.clone() })
     lines.push("\nSkill directory: ${skill.dir}")
     lines.push("Files referenced by this skill use paths relative to the skill directory. Use the `read` tool with the full absolute path when loading them. Skill scripts may be run with `bash` by absolute path after inspecting them.")
+    if !problem.is_empty() {
+        lines.push(problem)
+    }
     if !files.is_empty() {
         lines.push("\n<skill_resources>")
         for file in files {

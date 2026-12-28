@@ -28,7 +28,8 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
 | `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
 | `gambit.memory` | Saved memories, and how the model is told | |
-| `gambit.skills` | Installed skills and their instructions | |
+| `gambit.skills` | Installed and built-in skills and their instructions | |
+| `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
@@ -76,7 +77,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Permission modes, rules of the user and the project, `--allowed-tools`, trusted folders
 - [x] Step limit, `--max-cost`
 - [x] System prompt: `system.prompt.md` of the workspace, `AGENTS.md`, memories, skills, environment
-- [ ] Built-in skills `gambit` and `gambit-config`. They describe the TypeScript version, so they move with the cutover
+- [x] Built-in skills `gambit` and `gambit-config`, in every folder. They describe this version: change them with each feature, then run `blood run gambit.pack.main`
 - [x] Turn context: time, mode, plan file, running work. Partly: not what changed in the repository since the last turn
 - [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over

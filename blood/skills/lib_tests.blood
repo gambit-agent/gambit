@@ -40,3 +40,36 @@ test "a long catalog says how many skills it leaves out" {
     let text = catalog(many)
     assert text.len() < CATALOG_BUDGET + 40 && text.contains(" more skills)")
 }
+
+test "the built-in skills are always there, and write their files when they are used" {
+    provide { std.sys.MemFs } {
+        let all = shelves("/w", "/data", .None)
+        all.push(built_in_shelf("/data", "1.2"))
+        let skills = installed(all)
+        assert skills.map({ skill => skill.name.clone() }) == ["gambit", "gambit-config"] && skills[0].scope == Scope.BuiltIn
+        assert catalog(skills).len() < 1_600 && catalog(skills).contains("- gambit (builtin) — ")
+        assert !gambit.files.exists("/data/builtin-skills")
+        let text = find(skills, "gambit-config")?.instructions()
+        assert text.contains("Skill directory: ${skills[1].dir}\n")
+        assert text.contains("  <file>references/hooks.md</file>\n") && gambit.files.read("/data/builtin-skills/1.2/gambit-config/references/hooks.md") == .Some(built_in_text("gambit-config/references/hooks.md"))
+        // One that somebody has changed or that is half written is put right.
+        put("/data/builtin-skills/1.2/gambit-config/references/hooks.md", "x")?
+        let _ = find(skills, "gambit-config")?.instructions()
+        assert gambit.files.read("/data/builtin-skills/1.2/gambit-config/references/hooks.md") != .Some("x")
+        put("/w/.agents/skills/gambit/SKILL.md", "---\ndescription: Ours\n---\nx")?
+        assert installed(all)[0].description == "Ours" && installed(all).len() == 2
+    }
+}
+
+test "every file the built-in skills name is there" {
+    for skill in ["gambit", "gambit-config"] {
+        let main = built_in_text("${skill}/SKILL.md")
+        assert main.len() < 8_000 && main.contains("\nname: ${skill}\n")
+        for file in BUILT_IN_FILES {
+            assert !built_in_text(file).is_empty()
+            if file.starts_with("${skill}/references/") {
+                assert main.contains("`${file[skill.len() + 1..]}`")
+            }
+        }
+    }
+}

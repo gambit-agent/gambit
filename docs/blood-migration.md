@@ -686,3 +686,17 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - **Checked** on Windows 11 with the client of the official ACP package against a local stand-in for a
   model: permissions, two folders at once, cancel, close, resume, and that no process stays behind.
   Not tried in an editor.
+
+### Built-in skills (2026-12-27)
+
+- `gambit` and `gambit-config` are rewritten for this version, checked against the code, and about a
+  third as long. They leave out what is not there: workflows, plugins, `--agent`, `gambit install`.
+- A Blood program cannot take in files when it is built. `blood run gambit.pack.main` writes
+  `blood/skills/texts.blood` from `.agents/skills`. Tests fail when the two differ, and when the
+  skills leave out a slash command or a tool.
+- The files are written to `~/.gambit/builtin-skills/<version>/` when a skill is used, not at the
+  start. Those of other versions are left alone, because another Gambit may be reading them.
+- **Fixed on the way:** `Agent(worker)` was taken as a rule but never matched. `gambit install` and
+  `gambit -p --help` were sent to the model as prompts; a single word without `-p` is an error now.
+  `schedule` was offered in editors, where nothing would start the run. Agent files may say `max` and
+  `ultra`.
