@@ -123,13 +123,13 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `-p` with `text`, `json` and `stream-json`
 - [x] `-p` waits for background agents and goes on with their results
 - [x] `--image`
-- [ ] `--agent`
+- [x] `--agent`, in the terminal UI and with `-p`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
 - [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: MCP servers of the editor are not connected, and agents cannot ask questions there
 - [ ] Trajectory export
-- [x] One `gambit` program, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet, and the subcommand `install` and others are missing
+- [x] One `gambit` program, `gambit install`, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet
 - [ ] Remove `src/` and the Bun toolchain
 
 ## Order

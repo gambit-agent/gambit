@@ -62,7 +62,7 @@ Commands and agents can run in the background. `Ctrl+B` shows them. When an agen
 - `@explorer`, `@worker`, `@reviewer` or the name of an own agent in a message has that agent do the work.
 - **Own agents** are Markdown files in `.gambit/agents/`, `.claude/agents/`, `~/.gambit/agents/` or `~/.claude/agents/`. `/agents` lists them with notes about settings that have no effect. The skill `gambit-config` has the format.
 - **Worktrees:** with `isolation: "worktree"` an agent works in a git worktree of its own in `~/.gambit/worktrees/`, made from the last commit, so without uncommitted changes. If it changed something, the worktree stays and the result says how to take the changes over. Otherwise it is removed.
-- `gambit --agent` does not exist in this version.
+- `gambit --agent <name>` runs a whole conversation as an agent.
 
 ## Teams
 

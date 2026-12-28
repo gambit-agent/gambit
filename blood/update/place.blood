@@ -1,0 +1,140 @@
+/// `gambit install`: copies the program that runs into the user's folder for programs, and sees to it
+/// that the shell finds it there.
+namespace gambit.update
+
+@derive(cli.Command)
+@cli.Command(name: "gambit install", after_help: """
+Copies this program to where programs of the user are, as gambit or gambit.exe. To get
+another release instead, use gambit update.
+
+Environment:
+  GAMBIT_BIN_DIR  Install directory. Default: XDG_BIN_HOME, otherwise ~/.local/bin.
+""")
+pub struct InstallOptions {
+    @cli.Command(value_name: "PATH", help: "Where to install")
+    pub install_dir: Option<str>,
+    @cli.Command(help: "Do not add the directory to PATH in the settings of the shell")
+    pub no_modify_path: bool,
+}
+
+/// What decides where the shell looks for programs.
+@derive(std.Eq, std.Show)
+struct Shell {
+    /// Name of the program, such as `zsh`.
+    name: str,
+    home: str,
+    path: str,
+    windows: bool = false,
+    /// `ZDOTDIR` and `XDG_CONFIG_HOME`, or empty.
+    zsh_dir: str = "",
+    config_dir: str = "",
+}
+
+fn Shell.finds(shell: Shell, folder: str) -> bool {
+    let entries = shell.path.split(if shell.windows { ";" } else { ":" })
+    entries.any { entry => !entry.trim().is_empty() && gambit.paths.same(entry.trim(), folder) }
+}
+
+/// The files a shell reads when it starts, the usual one first, and the line that adds a folder.
+fn Shell.settings(shell: Shell, folder: str) -> (Vec<str>, str) {
+    let config = if shell.config_dir.is_empty() { "${shell.home}/.config" } else { shell.config_dir.clone() }
+    let export = "export PATH=\"${folder}:$$PATH\""
+    match shell.name {
+        "fish" => (["${config}/fish/config.fish"], "fish_add_path \"${folder}\""),
+        "zsh" => {
+            let own = if shell.zsh_dir.is_empty() { shell.home.clone() } else { shell.zsh_dir.clone() }
+            (["${own}/.zshrc", "${own}/.zshenv", "${config}/zsh/.zshrc", "${config}/zsh/.zshenv"], export)
+        }
+        _ => (["${shell.home}/.bashrc", "${shell.home}/.bash_profile", "${shell.home}/.profile", "${config}/bash/.bashrc", "${config}/bash/.bash_profile"], export),
+    }
+}
+
+/// Adds a folder to PATH, unless it is there. Answers with what the user has to know or do.
+fn Shell.add_to_path(shell: Shell, folder: str, may_change: bool) -> str needs { std.sys.Fs } fails { UpdateError } {
+    if shell.finds(folder) {
+        return ""
+    }
+    if shell.windows {
+        return "${folder} is not on your PATH, so gambit is not found yet. Add it under \"Edit environment variables for your account\", then open a new terminal."
+    }
+    let (files, line) = shell.settings(folder)
+    let by_hand = "${folder} is not on your PATH. Add it with:\n  ${line}"
+    if !may_change {
+        return by_hand
+    }
+    for file in files {
+        if !(std.sys.Fs.exists(file) ?? false) {
+            continue
+        }
+        let text = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return by_hand
+        }
+        if !text.lines().any({ known => known.trim() == line }) {
+            let gap = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+            try {
+                let fd = std.sys.Fs.open(file, .Append)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, std.bytes.of_str("${gap}\n# Gambit CLI\n${line}\n"))?
+            } catch {
+                std.sys.IoError { kind, .. } => fail UpdateError { message: "${file} could not be changed: ${std.text.show(kind)}. ${by_hand}" }
+            }
+        }
+        return "Added ${folder} to PATH in ${file}. Open a new terminal, or run:\n  ${line}"
+    }
+    by_hand
+}
+
+/// Copies the program at `source`. Answers with where it is now, and whether anything was copied.
+fn place_program(source: str, folder: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UpdateError } {
+    let destination = gambit.paths.join(folder, program_name())
+    let program = std.sys.Fs.read(source) catch {
+        std.sys.IoError { kind, .. } => fail UpdateError { message: "${source} could not be read: ${std.text.show(kind)}." }
+    }
+    if gambit.paths.same(source, destination) || (try std.sys.Fs.read(destination)) == .Ok(program.clone()) {
+        return (destination, false)
+    }
+    (replace_program(folder, program)?, true)
+}
+
+fn first_filled(texts: Vec<str>) -> str {
+    for text in texts {
+        if !text.trim().is_empty() {
+            return text.trim().clone()
+        }
+    }
+    ""
+}
+
+fn variable(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim().clone() }
+
+/// Runs `gambit install` with the arguments after it.
+pub fn run_install(args: Vec<str>, current: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        let options = cli.parse<InstallOptions>(args)?
+        let home = gambit.paths.home_dir() ?? ""
+        let wished = first_filled([options.install_dir ?? "", variable("GAMBIT_BIN_DIR"), variable("XDG_BIN_HOME")])
+        if wished.is_empty() && home.is_empty() {
+            fail UpdateError { message: "There is no home folder. Say where with --install-dir." }
+        }
+        let folder = if wished.is_empty() { gambit.paths.join(gambit.paths.join(home, ".local"), "bin") } else { gambit.paths.resolve(gambit.paths.working_dir(), wished) }
+        let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail UpdateError { message: "This program does not know where it is." } }
+        let (place, is_new) = place_program(me, folder)?
+        std.sys.Stdio.write_out(if is_new { "Installed Gambit ${current} in ${place}\n" } else { "Gambit ${current} is installed in ${place} already.\n" }) ?? ()
+        let names = variable("SHELL").replace("\\", "/").split("/")
+        let shell = Shell {
+            name: names[names.len() - 1].clone(), home: gambit.paths.to_slash(home), path: std.sys.Env.var("PATH") ?? "", windows: std.os.target() is .Windows,
+            zsh_dir: variable("ZDOTDIR"), config_dir: variable("XDG_CONFIG_HOME"),
+        }
+        let note = shell.add_to_path(folder, !options.no_modify_path)?
+        if !note.is_empty() {
+            std.sys.Stdio.write_out("\n${note}\n") ?? ()
+        }
+        0
+    } catch {
+        UpdateError { message } => {
+            std.sys.Stdio.eprintln("The installation failed. ${message}")
+            1
+        }
+        usage => cli.report(usage),
+    }
+}

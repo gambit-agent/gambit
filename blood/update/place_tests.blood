@@ -1,0 +1,37 @@
+namespace gambit.update
+
+test "a folder is added to PATH once, where the shell looks" {
+    provide { std.sys.MemFs } {
+        gambit_put("/h/.bashrc", "alias x=y")?
+        gambit_put("/z/.zshrc", "")?
+        gambit_put("/h/.config/fish/config.fish", "set a b\n")?
+        let bash = Shell { name: "bash", home: "/h", path: "/usr/bin:/bin" }
+        assert bash.add_to_path("/h/bin", true)?.starts_with("Added /h/bin to PATH in /h/.bashrc.")
+        assert std.sys.Fs.read_text("/h/.bashrc")? == "alias x=y\n\n# Gambit CLI\nexport PATH=\"/h/bin:$$PATH\"\n"
+        let _ = bash.add_to_path("/h/bin", true)?
+        assert std.sys.Fs.read_text("/h/.bashrc")?.lines().len() == 4
+        assert Shell { name: "zsh", home: "/h", path: "", zsh_dir: "/z" }.add_to_path("/h/bin", true)?.contains("/z/.zshrc")
+        let _ = Shell { name: "fish", home: "/h", path: "" }.add_to_path("/h/bin", true)?
+        assert std.sys.Fs.read_text("/h/.config/fish/config.fish")? == "set a b\n\n# Gambit CLI\nfish_add_path \"/h/bin\"\n"
+        // Nothing to do, not wanted, or no file of the shell.
+        assert Shell { path: "/usr/bin:/h/bin/", ..bash.clone() }.add_to_path("/h/bin", true)?.is_empty()
+        assert bash.add_to_path("/other", false)?.contains("Add it with:") && !std.sys.Fs.read_text("/h/.bashrc")?.contains("/other")
+        assert Shell { home: "/nobody", ..bash.clone() }.add_to_path("/h/bin", true)?.contains("Add it with:")
+        assert Shell { windows: true, path: "C:\\x;D:\\y", ..bash }.add_to_path("/h/bin", true)?.contains("environment variables")
+    }
+}
+
+priv fn gambit_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(.Posix, path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "the program is copied unless it is there already" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        gambit_put("/src/built", "program")?
+        let (place, is_new) = place_program("/src/built", "/h/bin")?
+        assert is_new && std.sys.Fs.read_text(place)? == "program"
+        assert !place_program("/src/built", "/h/bin")?.1 && !place_program(place, "/h/bin")?.1
+        assert (try place_program("/src/none", "/h/bin")).is_err()
+    }
+}

@@ -3,8 +3,9 @@
 ## Starting
 
 ```text
-gambit [-c | -r [ID]] [--model ID] [--permission-mode MODE]   open the terminal UI
+gambit [-c | -r [ID]] [--agent NAME] [--model ID]             open the terminal UI
 gambit -p "<prompt>" [options]                                answer one prompt and exit
+gambit install [--install-dir PATH]                           copy this program to where the shell finds it
 gambit update [latest|VERSION]                                install another release
 gambit acp                                                    serve an editor
 gambit --help | --version
@@ -14,10 +15,13 @@ gambit --help | --version
 |---|---|
 | `-c`, `--continue` | Go on with the latest conversation of this project |
 | `-r`, `--resume [ID]` | Go on with a saved conversation; without an id, choose one (terminal UI) |
+| `--agent NAME` | Run the whole conversation as an agent; see below |
 | `--model ID` | Model for this run instead of the saved choice |
 | `--permission-mode MODE` | `Normal`, `Plan`, `Auto-accept` or `acceptEdits` |
 
 Opening a folder for the first time asks whether to trust it; see `permissions-and-hooks.md`.
+
+**`--agent NAME`** takes a built-in or own agent, also with `-p`, `-c` and `-r`. The conversation then has its instructions, tools, skills, model, effort and `maxTurns`; its limits also hold for agents it starts. `--model` comes before the agent's model, and `/model` still changes it. The status line shows the name. It is not saved with the conversation: name it again when you go on. `isolation` has no effect, and `!` commands are not limited.
 
 ## One prompt: `gambit -p`
 
@@ -44,9 +48,11 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The exit code is 0 when it worked, otherwise not 0.
 - `/agents`, `/compact`, `/context`, `/cost`, `/goal`, `/hooks`, `/mcp`, `/memory`, `/permissions`, `/review`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 
-## Updating
+## Installing and updating
 
-`gambit update` installs the latest release from GitHub, checks its SHA-256 and replaces the program where it is, also while Gambit runs. Open windows keep their version until they are started again. `gambit update VERSION` goes to a certain one. `--install-dir PATH` or `GAMBIT_BIN_DIR` says where, `GAMBIT_REPO` from which repository (default `gambit-agent/gambit`). There is no `gambit install`; the install scripts of the repository do that.
+`gambit install` copies the program that runs to `~/.local/bin` (or `--install-dir`, `GAMBIT_BIN_DIR`, `XDG_BIN_HOME`), also over one that is open. On macOS and Linux it adds that folder to PATH in the settings of the shell, unless `--no-modify-path` is given; on Windows it says what to do.
+
+`gambit update` installs the latest release from GitHub, checks its SHA-256 and replaces the program where it is, also while Gambit runs. Open windows keep their version until they are started again. `gambit update VERSION` goes to a certain one. `--install-dir PATH` or `GAMBIT_BIN_DIR` says where, `GAMBIT_REPO` from which repository (default `gambit-agent/gambit`).
 
 ## Providers and models
 

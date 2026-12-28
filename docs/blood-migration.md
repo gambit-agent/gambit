@@ -737,3 +737,12 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   stopping, the question in Normal mode, and DeepSeek V4.1 Flash, which wrote its own pipeline of
   explorers and checkers for three packages (28 to 34 seconds, $0.002). Worktrees in workflows, the
   token budget and `/workflow edit` with a real model have not been tried.
+
+### Running as an agent, and installing (2026-12-27)
+
+- `--agent` puts an agent's instructions, tools, rules, model and limits into the configuration of the
+  conversation (`Ready.run_as`). Nothing else has to know about it.
+- **Fixed on the way:** an agent could start another with more tools than it had itself. `narrow` now
+  leaves out all tools the starter lacks, not only those of servers.
+- `gambit install` shares the replacing of a running program with `gambit update`. It does nothing when
+  the same program is there already. On Windows it does not change PATH; `install.ps1` does.
