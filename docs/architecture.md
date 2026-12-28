@@ -96,8 +96,9 @@ network.
 
 There is one way from the model to a tool, also for scripts, workflows, `useTool` and agents:
 
-`PreToolUse` hooks, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
-allow), then the permission mode, which may ask the user; then the tool; then `PostToolUse` hooks.
+`PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
+allow), then the permission mode, which may ask the user; then the tool; then `PostToolUse` hooks and plugins, which can
+replace the result.
 
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
@@ -148,6 +149,6 @@ Version 0.25 and earlier wrote the same files, so their conversations can be con
 ## Safety
 
 - A package can only do what its `caps` allow, and what the packages it uses are granted.
-- Until a folder is trusted, its hooks and allow rules do not count.
+- Until a folder is trusted, its hooks, plugins and allow rules do not count.
 - Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing.
 - Blood's TLS and cryptography have not been audited, and they carry the keys of providers.

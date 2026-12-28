@@ -34,6 +34,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 | `Agent(worker)` | Starting that kind of agent |
 | `WebFetch(*.python.org)` | Pages of those sites |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
+| `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 
 Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 

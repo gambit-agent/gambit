@@ -64,7 +64,7 @@ The function returns nothing, a text as a note for the model, or a table:
 | `block = "why"` | Stops it. For `Stop`: what is still to be done. What already happened cannot be stopped, so there it is a note |
 | `ask = "why"`, `allow = "why"` | `PreToolUse`: the user has to be asked, or need not be. A rule that denies still counts |
 | `args = { … }` | `PreToolUse`: arguments to change. The others stay |
-| `result = "…"` | `PostToolUse`, `PostToolUseFailure`, `SubagentStop`: what the model reads instead |
+| `result = "…"` | `PostToolUse`, `PostToolUseFailure`, `SubagentStop`: what the model reads instead. Not for agents that answer with fields for a program, such as those of `/review` |
 | `model = "…"`, `effort = "…"` | `PreModel`: the model to ask instead, as `/model` names it, and how hard it thinks |
 | `env = { … }`, `headers = { … }` | `PreConnect`: variables for the program of a server, headers for one on the network |
 | `hide = { "…" }` | `PostConnect`: tools nobody gets to see or call |

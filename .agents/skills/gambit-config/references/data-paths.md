@@ -48,7 +48,7 @@ system.prompt.md                  adds to the built-in instructions
 ## Which folder counts
 
 - **Workspace:** the folder where Gambit runs, or `WORKSPACE_ROOT`. Agents, commands, templates, skills and `system.prompt.md` are looked for there and not further up.
-- **Project:** the nearest folder upwards with `.git`, or the workspace when there is none. Counts for `.gambit/permissions.json`, `.gambit/hooks.json`, trust, rules for one project, and memories of a project.
+- **Project:** the nearest folder upwards with `.git`, or the workspace when there is none. Counts for `.gambit/permissions.json`, `.gambit/hooks.json`, `.gambit/plugins/`, trust, rules for one project, and memories of a project.
 - `AGENTS.md` is read in every folder from the project down to the workspace.
 
 Check which one you need before you write a file from a subfolder.
