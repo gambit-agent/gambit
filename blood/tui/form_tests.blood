@@ -199,7 +199,7 @@ test "stopping a turn closes what it asks, but not what an agent asks" {
 }
 
 test "a folder is trusted only on purpose" {
-    let s = TrustState { theme: 0, root: "~/dev/x", files: [".gambit/hooks.json"] }
+    let s = TrustState { theme: THEMES[0].look(), root: "~/dev/x", files: [".gambit/hooks.json"] }
     let app = tui.TestApp.new<TrustAnswer>(100, 24)
     let _ = app.draw({ mut v => draw_trust(s, mut v) })
     assert app.contains("Do you trust this folder?") && app.contains("~/dev/x") && app.contains("  .gambit/hooks.json") && app.contains("Y  Trust it")
@@ -207,4 +207,45 @@ test "a folder is trusted only on purpose" {
     assert trust_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }) is .Quit && s.answer is .Leave
     assert trust_key(mut s, tui.KeyEvent { code: 'n' }) is .Quit && s.answer is .Restrict
     assert trust_key(mut s, tui.KeyEvent { code: 'y' }) is .Quit && s.answer is .Trust
+}
+
+priv fn dialog_of(questions: str) -> AppState {
+    let s = new_state(Setup { model: "m", mode: .Normal, session: "0fa4a5c1", place: "~/x" })
+    if (try gambit.tools.read_dialog("{\"plugin\":\"deploy\",\"questions\":${questions}}")) is .Ok(dialog) {
+        apply_msg(mut s, .AskDialog { who: "", dialog: dialog.clone() })
+    }
+    s
+}
+
+test "a plugin's question has only its options, and is answered at once" {
+    let s = dialog_of("[{\"question\":\"Where?\",\"options\":[{\"label\":\"staging\",\"description\":\"Test\"},{\"label\":\"production\",\"description\":\"\"}],\"default\":\"production\"}]")
+    let text = view_of(mut s)
+    assert text.contains("Question  plugin deploy") && text.contains("› 2. production") && !text.contains("Other") && text.contains("Enter send") && text.contains("1–2 pick")
+    // Letters are no notes here, and there is no third row.
+    write(mut s, "x")
+    hit_key(mut s, '3')
+    hit_key(mut s, terminal.KEY_DOWN)
+    assert s.form is .Some(form) && form.draft().focus == 1
+    hit_key(mut s, '1')
+    assert s.form.is_none() && given(s) == [gambit.tools.Answer { value: "staging" }]
+}
+
+test "a plugin's question can be a field, or let the user choose any" {
+    let s = dialog_of("[{\"question\":\"Version?\",\"default\":\"1.2\"},{\"question\":\"Parts?\",\"options\":[{\"label\":\"api\"},{\"label\":\"web, app\"}],\"multiple\":true}]")
+    let text = view_of(mut s)
+    assert text.contains("1.2▏") && text.contains("1 of 2 · Type an answer") && !text.contains("Other") && text.contains("Enter next")
+    write(mut s, ".3")
+    hit_key(mut s, terminal.KEY_ENTER)
+    hit_key(mut s, ' ')
+    hit_key(mut s, terminal.KEY_DOWN)
+    hit_key(mut s, ' ')
+    assert view_of(mut s).contains("[✓] web, app")
+    hit_key(mut s, terminal.KEY_ENTER)
+    assert given(s).map({ answer => answer.value.clone() }) == ["1.2.3", "api\nweb, app"]
+    let dialog = gambit.tools.read_dialog("{\"plugin\":\"p\",\"questions\":[{\"question\":\"a\"},{\"question\":\"b\",\"options\":[{\"label\":\"x\"}],\"multiple\":true}]}")?
+    assert dialog.answers_json(given(s)) == "{\"answers\":[\"1.2.3\",[\"api\",\"web, app\"]]}"
+    // Stopping the turn takes the question away, as one of the model.
+    let again = dialog_of("[{\"question\":\"Version?\"}]")
+    hit_key(mut again, terminal.KEY_ESCAPE)
+    assert again.form.is_none() && again.reply is .Some(.Deny)
 }

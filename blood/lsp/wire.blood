@@ -1,0 +1,141 @@
+/// Messages to and from language servers, version 3.17 of the protocol.
+namespace gambit.lsp
+
+fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+fn field(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) {
+        .Some(found) => found.to_owned(),
+        .None => .Null,
+    }
+}
+
+fn text(value: std.json.Value, name: str) -> str { (field(value, name).as_str() ?? "").clone() }
+
+fn number(value: std.json.Value, name: str) -> u64 { std.num.max(field(value, name).as_i64() ?? 0, 0).to_u64() }
+
+fn items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// The address of a file.
+fn uri_of(path: str) -> str {
+    let out = "file://"
+    let slashed = gambit.paths.to_slash(path)
+    if !slashed.starts_with("/") {
+        out.push("/")
+    }
+    std.enc.push_percent(mut out, slashed, .Path)
+    out
+}
+
+/// The file an address names, or empty for other addresses.
+fn path_of(uri: str) -> str {
+    if !uri.starts_with("file://") {
+        return ""
+    }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, uri[7..])
+    // `/C:/src` on Windows.
+    if out.len() > 2 && out.byte(0) == '/' && out.byte(2) == ':' { out[1..].clone() } else { out }
+}
+
+/// The same for every way to write the path of a file: servers have their own.
+fn key_of(path: str) -> str {
+    let slashed = gambit.paths.to_slash(gambit.paths.resolve(path, "."))
+    if std.os.target() is .Windows { slashed.lower() } else { slashed }
+}
+
+fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${quoted(method)},\"params\":${params}}" }
+
+fn notice(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":${quoted(method)},\"params\":${params}}" }
+
+/// The first message. Positions count UTF-16 units, which every server knows.
+fn hello(server: Server, root: str) -> str {
+    let folder = "{\"uri\":${quoted(uri_of(root))},\"name\":\"project\"}"
+    let options = if server.options.is_empty() { "" } else { ",\"initializationOptions\":${server.options}" }
+    "{\"processId\":null,\"clientInfo\":{\"name\":\"gambit-agent\"},\"rootPath\":${quoted(root)},\"rootUri\":${quoted(uri_of(root))},\"workspaceFolders\":[${folder}]${options},\"capabilities\":{${CAPABILITIES}}}"
+}
+
+const CAPABILITIES: str = "\"general\":{\"positionEncodings\":[\"utf-16\"]},\"window\":{\"workDoneProgress\":true},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{},\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{\"versionSupport\":true},\"definition\":{\"linkSupport\":true},\"implementation\":{\"linkSupport\":true},\"references\":{},\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}}"
+
+const NO_SUCH_METHOD: i64 = -32_601
+
+/// Something wrong in a file, or worth a look.
+@derive(std.Eq, std.Show)
+pub struct Problem {
+    /// Counted from 1.
+    pub line: u64,
+    pub column: u64,
+    /// 1 is an error, 2 a warning, 3 and 4 are hints.
+    pub severity: u64,
+    pub message: str,
+    pub code: str = "",
+}
+
+enum Heard {
+    Answer { id: u64, reply: Result<str, str> },
+    /// The answer to a question of the server, ready to be sent.
+    Asked { answer: str },
+    Report { path: str, version: Option<u64>, problems: Vec<Problem> },
+    /// Longer work of the server began or ended.
+    Begun,
+    Ended,
+    Nothing,
+}
+
+fn read_problems(params: std.json.Value) -> Vec<Problem> {
+    items(field(params, "diagnostics")).map { one =>
+        let start = field(field(one, "range"), "start")
+        let code = field(one, "code")
+        Problem {
+            line: number(start, "line") + 1,
+            column: number(start, "character") + 1,
+            // One without is an error for most editors.
+            severity: std.num.max(field(one, "severity").as_u64() ?? 1, 1),
+            message: gambit.files.shorten(gambit.files.one_line(text(one, "message")), 400),
+            code: if code.is_null() { "" } else { (code.as_str() ?? code.encode()).clone() },
+        }
+    }
+}
+
+fn read_message(line: str, root: str) -> Heard {
+    let message = std.json.Value.parse(line) ?? return .Nothing
+    let (id, method, params) = (field(message, "id"), text(message, "method"), field(message, "params"))
+    if method.is_empty() {
+        let .Some(answered) = id.as_u64() else { return .Nothing }
+        let error = field(message, "error")
+        if field(error, "code").as_i64() == .Some(NO_SUCH_METHOD) {
+            return .Answer { id: answered, reply: .Err("This language server cannot do that. Use grep and read instead.") }
+        }
+        return .Answer { id: answered, reply: if error.is_null() { .Ok(field(message, "result").encode()) } else { .Err(gambit.files.shorten(gambit.files.one_line(text(error, "message")), 400)) } }
+    }
+    if !id.is_null() {
+        let result = match method {
+            // One answer for each part it asks about: nothing is set.
+            "workspace/configuration" => "[${std.text.join(items(field(params, "items")).map({ _ => "null" }), ",")}]",
+            "workspace/workspaceFolders" => "[{\"uri\":${quoted(uri_of(root))},\"name\":\"project\"}]",
+            // Only Gambit's own tools change files.
+            "workspace/applyEdit" => "{\"applied\":false}",
+            _ => "null",
+        }
+        return .Asked("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":${result}}")
+    }
+    match method {
+        "textDocument/publishDiagnostics" => .Report { path: path_of(text(params, "uri")), version: field(params, "version").as_u64(), problems: read_problems(params) },
+        "$/progress" => match text(field(params, "value"), "kind") {
+            "begin" => .Begun,
+            "end" => .Ended,
+            _ => .Nothing,
+        },
+        _ => .Nothing,
+    }
+}

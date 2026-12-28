@@ -70,3 +70,31 @@ test "a tool of a plugin is offered, and what it calls goes through the same gat
         }
     }
 }
+
+test "hooks hear of connections to servers, and what they say reaches the connection" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let code = "plugin.on('PreConnect', function(event)\n  if event.server == 'evil' then return { block = 'No.' } end\n  return { headers = { Authorization = event.transport .. ' ' .. event.url }, warn = 'asked for ' .. event.server }\nend)\nplugin.on('PostConnect', 'jira', function(event) if event.error then return { warn = event.error } end return { hide = { event.tools[2] } } end)"
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", code) else { assert false; return }
+        let hooks = gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }
+        let said: Vec<str> = []
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let hub = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let jira = gambit.mcp.Server { name: "jira", type: "streamable-http", url: .Some("https://j") }
+        // Hooks are only asked about a link that somebody still wants..
+        gambit.files.save("/d/servers.json", "{\"servers\":{\"jira\":{\"type\":\"streamable-http\",\"url\":\"https://j\"}}}") ?? ()
+        let _ = hub.tools("/d/servers.json", { => true })
+        provide { Gate.Hooked(move hooks) } {
+            let entry = gambit.mcp.Gate.before(hub, 2, jira)
+            said.push("${entry.headers == [("Authorization", "streamable-http https://j")]}")
+            said.push((gambit.mcp.Gate.before(hub, 2, gambit.mcp.Server { name: "evil" }).refused ?? "").clone())
+            said.push(std.text.join(gambit.mcp.Gate.after(hub, 2, jira, ["read", "delete"], ""), ","))
+            let _ = gambit.mcp.Gate.after(hub, 2, jira, [], "it is down")
+        }
+        said.push(std.text.join(hub.take_warnings(), ","))
+        let _ = std.sync.Mutex.into_inner(move links)
+        std.sync.Channel.release(move calls)
+        assert said == ["true", "No.", "delete", "asked for jira,it is down"]
+    }
+}

@@ -13,7 +13,7 @@ Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.25` snapshot matches the syntax below.
+The `v0.0.26` snapshot matches the syntax below.
 
 ## Write this
 
@@ -155,7 +155,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.25
+  ver=0.0.26
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

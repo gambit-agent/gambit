@@ -386,8 +386,49 @@ test "plugins say what a summary has to keep, hold it back and add to it" {
         }
         let held = compact_now(cfg, .None, long.clone(), "no")
         assert !held.done && held.held_back == .Some("Not now.") && held.messages.len() == 30 && notes.load(.Relaxed) == 0
+        let again = long.clone()
         let done = compact_now(cfg, .None, long, "tests")
         assert done.done && done.messages[done.messages.len() - 1].content == .Some("<hook_context>\nTicket 12, manual\n</hook_context>")
         assert notes.load(.Relaxed) == 1
+        // Who refuses the request does not get a poorer summary instead.
+        let .Ok(miser) = gambit.plugins.read("q", "q.lua", "plugin.on('PreModel', function(event) if event.purpose == 'summary' then return { block = 'Too dear.' } end end)") else { assert false; return }
+        let refused = compact_now(AgentConfig { hooks: gambit.hooks.Hooks { plugins: [miser], data_dir: "/d" }, ..cfg }, .None, again, "")
+        assert !refused.done && refused.messages.len() == 30 && (refused.held_back ?? "").contains("Too dear.")
     }
+}
+
+/// Writes a file, then says what it was told last.
+layer Model.Writer: Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if request.messages.len() == 1 { [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "write", arguments: "{\"path\":\"src/a.ts\",\"content\":\"x\"}" } }] } else { [] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("told: ${last.content ?? ""}"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Finds an error after each change, and another whenever the work is about to end.
+layer Outside.Strict(seen: view std.sync.Mutex<Vec<str>>): Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { [] }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { .None }
+    fn changed(path: str) { seen.with { mut all => all.push(gambit.paths.to_slash(path)) } }
+    fn errors(is_last: bool) -> Option<str> {
+        let count = seen.with { mut all => all.len() }
+        if is_last { .Some("- late") } else if count == 1 { .Some("- src/a.ts:1:1 bad") } else { .None }
+    }
+}
+
+test "errors in changed files are told, and send a finished answer back twice at most" {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Writer, Frontend.Thrifty, Outside.Strict(seen) } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let outcome = run_prompt(AgentConfig { max_steps: 9, ..config("m") }, .None, [], "go")
+        assert outcome.error.is_none() && outcome.steps == 4
+        assert (outcome.messages[3].content ?? "").starts_with("[Gambit: errors that the language server reports") && (outcome.messages[3].content ?? "").ends_with("\n- src/a.ts:1:1 bad")
+        assert (outcome.messages[5].content ?? "").ends_with("\n- late")
+    }
+    assert std.sync.Mutex.into_inner(move seen) == ["/w/src/a.ts"]
 }

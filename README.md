@@ -4,7 +4,7 @@
 
 <img width="1760" alt="Gambit in a terminal: the start screen, a question and its answer, the model list and /context" src="docs/images/demo.webp" />
 
-[![Blood](https://img.shields.io/badge/Blood-0.0.25-8a0303?labelColor=14151a)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.26-8a0303?labelColor=14151a)](https://github.com/anomalyco/blood)
 [![License](https://img.shields.io/github/license/gambit-agent/gambit?labelColor=14151a)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/gambit-agent/gambit?labelColor=14151a)](https://github.com/gambit-agent/gambit/releases/latest)
 ![Linux, macOS and Windows](https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS%20%7C%20Windows-14151a?labelColor=14151a)
@@ -84,6 +84,7 @@ Rules allow, ask about or forbid single commands, files, sites and tools in ever
 | [Hooks](docs/hooks.md) | Your own commands before and after what Gambit does |
 | [Plugins](docs/plugins.md) | Tools, commands and reactions of your own, in Lua |
 | [MCP](docs/mcp.md) | Connecting servers with more tools |
+| [Language servers](docs/lsp.md) | Errors after a change, and finding code by meaning |
 | [Scripts and CI](docs/headless.md) | `gambit -p` and its options |
 | [Reviewing pull requests](docs/pull-request-reviews.md) | The GitHub Actions workflow |
 | [Editors](docs/acp.md) | `gambit acp` for Zed and others |
@@ -99,7 +100,7 @@ You can also ask Gambit. It knows its own manual: "how do I stop you from pushin
 
 ## Development
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26.
 
 ```bash
 blood run gambit.app.main          # run from source

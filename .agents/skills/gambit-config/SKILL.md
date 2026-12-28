@@ -31,6 +31,7 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 | Hooks | `~/.gambit/hooks.json`, `.gambit/hooks.json` | After a restart | `/hooks` shows them |
 | Plugins | `~/.gambit/plugins/*.lua`, `.gambit/plugins/*.lua` | After a restart | `/plugins` shows them |
 | MCP servers | `~/.gambit/mcp-servers.json` | With the next message | The tools `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server` |
+| Language servers | `~/.gambit/lsp-servers.json`: `{"servers": {"php": {"command": "intelephense", "args": ["--stdio"], "extensions": [".php"], "rootFiles": ["composer.json"]}, "rust": {"enabled": false}}}` | After a restart | `/lsp` shows them |
 | Own agents | `.gambit/agents/`, `~/.gambit/agents/` | With the next use | `/agents` shows them |
 | Slash commands, templates | `.gambit/commands/`, `.gambit/prompts/`, and the same in `~/.gambit/` | With the next use | |
 | Skills | `.agents/skills/`, `.gambit/skills/`, `~/.gambit/skills/` | With the next use | |

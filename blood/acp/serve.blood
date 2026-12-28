@@ -103,9 +103,9 @@ fn forget(mut room: Room) needs { std.sys.Fs } fails { gambit.session.SessionErr
 }
 
 /// Tells the hooks that the conversation ends here, if anything was said in it.
-fn leave(mut room: Room, reason: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn leave(mut room: Room, mode: gambit.permissions.Mode, reason: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     if std.mem.replace(mut room.begun, false) {
-        for text in gambit.launch.end_session(room.ready, room.session, .Normal, reason) {
+        for text in gambit.launch.end_session(room.ready, room.session, mode, reason) {
             std.sys.Stdio.eprintln("Warning: ${text}")
         }
     }
@@ -152,7 +152,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 return Ended {}
             }
             "/clear" | "/reset" => {
-                leave(mut room, "clear")
+                leave(mut room, setup.mode, "clear")
                 forget(mut room)?
                 room.source = "clear"
                 desk.say(id, "Forgot the conversation so far.")
@@ -164,7 +164,8 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
             desk.say(id, elsewhere(word))
             return Ended {}
         }
-        match gambit.launch.read_typed(ready, mut room.session, input.text, setup.mode, .Some(board.mcp.to_owned()))? {
+        let typed = provide { Asker.InEditor(desk, id.clone()) } { gambit.launch.read_typed(ready, mut room.session, input.text, setup.mode, .Some(board.outer.mcp.to_owned()), .Some(board.outer.lsp.to_owned()))? }
+        match typed {
             .Answered { text, .. } => {
                 desk.say(id, text)
                 return Ended {}
@@ -192,7 +193,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     }
 
     let moment = gambit.launch.Moment { mode: setup.mode, running: board.running_lines(id), cut_off: board.take_cut_off(id), told: board.take_told(id), source: room.source.clone() }
-    let begun = gambit.launch.begin_turn(ready, room.session, start, moment, { => desk.is_stopping(id) })?
+    let begun = provide { Asker.InEditor(desk, id.clone()) } { gambit.launch.begin_turn(ready, room.session, start, moment, { => desk.is_stopping(id) })? }
     room.begun = true
     room.source = ""
     for text in begun.warnings {
@@ -202,7 +203,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), opening: start.opening.clone() }
     ready.agent.begin_changes()
     board.note_mode(setup.mode)
-    let reach = gambit.agent.reach_of(ready.agent, board.mcp)
+    let reach = gambit.agent.reach_of(ready.agent, board)
     let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Editor(desk, ready, room.session) } {
         gambit.agent.run_turn(ready.agent, board, std.mem.take(mut room.messages), begun.prompt, start.review)
     }
@@ -230,8 +231,10 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
     http.HostLookup,
 } {
     let room = opened
+    let mode: gambit.permissions.Mode = .Normal
     room.source = if room.messages.is_empty() { "startup" } else { "resume" }
     while desk.next(place) is .Some(asked) {
+        mode = (desk.setup(room.session.id) ?? Setup {}).mode
         let ended = run_prompt(desk, board, mut room, asked.input) catch {
             gambit.session.SessionError { message } | gambit.memory.MemoryError { message } | gambit.tools.ToolError { message } | gambit.launch.HeldBack { message } => Ended { error: message.clone() }
         }
@@ -243,7 +246,7 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
             desk.refuse(asked.request, jsonrpc.RpcError.internal_error(ended.error.clone()))
         }
     }
-    leave(mut room, "other")
+    leave(mut room, mode, "other")
 }
 
 /// Runs the conversation at `place` with its agents and MCP servers.
@@ -278,12 +281,18 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let calls = std.sync.Channel.new<u64>(0)
     let linked = gambit.bell.Bell.new()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let lsp_state = std.sync.Mutex.new(ready.language_servers(variables))
+    let lsp_calls = std.sync.Channel.new<u64>(0)
+    let lsp_changed = gambit.bell.Bell.new()
+    let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
+    let outer = gambit.agent.Outer { mcp, lsp }
     scope {
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
-        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, mcp) }
-        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }) }
+        let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
+        let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
+        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) }
         let scout = fork { introduce(desk, ready, session.id) }
-        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, mcp }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
         work(desk, place, board, move room)
         board.close()
@@ -293,10 +302,13 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         std.tasks.Task.cancel(move scout)
         std.tasks.Task.join_ok(move dispatcher)
         std.sync.Channel.close(asks)
-        board.mcp.close()
+        board.outer.mcp.close()
         std.sync.Channel.close(calls)
+        board.outer.lsp.close()
+        std.sync.Channel.close(lsp_calls)
         std.tasks.Task.join_ok(move clerk)
         std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move linguist)
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move trees)
@@ -305,7 +317,9 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
     let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move lsp_state)
     std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move lsp_calls)
 }
 
 fn invalid(message: str) -> jsonrpc.RpcError { jsonrpc.RpcError.invalid_params(message.clone()) }

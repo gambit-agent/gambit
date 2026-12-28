@@ -1,0 +1,139 @@
+namespace gambit.lsp
+
+/// A server in Bash, also in the old one of macOS, which has no `read -N`. A file with BAD in it has an error, and every definition is in its first line.
+const SAMPLE: str = r##"
+export LC_ALL=C
+say() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+while :; do
+  size=0
+  while IFS= read -r head; do
+    head=${head%$'\r'}
+    [ -n "$head" ] || break
+    case $head in Content-Length:*) size=$((${head#*:})) ;; esac
+  done
+  [ "$size" -gt 0 ] || exit 0
+  IFS= read -r -d '' -n "$size" body || exit 0
+  id=${body#*\"id\":} id=${id%%,*}
+  uri=${body#*\"uri\":\"} uri=${uri%%\"*}
+  version=${body#*\"version\":} version=${version%%[,\}]*}
+  case $body in
+    *'"method":"initialize"'*) say '{"jsonrpc":"2.0","id":0,"result":{"capabilities":{}}}'; say '{"jsonrpc":"2.0","id":"cfg","method":"workspace/configuration","params":{"items":[{},{}]}}' ;;
+    *'"id":"cfg","result":[null,null]'*) configured=1 ;;
+    *textDocument/didOpen*|*textDocument/didChange*)
+      found=''
+      case $body in *BAD*) found='{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":7}},"severity":1,"code":"E1","message":"BAD is\n not allowed"},{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":2,"message":"a warning"}' ;; esac
+      say '{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"'"$uri"'","version":'"$version"',"diagnostics":['"$found"']}}' ;;
+    *textDocument/definition*) say '{"jsonrpc":"2.0","id":'"$id"',"result":[{"uri":"'"$uri"'","range":{"start":{"line":0,"character":3},"end":{"line":0,"character":6}}}]}' ;;
+    *textDocument/hover*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"contents":{"kind":"markdown","value":"configured='"$configured"'"}}}' ;;
+    *textDocument/references*) say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32600,"message":"no uses"}}' ;;
+    *'"method":"exit"'*) exit 0 ;;
+  esac
+done
+"##
+
+/// Sets up the sample server, and answers with the file that says so.
+priv fn sample_in(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let file = gambit.paths.join(root, "lsp-servers.json")
+    let script = gambit.paths.join(root, "server.sh")
+    std.sys.write_text(script, SAMPLE) ?? ()
+    std.sys.write_text(file, "{\"servers\":{\"blood\":{\"enabled\":false},\"sample\":{\"command\":${quoted(gambit.paths.bash_program())},\"args\":[${quoted(script)}],\"extensions\":[\"x\"],\"rootFiles\":[\"server.sh\"]}}}") ?? ()
+    file
+}
+
+priv fn ask(hub: Hub, operation: Operation, symbol: str) -> str needs { std.sys.Fs } {
+    match hub.answer(LspArgs { operation, path: "a.x", symbol: .Some(symbol.clone()) }, { shown, _ => shown != "secret.x" }, { => false }) {
+        .Ok(text) => text.clone(),
+        .Err(why) => "! ${why}",
+    }
+}
+
+test "errors in changed files are told once, and questions are answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let path = gambit.paths.join(root, "a.x")
+        std.sys.write_text(path, "one é two\nand BAD")?
+        let said: Vec<str> = []
+        let state = std.sync.Mutex.new(HubState.new(root, true, sample_in(root), std.sys.Env.vars()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        scope {
+            let keeper = fork { keep_servers(state, queue, changed) }
+            let hub = Hub { state, queue, changed }
+            said.push("${hub.is_useful(root)} ${hub.is_useful(gambit.paths.join(root, "other"))}")
+            hub.note_change("", path)
+            // The last look also waits for a server that has only begun, but not for a busy machine.
+            let first: Option<str> = .None
+            for _ in 0..10 {
+                if first.is_none() {
+                    first = hub.new_errors("", true, { => false })
+                }
+            }
+            said.push(first ?? "none")
+            said.push(hub.new_errors("", false, { => false }) ?? "none")
+            said.push(hub.new_errors("agent", false, { => false }) ?? "none")
+            // The same error a line further down is no news.
+            std.sys.write_text(path, "one é two\n\nand BAD") ?? ()
+            hub.note_change("", path)
+            said.push(hub.new_errors("", false, { => false }) ?? "none")
+            std.sys.write_text(path, "one é two") ?? ()
+            hub.note_change("", path)
+            said.push(hub.new_errors("", false, { => false }) ?? "none")
+            said.push(ask(hub, .definition, "two"))
+            said.push(ask(hub, .hover, "two"))
+            said.push(ask(hub, .references, "two"))
+            said.push(ask(hub, .hover, "three"))
+            said.push(ask(hub, .problems, ""))
+            said.push(hub.describe())
+            hub.note_change("", gambit.paths.join(root, "notes.txt"))
+            hub.close()
+            std.sync.Channel.close(queue)
+            hub.await_end(3_000)
+            said.push("${hub.state.with({ mut state => state.programs })}")
+            std.tasks.Task.join_ok(move keeper)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert said.remove(0)? == "true false" && said.pop()? == "0"
+        assert said[0] == "- a.x:2:5 BAD is not allowed (E1)" && said[1] == "none" && said[2] == "none"
+        assert said[3] == "none" && said[4] == "none"
+        assert said[5] == "a.x:1: one é two" && said[6] == "configured=1" && said[7] == "! no uses" && said[8] == "! \"three\" is not in this file." && said[9] == "None found."
+        assert said[10].contains("- sample (") && said[10].contains("): running, 1 files open")
+    }
+}
+
+test "servers of the file change those that are known" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/d/lsp.json", "{\"servers\":{\"rust\":{\"enabled\":false},\"python\":{\"command\":\"basedpyright-langserver\",\"args\":[\"--stdio\"]},\"php\":{\"command\":\"intelephense\",\"extensions\":[\"PHP\"],\"initializationOptions\":{\"a\":1}},\"odd\":{\"args\":[]}}}")?
+        let problems: Vec<str> = []
+        let servers = read_servers("/d/lsp.json", mut problems)
+        let named = servers.filter { server => server.name == "php" || server.name == "python" || server.name == "rust" }
+        assert !named[0].is_on && named[1].command == "basedpyright-langserver" && named[1].extensions.contains(".pyi")
+        assert named[2].extensions == [".php"] && hello(named[2], "/w").contains("\"initializationOptions\":{\"a\":1}")
+        assert problems.len() == 1 && problems[0].contains("odd needs")
+        assert read_servers("/none", mut problems).len() == 6
+        gambit.files.save("/w/app/package.json", "{}")?
+        assert is_marked(known_servers()[0], "/w") && !is_marked(known_servers()[1], "/w")
+    }
+}
+
+test "files have addresses, and places count as servers do" {
+    assert uri_of("/a b/é.ts") == "file:///a%20b/%C3%A9.ts" && path_of("file:///a%20b/%C3%A9.ts") == "/a b/é.ts"
+    assert path_of("file:///c%3A/src/a.ts") == "c:/src/a.ts" && path_of("untitled:1").is_empty()
+    assert place_of("let x = 1\nlet é = max(x1, x)", "x", .None) == .Ok((0, 4))
+    assert place_of("let x = 1\nlet é = max(x1, x)", "x", .Some(2)) == .Ok((1, 16))
+    assert place_of("a\nb\nc", "a", .Some(3)) == .Ok((0, 0)) && place_of("a", "z", .Some(1)).is_err()
+    assert language_of("src/App.TSX") == "typescriptreact" && language_of("a.go") == "go" && ending_of("a.b/Makefile").is_empty()
+}
+
+test "results are read in all the forms servers send them" {
+    let link = std.json.Value.parse("[{\"targetUri\":\"file:///w/a.ts\",\"targetRange\":{\"start\":{\"line\":1}},\"targetSelectionRange\":{\"start\":{\"line\":4}}}]")?
+    let one = std.json.Value.parse("{\"uri\":\"file:///w/b.ts\",\"range\":{\"start\":{\"line\":0}}}")?
+    assert read_places(link) == [("/w/a.ts", 5)] && read_places(one) == [("/w/b.ts", 1)] && read_places(std.json.Value.Null).is_empty()
+    assert hover_text(std.json.Value.parse("[\"x\",{\"language\":\"ts\",\"value\":\"let a\"}]")?) == "x\n\n```ts\nlet a\n```"
+    let lines: Vec<str> = []
+    add_symbols(std.json.Value.parse("[{\"name\":\"A\",\"kind\":5,\"range\":{\"start\":{\"line\":0},\"end\":{\"line\":9}},\"children\":[{\"name\":\"run\",\"kind\":6,\"range\":{\"start\":{\"line\":1},\"end\":{\"line\":2}},\"children\":[{\"name\":\"i\",\"kind\":13}]}]}]")?, 0, mut lines)
+    assert lines == ["1-10 class A", "  2-3 method run"]
+    assert read_message("{\"id\":7,\"method\":\"workspace/applyEdit\"}", "/w") is .Asked(answer) && answer.contains("\"applied\":false")
+}

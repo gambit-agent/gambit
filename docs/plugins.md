@@ -1,6 +1,6 @@
 # Plugins
 
-A plugin is one Lua file. It can react to what Gambit does, give the model a new tool, and add slash commands.
+A plugin is one Lua file. It can react to what Gambit does, give the model a new tool, add slash commands, ask you something in a dialog, and bring themes.
 
 Put it in `~/.gambit/plugins/` for every project, or in `.gambit/plugins/` for one. A project's plugins only run in a [trusted folder](permissions.md#trusted-folders). `/plugins` lists them and says what is wrong with others. Changes apply after a restart.
 
@@ -64,7 +64,7 @@ The function returns nothing, a text as a note for the model, or a table:
 | `block = "why"` | Stops it. For `Stop`: what is still to be done. What already happened cannot be stopped, so there it is a note |
 | `ask = "why"`, `allow = "why"` | `PreToolUse`: the user has to be asked, or need not be. A rule that denies still counts |
 | `args = { … }` | `PreToolUse`: arguments to change. The others stay |
-| `result = "…"` | `PostToolUse`, `PostToolUseFailure`, `SubagentStop`: what the model reads instead |
+| `result = "…"` | `PostToolUse`, `PostToolUseFailure`, `SubagentStop`: what the model reads instead. Not for agents that answer with fields for a program, such as those of `/review` |
 | `model = "…"`, `effort = "…"` | `PreModel`: the model to ask instead, as `/model` names it, and how hard it thinks |
 | `env = { … }`, `headers = { … }` | `PreConnect`: variables for the program of a server, headers for one on the network |
 | `hide = { "…" }` | `PostConnect`: tools nobody gets to see or call |
@@ -103,7 +103,68 @@ If the function fails or returns something else, Gambit warns you and goes on. S
 
 ## Commands
 
-`plugin.command { name, description, run }` adds `/name`. The function gets what was typed after it and returns the message for the model. A command file of the same name comes first. The model cannot start these commands itself.
+`plugin.command { name, description, run }` adds `/name`. The function gets what was typed after it and returns one of these:
+
+- A text: the message for the model.
+- `{ show = "…" }`: something for you alone, as Markdown. The model does not hear of it.
+- Nothing: the command is done.
+
+A command file of the same name comes first. The model cannot start these commands itself.
+
+## Dialogs
+
+`ask` puts a question on the screen and waits for the answer. It works in events, tools and commands:
+
+```lua
+plugin.command {
+  name = "deploy",
+  description = "Deploy to a server",
+  run = function()
+    local place, version = ask(
+      { question = "Where to?", options = { "staging", { label = "production", description = "What customers use" } } },
+      { question = "Which version?", default = "1.4.0" })
+    if not place then return end
+    if place == "production" and not confirm("Really deploy " .. version .. "?") then return end
+    return { show = run("./deploy.sh " .. place .. " '" .. version:gsub("'", "") .. "' 2>&1") }
+  end,
+}
+```
+
+![A dialog of a plugin, in a theme of a plugin](images/plugin-dialog.png)
+
+A question is a text, or a table. Up to four can be asked at once, and each gives one result.
+
+| Field | |
+|---|---|
+| `question` | What you want to know |
+| `options` | A list of texts, or of tables with `label`, `description` and `preview`. Without it there is a field for text |
+| `multiple = true` | Any of the options may be chosen. The result is a list |
+| `other = true` | A field for something else beside the options |
+| `default` | The option to start on, or what is in the field at first |
+| `header` | A word or two above the question |
+
+- `confirm("Sure?")` asks for yes or no, and starts on no.
+- The result is `nil` when the user presses Esc or nobody is there, as with `gambit -p`. So a guard should stop what it was not allowed: `if not confirm(…) then return { block = "…" } end`.
+- Editors only show questions with options of which one is chosen. For others the result is `nil`.
+- `Notification`, `PostModel`, `StopFailure`, `SubagentStopFailure`, `SessionEnd`, `PreConnect` and `PostConnect` cannot ask.
+- What is typed is visible. Do not ask for passwords.
+
+## Themes
+
+```lua
+plugin.theme {
+  name = "Deep Sea",
+  base = "nord",
+  colors = { background = "#04141c", accent = "#19d3c5", code_keyword = "#19d3c5" },
+}
+```
+
+`/themes` lists it with the others. `base` is one of Gambit's themes, `gambit-dark` without it, and `colors` are those that differ. There are:
+
+- **Areas:** `background`, `panel`, `header`, `border`, `input_border`, `divider`, `user_ground`, `selected_ground`, `error_ground`, `success_ground`
+- **Text:** `body`, `strong`, `heading`, `user`, `reasoning`, `muted`, `status`, `description`, `selected`, `line_number`, `link`, `link_address`, `bullet`, `quote_border`
+- **Signals:** `accent`, `logo`, `tool`, `info`, `success`, `warning`, `error`, `added`, `removed`
+- **Code:** `inline`, `inline_ground`, `block`, `block_ground`, `block_border`, `block_accent`, `code_keyword`, `code_literal`, `code_name`, `code_type`, `code_mark`, `code_comment`
 
 ## Keeping things
 
@@ -132,9 +193,10 @@ end)
 |---|---|---|
 | `run("command")` returns output, exit code and errors | Yes. Runs with `bash` in the project's folder, without asking, like a hook | No |
 | `call`, `call_all` | No | Yes |
+| `ask`, `confirm` | Yes | Yes |
 | `store.get`, `store.set`, `store.update` | Yes | Yes |
 | `lines(text)`, `from_json(text)`, `to_json(value)` | Yes | Yes |
 
-It is Lua 5.1 with `string`, `table` and `math`, without files, network, clock or `require`. The file runs afresh for every call. When a function calls `run`, Gambit may start the function over to go on with the answer. Each command still runs once, and each change of the store is made once.
+It is Lua 5.1 with `string`, `table` and `math`, without files, network, clock or `require`. The file runs afresh for every call. When a function calls `run` or `ask`, Gambit may start the function over to go on with the answer. Each command still runs once, each question is asked once, and each change of the store is made once.
 
 A plugin has your permissions: what it does with `run` is not checked. Read one before you install it.

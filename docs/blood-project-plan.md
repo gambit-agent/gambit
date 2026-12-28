@@ -2,7 +2,7 @@
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
 repository is well-organized [Blood](https://github.com/anomalyco/blood). Branch `blood/rewrite`,
-Blood 0.0.25. The TypeScript version was removed on 2026-12-28. Its last state is commit
+Blood 0.0.26. The TypeScript version was removed on 2026-12-28. Its last state is commit
 `1fbb91b`, and `main` until this branch is merged. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
 ## Rules

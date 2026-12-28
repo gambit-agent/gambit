@@ -1,0 +1,82 @@
+/// Questions of plugins. They look like those of the model, but may have only a field for text, no
+/// field at all, or many options, and there is no last look at the answers.
+namespace gambit.tools
+
+/// How a front end is asked, in place of the name of a tool.
+pub const PLUGIN_QUESTION: str = "pluginQuestion"
+const MAX_OPTIONS: u64 = 50
+
+@derive(std.Json)
+struct WantedQuestion {
+    question: str,
+    header: str = "",
+    options: Vec<Choice> = [],
+    /// Several options may be chosen.
+    multiple: bool = false,
+    /// There is a field for something else beside the options.
+    other: bool = false,
+    default: str = "",
+}
+
+@derive(std.Json)
+struct WantedDialog {
+    plugin: str,
+    questions: Vec<WantedQuestion>,
+}
+
+/// What a question of a plugin has besides.
+@derive(std.Eq, std.Show)
+pub struct Field {
+    /// Whether the user can write something of their own, and what is there at first.
+    pub is_open: bool = true,
+    pub text: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct Dialog {
+    pub plugin: str,
+    pub questions: Vec<Question>,
+    pub fields: Vec<Field>,
+}
+
+/// Reads what a plugin asks, checked.
+pub fn read_dialog(arguments: str) -> Dialog fails { ToolError } {
+    let wanted = parse_args<WantedDialog>(arguments)?
+    if wanted.questions.is_empty() || wanted.questions.len() > 4 {
+        fail ToolError { message: "ask takes 1 to 4 questions" }
+    }
+    let out = Dialog { plugin: wanted.plugin.clone(), questions: [], fields: [] }
+    for one in wanted.questions {
+        if one.question.trim().is_empty() {
+            fail ToolError { message: "a question must not be empty" }
+        }
+        if one.options.len() > MAX_OPTIONS {
+            fail ToolError { message: "a question can have ${MAX_OPTIONS} options at most" }
+        }
+        for i in 0..one.options.len() {
+            let label = one.options[i].label
+            if label.trim().is_empty() || label.contains("\n") {
+                fail ToolError { message: "an option needs a label of one line" }
+            }
+            for k in 0..i {
+                if one.options[k].label == label {
+                    fail ToolError { message: "there are two options \"${label}\"" }
+                }
+            }
+        }
+        let header = if one.header.trim().is_empty() { "Question" } else { one.header.trim().clone() }
+        out.questions.push(Question { question: one.question.trim().clone(), header: header[0..header.floor_char_boundary(std.num.min(24, header.len()))].clone(), options: one.options.clone(), multiSelect: .Some(one.multiple && !one.options.is_empty()) })
+        out.fields.push(Field { is_open: one.other || one.options.is_empty(), text: one.default.clone() })
+    }
+    out
+}
+
+/// The answers as the plugin gets them: a text for each question, or a list where several options
+/// may be chosen.
+pub fn Dialog.answers_json(dialog: Dialog, answers: Vec<Answer>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..std.num.min(dialog.questions.len(), answers.len()) {
+        parts.push(if dialog.questions[i].multiSelect ?? false { std.json.encode(answers[i].value.split("\n").filter({ line => !line.is_empty() }).map { line => line.clone() }) } else { std.json.encode(answers[i].value) })
+    }
+    "{\"answers\":[${std.text.join(parts, ",")}]}"
+}

@@ -6,12 +6,19 @@ pub service Outside {
     fn tools() -> Vec<gambit.providers.ToolDef> from {};
     /// Runs a call of one of them. `.None` when it is not theirs.
     fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> from {};
+    /// Tells of a file that was changed.
+    fn changed(path: str);
+    /// Errors in files that were changed, unless they were told before. `is_last` waits longer for
+    /// them, because the work ends here.
+    fn errors(is_last: bool) -> Option<str> from {};
 }
 
 /// Without any, for tests.
 pub layer Outside.Nothing: Outside {
     fn tools() -> Vec<gambit.providers.ToolDef> { [] }
     fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { .None }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
 }
 
 fn web_result(result: Result<gambit.web.Answer, gambit.web.WebError>) -> gambit.tools.ToolResult {
@@ -40,9 +47,13 @@ pub struct Reach {
     pub servers: str,
     /// Servers are managed by the conversation itself, not by its agents.
     pub manages: bool,
+    pub lsp: gambit.lsp.Hub,
+    /// Where the work goes on, and which agent does it.
+    pub root: str,
+    pub me: str,
 }
 
-pub fn reach_of(cfg: AgentConfig, hub: gambit.mcp.Hub) -> Reach { Reach { hub, keys: cfg.keys.clone(), servers: cfg.mcp_file.clone(), manages: cfg.me.is_empty() } }
+pub fn reach_of(cfg: AgentConfig, board: Board) -> Reach { Reach { hub: board.outer.mcp.to_owned(), lsp: board.outer.lsp.to_owned(), root: cfg.workspace.root.clone(), me: cfg.me.clone(), keys: cfg.keys.clone(), servers: cfg.mcp_file.clone(), manages: cfg.me.is_empty() } }
 
 fn mcp_result(result: Result<str, gambit.mcp.McpError>) -> gambit.tools.ToolResult {
     match result {
@@ -68,17 +79,27 @@ pub layer Outside.Live(reach: view Reach): Outside needs {
         for text in reach.hub.take_warnings() {
             Frontend.show(Event.Warning { text: text.clone() })
         }
+        if reach.lsp.is_useful(reach.root) {
+            out.push(def<gambit.lsp.LspArgs>(gambit.lsp.TOOL, gambit.lsp.DESCRIPTION))
+        }
         if reach.manages {
             out.append_move(gambit.mcp.management_defs())
         }
         out
     }
 
-    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { reach_out(reach, call, { => Frontend.stopped() }) }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { 
+        let guard = Frontend.read_guard()
+        reach_out(reach, call, { => Frontend.stopped() }, { shown, real => guard.allows(shown, real) })
+    }
+
+    fn changed(path: str) { reach.lsp.note_change(reach.me, path) }
+
+    fn errors(is_last: bool) -> Option<str> { reach.lsp.new_errors(reach.me, is_last, { => Frontend.stopped() }) }
 }
 
 /// Runs a call of a tool outside of Gambit. `.None` when it is none.
-fn reach_out(reach: Reach, call: gambit.providers.ToolCall, stopped: || -> bool) -> Option<gambit.tools.ToolResult> needs {
+fn reach_out(reach: Reach, call: gambit.providers.ToolCall, stopped: || -> bool, visible: |str, str| -> bool) -> Option<gambit.tools.ToolResult> needs {
     std.sys.Fs,
     http.Tls,
     std.sys.Net,
@@ -98,6 +119,16 @@ fn reach_out(reach: Reach, call: gambit.providers.ToolCall, stopped: || -> bool)
         "webSearch" => {
             let args = gambit.tools.parse_args<gambit.web.SearchArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
             .Some(web_result(try gambit.web.search(reach.keys, args)))
+        }
+        name if name == gambit.lsp.TOOL => {
+            let args = gambit.tools.parse_args<gambit.lsp.LspArgs>(call.function.arguments) catch { error => return .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }) }
+            if !gambit.paths.same(reach.root, reach.lsp.root()) {
+                return .Some(gambit.tools.ToolResult { text: "There is no language server for this worktree. Use grep and read instead.", ok: false })
+            }
+            .Some(match reach.lsp.answer(args, visible, stopped) {
+                .Ok(text) => gambit.tools.ToolResult { text: text.clone(), ok: true },
+                .Err(why) => gambit.tools.ToolResult { text: why.clone(), ok: false },
+            })
         }
         _ => if call.function.name.starts_with("mcp__") {
             for tool in reach.hub.known_tools() {

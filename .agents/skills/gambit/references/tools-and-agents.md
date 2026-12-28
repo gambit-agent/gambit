@@ -6,6 +6,7 @@
 |---|---|
 | `read` | Read a file or folder, in pages of 2,000 lines |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
+| `lsp` | Ask a language server for definitions, uses, types, symbols and problems. Only when one is installed that is of use in the project |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once |
 | `runScript` | Run a small Lua script that calls other tools; see below |
@@ -24,6 +25,10 @@
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
 Tools change files only inside the workspace. A result is cut after 60,000 characters. Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+
+## Language servers
+
+Gambit uses the language servers that are installed: `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`, `clangd` and `blood lsp`. After a change the model hears of errors in the changed files, and `lsp` finds code by meaning. They only run in trusted folders, start when they are needed and end after 10 minutes without use. `/lsp` shows them. `~/.gambit/lsp-servers.json` adds others, and `"lsp": false` in `config.json` turns them off. Agents in worktrees of their own have none.
 
 ## Scripts
 

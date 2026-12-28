@@ -35,6 +35,18 @@ pub struct Command {
     pub description: str,
 }
 
+/// Colours of the user's own. Whoever draws knows which there are.
+@derive(std.Eq, std.Show)
+pub struct Theme {
+    /// Its name in small letters, with `-` for all but letters and digits.
+    pub id: str,
+    pub name: str,
+    /// The id of the theme it starts from, or empty.
+    pub base: str,
+    /// `0xRRGGBB` by name.
+    pub colors: Vec<(str, u32)> = [],
+}
+
 @derive(std.Eq, std.Show)
 pub struct Plugin {
     /// Of its file.
@@ -46,6 +58,7 @@ pub struct Plugin {
     pub listeners: Vec<Listener> = [],
     pub tools: Vec<Tool> = [],
     pub commands: Vec<Command> = [],
+    pub themes: Vec<Theme> = [],
 }
 
 /// While a plugin is read, nothing may happen yet.
@@ -140,6 +153,37 @@ fn schema_of(given: std.json.Value) -> Result<str, str> {
     .Ok("{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":[${std.text.join(required, ",")}]}")
 }
 
+fn id_of(name: str) -> str {
+    let words: Vec<str> = [""]
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) {
+            words[words.len() - 1] = "${words[words.len() - 1]}${name[i..i + 1]}"
+        } else if !words[words.len() - 1].is_empty() {
+            words.push("")
+        }
+    }
+    std.text.join(words.filter { word => !word.is_empty() }, "-").lower()
+}
+
+fn read_theme(about: std.json.Value) -> Result<Theme, str> {
+    let theme = Theme { id: id_of(text(about, "name")), name: text(about, "name"), base: text(about, "base") }
+    if theme.id.is_empty() {
+        return .Err("a theme needs a name with letters or digits")
+    }
+    if field(about, "colors") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let given = (values.get(i).as_str() ?? "").clone()
+            let number = std.num.parse_u64_radix(if given.starts_with("#") { given[1..] } else { "" }, 16) ?? return .Err("the color ${keys.get(i)} of the theme ${theme.name} has to be like \"#ff8800\"")
+            if given.len() != 7 {
+                return .Err("the color ${keys.get(i)} of the theme ${theme.name} has to be like \"#ff8800\"")
+            }
+            theme.colors.push((keys.get(i).clone(), number.to_u32()))
+        }
+    }
+    .Ok(theme)
+}
+
 /// Reads a plugin from its code, or tells what is wrong with it.
 pub fn read(name: str, file: str, code: str) -> Result<Plugin, str> {
     if !is_plain(name) {
@@ -178,8 +222,14 @@ pub fn read(name: str, file: str, code: str) -> Result<Plugin, str> {
         }
         plugin.commands.push(Command { name: command, description: text(one, "description") })
     }
-    if plugin.listeners.is_empty() && plugin.tools.is_empty() && plugin.commands.is_empty() {
-        return .Err("it sets up nothing: use plugin.on, plugin.tool or plugin.command")
+    for one in items(about, "themes") {
+        match read_theme(one) {
+            .Ok(theme) => plugin.themes.push(theme.clone()),
+            .Err(why) => return .Err(why.clone()),
+        }
+    }
+    if plugin.listeners.is_empty() && plugin.tools.is_empty() && plugin.commands.is_empty() && plugin.themes.is_empty() {
+        return .Err("it sets up nothing: use plugin.on, plugin.tool, plugin.command or plugin.theme")
     }
     .Ok(plugin)
 }
@@ -208,9 +258,20 @@ pub fn load(folders: Vec<str>, mut problems: Vec<str>) -> Vec<Plugin> needs { st
                 problems.push("${file}: there is another plugin of this name, in ${folders[0]}")
                 continue
             }
-            let Some(code) = gambit.files.read(file) else { continue }
+            let Some(code) = gambit.files.read(file) else {
+                problems.push("${file}: it cannot be read as text")
+                continue
+            }
             match read(name, file, code) {
-                .Ok(plugin) => out.push(Plugin { project: if folder == folders[0] { "" } else { folder.clone() }, ..plugin.clone() }),
+                .Ok(plugin) => {
+                    // The first of a name counts.
+                    for command in plugin.commands {
+                        if find_command(out, command.name) is .Some((other, _)) {
+                            problems.push("${file}: /${command.name} is a command of ${other.file} already")
+                        }
+                    }
+                    out.push(Plugin { project: if folder == folders[0] { "" } else { folder.clone() }, ..plugin.clone() })
+                }
                 .Err(why) => problems.push("${file}: ${why}"),
             }
         }
@@ -268,10 +329,32 @@ pub fn Plugin.use(plugin: Plugin, tool: str, arguments: str) -> gambit.script.Ou
     }
 }
 
-/// Runs one of its commands. Answers with the message for the model.
-pub fn Plugin.command(plugin: Plugin, name: str, argument: str) -> Result<str, str> needs { gambit.script.Caller } {
+/// Runs one of its commands. `read_said` tells what the answer means.
+pub fn Plugin.command(plugin: Plugin, name: str, argument: str) -> Result<std.json.Value, str> needs { gambit.script.Caller } {
     match call(plugin, "__command", [std.json.Value.Str { value: name.clone() }, std.json.Value.Str { value: argument.clone() }]) {
-        .Ok(called) => if called.value.as_str() is .Some(said) && !said.trim().is_empty() { .Ok(said.clone()) } else { .Err("it did not return a text for the model") },
+        .Ok(called) => .Ok(called.value.clone()),
         .Err(why) => .Err(why.clone()),
     }
+}
+
+/// What came of a command.
+@derive(std.Eq, std.Show)
+pub enum Said {
+    /// A message for the model.
+    Prompt { text: str },
+    /// Something for the user, as Markdown. The model does not hear of it.
+    Show { text: str },
+    /// It did all there was to do, or the user changed their mind.
+    Nothing,
+}
+
+pub fn read_said(value: std.json.Value) -> Result<Said, str> {
+    if value.is_null() {
+        return .Ok(.Nothing)
+    }
+    if value.as_str() is .Some(prompt) {
+        return .Ok(if prompt.trim().is_empty() { .Nothing } else { .Prompt(prompt.clone()) })
+    }
+    let shown = text(value, "show")
+    if shown.is_empty() { .Err("returned neither a text for the model nor { show = \"...\" }") } else { .Ok(.Show(shown)) }
 }

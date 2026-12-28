@@ -23,7 +23,7 @@ The keys of `projects` are absolute paths of the top folder of a repository.
 
 Its `allow` rules count only when the folder is trusted; `deny` and `ask` always do.
 
-Rules are read again for every call. `/permissions` lists them and what is wrong with others. When a file cannot be read, Gambit asks about every call. Changing `.gambit/permissions.json` or `.gambit/hooks.json` always asks the user.
+Rules are read again for every call. `/permissions` lists them and what is wrong with others. When a file cannot be read, Gambit asks about every call. Changing `.gambit/permissions.json`, `.gambit/hooks.json` or `.gambit/plugins/` always asks the user.
 
 The user changes their own rules with a command, which is better than editing the file:
 
@@ -52,6 +52,7 @@ A rule that is there with another action is replaced. `A` in a permission questi
 | `Agent`, `Agent(worker)` | `spawnAgent`, `runAgents` and `startTeam`; or only for that kind of agent |
 | `WebFetch(docs.python.org)`, `WebFetch(*.python.org)`, `WebFetch(localhost:3000)` | Pages of a site |
 | `WebSearch`, `writeMemory`, `mcp__github`, `mcp__github__create_issue` | That tool, or a whole server |
+| `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 
 Only commands, files, agents and `WebFetch` take a limit.
 

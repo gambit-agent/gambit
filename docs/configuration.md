@@ -14,6 +14,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
+| `lsp` | `true` | Use [language servers](lsp.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `providers` | `{}` | Keys and logins, see below |
@@ -46,7 +47,7 @@ Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in
 - `plans/` — plans of Plan mode.
 - `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — your own additions.
 - `builtin-skills/<version>/` — files of the built-in skills, written by Gambit.
-- `hooks.json`, `mcp-servers.json`, `permission-rules.json`, `trusted-folders.json`, `model-selection.json` — hooks, MCP servers, permission rules, trusted folders and the chosen model.
+- `hooks.json`, `mcp-servers.json`, `lsp-servers.json`, `permission-rules.json`, `trusted-folders.json`, `model-selection.json` — hooks, MCP and language servers, permission rules, trusted folders and the chosen model.
 - `usage/` — costs by day.
 - `sessions/` — earlier prompts.
 - `worktrees/` — git worktrees of agents.

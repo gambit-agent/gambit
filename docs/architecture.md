@@ -50,6 +50,8 @@ network.
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
+| `gambit.lsp` | Client for language servers: errors in changed files, and the tool `lsp` | `gambit.pipes` |
+| `gambit.pipes` | Programs that are spoken to over their standard input and output | `std.sys` |
 | `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
@@ -96,8 +98,9 @@ network.
 
 There is one way from the model to a tool, also for scripts, workflows, `useTool` and agents:
 
-`PreToolUse` hooks, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
-allow), then the permission mode, which may ask the user; then the tool; then `PostToolUse` hooks.
+`PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
+allow), then the permission mode, which may ask the user; then the tool; then `PostToolUse` hooks and plugins, which can
+replace the result.
 
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
@@ -148,6 +151,6 @@ Version 0.25 and earlier wrote the same files, so their conversations can be con
 ## Safety
 
 - A package can only do what its `caps` allow, and what the packages it uses are granted.
-- Until a folder is trusted, its hooks and allow rules do not count.
+- Until a folder is trusted, its hooks, plugins and allow rules do not count.
 - Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing.
 - Blood's TLS and cryptography have not been audited, and they carry the keys of providers.

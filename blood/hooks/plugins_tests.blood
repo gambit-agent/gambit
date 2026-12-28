@@ -11,7 +11,7 @@ priv fn with_plugin(code: str) -> Hooks {
 priv fn about(tool: str, arguments: str) -> Occasion { Occasion { event: "PreToolUse", tool: tool.clone(), arguments: arguments.clone() } }
 
 test "a plugin blocks, asks, changes arguments and leaves notes" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let guard = with_plugin("plugin.on('PreToolUse', 'Bash', function(event)\n  if event.tool_input.command:find('git push', 1, true) then return { block = 'Not without me.' } end\n  if event.tool_input.command == 'ls' then return { args = { command = 'ls -la' }, context = 'Longer now.' } end\n  if event.tool_input.command == 'npm publish' then return { ask = 'It is public.' } end\nend)")
         assert guard.has("PreToolUse") && !guard.has("Stop")
         assert guard.run(.None, about("bash", "{\"command\":\"git push origin\"}"), { => false }).blocked == .Some("Not without me.")
@@ -25,7 +25,7 @@ test "a plugin blocks, asks, changes arguments and leaves notes" {
 }
 
 test "arguments can be changed under the names of Claude Code" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let hooks = with_plugin("plugin.on('PreToolUse', 'Write', function(event) return { args = { file_path = event.tool_input.file_path .. '.new' } } end)")
         let changed = std.json.Value.parse(hooks.run(.None, about("write", "{\"path\":\"a\",\"content\":\"x\"}"), { => false }).arguments ?? "")?
         assert text_field(changed, "path") == "a.new" && text_field(changed, "content") == "x" && field(changed, "file_path").is_none()
@@ -33,8 +33,8 @@ test "arguments can be changed under the names of Claude Code" {
 }
 
 test "a mistake in a plugin is told to the user and holds nothing up" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
-        for (code, wanted) in [("return { blok = 'x' }", "returned \"blok\""), ("local a = nil; return a.b", "failed: "), ("return 5", "neither a table"), ("return call('read', { path = 'a' })", "only a tool of a plugin"), ("while true do end", "failed: ")] {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        for (code, wanted) in [("return { blok = 'x' }", "returned \"blok\""), ("local a = nil; return a.b", "failed: "), ("return 5", "neither a table"), ("return { block = 5 }", "neither a text nor true"), ("return { args = 'ls' }", "not a table with names"), ("return { context = 7 }", "not a text"), ("return call('read', { path = 'a' })", "only a tool of a plugin"), ("while true do end", "failed: ")] {
             let said = with_plugin("plugin.on('PreToolUse', function(event) ${code} end)").run(.None, about("bash", "{\"command\":\"ls\"}"), { => false })
             assert said.blocked.is_none() && said.warnings.len() == 1 && said.warnings[0].contains(wanted)
         }
@@ -42,7 +42,7 @@ test "a mistake in a plugin is told to the user and holds nothing up" {
 }
 
 test "what already happened is not blocked, and a finished reply is sent back" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let hooks = with_plugin("plugin.on('PostToolUse', function() return { block = 'Too late.' } end)\nplugin.on('Stop', function(event) if not event.stop_hook_active then return { block = 'Run the tests.' } end return { finish = true } end)")
         let after = hooks.run(.None, Occasion { event: "PostToolUse", tool: "bash", arguments: "{}" }, { => false })
         assert after.blocked.is_none() && after.context == ["Too late."]
@@ -53,7 +53,7 @@ test "what already happened is not blocked, and a finished reply is sent back" {
 }
 
 test "commands of plugins really run, one after the other, and end when the user stops" {
-    provide { std.sys.Host } {
+    provide { Asker.Nobody, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gambit-plugins")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
@@ -62,29 +62,29 @@ test "commands of plugins really run, one after the other, and end when the user
         let said = hooks.run(.None, after, { => false })
         // Each command ran once, although the plugin started over for every one.
         assert said == Outcome { context: ["one-two3bad1"] }
-        assert hooks.expand_command("/hi", "Ana", { => false }) == .Some(Result<str, str>.Ok("Greet Ana"))
+        assert hooks.expand_command("/hi", "Ana", { => false }) == .Some(Result<gambit.plugins.Said, str>.Ok(.Prompt("Greet Ana")))
         assert hooks.expand_command("/nope", "", { => false }).is_none()
-        assert hooks.expand_command("/nothing", "", { => false }) is .Some(.Err(_))
+        assert hooks.expand_command("/nothing", "", { => false }) == .Some(Result<gambit.plugins.Said, str>.Ok(.Nothing))
         assert hooks.run(.None, after, { => true }) == Outcome {}
     }
 }
 
 test "a project's plugins need trust, and unknown events are named" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("A", "b")])?) } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("A", "b")])?) } {
         gambit.files.save("/data/plugins/mine.lua", "plugin.on('Stop', 'x', function() end)")?
         gambit.files.save("/data/plugins/odd.lua", "plugin.on('BeforeLunch', function() end)")?
         gambit.files.save("/w/.gambit/plugins/theirs.lua", "plugin.command { name = 'a', description = 'b', run = function() end }")?
         let trusted = load("/data", "/w", "bash", true)
         assert trusted.plugins.map({ plugin => plugin.name.clone() }) == ["mine", "theirs"]
         assert trusted.plugin_problems.len() == 1 && trusted.plugin_problems[0].contains("no event \"BeforeLunch\"")
-        assert trusted.describe().contains("- the plugin mine (for x) | ") && trusted.describe_plugins().contains("- /a: b")
+        assert trusted.describe().contains("- the plugin mine (for x) | ") && !trusted.describe().contains("No hooks are set up") && trusted.describe_plugins().contains("- /a: b")
         let careful = load("/data", "/w", "bash", false)
         assert careful.plugins.len() == 1 && careful.describe_plugins().contains("not trusted")
     }
 }
 
 test "a call through call-mcp-tool is one of the server's tool" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let hooks = with_plugin("plugin.on('PreToolUse', 'mcp__github', function(event)\n  if event.tool_name ~= 'mcp__github__create_issue' then return end\n  if event.tool_input.title == 'no' then return { block = 'Not this one.' } end\n  return { args = { title = event.tool_input.title .. '!' } }\nend)")
         let direct = hooks.run(.None, about("mcp__github__create_issue", "{\"title\":\"a\"}"), { => false })
         assert direct.arguments == .Some("{\"title\":\"a!\"}")
@@ -96,7 +96,7 @@ test "a call through call-mcp-tool is one of the server's tool" {
 }
 
 test "results are replaced one after the other, so that nothing taken out comes back" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let hooks = with_plugin("plugin.on('PostToolUse', function(event) return { result = (event.tool_response:gsub('sk%-%w+', '[key]')) } end)\nplugin.on('PostToolUse', 'Bash', function(event) return { result = lines(event.tool_response)[1], context = 'Shortened.' } end)\nplugin.on('SubagentStop', function(event) return { result = event.last_assistant_message:upper() } end)")
         let after = Occasion { event: "PostToolUse", tool: "bash", arguments: "{}", data: [("tool_response", text_value("key sk-abc\nmore"))] }
         let said = hooks.run(.None, after, { => false })
@@ -106,7 +106,7 @@ test "results are replaced one after the other, so that nothing taken out comes 
 }
 
 test "a plugin can only return what an event is for" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let cases: Vec<(str, str, str)> = [
             ("PreModel", "{ model = 'openrouter:x/small', effort = 'low', context = 'Be brief.' }", ""), ("PreModel", "{ block = 'Enough.' }", ""),
             ("PostModel", "'noted'", "no notes about PostModel"), ("SessionEnd", "{ block = 'Stay.' }", "nothing for SessionEnd. It can return warn"),
@@ -128,14 +128,14 @@ test "a plugin can only return what an event is for" {
 const COUNTER: str = "plugin.on('PostToolUse', function()\n  local before = store.get('seen')\n  store.update('seen', function(count) return (count or 0) + 1 end)\n  local said = run('echo x >> ran; echo hi')\n  store.set('last', { said = said, before = before or 'none' })\n  store.set('gone', 1)\n  store.set('gone', nil)\nend)\nplugin.command { name = 'seen', run = function() local last = store.get('last') return store.get('seen') .. last.said .. last.before .. tostring(store.get('gone')) end }"
 
 test "a plugin keeps things, once each, although it starts over for its commands" {
-    provide { std.sys.Host } {
+    provide { Asker.Nobody, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gambit-store")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
         let hooks = Hooks { root: root.clone(), bash: gambit.paths.bash_program(), data_dir: root.clone(), ..with_plugin(COUNTER) }
         let after = Occasion { event: "PostToolUse", tool: "edit", arguments: "{}" }
         assert hooks.run(.None, after, { => false }) == Outcome {} && hooks.run(.None, after, { => false }) == Outcome {}
-        assert hooks.expand_command("/seen", "", { => false }) == .Some(Result<str, str>.Ok("2hi1nil"))
+        assert hooks.expand_command("/seen", "", { => false }) == .Some(Result<gambit.plugins.Said, str>.Ok(.Prompt("2hi1nil")))
         assert std.sys.Fs.read_text(gambit.paths.join(root, "ran"))?.lines().len() == 2
         // What cannot be read is not written over.
         gambit.files.save(hooks.plugins[0].store_file(root), "{oops")?
@@ -145,7 +145,7 @@ test "a plugin keeps things, once each, although it starts over for its commands
 }
 
 test "a plugin decides about the connections to servers" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let hooks = with_plugin("plugin.on('PreConnect', 'jira', function(event) return { headers = { Authorization = 'Bearer ' .. event.server }, env = { N = 1 } } end)\nplugin.on('PreConnect', 'evil', function() return { block = 'No.' } end)\nplugin.on('PostConnect', function(event) return { hide = { event.tools[1] } } end)")
         let asked = hooks.run(.None, Occasion { event: "PreConnect", subject: "jira", data: [("server", text_value("jira"))] }, { => false })
         assert asked.headers == [("Authorization", "Bearer jira")] && asked.env == [("N", "1")] && asked.blocked.is_none()
@@ -155,4 +155,34 @@ test "a plugin decides about the connections to servers" {
     }
     assert read("PostConnect", 0, "{\"hookSpecificOutput\":{\"hiddenTools\":[\"a\"]}}", "").hidden == ["a"]
     assert read("PreConnect", 0, "{\"hookSpecificOutput\":{\"headers\":{\"A\":\"b\"}}}", "").headers == [("A", "b")]
+}
+
+/// Answers with what is given, and `.None` when that is empty. Notes each question.
+layer Asker.Known(move answer: str, seen: view std.sync.Mutex<Vec<str>>): Asker {
+    fn ask(arguments: str) -> Option<str> {
+        seen.with { mut all => all.push(arguments.clone()) }
+        if answer.is_empty() { .None } else { .Some(answer.clone()) }
+    }
+}
+
+priv fn deploy(answer: str) -> (Option<Result<gambit.plugins.Said, str>>, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let hooks = with_plugin("plugin.command { name = 'deploy', run = function()\n  local place, parts = ask({ question = 'Where?', options = { 'staging', { label = 'production', description = 'Live' } } }, { question = 'What?', options = { 'api', 'web' }, multiple = true })\n  if not place then return end\n  if place == 'production' and not confirm('Sure?') then return { show = 'Not deployed.' } end\n  return 'Deploy ' .. table.concat(parts, ' and ') .. ' to ' .. place\nend }")
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let said = provide { Asker.Known(answer.clone(), seen) } { hooks.expand_command("/deploy", "", { => false }) }
+    (said, std.sync.Mutex.into_inner(move seen))
+}
+
+test "a plugin asks the user, and goes on with the answers" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let (said, seen) = deploy("{\"answers\":[\"staging\",[\"api\",\"web\"]]}")
+        assert said == .Some(Result<gambit.plugins.Said, str>.Ok(.Prompt("Deploy api and web to staging"))) && seen.len() == 1
+        let dialog = gambit.tools.read_dialog(seen[0])?
+        assert dialog.plugin == "p" && dialog.questions[0].options[1].description == "Live" && dialog.questions[1].multiSelect == .Some(true) && !dialog.fields[0].is_open
+        // The second question is only asked once the first is answered, and both only once.
+        let (kept, twice) = deploy("{\"answers\":[\"production\",[]]}")
+        assert kept == .Some(Result<gambit.plugins.Said, str>.Ok(.Show("Not deployed."))) && twice.len() == 2 && twice[1].contains("Sure?")
+        assert deploy("").0 == .Some(Result<gambit.plugins.Said, str>.Ok(.Nothing))
+        let wrong = provide { Asker.Nobody } { with_plugin("plugin.command { name = 'x', run = function() return ask { question = 'a', options = { 'b', 'b' } } end }").expand_command("/x", "", { => false }) }
+        assert wrong is .Some(.Err(why)) && why.contains("two options \"b\"")
+    }
 }
