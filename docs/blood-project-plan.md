@@ -2,58 +2,22 @@
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
 repository is well-organized [Blood](https://github.com/anomalyco/blood). Branch `blood/rewrite`,
-Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.md).
+Blood 0.0.25. The TypeScript version was removed on 2026-12-28. Its last state is commit
+`1fbb91b`, and `main` until this branch is merged. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
 ## Rules
 
 1. **Build on Blood's packages.** Before porting a module, look in `std` and the first-party
    packages (`rg -i WORD` in the installed skill's `pkg.sig`). Write code only for what is Gambit's
    own, and note here when a package was looked at and does not fit.
-2. **Port behaviour, not code.** The TypeScript tests say what must hold; carry their cases over.
-3. **Share the files.** Conversations, settings, rules and trusted folders in `~/.gambit` stay
-   readable and writable by both versions until the cutover.
-4. **Everything outside a package is a service**, so that tests run without network, disk or
+2. **Keep the files.** Conversations, settings, rules and trusted folders that version 0.25 wrote to
+   `~/.gambit` stay readable.
+3. **Everything outside a package is a service**, so that tests run without network, disk or
    terminal.
 
 ## Packages
 
-| Package | Job | Built on |
-|---|---|---|
-| `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
-| `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
-| `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
-| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages | `http`, `schedule`, `std.Json` |
-| `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
-| `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
-| `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
-| `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
-| `gambit.memory` | Saved memories, and how the model is told | |
-| `gambit.script` | Scripts of the model that call tools | `lua` |
-| `gambit.skills` | Installed and built-in skills and their instructions | |
-| `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
-| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
-| `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
-| `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
-| `gambit.compaction` | Summarizing older messages | |
-| `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
-| `gambit.hooks` | Commands from `hooks.json` that run at certain points, and what their answers mean | `regex` |
-| `gambit.teams` | Who is in a team, its tasks, and who gets what next | |
-| `gambit.loops` | Prompts that come again: times as people write them, and what each step changes | |
-| `gambit.review` | What a review looks at, what its agents are told, and what becomes of their findings | the `git` program |
-| `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
-| `gambit.session` | Saved conversations | `std.Uuid` |
-| `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
-| `gambit.acp` | `gambit acp`: conversations inside of editors | `jsonrpc` |
-| `gambit.pictures` | Images made ready for models, and small versions to show | `image` |
-| `gambit.commands` | Commands and templates people write as files, and filling them in | |
-| `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
-| `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
-| `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
-| `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `mermaid`, `ui.tokens` |
-| `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
-| `gambit.update` | `gambit update` | `http`, `cli` derive |
-| `gambit.cli` | `gambit -p` | `cli` derive |
-| `gambit.tui` | Terminal UI, in the design of the TypeScript version | `tui`, `fuzzy`, `diff`, `git` |
+They are listed in [`architecture.md`](architecture.md#packages).
 
 ## Parity checklist
 
@@ -129,13 +93,14 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `/review [fix] [deep] [all] [target]`
 - [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: MCP servers of the editor are not connected, and agents cannot ask questions there
 - [x] Trajectory export: not ported (2026-12-28). No command of the TypeScript version reaches it
-- [x] One `gambit` program, `gambit install`, `gambit update`, installers, `release-blood.yml` for all seven platforms. Partly: the workflow builds and tests on all of them, but has published nothing yet
-- [ ] Remove `src/` and the Bun toolchain
+- [x] One `gambit` program, `gambit install`, `gambit update`, installers, `build.yml` and `release.yml` for all seven platforms. Partly: they build and test on all of them, but have published nothing yet
+- [x] `src/` and the Bun toolchain removed
 
-## Order
+## Next
 
-1. Goals, the rest of the UI.
-2. Cutover: delete `src/` and the Bun tooling.
+1. A first pre-release, `0.27.0-blood.1`, and more use on macOS and Linux.
+2. Plugins, in Lua first.
+3. Sharp images (Kitty and Sixel), AVIF.
 
 ## Decisions on packages
 
@@ -174,7 +139,7 @@ Done means it works and is tested. Partly says what is missing.
 - Plan mode and Accept-edits count fewer commands as harmless: settings in front of a command
   (`GIT_EXTERNAL_DIFF=x git diff`), `sed` beyond printing lines, `sort -ofile`, `hostname name`.
 - The built-in prompt (`blood/prompt/builtin.blood`) only describes what this version can do. Extend
-  it with each feature, from `system.prompt.md`.
+  it with each feature.
 - Blood's TLS is unaudited, and it carries the API key. This has to change before Blood ships by
   default.
 

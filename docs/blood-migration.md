@@ -7,6 +7,10 @@ rewritten in [Blood](https://github.com/anomalyco/blood) 0.0.25 on branch
 This is a staged rewrite, not a port: Blood has no JS/TS runtime, no React and
 no LLM SDK. Every phase has to stand on its own and stay runnable.
 
+**Done on 2026-12-28:** the TypeScript version is gone from this branch. What follows is history, and
+mentions many files that are no longer there. How Gambit works now is in
+[`docs/architecture.md`](architecture.md).
+
 Current status and ordered next steps: [`docs/blood-project-plan.md`](blood-project-plan.md).
 This file keeps the plan rationale, module map and the dated status log.
 

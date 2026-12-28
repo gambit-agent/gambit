@@ -170,6 +170,3 @@ For more, it can print a JSON object instead:
 Other events of Claude Code, hooks of the types `http`, `prompt`, `agent` and
 `mcp_tool`, hooks in agent files, and replacing a tool's output. Gambit names
 what it leaves out when it starts.
-
-[Plugins](../README.md#plugins) can do more, in JavaScript. Their `event` hook
-hears about all events above except those for tools, which have their own hooks.

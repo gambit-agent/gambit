@@ -43,35 +43,21 @@ test "results become text" {
     assert parse_uri("mcp://srv/config://app")? == ("srv", "config://app") && (try parse_uri("http://x")).is_err() && header_text("a b") == "a b" && header_text("é") == "=?base64?w6k=?="
 }
 
-/// The top folder of the repository, whose test servers run on Bun. Empty where there is none.
-priv fn repository() -> str needs { std.sys.Fs, std.sys.Env } {
-    let folder = gambit.paths.working_dir()
-    for _ in 0..6 {
-        if std.sys.Fs.exists(gambit.paths.join(folder, "scripts/mcp-test-server.ts")) ?? false {
-            return if std.sys.which("bun", .AllowScripts).is_some() && (std.sys.Fs.exists(gambit.paths.join(folder, "node_modules/@modelcontextprotocol/server")) ?? false) { folder } else { "" }
-        }
-        folder = gambit.paths.resolve(folder, "..")
-    }
-    ""
-}
-
-priv fn program(name: str, script: str, folder: str) -> std.json.Value {
-    let entry = with_entries(empty_object(), [("name", .Some(text_value(name))), ("type", .Some(text_value("stdio"))), ("command", .Some(text_value("bun"))), ("cwd", .Some(text_value(folder)))])
-    with_entries(entry, [("args", .Some(std.json.Value.parse("[${text_value(gambit.paths.join(folder, script)).encode()}]") ?? std.json.Value.Null))])
+priv fn program(name: str, script: str, kind: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let entry = with_entries(empty_object(), [("name", .Some(text_value(name))), ("type", .Some(text_value("stdio"))), ("command", .Some(text_value(gambit.paths.bash_program())))])
+    with_entries(entry, [("args", .Some(std.json.Value.parse("[${text_value(script).encode()},${text_value(kind).encode()}]") ?? std.json.Value.Null))])
 }
 
 test "both generations of servers are started, asked and ended" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
-        let folder = repository()
-        if folder.is_empty() {
-            return
-        }
         let dir = std.r#test.TempDir.with_prefix("gambit-mcp")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = gambit.paths.join(dir.path(), "servers.json")
-        write_server(file, "new", .Some(program("new", "scripts/mcp-test-server.ts", folder)))?
-        write_server(file, "old", .Some(program("old", "scripts/mcp-legacy-test-server.ts", folder)))?
-        write_server(file, "gone", .Some(program("gone", "scripts/no-such-file.ts", folder)))?
+        let script = gambit.paths.join(dir.path(), "server.sh")
+        std.sys.write_text(script, SAMPLE)?
+        write_server(file, "new", .Some(program("new", script, "new")))?
+        write_server(file, "old", .Some(program("old", script, "old")))?
+        write_server(file, "gone", .Some(program("gone", gambit.paths.join(dir.path(), "no-such-file.sh"), "")))?
         let state = std.sync.Mutex.new(HubState.new())
         let queue = std.sync.Channel.new<u64>(0)
         let changed = gambit.bell.Bell.new()
@@ -81,7 +67,7 @@ test "both generations of servers are started, asked and ended" {
             let keeper = fork { keep_links(state, queue, changed, variables) }
             let hub = Hub { state, queue, changed }
             let names: Vec<str> = hub.tools(file, { => false }).map { tool => tool.id() }
-            said.push("${names.contains("mcp__new__echo")} ${names.any({ id => id.starts_with("mcp__old__") })} ${names.any({ id => id.starts_with("mcp__gone__") })} ${names.contains("mcp__new__late-tool")}")
+            said.push("${names.contains("mcp__new__echo")} ${names.contains("mcp__old__legacy-echo")} ${names.any({ id => id.starts_with("mcp__gone__") })} ${names.contains("mcp__new__late-tool")}")
             for (tool, name, value) in [("echo", "text", "héllo"), ("slow-task", "label", "x"), ("mrtr-step", "value", "y"), ("fail", "a", ""), ("needs-elicitation", "a", ""), ("mutate-tools", "a", "")] {
                 let call = with_entries(empty_object(), [(name.clone(), .Some(text_value(value)))])
                 match try hub.call(file, "new", tool, call, { => false }) {
@@ -89,6 +75,7 @@ test "both generations of servers are started, asked and ended" {
                     .Err(error) => said.push("! ${error.message}"),
                 }
             }
+            said.push(hub.call(file, "old", "legacy-echo", with_entries(empty_object(), [("text", .Some(text_value("hi")))]), { => false }) ?? "")
             let resource: Option<str> = hub.manage(file, "read-mcp-resource", "{\"uri\":\"mcp://new/config://app\"}", { => false }) ?? .None
             said.push(resource ?? "nothing")
             said.push(hub.status("gone"))
@@ -110,7 +97,7 @@ test "both generations of servers are started, asked and ended" {
         std.sync.Channel.release(move queue)
         assert said[0] == "true true false false" && said[1] == "héllo" && said[2] == "task done: x" && said[3] == "mrtr complete: y"
         assert said[4].starts_with("! MCP tool reported an error") && said[5].starts_with("! ") && said[6] == "tools mutated"
-        assert !said[7].is_empty() && said[7] != "nothing" && said[8].starts_with("failed: the server ended") && said[9] == "true" && said[10] == "0"
+        assert said[7] == "legacy:hi" && said[8].contains("mode=test") && said[9].starts_with("failed: the server ended") && said[10] == "true" && said[11] == "0"
     }
 }
 

@@ -2,18 +2,15 @@
 
 set -euo pipefail
 
-# Source checkout bootstrap. For released binaries, prefer ./install.
+# Builds Gambit from this checkout and installs it. For released programs, use ./install.
 
 cd "$(dirname "$0")"
 
-if ! command -v bun >/dev/null 2>&1; then
-  echo "Error: Bun is required. Install it from https://bun.sh, then rerun setup.sh." >&2
+if ! command -v blood >/dev/null 2>&1; then
+  echo "Error: Blood 0.0.25 is required. Install it from https://github.com/anomalyco/blood, then run setup.sh again." >&2
   exit 1
 fi
 
-bun install
-bun run tsc --noEmit
-make install
-
-echo ""
-echo "Gambit is installed. Run it with: gambit"
+mkdir -p out
+blood build gambit.app.main --release -o out/gambit
+./out/gambit install "$@"

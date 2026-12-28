@@ -1,147 +1,63 @@
 # Contributing to Gambit
 
-Thank you for considering a contribution! Gambit is a Bun + TypeScript TUI for AI agents. This guide will help you get started.
-
-## Prerequisites
-
-- [Bun](https://bun.sh) **>= 1.2.20**
-- Git
+Thank you for considering a contribution! Gambit is written in [Blood](https://github.com/anomalyco/blood).
 
 ## Setup
+
+You need Git, Bash (Git Bash on Windows) and Blood 0.0.25.
 
 ```bash
 git clone https://github.com/gambit-agent/gambit.git
 cd gambit
-bun install
+make check          # types, lint and tests
 ```
 
-Verify everything works:
+Without `make`: `blood check && blood lint && blood test`.
+
+## Working on it
 
 ```bash
-make build
+blood run gambit.app.main                       # run from source
+blood run gambit.app.main -- -p "hello"         # with arguments
+make build                                      # out/gambit
+make install                                    # build and copy to ~/.local/bin
+blood test gambit.review                        # tests of one package
 ```
 
-If you only need a type-check while iterating:
+Set `GAMBIT_DATA_HOME` to an empty folder to try something without touching your own conversations and settings.
 
-```bash
-make typecheck
-```
+Commands on one store cancel each other. To run several at the same time, give each its own: `blood --db DIR test`.
 
-## Development workflow
+`blood check` can pass where `blood build` fails, so build as well before you push. CI checks, tests and builds on Linux, macOS and Windows.
 
-### Running from source
+## Where things are
 
-```bash
-# Interactive TUI (dev entry with hot-reload)
-bun run src/index.tsx
+[docs/architecture.md](docs/architecture.md) lists the packages in `blood/` and shows how a turn runs. [AGENTS.md](AGENTS.md) has the conventions.
 
-# CLI binary entry (production parity)
-bun run src/gambit.tsx
-```
-
-### Installing locally
-
-For day-to-day local use without releasing:
-
-```bash
-# Option A: compile a native binary and install it
-make install      # or: bun run install-local
-
-# Option B: symlink the source project globally
-make link-local   # or: bun link
-```
-
-To test the public installer against a local binary:
-
-```bash
-make compile
-./install --binary ./gambit --no-modify-path
-```
-
-### Testing
-
-All changes must pass the test suite, TypeScript type-check and lint:
-
-```bash
-bun test
-bun run typecheck
-bun run lint
-```
-
-Run a specific test file:
-
-```bash
-bun test src/lib/slashCommands.test.ts
-```
-
-CI runs `bun run typecheck`, `bun run lint`, `bun test`, `bun run compile` and `bun run smoke` on Linux and Windows.
+- Look for a package first: `std` and Blood's own packages do a lot (`blood pkg add`). Write code only for what is Gambit's own.
+- Everything outside a package is a service, so that tests run without network, disk or terminal.
+- The built-in skills `gambit` and `gambit-config` in `.agents/skills/` describe Gambit to its users. Change them with each feature, then run `blood run gambit.pack.main`.
 
 ## Commit conventions
 
-We follow [Conventional Commits](https://www.conventionalcommits.org/):
+We follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <description>`, with `feat`, `fix`, `refactor`, `perf`, `test`, `chore` or `docs`.
 
-```
-<type>(<scope>): <description>
-```
-
-Common types: `feat`, `fix`, `refactor`, `test`, `chore`, `docs`.
-
-Examples:
-
-- `feat(repl): add vim-style navigation to pickers`
-- `fix(tools): handle empty source text in patchFile`
-- `docs(readme): update MCP configuration examples`
+- `feat(tui): search in the activity drawer`
+- `fix(tools): keep all edits when agents share a file`
 
 ## Pull request checklist
 
-Before opening a PR, please ensure:
-
-- [ ] `make build` passes (type-check + tests).
-- [ ] New logic is covered by tests when possible.
-- [ ] Public APIs have explicit types and comments where they clarify non-obvious behavior.
-- [ ] `README.md` or other docs are updated if user-facing behavior changed.
-- [ ] Installer, release, or packaging changes are reflected in `INSTALL.md` and `CHANGELOG.md`.
+- [ ] `make check` and `make build` pass.
+- [ ] New logic has tests.
+- [ ] The README, the docs and the built-in skills fit what users see now.
+- [ ] Changes to installing or releases are in `INSTALL.md` and `CHANGELOG.md`.
 - [ ] Commit messages follow Conventional Commits.
-
-## Project structure
-
-See `AGENTS.md` for a detailed architecture guide. Key paths:
-
-- `src/acp/` — Agent Client Protocol (ACP) server and protocol mapping
-- `src/agents/` — Agent definitions and runtime
-- `src/app/` — Bootstrap, launch options, help, headless runner, install
-- `src/App.tsx` — Root component: parses launch options, bootstraps the runtime, renders `AppShell`
-- `src/gambit.tsx` — CLI entry (binary target)
-- `src/index.tsx` — Dev UI entry (hot-reload)
-- `src/config.ts` — Environment-driven configuration (paths, budgets, limits)
-- `src/conversation/` — Conversation state machine and runner
-- `src/hooks/` — Hooks: commands from `hooks.json`, and plugins
-- `src/lib/` — Shared utilities (diff, slash commands, model picker, MCP config, …)
-- `src/memory/` — Typed memory persistence
-- `src/permissions/` — Permission engine and prompts
-- `src/plans/` — Plan mode storage
-- `src/questions/` — AskUserQuestion engine
-- `src/repl/` — Interactive REPL screen
-- `src/session/` — Session transcripts and model selection
-- `src/tasks/` — Background task runtime
-- `src/teams/` — Agent teams: shared task list, member messaging, team runner
-- `src/tools/` — Built-in tools, registry, MCP client bridge
-- `src/trajectory/` — ATIF trajectory export and validation
-- `src/types/` — Shared TypeScript types
-- `src/ui/` — OpenTUI React components
-- `src/workboard/` — Work-item store (placeholder; nothing imports it yet)
-- `src/workflows/` — Dynamic workflow parsing and runtime
-
-Project-scope Agent Skills live in `.agents/skills/`; `.gambit/` is gitignored.
 
 ## Security
 
-- Never commit secrets or API keys.
-- Use `.env` (gitignored) for local environment variables.
-- Tools and agents must request the minimal permissions they require.
+- Never commit secrets or API keys. Use `.env` (gitignored) for local variables.
+- Packages declare what they may do (`caps`), and tools go through the permission rules. Keep both as narrow as possible, and add tests when you change permission logic.
 
 ## Getting help
 
-Open a [discussion](https://github.com/gambit-agent/gambit/discussions) or [issue](https://github.com/gambit-agent/gambit/issues) if you have questions.
-
-For installer behavior and supported release targets, see [INSTALL.md](INSTALL.md).
+Open a [discussion](https://github.com/gambit-agent/gambit/discussions) or [issue](https://github.com/gambit-agent/gambit/issues) if you have questions. For the installers and supported systems, see [INSTALL.md](INSTALL.md).
