@@ -700,3 +700,5 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   `gambit -p --help` were sent to the model as prompts; a single word without `-p` is an error now.
   `schedule` was offered in editors, where nothing would start the run. Agent files may say `max` and
   `ultra`.
+- `/permissions allow|ask|deny <rule> [everywhere]` and `/permissions remove <rule>` change the user's
+  rules again, also while a turn runs. Accept-edits starts agents without asking, as before.

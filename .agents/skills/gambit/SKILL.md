@@ -43,7 +43,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 ## Often asked wrongly
 
 - Commands start with `/`. There is no `:` command.
-- These do not exist in this version: `/workflow` and the `workflow` tool, JavaScript plugins, `gambit install`, `--agent`, and `/permissions allow`. Say so instead of describing them. Rules are changed with "always allow" in a permission question or in the rules file.
+- These do not exist in this version: `/workflow` and the `workflow` tool, JavaScript plugins, `gambit install` and `--agent`. Say so instead of describing them.
 - Rules are checked before the mode: `deny`, then `ask`, then `allow`. An `allow` rule never widens Plan mode. Rules are guard rails, not a sandbox.
 - Hooks and `allow` rules of a repository count only in a trusted folder. `gambit -p --trust` trusts it for one run.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. Accept-edits is chosen with `/mode acceptEdits` or `--permission-mode acceptEdits`.

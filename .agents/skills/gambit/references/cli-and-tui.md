@@ -88,7 +88,9 @@ Type `/` for the list. Commands written as files are in it too.
 | `/goal <goal>` | Work until it is reached. `/goal set` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
 | `/review`, `/team`, `/swarm`, `/loop` | See `tools-and-agents.md` |
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
-| `/agents`, `/hooks`, `/mcp`, `/permissions` | Show what is set up. They change nothing |
+| `/permissions` | Show the permission rules that apply |
+| `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
+| `/agents`, `/hooks`, `/mcp` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
 

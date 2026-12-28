@@ -1,0 +1,60 @@
+/// `/permissions`: the rules that apply here, and changing those of the user. Answers are Markdown,
+/// where the stars of a rule would vanish outside of backquotes.
+namespace gambit.launch
+
+pub const RULES_USAGE: str = "Usage: `/permissions`, `/permissions allow|ask|deny <rule> [everywhere]`, or `/permissions remove <rule>`. Examples: `deny Bash(git push:*)`, `allow Edit(docs/**)`, `deny Read(.env*)`."
+
+fn list_rules(ready: Ready) -> str needs { std.sys.Fs } fails { gambit.permissions.RulesError } {
+    let loaded = ready.judge.store.load()?
+    let lines: Vec<str> = ["Rules decide before the permission mode does: deny first, then ask, then allow."]
+    for (source, title) in [
+        (gambit.permissions.Source.Everywhere, "Yours, in every project:"),
+        (gambit.permissions.Source.Here, "Yours, in this project:"),
+        (gambit.permissions.Source.Project, "From this repository (${gambit.permissions.PROJECT_RULES}):"),
+    ] {
+        let own = loaded.rules.filter { rule => rule.source == source }
+        if !own.is_empty() {
+            lines.push("\n${title}\n")
+            lines.append_move(own.map { rule => "- ${rule.action.key()}: `${rule.text}`" })
+        }
+    }
+    if loaded.rules.is_empty() {
+        lines.push("\nNo rules yet.")
+    }
+    if !loaded.problems.is_empty() {
+        lines.push("")
+        lines.append_move(loaded.problems.map { problem => "- ${problem}" })
+    }
+    if !ready.judge.store.trusted {
+        lines.push("\nThis folder is not trusted, so allow rules from the repository do not count.")
+    }
+    lines.push("\n${RULES_USAGE}")
+    std.text.join(lines, "\n")
+}
+
+/// Answers `/permissions`, and says whether it did what was asked. A change applies to the next
+/// call, also while a turn runs.
+pub fn answer_rules(ready: Ready, argument: str) -> (str, bool) needs { std.sys.Fs } {
+    let (action, rest) = split_word(argument.trim())
+    let everywhere = rest.ends_with(" everywhere")
+    let rule = if everywhere { rest[0..rest.len() - 11].trim().clone() } else { rest.clone() }
+    let store = ready.judge.store
+    try {
+        if action.is_empty() || action == "list" {
+            return (list_rules(ready)?, true)
+        }
+        if rule.is_empty() || rule == "everywhere" {
+            return (RULES_USAGE.clone(), false)
+        }
+        if action == "remove" {
+            return if store.remove(rule)? { ("Removed the rule `${rule}`.", true) } else {
+                ("None of your rules is `${rule}`. `/permissions` lists them; rules from the repository are in ${gambit.permissions.PROJECT_RULES}.", false)
+            }
+        }
+        let .Some(known) = gambit.permissions.Action.parse(action) else { return (RULES_USAGE.clone(), false) }
+        store.add(known, rule, everywhere)?
+        ("Added: ${action} `${rule}` ${if everywhere { "in every project" } else { "in this project" }}.", true)
+    } catch {
+        gambit.permissions.RulesError { message } => (message.clone(), false)
+    }
+}

@@ -8,7 +8,7 @@ The skill `gambit-config` has the file formats.
 |---|---|
 | Auto-accept | Everything |
 | Normal | Reading and searching, following up on background work, skills, the todo list |
-| Accept-edits | The same, and changes of files and commands that only read. Agents and other commands ask |
+| Accept-edits | The same, and changes of files, commands that only read, and agents. Other commands ask |
 | Plan | Reading, commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
 - At the start: Auto-accept in a trusted folder, otherwise Normal. `gambit -p` starts in Auto-accept, an editor in Normal.
@@ -35,7 +35,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 | `WebFetch(*.python.org)` | Pages of those sites |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 
-Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. Add one with `A` in a permission question, or in the file. Changes apply to the next call.
+Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 
 Rules are guard rails, not a sandbox: `Read(.env)` does not stop a script that reads the file. They do not limit what the user types after `!`.
 

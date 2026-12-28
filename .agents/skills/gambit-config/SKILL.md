@@ -26,7 +26,7 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 | Thinking, next steps, model for summaries | `config.json` | After a restart | |
 | Provider keys | `config.json`, `providers` | At once | `/connect [provider]` |
 | Model, how hard it thinks, host | `~/.gambit/model-selection.json` | After a restart | `/model` |
-| Permission rules | `~/.gambit/permission-rules.json`, `.gambit/permissions.json` | With the next call | `A` in a permission question |
+| Permission rules | `~/.gambit/permission-rules.json`, `.gambit/permissions.json` | With the next call | `/permissions allow\|ask\|deny <rule> [everywhere]`, `/permissions remove <rule>` |
 | Trusted folders | `~/.gambit/trusted-folders.json` | After a restart | The question when a folder is opened |
 | Hooks | `~/.gambit/hooks.json`, `.gambit/hooks.json` | After a restart | `/hooks` shows them |
 | MCP servers | `~/.gambit/mcp-servers.json` | With the next message | The tools `add-mcp-server`, `remove-mcp-server`, `toggle-mcp-server` |

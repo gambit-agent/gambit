@@ -23,7 +23,17 @@ The keys of `projects` are absolute paths of the top folder of a repository.
 
 Its `allow` rules count only when the folder is trusted; `deny` and `ask` always do.
 
-Rules are read again for every call. `/permissions` lists them and what is wrong with others. When a file cannot be read, Gambit asks about every call. This version has no command to change rules: use `A` in a permission question, or edit the file. Changing `.gambit/permissions.json` or `.gambit/hooks.json` always asks the user.
+Rules are read again for every call. `/permissions` lists them and what is wrong with others. When a file cannot be read, Gambit asks about every call. Changing `.gambit/permissions.json` or `.gambit/hooks.json` always asks the user.
+
+The user changes their own rules with a command, which is better than editing the file:
+
+```text
+/permissions deny Bash(git push:*)              in this project
+/permissions allow Edit(docs/**) everywhere     in all projects
+/permissions remove Edit(docs/**)               wherever it is
+```
+
+A rule that is there with another action is replaced. `A` in a permission question adds an `allow` rule for this project. Rules of a repository are only changed in the file.
 
 ## Order
 
@@ -57,7 +67,7 @@ Rules are guard rails, not a sandbox: a script can still do what a rule forbids 
 | Mode | Changing files | Commands that only read | Other commands | Agents |
 |---|---|---|---|---|
 | Auto-accept | yes | yes | yes | yes |
-| Accept-edits | yes | yes | asks | asks |
+| Accept-edits | yes | yes | asks | yes |
 | Normal | asks | asks | asks | asks |
 | Plan | only the plan | yes | no | yes |
 

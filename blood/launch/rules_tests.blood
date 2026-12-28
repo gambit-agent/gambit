@@ -1,0 +1,26 @@
+namespace gambit.launch
+
+test "/permissions changes the rules of the user, and the next call goes by them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let push = gambit.tools.call_facts("bash", "{\"command\":\"git push origin main\"}")
+        assert answer_rules(ready, "").0.contains("No rules yet.") && answer_rules(ready, "remove Edit") == ("None of your rules is `Edit`. `/permissions` lists them; rules from the repository are in .gambit/permissions.json.", false)
+        assert !gambit.files.exists("/w/permission-rules.json")
+        assert answer_rules(ready, "deny Bash(git push:*) everywhere") == ("Added: deny `Bash(git push:*)` in every project.", true)
+        assert ready.judge.ruling(push) is .Some(said) && said.action == gambit.permissions.Action.Deny
+        // The same rule with another action takes its place.
+        assert answer_rules(ready, "ask Bash(git push:*) everywhere").1 && answer_rules(ready, "allow Edit(my docs/**)").1
+        assert ready.judge.ruling(push) is .Some(now) && now.action == gambit.permissions.Action.Ask
+        let text = answer_rules(ready, "list").0
+        assert text.contains("Yours, in every project:\n\n- ask: `Bash(git push:*)`\n\nYours, in this project:\n\n- allow: `Edit(my docs/**)`\n") && !text.contains("- deny")
+        assert answer_rules(ready, "remove Bash(git push:*)") == ("Removed the rule `Bash(git push:*)`.", true) && ready.judge.ruling(push).is_none()
+        for wrong in ["allow", "deny everywhere", "forbid Edit", "remove"] {
+            assert answer_rules(ready, wrong) == (RULES_USAGE.clone(), false)
+        }
+        assert !answer_rules(ready, "allow WebSearch(x)").1 && !answer_rules(ready, "list").0.contains("WebSearch")
+        // A broken file is told about, and not replaced.
+        gambit.files.save("/w/permission-rules.json", "{oops")?
+        assert !answer_rules(ready, "allow Edit").1 && gambit.files.read("/w/permission-rules.json") == .Some("{oops")
+    }
+}
