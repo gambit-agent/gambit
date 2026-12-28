@@ -41,6 +41,7 @@ Blood 0.0.25. History and reasons are in [`blood-migration.md`](blood-migration.
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
+| `gambit.pictures` | Images made ready for models, and small versions to show | `image` |
 | `gambit.commands` | Commands and templates people write as files, and filling them in | |
 | `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
 | `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
@@ -80,7 +81,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
 - [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context`, spending limits per conversation or for all
-- [ ] Images
+- [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Partly: drawn with half blocks only, no Kitty or Sixel graphics, and no AVIF
 - [x] Hooks from `hooks.json`, all events. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
 - [ ] Plugins. They are JavaScript; needs a decision
 
@@ -99,7 +100,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 14 themes with `/themes`
 - [x] Welcome screen with the turning chess piece
 - [x] Highlighted code, Markdown with tables
-- [x] Multi-line composer; long pastes are folded into `[Pasted text]`. Partly: a label cannot be opened again
+- [x] Multi-line composer; long pastes are folded into `[Pasted text]`, which `Ctrl+Y` opens
 - [x] `@file` and `@agent` mentions with suggestions, `@template`, `!` commands
 - [x] Prompts of earlier sessions with the arrows and Ctrl+R; Ctrl+S sets one aside
 - [x] Mouse: wheel, scrollbar, clicking folded lines, selecting and copying text. Clicks in dialogs, pickers, menus and the activity drawer. Partly: copying over SSH needs OSC 52
@@ -117,7 +118,8 @@ Done means it works and is tested. Partly says what is missing.
 
 - [x] `-p` with `text`, `json` and `stream-json`
 - [x] `-p` waits for background agents and goes on with their results
-- [ ] `--agent`, `--image`
+- [x] `--image`
+- [ ] `--agent`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
@@ -168,7 +170,6 @@ Done means it works and is tested. Partly says what is missing.
   (`GIT_EXTERNAL_DIFF=x git diff`), `sed` beyond printing lines, `sort -ofile`, `hostname name`.
 - The built-in prompt (`blood/prompt/builtin.blood`) only describes what this version can do. Extend
   it with each feature, from `system.prompt.md`.
-- Images in older conversations are left out when they are continued.
 - Blood's TLS is unaudited, and it carries the API key. This has to change before Blood ships by
   default.
 

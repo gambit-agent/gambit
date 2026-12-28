@@ -27,3 +27,46 @@ pub fn copy_text(text: str) -> bool needs { std.sys.Process } {
     }
     false
 }
+
+/// Saves the image on the clipboard as the file `CLIP` and says so, or prints the text there. In
+/// base64, because the console would change it.
+const WINDOWS_PASTE: str = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $$i = [Windows.Forms.Clipboard]::GetImage(); if ($$i -ne $$null) { $$i.Save('CLIP', [Drawing.Imaging.ImageFormat]::Png); 'image' } else { $$t = Get-Clipboard -Raw; if ($$t) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($$t)) } }"
+const MAC_PASTE: str = "osascript -e 'set f to open for access POSIX file \"CLIP\" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1 && echo image || pbpaste | base64"
+const LINUX_PASTE: str = "if wl-paste --type image/png > 'CLIP' 2>/dev/null && [ -s 'CLIP' ]; then echo image; elif xclip -selection clipboard -t image/png -o > 'CLIP' 2>/dev/null && [ -s 'CLIP' ]; then echo image; else { wl-paste --no-newline 2>/dev/null || xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null; } | base64; fi"
+const PASTE_LIMIT_NS: u64 = 15_000_000_000
+
+/// What is on the clipboard.
+pub enum Clip {
+    Picture { picture: gambit.providers.Picture },
+    Text { text: str },
+    Nothing { why: str },
+}
+
+/// Reads the clipboard with the programs of the system. `folder` is for the image on its way.
+pub fn read_clipboard(folder: str) -> Clip needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let name = std.Uuid.v4() ?? return .Nothing("The clipboard could not be read.")
+    let path = gambit.paths.join(folder, "clip-${name.text()}.png")
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    let program: Vec<str> = match std.os.target() {
+        .Windows => ["powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command", WINDOWS_PASTE.replace("CLIP", path.replace("'", "''"))],
+        .MacOs => ["sh", "-c", MAC_PASTE.replace("CLIP", path)],
+        _ => ["sh", "-c", LINUX_PASTE.replace("CLIP", path)],
+    }
+    let cmd = std.sys.argv_command(program)
+    let printed = try gambit.tools.run_with_input(cmd, "", PASTE_LIMIT_NS, { => false })
+    let picture = try gambit.pictures.load(path)
+    if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.remove(path) ?? ()
+    }
+    let .Ok(said) = printed else { return .Nothing("The clipboard could not be read.") }
+    if said.stdout.trim() == "image" {
+        return match picture {
+            .Ok(found) => .Picture(gambit.providers.Picture { name: "pasted-image.png", ..found }),
+            .Err(error) => .Nothing(error.message),
+        }
+    }
+    let coded = std.text.join(said.stdout.split_whitespace(), "")
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(coded), .Standard) ?? []
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.is_empty() { .Nothing("There is nothing on the clipboard.") } else { .Text(text) }
+}

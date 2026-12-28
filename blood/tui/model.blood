@@ -28,6 +28,8 @@ pub struct Block {
     pub call: Option<Call> = .None,
     /// Files attached to a message of the user.
     pub files: Vec<str> = [],
+    /// Images of the message, ready to be drawn.
+    pub images: Vec<Shown> = [],
     /// When an answer ended, shown below it.
     pub time: str = "",
     /// True while deltas still append to this block.
@@ -44,6 +46,8 @@ pub struct Block {
 @derive(std.Eq, std.Show)
 pub enum Job {
     Run { prompt: str },
+    /// The same with images.
+    RunWith { prompt: str, pictures: Vec<gambit.providers.Picture> },
     /// Go on with what arrived on the board.
     Continue,
     /// Run a prompt with the instructions of a skill.
@@ -92,6 +96,10 @@ pub enum Job {
 pub enum Chore {
     /// Put text on the clipboard.
     Copy { text: str },
+    /// Put what is on the clipboard into the message.
+    ReadClipboard,
+    /// A file that was dropped on the terminal: attach or mention it, or paste the text.
+    TakePath { path: str, text: str },
     /// Keep what was sent for later sessions.
     KeepInput { text: str },
     /// Read what an agent said and did in an earlier run of Gambit.
@@ -204,6 +212,10 @@ pub enum Msg {
     Compacting,
     /// Tokens that the system prompt and the tools take in every request.
     Overhead { tokens: u64 },
+    /// An image for the message being written.
+    Attach { picture: gambit.providers.Picture, small: Option<gambit.pictures.Preview> },
+    /// Text for it, from the clipboard or for a file.
+    Insert { text: str },
     /// Command files, and the agents that a message can name.
     Known { commands: Vec<SlashCommand>, agents: Vec<(str, str)> },
     /// What was sent in earlier sessions, oldest first.
@@ -347,6 +359,11 @@ pub struct AppState {
     /// Long pasted texts, which the composer shows as labels.
     pub pastes: Vec<Pasted> = [],
     pub paste_count: u64 = 0,
+    /// Images for the message, with their labels.
+    pub images: Vec<Attached> = [],
+    pub image_count: u64 = 0,
+    /// Looking at images and long pastes in full.
+    pub peek: Option<Peek> = .None,
     /// The message that the last answer offered for the next step.
     pub offer: str = "",
 
@@ -645,6 +662,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.context = s.context - std.num.min(s.overhead, s.context) + tokens
             s.overhead = tokens
         }
+        .Attach { picture, small } => attach(mut s, picture, small),
+        .Insert(text) => insert_paste(mut s, text),
         .Known { commands, agents } => {
             s.commands = commands.clone()
             s.agents = agents.clone()
@@ -735,7 +754,8 @@ pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
         }
         if record.role == "user" {
             let sent = gambit.mentions.split_attached(text)
-            out.push(Block { kind: .User, text: sent.content, files: sent.files })
+            let images: Vec<Shown> = gambit.session.pictures_of(data).map { picture => shown_of(picture, gambit.pictures.preview(picture)) }
+            out.push(Block { kind: .User, text: sent.content, files: sent.files, images })
             continue
         }
         if data.runtimeNotice ?? false {

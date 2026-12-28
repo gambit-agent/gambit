@@ -654,3 +654,16 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   not fit, class diagrams and mistakes show the source. A block is only drawn once it is complete.
 - `blood bench blood/markdown/diagram_bench_tests.blood`: 0.01 ms for a usual chart, 0.2 ms for the
   largest.
+
+### Images (2026-12-27)
+
+- **New package:** `gambit.pictures`. Blood's `image` checks a file and makes it smaller when it is
+  larger than providers take (2,000 pixels, 5 MB). All three request formats carry images, and a
+  continued conversation has them again.
+- In the terminal they are drawn with half blocks. Blood's `tui` knows no Kitty or Sixel graphics.
+- What came with a prompt (a skill's limit, images, a first call) is one field, `given`, that nobody
+  who is started from the turn gets. Before that, the explorers of `/swarm` inherited the call that
+  starts explorers, and three became 363.
+- **Checked** on Windows 11: a vision model named the shapes in a dropped image and with `--image`;
+  `/swarm` starts three agents. The clipboard was only read, not tried with an image on it, and its
+  commands for macOS and Linux have not been run.

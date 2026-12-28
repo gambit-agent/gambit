@@ -1,0 +1,160 @@
+/// Reading images from files and the clipboard, and drawing them with half blocks.
+namespace gambit.pictures
+
+const MAX_BYTES: u64 = 20_000_000
+/// Pixels of a preview at most: one across and two down for each cell.
+const PREVIEW_W: u32 = 160
+const PREVIEW_H: u32 = 100
+
+/// Why a file is no picture; `message` is for the user.
+@derive(std.Eq, std.Show)
+pub struct PictureError {
+    pub message: str,
+}
+
+/// A small version, as `0xRRGGBB` row by row.
+@derive(std.Eq, std.Show)
+pub struct Preview {
+    pub w: u64,
+    pub h: u64,
+    pub pixels: Vec<u32>,
+}
+
+/// Whether a file is called like an image that can be read.
+pub fn is_image_name(name: str) -> bool {
+    let lower = std.text.lower(name.trim())
+    for ending in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] {
+        if lower.ends_with(ending) {
+            return true
+        }
+    }
+    false
+}
+
+fn mime_of(format: image.Format) -> str {
+    match format {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Bmp => "image/bmp",
+        .Qoi => "image/qoi",
+        .Ppm => "image/x-portable-pixmap",
+    }
+}
+
+/// An image the way providers take it: made smaller when it is larger than they allow.
+pub fn from_bytes(bytes: [u8], name: str) -> gambit.providers.Picture fails { PictureError } {
+    if bytes.is_empty() {
+        fail PictureError { message: "The image is empty." }
+    }
+    if bytes.len() > MAX_BYTES {
+        fail PictureError { message: "Images must be ${MAX_BYTES / 1_000_000} MB or smaller." }
+    }
+    let known = image.probe(bytes, image.Caps {})
+    let .Some(header) = known else { fail PictureError { message: "Unsupported image format. Use PNG, JPEG, GIF, WebP or BMP." } }
+    match image.normalize(bytes, image.Limits.default()) {
+        .Unchanged => gambit.providers.Picture { name: name.clone(), mime: mime_of(header.format), data: std.enc.base64_str(bytes, .Standard) },
+        .Content { bytes: smaller, mime } => gambit.providers.Picture { name: name.clone(), mime: mime.clone(), data: std.enc.base64_str(smaller, .Standard) },
+        .SizeError { w, h, .. } => fail PictureError { message: "The image is too large (${w}×${h})." },
+        .DecodeError => fail PictureError { message: "The image is damaged." },
+        .Unsupported => fail PictureError { message: "Unsupported image format. Use PNG, JPEG, GIF, WebP or BMP." },
+    }
+}
+
+/// The last part of a path, whichever slashes it has.
+fn name_in(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn load(path: str) -> gambit.providers.Picture needs { std.sys.Fs } fails { PictureError } {
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut bytes) catch {
+        std.sys.IoError { .. } => fail PictureError { message: "Image not found: ${path}" }
+    }
+    from_bytes(bytes.view_of(), name_in(path))?
+}
+
+/// Something dropped on the terminal, which arrives as its path: maybe in quotes or as an address.
+/// `.None` for any other text.
+pub fn dropped_path(text: str) -> Option<str> {
+    let path = text.trim().clone()
+    if path.is_empty() || path.contains("\n") || path.len() > 1_000 {
+        return .None
+    }
+    let first = path.byte(0)
+    if path.len() > 2 && (first == '"' || first == '\'') && path.byte(path.len() - 1) == first {
+        path = path[1..path.len() - 1].clone()
+    }
+    if std.text.lower(path).starts_with("file://") {
+        let rest = ""
+        std.url.decode_component(path[7..], mut rest) ?? return .None
+        // `/C:/x` is a path of Windows.
+        path = if rest.len() > 2 && rest.byte(0) == '/' && rest.byte(2) == ':' { rest[1..].clone() } else { rest }
+    } else if !(std.path.host_flavor() is .Windows) {
+        path = path.replace("\\ ", " ")
+    }
+    if gambit.paths.is_absolute(path) { .Some(path) } else { .None }
+}
+
+/// A small version to show. `.None` when it cannot be read.
+pub fn preview(picture: gambit.providers.Picture) -> Option<Preview> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) ?? return .None
+    let whole = image.decode(bytes, image.Caps {}) ?? return .None
+    if whole.w == 0 || whole.h == 0 {
+        return .None
+    }
+    let share = std.f64.min(1.0, std.f64.min(PREVIEW_W.to_f64() / whole.w.to_f64(), PREVIEW_H.to_f64() / whole.h.to_f64()))
+    let w = std.num.max(1u32, (whole.w.to_f64() * share).round().to_u32())
+    let h = std.num.max(1u32, (whole.h.to_f64() * share).round().to_u32())
+    let small = image.resize(whole, w, h) ?? return .None
+    let pixels: Vec<u32> = []
+    for i in 0..w.to_u64() * h.to_u64() {
+        // What is transparent is dark.
+        let alpha = small.pixels[i * 4 + 3].to_u32()
+        let color: u32 = 0
+        for k in 0..3u64 {
+            color = color << 8 | (small.pixels[i * 4 + k].to_u32() * alpha + 32 * (255 - alpha)) / 255
+        }
+        pixels.push(color)
+    }
+    .Some(Preview { w: w.to_u64(), h: h.to_u64(), pixels })
+}
+
+/// The preview in rows of cells, each with the colours of its upper and its lower half. It keeps its
+/// shape and is never made larger.
+pub fn Preview.cells(small: Preview, cols: u64, rows: u64) -> Vec<Vec<(u32, u32)>> {
+    let share = std.f64.min(1.0, std.f64.min(cols.to_f64() / small.w.to_f64(), (rows * 2).to_f64() / small.h.to_f64()))
+    let w = std.num.max(1, (small.w.to_f64() * share).round().to_u64())
+    let h = std.num.max(1, (small.h.to_f64() * share).round().to_u64())
+    let out: Vec<Vec<(u32, u32)>> = []
+    for row in 0..(h + 1) / 2 {
+        let line: Vec<(u32, u32)> = []
+        for col in 0..w {
+            let upper = small.mean(col, row * 2, w, h)
+            line.push((upper, if row * 2 + 1 < h { small.mean(col, row * 2 + 1, w, h) } else { upper }))
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// The mean colour of the pixels that become the pixel `x`, `y` of a picture of `w` by `h`.
+fn Preview.mean(small: Preview, x: u64, y: u64, w: u64, h: u64) -> u32 {
+    let (x0, y0) = (x * small.w / w, y * small.h / h)
+    let (x1, y1) = (std.num.max(x0 + 1, (x + 1) * small.w / w), std.num.max(y0 + 1, (y + 1) * small.h / h))
+    let (red, green, blue): (u32, u32, u32) = (0, 0, 0)
+    let count: u32 = 0
+    for row in y0..std.num.min(y1, small.h) {
+        for col in x0..std.num.min(x1, small.w) {
+            let color = small.pixels[row * small.w + col]
+            red += color >> 16
+            green += (color >> 8) & 255
+            blue += color & 255
+            count += 1
+        }
+    }
+    let count = std.num.max(count, 1)
+    red / count << 16 | green / count << 8 | blue / count
+}
