@@ -197,10 +197,10 @@ pub fn seccomp_filter() -> Vec<u8> { seccomp_filter_for(std.os.host_cpu()) }
 /// path, or `.None` when it cannot be written.
 pub fn write_seccomp(data_dir: str) -> Option<str> needs { std.sys.Fs } {
     let folder = gambit.paths.join(data_dir, "tmp")
-    let path = gambit.paths.join(folder.clone(), "sandbox-seccomp.bpf")
+    let path = gambit.paths.join(folder, "sandbox-seccomp.bpf")
     try {
         std.sys.Fs.make_dir_all(folder)?
-        std.sys.Fs.write(path.clone(), seccomp_filter())?
+        std.sys.Fs.write(path, seccomp_filter())?
         .Some(path)
     } catch {
         std.sys.IoError { .. } => .None,
@@ -234,7 +234,7 @@ pub fn detect() -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process
         let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
         let path = gambit.paths.join(dir, "gambit-sandbox-probe-${std.sys.Process.pid()}.bpf")
         let written = try {
-            std.sys.Fs.write(path.clone(), seccomp_filter())?
+            std.sys.Fs.write(path, seccomp_filter())?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -242,9 +242,9 @@ pub fn detect() -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process
         if !written {
             return Availability { backend: .None, reason: "no sandbox on this system: the seccomp filter could not be written" }
         }
-        seccomp_file = path.clone()
+        seccomp_file = path
     }
-    let probe = probe_command(backend, seccomp_file.clone())
+    let probe = probe_command(backend, seccomp_file)
     std.sys.timeout(mut probe, PROBE_TIMEOUT_NS)
     let worked = try {
         let out = std.sys.Process.run_status(probe)?
@@ -253,7 +253,7 @@ pub fn detect() -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process
         std.sys.IoError { .. } => false,
     }
     if !seccomp_file.is_empty() {
-        try { std.sys.Fs.remove(seccomp_file)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove(seccomp_file)?; true } catch { std.sys.IoError { .. } => false }
     }
     if worked {
         found
@@ -391,13 +391,13 @@ pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
             writable.push(real)
         }
     }
-    let git = gambit.paths.join(root.clone(), ".git")
+    let git = gambit.paths.join(root, ".git")
     let inner: Vec<str> = [
-        gambit.paths.join(git.clone(), "hooks"),
-        gambit.paths.join(git.clone(), "config"),
-        gambit.paths.join(git.clone(), "commondir"),
-        gambit.paths.join(git.clone(), "config.worktree"),
-        gambit.paths.join(git.clone(), "info"),
+        gambit.paths.join(git, "hooks"),
+        gambit.paths.join(git, "config"),
+        gambit.paths.join(git, "commondir"),
+        gambit.paths.join(git, "config.worktree"),
+        gambit.paths.join(git, "info"),
         gambit.paths.join(root, ".gambit"),
     ]
     if is_dir(git) {
@@ -417,10 +417,10 @@ pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
 /// them, and the host workspace is left as it was.
 pub fn ensure_protected(policy: Policy) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let root = policy.workspace
-    let git = gambit.paths.join(root.clone(), ".git")
-    let config = gambit.paths.join(git.clone(), "config")
-    let commondir = gambit.paths.join(git.clone(), "commondir")
-    let worktree = gambit.paths.join(git.clone(), "config.worktree")
+    let git = gambit.paths.join(root, ".git")
+    let config = gambit.paths.join(git, "config")
+    let commondir = gambit.paths.join(git, "commondir")
+    let worktree = gambit.paths.join(git, "config.worktree")
     let remove: Vec<str> = []
     for path in policy.protected {
         if exists(path) {
@@ -429,12 +429,12 @@ pub fn ensure_protected(policy: Policy) -> Result<Vec<str>, str> needs { std.sys
         let made = if path == commondir {
             // A missing commondir is written as the repository's own git folder, so git inside the
             // sandbox works as usual while the file stays read-only.
-            try { std.sys.write_text(path.clone(), "${git}
+            try { std.sys.write_text(path, "${git}
 ")?; true } catch { std.sys.IoError { .. } => false }
         } else if path == config || path == worktree {
-            try { std.sys.write_text(path.clone(), "")?; true } catch { std.sys.IoError { .. } => false }
+            try { std.sys.write_text(path, "")?; true } catch { std.sys.IoError { .. } => false }
         } else {
-            try { std.sys.Fs.make_dir_all(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+            try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
         }
         if !made {
             cleanup(remove)
@@ -449,7 +449,7 @@ pub fn ensure_protected(policy: Policy) -> Result<Vec<str>, str> needs { std.sys
 /// empty again. Best effort: what is gone or changed stays.
 pub fn cleanup(remove: Vec<str>) needs { std.sys.Fs } {
     for path in remove {
-        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -602,7 +602,7 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
 /// How `bwrap` runs `bash -lc command`. With a seccomp file, a wrapper shell opens it on fd 3 and
 /// execs bwrap, so the filter reaches bwrap without the sandbox ever seeing it writable.
 pub fn bwrap_invocation(policy: Policy, bash: str, command: str, folder: str) -> Invocation {
-    let args = bwrap_args(policy.clone(), bash, command, folder)
+    let args = bwrap_args(policy, bash, command, folder)
     if policy.seccomp_file.is_empty() {
         return Invocation { program: BWRAP.clone(), args }
     }
@@ -613,7 +613,7 @@ pub fn bwrap_invocation(policy: Policy, bash: str, command: str, folder: str) ->
     }
     out = "${out} 3< ${shell_quote(policy.seccomp_file)}"
     let wrap: Vec<str> = ["-c", out]
-    Invocation { program: "bash".clone(), args: wrap }
+    Invocation { program: "bash", args: wrap }
 }
 
 /// How a command is started under the sandbox backend.
