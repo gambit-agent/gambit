@@ -1,0 +1,61 @@
+/// `/recap`: one request to a model for a short summary of where the conversation stands. The
+/// answer belongs to the user; it is not saved and changes nothing in the conversation.
+namespace gambit.agent
+
+/// What a recap came to. `text` is the recap, or empty when there is an error or it was stopped.
+@derive(std.Eq, std.Show)
+pub struct RecapOutcome {
+    pub text: str,
+    pub usage: gambit.providers.Usage,
+    pub error: Option<str> = .None,
+}
+
+/// Asks the model for a recap of `messages`. `compaction_model` is used when it is set, as for
+/// summaries. The request and its cost are recorded like other side requests.
+pub fn recap_now(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) -> RecapOutcome needs {
+    Frontend,
+    Model,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let chosen = (cfg.compaction_model ?? cfg.model).clone()
+    let plan_cfg = AgentConfig {
+        model: chosen,
+        model_host: if cfg.compaction_model.is_none() { cfg.model_host.clone() } else { .None },
+        reasoning_effort: .None,
+        ..cfg.clone()
+    }
+    let tokens = gambit.compaction.count_tokens(messages)
+    let plan = plan_request(plan_cfg, "recap", 0, 0.0, { => tokens })
+    if plan.refused is .Some(why) {
+        return RecapOutcome { text: "", usage: gambit.providers.Usage {}, error: .Some(why.clone()) }
+    }
+    let window = if plan.model == cfg.model {
+        if cfg.window == 0 { window_of(cfg.model) } else { cfg.window }
+    } else {
+        window_of(plan.model)
+    }
+    let request = gambit.compaction.recap_request(messages, plan.model, window)
+    let asked = std.perf.now_ns()
+    let answer = try Model.step(gambit.providers.ChatRequest { effort: plan.effort.clone(), ..request }, false)
+    tell_answer(cfg, "recap", plan.model, answer, std.perf.now_ns() - asked)
+    match answer {
+        .Ok(turn) => {
+            spend(cfg, board, .Recap, plan.model, turn.usage, 0)
+            if Frontend.stopped() {
+                return RecapOutcome { text: "", usage: turn.usage, error: .None }
+            }
+            let text = (turn.message.content ?? "").trim().clone()
+            if text.is_empty() {
+                return RecapOutcome { text: "", usage: turn.usage, error: .Some("The model gave no recap.") }
+            }
+            RecapOutcome { text, usage: turn.usage, error: .None }
+        }
+        .Err(error) => RecapOutcome {
+            text: "",
+            usage: gambit.providers.Usage {},
+            error: if Frontend.stopped() { .None } else { .Some(error.text()) },
+        },
+    }
+}

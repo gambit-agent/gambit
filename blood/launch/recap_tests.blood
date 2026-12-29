@@ -1,0 +1,58 @@
+namespace gambit.launch
+
+priv fn bump_calls(calls: std.sync.Atomic<u64>) -> u64 { calls.fetch_add(1, .Relaxed) }
+
+layer Model.RecapFake(calls: view std.sync.Atomic<u64>): gambit.agent.Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let _ = bump_calls(calls)
+        let prompt = request.messages[0].content ?? ""
+        let text = "- Asked: fix the parser\n- Done: fixed it\n- Open: tests\nMODEL=${request.model}\nSYSTEM=${request.system}\nASK=${prompt}"
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(text), []),
+            usage: gambit.providers.Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.25 },
+            finish_reason: .None,
+            model: .None,
+            reasoning: "",
+        }
+    }
+    fn window(id: str) -> u64 { 100_000 }
+}
+
+layer Frontend.RecapSilent: gambit.agent.Frontend {
+    fn show(event: gambit.agent.Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: false } }
+    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+test "recap asks once with the compaction model, costs it, and leaves the conversation as it was" {
+    let calls = std.sync.Atomic.new(0u64)
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.RecapSilent, Model.RecapFake(calls) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        assert recap_messages(session)? is .None && calls.load(.Relaxed) == 0
+        session.add_user("fix the parser")?
+        session.add_event(.Said { text: "fixed it" })?
+        session.set_title("Parser")?
+        let before = session.records()?
+        let before_text = std.sys.Fs.read_text(session.transcript_path())?
+        let history = recap_messages(session)? ?? []
+        assert !history.is_empty()
+        let cfg = gambit.agent.AgentConfig {
+            compaction_model: .Some("cheap/model"),
+            session: session.id.clone(),
+            data_dir: "/w",
+            ..ready.agent.clone()
+        }
+        let done = gambit.agent.recap_now(gambit.agent.AgentConfig { model: "m", ..cfg }, .None, history)
+        assert done.error.is_none() && done.text.contains("- Asked: fix the parser") && done.usage.cost == 0.25
+        assert done.text.contains("MODEL=cheap/model") && done.text.contains("SYSTEM=You write a short recap")
+        assert done.text.contains("<transcript>") && done.text.contains("fix the parser") && !done.text.contains("Conversation title")
+        assert calls.load(.Relaxed) == 1
+        assert session.records()?.len() == before.len() && std.sys.Fs.read_text(session.transcript_path())? == before_text
+        let entries = gambit.usage.Book { data_dir: "/w", session: session.id.clone() }.entries()
+        assert entries.len() == 1 && entries[0].source == "recap" && entries[0].modelId == "cheap/model" && entries[0].costUsd == 0.25
+    }
+}
