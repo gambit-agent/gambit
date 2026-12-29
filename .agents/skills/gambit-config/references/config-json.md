@@ -51,7 +51,7 @@ A key or address in `providers` comes before the environment. The entries are re
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL` and `LMSTUDIO_BASE_URL` do not count in a `.env` file: a folder must not say where keys go or where settings are.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` and `PROJECT_DOC_FALLBACK_FILENAMES` do not count in a `.env` file: a folder must not say where keys go, where settings are or which files are read.
 
 | Variable | Meaning |
 |---|---|
@@ -61,6 +61,6 @@ Read when Gambit starts, also from a `.env` file in the folder where it starts. 
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
-| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas. One that leads out of the folder is ignored |
+| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | Keys of providers | See the table above |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR` | For `gambit update`: from where, and where to |

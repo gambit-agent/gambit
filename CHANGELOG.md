@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - A `.env` file in a folder can no longer say where your keys are sent (`OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`) or where your settings are (`GAMBIT_DATA_HOME`). Before, starting Gambit in a folder from somebody else could send your provider key to their server, or run a program of theirs, without a question. Set these variables in your environment instead; Gambit tells you when it ignores one.
-- `PROJECT_DOC_FALLBACK_FILENAMES` can no longer name a file outside of the folder. Before, the `.env` of a folder from somebody else could have any file of yours sent to your provider as part of the instructions.
+- The same goes for `PROJECT_DOC_FALLBACK_FILENAMES`. Before, such a file could have any other file of yours sent to your provider as part of the instructions.
 
 ## [0.28.0] — 2026-12-29
 

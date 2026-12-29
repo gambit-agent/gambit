@@ -25,7 +25,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 
 ![The list of themes](images/themes.png)
 
-Environment variables, also from a `.env` file in the folder where Gambit starts. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL` and `LMSTUDIO_BASE_URL` do not count there, because a folder must not say where your keys go or where your settings are; set them in your environment.
+Environment variables, also from a `.env` file in the folder where Gambit starts. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` and `PROJECT_DOC_FALLBACK_FILENAMES` do not count there, because a folder must not say where your keys go, where your settings are or which files are read; set them in your environment.
 
 | Variable | Meaning |
 |---|---|
@@ -35,7 +35,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
-| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas. One that leads out of the folder is ignored |
+| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
 | `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` | Address of OpenRouter, and of LM Studio (`http://localhost:1234/v1`) |
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
