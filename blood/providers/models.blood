@@ -325,6 +325,8 @@ pub fn check(provider: Provider, access: Access) -> Option<ChatError> needs {
 @derive(std.Json)
 struct LocalModel {
     id: str = "",
+    /// `vlm` for one that sees images, `llm` for one that does not.
+    type: str = "",
     loaded_context_length: Option<u64> = .None,
     max_context_length: Option<u64> = .None,
 }
@@ -332,7 +334,7 @@ struct LocalModel {
 @derive(std.Json)
 struct LocalModels { data: Vec<LocalModel> = [] }
 
-/// LM Studio tells elsewhere with what window a model is loaded.
+/// LM Studio tells elsewhere with what window a model is loaded, and whether it sees images.
 fn with_windows(models: Vec<ModelInfo>, access: Access) -> Vec<ModelInfo> needs {
     http.Tls,
     std.sys.Net,
@@ -341,16 +343,25 @@ fn with_windows(models: Vec<ModelInfo>, access: Access) -> Vec<ModelInfo> needs 
     http.HostLookup,
 } {
     let root = if access.base_url.ends_with("/v1") { access.base_url[0..access.base_url.len() - 3].clone() } else { "${access.base_url}/" }
-    let text = fetch("${root}api/v0/models", .LMStudio, access) ?? return models.clone()
+    with_local(models, fetch("${root}api/v0/models", .LMStudio, access) ?? return models.clone())
+}
+
+fn with_local(models: Vec<ModelInfo>, text: str) -> Vec<ModelInfo> {
     let known = std.json.decode<LocalModels>(text) ?? LocalModels {}
     models.map { model =>
         let size: u64 = model.context_length
+        let images = model.images
         for local in known.data {
             if "lmstudio:${local.id}" == model.id {
                 size = local.loaded_context_length ?? local.max_context_length ?? size
+                images = match local.type {
+                    "vlm" => .Some(true),
+                    "llm" => .Some(false),
+                    _ => .None,
+                }
             }
         }
-        ModelInfo { context_length: size, ..model.clone() }
+        ModelInfo { context_length: size, images, ..model.clone() }
     }
 }
 
