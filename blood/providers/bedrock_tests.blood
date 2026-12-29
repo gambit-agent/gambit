@@ -416,31 +416,30 @@ test "Bedrock refuses a region that could change its host name" {
     }
 }
 
-test "Bedrock keeps thinking after a tool call only when the answer has its reasoning block" {
+/// A tool result was the last thing, and `items` is what the answer before it is kept as.
+priv fn after_call(id: str, items: str) -> ChatRequest {
+    ChatRequest {
+        model: id.clone(),
+        messages: [
+            user_message("x"),
+            Message { original: .Some(Original { model: id.clone(), items: items.clone() }), ..assistant_message(.None, [ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a\"}" } }]) },
+            tool_message("call_1", "contents"),
+        ],
+        effort: .Some("high"),
+        max_tokens: .Some(16_000),
+    }
+}
+
+test "Bedrock keeps thinking after a tool call only when the answer has its thinking" {
     let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
-    let calls: Vec<ToolCall> = [ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a\"}" } }]
-    let thinking = ChatRequest {
-        model: model.id(),
-        messages: [
-            user_message("x"),
-            Message { original: .Some(Original { model: model.id(), items: "[{\"reasoningContent\":{\"reasoningText\":{\"text\":\"Hm\",\"signature\":\"SIG\"}}}]" }), ..assistant_message(.None, calls.clone()) },
-            tool_message("call_1", "contents"),
-        ],
-        effort: .Some("high"),
-        max_tokens: .Some(16_000),
+    for kept in ["{\"reasoningText\":{\"text\":\"Hm\",\"signature\":\"SIG\"}}", "{\"redactedContent\":\"c2VjcmV0\"}"] {
+        let body = bedrock_body(after_call(model.id(), "[{\"reasoningContent\":${kept}},{\"toolUse\":{\"toolUseId\":\"call_1\",\"name\":\"read\",\"input\":{}}}]"), model)
+        assert bedrock_field(body, "additionalModelRequestFields.thinking.type") == "\"enabled\""
+        // Without this the next answer comes without thinking, and the one after it could have none.
+        assert bedrock_field(body, "additionalModelRequestFields.anthropic_beta.0") == "\"interleaved-thinking-2025-05-14\""
     }
-    assert bedrock_field(bedrock_body(thinking, model), "additionalModelRequestFields.thinking.type") == "\"enabled\""
-    let words_only = ChatRequest {
-        model: model.id(),
-        messages: [
-            user_message("x"),
-            Message { original: .Some(Original { model: model.id(), items: "[{\"text\":\"I am thinking about it\"}]" }), ..assistant_message(.None, calls.clone()) },
-            tool_message("call_1", "contents"),
-        ],
-        effort: .Some("high"),
-        max_tokens: .Some(16_000),
-    }
-    assert bedrock_field(bedrock_body(words_only, model), "additionalModelRequestFields.thinking.type") == ""
+    let words = bedrock_body(after_call(model.id(), "[{\"text\":\"My thinking: \\\"reasoningContent\\\" is a field\"}]"), model)
+    assert bedrock_field(words, "additionalModelRequestFields") == ""
 }
 
 test "Bedrock error frames take their code and message from the headers" {
