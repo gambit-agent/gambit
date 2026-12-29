@@ -137,6 +137,19 @@ priv fn config(model: str) -> AgentConfig {
     AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: model.clone(), max_steps: 3 }
 }
 
+test "agents beside the conversation have viewImage unless the model cannot see images" {
+    provide { std.sys.MemFs } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let (direct, _) = offered_tools(cfg, [], false)
+        assert direct.any { tool => tool.function.name == "viewImage" }
+        let limited = AgentConfig { tools: .Some(["viewImage"]), ..cfg.clone() }
+        assert offered_tools(limited, [], false).0.map({ tool => tool.function.name.clone() }) == ["viewImage"]
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")?
+        assert !offered_tools(cfg, [], false).0.any { tool => tool.function.name == "viewImage" }
+        assert !offered_tools(config("m"), [], false).0.any { tool => tool.function.name == "viewImage" }
+    }
+}
+
 test "a turn runs tools until the model answers" {
     provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
         std.sys.Fs.make_dir_all("/w")?
@@ -419,4 +432,83 @@ test "errors in changed files are told, and send a finished answer back twice at
         assert (outcome.messages[5].content ?? "").ends_with("\n- late")
     }
     assert std.sync.Mutex.into_inner(move seen) == ["/w/src/a.ts"]
+}
+
+/// Opens `pic.png`, then says what the tool told it.
+layer Model.Viewer: Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{\"path\":\"pic.png\"}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Calls a tool of a server that answers with a picture, then says what it was told.
+layer Model.McpImage: Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "mcp__s__t", arguments: "{}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// A server whose tool answers with a picture.
+layer Outside.Picture: Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { [] }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> {
+        if call.function.name != "mcp__s__t" { return .None }
+        .Some(gambit.tools.ToolResult { text: "a\n[image image/png] (4 bytes base64)", ok: true, pictures: [gambit.providers.Picture { name: "a.png", mime: "image/png", data: "QUFB" }] })
+    }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
+}
+
+priv const TINY_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+test "the model opens an image and the tool result carries it" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Viewer, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.error.is_none() && outcome.messages.len() == 4 && outcome.messages[2].role == "tool"
+        assert outcome.messages[2].pictures.len() == 1 && outcome.messages[2].pictures[0].name == "pic.png" && outcome.messages[2].pictures[0].mime == "image/png"
+        assert (outcome.messages[2].content ?? "").starts_with("Viewed image pic.png (image/png,")
+    }
+}
+
+test "a model that cannot see images is not offered viewImage, and MCP images stay named only" {
+    provide { Outside.Picture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.McpImage, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")?
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let (direct, _) = offered_tools(cfg, [], false)
+        assert !direct.any { tool => tool.function.name == "viewImage" }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.error.is_none() && outcome.messages[2].pictures.is_empty() && (outcome.messages[2].content ?? "").contains("[image image/png]")
+    }
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Viewer, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")?
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.messages[2].pictures.is_empty() && outcome.messages[2].content == .Some("The current model cannot see images, so viewImage is not available.")
+    }
 }

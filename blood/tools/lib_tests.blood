@@ -32,13 +32,44 @@ priv fn refused(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Pr
 
 test "schemas come from the argument structs" {
     let defs = provide { std.sys.MemFs } { tool_defs(W) }
-    assert defs.len() == 8
+    assert defs.len() == 9
     let read = std.json.Value.parse(defs[0].function.parameters)?
     assert read.get("type")?.as_str() == .Some("object")
     let path = read.get("properties")?.get("path")?
     assert (path.get("description")?.as_str() ?? "").starts_with("Workspace-relative file or directory path")
     let required = read.get("required")?
     assert required.len() == 1 && required.at(0)?.as_str() == .Some("path")
+    assert defs[1].function.name == "viewImage" && defs[1].function.description.contains("image")
+}
+
+const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn png_bytes() -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(PNG), .Standard) ?? [] }
+
+test "viewImage opens pictures under the rules of read" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.Fs.write("/w/pic.png", png_bytes())?
+        std.sys.write_text("/w/note.txt", "hello")?
+        std.sys.Fs.write("/w/empty.png", [])?
+        std.sys.write_text("/secret.png", "x")?
+        let result = ok("viewImage", "{\"path\":\"pic.png\"}")
+        assert result.contains("Viewed image pic.png (image/png, 1 KB).")
+        let opened = call("viewImage", "{\"path\":\"pic.png\"}")
+        assert opened.ok && opened.pictures.len() == 1 && opened.pictures[0].name == "pic.png" && opened.pictures[0].mime == "image/png" && opened.pictures[0].data.starts_with("iVBOR")
+        assert refused("viewImage", "{\"path\":\"nothing.png\"}") == "File not found: nothing.png"
+        assert refused("viewImage", "{\"path\":\"sub\"}") == "Path is a directory, not an image: sub"
+        assert refused("viewImage", "{\"path\":\"note.txt\"}").starts_with("Unsupported image format.")
+        assert refused("viewImage", "{\"path\":\"empty.png\"}").starts_with("The image is empty.")
+        assert refused("viewImage", "{\"path\":\"../secret.png\"}").starts_with("Access denied")
+        assert refused("viewImage", "{\"path\":\"/secret.png\"}").starts_with("Access denied")
+        let hidden = alone(W, "viewImage", "{\"path\":\"pic.png\"}", { _, _ => false }, { => false })
+        assert !hidden.ok && hidden.text.starts_with("Access denied")
+        assert refused("viewImage", "{\"path\":\" \"}") == "Parameter \"path\" must be a non-empty string."
+        std.sys.Fs.write("/w/huge.png", Vec.filled<u8>(gambit.pictures.MAX_BYTES + 1, 0))?
+        assert refused("viewImage", "{\"path\":\"huge.png\"}").contains("20 MB or smaller")
+        assert call_facts("viewImage", "{\"path\":\"pic.png\"}") == CallFacts { tool: "viewImage", paths: ["pic.png"] }
+    }
 }
 
 test "calls with wrong arguments explain what is wrong" {
@@ -80,6 +111,7 @@ test "tools stay inside the workspace" {
         std.sys.write_text("/secret.txt", "s")?
         for path in ["../secret.txt", "/secret.txt", "/workshop/x.txt", "a/../../secret.txt"] {
             assert refused("read", "{\"path\":\"${path}\"}").starts_with("Access denied")
+            assert refused("viewImage", "{\"path\":\"${path}\"}").starts_with("Access denied")
             assert refused("write", "{\"path\":\"${path}\",\"content\":\"x\"}").starts_with("Access denied")
         }
         let patch = "{\"patch\":\"--- a/../secret.txt\\n+++ b/../secret.txt\\n@@ -1 +1 @@\\n-s\\n+t\\n\"}"
@@ -236,11 +268,11 @@ test "memories and skills are tools once there is a place for them" {
     let ws = Workspace { root: "/w", memory: .Some(memory), shelves: gambit.skills.shelves("/w", "/data", .None) }
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w")?
-        assert tool_defs(ws).len() == 10
+        assert tool_defs(ws).len() == 11
         gambit.files.save("/w/.agents/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\nallowed-tools: Read, Bash(git add:*)\n---\nDo it.")?
         let defs = tool_defs(ws)
-        assert defs.len() == 11 && defs[10].function.description.contains("- tidy (project) — Tidies up")
-        assert defs[8].function.parameters.contains("\"enum\":[\"user\",\"feedback\",\"project\",\"reference\"]")
+        assert defs.len() == 12 && defs[11].function.description.contains("- tidy (project) — Tidies up")
+        assert defs[9].function.parameters.contains("\"enum\":[\"user\",\"feedback\",\"project\",\"reference\"]")
 
         let note = "{\"type\":\"project\",\"name\":\"Host\",\"description\":\"Runs on Fly\",\"content\":\"Fly\"}"
         assert run_in(ws, "writeMemory", note).text == "Saved project memory \"Host\" (this project)."

@@ -1,0 +1,52 @@
+/// `viewImage`: opening an image for the model to see.
+namespace gambit.tools
+
+/// A file size as short English, such as `12 KB` or `1.5 MB`.
+fn size_text(bytes: u64) -> str {
+    if bytes >= 1_000_000 {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_000_000.0, 1)} MB"
+    } else {
+        "${std.num.max(bytes / 1_000, 1)} KB"
+    }
+}
+
+fn image_name(display: str) -> str {
+    let parts = display.replace("\\", "/").split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() { "image" } else { name }
+}
+
+/// Reads an image under the rules of `read`, checks that no rule keeps it from being shown, and
+/// makes it ready for the model.
+pub fn view_image(ws: Workspace, args: ViewImageArgs, visible: |str, str| -> bool) -> ToolResult needs { std.sys.Fs } {
+    let target = readable(ws, args.path) catch {
+        ToolError { message } => return ToolResult { text: message.clone(), ok: false }
+    }
+    if !visible(target.display.clone(), target.real.clone()) {
+        return ToolResult { text: "Access denied: ${target.display} may not be read by a permission rule.", ok: false }
+    }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path)) catch {
+        std.sys.IoError { .. } => return ToolResult { text: "File not found: ${target.display}", ok: false }
+    }
+    if stat.kind is .Dir {
+        return ToolResult { text: "Path is a directory, not an image: ${target.display}", ok: false }
+    }
+    if !(stat.kind is .File) {
+        return ToolResult { text: "Path is not a regular file: ${target.display}", ok: false }
+    }
+    if stat.len > gambit.pictures.MAX_BYTES {
+        return ToolResult { text: "Images must be ${gambit.pictures.MAX_BYTES / 1_000_000} MB or smaller: ${target.display}", ok: false }
+    }
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(target.path, mut bytes) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .NotFound { "File not found" } else { "Cannot read image" }
+            return ToolResult { text: "${why}: ${target.display}", ok: false }
+        }
+    }
+    let picture = gambit.pictures.from_bytes(bytes.view_of(), image_name(target.display)) catch {
+        gambit.pictures.PictureError { message } => return ToolResult { text: "${message} (${target.display})", ok: false }
+    }
+    let text = "Viewed image ${target.display} (${picture.mime}, ${size_text(bytes.view_of().len)})."
+    ToolResult { text, ok: true, pictures: [picture] }
+}
