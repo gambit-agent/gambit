@@ -341,7 +341,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
 
 /// Runs one call the model asked for, if it may run, between the hooks for it. `offered` are the
 /// tools there are.
-fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: gambit.providers.ToolCall, mut limits: SkillLimits) -> (gambit.tools.ToolResult, ToolStatus) needs {
+fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: gambit.providers.ToolCall, mut limits: SkillLimits, messages: Vec<gambit.providers.Message>, upto: u64) -> (gambit.tools.ToolResult, ToolStatus) needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -359,7 +359,7 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     } else if ready.call.function.name.starts_with(gambit.plugins.TOOL_PREFIX) {
         run_plugin(cfg, board, active, offered, ready.call)
     } else {
-        do_call(cfg, board, active, ready.call)
+        do_call(cfg, board, active, ready.call, messages, upto)
     }
     if result.active is .Some(skill) {
         limits.add(skill)
@@ -373,7 +373,7 @@ fn guard_for(tool: str) -> gambit.permissions.ReadGuard needs { Frontend } {
     if gambit.tools.is_search(tool) { Frontend.read_guard() } else { gambit.permissions.ReadGuard.shut() }
 }
 
-fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
+fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, messages: Vec<gambit.providers.Message>, upto: u64) -> gambit.tools.ToolResult needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -387,7 +387,7 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if Outside.run(call) is .Some(done) {
         return done.clone()
     }
-    if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments) is .Some(done) {
+    if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments, messages, upto) is .Some(done) {
         return done.clone()
     }
     let guard = guard_for(call.function.name)
@@ -397,7 +397,14 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
             call.function.name,
             call.function.arguments,
             { name, real => guard.allows(name, real) },
-            { => Frontend.stopped() },
+            { =>
+                if Frontend.stopped() {
+                    true
+                } else {
+                    offer_snapshot_prefix(cfg, board, messages, upto)
+                    false
+                }
+            },
         )
     }
 }
@@ -495,11 +502,17 @@ pub fn AgentConfig.begin_changes(mut cfg: AgentConfig) needs { std.sys.Clock } {
 
 /// Copies the main conversation for a side conversation that asked, only then.
 fn offer_snapshot(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) {
+    offer_snapshot_prefix(cfg, board, messages, messages.len())
+}
+
+/// Offers the first `upto` messages as the complete point, such as the last request's messages
+/// while its tool calls run.
+fn offer_snapshot_prefix(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>, upto: u64) {
     let .Some(shared) = board else { return }
     if cfg.side || !cfg.me.is_empty() {
         return
     }
-    shared.offer_snapshot(messages)
+    shared.offer_snapshot_prefix(messages, upto)
 }
 
 /// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
@@ -625,6 +638,8 @@ pub fn run_prompt(
         if !is_over && !said.is_empty() {
             Frontend.show(Event.Said { text: said.clone() })
         }
+        // The last request's messages are the complete point while this answer's tools run.
+        let last_request_len = messages.len()
         if !is_over && (!said.is_empty() || !calls.is_empty()) {
             messages.push(if Frontend.stopped() { gambit.providers.assistant_message(turn.message.content.clone(), []) } else { turn.message.clone() })
         }
@@ -658,7 +673,7 @@ pub fn run_prompt(
                     .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
                 }
             } else {
-                run_call(cfg, board, offered, real, mut limits)
+                run_call(cfg, board, offered, real, mut limits, messages, last_request_len)
             }
             let output = result.text.clone()
             // Each piece of work may take as many steps as an agent of its own.

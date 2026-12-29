@@ -62,3 +62,61 @@ test "a side command without the terminal UI says it needs one" {
         }
     }
 }
+
+test "a side conversation falls back to the saved file when no snapshot comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-side-fallback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let data = gambit.paths.join(root, "data")
+        std.sys.Fs.make_dir_all(data)?
+        let session = gambit.session.start(data, root)?
+        session.add_prompt("main question", "Time: now")?
+        let expected = gambit.session.to_messages(session.records()?)
+        let cfg = gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }, model: "m", session: session.id.clone(), data_dir: data }
+        let ran = side_test_with_board({ board =>
+            assert start_side(board, cfg.clone(), "side-1", "why?")
+            let tasks = board.tasks(cfg.session)
+            assert tasks.len() == 1 && tasks[0].id == "side-1" && tasks[0].title == "why?"
+            let .Some((_, .Side(side))) = board.work_of(1) else { assert false; return }
+            assert side.history == expected
+        })
+        assert ran
+    }
+}
+
+priv fn side_race_pause() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (SNAPSHOT_WAIT_NS - 2_000_000).to_i64() })
+}
+
+test "a snapshot offered just as the fallback begins starts exactly one side conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-side-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let data = gambit.paths.join(root, "data")
+        std.sys.Fs.make_dir_all(data)?
+        let session = gambit.session.start(data, root)?
+        session.add_prompt("main question", "Time: now")?
+        let expected = gambit.session.to_messages(session.records()?)
+        let offered: Vec<gambit.providers.Message> = [gambit.providers.user_message("offered")]
+        let cfg = gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }, model: "m", session: session.id.clone(), data_dir: data }
+        let ran = side_test_with_board({ board =>
+            let during = offered.clone()
+            scope {
+                let starter = fork { start_side(board, cfg.clone(), "side-1", "why?") }
+                side_race_pause()
+                board.offer_snapshot(during)
+                assert std.tasks.Task.join_ok(move starter)
+            }
+            let tasks = board.tasks(cfg.session)
+            assert tasks.len() == 1 && tasks[0].id == "side-1" && board.task("side-1").is_some()
+            let .Some((_, .Side(side))) = board.work_of(1) else { assert false; return }
+            assert side.history == expected || side.history == offered
+            // An offer after the fallback began adds no second side conversation.
+            board.offer_snapshot(offered)
+            assert board.tasks(cfg.session).len() == 1 && board.work_of(2).is_none()
+        })
+        assert ran
+    }
+}
