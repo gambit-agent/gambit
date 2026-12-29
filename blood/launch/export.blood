@@ -24,6 +24,34 @@ fn default_file(title: str, date: str) -> str {
     "${slug}-${date}.md"
 }
 
+/// Names that mean a device on Windows in every folder, whatever comes behind a dot.
+const DEVICES: [str; 4] = ["con", "prn", "aux", "nul"]
+
+/// The part of `path` that names a device of Windows, or nothing.
+fn device_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if flavor is .Posix {
+        return ""
+    }
+    for part in path.replace("\\", "/").split("/") {
+        let end = part.find(".") ?? part.len()
+        let name = std.text.lower(part[0..part.find(":") ?? end].trim())
+        let is_port = name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3) >= '1' && name.byte(3) <= '9'
+        if is_port || DEVICES.any({ device => device == name }) {
+            return part.clone()
+        }
+    }
+    ""
+}
+
+/// `name` with the folder `home` for a `~` at its start. `.None` when it needs one and there is none.
+fn from_home(flavor: std.path.PathFlavor, name: str, home: Option<str>) -> Option<str> {
+    if name != "~" && !name.starts_with("~/") && !(flavor is .Windows && name.starts_with("~\\")) {
+        return .Some(name.clone())
+    }
+    let .Some(folder) = home else { return .None }
+    .Some(if name.len() <= 2 { folder.clone() } else { std.path.join_in(flavor, folder, name[2..].clone()) })
+}
+
 fn name_parts(name: str) -> (str, str) {
     if name.ends_with(".md") { (name[0..name.len() - 3].clone(), ".md") } else { (name.clone(), "") }
 }
@@ -62,10 +90,26 @@ fn longest_backticks(text: str) -> u64 {
     longest
 }
 
-/// Whether `text` leaves a code fence open, and which marker and width close it.
-fn open_fence(text: str) -> Option<(u8, u64)> {
-    let open: u8 = 0
+/// Whether the line `text[start..end]` begins an item of a list.
+fn is_list_item(text: str, start: u64, end: u64) -> bool {
+    let at = start
+    while at < end && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        at += 1
+    }
+    let is_marker = at < end && if at == start { text.byte(at) == '-' || text.byte(at) == '*' || text.byte(at) == '+' } else { text.byte(at) == '.' || text.byte(at) == ')' }
+    is_marker && (at + 1 == end || is_space_byte(text.byte(at + 1)))
+}
+
+/// The line that closes the code fence `text` leaves open, or `.None`. What only looks like a fence
+/// must not be closed: the closing line would begin a real one, with all that follows in it.
+fn missing_fence(text: str) -> Option<str> {
+    // Of the open fence. The marker is 0 when there is none.
+    let marker: u8 = 0
     let width: u64 = 0
+    let opened: u64 = 0
+    // One in an item of a list ends with the item.
+    let is_in_item = false
+    let in_list = false
     let pos: u64 = 0
     while pos < text.len() {
         let end = pos
@@ -73,34 +117,43 @@ fn open_fence(text: str) -> Option<(u8, u64)> {
             end += 1
         }
         let start = pos
-        while start < end && (text.byte(start) == ' ' || text.byte(start) == '\t' || text.byte(start) == '\r') {
+        let indent: u64 = 0
+        while start < end && is_space_byte(text.byte(start)) {
+            indent += if text.byte(start) == '\t' { 4 - indent % 4 } else { 1 }
             start += 1
         }
-        if start < end && (text.byte(start) == '`' || text.byte(start) == '~') {
-            let marker = text.byte(start)
-            let run_end = start
-            while run_end < end && text.byte(run_end) == marker {
-                run_end += 1
-            }
-            let run = run_end - start
-            if run >= 3 {
-                let after = run_end
-                while after < end && (text.byte(after) == ' ' || text.byte(after) == '\t' || text.byte(after) == '\r') {
-                    after += 1
-                }
-                let has_info = after < end
-                if open == 0 {
-                    open = if marker == '`' { 1 } else { 2 }
-                    width = run
-                } else if ((open == 1 && marker == '`') || (open == 2 && marker == '~')) && run >= width && !has_info {
-                    open = 0
-                    width = 0
-                }
-            }
+        pos = end + 1
+        if start == end {
+            continue
         }
-        pos = if end < text.len() { end + 1 } else { end }
+        if marker != 0 && is_in_item && indent < opened {
+            marker = 0
+        }
+        let first = text.byte(start)
+        let run_end = start
+        while run_end < end && text.byte(run_end) == first {
+            run_end += 1
+        }
+        let run = run_end - start
+        // Four spaces make it code that shows a fence.
+        let is_fence = (first == '`' || first == '~') && run >= 3 && indent < 4
+        if marker != 0 {
+            if is_fence && first == marker && run >= width && !has_text(text[run_end..end]) {
+                marker = 0
+            }
+            continue
+        }
+        // With another backtick behind it, it is code within a line.
+        if is_fence && !(first == '`' && text[run_end..end].contains("`")) {
+            marker = first
+            width = run
+            opened = indent
+            is_in_item = in_list && indent > 0
+            continue
+        }
+        in_list = is_list_item(text, start, end) || (in_list && indent > 0)
     }
-    if open == 0 { .None } else { .Some((open, width)) }
+    if marker == 0 { .None } else { .Some("${std.text.repeat(" ", opened)}${std.text.repeat(if marker == '`' { "`" } else { "~" }, width)}") }
 }
 
 fn put_line(mut out: std.bytes.Bytes, text: str) {
@@ -142,9 +195,9 @@ fn put_quoted(mut out: std.bytes.Bytes, text: str) {
 /// Prose as it is, with a fence that was left open closed, so it cannot swallow what follows.
 fn put_prose(mut out: std.bytes.Bytes, text: str) {
     out.push_str(text)
-    if open_fence(text) is .Some((open, width)) {
+    if missing_fence(text) is .Some(fence) {
         out.push_str("\n")
-        out.push_str(std.text.repeat(if open == 1 { "`" } else { "~" }, width))
+        out.push_str(fence)
     }
     out.push_str("\n\n")
 }
@@ -417,7 +470,13 @@ pub fn export_records(ready: Ready, session: gambit.session.Session, records: Ve
     let out = std.bytes.Bytes.with_capacity(estimate_size(records, changes))
     write_markdown(mut out, records, info, changes, full)
     if !name.is_empty() {
-        let wanted = gambit.paths.resolve(root, name)
+        let flavor = std.path.host_flavor()
+        let .Some(written) = from_home(flavor, name, ready.judge.home) else { return ("The home folder is not known, so ~ cannot be used here.", false) }
+        let device = device_in(flavor, written)
+        if !device.is_empty() {
+            return ("Windows keeps the name ${device} for a device. Nothing was written; choose another file name.", false)
+        }
+        let wanted = gambit.paths.resolve(root, written)
         return match try create_new(wanted, out.view_of()) {
             .Ok(_) => ("Exported the conversation to ${wanted}. Check it before sharing: it can contain secrets.".clone(), true),
             .Err(error) => if error.kind is .Exists {

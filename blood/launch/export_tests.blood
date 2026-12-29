@@ -160,3 +160,37 @@ test "export cleans a title written by an older version" {
     let text = export_markdown(records, info, [], false)
     assert text.starts_with("# Old Title\n") && !text.contains("\u{1b}") && !text.contains("\u{202e}")
 }
+
+/// The export of one message and an answer after it.
+priv fn after_message(message: str) -> str {
+    export_markdown([export_record("user", message, .None), export_record("assistant", "after", .None)], ExportInfo { title: "t", model: "m", folder: "/w", date: "2026-12-29" }, [], false)
+}
+
+test "what is no code fence gets no closing one, which would swallow the rest" {
+    for message in ["```npm test``` fails, why?", "Look:\n\n    ```\n    x", "Look:\n\n\t```\n\tx", "1. do\n    ```sh\n    ls"] {
+        assert after_message(message).contains("## User\n\n${message}\n\n## Gambit\n\nafter\n")
+    }
+}
+
+test "a fence left open is closed where it was opened, also in a list" {
+    assert after_message("- a\n  ```sh\n  ls").contains("  ls\n  ```\n\n## Gambit")
+    assert after_message("~~~ a`b\nx").contains("x\n~~~\n\n## Gambit")
+    assert after_message("```js\r\nx\r\n```\r\nend").contains("end\n\n## Gambit")
+    // Code that shows a fence deeper in is still open.
+    assert after_message("```\n    ```\nx").contains("x\n```\n\n## Gambit")
+}
+
+test "export knows the home folder, and never makes a folder named ~" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/data", "/w")?
+        session.add_user("hi")?
+        let (_, ok) = export_conversation(ready, session, "~/notes/x.md")
+        assert ok && gambit.files.exists("/home/u/notes/x.md") && !gambit.files.exists("/w/~")
+        ready.judge.home = .None
+        let (said, homeless) = export_conversation(ready, session, "~/y.md")
+        assert !homeless && said.contains("home folder") && !gambit.files.exists("/w/~")
+    }
+}
