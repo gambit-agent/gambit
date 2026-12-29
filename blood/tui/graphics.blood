@@ -23,6 +23,8 @@ pub struct ImageStyle {
 pub const MAX_SHARP_BYTES: u64 = 256 * 1024
 /// Most pixels an image drawn sharply may have.
 pub const MAX_SHARP_PIXELS: u64 = 360_000
+/// Most bytes images kept for the screen may take together.
+pub const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024
 
 /// A cell row of an image, packed into one word: 24 bits of id, then 9 bits each of row, rows
 /// and columns. Zero means no image; ids are never zero.
@@ -204,6 +206,13 @@ fn cup_into(mut out: std.bytes.Bytes, col: u64, row: u64) {
     out.push_byte(';')
     out.push_u64(col + 1)
     out.push_byte('H')
+}
+
+/// Puts the cursor back in the same write after the graphics bytes.
+pub fn return_cursor_into(mut out: std.bytes.Bytes, col: u64, row: u64) {
+    if out.len() > 0 {
+        cup_into(mut out, col, row)
+    }
 }
 
 /// Places Kitty image `id` at cell `(col, row)` with a source rectangle in pixels.
@@ -616,6 +625,9 @@ pub fn sixel_into_palette(mut out: std.bytes.Bytes, raster: gambit.pictures.Rast
             out.push_byte('#')
             out.push_u64(reg.to_u64())
             let last = w
+            while last > 0 && masks[slot * w + last - 1] == 0 {
+                last -= 1
+            }
             let x = 0u64
             while x < last {
                 let m = masks[slot * w + x]
@@ -632,8 +644,10 @@ pub fn sixel_into_palette(mut out: std.bytes.Bytes, raster: gambit.pictures.Rast
             }
             layer = layer + 1
         }
-        out.push_byte('-')
         y0 += 6
+        if y0 < h {
+            out.push_byte('-')
+        }
     }
     out.push_str("\u{1b}\\")
 }
@@ -647,7 +661,9 @@ pub fn sixel_into(mut out: std.bytes.Bytes, raster: gambit.pictures.Raster, bg: 
 /// One image that has been sent or prepared.
 struct Asset {
     id: u32,
-    picture: gambit.providers.Picture,
+    /// Bytes of the picture, for the cache limit.
+    weight: u64 = 0,
+    last_used: u64 = 0,
     /// Pixels asked for when Kitty image data was last sent.
     kitty_req_area: u64 = 0,
     kitty_w: u32 = 0,
@@ -666,6 +682,9 @@ pub struct Graphics {
     pub mode: ImageMode = .Blocks,
     pub mux: terminal.Mux = .None,
     style: ImageStyle = ImageStyle {},
+    pub limit: u64 = MAX_ASSET_BYTES,
+    tick: u64 = 0,
+    session: str = "",
     assets: Vec<Asset>,
     placed: Vec<PlacedImage>,
     stored: Vec<u32>,
@@ -674,8 +693,11 @@ pub struct Graphics {
 }
 
 pub fn Graphics.new(mode: ImageMode) -> Graphics {
-    Graphics { mode, mux: .None, style: ImageStyle {}, assets: [], placed: [], stored: [], pending: std.bytes.Bytes.with_capacity(64u64), pending_redraw: false }
+    Graphics { mode, mux: .None, style: ImageStyle {}, limit: MAX_ASSET_BYTES, tick: 0, session: "", assets: [], placed: [], stored: [], pending: std.bytes.Bytes.with_capacity(64u64), pending_redraw: false }
 }
+
+/// How many images the screen keeps ready to draw.
+pub fn Graphics.asset_count(g: Graphics) -> u64 { g.assets.len() }
 
 /// Notes the style of image rows. True when it changed.
 pub fn Graphics.sync_style(mut g: Graphics, style: ImageStyle) -> bool {
@@ -751,61 +773,63 @@ pub fn Graphics.finish(mut g: Graphics) -> std.bytes.Bytes {
     out
 }
 
-fn picture_in_blocks(blocks: Vec<Block>, id: u32) -> Option<gambit.providers.Picture> {
-    for bi in 0..blocks.len() {
-        let block = blocks[bi]
+fn picture_data_of(s: AppState, id: u32) -> Option<view str> from { s } {
+    for bi in 0..s.blocks.len() {
+        let block = s.blocks[bi]
         for ii in 0..block.images.len() {
             let image = block.images[ii]
             if image.id == id {
-                return .Some(image.picture.clone())
+                match image.picture {
+                    .Some(picture) => return .Some(picture.data),
+                    .None => (),
+                }
             }
         }
     }
-    .None
-}
-
-fn picture_for(s: AppState, id: u32) -> Option<gambit.providers.Picture> {
-    if picture_in_blocks(s.blocks, id) is .Some(found) {
-        return .Some(found)
-    }
-    if picture_in_blocks(s.parked, id) is .Some(found) {
-        return .Some(found)
+    for bi in 0..s.parked.len() {
+        let block = s.parked[bi]
+        for ii in 0..block.images.len() {
+            let image = block.images[ii]
+            if image.id == id {
+                match image.picture {
+                    .Some(picture) => return .Some(picture.data),
+                    .None => (),
+                }
+            }
+        }
     }
     for vi in 0..s.views.len() {
-        let view = s.views[vi]
-        if picture_in_blocks(view.blocks, id) is .Some(found) {
-            return .Some(found)
+        let blocks = s.views[vi].blocks
+        for bi in 0..blocks.len() {
+            let block = blocks[bi]
+            for ii in 0..block.images.len() {
+                let image = block.images[ii]
+                if image.id == id {
+                    match image.picture {
+                        .Some(picture) => return .Some(picture.data),
+                        .None => (),
+                    }
+                }
+            }
         }
     }
     for ii in 0..s.images.len() {
         let image = s.images[ii]
         if image.shown.id == id {
-            return .Some(image.picture.clone())
+            return .Some(image.picture.data)
         }
-    }
-    match s.peek {
-        .Some(peek) => {
-            for si in 0..peek.sights.len() {
-                match peek.sights[si] {
-                    .Image { shown, .. } => if shown.id == id { return .Some(shown.picture.clone()) },
-                    .Text { .. } => (),
-                }
-            }
-        },
-        .None => (),
     }
     .None
 }
 
-fn asset_index(mut g: Graphics, s: AppState, id: u32) -> Option<u64> {
+fn asset_index(mut g: Graphics, id: u32) -> u64 {
     for i in 0..g.assets.len() {
         if g.assets[i].id == id {
-            return .Some(i)
+            return i
         }
     }
-    let .Some(picture) = picture_for(s, id) else { return .None }
-    g.assets.push(Asset { id, picture })
-    .Some(g.assets.len() - 1)
+    g.assets.push(Asset { id })
+    g.assets.len() - 1
 }
 
 /// Pixel dimensions for the cells of an image, capped to the sharp pixel budget.
@@ -829,25 +853,26 @@ fn copy_raster(raster: gambit.pictures.Raster) -> gambit.pictures.Raster {
 }
 
 /// Sends image data when the stored copy is missing or smaller than asked for.
-fn ensure_kitty(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, cell_h: u32, mut out: std.bytes.Bytes) -> bool {
+fn ensure_kitty(mut g: Graphics, index: u64, data: str, cols: u32, rows: u32, cell_w: u32, cell_h: u32, mut out: std.bytes.Bytes) -> bool {
     let (w, h) = target_pixels(cols, rows, cell_w, cell_h)
     let area = w.to_u64() * h.to_u64()
     if g.assets[index].kitty_w > 0 && area <= g.assets[index].kitty_req_area {
         return true
     }
     let id = g.assets[index].id
-    let raster = gambit.pictures.raster(g.assets[index].picture, w, h) ?? return false
+    let raster = gambit.pictures.raster_data(data, w, h) ?? return false
     let rw = w
     let rh = h
     let current = raster
-    let png: Vec<u8> = []
-    let ok = false
+    let uploaded = false
     for _attempt in 0..16 {
         match gambit.pictures.png_bytes(copy_raster(current)) {
-            .Some(bytes) => {
-                if bytes.len() <= MAX_SHARP_BYTES {
-                    png = bytes
-                    ok = true
+            .Some(bytes) => if bytes.len() > 0 {
+                let trial = std.bytes.Bytes.with_capacity(bytes.len() + 64)
+                kitty_upload_into(mut trial, id, bytes.view_of())
+                if trial.len() <= MAX_SHARP_BYTES {
+                    out.push_bytes(trial.view_of())
+                    uploaded = true
                     break
                 }
             },
@@ -861,10 +886,9 @@ fn ensure_kitty(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, 
         let .Some(next) = gambit.pictures.scale(move current, rw, rh) else { break }
         current = next
     }
-    if !ok || png.len() == 0 {
+    if !uploaded {
         return false
     }
-    kitty_upload_into(mut out, id, png.view_of())
     g.assets[index].kitty_w = rw
     g.assets[index].kitty_h = rh
     g.assets[index].kitty_req_area = area
@@ -875,7 +899,7 @@ fn ensure_kitty(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, 
 }
 
 /// Prepares the full raster of an image for Sixel.
-fn ensure_sixel(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, cell_h: u32, bg: u32) -> bool {
+fn ensure_sixel(mut g: Graphics, index: u64, data: str, cols: u32, rows: u32, cell_w: u32, cell_h: u32, bg: u32) -> bool {
     if g.assets[index].sixel_cols == cols && g.assets[index].sixel_rows == rows && g.assets[index].sixel_w > 0 {
         if g.assets[index].sixel_bg != bg {
             let pixels = g.assets[index].sixel_w.to_u64() * g.assets[index].sixel_h.to_u64()
@@ -885,9 +909,8 @@ fn ensure_sixel(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, 
         }
         return true
     }
-    let picture = g.assets[index].picture.clone()
     let (w, h) = target_pixels(cols, rows, cell_w, cell_h)
-    let .Some(raster) = gambit.pictures.raster(picture, w, h) else { return false }
+    let .Some(raster) = gambit.pictures.raster_data(data, w, h) else { return false }
     let pixels = raster.w.to_u64() * raster.h.to_u64()
     let palette = sixel_palette_of(raster.rgba.view_of(), pixels, bg)
     g.assets[index].sixel_cols = cols
@@ -1008,16 +1031,104 @@ fn placements_of(s: AppState, d: tui.engine.Decl, l: tui.engine.Laid) -> Vec<Pla
     out
 }
 
+fn in_placed(list: [PlacedImage], id: u32) -> bool {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn assets_bytes(g: Graphics) -> u64 {
+    let total = 0u64
+    for ai in 0..g.assets.len() {
+        total += g.assets[ai].weight + g.assets[ai].sixel_rgba.len()
+    }
+    total
+}
+
+fn evict_asset(mut g: Graphics, at: u64) {
+    let id = g.assets[at].id
+    if g.stored.contains(id) {
+        kitty_delete_into(mut g.pending, id)
+        g.stored.retain { other => other != id }
+    }
+    try { let _ = g.assets.swap_remove(at)? } catch { std.NotFound { .. } => return }
+}
+
+/// Throws out the images not shown for longest until the cache fits, never touching a shown image.
+fn trim_cache(mut g: Graphics, shown: Vec<PlacedImage>) {
+    while assets_bytes(g) > g.limit {
+        let victim: i64 = -1
+        let oldest = 0xffff_ffff_ffff_ffffu64
+        for ai in 0..g.assets.len() {
+            let asset = g.assets[ai]
+            if in_placed(shown.view_of(), asset.id) {
+                continue
+            }
+            if victim < 0 || asset.last_used < oldest {
+                victim = ai.to_i64()
+                oldest = asset.last_used
+            }
+        }
+        if victim < 0 {
+            break
+        }
+        evict_asset(mut g, victim.to_u64())
+    }
+}
+
+/// Another conversation takes the place of the one the screen held.
+fn reset_session(mut g: Graphics, session: str) {
+    if g.session == session {
+        return
+    }
+    if !g.assets.is_empty() || !g.stored.is_empty() || !g.placed.is_empty() {
+        for si in 0..g.stored.len() {
+            kitty_delete_into(mut g.pending, g.stored[si])
+        }
+        if g.mode is .KittyDirect && g.stored.is_empty() && !g.placed.is_empty() {
+            let seen: Vec<u32> = []
+            for pi in 0..g.placed.len() {
+                let id = g.placed[pi].id
+                if !seen.contains(id) {
+                    seen.push(id)
+                    kitty_remove_placements_into(mut g.pending, id)
+                }
+            }
+        }
+        if g.mode is .Sixel && !g.placed.is_empty() {
+            g.pending_redraw = true
+        }
+        g.stored.clear()
+        g.placed.clear()
+        g.assets.clear()
+    }
+    g.session = session.clone()
+}
+
 /// Works out what to write before and after the cells of a frame, and whether the cells need a
 /// full repaint to erase old placements.
 pub fn Graphics.plan(mut g: Graphics, s: AppState, d: tui.engine.Decl, l: tui.engine.Laid) -> DrawnGraphics {
     let before = std.bytes.Bytes.with_capacity(512u64)
     let after = std.bytes.Bytes.with_capacity(512u64)
+    reset_session(mut g, s.session)
+    g.tick += 1
+    let desired = if g.mode is .Blocks { [] } else { placements_of(s, d, l) }
+    for pi in 0..desired.len() {
+        let id = desired[pi].id
+        for ai in 0..g.assets.len() {
+            if g.assets[ai].id == id {
+                g.assets[ai].last_used = g.tick
+            }
+        }
+    }
+    trim_cache(mut g, desired)
     let redraw = g.pending_redraw
     g.pending_redraw = false
     before.push_bytes(g.pending.view_of())
     g.pending.clear()
-    let overlays = l.overlays.len()
     let cell_w = s.cell_w
     let cell_h = s.cell_h
     let bg = hex_of(s.look, .Background)
@@ -1039,9 +1150,14 @@ pub fn Graphics.plan(mut g: Graphics, s: AppState, d: tui.engine.Decl, l: tui.en
                 let number = 1u32
                 for di in 0..desired.len() {
                     let p = desired[di]
-                    let .Some(index) = asset_index(mut g, s, p.id) else { continue }
+                    let index = asset_index(mut g, p.id)
+                    let .Some(data) = picture_data_of(s, p.id) else { continue }
+                    g.assets[index].last_used = g.tick
+                    if g.assets[index].weight == 0 {
+                        g.assets[index].weight = data.len
+                    }
                     if g.mode is .KittyDirect {
-                        if !ensure_kitty(mut g, index, p.full_cols, p.full_rows, cell_w, cell_h, mut before) {
+                        if !ensure_kitty(mut g, index, data, p.full_cols, p.full_rows, cell_w, cell_h, mut before) {
                             continue
                         }
                         let sw = g.assets[index].kitty_w.to_u64()
@@ -1059,7 +1175,7 @@ pub fn Graphics.plan(mut g: Graphics, s: AppState, d: tui.engine.Decl, l: tui.en
                             std.num.min(crop_h, sh - std.num.min(sh, crop_y)).to_u32(),
                         )
                     } else {
-                        if !ensure_sixel(mut g, index, p.full_cols, p.full_rows, cell_w, cell_h, bg) {
+                        if !ensure_sixel(mut g, index, data, p.full_cols, p.full_rows, cell_w, cell_h, bg) {
                             continue
                         }
                         let rw = g.assets[index].sixel_w

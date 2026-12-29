@@ -81,7 +81,7 @@ fn place_text(root: str) -> str needs { std.sys.Env } {
 }
 
 /// A saved conversation as it is shown, and as the model sees it. The records are not needed after.
-fn read_back(move records: Vec<gambit.session.Record>) -> (Vec<Block>, Vec<gambit.providers.Message>) { (blocks_of(records), gambit.session.to_messages(records)) }
+fn read_back(move records: Vec<gambit.session.Record>, sharp: bool) -> (Vec<Block>, Vec<gambit.providers.Message>) { (blocks_for(records, sharp), gambit.session.to_messages(records)) }
 
 fn run_tui(options: Options) -> u8 needs {
     http.Client,
@@ -107,6 +107,7 @@ fn run_tui(options: Options) -> u8 needs {
         fail gambit.launch.LaunchError { message: "--permission-mode must be Normal, Plan, Auto-accept or acceptEdits." }
     }
     let ready = gambit.launch.prepare(options.model, false)?
+    let sharp = wants_sharp(ready.image_protocol)
     let mode = wished
     let theme_problems: Vec<str> = []
     let themes = all_themes(ready.agent.hooks.plugins, mut theme_problems)
@@ -146,8 +147,9 @@ fn run_tui(options: Options) -> u8 needs {
         place: place_text(ready.agent.workspace.root),
         runs_as: ready.runs_as.clone(),
         piece: pieces[std.perf.now_ns() / 1_000 % 3],
+        sharp,
     })
-    let (blocks, messages) = read_back(move records)
+    let (blocks, messages) = read_back(move records, sharp)
     state.blocks = blocks
     state.used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
     state.cost = state.used.cost
@@ -224,7 +226,7 @@ fn run_tui(options: Options) -> u8 needs {
             assist(chores, inbox_sink, waker, ready, gambit.mcp.Hub { state: links, queue: calls, changed: linked }, clipboard)
         }
         let scout = fork { look_up(lookups, inbox_sink, waker, ready.agent.keys) }
-        rc = run_screen(wants_sharp(ready.image_protocol), mut rt, mut state, run_config, wake, inbox,
+        rc = run_screen(sharp, mut rt, mut state, run_config, wake, inbox,
             { mut s, mut v => {
                 read_clock(mut s, v.now())
                 look_at_board(mut s, board)
@@ -240,21 +242,7 @@ fn run_tui(options: Options) -> u8 needs {
                 tui.Action.Redraw
             } },
             { mut s, ev, bytes => {
-                // What was drawn last may be long ago, and some keys count only right after another.
-                s.now = std.sys.Clock.now()
-                let action = match ev {
-                    .Key { code, mods, kind, .. } => handle_key(mut s, tui.KeyEvent { code, mods, kind }),
-                    .Paste(span) => {
-                        paste(mut s, std.text.from_utf8_lossy(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
-                        tui.Action.Redraw
-                    }
-                    .Mouse { kind, button, col, row, .. } => handle_mouse(mut s, kind, button, col.to_u64(), row.to_u64()),
-                    .Focus(gained) => {
-                        s.focused = gained
-                        tui.Action.Redraw
-                    }
-                    _ => tui.Action.None,
-                }
+                let action = handle_event(mut s, ev, bytes, std.sys.Clock.now())
                 pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
                 action
             } },
