@@ -105,3 +105,47 @@ test "a changed issuer begins with an empty registration entry" {
         }
     }
 }
+
+test "a resource prefix on a segment border is accepted and sent as resource" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        assert resource_covers("https://mcp.example.com", "https://mcp.example.com/mcp")
+        assert resource_covers("https://mcp.example.com/mcp", "https://mcp.example.com/mcp/sub")
+        assert resource_covers("https://mcp.example.com/mcp", "https://mcp.example.com/mcp")
+        assert !resource_covers("https://mcp.example.com/mc", "https://mcp.example.com/mcp")
+        assert !resource_covers("https://other.example.com/mcp", "https://mcp.example.com/mcp")
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-res")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), resource_in_metadata: base.clone(), issuer: base.clone(), required_token: .Some("access-1"), access_token: "access-1" }
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let login = begin_login(dir.path().clone(), server_def)?
+            let params = query_params(login.url)
+            assert param_of(params, "resource") == .Some(base.clone())
+            let state = param_of(params, "state") ?? ""
+            let redirect = login.redirect_uri.clone()
+            login.close()
+            match finish_login(dir.path(), resource, "${redirect}?code=code-1&state=${state}&iss=${base}") {
+                .Ok(_) => (),
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let entry = get_oauth_entry(dir.path(), resource) ?? TokenEntry {}
+            assert entry.access_token == "access-1" && entry.resource == base
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        let token_params = query_params(asks.filter { ask => ask.target == "/token" }[0].body.clone())
+        assert param_of(token_params, "resource") == .Some(base)
+    }
+}

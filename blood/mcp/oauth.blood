@@ -83,6 +83,8 @@ struct Pending {
     verifier: str = "",
     state: str = "",
     scope: str = "",
+    /// The resource parameter sent to the authorization server.
+    audience: str = "",
     wants_iss: bool = false,
     created_ms: u64 = 0,
 }
@@ -437,6 +439,27 @@ fn get_json(url: str, allow_loopback: bool) -> Result<WebAnswer, McpError> needs
     http.HostLookup,
 } { web_call(false, url, [], .None, allow_loopback) }
 
+/// Whether metadata for `claimed` may speak for `server`. The server itself, or the same origin
+/// with a path prefix on a segment border, is accepted.
+fn resource_covers(claimed: str, server: str) -> bool {
+    if claimed == server {
+        return true
+    }
+    let .Some(c) = split_url(claimed) else { return false }
+    let .Some(s) = split_url(server) else { return false }
+    if c.scheme != s.scheme || c.authority != s.authority {
+        return false
+    }
+    let cpath = c.path.clone()
+    if cpath.is_empty() || cpath == "/" {
+        return true
+    }
+    if s.path.len() > cpath.len() && s.path.starts_with(cpath) {
+        return s.path.byte(cpath.len()) == '/'
+    }
+    false
+}
+
 /// Protected resource metadata, from the URL in `WWW-Authenticate` or from the well-known addresses.
 fn protected_resource(server_url: str, resource: str, challenge: Challenge, allow_loopback: bool) -> Result<ResourceInfo, McpError> needs {
     http.Tls,
@@ -477,7 +500,8 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
             return .Err(failed("the server's sign-in information does not name its resource."))
         }
         // Metadata that belongs to another resource must not be used.
-        if canonical_resource(claimed) != resource {
+        let accepted = canonical_resource(claimed)
+        if !resource_covers(accepted, resource) {
             return .Err(failed("the server's sign-in information is for another resource."))
         }
         let servers = doc.authorization_servers ?? []
@@ -492,7 +516,7 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
         if issuer.is_empty() || !endpoint_allowed(issuer, allow_loopback) {
             return .Err(failed("the server names an authorization server that is not allowed."))
         }
-        found = .Some(ResourceInfo { resource: resource.clone(), issuer: issuer.clone(), scopes: std.text.join(doc.scopes_supported ?? [], " ") })
+        found = .Some(ResourceInfo { resource: accepted.clone(), issuer: issuer.clone(), scopes: std.text.join(doc.scopes_supported ?? [], " ") })
         break
     }
     let .Some(info) = found else {
@@ -789,7 +813,8 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     let verifier = make_verifier()?
     let state = make_state()?
     let scope = scope_to_ask(challenge, info, saved)
-    let made_url = build_authorize_url(meta, client, redirect_uri, verifier, state, resource, scope)
+    let audience = info.resource.clone()
+    let made_url = build_authorize_url(meta, client, redirect_uri, verifier, state, audience, scope)
     let pending = Pending {
         name: server.name.clone(),
         resource: resource.clone(),
@@ -802,6 +827,7 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
         verifier: verifier.verifier.clone(),
         state: state.clone(),
         scope: scope.clone(),
+        audience: audience.clone(),
         wants_iss: meta.wants_iss,
         created_ms: oauth_wall_ms(),
     }
@@ -1078,13 +1104,14 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     if current.state != pending.state {
         return .Err(failed("The sign-in response does not match this request (wrong state)."))
     }
+    let audience = if current.audience.is_empty() { resource.clone() } else { current.audience.clone() }
     let fields: Vec<(str, str)> = [
         ("grant_type", "authorization_code"),
         ("code", code.clone()),
         ("redirect_uri", current.redirect_uri.clone()),
         ("client_id", current.client_id.clone()),
         ("code_verifier", current.verifier.clone()),
-        ("resource", resource.clone()),
+        ("resource", audience.clone()),
     ]
     if current.client_secret is .Some(secret) {
         fields.push(("client_secret", secret.clone()))
@@ -1124,6 +1151,7 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
         needed_scope: "",
         registered: current.registered,
         redirect_uri: current.redirect_uri.clone(),
+        resource: audience.clone(),
     }
     match try put_oauth_entry(dir, resource, entry) {
         .Ok(_) => (),
@@ -1154,11 +1182,12 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
     if entry.refresh_token.is_empty() || entry.token_endpoint.is_empty() || entry.client_id.is_empty() {
         return .Ok(.None)
     }
+    let audience = if entry.resource.is_empty() { resource.clone() } else { entry.resource.clone() }
     let fields: Vec<(str, str)> = [
         ("grant_type", "refresh_token"),
         ("refresh_token", entry.refresh_token.clone()),
         ("client_id", entry.client_id.clone()),
-        ("resource", resource.clone()),
+        ("resource", audience.clone()),
     ]
     if entry.client_secret is .Some(secret) {
         fields.push(("client_secret", secret.clone()))
@@ -1191,6 +1220,7 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
         refresh_token: (token.refresh_token ?? entry.refresh_token.clone()).clone(),
         expires_at: oauth_wall_ms() + expires * 1_000,
         scope: (token.scope ?? entry.scope.clone()).clone(),
+        resource: audience.clone(),
         ..entry.clone()
     }))
 }
