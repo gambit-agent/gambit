@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `.env` file in a folder can no longer say whose account gets the conversation: the logins of `codex` and the `AWS_` variables count only in the environment.
 - The file tools no longer change anything in `.git`. Git settings can name programs that git starts, so that a file written there could run one without a question.
 - In a folder that is not trusted, a command file of the project no longer takes the place of `/review` or of your own command with the same name.
-- An address without encryption is only used when its host is this computer. Before, only its beginning was compared, so a base URL such as `http://localhost.example.com` was taken for this computer, and your key would have gone there unprotected. (#94)
+- An address without encryption is only used when its host is this computer, except for LM Studio and Ollama, which can be in your network. Before, only its beginning was compared, so a base URL such as `http://localhost.example.com` was taken for this computer, and your key would have gone there unprotected. (#94)
 
 ### Added
 - **A sandbox for commands**, off by default. With `"sandbox": true` in `config.json`, what the model runs with `bash` writes only in the workspace and in temporary folders, and has no network. It uses bubblewrap on Linux and `sandbox-exec` on macOS, which nobody has tested yet; there is none for Windows. The model can ask to run a command outside of it, and you are asked, unless a rule of yours names that command. `/sandbox` shows how it stands. See [docs/sandbox.md](docs/sandbox.md).
