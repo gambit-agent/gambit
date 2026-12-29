@@ -51,7 +51,7 @@ A key or address in `providers` comes before the environment. The entries are re
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL` and `LMSTUDIO_BASE_URL` do not count in a `.env` file: a folder must not say where keys go or where settings are.
 
 | Variable | Meaning |
 |---|---|

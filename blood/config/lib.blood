@@ -3,7 +3,8 @@
 /// Mirrors the TypeScript runtime's sources and precedence:
 ///
 /// - `.env` in the current directory, then process environment variables
-///   (variables already set win, as Bun's dotenv loader does).
+///   (variables already set win, as Bun's dotenv loader does). Those of
+///   `NOT_FROM_DOTENV` count only in the environment.
 /// - `~/.gambit/config.json` (`GAMBIT_DATA_HOME` overrides the directory):
 ///   `showThinking` (or `show_thinking`) makes reasoning visible. Its `providers`
 ///   belong to `gambit.accounts`.
@@ -42,6 +43,10 @@ const PROVIDER_KEYS: [str; 10] = [
     "CODEX_AUTH_FILE",
 ]
 
+/// Variables that a folder must not set, however it is trusted: they say where keys are sent, and
+/// where the user's own settings, rules and hooks are. Anybody can put a `.env` into a repository.
+const NOT_FROM_DOTENV: [str; 3] = ["GAMBIT_DATA_HOME", "OPENROUTER_BASE_URL", "LMSTUDIO_BASE_URL"]
+
 /// What one run needs after merging the environment, `.env` and `~/.gambit`.
 @derive(std.Eq, std.Show)
 pub struct CliConfig {
@@ -70,6 +75,8 @@ pub struct CliConfig {
     pub doc_names: Vec<str> = [],
     /// How many tokens tools of MCP servers may take in every request.
     pub direct_tools: Option<u64> = .None,
+    /// Variables of `.env` that were left out, because a folder must not set them.
+    pub left_out: Vec<str> = [],
 }
 
 /// `~/.gambit/config.json`, limited to the fields the CLI uses.
@@ -174,7 +181,15 @@ fn clean(value: Option<str>) -> Option<str> {
     }
 }
 
+/// Whether a variable is one that a folder must not set, and is set by its `.env`.
+fn is_left_out(env: config.Snapshot, key: str) -> bool {
+    NOT_FROM_DOTENV.to_vec().contains(key) && env.origin(key) is .Some(origin) && origin is .DotEnv { .. }
+}
+
 fn env_value(env: config.Snapshot, key: str) -> Option<str> {
+    if is_left_out(env, key) {
+        return .None
+    }
     let value: Option<str> = try { env.get<str>(key)? } catch {
         config.Error { .. } => Option.None
     }
@@ -338,5 +353,6 @@ pub fn merge_config(
         doc_bytes: read_count(env_value(env, "PROJECT_DOC_MAX_BYTES")),
         direct_tools: read_count(env_value(env, "GAMBIT_MAX_DIRECT_MCP_TOKENS")),
         doc_names: split_names(env_value(env, "PROJECT_DOC_FALLBACK_FILENAMES") ?? ""),
+        left_out: NOT_FROM_DOTENV.to_vec().filter { key => is_left_out(env, key) },
     }
 }

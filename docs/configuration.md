@@ -25,7 +25,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 
 ![The list of themes](images/themes.png)
 
-Environment variables, also from a `.env` file in the folder where Gambit starts:
+Environment variables, also from a `.env` file in the folder where Gambit starts. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL` and `LMSTUDIO_BASE_URL` do not count there, because a folder must not say where your keys go or where your settings are; set them in your environment.
 
 | Variable | Meaning |
 |---|---|
