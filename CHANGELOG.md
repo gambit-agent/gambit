@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In editors, Plan mode has the value `plan` instead of `Plan`. The old one is still understood.
 
 ### Fixed
+- A command that closes its output and goes on can be stopped again, by you and by its time limit. What such a command leaves running in the background ends with it, as for any other.
 - The last output of a command is no longer lost when the command was silent for a while, left something running in the background and ended right after it.
 - Stopping takes less than a second when a provider has gone silent in the middle of an answer. Before, Gambit waited for its next word, up to five minutes.
 - An editor that answers questions for permission by itself, as T3 Code does with full access, could raise a spending limit without asking you. Editors with forms now always ask.
