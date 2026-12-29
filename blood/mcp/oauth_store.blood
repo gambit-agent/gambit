@@ -11,6 +11,8 @@ const REFRESH_MARGIN_MS: u64 = 60_000
 const STORE_WAIT_NS: i64 = 60_000_000_000
 /// Longest wait for another Gambit that is renewing the token of the same server.
 const RENEW_WAIT_NS: i64 = 60_000_000_000
+/// How long an authorization server is left alone after a renewal that failed.
+const RENEW_AGAIN_MS: u64 = 30_000
 
 /// A login and the client that asked for it, tied to one server address.
 @derive(std.Eq, std.Json)
@@ -32,20 +34,32 @@ struct TokenEntry {
     redirect_uri: str = "",
     /// The resource parameter this token was asked for, as the server named it.
     resource: str = "",
+    /// After a renewal that failed: no other is tried before this moment. Milliseconds since 1970.
+    renew_after: u64 = 0,
 }
 
 fn oauth_wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
-/// The whole file as JSON, or an empty object when there is none or it cannot be read.
-fn read_store_file(path: str) -> std.json.Value needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return std.json.object().finish()
-    }
+/// The whole file as JSON, an empty object when there is none. Fails when it is there and cannot be
+/// read: whoever took that for an empty one would write over every login in it.
+fn read_store_file(path: str, section: str) -> std.json.Value needs { std.sys.Fs } fails { McpError } {
+    let unreadable = failed("${path} cannot be read. Gambit leaves it as it is: repair or delete it, then try again.")
     let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return std.json.object().finish(),
-        std.Malformed { .. } => return std.json.object().finish(),
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return std.json.object().finish() } else { fail unreadable },
+        std.Malformed { .. } => fail unreadable,
     }
-    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.object().finish() }
+    let whole = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unreadable }
+    if !whole.is_object() || (whole.get_view(section) is .Some(group) && !group.is_object()) {
+        fail unreadable
+    }
+    whole
+}
+
+/// Fails when a sign-in could not be saved in the end, before the user is asked to do anything.
+fn check_store(dir: str) needs { std.sys.Fs } fails { McpError } {
+    for kind in [StoreKind.Tokens, StoreKind.Pending] {
+        let _ = read_store_file(gambit.paths.join(dir, file_of(kind)), section_of(kind))?
+    }
 }
 
 @derive(Copy)
@@ -63,7 +77,7 @@ fn put_in_store(dir: str, kind: StoreKind, key: str, value: Option<std.json.Valu
     let file_name = file_of(kind)
     let section = section_of(kind)
     let path = gambit.paths.join(dir, file_name)
-    let old = read_store_file(path)
+    let old = read_store_file(path, section)?
     let group = std.json.object()
     if old.get_view(section) is .Some(found) {
         let current = found.to_owned()
@@ -109,7 +123,7 @@ fn get_oauth_entry(dir: str, resource: str) -> Option<TokenEntry> needs { std.sy
     if dir.is_empty() {
         return .None
     }
-    let file = read_store_file(gambit.paths.join(dir, TOKEN_FILE))
+    let file = read_store_file(gambit.paths.join(dir, TOKEN_FILE), "servers") catch { McpError { .. } => return .None }
     let group = file.get("servers") ?? return .None
     let raw = group.get(resource) ?? return .None
     try { .Some(std.json.decode<TokenEntry>(raw.encode())?) } catch { std.json.Bad { .. } => .None }
@@ -128,7 +142,7 @@ fn get_pending(dir: str, resource: str) -> Option<Pending> needs { std.sys.Fs } 
     if dir.is_empty() {
         return .None
     }
-    let file = read_store_file(gambit.paths.join(dir, PENDING_FILE))
+    let file = read_store_file(gambit.paths.join(dir, PENDING_FILE), "pending") catch { McpError { .. } => return .None }
     let group = file.get("pending") ?? return .None
     let raw = group.get(resource) ?? return .None
     try { .Some(std.json.decode<Pending>(raw.encode())?) } catch { std.json.Bad { .. } => .None }
@@ -165,15 +179,24 @@ fn unlock_store(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
 
 /// The lock of one server's renewal or sign-in, so that two Gambits with the same token or code send
 /// one request. Other servers never wait for it, whatever this one's authorization server does.
-fn lock_renewal(dir: str, resource: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+/// Nothing when `stopped` says so first, after a minute, or on a disk that cannot be locked.
+fn lock_renewal(dir: str, resource: str, stopped: || -> bool) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
     if dir.is_empty() {
         return .None
     }
-    let name = "renew-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(resource)))}.lock"
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        .Some(std.sys.Fs.lock_path_within(gambit.paths.join(dir, name), std.time.Duration { ns: RENEW_WAIT_NS })?)
-    } catch { std.sys.IoError { .. } => .None }
+    let path = gambit.paths.join(dir, "renew-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(resource)))}.lock")
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
+    let slices = RENEW_WAIT_NS / STOP_LOOK_NS
+    for _ in 0..slices {
+        if stopped() {
+            break
+        }
+        match try std.sys.Fs.lock_path_within(path, std.time.Duration { ns: STOP_LOOK_NS }) {
+            .Ok(held) => return .Some(held),
+            .Err(error) => if !(error.kind is .TimedOut) { return .None },
+        }
+    }
+    .None
 }
 
 fn unlock_renewal(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
@@ -197,7 +220,7 @@ fn entry_is_fresh(entry: TokenEntry, now_ms: u64) -> bool {
 }
 
 fn clear_tokens(entry: TokenEntry) -> TokenEntry {
-    TokenEntry { access_token: "", refresh_token: "", expires_at: 0, ..entry.clone() }
+    TokenEntry { access_token: "", refresh_token: "", expires_at: 0, renew_after: 0, ..entry.clone() }
 }
 
 /// Whether the saved login is still the one `entry` read: not forgotten or signed in anew.
@@ -208,7 +231,8 @@ fn is_same_login(saved: TokenEntry, entry: TokenEntry) -> bool {
 /// The access token for a request, renewed first when it is about to run out. `.None` when a
 /// sign-in is needed: there is none, or the renewal was refused. No lock is taken for a server
 /// that has no token or no refresh token.
-fn access_token_for(dir: str, resource: str) -> Result<Option<str>, McpError> needs {
+fn access_token_for(dir: str, resource: str, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -216,20 +240,21 @@ fn access_token_for(dir: str, resource: str) -> Result<Option<str>, McpError> ne
     http.HostLookup,
     std.sys.Fs,
 } {
-    let found = get_oauth_entry(dir, resource)
-    let .Some(entry) = found else { return .Ok(.None) }
-    if entry_is_fresh(entry, oauth_wall_ms()) {
+    let .Some(entry) = get_oauth_entry(dir, resource) else { return .Ok(.None) }
+    let now = oauth_wall_ms()
+    if entry_is_fresh(entry, now) || (entry.refresh_token.is_empty() && is_valid(entry, now)) {
         return .Ok(.Some(entry.access_token))
     }
     if entry.refresh_token.is_empty() {
         return .Ok(.None)
     }
-    renew_entry(dir, resource, entry)
+    renew_entry(dir, resource, entry, stopped)
 }
 
 /// The access token after a server refused `stale` with 401. Another Gambit may have renewed
 /// it already; then its token is used instead of asking the authorization server again.
-fn access_token_after_401(dir: str, resource: str, stale: str) -> Result<Option<str>, McpError> needs {
+fn access_token_after_401(dir: str, resource: str, stale: str, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -237,29 +262,55 @@ fn access_token_after_401(dir: str, resource: str, stale: str) -> Result<Option<
     http.HostLookup,
     std.sys.Fs,
 } {
-    let found = get_oauth_entry(dir, resource)
-    let .Some(entry) = found else { return .Ok(.None) }
-    if !entry.access_token.is_empty() && entry.access_token != stale && entry.expires_at > oauth_wall_ms() {
-        return .Ok(.Some(entry.access_token))
+    match try note_refused(dir, resource, stale) {
+        .Ok(_) => access_token_for(dir, resource, stopped),
+        .Err(error) => .Err(error),
     }
-    if entry.refresh_token.is_empty() {
-        // Without a refresh token the refused token is worthless.
-        let lock = lock_store(dir)
-        defer unlock_store(move lock)
-        if get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, entry) {
-            return match try put_oauth_entry(dir, resource, clear_tokens(entry)) {
-                .Ok(_) => .Ok(.None),
-                .Err(error) => .Err(error),
-            }
-        }
-        return .Ok(.None)
+}
+
+/// Notes that a server does not take `stale` any more, so that nobody uses it again. Without a
+/// refresh token it is worthless and goes.
+fn note_refused(dir: str, resource: str, stale: str) needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
+    if get_oauth_entry(dir, resource) is .Some(entry) && entry.access_token == stale && entry.expires_at > 0 {
+        let _ = replace_login(dir, resource, entry, if entry.refresh_token.is_empty() { clear_tokens(entry) } else { TokenEntry { expires_at: 0, ..entry.clone() } })?
     }
-    renew_entry(dir, resource, entry)
+}
+
+/// The saved token when it can be used as it is, and whether it should be renewed first.
+fn saved_token(dir: str, url: str) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !token_url_allowed(url) {
+        return (.None, false)
+    }
+    let .Some(entry) = get_oauth_entry(dir, canonical_resource(url)) else { return (.None, false) }
+    let now = oauth_wall_ms()
+    (if is_valid(entry, now) { .Some(entry.access_token.clone()) } else { .None }, !entry_is_fresh(entry, now) && !entry.refresh_token.is_empty() && !is_resting(entry, now))
+}
+
+fn is_valid(entry: TokenEntry, now_ms: u64) -> bool { !entry.access_token.is_empty() && entry.expires_at > now_ms }
+
+/// Whether a renewal failed a moment ago. A moment too far ahead comes from a clock that was changed.
+fn is_resting(entry: TokenEntry, now_ms: u64) -> bool { entry.renew_after > now_ms && entry.renew_after <= now_ms + RENEW_AGAIN_MS }
+
+/// Saves `new` unless there was a sign-in, a renewal or a logout since `old` was read: those win.
+fn replace_login(dir: str, resource: str, old: TokenEntry, new: TokenEntry) -> bool needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
+    let store = lock_store(dir)
+    defer unlock_store(move store)
+    if !(get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, old)) {
+        return false
+    }
+    put_oauth_entry(dir, resource, new)?
+    true
+}
+
+/// What there is without a renewal: the token for as long as it lasts.
+fn without_renewal(entry: TokenEntry, error: McpError) -> Result<Option<str>, McpError> needs { std.sys.Clock } {
+    if is_valid(entry, oauth_wall_ms()) { .Ok(.Some(entry.access_token.clone())) } else { .Err(error.clone()) }
 }
 
 /// Renews the login `entry` belongs to. The store's lock is taken only around the writing: the
 /// renewal itself holds only this server's lock.
-fn renew_entry(dir: str, resource: str, entry: TokenEntry) -> Result<Option<str>, McpError> needs {
+fn renew_entry(dir: str, resource: str, entry: TokenEntry, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -267,41 +318,41 @@ fn renew_entry(dir: str, resource: str, entry: TokenEntry) -> Result<Option<str>
     http.HostLookup,
     std.sys.Fs,
 } {
-    let renewal = lock_renewal(dir, resource)
-    defer unlock_renewal(move renewal)
-    // Another Gambit may have renewed this login while this one waited for the lock.
-    if get_oauth_entry(dir, resource) is .Some(now) && !is_same_login(now, entry) {
-        if !now.access_token.is_empty() {
-            return .Ok(.Some(now.access_token))
-        }
-        return .Ok(.None)
+    let recent = failed("the authorization server could not renew the sign-in a moment ago. Gambit asks it again in half a minute.")
+    if is_resting(entry, oauth_wall_ms()) {
+        return without_renewal(entry, recent)
     }
-    let renewed = refresh_entry(entry, resource)
-    let store = lock_store(dir)
-    defer unlock_store(move store)
-    match renewed {
-        .Ok(.Some(fresh)) => {
-            // A sign-in or a logout during the renewal wins: the new token is not written over it.
-            if get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, entry) {
-                match try put_oauth_entry(dir, resource, fresh) {
-                    .Ok(_) => (),
-                    .Err(error) => return .Err(error),
-                }
-                return .Ok(.Some(fresh.access_token))
-            }
-            .Ok(.None)
+    let renewal = lock_renewal(dir, resource, stopped)
+    defer unlock_renewal(move renewal)
+    if stopped() {
+        return .Err(stopped_error())
+    }
+    // Another Gambit may have renewed this login, or failed to, while this one waited for the lock.
+    let .Some(now) = get_oauth_entry(dir, resource) else { return .Ok(.None) }
+    if !is_same_login(now, entry) {
+        return .Ok(if now.access_token.is_empty() { .None } else { .Some(now.access_token) })
+    }
+    if is_resting(now, oauth_wall_ms()) {
+        return without_renewal(entry, recent)
+    }
+    match refresh_entry(entry, resource, stopped) {
+        .Renewed(fresh) => match try replace_login(dir, resource, entry, fresh) {
+            .Ok(is_saved) => .Ok(if is_saved { .Some(fresh.access_token.clone()) } else { .None }),
+            .Err(error) => .Err(error),
         },
         // The server used up or refused the refresh token. No second try: sign in again.
-        .Ok(.None) => {
-            if get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, entry) {
-                match try put_oauth_entry(dir, resource, clear_tokens(entry)) {
-                    .Ok(_) => (),
-                    .Err(error) => return .Err(error),
-                }
-            }
-            .Ok(.None)
+        .Refused => match try replace_login(dir, resource, entry, clear_tokens(entry)) {
+            .Ok(_) => .Ok(.None),
+            .Err(error) => .Err(error),
         },
-        .Err(error) => .Err(error),
+        .Failed(error) => {
+            if stopped() {
+                return .Err(stopped_error())
+            }
+            // When this cannot be saved, the next call only asks sooner.
+            let _ = replace_login(dir, resource, entry, TokenEntry { renew_after: oauth_wall_ms() + RENEW_AGAIN_MS, ..entry.clone() }) ?? false
+            without_renewal(entry, error)
+        }
     }
 }
 

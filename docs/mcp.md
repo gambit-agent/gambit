@@ -104,18 +104,24 @@ authorization flow. A server that answers `401` is shown in `/mcp` as
   Windows, `open` on macOS, `xdg-open` elsewhere), and a failure over SSH is
   quiet.
 - The redirect is a loopback address on `127.0.0.1`. Gambit tries the port of
-  the saved registration first and registers a new client if the port is
-  taken. The address is also shown as text, for people over SSH: copy the
-  address the browser was sent to and run `/mcp login <name> <address>` to
-  finish. While it waits, idle browser connections and other requests such as
-  `/favicon.ico` are answered and ignored; only `/callback` with the right
-  `state` completes the sign-in, and the page says whether it worked. If an
-  older login already exists, starting again does not mistake it for success.
+  the saved registration first and registers a new client if the port is taken.
+  A new registration is saved with the finished sign-in, so one that is given
+  up leaves the login there is as it was. The address is also shown as text,
+  for people over SSH: copy the address the browser was sent to and run `/mcp
+  login <name> <address>` to finish. While it waits, idle browser connections
+  and other requests such as `/favicon.ico` are answered and ignored; only
+  `/callback` with the right `state` completes the sign-in, and the page says
+  whether it worked. If an older login already exists, starting again does not
+  mistake it for success.
 - In the terminal UI the wait runs beside the conversation, so other work
   continues. `/mcp logout <name>` stops the wait and a second `/mcp login`
   replaces the first. In editors the address is written into the conversation
   before waiting, and cancelling the prompt stops the wait.
-- `/mcp logout <name>` forgets the login and any sign-in that is underway.
+- `/mcp logout <name>` forgets the login and ends a sign-in that is underway,
+  also while Gambit still looks for the authorization server and also from
+  another Gambit. No page opens after that.
+- An address given to `/mcp login` holds a one-time code, so that command is not
+  saved with what you typed.
 
 The sign-in uses authorization code with PKCE `S256`, a `state` value, the
 `iss` parameter when the authorization server sends it or requires it, and the
@@ -128,11 +134,16 @@ Document when the authorization server advertises one and
 issuer and redirect address, then dynamic registration. A sign-in is only
 offered for HTTPS server addresses (plain HTTP only on loopback), and loopback
 metadata, issuer and endpoints are only allowed when the MCP server itself is
-on loopback. The sign-in refuses an authorization server without PKCE `S256`,
-metadata for another resource, a metadata issuer that does not match,
+on loopback. A server elsewhere may only name addresses of the internet: names
+of this machine and addresses of private networks are refused, for the page the
+browser opens too. The sign-in refuses an authorization server without PKCE
+`S256`, metadata for another resource, a metadata issuer that does not match,
 endpoints that are not HTTPS (loopback HTTP only for a loopback server), a
 wrong `state`, and a wrong or missing `iss`. Changing issuer starts with an
 empty token entry.
+
+A file of sign-ins that cannot be read is never written over; Gambit says which
+one it is.
 
 Tokens and the client registration are kept in `~/.gambit/mcp-oauth.json`
 (owner-only, like provider logins in `config.json`), keyed by the server's
@@ -145,11 +156,16 @@ mark the server as needing sign-in.
 
 The token is renewed before it runs out and once after a `401`. Each server's
 renewal has a lock of its own, so many calls at once, agents beside the
-conversation and two Gambit processes make one request for the same token, and a
-server that has no token or nothing to renew never waits for another server's
+conversation and two Gambit processes make one request for the same token, and
+a server that has no token or nothing to renew never waits for another server's
 authorization server. The token file itself is locked only while it is read,
-changed and written. Signing out during a renewal wins: the renewed token is not
-written back. A token's life is cut to thirty days, whatever the server says.
+changed and written. A connected server's token is renewed by a task of the
+connection; a call waits for it and can be stopped. Signing out during a
+renewal wins: the renewed token is not written back. Only an answer that the
+login itself is not valid (`invalid_grant`, `invalid_client`,
+`unauthorized_client`) ends it. After any other failure, a token that is still
+valid is used, and the authorization server is asked again after half a minute.
+A token's life is cut to thirty days, whatever the server says.
 
 A server is known by its address, query included: `https://host/mcp?tenant=a` and
 `https://host/mcp?tenant=b` have sign-ins of their own, and the query is sent as

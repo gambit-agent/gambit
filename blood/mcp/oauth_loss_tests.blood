@@ -1,5 +1,175 @@
-/// What a server may and may not make Gambit do with a login.
+/// What must not cost the user a login: a sign-in that was given up, trouble at the authorization
+/// server, a file that cannot be read. And a logout must hold, however early it comes.
 namespace gambit.mcp
+
+bundle Wire = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live }
+
+/// A login that runs out in `life_ms`.
+priv fn saved_login(base: str, life_ms: u64) -> TokenEntry needs { std.sys.Clock } {
+    TokenEntry {
+        issuer: base.clone(),
+        token_endpoint: "${base}/token",
+        client_id: "cid-old",
+        access_token: "access-old",
+        refresh_token: "refresh-old",
+        expires_at: oauth_wall_ms() + life_ms,
+        scope: "files:read",
+        registered: true,
+    }
+}
+
+priv fn token_of(answer: Result<Option<str>, McpError>) -> str {
+    match answer {
+        .Ok(.Some(token)) => token.clone(),
+        .Ok(.None) => "none",
+        .Err(_) => "error",
+    }
+}
+
+/// Asks twice for the token of a login that lives `life_ms` more, from a server that answers a
+/// renewal with `status`. Says both answers, how often the server was asked, and what is saved.
+priv fn ask_twice(life_ms: u64, status: u16, error: str) -> (str, str, u64, TokenEntry) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError, McpError } {
+    let dir = std.r#test.TempDir.with_prefix("gambit-oauth-loss")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let base = "http://127.0.0.1:${port}"
+    let resource = "${base}/mcp"
+    let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), refresh_status: status, refresh_error: error.clone() }
+    put_oauth_entry(dir.path(), resource, saved_login(base, life_ms))?
+    let (first, second, asks) = scope {
+        let server = fork { serve_fake(listener, cfg, stop_path) }
+        let first = token_of(access_token_for(dir.path(), resource, { => false }))
+        let second = token_of(access_token_for(dir.path(), resource, { => false }))
+        std.sys.write_text(stop_path, "1") ?? ()
+        (first, second, std.tasks.Task.join_ok(move server))
+    }
+    (first, second, asks.filter({ ask => ask.target == "/token" }).len(), get_oauth_entry(dir.path(), resource) ?? TokenEntry {})
+}
+
+test "trouble at the authorization server keeps the login, and is not asked for on every call" {
+    provide { Wire } {
+        // Still valid for half a minute: it is used, and the server is left alone for a while.
+        let (first, second, asked, saved) = ask_twice(30_000, 503, "")?
+        assert first == "access-old" && second == "access-old" && asked == 1
+        assert saved.refresh_token == "refresh-old" && saved.access_token == "access-old"
+        // Run out: there is no token to go on with, but the login stays for later.
+        let (late, again, asked_late, kept) = ask_twice(0, 403, "")?
+        assert late == "error" && again == "error" && asked_late == 1
+        assert kept.refresh_token == "refresh-old"
+    }
+}
+
+test "only a refusal of the login itself ends it" {
+    provide { Wire } {
+        for error in ["invalid_grant", "invalid_client", "unauthorized_client"] {
+            let (first, _, asked, saved) = ask_twice(0, 400, error)?
+            assert first == "none" && asked == 1 && saved.refresh_token.is_empty() && saved.access_token.is_empty()
+        }
+        let (busy, _, _, saved) = ask_twice(0, 400, "temporarily_unavailable")?
+        assert busy == "error" && saved.refresh_token == "refresh-old"
+    }
+}
+
+test "a second sign-in that is given up leaves the login as it was" {
+    provide { Wire } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-given-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        // Somebody else has the port that the client was registered with.
+        let blocker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move blocker)
+        let taken = "http://127.0.0.1:${std.sys.Net.local_port(blocker)?}/callback"
+        let before = TokenEntry { redirect_uri: taken.clone(), ..saved_login(base, 3_600_000) }
+        put_oauth_entry(dir.path(), resource, before)?
+        let cfg = Fake { port, resource: resource.clone(), issuer: base }
+        let begun = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            let login = try { begin_login(dir.path(), Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }, { => false })? }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            match login {
+                .Ok(found) => {
+                    let another = found.redirect_uri != taken
+                    found.cancel(dir.path())
+                    another
+                }
+                .Err(_) => false,
+            }
+        }
+        assert begun
+        assert get_oauth_entry(dir.path(), resource) == .Some(before)
+    }
+}
+
+test "a logout while the authorization server is looked for ends the sign-in" {
+    provide { Wire } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-early")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let release = gambit.paths.join(dir.path(), "release.txt")
+        let arrived = gambit.paths.join(dir.path(), "arrived.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base, metadata_waits_for: release.clone(), metadata_arrived: arrived.clone() }
+        let root = dir.path()
+        let (forgot, message) = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            let signing = fork { begin_and_stop(root, resource) }
+            let limit = std.perf.now_ns() + 5_000_000_000
+            while !(std.sys.Fs.exists(arrived) ?? false) && std.perf.now_ns() < limit {
+                let _ = std.perf.now_ns()
+            }
+            let forgot = forget_login(root, resource).ok() ?? false
+            // The server is still silent: the sign-in ends without it.
+            let message = std.tasks.Task.join_ok(move signing)
+            std.sys.write_text(release, "1") ?? ()
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            (forgot, message)
+        }
+        assert forgot && message == "The sign-in to remote was stopped."
+        assert get_pending(root, resource).is_none()
+    }
+}
+
+/// Begins a sign-in and says why it did not come to a page, or `begun`.
+priv fn begin_and_stop(dir: str, resource: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    match try { begin_login(dir, Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }, { => false })? } {
+        .Ok(login) => {
+            login.cancel(dir)
+            "begun"
+        }
+        .Err(McpError { message }) => message.clone(),
+    }
+}
+
+test "a file that cannot be read is not written over" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for (file, text) in [("mcp-oauth.json", "{\"servers\":{\"https://a.example/mcp\":{\"acc"), ("mcp-oauth.json", "{\"servers\":[]}"), ("mcp-oauth-pending.json", "[]")] {
+            let path = "/d/${file}"
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.write_text(path, text)?
+            let saved = if file == TOKEN_FILE { try { put_oauth_entry("/d", "https://b.example/mcp", TokenEntry { access_token: "y" })? } } else { try { put_pending("/d", "https://b.example/mcp", Pending { state: "s" })? } }
+            assert match saved { .Err(McpError { message }) => message.contains(file) && message.contains("cannot be read"), .Ok(_) => false }
+            assert std.sys.Fs.read_text(path)? == text
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
 
 test "a remote server may name only global addresses" {
     for host in ["[::ffff:127.0.0.1]", "[::ffff:10.0.0.1]", "0.0.0.0", "[::]", "192.168.1.1", "10.1", "167772161", "0xa.1", "169.254.169.254", "[fd00::1]", "[fe80::1]", "100.64.0.1", "localhost", "127.0.0.1", "app.localhost", "10.1."] {

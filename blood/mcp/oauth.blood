@@ -9,6 +9,10 @@ const MAX_TOKEN_LIFE_S: u64 = 30 * 24 * 3_600
 
 const LOGIN_TIMEOUT_MS: u64 = 10_000
 const OAUTH_IO_MS: u64 = 30_000
+/// How often a wait looks whether it was stopped.
+const STOP_LOOK_NS: i64 = 50_000_000
+
+fn stopped_error() -> McpError { failed("[tool cancelled before completion]") }
 
 /// What a `WWW-Authenticate` header says.
 @derive(std.Eq, std.Show)
@@ -473,8 +477,20 @@ fn parse_challenge(header: str) -> Challenge {
     challenge_values(values)
 }
 
+/// What a request that runs in a task of its own answered, or nothing once `stopped` says so: that
+/// ends the wait for a silent server too.
+fn await_answer<T: std.Portable>(answers: std.sync.Channel<T>, stopped: || -> bool) -> Option<T> {
+    loop {
+        match answers.recv_timeout(STOP_LOOK_NS.to_u64()) {
+            .Ok(found) => return .Some(found),
+            .Err(error) => if stopped() || error is .Closed { return .None },
+        }
+    }
+}
+
 /// Asks the server for its challenge, without a token, as the authorization flow begins.
-fn probe_challenge(server: Server) -> Challenge needs {
+fn probe_challenge(server: Server, stopped: || -> bool) -> Challenge needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -483,21 +499,40 @@ fn probe_challenge(server: Server) -> Challenge needs {
 } {
     let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
     // What the server answers is only a hint: without a challenge, the well-known addresses are tried.
-    let reply = try { send(server, Posted { line, method: "server/discover", era: .Modern }, .None, START_MS, { => false })? }
-    match reply {
-        .Ok(answer) => parse_challenge(answer.challenge),
-        .Err(_) => Challenge {},
+    let answers = std.sync.Channel.new<Challenge>(1)
+    let found = scope {
+        let asking = fork { let _ = answers.send(ask_challenge(server, line)) }
+        let found = await_answer(answers, stopped)
+        std.tasks.Task.cancel(move asking)
+        found
     }
+    std.sync.Channel.release(move answers)
+    found ?? Challenge {}
 }
 
-/// One request to the authorization server. Only a loopback address may use HTTP.
-priv fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option<http.ClientBody>, allow_loopback: bool) -> Result<WebAnswer, McpError> needs {
+fn ask_challenge(server: Server, line: str) -> Challenge needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
 } {
+    let reply = send(server, Posted { line: line.clone(), method: "server/discover", era: .Modern }, .None, START_MS, { => false }) catch { McpError { .. } => return Challenge {} }
+    parse_challenge(reply.challenge)
+}
+
+/// One request to the authorization server. Only a loopback address may use HTTP.
+priv fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option<http.ClientBody>, allow_loopback: bool, stopped: || -> bool) -> Result<WebAnswer, McpError> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    if stopped() {
+        return .Err(stopped_error())
+    }
     if !endpoint_allowed(url, allow_loopback) {
         return .Err(failed("the authorization server's address is not allowed: use HTTPS, or loopback HTTP only for a loopback server."))
     }
@@ -512,6 +547,24 @@ priv fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option
         request.body = given.clone()
     }
     request.timeout = http.ClientTimeout { connect_ms: LOGIN_TIMEOUT_MS, headers_ms: OAUTH_IO_MS, idle_ms: OAUTH_IO_MS, total_ms: OAUTH_IO_MS }
+    let answers = std.sync.Channel.new<Result<WebAnswer, McpError>>(1)
+    let found = scope {
+        let asking = fork { let _ = answers.send(read_web(request, loopback)) }
+        let found = await_answer(answers, stopped)
+        std.tasks.Task.cancel(move asking)
+        found
+    }
+    std.sync.Channel.release(move answers)
+    found ?? .Err(stopped_error())
+}
+
+fn read_web(request: http.ClientRequest, loopback: bool) -> Result<WebAnswer, McpError> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
     let stream = http.HttpStream.open(request, http.StreamConfig { allow_http: loopback, allow_private_ips: loopback }) catch {
         _ => return .Err(failed("the authorization server could not be reached."))
     }
@@ -524,13 +577,14 @@ priv fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option
     }
 }
 
-fn get_json(url: str, allow_loopback: bool) -> Result<WebAnswer, McpError> needs {
+fn get_json(url: str, allow_loopback: bool, stopped: || -> bool) -> Result<WebAnswer, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
-} { web_call(false, url, [], .None, allow_loopback) }
+} { web_call(false, url, [], .None, allow_loopback, stopped) }
 
 /// Whether metadata for `claimed` may speak for `server`. The server itself, or the same origin
 /// with a path prefix on a segment border, is accepted.
@@ -561,7 +615,8 @@ fn resource_covers(claimed: str, server: str) -> bool {
 }
 
 /// Protected resource metadata, from the URL in `WWW-Authenticate` or from the well-known addresses.
-fn protected_resource(server_url: str, resource: str, challenge: Challenge, allow_loopback: bool) -> Result<ResourceInfo, McpError> needs {
+fn protected_resource(server_url: str, resource: str, challenge: Challenge, allow_loopback: bool, stopped: || -> bool) -> Result<ResourceInfo, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -601,7 +656,7 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
     }
     let found: Option<ResourceInfo> = .None
     for where in candidates {
-        let answer = match get_json(where, allow_loopback) {
+        let answer = match get_json(where, allow_loopback, stopped) {
             .Ok(got) => got,
             .Err(_) => continue,
         }
@@ -664,7 +719,8 @@ fn metadata_urls(issuer: str) -> Vec<str> {
 
 /// Authorization server metadata, from OAuth or OpenID discovery, with its issuer checked and
 /// PKCE required.
-fn server_info(issuer: str, allow_loopback: bool) -> Result<ServerInfo, McpError> needs {
+fn server_info(issuer: str, allow_loopback: bool, stopped: || -> bool) -> Result<ServerInfo, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -683,7 +739,7 @@ fn server_info(issuer: str, allow_loopback: bool) -> Result<ServerInfo, McpError
     }
     let wrong_issuer = false
     for where in urls {
-        let answer = match get_json(where, allow_loopback) {
+        let answer = match get_json(where, allow_loopback, stopped) {
             .Ok(got) => got,
             .Err(_) => continue,
         }
@@ -760,9 +816,11 @@ struct ClientDocument {
     application_type: str,
 }
 
-/// Registers a client, in the order the specification gives: the client id in the server's
-/// settings, a Client ID Metadata Document, a registration saved before, or dynamic registration.
-fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redirect_uri: str, allow_loopback: bool) -> Result<ClientInfo, McpError> needs {
+/// The client to sign in with, in the order the specification gives: the client id in the server's
+/// settings, a Client ID Metadata Document, a registration saved before, or dynamic registration. A new
+/// registration is saved with the sign-in: one that is given up must not touch the login there is.
+fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redirect_uri: str, allow_loopback: bool, stopped: || -> bool) -> Result<ClientInfo, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -791,7 +849,7 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
         application_type: "native",
     }
     let body: http.ClientBody = .Json { data: std.json.encode(doc) }
-    let answer = match web_call(true, register, [("Content-Type", "application/json")], .Some(body), allow_loopback) {
+    let answer = match web_call(true, register, [("Content-Type", "application/json")], .Some(body), allow_loopback, stopped) {
         .Ok(got) => got,
         .Err(error) => return .Err(error),
     }
@@ -802,24 +860,6 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
     let client_id = (decoded.client_id ?? "").clone()
     if client_id.is_empty() {
         return .Err(failed("the authorization server did not give Gambit a client id."))
-    }
-    let lock = lock_store(dir)
-    defer unlock_store(move lock)
-    let old = get_oauth_entry(dir, resource)
-    // A changed issuer is a different authorization server: no old tokens or scopes stay.
-    let merged = match old {
-        .Some(found) => if found.issuer == info.issuer { found.clone() } else { TokenEntry {} },
-        .None => TokenEntry {},
-    }
-    merged.issuer = info.issuer.clone()
-    merged.token_endpoint = info.token_endpoint.clone()
-    merged.client_id = client_id.clone()
-    merged.client_secret = decoded.client_secret.clone()
-    merged.registered = true
-    merged.redirect_uri = redirect_uri.clone()
-    match try put_oauth_entry(dir, resource, merged) {
-        .Ok(_) => (),
-        .Err(error) => return .Err(error),
     }
     .Ok(ClientInfo { client_id, client_secret: decoded.client_secret.clone(), registered: true })
 }
@@ -870,8 +910,10 @@ fn build_authorize_url(info: ServerInfo, client: ClientInfo, redirect_uri: str, 
 }
 
 /// Starts a sign-in: finds the authorization server, registers a client, opens the loopback
-/// listener and records what the answer will be checked against.
-pub fn begin_login(dir: str, server: Server) -> Login needs {
+/// listener and records what the answer will be checked against. It is on record from the first
+/// moment, so that a logout ends it also while a server is being looked for, in another Gambit too.
+pub fn begin_login(dir: str, server: Server, stopped: || -> bool) -> Login needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -893,11 +935,51 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     if !token_url_allowed(url) {
         fail failed("MCP server '${server.name}' needs HTTPS for a sign-in (plain HTTP is only allowed on loopback).")
     }
-    let allow_loopback = url_is_loopback(url)
+    check_store(dir)?
     let resource = canonical_resource(url)
-    let challenge = probe_challenge(server)
-    let info = protected_resource(url, resource, challenge, allow_loopback)?
-    let meta = server_info(info.issuer, allow_loopback)?
+    let state = make_state()?
+    let began = Pending { name: server.name.clone(), resource: resource.clone(), state: state.clone(), created_ms: oauth_wall_ms() }
+    save_pending(dir, resource, began, false)?
+    match try prepare_login(dir, server, url, resource, state, { => stopped() || !is_pending(dir, resource, state) }) {
+        .Ok(login) => login,
+        .Err(error) => {
+            let why = if stopped() || !is_pending(dir, resource, state) { failed("The sign-in to ${server.name} was stopped.") } else { error }
+            abandon_pending(dir, resource, state)
+            fail why
+        }
+    }
+}
+
+fn is_pending(dir: str, resource: str, state: str) -> bool needs { std.sys.Fs } {
+    get_pending(dir, resource) is .Some(current) && current.state == state
+}
+
+/// Puts a sign-in on record. `is_going_on` replaces the record of the same one, and fails when a
+/// logout or another sign-in took it away.
+fn save_pending(dir: str, resource: str, pending: Pending, is_going_on: bool) needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
+    if is_going_on && !is_pending(dir, resource, pending.state) {
+        fail failed("The sign-in to ${pending.name} was stopped.")
+    }
+    put_pending(dir, resource, pending)?
+}
+
+/// Everything of `begin_login` that asks a server.
+fn prepare_login(dir: str, server: Server, url: str, resource: str, state: str, stopped: || -> bool) -> Login needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { McpError } {
+    let allow_loopback = url_is_loopback(url)
+    let challenge = probe_challenge(server, stopped)
+    let info = protected_resource(url, resource, challenge, allow_loopback, stopped)?
+    let meta = server_info(info.issuer, allow_loopback, stopped)?
     let saved = get_oauth_entry(dir, resource)
     let wanted_port = match saved {
         .Some(found) => redirect_port_of(found.redirect_uri),
@@ -923,9 +1005,8 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     }
     let redirect_uri = "http://127.0.0.1:${port}/callback"
     let previous = token_fingerprint(saved)
-    let client = choose_client(dir, server, meta, resource, redirect_uri, allow_loopback)?
+    let client = choose_client(dir, server, meta, resource, redirect_uri, allow_loopback, stopped)?
     let verifier = make_verifier()?
-    let state = make_state()?
     // Scopes were granted by one authorization server: another one is asked only for its own.
     let same_issuer = match saved {
         .Some(entry) => entry.issuer == meta.issuer,
@@ -950,9 +1031,7 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
         wants_iss: meta.wants_iss,
         created_ms: oauth_wall_ms(),
     }
-    let lock = lock_store(dir)
-    defer unlock_store(move lock)
-    put_pending(dir, resource, pending)?
+    save_pending(dir, resource, pending, true)?
     Login {
         name: server.name.clone(),
         url: made_url.clone(),
@@ -1061,6 +1140,7 @@ const BROWSER_WAIT_MS: u64 = 750
 /// Looks once at a sign-in that is underway. It answers browser requests that are not its callback
 /// and keeps waiting for the one with the right state. It does not close the listener.
 pub fn Login.poll(login: Login, dir: str) -> LoginPoll needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -1122,6 +1202,7 @@ pub fn Login.poll(login: Login, dir: str) -> LoginPoll needs {
 /// Waits for the loopback redirect, or for a pasted address in another process to finish the
 /// sign-in, until `limit_ms` has passed.
 pub fn Login.wait(move login: Login, dir: str, limit_ms: u64, stopped: || -> bool) -> Result<str, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -1177,6 +1258,7 @@ pub fn stop_login(move login: Option<Login>, dir: str) needs { std.sys.Net, std.
 
 /// Finishes a sign-in with the address the browser was sent to, as pasted back over SSH.
 pub fn finish_login(dir: str, resource: str, address: str) -> Result<str, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -1193,6 +1275,7 @@ pub fn finish_login(dir: str, resource: str, address: str) -> Result<str, McpErr
 /// The token exchange and its checks. The lock of this server makes sure that one code is exchanged
 /// once; the store's lock is held only around the writing.
 fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Result<str, McpError> needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -1223,7 +1306,7 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     if code.is_empty() {
         return .Err(failed("The sign-in response has no code."))
     }
-    let exchange = lock_renewal(dir, resource)
+    let exchange = lock_renewal(dir, resource, { => false })
     defer unlock_renewal(move exchange)
     let .Some(current) = get_pending(dir, resource) else {
         return .Err(failed("The sign-in is no longer waiting. Run /mcp login again."))
@@ -1247,15 +1330,14 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     if !endpoint_allowed(current.token_endpoint, allow_loopback) {
         return .Err(failed("the authorization server's token endpoint is not allowed."))
     }
-    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), allow_loopback) {
+    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), allow_loopback, { => !is_pending(dir, resource, current.state) }) {
         .Ok(got) => got,
-        .Err(error) => return .Err(error),
+        .Err(error) => return .Err(if is_pending(dir, resource, current.state) { error } else { failed("The sign-in was stopped before it finished.") }),
     }
     let lock = lock_store(dir)
     defer unlock_store(move lock)
     // A logout or a new sign-in meanwhile wins.
-    let is_waiting = if get_pending(dir, resource) is .Some(now) { now.state == current.state } else { false }
-    if !is_waiting {
+    if !is_pending(dir, resource, current.state) {
         return .Err(failed("The sign-in was stopped before it finished."))
     }
     if answer.status != 200 {
@@ -1304,9 +1386,34 @@ fn seconds_in(value: Option<std.json.Value>) -> Option<u64> {
     try { .Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
-/// Replaces the access token with a new one from the refresh token. `.None` when the
-/// authorization server refused the renewal: then a sign-in is needed again.
-fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>, McpError> needs {
+/// What became of a renewal.
+enum Renewal {
+    Renewed { entry: TokenEntry },
+    /// The authorization server does not know this login any more: a sign-in is needed again.
+    Refused,
+    /// It could not say, or something on the way answered in its place. The login may be as good
+    /// as before.
+    Failed { error: McpError },
+}
+
+@derive(std.Json)
+struct ErrorAnswer {
+    error: Option<str> = .None,
+}
+
+/// Whether the authorization server says that the refresh token or the client is not valid (RFC
+/// 6749, section 5.2). Any other error can be a server in trouble, or a proxy.
+fn refuses_login(answer: WebAnswer) -> bool {
+    let said = std.json.decode<ErrorAnswer>(answer.text) catch { std.json.Bad { .. } => return false }
+    match said.error ?? "" {
+        "invalid_grant" | "invalid_client" | "unauthorized_client" => true,
+        _ => false,
+    }
+}
+
+/// Asks for a new access token with the refresh token.
+fn refresh_entry(entry: TokenEntry, resource: str, stopped: || -> bool) -> Renewal needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -1314,7 +1421,7 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
     http.HostLookup,
 } {
     if entry.refresh_token.is_empty() || entry.token_endpoint.is_empty() || entry.client_id.is_empty() {
-        return .Ok(.None)
+        return .Refused
     }
     let audience = if entry.resource.is_empty() { resource.clone() } else { entry.resource.clone() }
     let fields: Vec<(str, str)> = [
@@ -1326,37 +1433,32 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
     if entry.client_secret is .Some(secret) {
         fields.push(("client_secret", secret.clone()))
     }
-    let allow_loopback = url_is_loopback(resource)
-    if !endpoint_allowed(entry.token_endpoint, allow_loopback) {
-        return .Err(failed("the authorization server's token endpoint is not allowed."))
-    }
-    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), allow_loopback) {
+    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), url_is_loopback(resource), stopped) {
         .Ok(got) => got,
-        .Err(error) => return .Err(error),
+        .Err(error) => return .Failed(error),
     }
-    if answer.status == 400 || answer.status == 401 || answer.status == 403 {
-        return .Ok(.None)
+    if refuses_login(answer) {
+        return .Refused
     }
+    let trouble = failed("The authorization server could not renew the sign-in (${answer.status}). If this goes on, sign in again.")
     if answer.status != 200 {
-        return .Err(failed("The authorization server could not renew the sign-in (${answer.status})."))
+        return .Failed(trouble)
     }
-    let token = try { std.json.decode<TokenAnswer>(answer.text)? } catch { std.json.Bad { .. } => return .Err(failed("The authorization server's answer cannot be read.")) }
-    if token.token_type is .Some(kind) && std.text.lower(kind) != "bearer" {
-        return .Ok(.None)
-    }
+    let token = std.json.decode<TokenAnswer>(answer.text) catch { std.json.Bad { .. } => return .Failed(trouble) }
     let access = (token.access_token ?? "").clone()
-    if access.is_empty() {
-        return .Ok(.None)
+    if access.is_empty() || (token.token_type is .Some(kind) && std.text.lower(kind) != "bearer") {
+        return .Failed(trouble)
     }
     let expires = std.num.min(seconds_in(token.expires_in) ?? 3_600, MAX_TOKEN_LIFE_S)
-    .Ok(.Some(TokenEntry {
-        access_token: access.clone(),
+    .Renewed(TokenEntry {
+        access_token: access,
         refresh_token: (token.refresh_token ?? entry.refresh_token.clone()).clone(),
         expires_at: oauth_wall_ms() + expires * 1_000,
+        renew_after: 0,
         scope: (token.scope ?? entry.scope.clone()).clone(),
         resource: audience.clone(),
         ..entry.clone()
-    }))
+    })
 }
 
 /// The program that opens a browser for an address, without a shell.

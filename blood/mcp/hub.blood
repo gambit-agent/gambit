@@ -130,6 +130,24 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 needs { std.sys.Fs 
     number
 }
 
+/// Has a link begin anew, with the token renewed first. A task of the link does that, and not the
+/// call that needs it: the call only waits, and can be stopped.
+fn Hub.begin_again(hub: Hub, number: u64) {
+    let is_mine = hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { return false }
+        if !(state.links[i].state is .Ready) {
+            return false
+        }
+        state.links[i].state = .Starting
+        state.links[i].since = now_ms()
+        true
+    }
+    if is_mine {
+        let _ = hub.queue.try_send(number)
+        hub.changed.ring()
+    }
+}
+
 /// Ends the link to a server, so that the next use begins a new one.
 pub fn Hub.drop_link(hub: Hub, name: str) {
     hub.state.with { mut state => state.links.retain { link => link.server.name != name } }
@@ -301,20 +319,38 @@ fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, li
     std.sys.Fs,
 } fails { McpError } {
     let number = hub.link_to(server, true)
-    let (era, session) = hub.await_ready(number, server.name, START_MS, stopped)?
-    if server.is_local() {
-        return hub.ask_program(number, method, dress(params, era), limit_ms, stopped)?
-    }
-    let line = request_line(new_ticket(hub), method, dress(params, era))
-    // It may be reached with other headers than the file has.
-    let reached = hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].server.clone() } else { server.clone() } }
-    match try post_authorized(hub, number, reached.clone(), Posted { line, method: method.clone(), era, session, subject: subject_of(method, params) }, limit_ms, stopped) {
-        .Ok(.Done { answer, .. }) => answer.clone(),
-        .Ok(.NeedsSignIn { why }) => {
-            hub.set_state(number, .NeedsSignIn { why: why.clone() })
-            fail failed("MCP server '${server.name}' needs sign-in${if why.is_empty() { "" } else { " (${why})" }}. Run /mcp login ${server.name}.")
+    // Once to renew a token that is about to run out, once after the server refused one.
+    let renewals_left: u64 = 2
+    loop {
+        let (era, session) = hub.await_ready(number, server.name, START_MS, stopped)?
+        if server.is_local() {
+            return hub.ask_program(number, method, dress(params, era), limit_ms, stopped)?
         }
-        .Err(error) => fail error,
+        // It may be reached with other headers than the file has.
+        let reached = hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].server.clone() } else { server.clone() } }
+        let url = (reached.url ?? "").clone()
+        let (token, is_due): (Option<str>, bool) = if reached.headers().is_empty() { saved_token(hub.data_dir(), url) } else { (.None, false) }
+        if is_due && renewals_left > 0 {
+            renewals_left -= 1
+            hub.begin_again(number)
+            continue
+        }
+        let line = request_line(new_ticket(hub), method, dress(params, era))
+        match post_with(hub, reached, Posted { line, method: method.clone(), era, session, subject: subject_of(method, params) }, token, limit_ms, stopped)? {
+            .Some(.Done { answer, .. }) => return answer.clone(),
+            .Some(.NeedsSignIn { why }) => hub.set_state(number, .NeedsSignIn { why: why.clone() }),
+            .None => {
+                note_refused(hub.data_dir(), canonical_resource(url), token ?? "")?
+                if renewals_left > 0 {
+                    renewals_left = 0
+                    hub.begin_again(number)
+                    continue
+                }
+                hub.set_state(number, .NeedsSignIn { why: "sign-in required" })
+            }
+        }
+        // Says how to sign in.
+        let _ = hub.await_ready(number, server.name, START_MS, stopped)?
     }
 }
 

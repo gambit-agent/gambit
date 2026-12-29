@@ -13,7 +13,7 @@ test "plain HTTP servers and remote loopback metadata are refused" {
         assert !endpoint_allowed("https://mcp.example.com/mcp#x", false)
 
         let plain = Server { name: "plain", type: "streamable-http", url: .Some("http://mcp.example.com/mcp") }
-        let refused = try { begin_login(dir.path().clone(), plain)? }
+        let refused = try { begin_login(dir.path().clone(), plain, { => false })? }
         let message = match refused {
             .Ok(login) => {
                 login.close()
@@ -24,13 +24,13 @@ test "plain HTTP servers and remote loopback metadata are refused" {
         assert message.contains("HTTPS") && message.contains("plain")
 
         // A remote server cannot point Gambit at a local service.
-        let local_metadata = protected_resource("https://mcp.example.com/mcp", "https://mcp.example.com/mcp", Challenge { resource_metadata: .Some("http://127.0.0.1:9/info") }, false)
+        let local_metadata = protected_resource("https://mcp.example.com/mcp", "https://mcp.example.com/mcp", Challenge { resource_metadata: .Some("http://127.0.0.1:9/info") }, false, { => false })
         let metadata_error = match local_metadata {
             .Ok(_) => "accepted",
             .Err(McpError { message }) => message.clone(),
         }
         assert metadata_error.contains("not allowed")
-        let local_issuer = server_info("http://127.0.0.1:9", false)
+        let local_issuer = server_info("http://127.0.0.1:9", false, { => false })
         let issuer_error = match local_issuer {
             .Ok(_) => "accepted",
             .Err(McpError { message }) => message.clone(),
@@ -56,8 +56,8 @@ test "a token is not attached to a plain HTTP server" {
         let queue = std.sync.Channel.new<u64>(0)
         let changed = gambit.bell.Bell.new()
         let hub = Hub { state, queue, changed }
-        let token = try { token_for_server(hub, "http://mcp.example.com/mcp")? }
-        let safe = try { token_for_server(hub, "https://mcp.example.com/mcp")? }
+        let token = try { token_for_server(hub, "http://mcp.example.com/mcp", { => false })? }
+        let safe = try { token_for_server(hub, "https://mcp.example.com/mcp", { => false })? }
         assert match token { .Ok(.None) => true, _ => false }
         assert match safe { .Ok(.None) => true, _ => false }
         let _ = std.sync.Mutex.into_inner(move state)
@@ -65,7 +65,7 @@ test "a token is not attached to a plain HTTP server" {
     }
 }
 
-test "a changed issuer begins with an empty registration entry" {
+test "a changed issuer takes nothing over from the old one" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -94,15 +94,20 @@ test "a changed issuer begins with an empty registration entry" {
                 let _ = std.tasks.Task.join_ok(move server)
             }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
-            let login = begin_login(dir.path().clone(), server_def)?
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
             // Scopes granted by the other issuer are not asked for from this one.
             let asked = param_of(query_params(login.url), "scope") ?? ""
             assert asked == "files:read"
+            // Until it is finished, the old login stays.
+            assert (get_oauth_entry(dir.path(), resource) ?? TokenEntry {}).access_token == "old-access"
+            let state = param_of(query_params(login.url), "state") ?? ""
+            let address = "${login.redirect_uri}?code=code-1&state=${state}&iss=${base}"
+            login.close()
+            assert finish_login(dir.path(), resource, address).is_ok()
             let entry = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
             assert entry.issuer == base && entry.token_endpoint == "${base}/token"
-            assert entry.client_id == "cid-1" && entry.access_token.is_empty() && entry.refresh_token.is_empty()
-            assert entry.scope.is_empty() && entry.needed_scope.is_empty()
-            login.close()
+            assert entry.client_id == "cid-1" && entry.access_token == "access-1" && entry.refresh_token == "refresh-1"
+            assert entry.scope == "files:read" && entry.needed_scope.is_empty()
             std.sys.write_text(stop_path, "1") ?? ()
             let _ = std.tasks.Task.join_ok(move server)
         }
@@ -133,7 +138,7 @@ test "a resource prefix on a segment border is accepted and sent as resource" {
                 let _ = std.tasks.Task.join_ok(move server)
             }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
-            let login = begin_login(dir.path().clone(), server_def)?
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
             let params = query_params(login.url)
             assert param_of(params, "resource") == .Some(base.clone())
             let state = param_of(params, "state") ?? ""

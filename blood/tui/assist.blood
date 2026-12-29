@@ -134,9 +134,36 @@ pub fn look_up(lookups: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, wake
     }
 }
 
+/// Whether a chore that waits ends the sign-in to `name` that is just beginning.
+fn ends_sign_in(chore: Chore, name: str) -> bool {
+    match chore {
+        .McpLogin { .. } => true,
+        .McpCommand { argument } => {
+            let (action, rest) = gambit.launch.split_word(argument)
+            action == "logout" && gambit.launch.split_word(rest).0 == name
+        }
+        _ => false,
+    }
+}
+
+/// Moves what waits in the channel to `ahead`, in its order. True when one of these chores ends the
+/// sign-in to `name` that is just beginning.
+fn is_sign_in_over(chores: std.sync.Channel<Chore>, mut ahead: std.VecDeque<Chore>, name: str) -> bool {
+    while chores.try_recv() is .Ok(chore) {
+        ahead.push_back(chore)
+    }
+    for i in 0..ahead.len() {
+        if ahead.get(i) is .Some(one) && ends_sign_in(one, name) {
+            return true
+        }
+    }
+    false
+}
+
 /// Does chores until the UI closes the channel. While someone signs in, it asks now and then
 /// whether they are done.
 pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard) needs {
+    std.tasks.Tasks,
     terminal.TermWakeSys,
     http.Tls,
     std.sys.Net,
@@ -157,6 +184,8 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
     let signing: Option<gambit.accounts.SignIn> = .None
     let mcp_login: Option<gambit.mcp.Login> = .None
     let mcp_deadline: u64 = 0
+    // Chores that came while a sign-in was beginning.
+    let ahead = std.VecDeque.new<Chore>()
     loop {
         let pause = if signing is .Some(sign_in) {
             sign_in.pause_ms * 1_000_000
@@ -165,7 +194,8 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
         } else {
             LONG_NS
         }
-        let chore = match chores.recv_timeout(pause) {
+        let waiting: Result<Chore, std.sync.RecvTimeoutError> = if ahead.pop_front() is .Some(chore) { .Ok(chore) } else { chores.recv_timeout(pause) }
+        let chore = match waiting {
             .Ok(chore) => chore,
             .Err(.Closed) => {
                 gambit.mcp.stop_login(move mcp_login, ready.data_dir)
@@ -283,7 +313,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                     .None => (),
                 }
                 let wanted = name.clone()
-                match provide { gambit.launch.PageOpener.Desktop } { gambit.launch.mcp_begin(ready, .Some(hub), move wanted) } {
+                match provide { gambit.launch.PageOpener.Desktop } { gambit.launch.mcp_begin(ready, .Some(hub), move wanted, { => is_sign_in_over(chores, mut ahead, name) }) } {
                     .Ok(started) => {
                         tell(line, Msg.Note { text: "${started.note}\n\nStop the wait with /mcp logout ${started.name}." })
                         let gambit.launch.Started { login, .. } = move started

@@ -27,6 +27,7 @@ struct Fake {
     scope_challenge: str = "files:read",
     token_status: u16 = 200,
     refresh_status: u16 = 200,
+    refresh_error: str = "",
     access_token: str = "access-1",
     refresh_token: str = "refresh-1",
     new_access_token: str = "access-2",
@@ -38,6 +39,9 @@ struct Fake {
     /// The token endpoint waits for this file before it answers, and notes in `arrived` that it was asked.
     token_waits_for: str = "",
     token_arrived: str = "",
+    /// The same for the metadata of the authorization server.
+    metadata_waits_for: str = "",
+    metadata_arrived: str = "",
 }
 
 fn header_of(ask: Ask, name: str) -> str {
@@ -124,6 +128,19 @@ fn send_reply(move fd: std.os.Fd, status: u16, headers: Vec<(str, str)>, body: s
     std.sys.Net.close_quiet(move fd)
 }
 
+/// Notes in `arrived` that a request came, and waits up to six seconds for the file `release`.
+fn hold_answer(release: str, arrived: str) needs { std.sys.Fs, std.sys.Clock } {
+    if release.is_empty() {
+        return
+    }
+    std.sys.write_text(arrived, "asked") ?? ()
+    let waited: u64 = 0
+    while !(std.sys.Fs.exists(release) ?? false) && waited < 1_200 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        waited += 1
+    }
+}
+
 fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sys.Fs, std.sys.Clock } {
     let q = ask.target.find("?") ?? ask.target.len()
     let path = ask.target[0..q].clone()
@@ -163,6 +180,7 @@ fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sy
         return (200, [("Content-Type", "application/json")], body)
     }
     if path == "/.well-known/oauth-authorization-server" || path == "/.well-known/openid-configuration" {
+        hold_answer(cfg.metadata_waits_for, cfg.metadata_arrived)
         let issuer = if cfg.issuer_in_metadata.is_empty() { cfg.issuer.clone() } else { cfg.issuer_in_metadata.clone() }
         let authorize = if cfg.authorize_elsewhere { "http://auth.example.com/authorize" } else { "${base}/authorize".clone() }
         let methods = if cfg.pkce { ",\"code_challenge_methods_supported\":[\"S256\"]" } else { "" }
@@ -179,19 +197,12 @@ fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sy
         return (201, [("Content-Type", "application/json")], "{\"client_id\":\"cid-1\"}")
     }
     if path == "/token" {
-        if !cfg.token_waits_for.is_empty() {
-            std.sys.write_text(cfg.token_arrived, "asked") ?? ()
-            let waited: u64 = 0
-            while !(std.sys.Fs.exists(cfg.token_waits_for) ?? false) && waited < 1_200 {
-                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
-                waited += 1
-            }
-        }
+        hold_answer(cfg.token_waits_for, cfg.token_arrived)
         let params = query_params(ask.body)
         let grant = param_of(params, "grant_type") ?? ""
         if grant == "refresh_token" {
             if cfg.refresh_status != 200 {
-                return (cfg.refresh_status, [("Content-Type", "application/json")], "{}")
+                return (cfg.refresh_status, [("Content-Type", "application/json")], "{\"error\":\"${cfg.refresh_error}\"}")
             }
             let body = "{\"access_token\":\"${cfg.new_access_token}\",\"refresh_token\":\"${cfg.new_refresh_token}\",\"token_type\":\"Bearer\",\"expires_in\":${cfg.expires_in}}"
             return (200, [("Content-Type", "application/json")], body)
@@ -290,7 +301,7 @@ test "signing in discovers, registers, uses PKCE and keeps the token" {
                 let _ = std.tasks.Task.join_ok(move server)
             }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some("${base}/mcp") }
-            let login = begin_login(dir.path().clone(), server_def)?
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
             let params = query_params(login.url)
             let redirect = login.redirect_uri.clone()
             let state = param_of(params, "state") ?? ""
@@ -379,7 +390,7 @@ test "a pasted redirect address finishes a sign-in that began elsewhere" {
                 let _ = std.tasks.Task.join_ok(move server)
             }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
-            let login = begin_login(dir.path().clone(), server_def)?
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
             let before = login.poll(dir.path().clone())
             assert before == .Waiting
             let params = query_params(login.url)
@@ -426,7 +437,7 @@ test "loopback waits past idle and unrelated requests and a wrong state" {
                 let _ = std.tasks.Task.join_ok(move server)
             }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
-            let login = begin_login(dir.path().clone(), server_def)?
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
             let params = query_params(login.url)
             let state = param_of(params, "state") ?? ""
             let after_port = login.redirect_uri[17..].clone()
@@ -492,7 +503,7 @@ test "a sign-in refuses wrong metadata, missing PKCE, other endpoints and no reg
             let text = scope {
                 let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
                 let server_def = Server { name: "remote", type: "streamable-http", url: .Some("${base}/mcp") }
-                let result = try { begin_login(dir.path().clone(), server_def)? }
+                let result = try { begin_login(dir.path().clone(), server_def, { => false })? }
                 let said = match result {
                     .Ok(login) => {
                         login.close()
@@ -529,7 +540,7 @@ test "a client id in the settings or a metadata document is used before dynamic 
         let (url_1, asks_1) = scope {
             let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some("${base}/mcp"), auth: .Some(Auth { clientId: .Some("my-client") }) }
-            let result = try { begin_login(dir.path().clone(), server_def)? }
+            let result = try { begin_login(dir.path().clone(), server_def, { => false })? }
             let url = match result {
                 .Ok(login) => {
                     let got = login.url.clone()
@@ -556,7 +567,7 @@ test "a client id in the settings or a metadata document is used before dynamic 
         let (url_2, asks_2) = scope {
             let server = fork { serve_fake(listener_2, cfg_2.clone(), stop_path_2.clone()) }
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some("${base_2}/mcp"), auth: .Some(Auth { clientMetadataUrl: .Some("https://gambit.example/client.json") }) }
-            let result = try { begin_login(dir.path().clone(), server_def)? }
+            let result = try { begin_login(dir.path().clone(), server_def, { => false })? }
             let url = match result {
                 .Ok(login) => {
                     let got = login.url.clone()
@@ -595,7 +606,7 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
             let errors: Vec<str> = []
             let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
             // Wrong state.
-            let first = begin_login(dir.path().clone(), server_def)?
+            let first = begin_login(dir.path().clone(), server_def, { => false })?
             let params = query_params(first.url)
             let state = param_of(params, "state") ?? ""
             let redirect = first.redirect_uri.clone()
@@ -613,7 +624,7 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
                 "error=access_denied&state=STATE&iss=${base}",
             ]
             for tail in tails {
-                let next = begin_login(dir.path().clone(), server_def)?
+                let next = begin_login(dir.path().clone(), server_def, { => false })?
                 let params = query_params(next.url)
                 let state = param_of(params, "state") ?? ""
                 let redirect = next.redirect_uri.clone()

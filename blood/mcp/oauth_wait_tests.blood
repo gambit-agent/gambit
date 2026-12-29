@@ -1,0 +1,93 @@
+/// Calls of a connected server whose token has to be renewed: a task of the connection does that,
+/// and the call can be stopped while it waits.
+namespace gambit.mcp
+
+/// What came of `calls` calls at once to a connected server that takes only `access-2`.
+struct Waited {
+    said: Vec<str>,
+    asks: Vec<Ask>,
+    ms: u64,
+}
+
+priv fn ask_one(hub: Hub, file: str, root: str, index: u64, stop_at: u64) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs } {
+    let said = hub.call(file, "one", "x", empty_object(), { => std.perf.now_ns() > stop_at }) catch { McpError { message } => message.clone() }
+    std.sys.write_text(gambit.paths.join(root, "said-${index}.txt"), said) ?? ()
+}
+
+/// Connects with a good token, then has the login run out, or not (`is_known`) so that only the
+/// server says so. `is_silent` is an authorization server that does not answer; then the user stops
+/// the calls after a moment.
+priv fn call_after(calls: u64, is_known: bool, is_silent: bool) -> Waited needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.Tls, http.HostLookup } fails { std.sys.IoError, McpError, std.json.Bad, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("gambit-oauth-wait")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+    let release = gambit.paths.join(dir.path(), "release.txt")
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let base = "http://127.0.0.1:${port}"
+    let resource = "${base}/mcp"
+    let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("access-2") }
+    if is_silent {
+        cfg.token_waits_for = release.clone()
+        cfg.token_arrived = gambit.paths.join(dir.path(), "arrived.txt")
+    }
+    let good = TokenEntry { issuer: base.clone(), token_endpoint: "${base}/token", client_id: "cid-1", access_token: "access-2", refresh_token: "refresh-old", expires_at: oauth_wall_ms() + 3_600_000 }
+    put_oauth_entry(dir.path(), resource, good)?
+    let file = gambit.paths.join(dir.path(), "servers.json")
+    write_server(file, "one", .Some(std.json.Value.parse("{\"name\":\"one\",\"type\":\"streamable-http\",\"url\":\"${resource}\"}")?))?
+    let root = dir.path()
+    let state = std.sync.Mutex.new(HubState.in_dir(root))
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let (asks, ms) = scope {
+        let server = fork { serve_fake(listener, cfg, stop_path) }
+        let keeper = fork { provide { Gate.Open } { keep_links(state, queue, changed, []) } }
+        let hub = Hub { state, queue, changed }
+        let _ = hub.tools(file, { => false })
+        let _ = try { put_oauth_entry(root, resource, TokenEntry { access_token: "access-old", expires_at: if is_known { 1 } else { good.expires_at }, ..good.clone() })? }
+        let began = std.perf.now_ns()
+        let asking: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..calls {
+            asking.push(fork { ask_one(Hub { state, queue, changed }, file, root, i, if is_silent { began + 300_000_000 } else { std.u64.MAX }) })
+        }
+        std.Vec.drain_with(move asking, { move one => std.tasks.Task.join_ok(move one) })
+        let ms = (std.perf.now_ns() - began) / 1_000_000
+        hub.close()
+        std.sync.Channel.close(queue)
+        std.sys.write_text(release, "1") ?? ()
+        std.tasks.Task.join_ok(move keeper)
+        std.sys.write_text(stop_path, "1") ?? ()
+        (std.tasks.Task.join_ok(move server), ms)
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move queue)
+    let said: Vec<str> = []
+    for i in 0..calls {
+        said.push(std.sys.Fs.read_text(gambit.paths.join(root, "said-${i}.txt"))?)
+    }
+    Waited { said, asks, ms }
+}
+
+priv fn renewals(waited: Waited) -> u64 { waited.asks.filter({ ask => ask.target == "/token" }).len() }
+
+test "calls whose token ran out wait for one renewal and go through" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let known = call_after(20, true, false)?
+        assert known.said.len() == 20 && known.said.all { text => text == "ok" }
+        assert renewals(known) == 1
+        // Only the server knows that the token is not good any more.
+        let refused = call_after(20, false, false)?
+        assert refused.said.len() == 20 && refused.said.all { text => text == "ok" }
+        assert renewals(refused) == 1
+    }
+}
+
+test "a call can be stopped while the renewal it waits for is silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let waited = call_after(1, true, true)?
+        assert waited.said == ["[tool cancelled before completion]"]
+        assert renewals(waited) == 1 && waited.ms < 3_000
+    }
+}
