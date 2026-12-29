@@ -109,21 +109,25 @@ fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped:
         }
         // Silence only counts once the command has ended: its last words may come just before that.
         quiet = if has_news || exit.is_none() { 0 } else { quiet + 1 }
-        if exit.is_none() {
+        let is_closed = !stdout.open && !stderr.open
+        if exit.is_none() && !is_closed {
             exit = child.try_wait() ?? .None
+        } else if exit.is_none() {
+            // A command can close its output and go on. Then nothing else waits here.
+            match try child.wait_within(POLL_NS) {
+                .Ok(ended) => exit = ended,
+                .Err(error) => {
+                    std.sys.IoChild.abort(move child)
+                    fail error
+                }
+            }
         }
-        if (!stdout.open && !stderr.open) || (exit.is_some() && quiet >= QUIET_POLLS) {
-            break
-        }
-    }
-    let status = match exit {
-        .Some(status) => {
+        if exit is .Some(status) && (is_closed || quiet >= QUIET_POLLS) {
+            // Also ends what the command has left running.
             std.sys.IoChild.abort(move child)
-            status
+            return ShellOutput { code: exit_code(status), stdout: stdout.kept, stderr: stderr.kept }
         }
-        .None => std.sys.IoChild.wait(move child)?,
     }
-    ShellOutput { code: exit_code(status), stdout: stdout.kept, stderr: stderr.kept }
 }
 
 fn section(label: str, bytes: std.bytes.Bytes) -> str {

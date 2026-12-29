@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After `/mcp login`, the browser shows a page in the style of Gambit's website. It says which server you signed in to, or why it did not work and how to try again.
 
 ### Fixed
+- A command that closes its output and goes on can be stopped again, by you and by its time limit. What such a command leaves running in the background ends with it, as for any other.
 - The last output of a command is no longer lost when the command was silent for a while, left something running in the background and ended right after it.
 
 ## [0.29.0] — 2026-12-29

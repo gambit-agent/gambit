@@ -327,6 +327,36 @@ test "the last line of a command is heard after a long silence, also when it lea
     }
 }
 
+/// Whether no file of this name appears within `ms`.
+priv fn stays_away(path: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < end {
+        if std.sys.Fs.exists(path) ?? true {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    true
+}
+
+test "a command that closes its output is still watched, and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-closed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ws = Workspace { root: std.r#test.TempDir.path(dir), bash: gambit.paths.bash_program() }
+        let started = std.sys.Clock.now()
+        let slow = alone(ws, "bash", "{\"command\":\"exec >/dev/null 2>&1; sleep 12\",\"timeoutMs\":1500}", { _, _ => true }, { => false })
+        assert slow.text.starts_with("exit_code: 124")
+        let again = std.sys.Clock.now()
+        let stopped = alone(ws, "bash", "{\"command\":\"exec >/dev/null 2>&1; sleep 12\"}", { _, _ => true }, { => std.sys.Clock.now() - again > 1_000_000_000 })
+        assert !stopped.ok && stopped.text == "[command stopped by the user]"
+        assert std.sys.Clock.now() - started < 11_000_000_000
+        let left = alone(ws, "bash", "{\"command\":\"(sleep 3; echo late > late.txt) >/dev/null 2>&1 & echo started; exec >/dev/null 2>&1; sleep 0.5; exit 3\"}", { _, _ => true }, { => false })
+        assert left.text.starts_with("exit_code: 3") && left.text.contains("started")
+        assert stays_away("${ws.root}/late.txt", 4_000)
+    }
+}
+
 test "long output neither blocks nor floods" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("gambit-long")?
