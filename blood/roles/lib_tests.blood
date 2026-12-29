@@ -5,7 +5,7 @@ priv fn role(text: str) -> Role fails { std.NotFound } { parse_role(text, "x.md"
 test "agent files of Claude Code load as they are" {
     let one = role("---\nname: db\ndescription: Use this when: tables change\\nor not\ntools: Read, Bash(psql:*), Grep, Skill, Nope\nmodel: sonnet\nmaxTurns: 5\nskills: [sql, \"notes\"]\nisolation: worktree\nmemory: user\n---\nBe careful.\n")?
     assert one.name == "db" && one.description == "Use this when: tables change or not" && one.instructions == "Be careful."
-    assert one.tools == ["read", "grep", "bash", "readTaskOutput", "listTasks", "getTaskStatus", "waitForTasks", "cancelTask", "activateSkill"]
+    assert one.tools == ["read", "viewImage", "grep", "bash", "readTaskOutput", "listTasks", "getTaskStatus", "waitForTasks", "cancelTask", "activateSkill"]
     assert one.rules == ["Read", "Bash(psql:*)", "Grep", "Skill"] && one.model.is_none() && one.max_turns == .Some(5)
     assert one.skills == ["sql", "notes"] && one.isolated && one.notes.len() == 2
 }
@@ -17,6 +17,12 @@ test "a file never grants more than it says" {
     assert !less.tools.contains("bash") && !less.tools.contains("write") && !less.tools.contains("patchFile") && less.tools.contains("edit")
     let limited = role("---\ndescription: d\ntools: Read(src/**), Edit\n---\n")?
     assert !limited.tools.contains("read") && limited.tools == ["edit", "patchFile"] && limited.rules.is_empty()
+}
+
+test "every built-in agent can view images" {
+    for role in built_in() {
+        assert role.tools.contains("viewImage")
+    }
 }
 
 test "what is no agent is left out" {
@@ -40,6 +46,20 @@ test "the project's roles hide the user's" {
     }
 }
 
+priv fn git(folder: str, args: Vec<str>) needs { std.sys.Process } fails { WorktreeError } {
+    let own: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always"]
+    let cmd = std.sys.command("git")
+    own.append_move(args.clone())
+    for arg in own {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, folder)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail WorktreeError { message: "no git" } }
+    if !(out.status is .Code(0)) {
+        fail WorktreeError { message: out.stderr.clone() }
+    }
+}
+
 test "a worktree goes away unless something changed in it" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
@@ -48,10 +68,10 @@ test "a worktree goes away unless something changed in it" {
         std.sys.Fs.make_dir_all(gambit.paths.join(repo, "sub"))?
         let data = gambit.paths.join(temp.path(), "data")
         assert (try create_worktree(repo, data, "aaaaaaaa-1")).is_err()
-        let _ = git(repo, ["init", "-q"])?
+        git(repo, ["init", "-q"])?
         gambit.files.save(gambit.paths.join(repo, "a.txt"), "one\n")?
-        let _ = git(repo, ["add", "."])?
-        let _ = git(repo, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "first"])?
+        git(repo, ["add", "."])?
+        git(repo, ["commit", "-qm", "first"])?
 
         let tree = create_worktree(gambit.paths.join(repo, "sub"), data, "aaaaaaaa-1")?
         assert tree.branch == "gambit/agent-aaaaaaaa" && gambit.paths.to_slash(tree.root).ends_with("/sub") && tree.root.starts_with(tree.path)
@@ -65,6 +85,87 @@ test "a worktree goes away unless something changed in it" {
     }
 }
 
+test "a worktree has the filters and line ends of the repository, and no hooks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.sys.Fs.resolve(temp.path())?
+        let repo = gambit.paths.join(base, "repo")
+        let mark = gambit.paths.to_slash(gambit.paths.join(base, "ran"))
+        std.sys.Fs.make_dir_all(repo)?
+        git(repo, ["init", "-q"])?
+        for (key, value) in [("core.autocrlf", "true"), ("filter.big.clean", "sed s/^BIG/PTR/"), ("filter.big.smudge", "sed s/^PTR/BIG/")] {
+            git(repo, ["config", key.clone(), value.clone()])?
+        }
+        gambit.files.save(gambit.paths.join(repo, ".gitattributes"), "*.sh text eol=lf\n*.bin filter=big\n")?
+        gambit.files.save(gambit.paths.join(repo, "run.sh"), "one\ntwo\n")?
+        gambit.files.save(gambit.paths.join(repo, "f.bin"), "BIG\n")?
+        git(repo, ["add", "."])?
+        git(repo, ["commit", "-qm", "first"])?
+        git(repo, ["config", "hook.a=b.event", "post-checkout"])?
+        git(repo, ["config", "hook.a=b.command", "touch '${mark}'"])?
+        git(repo, ["config", "core.fsmonitor", "touch '${mark}'"])?
+
+        let own = gambit.sandbox.Git { variables: std.sys.Env.vars() }
+        let tree = create_worktree(repo, gambit.paths.join(base, "data"), "cccccccc-1", own)?
+        assert (gambit.files.read(gambit.paths.join(tree.path, "run.sh")) ?? "") == "one\ntwo\n"
+        assert (gambit.files.read(gambit.paths.join(tree.path, "f.bin")) ?? "").trim() == "BIG"
+        gambit.files.save(gambit.paths.join(tree.path, "f.bin"), "BIG2\n")?
+        let note = finish_worktree(tree, own)? ?? ""
+        assert note.contains("- f.bin\n") && !note.contains("run.sh")
+        assert ask(tree.path, ["show", ":f.bin"], own)? == "PTR2"
+        assert !gambit.files.exists(mark)
+    }
+}
+
+test "staging a worktree runs nothing of a repository in it, nor of one that was put in its place" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.sys.Fs.resolve(temp.path())?
+        let repo = gambit.paths.join(base, "repo")
+        let nested = gambit.paths.join(repo, "sub dir")
+        let mark = gambit.paths.to_slash(gambit.paths.join(base, "ran"))
+        std.sys.Fs.make_dir_all(nested)?
+        git(repo, ["init", "-q"])?
+        git(nested, ["init", "-q"])?
+        git(nested, ["commit", "-q", "--allow-empty", "-m", "empty"])?
+        gambit.files.save(gambit.paths.join(repo, "a.txt"), "one\n")?
+        git(repo, ["add", "."])?
+        git(repo, ["commit", "-qm", "first"])?
+        let own = gambit.sandbox.Git { variables: std.sys.Env.vars() }
+        let tree = create_worktree(repo, gambit.paths.join(base, "data"), "dddddddd-1", own)?
+
+        // What an agent could leave in its worktree.
+        let inside = gambit.paths.join(tree.path, "sub dir")
+        std.sys.Fs.make_dir_all(inside)?
+        git(inside, ["init", "-q"])?
+        gambit.files.save(gambit.paths.join(inside, "x.txt"), "one\n")?
+        gambit.files.save(gambit.paths.join(inside, ".gitattributes"), "* filter=evil\n")?
+        git(inside, ["add", "."])?
+        git(inside, ["commit", "-qm", "other"])?
+        git(inside, ["config", "filter.evil.clean", "touch '${mark}'; cat"])?
+        gambit.files.save(gambit.paths.join(inside, "x.txt"), "two\n")?
+        gambit.files.save(gambit.paths.join(tree.path, "a.txt"), "two\n")?
+        // And what a command in the main checkout could do to it.
+        let evil = gambit.paths.join(base, "evil")
+        std.sys.Fs.make_dir_all(evil)?
+        git(evil, ["init", "-q"])?
+        git(evil, ["config", "filter.all.clean", "touch '${mark}'; cat"])?
+        gambit.files.save(gambit.paths.join(tree.path, ".gitattributes"), "* filter=all\n")?
+        for entry in std.sys.Fs.list(gambit.paths.join(repo, ".git/worktrees"))? {
+            gambit.files.save(gambit.paths.join(repo, ".git/worktrees/${entry.name}/commondir"), "${gambit.paths.to_slash(gambit.paths.join(evil, ".git"))}\n")?
+        }
+        stage(tree, own)?
+        assert !gambit.files.exists(mark)
+        for entry in std.sys.Fs.list(gambit.paths.join(repo, ".git/worktrees"))? {
+            gambit.files.save(gambit.paths.join(repo, ".git/worktrees/${entry.name}/commondir"), "../..\n")?
+        }
+        let note = finish_worktree(tree, own)? ?? ""
+        assert note.contains("- a.txt\n") && note.contains("- sub dir\n") && !gambit.files.exists(mark)
+    }
+}
+
 test "tools of servers are listed by server, and never widened" {
     assert offers(["read", "mcp__*"], "mcp__git__x") && offers(["mcp__git"], "mcp__git__x") && !offers(["mcp__git"], "mcp__github__x") && !offers(["read"], "mcp__git__x")
     assert !offers(["mcp__*", "!mcp__git"], "mcp__git__x") && offers(["mcp__*", "!mcp__git__y"], "mcp__git__x")
@@ -74,5 +175,5 @@ test "tools of servers are listed by server, and never widened" {
     assert narrow(.Some(["read", "spawnAgent"]), ["read", "edit", "bash", "mcp__*"]) == ["read"]
     let role = parse_role("---\nname: a\ndescription: b\ntools: Read, mcp__git__*\ndisallowedTools: mcp__git__y\n---\n", "a.md", Shelf { dir: "/", scope: "user" })
     let .Some(found) = role else { assert false; return }
-    assert found.tools == ["read", "mcp__git", "!mcp__git__y"] && found.notes.is_empty()
+    assert found.tools == ["read", "viewImage", "mcp__git", "!mcp__git__y"] && found.notes.is_empty()
 }

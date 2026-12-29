@@ -1,0 +1,736 @@
+/// Writing what a confirmed plan takes. Nothing already there is replaced.
+namespace gambit.bring
+
+const APPLY_PROJECT_RULES: str = ".gambit/permissions.json"
+const APPLY_PROJECT_HOOKS: str = ".gambit/hooks.json"
+
+priv fn entry_summary(entry: Entry) -> str {
+    let detail = if entry.detail.is_empty() { "" } else { " — ${entry.detail}" }
+    "${entry.kind} ${entry.name}${detail}"
+}
+
+priv fn fail_all(labels: Vec<str>, why: str, mut applied: Applied) {
+    for label in labels {
+        applied.failed.push("${label}: ${why}")
+    }
+}
+
+priv fn labels_of_servers(servers: Vec<ServerAdd>) -> Vec<str> {
+    let out: Vec<str> = []
+    for server in servers {
+        out.push(server.label.clone())
+    }
+    out
+}
+
+priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Applied) needs { std.sys.Fs } {
+    if servers.is_empty() {
+        return
+    }
+    let target = servers[0].target.clone()
+    if !stays_in_when_written(base_dir, target) {
+        fail_all(labels_of_servers(servers), "${target}: a link leads out of its folder", mut applied)
+        return
+    }
+    match make_parent(target) {
+        .Err(why) => {
+            fail_all(labels_of_servers(servers), why, mut applied)
+            return
+        }
+        .Ok(_) => (),
+    }
+    let outcome: u64 = 0
+    let problem = ""
+    for attempt in 0..6 {
+        let (expected, base) = match read_json_text(target, MAX_JSON_BYTES) {
+            .Err(why) => {
+                problem = "${target}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok(.None) => (Option<str>.None, empty_object()),
+            .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
+        }
+        let current = field(base, "servers") ?? empty_object()
+        if !current.is_object() {
+            problem = "${target}: \"servers\" is not an object".clone()
+            outcome = 3
+            break
+        }
+        let updated = current.clone()
+        let taken_here: Vec<str> = []
+        let already_here: Vec<str> = []
+        for add in servers {
+            if field(updated, add.name).is_some() {
+                already_here.push(add.label.clone())
+            } else {
+                updated = with_entries(updated, [(add.name.clone(), .Some(add.value.clone()))])
+                taken_here.push(add.label.clone())
+            }
+        }
+        if taken_here.is_empty() {
+            applied.already.append_move(already_here)
+            outcome = 2
+            break
+        }
+        let doc = with_entries(base, [("servers", .Some(updated))])
+        match save_json_if_same(target, expected, doc) {
+            .Ok(true) => {
+                applied.already.append_move(already_here)
+                applied.taken.append_move(taken_here)
+                outcome = 1
+                break
+            }
+            .Ok(false) => continue,
+            .Err(why) => {
+                problem = why.clone()
+                outcome = 3
+                break
+            }
+        }
+    }
+    if outcome == 0 {
+        problem = "${target} kept changing while it was updated".clone()
+        outcome = 3
+    }
+    if outcome == 3 {
+        fail_all(labels_of_servers(servers), problem, mut applied)
+    }
+}
+
+priv fn apply_commands(root: str, data_dir: str, commands: Vec<CommandAdd>, mut applied: Applied) needs { std.sys.Fs } {
+    for add in commands {
+        let base = if gambit.paths.contains(data_dir, add.target) { data_dir } else { root }
+        if !stays_in_when_written(base, add.target) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
+        let bytes = std.bytes.of_str(add.text)
+        match write_new_bytes(add.target, bytes) {
+            .Ok(true) => applied.taken.push(add.label.clone()),
+            .Ok(false) => applied.already.push(add.label.clone()),
+            .Err(why) => applied.failed.push("${add.label}: ${why}"),
+        }
+    }
+}
+
+priv fn apply_skills(root: str, data_dir: str, skills: Vec<SkillAdd>, mut applied: Applied) needs { std.sys.Fs } {
+    for add in skills {
+        let base = if gambit.paths.contains(data_dir, add.dir) { data_dir } else { root }
+        if !stays_in_when_written(base, add.dir) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
+        if stat_of(add.dir) is .Some(_) {
+            applied.already.push(add.label.clone())
+            continue
+        }
+        let problem = ""
+        for file in add.files {
+            let path = gambit.paths.join(add.dir, file.rel)
+            if !safe_rel(file.rel) || !stays_in_when_written(base, path) {
+                if problem.is_empty() {
+                    problem = "a file name or link leads out of its folder"
+                }
+                continue
+            }
+            let bytes = file.bytes.clone()
+            match write_new_bytes(path, bytes) {
+                .Ok(true) => (),
+                .Ok(false) => (),
+                .Err(why) => if problem.is_empty() { problem = why.clone() },
+            }
+        }
+        if problem.is_empty() {
+            applied.taken.push(add.label.clone())
+        } else {
+            applied.failed.push("${add.label}: ${problem}")
+        }
+    }
+}
+
+priv fn same_text(a: std.json.Value, b: std.json.Value, name: str) -> bool {
+    text_field(a, name) == text_field(b, name)
+}
+
+priv fn same_handler(a: std.json.Value, b: std.json.Value) -> bool {
+    if !a.is_object() || !b.is_object() {
+        return false
+    }
+    let type_a = text_field(a, "type")
+    let type_b = text_field(b, "type")
+    let kind_a = if type_a.is_empty() { "command" } else { type_a }
+    let kind_b = if type_b.is_empty() { "command" } else { type_b }
+    if kind_a != kind_b || !same_text(a, b, "command") || !same_text(a, b, "shell") || !same_text(a, b, "if") || !same_text(a, b, "onFailure") {
+        return false
+    }
+    if has_field(a, "args") != has_field(b, "args") {
+        return false
+    }
+    if has_field(a, "args") {
+        let left = field(a, "args") ?? value_list([])
+        let right = field(b, "args") ?? value_list([])
+        if array_texts(left) != array_texts(right) {
+            return false
+        }
+    }
+    if truthy(a, "async") != truthy(b, "async") {
+        return false
+    }
+    let timeout_a = 0.0
+    if field(a, "timeout") is .Some(value) {
+        timeout_a = value.as_f64() ?? 0.0
+    }
+    let timeout_b = 0.0
+    if field(b, "timeout") is .Some(value) {
+        timeout_b = value.as_f64() ?? 0.0
+    }
+    timeout_a == timeout_b
+}
+
+priv fn hooks_file_of(to_project: bool, root: str, data_dir: str) -> str {
+    if to_project {
+        gambit.paths.resolve(root, APPLY_PROJECT_HOOKS)
+    } else {
+        gambit.paths.join(data_dir, "hooks.json")
+    }
+}
+
+priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Applied) needs { std.sys.Fs } {
+    if !stays_in_when_written(base_dir, file) {
+        applied.failed.push("${add.label}: a link leads out of its folder")
+        return
+    }
+    match make_parent(file) {
+        .Err(why) => {
+            applied.failed.push("${add.label}: ${why}")
+            return
+        }
+        .Ok(_) => (),
+    }
+    let outcome: u64 = 0
+    let problem = ""
+    for attempt in 0..6 {
+        let (expected, base) = match read_json_text(file, MAX_JSON_BYTES) {
+            .Err(why) => {
+                problem = "${file}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok(.None) => (Option<str>.None, empty_object()),
+            .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
+        }
+        let current = field(base, "hooks") ?? empty_object()
+        if !current.is_object() {
+            problem = "${file}: \"hooks\" is not an object".clone()
+            outcome = 3
+            break
+        }
+        if field(current, add.event) is .Some(groups_value) && !groups_value.is_array() {
+            problem = "${file}: \"${add.event}\" is not a list".clone()
+            outcome = 3
+            break
+        }
+        let groups = if field(current, add.event) is .Some(groups_value) {
+            list_items(groups_value)
+        } else {
+            []
+        }
+        let found: Option<u64> = .None
+        let bad_group = false
+        for i in 0..groups.len() {
+            let group = groups[i].clone()
+            if !group.is_object() {
+                bad_group = true
+                break
+            }
+            let matcher = text_field(group, "matcher")
+            if matcher == "*" {
+                matcher = ""
+            }
+            if matcher == add.matcher {
+                found = .Some(i)
+                break
+            }
+        }
+        if bad_group {
+            problem = "${file}: an entry of \"${add.event}\" is not an object".clone()
+            outcome = 3
+            break
+        }
+        let updated = current.clone()
+        let outcome_here: u64 = 1
+        match found {
+            .Some(at) => {
+                let group = groups[at].clone()
+                let handlers_value = field(group, "hooks") ?? value_list([])
+                if !handlers_value.is_array() {
+                    problem = "${file}: an entry of \"${add.event}\" has no list of hooks".clone()
+                    outcome = 3
+                    break
+                }
+                let handlers = list_items(handlers_value)
+                let duplicate = false
+                for handler in handlers.clone() {
+                    if same_handler(handler, add.handler) {
+                        duplicate = true
+                    }
+                }
+                if duplicate {
+                    outcome = 2
+                    break
+                }
+                handlers.push(add.handler.clone())
+                let new_group = with_entries(group, [("hooks", .Some(value_list(handlers)))])
+                std.mem.replace(mut groups[at], new_group)
+                updated = with_entries(current, [(add.event.clone(), .Some(value_list(groups)))])
+            }
+            .None => {
+                let group = std.json.object()
+                if !add.matcher.is_empty() {
+                    group.push("matcher", text_value(add.matcher))
+                }
+                group.push("hooks", value_list([add.handler.clone()]))
+                groups.push(group.finish())
+                updated = with_entries(current, [(add.event.clone(), .Some(value_list(groups)))])
+            }
+        }
+        let doc = with_entries(base, [("hooks", .Some(updated))])
+        match save_json_if_same(file, expected, doc) {
+            .Ok(true) => {
+                outcome = outcome_here
+                break
+            }
+            .Ok(false) => continue,
+            .Err(why) => {
+                problem = why.clone()
+                outcome = 3
+                break
+            }
+        }
+    }
+    if outcome == 0 {
+        problem = "${file} kept changing while it was updated".clone()
+        outcome = 3
+    }
+    if outcome == 1 {
+        applied.taken.push(add.label.clone())
+    } else if outcome == 2 {
+        applied.already.push(add.label.clone())
+    } else {
+        applied.failed.push("${add.label}: ${problem}")
+    }
+}
+
+priv fn apply_hooks(root: str, data_dir: str, hooks: Vec<HookAdd>, mut applied: Applied) needs { std.sys.Fs } {
+    for add in hooks {
+        let file = hooks_file_of(add.to_project, root, data_dir)
+        let base_dir = if add.to_project { root } else { data_dir }
+        apply_hook_add(file, base_dir, add, mut applied)
+    }
+}
+
+priv fn strongest_in_lists(lists: std.json.Value, rule: str) -> Option<str> {
+    let best: Option<str> = .None
+    for action in ["deny", "ask", "allow"] {
+        if field(lists, action) is .Some(value) && texts_of_list(value).contains(rule) {
+            match best {
+                .None => best = .Some(action.clone()),
+                .Some(found) => if action_rank(action) > action_rank(found) { best = .Some(action.clone()) },
+            }
+        }
+    }
+    best
+}
+
+priv fn without_rule(value: std.json.Value, rule: str) -> std.json.Value {
+    let items = list_items(value)
+    let kept: Vec<std.json.Value> = []
+    for item in items {
+        let drop = if item.as_str() is .Some(text) { text == rule } else { false }
+        if !drop {
+            kept.push(item.clone())
+        }
+    }
+    value_list(kept)
+}
+
+/// Puts `rule` under `action` and takes it out of the other lists, so the stricter action always
+/// wins. Unknown entries stay as they are.
+priv fn set_rule_action(lists: std.json.Value, action: str, rule: str) -> std.json.Value {
+    let out = lists.clone()
+    for each in ["deny", "ask", "allow"] {
+        if field(out, each) is .Some(value) && value.is_array() {
+            out = with_entries(out, [(each.clone(), .Some(without_rule(value, rule)))])
+        }
+    }
+    let current = field(out, action) ?? value_list([])
+    let items = list_items(current)
+    items.push(text_value(rule))
+    with_entries(out, [(action.clone(), .Some(value_list(items)))])
+}
+
+struct RuleTarget {
+    place: str,
+    project: str,
+    action: str,
+    rule: str,
+}
+
+priv fn check_rule_lists(lists: std.json.Value) -> Result<bool, str> {
+    if !lists.is_object() {
+        return .Err("the rules are not an object")
+    }
+    for action in ["deny", "ask", "allow"] {
+        if field(lists, action) is .Some(given) && !given.is_array() {
+            return .Err("\"${action}\" is not a list")
+        }
+    }
+    .Ok(true)
+}
+
+/// The rules object as it would be after taking one rule, or why the file is not what it should
+/// be. The action is empty when a rule already exists with the same or a stricter action.
+priv fn rule_updated(base: std.json.Value, target: RuleTarget) -> Result<(str, std.json.Value), str> {
+    if target.place == "project" {
+        check_rule_lists(base)?
+        let existing = strongest_in_lists(base, target.rule) ?? ""
+        if !existing.is_empty() && action_rank(existing) >= action_rank(target.action) {
+            return .Ok((existing, base.clone()))
+        }
+        return .Ok(("", set_rule_action(base, target.action, target.rule)))
+    }
+    if target.place == "everywhere" {
+        let lists = field(base, "everywhere") ?? empty_object()
+        if !lists.is_object() {
+            return .Err("\"everywhere\" is not an object")
+        }
+        check_rule_lists(lists)?
+        let existing = strongest_in_lists(lists, target.rule) ?? ""
+        if !existing.is_empty() && action_rank(existing) >= action_rank(target.action) {
+            return .Ok((existing, base.clone()))
+        }
+        let doc = with_entries(base, [("everywhere", .Some(set_rule_action(lists, target.action, target.rule)))])
+        return .Ok(("", doc))
+    }
+    // Here: the project's own lists of the user.
+    let projects = field(base, "projects") ?? empty_object()
+    if !projects.is_object() {
+        return .Err("\"projects\" is not an object")
+    }
+    let key = target.project.clone()
+    for (folder, _) in object_entries(projects) {
+        if gambit.paths.same(folder, target.project) {
+            key = folder.clone()
+        }
+    }
+    let lists = field(projects, key) ?? empty_object()
+    if !lists.is_object() {
+        return .Err("the rules of this project are not an object")
+    }
+    check_rule_lists(lists)?
+    let existing = strongest_in_lists(lists, target.rule) ?? ""
+    if !existing.is_empty() && action_rank(existing) >= action_rank(target.action) {
+        return .Ok((existing, base.clone()))
+    }
+    let new_lists = set_rule_action(lists, target.action, target.rule)
+    let new_projects = with_entries(projects, [(key.clone(), .Some(new_lists))])
+    let doc = with_entries(base, [("projects", .Some(new_projects))])
+    .Ok(("", doc))
+}
+
+priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } {
+    let path = if add.place == "project" {
+        gambit.paths.resolve(add.project, APPLY_PROJECT_RULES)
+    } else {
+        gambit.paths.join(add.data_dir, "permission-rules.json")
+    }
+    let base_dir = if add.place == "project" { add.project } else { add.data_dir }
+    if !stays_in_when_written(base_dir, path) {
+        applied.failed.push("${add.label}: a link leads out of its folder")
+        return
+    }
+    match make_parent(path) {
+        .Err(why) => {
+            applied.failed.push("${add.label}: ${why}")
+            return
+        }
+        .Ok(_) => (),
+    }
+    let outcome: u64 = 0
+    let problem = ""
+    for attempt in 0..6 {
+        let (expected, base) = match read_json_text(path, MAX_JSON_BYTES) {
+            .Err(why) => {
+                problem = "${path}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok(.None) => (Option<str>.None, empty_object()),
+            .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
+        }
+        let target = RuleTarget { place: add.place.clone(), project: add.project.clone(), action: add.action.clone(), rule: add.rule.clone() }
+        match rule_updated(base, target) {
+            .Err(why) => {
+                problem = "${path}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok((existing, doc)) => {
+                if !existing.is_empty() {
+                    outcome = 2
+                    break
+                }
+                match save_json_if_same(path, expected, doc) {
+                    .Ok(true) => {
+                        outcome = 1
+                        break
+                    }
+                    .Ok(false) => continue,
+                    .Err(why) => {
+                        problem = why.clone()
+                        outcome = 3
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if outcome == 0 {
+        problem = "the rules file kept changing while it was updated"
+        outcome = 3
+    }
+    if outcome == 1 {
+        applied.taken.push(add.label.clone())
+    } else if outcome == 2 {
+        applied.already.push(add.label.clone())
+    } else {
+        applied.failed.push("${add.label}: ${problem}")
+    }
+}
+
+/// Saves what stops first. When a part of that fails, nothing is allowed: it could be just what
+/// should have been stopped.
+priv fn apply_rules(rules: Vec<RuleAdd>, allow_rules: bool, mut applied: Applied) needs { std.sys.Fs } {
+    let failed_before = applied.failed.len()
+    for add in rules {
+        if add.action != "allow" {
+            apply_rule_add(add, mut applied)
+        }
+    }
+    let is_guarded = applied.failed.len() == failed_before
+    for add in rules {
+        if add.action != "allow" {
+            continue
+        }
+        if allow_rules && is_guarded {
+            apply_rule_add(add, mut applied)
+        } else {
+            applied.skipped.push("${add.label} (${if allow_rules { "a rule that denies or asks could not be saved" } else { "allow rules were not confirmed" }})")
+        }
+    }
+}
+
+priv fn apply_memories(root: str, data_dir: str, memories: Vec<MemoryAdd>, mut applied: Applied) needs { std.sys.Fs, std.sys.Clock } {
+    if !stays_in_when_written(data_dir, gambit.paths.join(data_dir, "memory")) {
+        for add in memories {
+            applied.failed.push("${add.label}: the memory folder is a link that leads out of its folder")
+        }
+        return
+    }
+    let store = gambit.memory.Store.new(data_dir, root)
+    let known = store.list()
+    let drafts: Vec<gambit.memory.Draft> = []
+    let labels: Vec<str> = []
+    for add in memories {
+        if (known.any { memory => memory.content.trim() == add.content.trim() }) {
+            applied.already.push(add.label.clone())
+            continue
+        }
+        let name = free_memory_name(known, add.name)
+        known.push(gambit.memory.Memory {
+            file: "",
+            name: name.clone(),
+            description: "",
+            kind: add.kind,
+            updated: "",
+            content: add.content.trim().clone(),
+        })
+        drafts.push(gambit.memory.Draft { kind: add.kind, name, description: add.description.clone(), content: add.content.clone() })
+        labels.push(add.label.clone())
+    }
+    if drafts.is_empty() {
+        return
+    }
+    match try store.add_drafts(drafts) {
+        .Ok(results) => for i in 0..results.len() {
+            if results[i].problem.is_empty() {
+                applied.taken.push(labels[i].clone())
+            } else {
+                applied.failed.push("${labels[i]}: ${results[i].problem}")
+            }
+        },
+        .Err(error) => for label in labels { applied.failed.push("${label}: ${error.message}") },
+    }
+}
+
+/// The title as `/rename` saves it, so that `/rename`, forks and the header treat it like any other.
+priv fn title_record(title: str, time: str) -> SavedRecord {
+    SavedRecord {
+        id: "title", role: "system", content: "Conversation title:\n${title}", timestamp: time.clone(),
+        hidden: .Some(true), metadata: .Some(SavedMetadata { localOutput: .Some(true) }),
+    }
+}
+
+priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: Applied) needs { std.sys.Fs, std.sys.Random } {
+    let conversations = gambit.paths.join(data_dir, "conversations")
+    let staging_root = gambit.paths.join(data_dir, "tmp")
+    for add in chats {
+        if uuid_id(add.id) is .None {
+            applied.failed.push("${add.label}: it has no valid conversation id")
+            continue
+        }
+        let folder = gambit.paths.join(conversations, add.id)
+        if !stays_in_when_written(data_dir, folder) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
+        if exists_follow(folder) {
+            applied.already.push(add.label.clone())
+            continue
+        }
+        let nonce = match try std.Uuid.v4() {
+            .Ok(uuid) => uuid.text(),
+            .Err(_) => {
+                applied.failed.push("${add.label}: could not name a staging folder")
+                continue
+            }
+        }
+        let staging = gambit.paths.join(staging_root, "import-${nonce}")
+        if !stays_in_when_written(data_dir, staging) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
+        match try std.sys.Fs.make_dir_all(staging) {
+            .Err(error) => {
+                applied.failed.push("${add.label}: could not make ${staging}: ${std.text.show(error.kind)}")
+                continue
+            }
+            .Ok(_) => (),
+        }
+        let body = ""
+        for i in 0..add.records.len() {
+            body.push(std.json.encode(add.records[i].clone()))
+            body.push("\n")
+        }
+        body.push(std.json.encode(title_record(add.title, add.createdAt)))
+        body.push("\n")
+        let problem = ""
+        match write_new_bytes(gambit.paths.join(staging, "transcript.jsonl"), std.bytes.of_str(body)) {
+            .Ok(true) => (),
+            .Ok(false) => problem = "the staging transcript appeared meanwhile",
+            .Err(why) => problem = why.clone(),
+        }
+        if problem.is_empty() {
+            let meta = std.json.object()
+            meta.push("createdAt", text_value(add.createdAt))
+            meta.push("project", text_value(root))
+            meta.push("importedFrom", text_value("claude-code"))
+            meta.push("claudeSession", text_value(add.source_id))
+            match save_json(gambit.paths.join(staging, "meta.json"), meta.finish()) {
+                .Ok(_) => (),
+                .Err(why) => problem = why.clone(),
+            }
+        }
+        if !problem.is_empty() {
+            match try std.sys.Fs.remove_tree(staging) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            applied.failed.push("${add.label}: ${problem}")
+            continue
+        }
+        match try std.sys.Fs.make_dir_all(conversations) {
+            .Err(error) => {
+                match try std.sys.Fs.remove_tree(staging) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                applied.failed.push("${add.label}: could not make ${conversations}: ${std.text.show(error.kind)}")
+                continue
+            }
+            .Ok(_) => (),
+        }
+        match try std.sys.Fs.create_dir(folder) {
+            .Err(error) => {
+                match try std.sys.Fs.remove_tree(staging) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                if error.kind is .Exists || exists_follow(folder) {
+                    applied.already.push(add.label.clone())
+                } else {
+                    applied.failed.push("${add.label}: could not put the conversation in place: ${std.text.show(error.kind)}")
+                }
+                continue
+            }
+            .Ok(_) => (),
+        }
+        match try std.sys.Fs.rename(gambit.paths.join(staging, "transcript.jsonl"), gambit.paths.join(folder, "transcript.jsonl")) {
+            .Ok(_) => (),
+            .Err(error) => problem = "could not put the transcript in place: ${std.text.show(error.kind)}".clone(),
+        }
+        if problem.is_empty() {
+            match try std.sys.Fs.rename(gambit.paths.join(staging, "meta.json"), gambit.paths.join(folder, "meta.json")) {
+                .Ok(_) => (),
+                .Err(error) => problem = "could not put the conversation in place: ${std.text.show(error.kind)}".clone(),
+            }
+        }
+        match try std.sys.Fs.remove_tree(staging) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        if problem.is_empty() {
+            applied.taken.push(add.label.clone())
+        } else {
+            // Only the folder this call claimed is removed, never one that was already there.
+            match try std.sys.Fs.remove_tree(folder) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            applied.failed.push("${add.label}: ${problem}")
+        }
+    }
+}
+
+/// Writes what a confirmed plan takes. `allow_rules` is the separate yes for allow rules.
+pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let applied = Applied { taken: [], already: [], skipped: [], failed: [] }
+    for entry in plan.entries.clone() {
+        if entry.status is .AlreadyThere {
+            applied.already.push(entry_summary(entry))
+        } else if entry.status is .NotSupported {
+            applied.skipped.push(entry_summary(entry))
+        }
+    }
+    // One import at a time, also of two Gambits. The lock is not beside the files: a project's
+    // `.gambit` may be committed.
+    let gate = gambit.paths.join(plan.data_dir, "tmp/import")
+    let locked = try {
+        std.sys.Fs.make_dir_all(gambit.paths.join(plan.data_dir, "tmp"))?
+        std.sys.Fs.lock_path(gate)?
+    }
+    let .Ok(lock) = move locked else {
+        applied.failed.push("Nothing was taken: ${gate} could not be locked")
+        return applied
+    }
+    apply_servers(plan.servers, plan.data_dir, mut applied)
+    apply_commands(plan.root, plan.data_dir, plan.commands, mut applied)
+    apply_skills(plan.root, plan.data_dir, plan.skills, mut applied)
+    apply_hooks(plan.root, plan.data_dir, plan.hooks, mut applied)
+    apply_rules(plan.rules, allow_rules, mut applied)
+    apply_memories(plan.root, plan.data_dir, plan.memories, mut applied)
+    apply_chats(plan.root, plan.data_dir, plan.chats, mut applied)
+    std.sys.Fs.Lock.release(move lock)
+    applied
+}

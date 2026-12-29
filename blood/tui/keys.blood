@@ -26,6 +26,7 @@ Ctrl+V  attach an image          Ctrl+Y  look at images and long pastes
 Shift+Tab  permission mode       Ctrl+O  show what tools did
 # note  save a memory           ! command  run it yourself
 @ path  attach a file
+/side <question>  ask beside the conversation (Esc closes, Ctrl+T takes the answer)
 """
 
 /// True while the input is a slash-command name being typed.
@@ -34,13 +35,30 @@ pub fn menu_open(text: str) -> bool { text.starts_with("/") && !text.contains(" 
 /// Commands whose name starts with what was typed.
 pub fn menu_items(text: str, own: Vec<SlashCommand>) -> Vec<SlashCommand> {
     // A file named like a built-in command only counts where it takes its place.
-    let out: Vec<SlashCommand> = own.filter { command => command.name.starts_with(text) && (command.name == "/review" || !gambit.launch.COMMANDS.any({ known => known.0 == command.name })) }
+    let out: Vec<SlashCommand> = own.filter { command => command.name.starts_with(text) && (command.name == "/review" || !gambit.launch.is_builtin_command(command.name)) }
     for (name, description) in gambit.launch.COMMANDS {
         if name.starts_with(text) && !out.any({ command => command.name == name }) {
             out.push(SlashCommand { name: name.clone(), description: description.clone() })
         }
     }
     out
+}
+
+/// Which command of the menu is chosen: what is typed in full while the user has not moved the
+/// selection, and the moved row after that.
+pub fn menu_selected(s: AppState, items: Vec<SlashCommand>) -> u64 {
+    if items.is_empty() {
+        return 0
+    }
+    if !s.menu_moved {
+        let text = s.input.text().clone()
+        for i in 0..items.len() {
+            if items[i].name == text {
+                return i
+            }
+        }
+    }
+    s.menu_index % items.len()
 }
 
 /// The row after moving by one in a list that wraps around.
@@ -50,6 +68,26 @@ fn moved(index: u64, count: u64, down: bool) -> u64 {
 }
 
 fn is_ctrl(ev: tui.KeyEvent, code: u32) -> bool { ev.code == code && (ev.mods & terminal.MOD_CTRL) != 0 }
+
+/// Handles one terminal event, as the screen loop passes it on.
+pub fn handle_event(mut s: AppState, ev: terminal.Event, bytes: [u8], now: u64) -> tui.Action {
+    // What was drawn last may be long ago, and some keys count only right after another.
+    s.now = now
+    match ev {
+        .Key { code, mods, kind, .. } => handle_key(mut s, tui.KeyEvent { code, mods, kind }),
+        .Paste(span) => {
+            let off = span.off.to_u64()
+            paste(mut s, std.text.from_utf8_lossy(bytes[off..off + span.len.to_u64()]))
+            tui.Action.Redraw
+        }
+        .Mouse { kind, button, col, row, .. } => handle_mouse(mut s, kind, button, col.to_u64(), row.to_u64()),
+        .Focus(gained) => {
+            s.focused = gained
+            tui.Action.Redraw
+        }
+        _ => tui.Action.None,
+    }
+}
 
 fn stop_turn(mut s: AppState) {
     s.stopping = true
@@ -73,8 +111,9 @@ fn answer(mut s: AppState, reply: Reply) {
 fn change_mode(mut s: AppState, mode: gambit.permissions.Mode) {
     s.mode = mode
     s.mode_changed = true
-    // A question the new mode would not have asked is settled. One asked by a rule stays.
-    if mode is .AutoAccept && s.question is .Some(question) && question.because.is_none() {
+    // A question the new mode would not have asked is settled, once it was on screen. One asked by a
+    // rule stays.
+    if mode is .AutoAccept && s.question_ready && s.question is .Some(question) && question.because.is_none() && !question.yes_only {
         answer(mut s, .Allow)
     }
 }
@@ -140,6 +179,9 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         drawer_key(mut s, ev)
         return .Redraw
     }
+    if showing_side(s) && side_key(mut s, ev) {
+        return .Redraw
+    }
     if is_ctrl(ev, 'g') && s.search.is_none() {
         open_viewer(mut s, 0)
         return .Redraw
@@ -182,7 +224,11 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         return .Redraw
     }
     if ev.code == terminal.KEY_ESCAPE && s.zoom.is_some() {
-        show_agent(mut s, .None)
+        if showing_side(s) {
+            leave_side(mut s)
+        } else {
+            show_agent(mut s, .None)
+        }
         return .Redraw
     }
     if ev.code == terminal.KEY_ESCAPE {
@@ -219,12 +265,50 @@ fn escape(mut s: AppState) {
     }
 }
 
+/// Whether the whole subject of the question has been seen. On a screen too small for any of it,
+/// that is never so.
+fn question_at_end(s: AppState) -> bool { s.question_page > 0 && s.question_scroll + s.question_page >= s.question_lines }
+
 fn question_key(mut s: AppState, ev: tui.KeyEvent) {
+    // A key typed ahead, before the question was on screen, does not answer it.
+    if !s.question_ready {
+        return
+    }
+    let max_scroll = if s.question_lines > s.question_page { s.question_lines - s.question_page } else { 0 }
+    let page = if s.question_page > 0 { s.question_page } else { 1 }
+    if ev.code == terminal.KEY_UP {
+        s.question_scroll = if s.question_scroll > 0 { s.question_scroll - 1 } else { 0 }
+        return
+    }
+    if ev.code == terminal.KEY_DOWN {
+        s.question_scroll = std.num.min(s.question_scroll + 1, max_scroll)
+        return
+    }
+    if ev.code == terminal.KEY_PAGE_UP {
+        s.question_scroll = if s.question_scroll > page { s.question_scroll - page } else { 0 }
+        return
+    }
+    if ev.code == terminal.KEY_PAGE_DOWN {
+        s.question_scroll = std.num.min(s.question_scroll + page, max_scroll)
+        return
+    }
+    if ev.code == terminal.KEY_HOME {
+        s.question_scroll = 0
+        return
+    }
+    if ev.code == terminal.KEY_END {
+        s.question_scroll = max_scroll
+        return
+    }
     let can_always = if s.question is .Some(question) { question.always.is_some() } else { false }
     if ev.code == 'y' || ev.code == 'Y' {
-        answer(mut s, .Allow)
+        if question_at_end(s) {
+            answer(mut s, .Allow)
+        }
     } else if (ev.code == 'a' || ev.code == 'A') && can_always {
-        answer(mut s, .Always)
+        if question_at_end(s) {
+            answer(mut s, .Always)
+        }
     } else if ev.code == 'n' || ev.code == 'N' || ev.code == terminal.KEY_ESCAPE {
         answer(mut s, .Deny)
     }
@@ -303,9 +387,12 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
     let text = s.input.text().clone()
     let items: Vec<SlashCommand> = if menu_open(text) { menu_items(text, s.commands) } else { [] }
     if !items.is_empty() {
-        let picked = items[s.menu_index % items.len()].name.clone()
+        // What is typed in full is chosen until the arrows move the selection elsewhere.
+        let selected = menu_selected(s, items)
+        let picked = items[selected].name.clone()
         if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
-            s.menu_index = moved(s.menu_index, items.len(), ev.code == terminal.KEY_DOWN)
+            s.menu_moved = true
+            s.menu_index = moved(selected, items.len(), ev.code == terminal.KEY_DOWN)
             return .Redraw
         }
         if ev.code == terminal.KEY_TAB {
@@ -333,6 +420,7 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
     match s.input.handle_key(ev) {
         .Changed => {
             s.menu_index = 0
+            s.menu_moved = false
             s.history_pos = .None
         }
         .Submit => return submit(mut s),
@@ -360,17 +448,18 @@ pub fn submit(mut s: AppState) -> tui.Action {
         clear_draft(mut s)
         remember_input(mut s, text)
         s.menu_index = 0
+        s.menu_moved = false
         return run_command(mut s, text)
     }
     if s.busy && (text.starts_with("!") || text.starts_with("#")) {
         notice(mut s, "A turn is still running. Press Esc to stop it.")
         return .Redraw
     }
-    let images = images_in(s, text)
-    if s.busy && !images.is_empty() {
+    if s.busy && has_images_in(s, text) {
         notice(mut s, "Images go along once the turn has ended. Press Esc to stop it.")
         return .Redraw
     }
+    let images = take_images_in(mut s, text)
     clear_draft(mut s)
     if s.busy {
         // The model reads it before its next step.
@@ -401,8 +490,21 @@ pub fn submit(mut s: AppState) -> tui.Action {
     if images.is_empty() {
         begin_turn(mut s, .Run(text))
     } else {
-        s.blocks[s.blocks.len() - 1].images = images.map { image => image.shown.clone() }
-        begin_turn(mut s, .RunWith { prompt: text, pictures: images.map { image => image.picture.clone() } })
+        let block_images: Vec<Shown> = []
+        let job_pictures: Vec<gambit.providers.Picture> = []
+        let sharp = s.sharp
+        std.Vec.drain_with(move images, |move image: Attached| {
+            let picture = image.picture
+            let shown = image.shown
+            if sharp {
+                block_images.push(Shown { name: shown.name, bytes: shown.bytes, small: shown.small, id: shown.id, picture: .Some(picture.clone()) })
+            } else {
+                block_images.push(shown)
+            }
+            job_pictures.push(picture)
+        })
+        s.blocks[s.blocks.len() - 1].images = block_images
+        begin_turn(mut s, .RunWith { prompt: text, pictures: job_pictures })
     }
     .Redraw
 }
@@ -484,11 +586,11 @@ fn manage_memories(mut s: AppState, argument: str) {
 }
 
 fn run_command(mut s: AppState, command: str) -> tui.Action {
-    let at = command.find(" ") ?? command.len()
-    let name = command[0..at].clone()
-    // Commands are about the conversation itself.
-    show_agent(mut s, .None)
-    let argument = command[at..].trim().clone()
+    let (name, argument) = gambit.launch.split_word(command)
+    // Commands are about the conversation itself. A side conversation goes on meanwhile: only Esc ends it.
+    if name != "/side" && name != "/btw" {
+        show_agent(mut s, .None)
+    }
     match name {
         "/quit" | "/exit" => return .Quit,
         "/help" => {
@@ -508,6 +610,26 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             notice(mut s, "Stop the current turn first (Esc).")
         } else {
             begin_turn(mut s, .Compact(argument))
+        },
+        "/recap" => if s.busy {
+            notice(mut s, "Stop the current turn first (Esc).")
+        } else {
+            begin_turn(mut s, .Recap)
+        },
+        "/export" => s.chores.push(.Export { session: s.session.clone(), model: s.model.clone(), argument }),
+        "/rename" => if argument.is_empty() {
+            notice(mut s, gambit.session.describe_title(s.title))
+        } else {
+            let title = gambit.session.clean_title(argument)
+            if title.is_empty() {
+                fault(mut s, gambit.session.NO_TITLE)
+            } else {
+                // The worker writes the transcript, and is busy with the turn.
+                if s.busy {
+                    notice(mut s, "The title changes to \"${title}\" when this turn ends.")
+                }
+                s.jobs.push(.Rename { title: argument.clone() })
+            }
         },
         "/skill" => start_skill(mut s, command, argument),
         "/team" => start_team(mut s, command, argument),
@@ -548,6 +670,17 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             begin_turn(mut s, .Loop(argument))
         },
         "/memory" => manage_memories(mut s, argument),
+        "/import" => s.jobs.push(.Import { argument }),
+        "/side" | "/btw" => if argument.is_empty() {
+            if s.side.is_empty() {
+                show_agent(mut s, .None)
+                notice(mut s, gambit.launch.SIDE_USAGE)
+            } else {
+                show_side(mut s, s.side.clone(), .None)
+            }
+        } else {
+            begin_side(mut s, argument)
+        },
         "/tasks" => open_drawer(mut s),
         "/diff" => open_viewer(mut s, 0),
         "/tree" => s.chores.push(.ShowTree),
@@ -557,7 +690,7 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             begin_turn(mut s, if name == "/redo" { .Redo } else { .Fork })
         },
         "/cost" => {
-            let titles: Vec<(str, str)> = s.tasks.map { task => (task.id.clone(), task.title.clone()) }
+            let titles: Vec<(str, str)> = s.tasks.filter { task => task.kind != gambit.agent.TaskKind.Side }.map { task => (task.id.clone(), task.title.clone()) }
             s.chores.push(.Cost { session: s.session.clone(), argument, titles })
         }
         "/context" => s.chores.push(.Context { session: s.session.clone(), model: s.model.clone(), window: window_size(s), mode: s.mode }),
@@ -569,8 +702,21 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
         "/hooks" => s.jobs.push(.ListHooks),
         "/plugins" => s.jobs.push(.ListPlugins),
         "/lsp" => s.jobs.push(.ListLanguageServers),
-        "/mcp" => s.jobs.push(.ListServers),
+        "/mcp" => if argument.is_empty() {
+            s.jobs.push(.ListServers)
+        } else {
+            let (action, rest) = gambit.launch.split_word(argument)
+            let (name, address) = gambit.launch.split_word(rest)
+            if action == "login" && !name.is_empty() && address.is_empty() {
+                s.chores.push(.McpLogin { name })
+            } else {
+                s.chores.push(.McpCommand { argument })
+            }
+        },
         "/permissions" => s.chores.push(.Rules(argument)),
+        "/auto-review" => s.chores.push(.AutoReview { argument }),
+        "/approve" => s.chores.push(.Approve),
+        "/sandbox" => s.jobs.push(.ListSandbox),
         "/mode" => {
             let mode: Option<gambit.permissions.Mode> = if argument.is_empty() { .Some(s.mode.next()) } else { gambit.permissions.Mode.parse(argument) }
             if mode is .Some(chosen) {

@@ -1,0 +1,424 @@
+/// What sign-ins to MCP servers left behind: tokens, registrations and sign-ins that are underway.
+/// Only the owner may read the files (`0600`), and the tokens stay out of the server config.
+namespace gambit.mcp
+
+const TOKEN_FILE: str = "mcp-oauth.json"
+const PENDING_FILE: str = "mcp-oauth-pending.json"
+const LOCK_FILE: str = "mcp-oauth.lock"
+/// A token is renewed this long before it runs out.
+const REFRESH_MARGIN_MS: u64 = 60_000
+/// Longest wait for the store while another process writes it.
+const STORE_WAIT_NS: i64 = 60_000_000_000
+/// Longest wait for another Gambit that is renewing the token of the same server.
+const RENEW_WAIT_NS: i64 = 60_000_000_000
+/// How long an authorization server is left alone after a renewal that failed.
+const RENEW_AGAIN_MS: u64 = 30_000
+
+/// A login and the client that asked for it, tied to one server address.
+@derive(std.Eq, std.Json)
+struct TokenEntry {
+    issuer: str = "",
+    token_endpoint: str = "",
+    client_id: str = "",
+    client_secret: Option<str> = .None,
+    access_token: str = "",
+    refresh_token: str = "",
+    /// Milliseconds since 1970.
+    expires_at: u64 = 0,
+    scope: str = "",
+    /// Scopes that a `403 insufficient_scope` asked for, for the next sign-in.
+    needed_scope: str = "",
+    /// Whether `client_id` came from dynamic client registration.
+    registered: bool = false,
+    /// The redirect address this client was registered with.
+    redirect_uri: str = "",
+    /// The resource parameter this token was asked for, as the server named it.
+    resource: str = "",
+    /// After a renewal that failed: no other is tried before this moment. Milliseconds since 1970.
+    renew_after: u64 = 0,
+}
+
+fn oauth_wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// The whole file as JSON, an empty object when there is none. Fails when it is there and cannot be
+/// read: whoever took that for an empty one would write over every login in it.
+fn read_store_file(path: str, section: str) -> std.json.Value needs { std.sys.Fs } fails { McpError } {
+    let unreadable = failed("${path} cannot be read. Gambit leaves it as it is: repair or delete it, then try again.")
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return std.json.object().finish() } else { fail unreadable },
+        std.Malformed { .. } => fail unreadable,
+    }
+    let whole = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail unreadable }
+    if !whole.is_object() || (whole.get_view(section) is .Some(group) && !group.is_object()) {
+        fail unreadable
+    }
+    whole
+}
+
+/// Fails when a sign-in could not be saved in the end, before the user is asked to do anything.
+fn check_store(dir: str) needs { std.sys.Fs } fails { McpError } {
+    for kind in [StoreKind.Tokens, StoreKind.Pending] {
+        let _ = read_store_file(gambit.paths.join(dir, file_of(kind)), section_of(kind))?
+    }
+}
+
+@derive(Copy)
+enum StoreKind { Tokens, Pending }
+
+fn file_of(kind: StoreKind) -> str { match kind { .Tokens => TOKEN_FILE.clone(), .Pending => PENDING_FILE.clone() } }
+
+fn section_of(kind: StoreKind) -> str { match kind { .Tokens => "servers", .Pending => "pending" } }
+
+/// Puts `value` into one section of a store file, or takes its key out. Everything else stays.
+fn put_in_store(dir: str, kind: StoreKind, key: str, value: Option<std.json.Value>) needs { std.sys.Fs } fails { McpError } {
+    if dir.is_empty() {
+        fail failed("The MCP sign-in cannot be saved: Gambit has no data folder.")
+    }
+    let file_name = file_of(kind)
+    let section = section_of(kind)
+    let path = gambit.paths.join(dir, file_name)
+    let old = read_store_file(path, section)?
+    let group = std.json.object()
+    if old.get_view(section) is .Some(found) {
+        let current = found.to_owned()
+        if current is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys.get(i) != key {
+                    group.push(keys.get(i).clone(), values.get(i).clone())
+                }
+            }
+        }
+    }
+    if value is .Some(new) {
+        group.push(key, new)
+    }
+    let out = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != section {
+                out.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        }
+    }
+    out.push(section, group.finish())
+    let whole = out.finish()
+    let text = std.json.format_pretty(whole.encode()) ?? whole.encode()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        match try file.write_all("${text}\n") {
+            .Ok(_) => std.sys.AtomicFile.commit(move file)?,
+            .Err(_) => {
+                std.sys.AtomicFile.abort(move file)
+                fail failed("The MCP sign-in cannot be saved.")
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail failed("The MCP sign-in cannot be saved."),
+        _ => ?,
+    }
+}
+
+fn get_oauth_entry(dir: str, resource: str) -> Option<TokenEntry> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .None
+    }
+    let file = read_store_file(gambit.paths.join(dir, TOKEN_FILE), "servers") catch { McpError { .. } => return .None }
+    let group = file.get("servers") ?? return .None
+    let raw = group.get(resource) ?? return .None
+    try { .Some(std.json.decode<TokenEntry>(raw.encode())?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn put_oauth_entry(dir: str, resource: str, entry: TokenEntry) needs { std.sys.Fs } fails { McpError } {
+    let value = std.json.Value.parse(std.json.encode(entry)) ?? std.json.Value.Null
+    put_in_store(dir, .Tokens, resource, .Some(value))?
+}
+
+fn remove_oauth_entry(dir: str, resource: str) needs { std.sys.Fs } fails { McpError } {
+    put_in_store(dir, .Tokens, resource, .None)?
+}
+
+fn get_pending(dir: str, resource: str) -> Option<Pending> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .None
+    }
+    let file = read_store_file(gambit.paths.join(dir, PENDING_FILE), "pending") catch { McpError { .. } => return .None }
+    let group = file.get("pending") ?? return .None
+    let raw = group.get(resource) ?? return .None
+    try { .Some(std.json.decode<Pending>(raw.encode())?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn put_pending(dir: str, resource: str, pending: Pending) needs { std.sys.Fs } fails { McpError } {
+    let value = std.json.Value.parse(std.json.encode(pending)) ?? std.json.Value.Null
+    put_in_store(dir, .Pending, resource, .Some(value))?
+}
+
+fn remove_pending(dir: str, resource: str) needs { std.sys.Fs } fails { McpError } {
+    put_in_store(dir, .Pending, resource, .None)?
+}
+
+/// The lock of the store, held only to read, change and write the two files. It is never held
+/// during a request to a server. A disk that cannot be locked, as a read-only one, goes on
+/// without it.
+fn lock_store(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() {
+        return .None
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Some(std.sys.Fs.lock_path_within(gambit.paths.join(dir, LOCK_FILE), std.time.Duration { ns: STORE_WAIT_NS })?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn unlock_store(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match lock {
+        .Some(held) => std.sys.Fs.Lock.release(move held),
+        .None => (),
+    }
+}
+
+/// The lock of one server's renewal or sign-in, so that two Gambits with the same token or code send
+/// one request. Other servers never wait for it, whatever this one's authorization server does.
+/// Nothing when `stopped` says so first, after a minute, or on a disk that cannot be locked.
+fn lock_renewal(dir: str, resource: str, stopped: || -> bool) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() {
+        return .None
+    }
+    let path = gambit.paths.join(dir, "renew-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(resource)))}.lock")
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
+    let slices = RENEW_WAIT_NS / STOP_LOOK_NS
+    for _ in 0..slices {
+        if stopped() {
+            break
+        }
+        match try std.sys.Fs.lock_path_within(path, std.time.Duration { ns: STOP_LOOK_NS }) {
+            .Ok(held) => return .Some(held),
+            .Err(error) => if !(error.kind is .TimedOut) { return .None },
+        }
+    }
+    .None
+}
+
+fn unlock_renewal(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match lock {
+        .Some(held) => std.sys.Fs.Lock.release(move held),
+        .None => (),
+    }
+}
+
+/// Forgets the record of a sign-in that is still waiting, but only if it is this one.
+fn abandon_pending(dir: str, resource: str, state: str) needs { std.sys.Fs, std.sys.Clock } {
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
+    if get_pending(dir, resource) is .Some(current) && current.state == state {
+        let _ = remove_pending_quiet(dir, resource)
+    }
+}
+
+fn entry_is_fresh(entry: TokenEntry, now_ms: u64) -> bool {
+    !entry.access_token.is_empty() && entry.expires_at > now_ms + REFRESH_MARGIN_MS
+}
+
+fn clear_tokens(entry: TokenEntry) -> TokenEntry {
+    TokenEntry { access_token: "", refresh_token: "", expires_at: 0, renew_after: 0, ..entry.clone() }
+}
+
+/// Whether the saved login is still the one `entry` read: not forgotten or signed in anew.
+fn is_same_login(saved: TokenEntry, entry: TokenEntry) -> bool {
+    saved.refresh_token == entry.refresh_token && saved.access_token == entry.access_token && saved.issuer == entry.issuer && saved.client_id == entry.client_id
+}
+
+/// The access token for a request, renewed first when it is about to run out. `.None` when a
+/// sign-in is needed: there is none, or the renewal was refused. No lock is taken for a server
+/// that has no token or no refresh token.
+fn access_token_for(dir: str, resource: str, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let .Some(entry) = get_oauth_entry(dir, resource) else { return .Ok(.None) }
+    let now = oauth_wall_ms()
+    if entry_is_fresh(entry, now) || (entry.refresh_token.is_empty() && is_valid(entry, now)) {
+        return .Ok(.Some(entry.access_token))
+    }
+    if entry.refresh_token.is_empty() {
+        return .Ok(.None)
+    }
+    renew_entry(dir, resource, entry, stopped)
+}
+
+/// The access token after a server refused `stale` with 401. Another Gambit may have renewed
+/// it already; then its token is used instead of asking the authorization server again.
+fn access_token_after_401(dir: str, resource: str, stale: str, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    match try note_refused(dir, resource, stale) {
+        .Ok(_) => access_token_for(dir, resource, stopped),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Notes that a server does not take `stale` any more, so that nobody uses it again. Without a
+/// refresh token it is worthless and goes.
+fn note_refused(dir: str, resource: str, stale: str) needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
+    if get_oauth_entry(dir, resource) is .Some(entry) && entry.access_token == stale && entry.expires_at > 0 {
+        let _ = replace_login(dir, resource, entry, if entry.refresh_token.is_empty() { clear_tokens(entry) } else { TokenEntry { expires_at: 0, ..entry.clone() } })?
+    }
+}
+
+/// The saved token when it can be used as it is, and whether it should be renewed first.
+fn saved_token(dir: str, url: str) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !token_url_allowed(url) {
+        return (.None, false)
+    }
+    let .Some(entry) = get_oauth_entry(dir, canonical_resource(url)) else { return (.None, false) }
+    let now = oauth_wall_ms()
+    (if is_valid(entry, now) { .Some(entry.access_token.clone()) } else { .None }, !entry_is_fresh(entry, now) && !entry.refresh_token.is_empty() && !is_resting(entry, now))
+}
+
+fn is_valid(entry: TokenEntry, now_ms: u64) -> bool { !entry.access_token.is_empty() && entry.expires_at > now_ms }
+
+/// Whether a renewal failed a moment ago. A moment too far ahead comes from a clock that was changed.
+fn is_resting(entry: TokenEntry, now_ms: u64) -> bool { entry.renew_after > now_ms && entry.renew_after <= now_ms + RENEW_AGAIN_MS }
+
+/// Saves `new` unless there was a sign-in, a renewal or a logout since `old` was read: those win.
+fn replace_login(dir: str, resource: str, old: TokenEntry, new: TokenEntry) -> bool needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
+    let store = lock_store(dir)
+    defer unlock_store(move store)
+    if !(get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, old)) {
+        return false
+    }
+    put_oauth_entry(dir, resource, new)?
+    true
+}
+
+/// What there is without a renewal: the token for as long as it lasts.
+fn without_renewal(entry: TokenEntry, error: McpError) -> Result<Option<str>, McpError> needs { std.sys.Clock } {
+    if is_valid(entry, oauth_wall_ms()) { .Ok(.Some(entry.access_token.clone())) } else { .Err(error.clone()) }
+}
+
+/// Renews the login `entry` belongs to. The store's lock is taken only around the writing: the
+/// renewal itself holds only this server's lock.
+fn renew_entry(dir: str, resource: str, entry: TokenEntry, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let recent = failed("the authorization server could not renew the sign-in a moment ago. Gambit asks it again in half a minute.")
+    if is_resting(entry, oauth_wall_ms()) {
+        return without_renewal(entry, recent)
+    }
+    let renewal = lock_renewal(dir, resource, stopped)
+    defer unlock_renewal(move renewal)
+    if stopped() {
+        return .Err(stopped_error())
+    }
+    // Another Gambit may have renewed this login, or failed to, while this one waited for the lock.
+    let .Some(now) = get_oauth_entry(dir, resource) else { return .Ok(.None) }
+    if !is_same_login(now, entry) {
+        return .Ok(if now.access_token.is_empty() { .None } else { .Some(now.access_token) })
+    }
+    if is_resting(now, oauth_wall_ms()) {
+        return without_renewal(entry, recent)
+    }
+    match refresh_entry(entry, resource, stopped) {
+        .Renewed(fresh) => match try replace_login(dir, resource, entry, fresh) {
+            .Ok(is_saved) => .Ok(if is_saved { .Some(fresh.access_token.clone()) } else { .None }),
+            .Err(error) => .Err(error),
+        },
+        // The server used up or refused the refresh token. No second try: sign in again.
+        .Refused => match try replace_login(dir, resource, entry, clear_tokens(entry)) {
+            .Ok(_) => .Ok(.None),
+            .Err(error) => .Err(error),
+        },
+        .Failed(error) => {
+            if stopped() {
+                return .Err(stopped_error())
+            }
+            // When this cannot be saved, the next call only asks sooner.
+            let _ = replace_login(dir, resource, entry, TokenEntry { renew_after: oauth_wall_ms() + RENEW_AGAIN_MS, ..entry.clone() }) ?? false
+            without_renewal(entry, error)
+        }
+    }
+}
+
+/// A `403 insufficient_scope` asks for a wider scope. The tokens are dropped, and the next sign-in
+/// requests these scopes together with those that were granted before.
+fn note_needed_scope(dir: str, resource: str, scope: str) needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
+    let .Some(entry) = get_oauth_entry(dir, resource) else { return }
+    let widened = scope_union([entry.scope.clone(), entry.needed_scope.clone(), scope.clone()])
+    let fresh = clear_tokens(entry)
+    fresh.needed_scope = widened
+    put_oauth_entry(dir, resource, fresh)?
+}
+
+/// Removes a saved login or sign-in, ignoring a disk that cannot be written.
+fn remove_oauth_entry_quiet(dir: str, resource: str) -> bool needs { std.sys.Fs } {
+    match try remove_oauth_entry(dir, resource) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn remove_pending_quiet(dir: str, resource: str) -> bool needs { std.sys.Fs } {
+    match try remove_pending(dir, resource) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Forgets the login, registration and any sign-in that is underway. True when there was one.
+fn forget_login(dir: str, resource: str) -> Result<bool, McpError> needs { std.sys.Fs, std.sys.Clock } {
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
+    let had_entry = get_oauth_entry(dir, resource).is_some()
+    let had_pending = get_pending(dir, resource).is_some()
+    match try remove_oauth_entry(dir, resource) {
+        .Ok(_) => (),
+        .Err(error) => return .Err(error),
+    }
+    match try remove_pending(dir, resource) {
+        .Ok(_) => (),
+        .Err(error) => return .Err(error),
+    }
+    .Ok(had_entry || had_pending)
+}
+
+/// Whether a login was saved for this server and still has a token.
+fn has_login(dir: str, resource: str) -> bool needs { std.sys.Fs } {
+    if get_oauth_entry(dir, resource) is .Some(entry) {
+        !entry.access_token.is_empty() || !entry.refresh_token.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Scopes are words; the union keeps their order and leaves out repetitions.
+fn scope_union(groups: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for group in groups {
+        for word in group.split(" ") {
+            let name = word.trim().clone()
+            if !name.is_empty() && !out.contains(name) {
+                out.push(name)
+            }
+        }
+    }
+    std.text.join(out, " ")
+}

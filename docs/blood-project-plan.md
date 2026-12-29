@@ -1,9 +1,9 @@
 # Gambit in Blood: plan and parity checklist
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
-repository is well-organized [Blood](https://github.com/anomalyco/blood). Branch `blood/rewrite`,
-Blood 0.0.26. The TypeScript version was removed on 2026-12-28. Its last state is commit
-`1fbb91b`, and `main` until this branch is merged. History and reasons are in [`blood-migration.md`](blood-migration.md).
+repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.26. The
+TypeScript version was removed on 2026-12-28, when branch `blood/rewrite` was merged into `main`. Its
+last state is commit `1fbb91b`. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
 ## Rules
 
@@ -21,7 +21,8 @@ They are listed in [`architecture.md`](architecture.md#packages).
 
 ## Parity checklist
 
-Done means it works and is tested. Partly says what is missing.
+Done means it works and is tested. Partly says what is missing. Last checked against the code on
+2026-12-29, at commit `1b1bde5`: all 462 tests pass on Windows.
 
 ### Tools
 
@@ -32,10 +33,11 @@ Done means it works and is tested. Partly says what is missing.
 - [x] `webFetch`, `webSearch`, with rules by site
 - [x] `writeMemory`, `deleteMemory`, `activateSkill` with its `allowed-tools`
 - [x] `slashCommand` and commands from `.gambit/commands`, prompt templates from `.gambit/prompts`
-- [x] `spawnAgent`, `runAgents`, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
-- [x] MCP servers over stdio and HTTP, of both generations of the protocol, their tools also on demand, `/mcp`, `--mcp-config`. Partly: servers on the network are asked every five minutes whether their tools have changed
+- [x] `spawnAgent`, `runAgents`, `runForEach` for up to 1,000 like items, `sendMessage`, `waitForTasks`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `cancelTask`, custom agents, worktrees. Agents and background commands are kept with their conversation; agents go on after a restart
+- [x] MCP servers over stdio and HTTP, of both generations of the protocol, their tools also on demand (`findTools`, `useTool`), `/mcp`, `--mcp-config`. Partly: servers on the network are asked every five minutes whether their tools have changed
 - [x] `runScript`: scripts that call tools (`lua`), several at a time. In the TypeScript version a part of `workflow`, in JavaScript
 - [x] `workflow`: agents in scripts, in Lua: one, several, or each item of a list through all steps. Partly: a workflow does not go on after a restart
+- [x] `lsp`: definitions, uses, types, symbols and problems from the language servers that are installed. Errors in changed files are told to the model by themselves (`gambit.lsp`, [`lsp.md`](lsp.md)). New, not in the TypeScript version. Partly: agents in a worktree have no server, and changes by commands are not noticed
 
 ### Conversation
 
@@ -49,9 +51,9 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
 - [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context` with all parts of the original, spending limits per conversation or for all
-- [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Partly: drawn with half blocks only, no Kitty or Sixel graphics, and no AVIF
+- [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Drawn with half blocks, or sharply with `imageProtocol`. Partly: no AVIF
 - [x] Hooks from `hooks.json`, all events. Differences: several hooks for one event run one after the other, and a change of the mode during a turn reaches them with the next one
-- [x] Plugins, in Lua: events, tools and commands (`gambit.plugins`). JavaScript plugins were dropped (decided 2026-12-28)
+- [x] Plugins, in Lua: events, tools, commands, dialogs and themes, `/plugins` (`gambit.plugins`). JavaScript plugins were dropped (decided 2026-12-28)
 
 ### Providers
 
@@ -78,7 +80,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Trust question, form for questions, plan review
 - [x] Thinking is saved with the conversation
 - [x] Messages to a running turn; the up arrow takes back one that waits
-- [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, and `# note` to save a memory
+- [x] `/compact`, `/memory`, `/skill`, `/agents`, `/tasks`, `/sidebar`, `/hooks`, `/lsp`, `/plugins`, `/permissions`, `/mode`, and `# note` to save a memory
 - [x] `/swarm`
 - [x] `/workflow [edit|stop] <task>`
 
@@ -91,15 +93,97 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
-- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: agents cannot ask questions there
+- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time, with the MCP servers of the editor. Partly: the model cannot ask questions with choices there (`askUserQuestion`), only for permission
 - [x] Trajectory export: not ported (2026-12-28). No command of the TypeScript version reaches it
-- [x] One `gambit` program, `gambit install`, `gambit update`, installers, `build.yml` and `release.yml` for all seven platforms. Partly: they build and test on all of them, but have published nothing yet
+- [x] One `gambit` program, `gambit install`, `gambit update`, installers, `build.yml` and `release.yml` for all seven platforms, Homebrew and Scoop. Published since `0.27.0`. Partly: the program for Intel Macs is built, but not run before a release
 - [x] `src/` and the Bun toolchain removed
 
 ## Next
 
-1. More use on macOS and Linux. `0.27.0` is the first full release in Blood.
-2. Sharp images (Kitty and Sixel), AVIF.
+1 to 10 are done, on the branch `feat/codex-parity`, each with a review of its own and two of all of
+them together.
+
+1. [x] OS sandbox for commands ([`sandbox.md`](sandbox.md)): bubblewrap on Linux, seatbelt on macOS, off by default.
+   Partly: nobody has run it on a Mac, and there is none for Windows.
+2. [x] Auto-review and `/approve` ([`permissions.md`](permissions.md#auto-review)), off by default.
+3. [x] Commands in a terminal (`tty`), and `writeStdin` to type into them. Partly: on Windows at most 4,000 bytes at once.
+4. [x] `viewImage`, and images of MCP tools for the model.
+5. [x] OAuth for MCP servers: `/mcp login` and `/mcp logout` ([`mcp.md`](mcp.md)).
+6. [x] `/export`, `/rename`, `/recap`.
+7. [x] `/side` and `/btw`.
+8. [x] `/import` from Claude Code ([`import.md`](import.md)).
+9. [x] Ollama and Amazon Bedrock. Partly: tried with servers made for the tests only, and no SSO, assumed roles or
+   instance roles for AWS.
+10. [x] Sharp images with Kitty and Sixel, when asked for with `imageProtocol`. Partly: not tried in the terminals
+    themselves, and no AVIF, which Blood's `image` cannot read.
+11. [ ] Network rules by domain and credential masking. Needs 1.
+12. [ ] A daemon and app-server transport, when editors need more than stdio.
+
+All the time: more use on macOS and Linux. `0.27.0` was the first full release in Blood, `0.28.0` is
+the latest.
+
+## Compared with Codex
+
+Reviewed `openai/codex` at commit `cfbdbdc` (2026-12-28). What it has and Gambit does not. None of
+these is a parity item of the TypeScript version.
+
+### Sandboxing and execution
+
+- A sandbox on Windows, and Landlock where bubblewrap is missing.
+- Network sandbox: a proxy with permissions per domain and unix socket, and credential masking:
+  keys are injected by the proxy and never seen by the command.
+- Execution policy as Starlark rules (`execpolicy`); Gambit reads shell commands with a small reader
+  of its own.
+- `request_permissions`: the model asks for wider permissions in the middle of a turn.
+- Secret storage in the OS keyring (`keyring-store`); Gambit keeps keys in files.
+- More than one execution environment: run tools on another machine (`exec-server`, environment
+  selection, copying files between environments).
+- A local daemon and the app-server protocol over WebSocket and UDS (`/daemon`, `/rc`). Gambit's
+  ACP is stdio only.
+
+### Tools
+
+- `current_time`, `sleep`, `get_context_remaining`, `new_context_window`. Gambit tells the time at the
+  start of each turn and has `waitForTasks`, but no tools for these.
+- `request_user_input` asynchronously: asks the user while the turn goes on. `askUserQuestion` waits
+  for the answer.
+- `list_agent_models`, and an agent message board for a tree of agents. Gambit's agents write to each
+  other only within a team (`messageTeam`). Stopping an agent and going on with it is there:
+  `cancelTask` and `sendMessage`.
+- Tools that inspect and propose changes to live settings.
+
+### Terminal UI and sessions
+
+- `/archive`, `/delete`, `/worktree` (Gambit has worktrees
+  for agents only), `/cd` and `/pwd`, `/statusline`, `/title`, `/raw`.
+- `/init` (`AGENTS.md`) as a built-in command. This repository has it as a command file,
+  `.gambit/commands/init.md`; other projects have to bring their own.
+- `/presets` (saved reusable prompts and commands) as a command. The same can be had with files in
+  `.gambit/prompts` and `.gambit/commands`.
+- `/vim` mode and `/keymap` remapping.
+- Voice: `/voice`, realtime audio, audio attachments.
+- Rollout traces, OpenTelemetry, `/rollout`, `/warnings`, `/feedback`.
+- Cosmetics: `/pets` (a Sixel terminal pet), Dot, Daybreak.
+
+### Models, memory, MCP, plugins
+
+- Memory extraction and consolidation.
+- MCP: enterprise authorization, MCP Apps with an interactive UI, sharing
+  connections between conversations (Gambit shares them between a conversation and its agents), lazy
+  stdio startup (Gambit starts all servers with the first turn), installing the MCP dependencies of
+  skills. Protocol 2026-07-28 is no gap: see [`mcp.md`](mcp.md#protocol-support).
+- Plugin marketplace, remote and recommended plugins, plugin archive verification.
+
+### Not for Gambit
+
+- OpenAI cloud only: cloud tasks, Apps and Connectors, ChatGPT usage analytics, Daybreak, in-app
+  browser and computer use, handoff to the desktop app.
+- Code mode in JavaScript: the counterpart of `runScript` and `workflow` in Lua. Its direction is
+  interesting, not a gap.
+
+### Worth taking
+
+See [Next](#next).
 
 ## Decisions on packages
 
@@ -139,8 +223,8 @@ Done means it works and is tested. Partly says what is missing.
   (`GIT_EXTERNAL_DIFF=x git diff`), `sed` beyond printing lines, `sort -ofile`, `hostname name`.
 - The built-in prompt (`blood/prompt/builtin.blood`) only describes what this version can do. Extend
   it with each feature.
-- Blood's TLS is unaudited, and it carries the API key. This has to change before Blood ships by
-  default.
+- Blood's TLS is unaudited, and it carries the API key. This was to change before Blood ships by
+  default. It has shipped since `0.27.0` and is still open; `SECURITY.md` says so.
 
 ## Checking
 

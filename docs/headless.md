@@ -26,7 +26,7 @@ Flags:
 | `--max-steps N` | Most model steps, 200 unless set |
 | `--mcp-config PATH` | MCP servers from this file |
 | `--trust` | Trust the folder for this run |
-| `-c`, `-r ID`, `--agent NAME`, `--model ID` | As without `-p` |
+| `-c`, `-r ID`, `--agent NAME`, `-m ID` (`--model`) | As without `-p` |
 | `--permission-mode MODE` | `Normal`, `Plan`, `Auto-accept` (used unless you say otherwise) or `acceptEdits`. What would have to be asked is denied |
 
 `gambit -p --help` lists them all.

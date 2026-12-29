@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- A `.env` file in a folder can no longer say whose account gets the conversation: the logins of `codex` and the `AWS_` variables count only in the environment.
+- The file tools no longer change anything in `.git`. Git settings can name programs that git starts, so that a file written there could run one without a question.
+- In a folder that is not trusted, a command file of the project no longer takes the place of `/review` or of your own command with the same name.
+
+### Added
+- **A sandbox for commands**, off by default. With `"sandbox": true` in `config.json`, what the model runs with `bash` writes only in the workspace and in temporary folders, and has no network. It uses bubblewrap on Linux and `sandbox-exec` on macOS, which nobody has tested yet; there is none for Windows. The model can ask to run a command outside of it, and you are asked, unless a rule of yours names that command. `/sandbox` shows how it stands. See [docs/sandbox.md](docs/sandbox.md).
+- **Auto-review**, off by default. After `/auto-review on`, a model judges a call before you are asked about it, and only what it is unsure about reaches you. It never comes before your rules, and `/approve` allows what it denied last. See [docs/permissions.md](docs/permissions.md#auto-review).
+- **`/side <question>`** asks beside the conversation while Gambit works on, in a view of its own that can only read. Nothing of it enters the conversation. See [docs/guide.md](docs/guide.md#side-conversations).
+- **`/import`** brings MCP servers, hooks, rules, memories and chats from Claude Code. It shows a list and asks before it writes. See [docs/import.md](docs/import.md).
+- **Signing in to MCP servers** with OAuth: `/mcp login <name>` and `/mcp logout <name>`. See [docs/mcp.md](docs/mcp.md).
+- **Ollama and Amazon Bedrock** as providers. See [docs/configuration.md](docs/configuration.md).
+- **Commands in a terminal of their own.** The model can start a program that asks for input, such as a debugger or a shell, and type into it with `writeStdin`.
+- **The model can look at images:** with `viewImage`, and those that MCP tools answer with.
+- `/export` writes the conversation as Markdown, `/rename` gives it a title, and `/recap` says where it stands.
+- Sharp images in terminals that can draw them, with `"imageProtocol": "auto"` in `config.json`.
+- `-m` is short for `--model`.
+
+### Changed
+- `PreToolUse` hooks for `Bash` also hear what the model types into a running command, with the whole line as `command`.
+- A permission question shows more of a change, and the command in it can always be seen in full before you answer.
+- An undo saves what it removes before the conversation changes, so that nothing is lost when Gambit is killed meanwhile.
+
 ## [0.28.1] — 2026-12-29
 
 ### Security

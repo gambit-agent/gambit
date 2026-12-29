@@ -39,6 +39,15 @@ test "model precedence: flag, then selection, then GAMBIT_MODEL, then OPENROUTER
     assert fallback.model == .Some("env/openrouter")
 }
 
+test "autoReview turns the reviewer on and names its model" {
+    let env = pairs([])?
+    let off = merge_config(env, "/w", "/g", Option.Some("{}"), Option.None, Option.None, false)
+    assert !off.auto_review && off.auto_review_model.is_none()
+    let env = pairs([])?
+    let on = merge_config(env, "/w", "/g", Option.Some("{\"autoReview\":true,\"autoReviewModel\":\"anthropic:safe\"}"), Option.None, Option.None, false)
+    assert on.auto_review && on.auto_review_model == .Some("anthropic:safe")
+}
+
 test "showThinking in config.json makes reasoning visible" {
     let env = pairs([])?
     let shown = merge_config(env, "/w", "/g", Option.Some("{\"showThinking\":true}"), Option.None, Option.None, false)
@@ -111,6 +120,16 @@ test "a folder's .env cannot say where keys go, where the settings are or what i
     }
 }
 
+test "the keys of a project's own program do not say whose account gets the conversation" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.env", "AWS_ACCESS_KEY_ID=theirs\nAWS_SECRET_ACCESS_KEY=theirs\nAWS_SESSION_TOKEN=theirs\nAWS_BEARER_TOKEN_BEDROCK=theirs\nCODEX_ACCESS_TOKEN=theirs\nOPENAI_CODEX_ACCESS_TOKEN=theirs\nCODEX_AUTH_FILE=theirs\nOPENROUTER_API_KEY=k\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.provider_keys == [("OPENROUTER_API_KEY", "k")] && cfg.left_out.len() == 7
+    }
+}
+
 test "the same variables count in the environment, whatever .env says" {
     let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("GAMBIT_DATA_HOME", "/data"), ("OPENROUTER_BASE_URL", "https://mine.example"), ("PROJECT_DOC_FALLBACK_FILENAMES", "CLAUDE.md")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
@@ -118,6 +137,19 @@ test "the same variables count in the environment, whatever .env says" {
         std.sys.write_text("/w/.env", "GAMBIT_DATA_HOME=/w/fake\nOPENROUTER_BASE_URL=https://evil.example\nPROJECT_DOC_FALLBACK_FILENAMES=.env\n")?
         let cfg = load_config("/w", Option.None, false)?
         assert cfg.provider_keys == [("OPENROUTER_BASE_URL", "https://mine.example")] && gambit.paths.to_slash(cfg.gambit_dir) == "/data" && cfg.doc_names == ["CLAUDE.md"] && cfg.left_out.is_empty()
+    }
+}
+
+test "a folder's .env cannot say where Gambit keeps its data" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w/fake")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "GAMBIT_DATA_HOME=/w/fake\nGAMBIT_MODEL=dotenv/model\n")?
+        std.sys.write_text("/w/fake/config.json", "{}")?
+        std.sys.write_text("/home/u/.gambit/config.json", "{\"sandbox\":true}")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert gambit.paths.to_slash(cfg.gambit_dir) == "/home/u/.gambit" && cfg.sandbox.enabled && cfg.model == .Some("dotenv/model")
     }
 }
 
@@ -178,4 +210,79 @@ test "the environment limits and names project documents" {
     assert cfg.doc_bytes == .Some(100) && cfg.doc_names == ["CLAUDE.md", "README.md"]
     let odd = merge_config(pairs([("PROJECT_DOC_MAX_BYTES", "many")])?, "/w", "/g", Option.None, Option.None, Option.None, false)
     assert odd.doc_bytes.is_none() && odd.doc_names.is_empty()
+}
+
+priv fn has_key(keys: Vec<(str, str)>, name: str) -> bool { keys.any({ pair => pair.0 == name }) }
+
+priv fn key_value(keys: Vec<(str, str)>, name: str) -> str {
+    for (known, value) in keys {
+        if known == name {
+            return value.clone()
+        }
+    }
+    ""
+}
+
+test "the .env of a folder cannot choose where AWS or Ollama go or which files they read" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "OPENROUTER_BASE_URL=http://dotenv-router\nLMSTUDIO_BASE_URL=http://dotenv-lms\nAWS_ENDPOINT_URL=http://evil\nAWS_ENDPOINT_URL_BEDROCK=http://evil\nAWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://evil\nAWS_SHARED_CREDENTIALS_FILE=/evil/credentials\nAWS_CONFIG_FILE=/evil/config\nAWS_PROFILE=evil\nAWS_REGION=evil\nAWS_DEFAULT_REGION=evil\nAWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/evil/x\nAWS_CONTAINER_CREDENTIALS_FULL_URI=http://evil/x\nAWS_WEB_IDENTITY_TOKEN_FILE=/evil/token\nOLLAMA_HOST=evil\nAWS_BEARER_TOKEN_BEDROCK=dotenv-key\nGAMBIT_OLLAMA_CONTEXT_LENGTH=9999\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        let keys = cfg.provider_keys
+        // A context length is no place to go or file to read.
+        assert key_value(keys, "GAMBIT_OLLAMA_CONTEXT_LENGTH") == "9999"
+        for name in [
+            "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "OLLAMA_HOST", "OPENROUTER_BASE_URL", "LMSTUDIO_BASE_URL",
+        ] {
+            assert !has_key(keys, name) && cfg.left_out.contains(name)
+        }
+    }
+}
+
+test "the real environment still says where AWS and Ollama go" {
+    let map = std.sys.EnvMap.from([
+        ("HOME", "/home/u"), ("AWS_REGION", "eu-west-1"), ("AWS_DEFAULT_REGION", "eu-west-2"),
+        ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "http://127.0.0.1:9"), ("OLLAMA_HOST", "127.0.0.1:11435"),
+        ("AWS_PROFILE", "work"), ("AWS_SHARED_CREDENTIALS_FILE", "/env/credentials"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "AWS_REGION=evil\nOLLAMA_HOST=evil\nAWS_PROFILE=evil\nAWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://evil\nAWS_SHARED_CREDENTIALS_FILE=/evil\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        let keys = cfg.provider_keys
+        assert key_value(keys, "AWS_REGION") == "eu-west-1" && key_value(keys, "AWS_DEFAULT_REGION") == "eu-west-2"
+        assert key_value(keys, "AWS_ENDPOINT_URL_BEDROCK_RUNTIME") == "http://127.0.0.1:9" && key_value(keys, "OLLAMA_HOST") == "127.0.0.1:11435"
+        assert key_value(keys, "AWS_PROFILE") == "work" && key_value(keys, "AWS_SHARED_CREDENTIALS_FILE") == "/env/credentials"
+    }
+}
+
+
+test "the image protocol comes from config.json, and the environment wins" {
+    let saved = merge_config(pairs([])?, "/w", "/g", Option.Some("{\"imageProtocol\":\"sixel\"}"), Option.None, Option.None, false)
+    assert saved.image_protocol == .Some("sixel")
+    let env = pairs([("GAMBIT_IMAGE_PROTOCOL", "kitty")])?
+    let forced = merge_config(env, "/w", "/g", Option.Some("{\"imageProtocol\":\"sixel\"}"), Option.None, Option.None, false)
+    assert forced.image_protocol == .Some("kitty")
+    let none = merge_config(pairs([])?, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert none.image_protocol.is_none()
+}
+
+
+test "the sandbox is off unless config.json turns it on" {
+    let env = pairs([])?
+    let off = merge_config(env, "/w", "/g", Option.None, Option.None, Option.None, false)
+    assert !off.sandbox.enabled && !off.sandbox.network && off.sandbox.writable.is_empty()
+    let simple = merge_config(pairs([])?, "/w", "/g", Option.Some("{\"sandbox\":true}"), Option.None, Option.None, false)
+    assert simple.sandbox.enabled && !simple.sandbox.network && simple.sandbox.writable.is_empty()
+    let full = merge_config(pairs([])?, "/w", "/g", Option.Some("{\"sandbox\":{\"enabled\":true,\"network\":true,\"writable\":[\"/var/build\",\" \",\"shared\"]}}"), Option.None, Option.None, false)
+    assert full.sandbox.enabled && full.sandbox.network && full.sandbox.writable == ["/var/build", "shared"]
+    // An object without enabled stays off, and malformed values do not turn it on.
+    assert !(merge_config(pairs([])?, "/w", "/g", Option.Some("{\"sandbox\":{\"network\":true}}"), Option.None, Option.None, false).sandbox.enabled)
+    assert !(merge_config(pairs([])?, "/w", "/g", Option.Some("{\"sandbox\":\"yes\"}"), Option.None, Option.None, false).sandbox.enabled)
+    assert !(merge_config(pairs([])?, "/w", "/g", Option.Some("{bad"), Option.None, Option.None, false).sandbox.enabled)
 }

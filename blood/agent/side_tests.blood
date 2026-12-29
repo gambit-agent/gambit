@@ -1,0 +1,348 @@
+namespace gambit.agent
+
+priv fn side_board_body(body: |Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<News>(0)
+    let asks = std.sync.Channel.new<Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = Outer { mcp, lsp }
+    let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+    board.open("s")
+    body(board)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+priv fn side_call(name: str) -> gambit.providers.ToolCall {
+    gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: "{}" } }
+}
+
+test "a side conversation refuses every tool that is not reading" {
+    for name in ["read", "glob", "grep", "lsp", "webFetch", "webSearch", "Read", "readFile"] {
+        assert is_side_tool(name)
+    }
+    for name in ["write", "edit", "patchFile", "bash", "spawnAgent", "runAgents", "runForEach", "sendMessage", "runScript", "updateTodos", "writeMemory", "activateSkill", "askUserQuestion", "enterPlanMode", "mcp__github__create_issue"] {
+        assert !is_side_tool(name)
+    }
+    let state = std.sync.Mutex.new(BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<News>(0)
+    let asks = std.sync.Channel.new<Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = Outer { mcp, lsp }
+    let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+    board.open("s")
+    let task = Task { id: "side-1", kind: .Side, title: "why", status: .Running, background: false, session: "s" }
+    provide { std.sys.MemFs, Frontend.Side(board, 1, task, .None, Origin { who: "why", agent: "side-1", root: "/w", session: "s" }) } {
+        for name in ["write", "edit", "patchFile", "bash", "spawnAgent", "runAgents", "runScript"] {
+            let .Deny(reason) = Frontend.authorize(side_call(name), [], gambit.permissions.Advice {}) else { assert false; return }
+            assert reason.contains("only read")
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+}
+
+test "a side request starts like the main one, with the same model and tools" {
+    provide { std.sys.MemFs } {
+        let base = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", system_prompt: "SYS", can_ask: true }
+        let (task, side) = side_work(base.clone(), "side-1", [], "why?")
+        assert task.kind is .Side && !task.background && side.config.side && side.config.me == "side-1"
+        assert side.config.session == base.session && side.config.system_prompt == base.system_prompt && side.config.model == base.model
+        assert side.config.given == Given {} && side.config.workspace.changes.is_none() && side.first
+        let (main_tools, _) = offered_tools(base, [], true)
+        let (side_tools, _) = offered_tools(side.config, [], true)
+        assert main_tools.map { tool => tool.function.name.clone() } == side_tools.map { tool => tool.function.name.clone() }
+    }
+}
+
+test "the main conversation does not hear of a side conversation" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = side_board_body({ board =>
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }
+            let (task, side) = side_work(cfg, "side-1", [], "a private question")
+            board.add_side(task, move side)
+            let listed = run_on_board(cfg, board, [], "listTasks", "{}", [], 0) ?? gambit.tools.ToolResult { text: "", ok: false }
+            assert listed.ok && listed.text == "[]"
+            for tool in ["getTaskStatus", "cancelTask"] {
+                let answer = run_on_board(cfg, board, [], tool, "{\"taskId\":\"side-1\"}", [], 0) ?? gambit.tools.ToolResult { text: "", ok: true }
+                assert !answer.ok && answer.text == "Task not found: side-1"
+            }
+            assert board.tasks("s").len() == 1 && board.main_tasks("s").is_empty()
+            // Nor do the reports of other work name it as still running.
+            board.add(Task { id: "job", kind: .Command, title: "build", status: .Waiting, background: true, session: "s" }, .Loop { one: gambit.loops.Loop { prompt: "x", next_at: 0, since: 0 }, config: cfg })
+            assert board.begin(2, 1)
+            board.finish(2, .Completed, "built", "", 2)
+            let mail = board.take("")
+            assert mail.len() == 1 && letter_text(mail[0]).contains("build") && !letter_text(mail[0]).contains("private question")
+        })
+        assert ran
+    }
+}
+
+test "a side task is not saved or reported, and goes on with what it knows" {
+    provide { std.sys.MemFs } {
+        let ran = side_board_body({ board =>
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", data_dir: "/d" }
+            let (task, side) = side_work(cfg.clone(), "side-1", [gambit.providers.user_message("main")], "why?")
+            board.add_side(task.clone(), move side)
+            assert board.begin(1, 1)
+            board.save(1)
+            assert !(std.sys.Fs.exists("/d/conversations/s/tasks/side-1/task.json") ?? false)
+            assert board.take_side(1).is_some()
+            // While it is away nobody can take it a second time, or ask it again.
+            assert board.take_side(1).is_none() && !board.reopen("side-1", "too early", false)
+            board.remember_side(1, SideWork {
+                history: [gambit.providers.user_message("main"), gambit.providers.user_message("why?"), gambit.providers.assistant_message(.Some("because"), [])],
+                prompt: "why?", config: cfg, first: false,
+            })
+            board.finish(1, .Completed, "because", "", 2)
+            assert !board.has_mail("")
+            assert board.write_to("side-1", "and this?")
+            let now = board.task("side-1") ?? task.clone()
+            assert now.status == .Waiting && !now.background && now.kind is .Side
+            let .Some((_, .Side(.Here(side)))) = board.work_of(1) else { assert false; return }
+            assert side.prompt == "and this?" && !side.first && side.history.len() == 3
+        })
+        assert ran
+    }
+}
+
+/// Tries to change a file on its first step, then says what it was told.
+layer Model.SideEdit(seen: view std.sync.Mutex<Vec<str>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if request.messages.len() == 1 {
+            seen.with { mut all => all.push("${request.conversation}|${request.system}|${request.tools.len()}") }
+        }
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "edit", arguments: "{\"path\":\"a.txt\",\"oldString\":\"old\",\"newString\":\"changed\"}" } }]
+        } else {
+            []
+        }
+        let text = if calls.is_empty() { "Said: ${last.content ?? ""}" } else { "Changing it" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "a side turn refuses an edit in Auto-accept mode, keeps the file, and sends the main cache key" {
+    let facts = gambit.tools.call_facts("edit", "{\"path\":\"a.txt\",\"oldString\":\"old\",\"newString\":\"changed\"}")
+    // Auto-accept would allow this edit in the main conversation.
+    assert gambit.permissions.decide(.AutoAccept, .None, facts) is .Allow
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/w/a.txt", "old")?
+        let state = std.sync.Mutex.new(BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<News>(0)
+        let asks = std.sync.Channel.new<Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = Outer { mcp, lsp }
+        let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+        board.open("s")
+        let base = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", system_prompt: "SYS", can_ask: true }
+        let cfg = AgentConfig { me: "side-1", side: true, ..base.clone() }
+        let (task, side) = side_work(cfg, "side-1", [], "what is in a.txt?")
+        board.add_side(task, side.clone())
+        // An Auto-accept board still refuses what a side conversation may not run.
+        board.note_mode(.AutoAccept)
+        assert board.begin(1, 1)
+        let seen = std.sync.Mutex.new<Vec<str>>([])
+        let outcome = provide { Outside.Nothing, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Model.SideEdit(seen), Frontend.Side(board, 1, task, .None, Origin { who: "why", agent: "side-1", root: "/w", session: "s" }) } {
+            run_prompt(side.config, .Some(board), [], "what is in a.txt?")
+        }
+        assert gambit.files.read("/w/a.txt") == .Some("old")
+        assert outcome.error.is_none() && outcome.text.contains("Said:") && outcome.text.contains("only read")
+        let tool_count = offered_tools(base, [], true).0.len()
+        assert seen.with { all => all.len() == 1 && all[0] == "s|SYS|${tool_count}" }
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Channel.release(move calls)
+        let _ = std.sync.Mutex.into_inner(move seen)
+    }
+}
+
+test "hooks guard what a side conversation may run, and never hear of what it may not" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-side-hooks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let state = std.sync.Mutex.new(BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<News>(0)
+        let asks = std.sync.Channel.new<Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root, false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = Outer { mcp, lsp }
+        let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+        board.open("s")
+        let task = Task { id: "side-1", kind: .Side, title: "why", status: .Waiting, background: false, session: "s" }
+        board.add_side(task.clone(), SideWork { history: [], prompt: "why", config: AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s" } })
+        assert board.begin(1, 1)
+        let bash = gambit.paths.bash_program()
+        let seen_problems: Vec<str> = []
+        let seen = gambit.hooks.Hooks {
+            list: gambit.hooks.parse("{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"printf hit >> \\\"$$GAMBIT_PROJECT_DIR/seen.txt\\\"\"}]}]}}", "test", mut seen_problems),
+            root: root.clone(), bash: bash.clone(), data_dir: root.clone(), session: "s",
+        }
+        let seen_cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s", me: "side-1", side: true, hooks: seen }
+        let shown = Task { status: .Running, ..task.clone() }
+        provide { Frontend.Side(board, 1, shown.clone(), .None, Origin { who: "why", agent: "side-1", root: "/w", session: "s" }) } {
+            let .Err((result, status)) = clear_call(seen_cfg.clone(), .None, [], side_call("edit")) else { assert false; return }
+            assert status == .Failed && result.text.contains("only read")
+        }
+        assert !(std.sys.Fs.exists(gambit.paths.join(root, "seen.txt")) ?? false)
+        // A hook that guards reading still blocks a side conversation's read.
+        let guard_problems: Vec<str> = []
+        let guard = gambit.hooks.Hooks {
+            list: gambit.hooks.parse("{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Read\",\"hooks\":[{\"command\":\"echo 'not this file' >&2; exit 2\"}]}]}}", "test", mut guard_problems),
+            root: root.clone(), bash, data_dir: root.clone(), session: "s",
+        }
+        let guard_cfg = AgentConfig { hooks: guard, ..seen_cfg.clone() }
+        provide { Frontend.Side(board, 1, shown, .None, Origin { who: "why", agent: "side-1", root: "/w", session: "s" }) } {
+            let .Err((result, status)) = clear_call(guard_cfg.clone(), .None, [], side_call("read")) else { assert false; return }
+            assert status == .Failed && result.text == "A hook of the user stopped this call: not this file"
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Channel.release(move calls)
+    }
+}
+
+test "only the last side conversation keeps its history, and a stopped one is not added" {
+    provide { std.sys.MemFs } {
+        let ran = side_board_body({ board =>
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }
+            let (first, one) = side_work(cfg.clone(), "side-1", [gambit.providers.user_message("old")], "one")
+            board.add_side(first, move one)
+            assert board.begin(1, 1)
+            let (second, two) = side_work(cfg.clone(), "side-2", [gambit.providers.user_message("new")], "two")
+            board.add_side(second, move two)
+            assert board.work_of(1) is .Some((_, .Side(.Gone))) && board.is_stopped(1) && board.take_side(1).is_none()
+            let .Some((_, .Side(.Here(now)))) = board.work_of(2) else { assert false; return }
+            assert now.history.len() == 1 && now.history[0].content == .Some("new")
+            // A side conversation stopped before it was added never appears.
+            board.expect_side("side-3")
+            board.stop("side-3")
+            assert !board.is_expected("side-3") && !board.post("side-3", Letter.User { text: "more" })
+            let (third, three) = side_work(cfg, "side-3", [], "three")
+            board.add_side(third, move three)
+            assert board.task("side-3").is_none() && board.state.with { mut state => state.coming.is_empty() }
+            // Stopping what nobody expects leaves nothing behind.
+            board.stop("side-9")
+            assert board.state.with { mut state => state.coming.is_empty() }
+        })
+        assert ran
+    }
+}
+
+test "a side conversation nobody can open any more is forgotten, also while it runs" {
+    let ran = side_board_body({ board =>
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }
+        let (task, side) = side_work(cfg, "side-1", [gambit.providers.user_message("old")], "one")
+        board.add_side(task, move side)
+        assert board.begin(1, 1)
+        let .Some((_, taken)) = board.take_side(1) else { assert false; return }
+        board.drop_side("side-1")
+        board.remember_side(1, move taken)
+        assert board.work_of(1) is .Some((_, .Side(.Gone))) && board.is_stopped(1) && !board.post("side-1", Letter.User { text: "more" })
+        board.finish(1, .Completed, "", "", 2)
+        assert !board.reopen("side-1", "again", false)
+        // On its way it is dropped as well.
+        board.expect_side("side-2")
+        board.drop_side("side-2")
+        assert !board.is_expected("side-2")
+    })
+    assert ran
+}
+
+test "what is written to a side conversation before it is there waits for it" {
+    let ran = side_board_body({ board =>
+        board.expect_side("side-1")
+        assert board.write_to("side-1", "and why?") && board.is_expected("side-1") && !board.is_expected("side-2")
+        let (task, side) = side_work(AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }, "side-1", [], "what?")
+        board.add_side(task, move side)
+        assert board.take("side-1") == [Letter.User { text: "and why?" }] && board.take("").is_empty() && !board.is_expected("side-1")
+        // One that was stopped before it began still has its first question.
+        board.stop("side-1")
+        board.finish(1, .Cancelled, "", "", 1)
+        assert board.write_to("side-1", "now?")
+        let .Some((_, .Side(.Here(again)))) = board.work_of(1) else { assert false; return }
+        assert again.prompt == "what?\n\nnow?" && again.first
+    })
+    assert ran
+}
+
+test "side spending is saved without the side id or the question, and still counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", data_dir: "/d", me: "side-1", side: true }
+        let usage = gambit.providers.Usage { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, cost: 0.5 }
+        spend(cfg.clone(), .None, .Agent, "m", usage, 0)
+        spend(cfg, .None, .Search, "m", usage, 0)
+        let book = gambit.usage.Book { data_dir: "/d", session: "s" }
+        let entries = book.entries()
+        assert entries.len() == 2 && entries[0].source == "side" && entries[0].taskId.is_none() && entries[1].source == "side" && entries[1].taskId.is_none()
+        assert entries[0].costUsd == 0.5 && book.own_usage().prompt_tokens == 0
+        assert book.set_limit(.Some(0.4)) && book.reached() == .Some(gambit.usage.Reached { spent: 1.0, limit: 0.4 })
+    }
+}

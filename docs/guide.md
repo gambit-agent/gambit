@@ -34,18 +34,25 @@ Type `/` for the list.
 | `/diff` | Look through what has changed (`Ctrl+G`) |
 | `/redo` | Bring back what `Esc Esc` just undid, files included |
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
+| `/rename [title]` | Give the conversation a title; alone, show it. During a turn, the title changes when the turn ends |
+| `/export [full] [file]` | Write the conversation as Markdown, with tool calls and changes as diffs. `full` adds thinking and tool output |
+| `/recap` | Show where the conversation stands: what was asked, done and left open |
 | `/skill <name> [task]` | Use a skill |
 | `/memory`, `/memory forget <name>` | Show saved memories, or forget one |
+| `/import [setup\|memory\|chats]` | [Bring setup, memory and chats from Claude Code](import.md). Shows the list first |
 | `/goal <goal>` | Work until it is reached. `/goal set` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
 | `/review` | [Have a change checked](review.md) |
 | `/team`, `/workflow`, `/swarm` | [Have several agents work](agents.md) |
 | `/loop` | [Repeat a prompt](#loops) |
+| `/side <question>`, `/btw <question>` | [Ask beside the conversation](#side-conversations) in a view of its own. `/side` alone opens the last one |
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
-| `/agents`, `/hooks`, `/plugins`, `/mcp` | Show what is set up. They change nothing |
+| `/agents`, `/hooks`, `/plugins`, `/mcp`, `/sandbox` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
+
+`/export` writes to the path you type, also one outside the workspace; without a file name it writes in the workspace folder. `~/` is your home folder.
 
 ### Your own commands
 
@@ -88,7 +95,7 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
   ![The view of all changes, with one file open](images/changes.png)
 
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
-- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured blocks; `Ctrl+Y` enlarges them.
+- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured half blocks; `Ctrl+Y` enlarges them. With `"imageProtocol": "auto"` in `config.json`, or `GAMBIT_IMAGE_PROTOCOL=auto`, they are drawn sharply where the terminal says it can do it: with Kitty placements in Kitty, Ghostty, WezTerm and other Kitty graphics terminals, and with Sixel in Windows Terminal 1.22 and later, foot and others. Everywhere else, inside tmux, screen and Zellij, and while support has not been answered, half blocks stay. `kitty` and `sixel` force a way. The model can also open image files with `viewImage`, and gets the images that MCP tools return. AVIF cannot be read yet: convert it to PNG, JPEG, WebP or GIF.
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
 - **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
 
@@ -105,6 +112,19 @@ Long commands such as test runs, builds and servers can also start in the backgr
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
 The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
+
+## Side conversations
+
+`/side <question>` (or `/btw <question>`) asks beside the main conversation, whether Gambit is working or idle. The answer comes in a view of its own, marked `SIDE`, which knows the main conversation up to then as the model saw it. The main turn goes on untouched in the background.
+
+- Write more questions in that view, also while it is still at work; they go to the same side conversation. **Esc** closes the view and stops the side conversation, never the main turn. A command such as `/cost` closes the view as well, but the side conversation goes on; `/side` opens it again. The main conversation is as it was, with everything that happened meanwhile.
+- `/side` alone opens the last side conversation again while Gambit is open.
+- A side conversation only looks. It can use `read`, `glob`, `grep`, `lsp`, `webFetch` and `webSearch` under the usual permission rules. It cannot change files, run commands, or start agents, in any permission mode; a call of another tool is refused before hooks hear of it.
+- Hooks that guard or change what it does still run: `PreToolUse`, `PostToolUse`, `PreModel`, `PostModel`, `PreCompact`, `PostCompact`, `PreConnect` and the like. Hooks that report the end of the main work, such as `Stop`, `SubagentStop` and their failures, do not run for a side conversation.
+- Nothing of it enters the main conversation: not its messages, saved file, todos or goal. **Ctrl+T** in the side view puts its last answer into the composer, to edit and send yourself if you want.
+- Its requests start as the main conversation's do, so the provider's cache is used. What it costs counts in this conversation's usage and against its spending limit; the sidebar shows it in a line of its own.
+- A side conversation belongs to the conversation it was asked in. It ends when you open another one, start a new one or undo a message.
+- Side conversations are not saved. They disappear when Gambit is closed; reopening Gambit or switching conversation leaves none. They need the terminal UI: `gambit -p` and editors answer that `/side` needs it.
 
 ## Undo
 
@@ -188,10 +208,12 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | Tool | What it does |
 |---|---|
 | `read` | Read a file or folder, in pages of 2,000 lines |
+| `viewImage` | Open an image file from the workspace and see it |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once |
+| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `background: true` and `tty: true` it runs in a pseudo terminal, so programs that ask for input or use a terminal work |
+| `writeStdin` | Send text to a background command started with `bash` and `tty: true`, and read what came since the last read. Add `\n` for Enter; control characters such as Ctrl+C and Ctrl+D work. Empty text only reads. Returns when output stops for about 0.1 s, or after `waitMs` when nothing comes. A screen that was cleared or redrawn, such as a menu or a watch mode, is shown as it stands. Only the last 2,000 lines are kept, and it says how many were left out. On Windows at most 4,000 bytes are typed at once |
 | `runScript` | Run a small Lua script that calls other tools |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |
@@ -207,4 +229,4 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace. A few, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools change files only inside the workspace. `viewImage` opens an image file under the same rules as `read`, and a model whose catalogue entry says it cannot see images is not offered it. A model that turns down the images of tools is asked again without them, and gets only their text until Gambit is closed. When the images of tools in a conversation pass 20 MB, the oldest stay out of the requests, but they stay saved. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).

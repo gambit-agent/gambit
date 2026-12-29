@@ -1,0 +1,519 @@
+/// Ollama: its own chat API, which is the only one that takes `num_ctx`.
+///
+/// Ollama's default context is 4096 tokens whatever the model could take, and it cuts longer input
+/// without a word. Every request therefore sets `options.num_ctx` to the window the model is listed
+/// with: what the user chose for it, or else as much as is usually affordable. And windows too small to hold tools and a conversation are marked in the model list.
+namespace gambit.providers
+
+/// Used when the server does not say how much a model can take.
+pub const OLLAMA_FALLBACK_CONTEXT: u64 = 8_192
+/// A smaller window cannot hold the system prompt and the tools.
+pub const OLLAMA_MIN_WINDOW: u64 = 8_000
+/// Asked for when nobody chose a window and the model could take more. Ollama reserves memory for all
+/// of it, and what a model could take at most is often more than a computer has.
+pub const OLLAMA_USUAL_WINDOW: u64 = 32_768
+
+/// Ollama takes `host:port`, `http://host:port`, `https://host` and so on. Answers a full root URL.
+pub fn ollama_base(text: str) -> str {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() {
+        return "http://localhost:11434"
+    }
+    if trimmed.starts_with("unix://") {
+        return trimmed
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") { trimmed.clone() } else { "http://${trimmed}" }
+    let scheme_end = with_scheme.find("://") ?? 0
+    let after = with_scheme[scheme_end + 3..].clone()
+    let slash = after.find("/") ?? after.len()
+    let authority = after[0..slash].clone()
+    let path = after[slash..].clone()
+    if path == "/v1" || path == "/v1/" {
+        path = ""
+    }
+    let has_port = if authority.starts_with("[") {
+        authority.contains("]:")
+    } else {
+        authority.contains(":")
+    }
+    let default_port = if with_scheme.starts_with("https://") { "" } else { ":11434" }
+    let host = if has_port { authority.clone() } else { "${authority}${default_port}" }
+    let out = "${with_scheme[0..scheme_end + 3]}${host}${path}"
+    if out.ends_with("/") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+@derive(std.Json)
+struct OllamaTag {
+    name: str = "",
+    model: str = "",
+}
+
+@derive(std.Json)
+struct OllamaTags { models: Vec<OllamaTag> = [] }
+
+@derive(std.Json)
+struct OllamaRunning {
+    name: str = "",
+    model: str = "",
+    context_length: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct OllamaRunningList { models: Vec<OllamaRunning> = [] }
+
+struct OllamaShow {
+    capabilities: Vec<str> = [],
+    /// The most it takes.
+    window: u64 = 0,
+    /// What its Modelfile asks for.
+    chosen: u64 = 0,
+    efforts: Efforts = Efforts {},
+}
+
+fn json_words(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .List { items } {
+        for i in 0..items.len() {
+            let part = items.get(i).clone()
+            if part.as_str() is .Some(word) {
+                out.push(word)
+            }
+        }
+    }
+    out
+}
+
+fn text_value(value: Option<view std.json.Value>) -> str {
+    match value {
+        .Some(found) => (found.as_str() ?? "").clone(),
+        .None => "",
+    }
+}
+
+/// Reads `/api/show`: what a model can do, and the largest window it takes.
+fn parse_show(text: str) -> OllamaShow {
+    let out = OllamaShow {}
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = parsed else { return out }
+    if !doc.is_object() {
+        return out
+    }
+    out.capabilities = if doc.get_view("capabilities") is .Some(list) { json_words(list.to_owned()) } else { [] }
+    if doc.get_view("thinking") is .Some(thinking) {
+        let values = if thinking.get_view("values") is .Some(list) { list.to_owned() } else { std.json.Value.Null }
+        let default = if thinking.get_view("default") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+        let names: Vec<str> = []
+        let has_false = if values is .List { items } {
+            let found = false
+            for i in 0..items.len() {
+                if items.get(i).as_bool() == .Some(false) {
+                    found = true
+                }
+            }
+            found
+        } else {
+            false
+        }
+        let has_true = if values is .List { items } {
+            let found = false
+            for i in 0..items.len() {
+                if items.get(i).as_bool() == .Some(true) {
+                    found = true
+                }
+            }
+            found
+        } else {
+            false
+        }
+        if values is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(name) && !names.contains(name) {
+                    names.push(name.clone())
+                }
+            }
+        }
+        if !names.is_empty() {
+            let known: Vec<str> = if has_false { ["none"] } else { [] }
+            known.append_move(names)
+            let usual = match default.as_str() {
+                .Some(level) => level.clone(),
+                .None => if default.as_bool() == .Some(false) { "none" } else { known[0].clone() },
+            }
+            out.efforts = Efforts { known, usual }
+        } else if has_true {
+            let known: Vec<str> = if has_false { ["none", "medium"] } else { ["medium"] }
+            let usual = if default.as_bool() == .Some(true) { "medium" } else if default.as_bool() == .Some(false) { "none" } else { "" }
+            out.efforts = Efforts { known, usual }
+        }
+    } else if out.capabilities.contains("thinking") {
+        out.efforts = Efforts { known: ["none", "medium"], usual: "" }
+    }
+    if doc.get_view("model_info") is .Some(info) {
+        let fields = info.to_owned()
+        if fields is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys.get(i).ends_with(".context_length") && values.get(i).as_u64() is .Some(size) && size > out.window {
+                    out.window = size
+                }
+            }
+        }
+    }
+    if doc.get_view("parameters") is .Some(parameters) {
+        if parameters.as_str() is .Some(lines) {
+            for line in lines.lines() {
+                let parts = std.text.split_whitespace(line)
+                if parts.len() >= 2 && parts[0] == "num_ctx" {
+                    out.chosen = std.num.parse_u64(parts[1]) ?? 0
+                }
+            }
+        }
+    }
+    out
+}
+
+const LATEST: str = ":latest"
+
+/// Ollama calls a model without a tag the same as the one tagged `:latest`.
+pub fn ollama_tagged(name: str) -> str {
+    let at: Option<u64> = try { .Some(name.rfind("/")?) } catch { std.NotFound { .. } => .None }
+    let tail = if at is .Some(slash) { name[slash + 1..].clone() } else { name.clone() }
+    if tail.contains(":") { name.clone() } else { "${name}${LATEST}" }
+}
+
+fn loaded_context(list: OllamaRunningList, name: str) -> u64 {
+    let wanted = ollama_tagged(name)
+    for running in list.models {
+        if (ollama_tagged(running.name) == wanted || ollama_tagged(running.model) == wanted) && running.context_length is .Some(size) && size > 0 {
+            return size
+        }
+    }
+    0
+}
+
+/// `wished` is what the user wants for all models, or 0. No model gets more than it can take.
+fn show_window(show: OllamaShow, loaded: u64, wished: u64 = 0) -> u64 {
+    if wished > 0 {
+        return fitting(wished, show.window)
+    }
+    let most = if show.window > 0 { show.window } else { std.num.max(loaded, OLLAMA_FALLBACK_CONTEXT) }
+    // A model that is loaded with more goes on with that, so it need not be loaded again.
+    std.num.min(most, if show.chosen > 0 { show.chosen } else { std.num.max(loaded, OLLAMA_USUAL_WINDOW) })
+}
+
+/// `size`, or the most a model takes when that is known and less.
+fn fitting(size: u64, largest: u64) -> u64 { if largest > 0 { std.num.min(size, largest) } else { size } }
+
+fn ollama_root(access: Access) -> str {
+    if access.base_url.ends_with("/") { access.base_url[0..access.base_url.len() - 1].clone() } else { access.base_url.clone() }
+}
+
+/// The window one model really gets, without asking the server about any other. `wished` is what the
+/// user wants for all models, or 0. Answers 0 when the server does not tell.
+pub fn ollama_window(access: Access, name: str, wished: u64 = 0) -> u64 needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let tagged = ollama_tagged(name)
+    let shown = try post_json(.Ollama, access, "api/show", "{\"model\":${std.json.encode(tagged)}}")
+    let .Some((status, text)) = shown.ok() else { return 0 }
+    if status < 200 || status >= 300 {
+        return 0
+    }
+    let show = parse_show(text)
+    // How it is loaded now makes no difference to a wish.
+    if wished > 0 {
+        return show_window(show, 0, wished)
+    }
+    let root = ollama_root(access)
+    let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
+    let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
+    show_window(show, loaded_context(running, tagged))
+}
+
+const NO_TOOLS: str = "no tools"
+
+fn ollama_warning(has_tools: bool, window: u64) -> str {
+    let reasons: Vec<str> = []
+    if !has_tools {
+        reasons.push(NO_TOOLS.clone())
+    }
+    if window < OLLAMA_MIN_WINDOW {
+        reasons.push("window too small (${window} tokens)")
+    }
+    std.text.join(reasons, "; ")
+}
+
+/// A listed model with the window the user wants for all of them.
+pub fn with_window(model: ModelInfo, wished: u64) -> ModelInfo {
+    let window = fitting(wished, model.largest)
+    ModelInfo { context_length: window, warning: ollama_warning(!model.warning.starts_with(NO_TOOLS), window), ..model.clone() }
+}
+
+fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
+    let window = show_window(show, loaded)
+    let said = efforts_of(ModelName { provider: .Ollama, name: name.clone() })
+    let efforts = if show.efforts.known.is_empty() { said } else { show.efforts }
+    ModelInfo {
+        id: "ollama:${name}",
+        name: name.clone(),
+        context_length: window,
+        efforts: efforts.known.clone(),
+        usual_effort: efforts.usual.clone(),
+        warning: ollama_warning(show.capabilities.is_empty() || show.capabilities.contains("tools"), window),
+        largest: show.window,
+        images: if show.capabilities.is_empty() { .None } else { .Some(show.capabilities.contains("vision")) },
+    }
+}
+
+/// The names of an Ollama server's models.
+fn ollama_names(access: Access) -> Vec<str> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let tags = std.json.decode<OllamaTags>(fetch("${ollama_root(access)}/api/tags", .Ollama, access)?) ?? OllamaTags {}
+    let names: Vec<str> = []
+    for tag in tags.models {
+        let name = if !tag.name.is_empty() { tag.name.clone() } else { tag.model.clone() }
+        if !name.is_empty() && !names.contains(name) {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// Models of an Ollama server, with the window each really gets and what it cannot do. What a model
+/// can do is asked about several at once, because every answer is a trip to the server.
+fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
+    http.Client,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let root = ollama_root(access)
+    let names = ollama_names(access)?
+    let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
+    let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
+    let requests: Vec<http.ClientRequest> = []
+    for name in names {
+        let request = with_access(http.ClientRequest.post("${root}/api/show"), .Ollama, access)?
+        request.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 45_000, idle_ms: 45_000, total_ms: 45_000 }
+        request.body = .Json { data: "{\"model\":${std.json.encode(name)}}" }
+        requests.push(request)
+    }
+    let answers = http.Client.execute_all(requests, 8)
+    let out: Vec<ModelInfo> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let show = if answers[i] is .Ok(response) {
+            if response.status >= 200 && response.status < 300 {
+                parse_show(std.text.from_utf8_lossy(response.bytes()))
+            } else {
+                OllamaShow {}
+            }
+        } else {
+            OllamaShow {}
+        }
+        out.push(ollama_model_info(name, show, loaded_context(running, name)))
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+fn ollama_arguments(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .Some(value) && value.is_object() {
+        return value
+    }
+    std.json.object().finish()
+}
+
+fn ollama_array(items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(items)) ?? .Null
+}
+
+fn ollama_images(pictures: Vec<Picture>) -> std.json.Value { ollama_array(pictures.map { picture => std.json.Value.Str { value: picture.data.clone() } }) }
+
+/// What to send to `/api/chat`.
+fn ollama_body(request: ChatRequest, model: ModelName) -> str {
+    let messages: Vec<std.json.Value> = []
+    // Only the calls of the answer just before a result can be the ones it belongs to.
+    let previous_calls: Vec<(str, str)> = []
+    if !request.system.is_empty() {
+        let sys = std.json.object()
+        sys.push("role", .Str("system"))
+        sys.push("content", .Str(request.system.clone()))
+        messages.push(sys.finish())
+    }
+    // Pictures of tool results. Only the user's messages take some, so they follow the results.
+    let shown: Vec<Picture> = []
+    for i in 0..request.messages.len() {
+        let message = request.messages[i]
+        let text = (message.content ?? "").clone()
+        let item = std.json.object()
+        item.push("role", .Str(message.role.clone()))
+        item.push("content", .Str(text))
+        if message.role == "assistant" {
+            previous_calls = []
+            if !message.tool_calls.is_empty() {
+                let calls: Vec<std.json.Value> = []
+                for call in message.tool_calls {
+                    let function = std.json.object()
+                    function.push("name", .Str(call.function.name.clone()))
+                    function.push("arguments", ollama_arguments(call.function.arguments))
+                    let entry = std.json.object()
+                    if !call.id.is_empty() {
+                        entry.push("id", .Str(call.id.clone()))
+                        previous_calls.push((call.id.clone(), call.function.name.clone()))
+                    }
+                    entry.push("function", function.finish())
+                    calls.push(entry.finish())
+                }
+                item.push("tool_calls", ollama_array(calls))
+            }
+        } else if message.role != "tool" {
+            previous_calls = []
+        }
+        if message.role == "user" && !message.pictures.is_empty() {
+            item.push("images", ollama_images(message.pictures))
+        }
+        if message.role == "tool" {
+            if message.tool_call_id is .Some(id) {
+                item.push("tool_call_id", .Str(id.clone()))
+                let call_name: Option<str> = .None
+                for (known, name) in previous_calls {
+                    if known == id {
+                        call_name = .Some(name.clone())
+                    }
+                }
+                if call_name is .Some(name) {
+                    item.push("tool_name", .Str(name.clone()))
+                }
+            }
+        }
+        messages.push(item.finish())
+        if message.role == "tool" {
+            shown.append_move(message.pictures.clone())
+            let is_last = i + 1 == request.messages.len() || request.messages[i + 1].role != "tool"
+            if is_last && !shown.is_empty() {
+                let pictures = std.json.object()
+                pictures.push("role", .Str("user"))
+                pictures.push("content", .Str("Images from the tool calls above: ${std.text.join(shown.map { picture => picture.name.clone() }, ", ")}"))
+                pictures.push("images", ollama_images(shown))
+                messages.push(pictures.finish())
+                shown = []
+            }
+        }
+    }
+    let body = std.json.object()
+    body.push("model", .Str(model.name.clone()))
+    body.push("messages", ollama_array(messages))
+    body.push("stream", .Bool { value: true })
+    if !request.tools.is_empty() {
+        let tools: std.json.Value = std.json.Value.parse(std.json.encode(request.tools)) ?? .Null
+        body.push("tools", tools)
+    }
+    if ollama_think(request.effort, model.name) is .Some(wish) {
+        body.push("think", wish)
+    }
+    let options = std.json.object()
+    options.push("num_ctx", std.json.Value.from_u64(if request.window > 0 { request.window } else { OLLAMA_FALLBACK_CONTEXT }))
+    if request.max_tokens is .Some(most) {
+        options.push("num_predict", std.json.Value.from_u64(most))
+    }
+    body.push("options", options.finish())
+    body.finish().encode()
+}
+
+/// How hard Ollama's `think` field is asked to think. Named levels are the model's own; others are
+/// on or off.
+fn ollama_think(effort: Option<str>, name: str) -> Option<std.json.Value> {
+    let .Some(wished) = effort else { return .None }
+    let wish = wished.trim().lower().clone()
+    if wish.is_empty() {
+        return .None
+    }
+    if wish == "none" {
+        return .Some(.Bool { value: false })
+    }
+    if name.lower().contains("gpt-oss") {
+        let level = match wish.clone() {
+            "minimal" | "low" => "low",
+            "medium" => "medium",
+            "high" | "xhigh" | "max" | "ultra" => "high",
+            _ => wish.clone(),
+        }
+        return .Some(.Str { value: level })
+    }
+    .Some(.Bool { value: true })
+}
+
+/// Reads Ollama's stream of JSON lines.
+@derive(Copy)
+struct OllamaReader {}
+
+fn OllamaReader.take(reader: OllamaReader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(data)
+    if doc.opt_str("model")? is .Some(model) && !model.is_empty() {
+        draft.model = .Some(model.clone())
+    }
+    if doc.opt_str("error")? is .Some(why) {
+        draft.failure = .Some(.BadStream(why.clone()))
+        return false
+    }
+    if doc.opt_field("message")? is .Some(message) {
+        let thought = message.str_or("thinking", "")?
+        let said = message.str_or("content", "")?
+        if !draft.think(thought, on_event) || !draft.say(said, on_event) {
+            return false
+        }
+        if message.opt_field("tool_calls")? is .Some(list) {
+            let calls = list
+            loop {
+                let .Some(call) = calls.next_elem()? else { break }
+                let .Some(function) = call.opt_field("function")? else { continue }
+                let name = function.str_or("name", "")?
+                if name.is_empty() {
+                    continue
+                }
+                let id = call.opt_str("id")? ?? ""
+                let arguments = if function.opt_field("arguments")? is .Some(args) {
+                    match args.kind()? {
+                        .Str => args.as_str()?,
+                        _ => std.text.from_utf8_lossy(args.raw()?),
+                    }
+                } else {
+                    "{}"
+                }
+                draft.calls.push(PartialCall { id: id.clone(), name: name.clone(), arguments })
+            }
+        }
+    }
+    if doc.bool_or("done", false)? {
+        let reason = doc.str_or("done_reason", "")?
+        draft.finish_reason = .Some(if !reason.is_empty() { reason.clone() } else if !draft.calls.is_empty() { "tool_calls" } else { "stop" })
+        let prompt = doc.opt_u64("prompt_eval_count")? ?? 0
+        let completion = doc.opt_u64("eval_count")? ?? 0
+        let cached = doc.opt_u64("prompt_eval_cached_count")? ?? 0
+        draft.usage = Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            cost: 0.0,
+            cache_read: cached,
+            cache_write: 0,
+        }
+        return false
+    }
+    true
+}

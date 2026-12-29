@@ -8,7 +8,9 @@
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a language server for definitions, uses, types, symbols and problems. Only when one is installed that is of use in the project |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once |
+| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
+| `writeStdin` | Type into such a command, and read what it says |
+| `viewImage` | Open an image file and see it. Only for models that can see images |
 | `runScript` | Run a small Lua script that calls other tools; see below |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |

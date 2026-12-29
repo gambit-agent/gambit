@@ -8,6 +8,16 @@ const API_VERSION: str = "2026-10-21"
 const BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
 const INTERLEAVED_BETA: str = "interleaved-thinking-2025-05-14"
 
+/// The id of a tool call as Claude and Bedrock take it: up to 64 letters, digits, `_` and `-`. Other
+/// models have given calls ids such as `functions.read:0` earlier in the conversation.
+fn claude_id(id: str) -> str {
+    let is_good = !id.is_empty() && id.len() <= 64
+    for i in 0..id.len() {
+        is_good = is_good && (std.text.is_ascii_alnum(id.byte(i)) || id.byte(i) == '_' || id.byte(i) == '-')
+    }
+    if is_good { id.clone() } else { "call_${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(id)))[0..32]}" }
+}
+
 @derive(std.Json)
 struct MessagesBody {
     model: str,
@@ -72,9 +82,28 @@ struct ToolUse {
 struct ToolResultPart {
     type: str = "tool_result",
     tool_use_id: str,
+    @std.Json(raw: true)
     content: str,
     @std.Json(omit_empty)
     cache_control: Option<Switch> = .None,
+}
+
+/// A tool result as text, or as text and image blocks.
+fn tool_result_content(mut deferred: Deferred, message_at: u64, text: str, pictures: Vec<Picture>) -> str {
+    if pictures.is_empty() {
+        return std.json.encode(text)
+    }
+    let blocks: Vec<str> = []
+    if !text.is_empty() {
+        blocks.push(std.json.encode(TextPart { text: text.clone() }))
+    }
+    let k: u64 = 0
+    for picture in pictures {
+        let tag = deferred.data_tag(picture, message_at, k)
+        blocks.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: tag } }))
+        k += 1
+    }
+    if blocks.is_empty() { std.json.encode(text) } else { json_list(blocks) }
 }
 
 /// Most tokens a model may answer with, its thinking included.
@@ -105,16 +134,18 @@ struct ClaudeImage {
 }
 
 /// Tool results and what the user writes next are one message to Anthropic.
-fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Exchange>) {
+fn exchanges(mut deferred: Deferred, messages: Vec<Message>, model: ModelName, has_prompt: bool) -> (Vec<TextPart>, Vec<Exchange>) {
     let system: Vec<TextPart> = []
     let out: Vec<Exchange> = []
     let points = cache_points(messages)
+    let notes = note_points(messages, points, has_prompt)
+    points.append_move(notes)
     for i in 0..messages.len() {
         let message = messages[i]
         let text = message.content ?? ""
         let mark: Option<Switch> = if points.contains(i) { .Some(Switch { type: "ephemeral" }) } else { .None }
         if message.role == "system" {
-            system.push(TextPart { text: text.clone(), cache_control: .Some(Switch { type: "ephemeral" }) })
+            system.push(TextPart { text: text.clone(), cache_control: mark })
             continue
         }
         if message.role == "assistant" {
@@ -125,7 +156,7 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
                 }
                 for call in message.tool_calls {
                     let input = if is_object(call.function.arguments) { call.function.arguments.clone() } else { "{}" }
-                    content.push(std.json.encode(ToolUse { id: call.id.clone(), name: call.function.name.clone(), input }))
+                    content.push(std.json.encode(ToolUse { id: claude_id(call.id), name: call.function.name.clone(), input }))
                 }
             }
             if !content.is_empty() {
@@ -134,7 +165,11 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
             continue
         }
         let part = if message.role == "tool" {
-            std.json.encode(ToolResultPart { tool_use_id: (message.tool_call_id ?? "").clone(), content: text.clone(), cache_control: mark })
+            std.json.encode(ToolResultPart {
+                tool_use_id: claude_id(message.tool_call_id ?? ""),
+                content: tool_result_content(mut deferred, i, text, message.pictures),
+                cache_control: mark,
+            })
         } else if text.trim().is_empty() && message.pictures.is_empty() {
             continue
         } else {
@@ -143,8 +178,13 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
         if out.is_empty() || out[out.len() - 1].role != "user" {
             out.push(Exchange { role: "user", content: [] })
         }
-        for picture in message.pictures {
-            out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: picture.data.clone() } }))
+        if message.role != "tool" {
+            let k: u64 = 0
+            for picture in message.pictures {
+                let tag = deferred.data_tag(picture, i, k)
+                out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: tag } }))
+                k += 1
+            }
         }
         out[out.len() - 1].content.push(part)
     }
@@ -152,14 +192,15 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
 }
 
 /// Models that take a budget refuse to think when the calls being answered came without thinking.
-fn lacks_thinking(messages: Vec<Message>, model: ModelName) -> bool {
+/// `has_thinking` knows it in the form of the provider.
+fn lacks_thinking(messages: Vec<Message>, has_thinking: Message -> bool) -> bool {
     for i in 0..messages.len() {
         let message = messages[messages.len() - 1 - i]
         if message.role == "user" {
             return false
         }
         if !message.tool_calls.is_empty() {
-            return !(if message.original is .Some(original) { fits(original, model) && original.items.contains("thinking") } else { false })
+            return !has_thinking(message)
         }
     }
     false
@@ -169,7 +210,8 @@ fn lacks_thinking(messages: Vec<Message>, model: ModelName) -> bool {
 fn is_adaptive(model: ModelName) -> bool { if claude_version(model.name) is .Some(version) { version.is_adaptive() } else { false } }
 
 fn messages_body(request: ChatRequest, model: ModelName) -> str {
-    let (more, content) = exchanges(request.messages, model)
+    let deferred = Deferred {}
+    let (more, content) = exchanges(mut deferred, request.messages, model, !request.system.is_empty())
     let system: Vec<TextPart> = if request.system.is_empty() { [] } else { [TextPart { text: request.system.clone(), cache_control: .Some(Switch { type: "ephemeral" }) }] }
     system.append_move(more)
     let max_tokens = std.num.min(request.max_tokens ?? claude_room(model.name), claude_room(model.name))
@@ -186,7 +228,7 @@ fn messages_body(request: ChatRequest, model: ModelName) -> str {
         if effort is .Some(chosen) {
             body.output_config = .Some(OutputConfig { effort: chosen.clone() })
         }
-    } else if !lacks_thinking(request.messages, model) {
+    } else if !lacks_thinking(request.messages, { answer => answer.original is .Some(original) && fits(original, model) && original.items.contains("thinking") }) {
         // How much of the answer may be thinking.
         let share: u64 = match effort ?? "none" {
             "low" => 10,
@@ -198,7 +240,8 @@ fn messages_body(request: ChatRequest, model: ModelName) -> str {
             body.thinking = .Some(ClaudeThinking { type: "enabled", budget_tokens: .Some(std.num.max(max_tokens * share / 100, 1_024)) })
         }
     }
-    std.json.encode(body)
+    let encoded = std.json.encode(body)
+    if deferred.is_empty() { encoded } else { deferred.finish(encoded, request.messages) }
 }
 
 /// The betas a request makes use of, separated by commas.

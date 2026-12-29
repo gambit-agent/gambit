@@ -1,0 +1,331 @@
+namespace gambit.tui
+
+priv fn side_state() -> AppState {
+    new_state(Setup { model: "x/m", mode: .Normal, session: "s1", place: "~/x" })
+}
+
+priv fn side_screen(mut s: AppState, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+priv fn side_press(mut s: AppState, code: u32) -> tui.Action {
+    handle_key(mut s, tui.KeyEvent { code })
+}
+
+priv fn side_enter(mut s: AppState, text: str) -> tui.Action {
+    s.input.set_text(text.clone())
+    side_press(mut s, terminal.KEY_ENTER)
+}
+
+priv fn side_task(status: gambit.agent.TaskStatus) -> gambit.agent.Task {
+    gambit.agent.Task { id: "side-1", kind: .Side, title: "what is in a.ts?", status, background: false, session: "s1", role: "read-only", model: "x/m", started: 1, progress: "Reading a.ts" }
+}
+
+test "a side conversation runs beside the main turn and leaves it as it was" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    apply_msg(mut s, .TextDelta { text: "main first" })
+    let _ = side_enter(mut s, "/side what is in a.ts?")
+    assert s.zoom == .Some("side-1") && s.side == "side-1" && s.side_start == .Some("what is in a.ts?")
+    assert s.busy && s.jobs == [Job.Run("go")]
+    s.tasks = [side_task(.Running)]
+    s.side_start = .None
+    let shown = side_screen(mut s, 100, 30)
+    assert shown.contains("← Main / SIDE  what is in a.ts?") && shown.contains("what is in a.ts?") && !shown.contains("main first")
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "It reads a" } })
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Said { text: "It reads a" } })
+    apply_msg(mut s, .TextDelta { text: " and more" })
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+    let beside = side_screen(mut s, 100, 30)
+    assert beside.contains("It reads a") && !beside.contains("main first")
+    // Esc closes the side view, stops the side conversation, and never touches the main turn.
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && !s.stopping && s.stops == ["side-1"]
+    let main_text = side_screen(mut s, 100, 30)
+    assert main_text.contains("main first and more") && !main_text.contains("It reads a")
+    // /side alone opens the last side conversation again.
+    let _ = side_enter(mut s, "/side")
+    assert s.zoom == .Some("side-1")
+    assert side_screen(mut s, 100, 30).contains("It reads a")
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.blocks.any({ block => block.kind == BlockKind.User && block.text == "go" })
+}
+
+test "Esc in the side view never stops the main turn, and /btw is the same command" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    let _ = side_enter(mut s, "/btw quick check")
+    assert s.side == "side-1" && s.side_start == .Some("quick check") && s.zoom == .Some("side-1")
+    s.tasks = [side_task(.Running)]
+    s.side_start = .None
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && s.stops == ["side-1"] && s.busy && !s.stopping
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.stopping && s.busy
+    assert side_screen(mut s, 90, 24).contains("go")
+}
+
+test "a question of the main turn is still seen while the side view is open" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    let _ = side_enter(mut s, "/side why?")
+    s.tasks = [side_task(.Running)]
+    s.side_start = .None
+    apply_msg(mut s, .Ask { question: Question { who: "", subject: "Run shell command: ls" } })
+    let asked = side_screen(mut s, 120, 30)
+    assert asked.contains("Permission Required") && asked.contains("Run shell command: ls") && asked.contains("← Main / SIDE")
+    let _ = side_press(mut s, 'y')
+    assert s.reply == .Some(Reply.Allow) && s.question.is_none() && s.zoom == .Some("side-1")
+}
+
+test "tools and todos of a side conversation stay out of the main conversation" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    let main_todos = "{\"todos\":[{\"content\":\"Main step\",\"status\":\"in_progress\"}]}"
+    apply_msg(mut s, .ToolStart(Call { name: "updateTodos", arguments: main_todos }))
+    apply_msg(mut s, .ToolEnd { output: "1 of 2 done.", status: .Completed })
+    assert s.todos.len() == 1 && s.todos[0].content == "Main step"
+    let _ = side_enter(mut s, "/side what is in a.ts?")
+    s.tasks = [side_task(.Running)]
+    s.side_start = .None
+    let side_todos = "{\"todos\":[{\"content\":\"Side step\",\"status\":\"completed\"}]}"
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.ToolStart { call: gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: side_todos.clone() } }, preamble: .None } })
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.ToolEnd {
+        call: gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: side_todos } },
+        preamble: .None, output: "All done.", status: .Completed,
+    } })
+    assert s.todos.len() == 1 && s.todos[0].content == "Main step"
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    let back = side_screen(mut s, 100, 30)
+    assert back.contains("Main step") && !back.contains("Side step")
+}
+
+test "nothing of a side conversation goes into the saved input history" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side a private question")
+    assert showing_side(s) && s.typed.is_empty()
+    let _ = side_enter(mut s, "and a second one")
+    assert s.typed.is_empty()
+    leave_side(mut s)
+    let _ = side_enter(mut s, "for the main one")
+    assert s.typed == ["for the main one"]
+}
+
+test "Ctrl+T puts the side answer into the composer" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    let _ = side_enter(mut s, "/side why?")
+    s.tasks = [side_task(.Completed)]
+    s.side_start = .None
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "Because a.ts does" } })
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Said { text: "Because a.ts does" } })
+    let _ = handle_key(mut s, tui.KeyEvent { code: 't', mods: terminal.MOD_CTRL })
+    assert s.input.text() == "Because a.ts does"
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && s.input.text() == "Because a.ts does"
+    assert side_screen(mut s, 100, 30).contains("Because a.ts does")
+}
+
+test "Esc right after /side takes back a question that has not started" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    let _ = side_enter(mut s, "/side quick?")
+    assert s.zoom == .Some("side-1") && s.side_start == .Some("quick?")
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && s.side_start.is_none() && s.stops.is_empty() && s.tasks.is_empty()
+    assert !s.stopping && s.busy
+}
+
+test "Esc stops a side conversation that reached the board before the UI knew of it" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side started?")
+    s.side_start = .None
+    assert s.tasks.is_empty()
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && s.stops == ["side-1"] && !s.stopping
+}
+
+test "a new side conversation drops the view and late events of the old one" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side one")
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "old answer" } })
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Said { text: "old answer" } })
+    assert side_screen(mut s, 100, 30).contains("old answer")
+    let _ = side_enter(mut s, "/side two")
+    assert s.side == "side-2" && s.zoom == .Some("side-2")
+    assert !s.views.any({ view => view.id == "side-1" })
+    assert !side_screen(mut s, 100, 30).contains("old answer")
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "late answer" } })
+    assert !s.views.any({ view => view.id == "side-1" }) && !side_screen(mut s, 100, 30).contains("late answer")
+    apply_msg(mut s, .Agent { id: "side-2", event: gambit.agent.Event.Text { text: "new answer" } })
+    apply_msg(mut s, .Agent { id: "side-2", event: gambit.agent.Event.Said { text: "new answer" } })
+    assert side_screen(mut s, 100, 30).contains("new answer")
+}
+
+test "the first prompt of the terminal UI already says the user can be asked" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let memory = gambit.memory.Store.new("/w", "/w")
+        let judge = gambit.permissions.Judge.new("/w", "/w")
+        let ready = gambit.launch.Ready {
+            agent: gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m" },
+            judge, briefing: gambit.prompt.Briefing.new("/w", "1", memory, gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+            data_dir: "/w", theme: .None, sidebar: true,
+        }
+        let session = gambit.session.start("/w", "/w")?
+        prepare_ui(mut ready, session, .Normal)
+        assert ready.agent.can_ask && ready.agent.system_prompt.contains(gambit.prompt.ASKING.trim())
+    }
+}
+
+test "/cost is not told the side question" {
+    let s = side_state()
+    s.tasks = [side_task(.Completed)]
+    let _ = side_enter(mut s, "/cost")
+    let titles: Vec<(str, str)> = []
+    assert s.chores == [Chore.Cost { session: "s1", argument: "", titles }]
+}
+
+test "side questions never enter the composer history" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side question one")
+    assert s.input_history.is_empty() && s.typed.is_empty()
+    let _ = side_enter(mut s, "/side\nline break")
+    assert s.side == "side-2" && s.input_history.is_empty() && s.typed.is_empty()
+    let _ = side_enter(mut s, "/btw\ttabbed")
+    assert s.side == "side-3" && s.input_history.is_empty() && s.typed.is_empty()
+    let _ = side_enter(mut s, "follow up in side")
+    assert s.input_history.is_empty() && s.typed.is_empty()
+    leave_side(mut s)
+    let _ = side_enter(mut s, "main question")
+    assert s.input_history == ["main question"] && s.typed == ["main question"]
+}
+
+test "opening another conversation always stops the side conversation" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side one")
+    s.side_start = .None
+    // The task list has not seen it yet.
+    assert s.tasks.is_empty()
+    apply_msg(mut s, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert s.side.is_empty() && s.drops == ["side-1"] && s.stops.is_empty()
+    let other = side_state()
+    let _ = side_enter(mut other, "/side two")
+    other.side_start = .None
+    other.tasks = [side_task(.Completed)]
+    apply_msg(mut other, .Opened { id: "s3", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert other.side.is_empty() && other.drops == ["side-1"]
+}
+
+test "side conversations have a line of their own in the cost, and are no agents" {
+    let s = side_state()
+    s.cost = 0.25
+    s.tasks = [gambit.agent.Task { usage: gambit.providers.Usage { prompt_tokens: 1_000, cost: 0.5 }, ..side_task(.Completed) }]
+    s.beside = gambit.usage.Totals { input: 1_000, output: 10, cost: 0.5 }
+    let rows: Vec<str> = sidebar_rows(s).map { row => row.text().trim().clone() }
+    assert rows[0].ends_with("$$0.75") && rows.contains("$$0.50 by /side") && !rows.any({ row => row.contains("by agents") })
+    assert rows.any({ row => row.contains("1k in") || row.contains("1.0k in") })
+    // Those of another conversation do not count in this one.
+    apply_msg(mut s, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert s.beside == gambit.usage.Totals {} && sidebar_rows(s).is_empty()
+}
+
+priv fn side_with_board(body: |gambit.agent.Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = gambit.agent.Outer { mcp, lsp }
+    body(gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer })
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+priv fn side_of(session: str) -> gambit.agent.AgentConfig { gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: session.clone() } }
+
+test "a side conversation waits for the conversation it was asked in, and never takes another" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ran = side_with_board({ board =>
+            let base = std.sync.Mutex.new(side_of("old"))
+            // The new conversation is on the screen, but the worker is not there yet.
+            board.expect_side("side-1")
+            let found = scope {
+                let worker = fork {
+                    board.pause()
+                    base.with { mut kept => kept = side_of("new") }
+                }
+                let found = base_for(board, base, SideRequest { id: "side-1", session: "new", question: "q" })
+                std.tasks.Task.join_ok(move worker)
+                found
+            }
+            assert found is .Some(config) && config.session == "new"
+            // One that was dropped on its way does not wait at all.
+            board.expect_side("side-2")
+            board.drop_side("side-2")
+            let started = std.perf.now_ns()
+            assert base_for(board, base, SideRequest { id: "side-2", session: "old", question: "q" }).is_none() && std.perf.now_ns() - started < 1_000_000_000
+            let _ = std.sync.Mutex.into_inner(move base)
+        })
+        assert ran
+    }
+}
+
+test "a side conversation that goes with its conversation says so" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side one")
+    apply_msg(mut s, .Opened { id: "s2", blocks: [Block { kind: .User, text: "other" }], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert s.blocks.len() == 2 && s.blocks[1].text.contains("/side was closed") && s.zoom.is_none()
+    // One that had answered, or was closed before, is not worth a word.
+    let done = side_state()
+    let _ = side_enter(mut done, "/side one")
+    done.tasks = [side_task(.Completed)]
+    apply_msg(mut done, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    let left = side_state()
+    let _ = side_enter(mut left, "/side one")
+    leave_side(mut left)
+    apply_msg(mut left, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert done.blocks.is_empty() && left.blocks.is_empty()
+}
+
+test "a command typed in a side conversation shows the main one, and the side goes on" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side one")
+    s.side_start = .None
+    s.tasks = [side_task(.Running)]
+    let _ = side_enter(mut s, "/cost")
+    assert !showing_side(s) && s.stops.is_empty() && s.side == "side-1"
+    let _ = side_enter(mut s, "/side")
+    assert showing_side(s)
+    // Only another conversation ends it, and says so.
+    let _ = side_enter(mut s, "/new")
+    apply_msg(mut s, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert s.drops == ["side-1"] && s.blocks.len() == 1 && s.blocks[0].text.contains("/side was closed")
+}
+
+test "Ctrl+T keeps what was typed already" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side why?")
+    s.blocks.push(Block { kind: .Assistant, text: "Because." })
+    s.input.set_text("Do it, since:")
+    let _ = handle_key(mut s, tui.KeyEvent { code: 't', mods: terminal.MOD_CTRL })
+    assert s.input.text() == "Do it, since:\n\nBecause."
+}

@@ -1,0 +1,40 @@
+/// A model for one request that nobody watches: no text streams to a front end, and stopping ends
+/// the request. Front ends provide it beside their own model, so the reviewer can ask while a turn
+/// runs without a cycle through `Frontend`.
+namespace gambit.guardian
+
+pub service Reviewer {
+    /// Asks the model once. `deadline_ns` is 0 for no limit, otherwise a `std.perf.now_ns()` time
+    /// after which the request is given up. `stopped` stops it earlier.
+    fn step(request: gambit.providers.ChatRequest, deadline_ns: u64, stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError };
+}
+
+pub layer Reviewer.Live(board: view gambit.agent.Board): Reviewer needs {
+    std.sys.Fs,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    fn step(request: gambit.providers.ChatRequest, deadline_ns: u64, stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let keys = board.keys()
+        let provider = gambit.providers.model_name(request.model).provider
+        let access = keys.access(provider)?
+        let asked = request.clone()
+        if provider is .Ollama {
+            // It cuts what does not fit without a word, and must not judge half a call.
+            asked.window = keys.window(request.model)
+            let letters: u64 = request.system.len()
+            for message in request.messages {
+                letters += (message.content ?? "").len()
+            }
+            if letters / 3 > asked.window {
+                fail gambit.providers.ChatError.Refused { detail: "The call is too long for the window of the reviewer." }
+            }
+        }
+        let turn = board.ask_model_until(access, asked, { _ => () }, { => false }, { => stopped() || std.tasks.scope_cancelled() || (deadline_ns > 0 && std.perf.now_ns() >= deadline_ns) })?
+        turn.usage.cost = keys.cost(request.model, turn.usage)
+        turn
+    }
+}

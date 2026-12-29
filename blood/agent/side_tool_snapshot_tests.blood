@@ -1,0 +1,95 @@
+namespace gambit.agent
+
+/// Runs a slow command on the main conversation and answers at once on the side.
+layer Model.SideToolWait(move is_side: std.sync.Shared<std.sync.Mutex<bool>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if (is_side.with { all => all.with { mut flag => flag } }) {
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("side ok"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"sleep 2; echo done > done.txt\"}" } }]
+        } else {
+            []
+        }
+        let text = if calls.is_empty() { "done" } else { "starting" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+layer Frontend.SideToolQuiet(move trigger: std.sync.Shared<std.sync.Mutex<bool>>): Frontend {
+    fn show(event: Event) {
+        if event is .ToolStart { trigger.with { all => all.with { mut flag => flag = true } } }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+priv fn side_tool_pause() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+}
+
+test "a side conversation answers while a tool call still runs and sees the last complete request" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.DnsLookup, http.TlsNone } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-side-tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let state = std.sync.Mutex.new(BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<News>(0)
+        let asks = std.sync.Channel.new<Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root, false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = Outer { mcp, lsp }
+        let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+        board.open("s")
+        let main_cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }, model: "m", session: "s" }
+        let side_cfg = AgentConfig { me: "side-1", side: true, ..main_cfg.clone() }
+        let is_side = std.sync.Shared.new_mutex(false)
+        let trigger = std.sync.Shared.new_mutex(false)
+        provide { Outside.Nothing, Model.SideToolWait(is_side.share()), Frontend.SideToolQuiet(trigger.share()) } {
+            let (main_outcome, side_outcome, tool_done, snapshot) = scope {
+                let dispatcher = fork { dispatch(state, queue, changed, trees, tally, news, asks, outer) }
+                let main_task = fork { run_prompt(main_cfg.clone(), .Some(board), [], "go") }
+                let started = std.perf.now_ns()
+                while !(trigger.with { all => all.with { mut flag => flag } }) && std.perf.now_ns() - started < 5_000_000_000 {
+                    side_tool_pause()
+                }
+                assert (trigger.with { all => all.with { mut flag => flag } })
+                let snapshot = board.take_snapshot("s", 1_500_000_000, { => () }) ?? []
+                is_side.with { all => all.with { mut flag => flag = true } }
+                let side_outcome = run_prompt(side_cfg, .Some(board), snapshot.clone(), "why?")
+                let tool_done = std.sys.Fs.exists(gambit.paths.join(root, "done.txt")) ?? false
+                let main_outcome = std.tasks.Task.join_ok(move main_task)
+                std.sync.Channel.close(queue)
+                std.tasks.Task.cancel(move dispatcher)
+                (main_outcome, side_outcome, tool_done, snapshot)
+            }
+            assert !tool_done
+            assert snapshot.len() == 1 && snapshot[0].role == "user" && snapshot[0].content == .Some("go") && snapshot[0].tool_calls.is_empty()
+            assert side_outcome.error.is_none() && side_outcome.text == "side ok" && side_outcome.messages.slice(0, snapshot.len()) == snapshot
+            assert main_outcome.error.is_none() && (std.sys.Fs.exists(gambit.paths.join(root, "done.txt")) ?? false)
+        }
+        std.sync.Shared.release_mutex(move is_side)
+        std.sync.Shared.release_mutex(move trigger)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Channel.release(move calls)
+    }
+}

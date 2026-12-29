@@ -1,5 +1,20 @@
-/// What servers answer, as text for the model.
+/// What servers answer, as text for the model, and the images that go with it.
 namespace gambit.mcp
+
+/// Most images of one result that are shown to the model.
+const MAX_IMAGES: u64 = 4
+/// Largest image of one result, as bytes before base64.
+const MAX_IMAGE_BYTES: u64 = 5_000_000
+/// Largest sum of the images of one result, as bytes before base64.
+const MAX_TOTAL_IMAGE_BYTES: u64 = 10_000_000
+
+@derive(std.Eq, std.Show)
+pub struct Answer {
+    pub text: str,
+    pub pictures: Vec<gambit.providers.Picture> = [],
+}
+
+pub fn text_answer(text: str) -> Answer { Answer { text: text.clone() } }
 
 @derive(std.Json)
 struct Content {
@@ -21,23 +36,23 @@ struct Resource {
     blob: Option<str> = .None,
 }
 
-fn describe_content(value: std.json.Value) -> str {
-    let one = std.json.decode<Content>(value.encode()) ?? return value.encode()
+fn content_text(one: Content, raw: [u8]) -> str {
     let size = (one.data ?? "").len()
     match one.type {
-        "text" => one.text ?? "",
+        "text" => (one.text ?? "").clone(),
         "image" | "audio" => "[${one.type} ${one.mimeType ?? "unknown"}] (${size} bytes base64)",
         "resource_link" => {
             let details: Vec<str> = []
-            for part in [one.description ?? "", one.mimeType ?? ""] {
-                if !part.is_empty() {
-                    details.push(part.clone())
-                }
+            if one.description is .Some(part) && !part.is_empty() {
+                details.push(part.clone())
+            }
+            if one.mimeType is .Some(part) && !part.is_empty() {
+                details.push(part.clone())
             }
             "[resource ${one.uri ?? ""}] ${one.name ?? ""}${if details.is_empty() { "" } else { " (${std.text.join(details, ", ")})" }}"
         }
-        "resource" => if one.resource is .Some(resource) { describe_resource(resource) } else { value.encode() },
-        _ => value.encode(),
+        "resource" => if one.resource is .Some(resource) { describe_resource(resource) } else { std.text.from_utf8_lossy(raw) },
+        _ => std.text.from_utf8_lossy(raw),
     }
 }
 
@@ -49,53 +64,181 @@ fn describe_resource(resource: Resource) -> str {
     "[binary resource${kind} ${resource.uri}] (${(resource.blob ?? "").len()} bytes base64)"
 }
 
-@derive(std.Json)
-struct CallAnswer {
-    content: Option<Vec<std.json.Value>> = .None,
-    structuredContent: Option<std.json.Value> = .None,
-    isError: Option<bool> = .None,
+/// Images of one result, within the limits of count and size.
+struct Gallery {
+    pictures: Vec<gambit.providers.Picture> = [],
+    bytes: u64 = 0,
+}
+
+fn Gallery.add(mut gallery: Gallery, data: str, name: str) {
+    if gallery.pictures.len() >= MAX_IMAGES || gallery.bytes >= MAX_TOTAL_IMAGE_BYTES {
+        return
+    }
+    // A base64 string can hold no more than this many bytes; skip it without decoding.
+    if data.len() > (MAX_IMAGE_BYTES / 3 + 1) * 4 {
+        return
+    }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => return }
+    let size = bytes.len()
+    if size > MAX_IMAGE_BYTES || gallery.bytes + size > MAX_TOTAL_IMAGE_BYTES {
+        return
+    }
+    let ready = try { gambit.image_ready.from_bytes(bytes)? } catch { gambit.image_ready.PictureError { .. } => return }
+    gallery.bytes += size
+    gallery.pictures.push(gambit.providers.Picture { name: name.clone(), mime: ready.mime, data: ready.data })
+}
+
+fn Gallery.add_resource(mut gallery: Gallery, resource: Resource, index: u64) {
+    if resource.text.is_some() {
+        return
+    }
+    let mime = resource.mimeType ?? ""
+    if !std.text.lower(mime).starts_with("image/") {
+        return
+    }
+    let .Some(blob) = resource.blob else { return }
+    if !blob.is_empty() {
+        gallery.add(blob, resource_name(resource.uri, "mcp image ${index + 1}"))
+    }
+}
+
+fn Gallery.add_content(mut gallery: Gallery, one: Content, index: u64) {
+    if one.type == "image" {
+        let .Some(data) = one.data else { return }
+        let name = "mcp image ${gallery.pictures.len() + 1}"
+        if one.name is .Some(given) && !given.is_empty() {
+            name = given.clone()
+        }
+        gallery.add(data, name)
+    } else if one.type == "resource" {
+        if one.resource is .Some(resource) {
+            gallery.add_resource(resource, index)
+        }
+    }
+}
+
+fn resource_name(uri: str, fallback: str) -> str {
+    let parts = uri.replace("\\", "/").split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { fallback.clone() } else { last }
 }
 
 /// The result of a tool. Fails when the server says that the tool did.
-fn read_call_result(result: str) -> str fails { McpError } {
-    let answer = std.json.decode<CallAnswer>(result) ?? return result.clone()
-    // Servers repeat structured results as text for older clients.
-    let body = if answer.structuredContent is .Some(value) {
-        std.json.format_pretty(value.encode()) ?? value.encode()
-    } else {
-        std.text.join((answer.content ?? []).map({ item => describe_content(item) }), "\n")
+fn read_call_result(result: str) -> Answer fails { McpError } {
+    let parsed: Option<Answer> = try {
+        let doc = std.json.Cursor.new(result)
+        let is_error = doc.opt_bool("isError")? ?? false
+        let structured: Option<str> = if doc.opt_field("structuredContent")? is .Some(value) { .Some(std.text.from_utf8_lossy(value.raw()?)) } else { .None }
+        let parts: Vec<str> = []
+        let extras: Vec<str> = []
+        let gallery = Gallery {}
+        if doc.opt_field("content")? is .Some(entries) {
+            let list = entries
+            let index: u64 = 0
+            loop {
+                let next: Option<std.json.Cursor> = list.next_elem()?
+                let .Some(element) = next else { break }
+                let raw = element.raw()?
+                let decoded: Option<Content> = try {
+                    .Some(std.json.decode_bytes<Content>(raw)?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                let .Some(one) = decoded else {
+                    let line = std.text.from_utf8_lossy(raw)
+                    parts.push(line.clone())
+                    extras.push(line)
+                    index += 1
+                    continue
+                }
+                let line = content_text(one, raw)
+                if one.type != "text" {
+                    extras.push(line.clone())
+                }
+                parts.push(line)
+                gallery.add_content(one, index)
+                index += 1
+            }
+        }
+        // Servers repeat structured results as text for older clients, but pictures stay named.
+        let body = if structured is .Some(text) {
+            let shown = std.json.format_pretty(text) ?? text
+            if extras.is_empty() { shown } else { "${shown}\n${std.text.join(extras, "\n")}" }
+        } else {
+            std.text.join(parts, "\n")
+        }
+        if is_error {
+            fail failed(if body.is_empty() { "MCP tool reported an error." } else { "MCP tool reported an error:\n${body}" })
+        }
+        .Some(Answer { text: body, pictures: gallery.pictures })
+    } catch {
+        std.json.Bad { .. } => .None,
+        McpError { message } => fail failed(message),
     }
-    if answer.isError ?? false {
-        fail failed(if body.is_empty() { "MCP tool reported an error." } else { "MCP tool reported an error:\n${body}" })
+    match parsed {
+        .Some(answer) => answer,
+        .None => text_answer(result),
     }
-    body
 }
 
 @derive(std.Json)
 struct ReadAnswer { contents: Vec<Resource> = [] }
 
-fn read_resource_result(result: str) -> str {
-    let answer = std.json.decode<ReadAnswer>(result) ?? return result.clone()
-    std.text.join(answer.contents.map { one => describe_resource(one) }, "\n")
+fn read_resource_result(result: str) -> Answer {
+    let answer = std.json.decode<ReadAnswer>(result) ?? return text_answer(result)
+    let parts: Vec<str> = []
+    let gallery = Gallery {}
+    let index: u64 = 0
+    for one in answer.contents {
+        parts.push(describe_resource(one))
+        gallery.add_resource(one, index)
+        index += 1
+    }
+    Answer { text: std.text.join(parts, "\n"), pictures: gallery.pictures }
 }
 
-@derive(std.Json)
-struct PromptAnswer {
-    description: Option<str> = .None,
-    messages: Vec<PromptLine> = [],
-}
-
-@derive(std.Json)
-struct PromptLine {
-    role: str = "user",
-    content: std.json.Value,
-}
-
-fn read_prompt_result(result: str) -> str {
-    let answer = std.json.decode<PromptAnswer>(result) ?? return result.clone()
-    let lines: Vec<str> = answer.messages.map { line => "${line.role}: ${describe_content(line.content)}" }
-    let head = if answer.description is .Some(text) && !text.is_empty() { "${text}\n" } else { "" }
-    "${head}${std.text.join(lines, "\n")}"
+fn read_prompt_result(result: str) -> Answer {
+    let parsed: Option<Answer> = try {
+        let doc = std.json.Cursor.new(result)
+        let description = doc.opt_str("description")? ?? ""
+        let lines: Vec<str> = []
+        let gallery = Gallery {}
+        if doc.opt_field("messages")? is .Some(entries) {
+            let list = entries
+            let index: u64 = 0
+            loop {
+                let next: Option<std.json.Cursor> = list.next_elem()?
+                let .Some(line) = next else { break }
+                let role = line.str_or("role", "user")?
+                let text = if line.opt_field("content")? is .Some(content) {
+                    let raw = content.raw()?
+                    let decoded: Option<Content> = try {
+                        .Some(std.json.decode_bytes<Content>(raw)?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if decoded is .Some(one) {
+                        gallery.add_content(one, index)
+                        content_text(one, raw)
+                    } else {
+                        std.text.from_utf8_lossy(raw)
+                    }
+                } else {
+                    ""
+                }
+                lines.push("${role}: ${text}")
+                index += 1
+            }
+        }
+        let head = if !description.is_empty() { "${description}\n" } else { "" }
+        .Some(Answer { text: "${head}${std.text.join(lines, "\n")}", pictures: gallery.pictures })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(answer) => answer,
+        .None => text_answer(result),
+    }
 }
 
 /// Only some entries of every element of a list, for the model.

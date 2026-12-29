@@ -19,7 +19,7 @@ namespace gambit.config
 
 /// Every environment key the CLI reads, besides those about providers.
 /// `config.Loader` copies only these into the merged snapshot.
-const ENV_KEYS: [str; 7] = [
+const ENV_KEYS: [str; 8] = [
     "GAMBIT_MODEL",
     "OPENROUTER_MODEL",
     "GAMBIT_DATA_HOME",
@@ -27,10 +27,11 @@ const ENV_KEYS: [str; 7] = [
     "PROJECT_DOC_MAX_BYTES",
     "PROJECT_DOC_FALLBACK_FILENAMES",
     "GAMBIT_MAX_DIRECT_MCP_TOKENS",
+    "GAMBIT_IMAGE_PROTOCOL",
 ]
 
 /// Keys that say how to get to a provider.
-const PROVIDER_KEYS: [str; 10] = [
+const PROVIDER_KEYS: [str; 27] = [
     "OPENROUTER_API_KEY",
     "OPENROUTER_BASE_URL",
     "OPENAI_API_KEY",
@@ -41,13 +42,56 @@ const PROVIDER_KEYS: [str; 10] = [
     "OPENAI_CODEX_ACCESS_TOKEN",
     "CODEX_ACCESS_TOKEN",
     "CODEX_AUTH_FILE",
+    "OLLAMA_HOST",
+    "GAMBIT_OLLAMA_CONTEXT_LENGTH",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_BEDROCK",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
 ]
 
-/// Variables that a folder must not set, however it is trusted: they say where keys are sent, in which
-/// folder Gambit works, which could be the user's home with everything in it, where
-/// the user's own settings, rules and hooks are, and which files go to the provider with the
-/// instructions, also from folders above. Anybody can put a `.env` into a repository.
-const NOT_FROM_DOTENV: [str; 5] = ["GAMBIT_DATA_HOME", "WORKSPACE_ROOT", "OPENROUTER_BASE_URL", "LMSTUDIO_BASE_URL", "PROJECT_DOC_FALLBACK_FILENAMES"]
+/// Variables that a folder must not set, however it is trusted: they say where keys are sent, which
+/// files hold them, in which folder Gambit works, which could be the user's home, where the user's own settings, rules and hooks are, and which files go to the
+/// provider with the instructions, also from folders above. Or whose AWS or Codex account gets the
+/// conversation, instead of the one the user is signed in with: many projects have the AWS keys of
+/// their own program in a `.env`. Anybody can put one into a repository.
+const NOT_FROM_DOTENV: [str; 24] = [
+    "GAMBIT_DATA_HOME",
+    "WORKSPACE_ROOT",
+    "OPENROUTER_BASE_URL",
+    "LMSTUDIO_BASE_URL",
+    "PROJECT_DOC_FALLBACK_FILENAMES",
+    "OLLAMA_HOST",
+    "OPENAI_CODEX_ACCESS_TOKEN",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AUTH_FILE",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_BEDROCK",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+]
 
 /// What one run needs after merging the environment, `.env` and `~/.gambit`.
 @derive(std.Eq, std.Show)
@@ -71,14 +115,32 @@ pub struct CliConfig {
     pub lsp: bool = true,
     /// Model that summarizes long conversations, if not the one in use.
     pub compaction_model: Option<str> = .None,
+    /// Whether a model judges risky calls before the user is asked.
+    pub auto_review: bool = false,
+    /// Model for that judge, if not the one in use.
+    pub auto_review_model: Option<str> = .None,
     /// Most of the project's documents that the model is told, in bytes.
     pub doc_bytes: Option<u64> = .None,
     /// Names of project documents besides `AGENTS.md`.
     pub doc_names: Vec<str> = [],
     /// How many tokens tools of MCP servers may take in every request.
     pub direct_tools: Option<u64> = .None,
+    /// `auto`, `kitty`, `sixel` or `blocks`: how images are drawn in the terminal.
+    pub image_protocol: Option<str> = .None,
     /// Variables of `.env` that were left out, because a folder must not set them.
     pub left_out: Vec<str> = [],
+    /// The OS sandbox for commands the model runs; off unless `sandbox` in `config.json` turns it on.
+    pub sandbox: SandboxConfig = SandboxConfig {},
+}
+
+/// `sandbox` in `config.json`: true, false, or `{ "enabled": true, "network": false, "writable": [...] }`.
+@derive(std.Eq, std.Show)
+pub struct SandboxConfig {
+    pub enabled: bool = false,
+    /// Whether sandboxed commands may reach the network. Off by default.
+    pub network: bool = false,
+    /// More folders commands may write, absolute or from the workspace root.
+    pub writable: Vec<str> = [],
 }
 
 /// `~/.gambit/config.json`, limited to the fields the CLI uses.
@@ -88,9 +150,12 @@ pub struct UserConfigFile {
     pub show_thinking: Option<bool> = .None,
     pub theme: Option<str> = .None,
     pub compactionModel: Option<str> = .None,
+    pub autoReview: Option<bool> = .None,
+    pub autoReviewModel: Option<str> = .None,
     pub sidebar: Option<bool> = .None,
     pub nextSteps: Option<bool> = .None,
     pub lsp: Option<bool> = .None,
+    pub imageProtocol: Option<str> = .None,
 }
 
 /// `~/.gambit/model-selection.json`, written by the TUI's `/model`.
@@ -198,6 +263,34 @@ fn env_value(env: config.Snapshot, key: str) -> Option<str> {
     clean(value)
 }
 
+/// Reads the `sandbox` entry of `config.json`, leniently: anything unexpected leaves the sandbox
+/// off. A true value, or an object with `"enabled": true`, turns it on.
+pub fn parse_sandbox(text: Option<str>) -> SandboxConfig {
+    let .Some(raw) = text else { return SandboxConfig {} }
+    let whole = std.json.Value.parse(raw) ?? return SandboxConfig {}
+    let .Some(found) = whole.get_view("sandbox") else { return SandboxConfig {} }
+    if found.as_bool() is .Some(on) {
+        return SandboxConfig { enabled: on }
+    }
+    if !found.is_object() {
+        return SandboxConfig {}
+    }
+    let enabled = if found.get_view("enabled") is .Some(on) { on.as_bool() ?? false } else { false }
+    let network = if found.get_view("network") is .Some(on) { on.as_bool() ?? false } else { false }
+    let writable: Vec<str> = []
+    if found.get_view("writable") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) && item.as_str() is .Some(path) {
+                let trimmed = path.trim()
+                if !trimmed.is_empty() {
+                    writable.push(trimmed.clone())
+                }
+            }
+        }
+    }
+    SandboxConfig { enabled, network, writable }
+}
+
 /// Parses `config.json` text leniently: bad JSON keeps the defaults.
 pub fn parse_user_config(text: Option<str>) -> UserConfigFile {
     let raw = match text {
@@ -249,6 +342,7 @@ pub fn assemble_config(
     verbose: bool,
 ) -> CliConfig needs { std.sys.Fs, std.sys.Env } {
     let workspace_root = gambit.paths.resolve(cwd, env_value(env, "WORKSPACE_ROOT") ?? ".")
+    // Not from `.env`: a folder must not say where the user's rules, hooks and the sandbox setting are.
     let gambit_dir = match env_value(env, "GAMBIT_DATA_HOME") {
         .Some(dir) => gambit.paths.resolve(cwd, dir),
         .None => gambit.paths.resolve(gambit.paths.home_dir() ?? cwd.clone(), ".gambit"),
@@ -349,12 +443,19 @@ pub fn merge_config(
         show_reasoning: verbose || thinking,
         theme: clean(user.theme),
         compaction_model: clean(user.compactionModel),
+        auto_review: user.autoReview ?? false,
+        auto_review_model: clean(user.autoReviewModel),
         sidebar: user.sidebar ?? true,
         next_steps: user.nextSteps ?? true,
         lsp: user.lsp ?? true,
         doc_bytes: read_count(env_value(env, "PROJECT_DOC_MAX_BYTES")),
         direct_tools: read_count(env_value(env, "GAMBIT_MAX_DIRECT_MCP_TOKENS")),
         doc_names: split_names(env_value(env, "PROJECT_DOC_FALLBACK_FILENAMES") ?? ""),
+        image_protocol: match env_value(env, "GAMBIT_IMAGE_PROTOCOL") {
+            .Some(value) => Option.Some(value),
+            .None => clean(user.imageProtocol),
+        },
         left_out: NOT_FROM_DOTENV.to_vec().filter { key => is_left_out(env, key) },
+        sandbox: parse_sandbox(user_text),
     }
 }

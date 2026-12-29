@@ -1,7 +1,7 @@
 /// Reading images from files and the clipboard, and drawing them with half blocks.
 namespace gambit.pictures
 
-const MAX_BYTES: u64 = 20_000_000
+pub const MAX_BYTES: u64 = gambit.image_ready.MAX_BYTES
 /// Pixels of a preview at most: one across and two down for each cell.
 const PREVIEW_W: u32 = 160
 const PREVIEW_H: u32 = 100
@@ -18,12 +18,15 @@ pub struct Preview {
     pub w: u64,
     pub h: u64,
     pub pixels: Vec<u32>,
+    /// Size of the original before it was made small, when known.
+    pub orig_w: u32 = 0,
+    pub orig_h: u32 = 0,
 }
 
 /// Whether a file is called like an image that can be read.
 pub fn is_image_name(name: str) -> bool {
     let lower = std.text.lower(name.trim())
-    for ending in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] {
+    for ending in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif"] {
         if lower.ends_with(ending) {
             return true
         }
@@ -31,37 +34,12 @@ pub fn is_image_name(name: str) -> bool {
     false
 }
 
-fn mime_of(format: image.Format) -> str {
-    match format {
-        .Png => "image/png",
-        .Jpeg => "image/jpeg",
-        .Gif => "image/gif",
-        .Webp => "image/webp",
-        .Bmp => "image/bmp",
-        .Qoi => "image/qoi",
-        .Ppm => "image/x-portable-pixmap",
-        .Tga => "image/x-tga",
-        .Tiff => "image/tiff",
-    }
-}
-
 /// An image the way providers take it: made smaller when it is larger than they allow.
 pub fn from_bytes(bytes: [u8], name: str) -> gambit.providers.Picture fails { PictureError } {
-    if bytes.is_empty() {
-        fail PictureError { message: "The image is empty." }
+    let ready = gambit.image_ready.from_bytes(bytes) catch {
+        gambit.image_ready.PictureError { message } => fail PictureError { message }
     }
-    if bytes.len() > MAX_BYTES {
-        fail PictureError { message: "Images must be ${MAX_BYTES / 1_000_000} MB or smaller." }
-    }
-    let known = image.probe(bytes, image.Caps {})
-    let .Some(header) = known else { fail PictureError { message: "Unsupported image format. Use PNG, JPEG, GIF, WebP or BMP." } }
-    match image.normalize(bytes, image.Limits.default()) {
-        .Unchanged => gambit.providers.Picture { name: name.clone(), mime: mime_of(header.format), data: std.enc.base64_str(bytes, .Standard) },
-        .Content { bytes: smaller, mime } => gambit.providers.Picture { name: name.clone(), mime: mime.clone(), data: std.enc.base64_str(smaller, .Standard) },
-        .SizeError { w, h, .. } => fail PictureError { message: "The image is too large (${w}×${h})." },
-        .DecodeError => fail PictureError { message: "The image is damaged." },
-        .Unsupported => fail PictureError { message: "Unsupported image format. Use PNG, JPEG, GIF, WebP or BMP." },
-    }
+    gambit.providers.Picture { name: name.clone(), mime: ready.mime, data: ready.data }
 }
 
 /// The last part of a path, whichever slashes it has.
@@ -100,9 +78,9 @@ pub fn dropped_path(text: str) -> Option<str> {
     if gambit.paths.is_absolute(path) { .Some(path) } else { .None }
 }
 
-/// A small version to show. `.None` when it cannot be read.
-pub fn preview(picture: gambit.providers.Picture) -> Option<Preview> {
-    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) ?? return .None
+/// A small version to show, from its base64 data. `.None` when it cannot be read.
+pub fn preview_data(data: str) -> Option<Preview> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return .None
     let whole = image.decode(bytes, image.Caps {}) ?? return .None
     if whole.w == 0 || whole.h == 0 {
         return .None
@@ -121,8 +99,11 @@ pub fn preview(picture: gambit.providers.Picture) -> Option<Preview> {
         }
         pixels.push(color)
     }
-    .Some(Preview { w: w.to_u64(), h: h.to_u64(), pixels })
+    .Some(Preview { w: w.to_u64(), h: h.to_u64(), pixels, orig_w: whole.w, orig_h: whole.h })
 }
+
+/// A small version to show. `.None` when it cannot be read.
+pub fn preview(picture: gambit.providers.Picture) -> Option<Preview> { preview_data(picture.data) }
 
 /// The preview in rows of cells, each with the colours of its upper and its lower half. It keeps its
 /// shape and is never made larger.

@@ -33,9 +33,19 @@ fn header_text(text: str) -> str {
     if is_plain { text.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?=" }
 }
 
-/// Sends a message and answers with the result and the session. The result is empty for a message
-/// that gets none.
-fn post(server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> (str, str) needs {
+/// One answer of a server on the network.
+struct Reply {
+    status: u16,
+    session: str,
+    /// The result of a successful message as JSON; empty when it has none.
+    answer: str,
+    /// `WWW-Authenticate`, joined when there are several.
+    challenge: str,
+}
+
+/// Sends a message with an optional bearer token. The body of a failure is never put into an
+/// error: it may repeat a token.
+fn send(server: Server, message: Posted, token: Option<str>, limit_ms: u64, stopped: || -> bool) -> Reply needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -47,6 +57,10 @@ fn post(server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> 
         fail failed("streamable-http transport requires 'url'.")
     }
     let headers = server.headers()
+    // A token only goes over HTTPS, or over HTTP on loopback.
+    if token is .Some(given) && !given.is_empty() && token_url_allowed(url) {
+        headers.push(("Authorization", "Bearer ${given.clone()}"))
+    }
     headers.push(("Accept", "application/json, text/event-stream"))
     headers.push(("User-Agent", "gambit"))
     if message.era == Era.Modern {
@@ -70,18 +84,137 @@ fn post(server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> 
     let stream = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true }) catch { error => fail failed(error.describe()) }
     let status = stream.status()
     let session = (stream.header("Mcp-Session-Id") ?? message.session).clone()
+    let challenge = ""
+    for one in stream.headers().get_all("WWW-Authenticate") {
+        if !challenge.is_empty() {
+            challenge.push(", ")
+        }
+        challenge.push(one)
+    }
     let is_stream = (stream.header("Content-Type") ?? "").lower().starts_with("text/event-stream")
     let answer = if status >= 200 && status < 300 && is_stream { read_events(mut stream, stopped) } else { read_body(mut stream, stopped) }
     http.HttpStream.close(move stream)
     let said = answer?
-    if status == 202 || (said.is_empty() && status >= 200 && status < 300) {
-        return ("", session)
+    if status >= 200 && status < 300 {
+        if status == 202 || said.is_empty() {
+            return Reply { status, session: session.clone(), answer: "", challenge: challenge.clone() }
+        }
+        if read_message(said) is .Answer { reply, .. } {
+            match reply {
+                .Ok(found) => return Reply { status, session: session.clone(), answer: found.clone(), challenge: challenge.clone() },
+                .Err(error) => fail error,
+            }
+        }
+        fail failed("the server answered ${status}.")
     }
-    if read_message(said) is .Answer { reply, .. } {
-        return (reply.clone()?, session)
+    // JSON-RPC errors in other 4xx answers are shown, except for 401 and 403.
+    if status != 401 && status != 403 && !said.is_empty() {
+        if read_message(said) is .Answer { reply, .. } {
+            match reply {
+                .Ok(found) => return Reply { status, session: session.clone(), answer: found.clone(), challenge: challenge.clone() },
+                .Err(error) => fail error,
+            }
+        }
     }
+    Reply { status, session: session.clone(), answer: "", challenge: challenge.clone() }
+}
+
+fn reply_failure(status: u16) -> McpError {
     let hint = if status == 401 || status == 403 { " It does not accept the key or token." } else { "" }
-    fail failed("the server answered ${status}.${hint}")
+    failed("the server answered ${status}.${hint}")
+}
+
+/// Sends a message with the fixed headers of the server.
+fn post(server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> (str, str) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { McpError } {
+    let reply = send(server, message, .None, limit_ms, stopped)?
+    if (reply.status >= 200 && reply.status < 300) || !reply.answer.is_empty() {
+        return (reply.answer.clone(), reply.session.clone())
+    }
+    fail reply_failure(reply.status)
+}
+
+/// What a message that may use OAuth answered.
+enum PostedAnswer {
+    Done { answer: str, session: str },
+    /// The server needs the user to sign in. The link shows it and waits for `/mcp login`.
+    NeedsSignIn { why: str },
+}
+
+fn token_for_server(hub: Hub, url: str, stopped: || -> bool) -> Result<Option<str>, McpError> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    if !token_url_allowed(url) {
+        return .Ok(.None)
+    }
+    access_token_for(hub.data_dir(), canonical_resource(url), stopped)
+}
+
+/// Sends a message to a server without fixed headers: with its OAuth token when there is one,
+/// renewing once before it runs out and once after a 401. A 403 `insufficient_scope` asks for a
+/// sign-in with wider scopes.
+fn post_authorized(hub: Hub, server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> PostedAnswer needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { McpError } {
+    // Fixed headers of the user or of a PreConnect hook come first: then OAuth is not begun.
+    if !server.headers().is_empty() {
+        return post_with(hub, server, message, .None, limit_ms, stopped)? ?? .NeedsSignIn { why: "sign-in required" }
+    }
+    let url = (server.url ?? "").clone()
+    let token = token_for_server(hub, url, stopped)?
+    if post_with(hub, server, message, token, limit_ms, stopped)? is .Some(answer) {
+        return answer
+    }
+    let fresh = access_token_after_401(hub.data_dir(), canonical_resource(url), token ?? "", stopped)?
+    if fresh.is_some() && post_with(hub, server, message, fresh, limit_ms, stopped)? is .Some(answer) {
+        return answer
+    }
+    .NeedsSignIn { why: "sign-in required" }
+}
+
+/// Sends a message with this token, or with the fixed headers of the server, and never renews.
+/// Nothing when the server does not take the token any more.
+fn post_with(hub: Hub, server: Server, message: Posted, token: Option<str>, limit_ms: u64, stopped: || -> bool) -> Option<PostedAnswer> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { McpError } {
+    let reply = send(server, message, token, limit_ms, stopped)?
+    if (reply.status >= 200 && reply.status < 300) || !reply.answer.is_empty() {
+        return .Some(.Done { answer: reply.answer.clone(), session: reply.session.clone() })
+    }
+    if !server.headers().is_empty() {
+        fail reply_failure(reply.status)
+    }
+    if reply.status == 401 {
+        return if token.is_some() { .None } else { .Some(.NeedsSignIn { why: "sign-in required" }) }
+    }
+    let challenge = parse_challenge(reply.challenge)
+    if reply.status == 403 && challenge.error == "insufficient_scope" {
+        note_needed_scope(hub.data_dir(), canonical_resource(server.url ?? ""), challenge.scope)?
+        return .Some(.NeedsSignIn { why: "more access is needed" })
+    }
+    fail reply_failure(reply.status)
 }
 
 fn read_body(mut stream: http.HttpStream, stopped: || -> bool) -> Result<str, McpError> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -121,22 +254,41 @@ fn read_events(mut stream: http.HttpStream, stopped: || -> bool) -> Result<str, 
 
 /// Finds out how to speak to a server on the network, and what tools it has.
 fn begin_remote(hub: Hub, number: u64, server: Server) needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
+    std.sys.Fs,
     Gate,
 } fails { McpError } {
-    let stopped = false
     let ask = Posted { line: request_line(new_ticket(hub), "server/discover", dress(empty_object(), .Modern)), method: "server/discover", era: .Modern }
-    let (era, session): (Era, str) = match try post(server, ask, START_MS, { => stopped }) {
-        .Ok((answer, _)) if answer.contains(MODERN) => (.Modern, ""),
+    let (era, session): (Era, str) = match try post_authorized(hub, server, ask, START_MS, { => hub.is_stopped(number) }) {
+        .Ok(.Done { answer, .. }) if answer.contains(MODERN) => (.Modern, ""),
+        .Ok(.NeedsSignIn { why }) => {
+            hub.set_state(number, .NeedsSignIn { why: why.clone() })
+            return
+        }
         _ => {
             let first = Posted { line: request_line(new_ticket(hub), "initialize", hello().encode()), method: "initialize", era: .Legacy }
-            let (_, session) = post(server, first, START_MS, { => stopped })?
+            let session = match try post_authorized(hub, server, first, START_MS, { => hub.is_stopped(number) }) {
+                .Ok(.Done { session, .. }) => session.clone(),
+                .Ok(.NeedsSignIn { why }) => {
+                    hub.set_state(number, .NeedsSignIn { why: why.clone() })
+                    return
+                }
+                .Err(error) => fail error,
+            }
             let done = Posted { line: notice_line("notifications/initialized", .None), method: "notifications/initialized", era: .Legacy, session: session.clone() }
-            let _ = post(server, done, LIST_MS, { => stopped })?
+            match try post_authorized(hub, server, done, LIST_MS, { => hub.is_stopped(number) }) {
+                .Ok(.Done { .. }) => (),
+                .Ok(.NeedsSignIn { why }) => {
+                    hub.set_state(number, .NeedsSignIn { why: why.clone() })
+                    return
+                }
+                .Err(error) => fail error,
+            }
             (.Legacy, session)
         }
     }
@@ -144,7 +296,15 @@ fn begin_remote(hub: Hub, number: u64, server: Server) needs {
     let params = empty_object()
     for _ in 0..MAX_PAGES {
         let ask = Posted { line: request_line(new_ticket(hub), "tools/list", dress(params, era)), method: "tools/list", era, session: session.clone() }
-        let (more, next) = read_tools(server.name, post(server, ask, LIST_MS, { => stopped })?.0)
+        let answer = match try post_authorized(hub, server, ask, LIST_MS, { => hub.is_stopped(number) }) {
+            .Ok(.Done { answer, .. }) => answer.clone(),
+            .Ok(.NeedsSignIn { why }) => {
+                hub.set_state(number, .NeedsSignIn { why: why.clone() })
+                return
+            }
+            .Err(error) => fail error,
+        }
+        let (more, next) = read_tools(server.name, answer)
         tools.append_move(more)
         let .Some(cursor) = next else { break }
         params = with_entries(empty_object(), [("cursor", .Some(text_value(cursor)))])
@@ -160,6 +320,7 @@ fn begin_remote(hub: Hub, number: u64, server: Server) needs {
 }
 
 fn keep_link(hub: Hub, number: u64, variables: Vec<(str, str)>) needs {
+    std.tasks.Tasks,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,

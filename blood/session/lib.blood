@@ -18,6 +18,8 @@ pub struct Session {
     pub project: str,
     /// What it is to reach, or nothing.
     pub goal: str = "",
+    /// The title the user gave, or nothing.
+    pub title: str = "",
     /// Its folder, when it is not one of the conversations.
     place: str = "",
 }
@@ -32,6 +34,8 @@ pub struct Summary {
     pub messages: u64,
     /// The conversation it was forked from, or empty.
     pub parent: str = "",
+    /// Where it was imported from, such as `claude-code`; empty when it was not.
+    pub imported: str = "",
 }
 
 @derive(std.Json)
@@ -43,6 +47,10 @@ struct Meta {
     createdAt: str = "",
     @std.Json(omit_empty)
     project: Option<str> = .None,
+    @std.Json(omit_empty)
+    importedFrom: Option<str> = .None,
+    @std.Json(omit_empty)
+    claudeSession: Option<str> = .None,
 }
 
 fn conversations_dir(data_dir: str) -> str { gambit.paths.join(data_dir, "conversations") }
@@ -73,6 +81,17 @@ fn save_meta(session: Session) needs { std.sys.Fs, std.sys.Clock } fails { std.s
     }
     let meta = Meta { createdAt: std.time.format_rfc3339(std.sys.Clock.wall()), project: .Some(session.project.clone()) }
     std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(meta)}\n"))?
+}
+
+/// Whether the file ends in the middle of a line, as after Gambit was killed while it wrote.
+fn is_broken_off(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0 }
+    if size == 0 {
+        return false
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] != '\n'
 }
 
 fn append(session: Session, record: Record) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
@@ -112,10 +131,7 @@ pub fn Session.add_prompt(session: Session, text: str, context: str, pictures: V
     std.sys.Clock,
     std.sys.Random,
 } fails { SessionError } {
-    let attachments: Vec<Attachment> = []
-    for i in 0..pictures.len() {
-        attachments.push(Attachment { id: "${i + 1}", name: pictures[i].name.clone(), mediaType: pictures[i].mime.clone(), data: pictures[i].data.clone(), size: pictures[i].data.len() / 4 * 3 })
-    }
+    let attachments = attachments_of(pictures)
     let metadata: Option<Metadata> = if context.is_empty() && attachments.is_empty() { .None } else { .Some(Metadata { turnContext: if context.is_empty() { .None } else { .Some(context.clone()) }, attachments }) }
     let record = new_record("user", text, metadata) catch {
         errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
@@ -196,6 +212,16 @@ pub fn Session.records(session: Session) -> Vec<Record> needs { std.sys.Fs } fai
     }
 }
 
+/// Ends a line that was only half written, or what is said next would be lost with it. Once, when a
+/// conversation is opened: looking before every record takes longer than writing it.
+fn end_last_line(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_broken_off(path)? {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("\n"))?
+    }
+}
+
 /// Opens a saved conversation by its id, with everything said in it.
 pub fn open(data_dir: str, root: str, id: str) -> (Session, Vec<Record>) needs { std.sys.Fs } fails { SessionError } {
     let session = Session { id: std.text.lower(id.trim()), data_dir: data_dir.clone(), project: gambit.paths.project_root(root) }
@@ -204,6 +230,8 @@ pub fn open(data_dir: str, root: str, id: str) -> (Session, Vec<Record>) needs {
         fail SessionError { message: "Conversation \"${id}\" was not found." }
     }
     session.goal = goal_in(records)
+    session.title = title_in(records) ?? ""
+    end_last_line(session.transcript_path()) ?? ()
     (session, records)
 }
 
@@ -218,13 +246,8 @@ fn one_line(text: str) -> str {
     std.text.join(words, " ")
 }
 
-fn snippet(text: str, max: u64) -> str {
-    let line = one_line(text)
-    if line.len() <= max { line } else { "${line[0..line.floor_char_boundary(max - 1)].trim_end()}…" }
-}
-
 fn summarize(id: str, records: Vec<Record>) -> Option<Summary> {
-    let title: str = ""
+    let title: str = title_of(records)
     let updated: str = ""
     let count: u64 = 0
     for record in records {
@@ -233,9 +256,6 @@ fn summarize(id: str, records: Vec<Record>) -> Option<Summary> {
         }
         count += 1
         updated = record.timestamp.clone()
-        if title.is_empty() && record.role == "user" {
-            title = snippet(record.content, 80)
-        }
     }
     if count == 0 {
         return .None
@@ -267,7 +287,7 @@ pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { 
         }
         let records = read_records(gambit.paths.join(place, "transcript.jsonl")) ?? []
         if summarize(entry.name, records) is .Some(summary) {
-            out.push(Summary { parent: (meta.forkedFrom ?? "").clone(), ..summary })
+            out.push(Summary { parent: (meta.forkedFrom ?? "").clone(), imported: (meta.importedFrom ?? "").clone(), ..summary })
         }
     }
     // RFC 3339 times in UTC sort as text.

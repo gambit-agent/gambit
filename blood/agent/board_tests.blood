@@ -43,6 +43,21 @@ priv fn with_board(body: |Board| -> ()) -> bool {
     true
 }
 
+test "news to the user leaves the pictures of a result behind" {
+    let ran = with_board({ board =>
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{}" } }
+        tell_news(board, "a", Event.ToolEnd { call, preamble: .None, output: "Viewed an image", status: .Completed, pictures: [gambit.providers.Picture { name: "a.png", mime: "image/png", data: "QUFB" }] })
+        let item = match board.news.try_recv() {
+            .Ok(item) => item,
+            .Err(_) => { assert false; return }
+        }
+        let event = item.event
+        let .ToolEnd { output, pictures, .. } = event else { assert false; return }
+        assert output == "Viewed an image" && pictures.is_empty()
+    })
+    assert ran
+}
+
 test "what ends in the background is reported to whoever started it" {
     let ran = with_board({ board =>
         board.add(task("a", "", true), work("", 0))
@@ -157,18 +172,23 @@ test "long results are shortened where they matter least" {
     assert report_of(task("a", "", true), "ok", [running]).ends_with("Still working: \"job b\" (task b)")
 }
 
+/// A call of the agent `id`.
+priv fn an_ask(id: str, is_question: bool) -> Ask {
+    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
+    Ask { origin: Origin { who: "job ${id}", agent: id.clone(), root: "/w", session: "s" }, call, limits: [], advice: gambit.permissions.Advice {}, is_question }
+}
+
 test "an agent's call waits for its answer" {
     let ran = with_board({ board =>
         board.add(task("a", "", true), work("", 0))
         let _ = board.begin(1, 1)
-        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
-        let ask = Ask { ticket: 0, who: "job a", call, limits: [], advice: gambit.permissions.Advice {}, is_question: false }
+        let ask = an_ask("a", false)
         // Tickets count on from the work on the board.
         board.answer(4, Response.Judged { verdict: .Deny("not for you") })
         board.answer(3, Response.Judged { verdict: .Allow })
         assert board.ask(1, ask.clone()) == .Some(Response.Judged { verdict: .Allow })
         let seen = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
-        assert seen.ticket == 3 && seen.who == "job a"
+        assert seen.ticket == 3 && seen.number == 1 && seen.origin.who == "job a" && !board.is_awaited(seen)
         board.stop("a")
         assert board.ask(1, ask).is_none()
     })
@@ -205,5 +225,131 @@ test "an agent that is stopped and written to before it begins runs once" {
         board.finish(1, .Cancelled, "", "", 1)
         assert begins(board, 1) == 0
         assert board.reopen("a", "go on", false) && called(board) == 1 && begins(board, 1) == 1 && begins(board, 1) == 0
+    })
+}
+
+test "an answer is wanted while its own agent waits for it" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            for id in ["a", "b"] {
+                board.add(task(id, "", true), work("", 0))
+            }
+            for number in [1u64, 2] {
+                let _ = board.begin(number, 1)
+            }
+            scope {
+                let first = fork { board.ask(1, an_ask("a", false)) }
+                let second = fork { board.ask(2, an_ask("b", false)) }
+                let asks: Vec<Ask> = [board.asks.recv() ?? an_ask("", false), board.asks.recv() ?? an_ask("", false)]
+                asks.sort_by { a, b => a.number.cmp(b.number) }
+                assert board.is_awaited(asks[0]) && board.is_awaited(asks[1])
+                // Stopping one is no matter of the other.
+                board.stop("a")
+                assert !board.is_awaited(asks[0]) && board.is_awaited(asks[1])
+                assert std.tasks.Task.join_ok(move first).is_none()
+                // It is at work again, but nobody waits for what it asked before.
+                board.finish(1, .Cancelled, "", "", 2)
+                assert board.reopen("a", "go on", true) && !board.is_awaited(asks[0])
+                board.answer(asks[1].ticket, .Judged { verdict: .Allow })
+                assert std.tasks.Task.join_ok(move second) == .Some(Response.Judged { verdict: .Allow }) && !board.is_awaited(asks[1])
+            }
+        })
+    }
+}
+
+test "something is told only while its conversation is open" {
+    assert with_board({ board =>
+        let told = std.sync.Atomic.new(0u64)
+        assert board.is_open("s") && board.while_open("s", { => told.store(1, .Relaxed) }) && told.load(.Relaxed) == 1
+        board.open("other")
+        assert !board.is_open("s") && !board.while_open("s", { => told.store(2, .Relaxed) }) && told.load(.Relaxed) == 1
+    })
+}
+
+test "calls that need no review go on, however many wait for one" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let is_reviewed = std.sync.Atomic.new(false)
+            scope {
+                let agents = fork {
+                    // More reviews than there are places, before anything else.
+                    for ticket in 1..=30u64 {
+                        let _ = board.asks.try_send(Ask { ticket, ..an_ask("a", ticket <= 20) })
+                    }
+                    let end = std.perf.now_ns() + 5_000_000_000
+                    while board.state.with({ mut state => state.answers.len() }) < 10 && std.perf.now_ns() < end {
+                        board.pause()
+                    }
+                    let quick = board.state.with { mut state => state.answers.len() == 10 && !state.answers.any({ one => one.0 <= 20 }) }
+                    is_reviewed.store(true, .Release)
+                    std.sync.Channel.close(board.asks)
+                    quick
+                }
+                // A question stands for a call that needs a review here.
+                board.answer_asks(2, 3, { move ask, may_wait =>
+                    if ask.is_question && !may_wait {
+                        Step.Review(ask)
+                    } else {
+                        while ask.is_question && !is_reviewed.load(.Acquire) {
+                            board.pause()
+                        }
+                        Step.Done(.Judged { verdict: .Allow })
+                    }
+                }, { _ => .Judged { verdict: .Allow } })
+                assert std.tasks.Task.join_ok(move agents)
+            }
+            // Nobody is forgotten when the end comes meanwhile.
+            assert board.state.with { mut state => state.answers.len() == 30 }
+        })
+    }
+}
+
+test "calls that need no user go on, however many wait for one" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let asked = std.sync.Atomic.new(0u64)
+            let most = std.sync.Atomic.new(0u64)
+            let answered = std.sync.Channel.new<u64>(0)
+            scope {
+                let agents = fork {
+                    // More questions than there are workers.
+                    for ticket in 1..=20u64 {
+                        let _ = board.asks.try_send(Ask { ticket, ..an_ask("a", ticket < 10) })
+                    }
+                    let end = std.perf.now_ns() + 5_000_000_000
+                    while board.state.with({ mut state => state.answers.len() }) < 11 && std.perf.now_ns() < end {
+                        board.pause()
+                    }
+                    let before = board.state.with { mut state => state.answers.len() == 11 && !state.answers.any({ one => one.0 < 10 }) }
+                    for _ in 0..9u64 {
+                        let _ = answered.try_send(1)
+                    }
+                    std.sync.Channel.close(board.asks)
+                    before
+                }
+                board.answer_asks(2, 2, { move ask, _ => if ask.is_question { Step.User(Pending { ask }) } else { Step.Done(.Judged { verdict: .Allow }) } }, { _ =>
+                    let now = asked.fetch_add(1, .SeqCst) + 1
+                    most.store(std.num.max(now, most.load(.SeqCst)), .SeqCst)
+                    let _: Result<u64, std.sync.ChannelClosed> = try answered.recv()
+                    let _ = asked.fetch_sub(1, .SeqCst)
+                    .Consulted { result: gambit.tools.ToolResult { text: "ok", ok: true } }
+                })
+                assert std.tasks.Task.join_ok(move agents)
+            }
+            assert board.state.with({ mut state => state.answers.len() }) == 20 && most.load(.SeqCst) == 1
+            std.sync.Channel.release(move answered)
+        })
+    }
+}
+
+test "places for reviews are taken together or not at all, and given up when it is too late" {
+    assert with_board({ board =>
+        assert board.take_reviews(1, { => false }) && board.take_reviews(REVIEWS_AT_ONCE - 1, { => false })
+        assert !board.take_reviews(1, { => board.state.with({ mut state => state.reviews }) == REVIEWS_AT_ONCE })
+        board.give_reviews(REVIEWS_AT_ONCE - 1)
+        let looks = std.sync.Atomic.new(0u64)
+        assert !board.take_reviews(REVIEWS_AT_ONCE, { => looks.fetch_add(1, .Relaxed) > 0 }) && board.take_reviews(1, { => false })
+        board.give_reviews(2)
+        assert board.take_reviews(REVIEWS_AT_ONCE, { => false }) && !board.take_reviews(1, { => true })
     })
 }

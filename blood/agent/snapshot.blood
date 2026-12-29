@@ -1,0 +1,121 @@
+/// A requested snapshot of the main conversation at a complete point, copied only when a side
+/// conversation asks and taken once. A session that never asks keeps no copy.
+namespace gambit.agent
+
+/// Frees messages outside the lock, in one expression.
+fn free_messages(move messages: Vec<gambit.providers.Message>) -> u64 {
+    messages.len()
+}
+
+/// Says that a side conversation wants a new snapshot of the main conversation `session`. Answers
+/// with the number of the request.
+fn Board.want_snapshot(board: Board, session: str) -> u64 {
+    let (old, gen) = board.state.with { mut state =>
+        let old = std.mem.replace(mut state.snapshot, [])
+        state.snapshot_gen += 1
+        state.snapshot_of = session.clone()
+        state.snapshot_wanted = true
+        state.snapshot_ready = false
+        state.snapshot_claiming = false
+        (old, state.snapshot_gen)
+    }
+    let _ = free_messages(old)
+    board.changed.ring_all()
+    gen
+}
+
+/// Takes a snapshot of the conversation `session`, or gives up after `timeout_ns`. `asked` is called
+/// once it can be offered, to wake whoever has it. After a timeout an offer is thrown away.
+pub fn Board.take_snapshot(board: Board, session: str, timeout_ns: u64, asked: || -> ()) -> Option<Vec<gambit.providers.Message>> {
+    let gen = board.want_snapshot(session)
+    asked()
+    let end = std.perf.now_ns() + timeout_ns
+    loop {
+        let seen = board.changed.count()
+        let taken: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
+            if state.snapshot_ready && state.snapshot_gen == gen {
+                state.snapshot_ready = false
+                .Some(std.mem.replace(mut state.snapshot, []))
+            } else {
+                .None
+            }
+        }
+        match taken {
+            .Some(messages) => return .Some(messages),
+            .None => (),
+        }
+        let now = std.perf.now_ns()
+        if now >= end || board.is_closing() {
+            board.cancel_snapshot(gen)
+            return .None
+        }
+        board.changed.wait_since(seen, std.num.min(LOOK_AGAIN_NS, end - now))
+    }
+}
+
+fn Board.cancel_snapshot(board: Board, gen: u64) {
+    let old: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
+        if state.snapshot_gen != gen {
+            .None
+        } else {
+            state.snapshot_gen += 1
+            state.snapshot_wanted = false
+            state.snapshot_ready = false
+            state.snapshot_claiming = false
+            .Some(std.mem.replace(mut state.snapshot, []))
+        }
+    }
+    match old {
+        .Some(messages) => {
+            let _ = free_messages(messages)
+            board.changed.ring()
+        }
+        .None => (),
+    }
+}
+
+/// Copies the messages of the conversation `session` for a side conversation that asked for them.
+/// Nothing is copied when nobody asked. The copy is made outside the board lock.
+pub fn Board.offer_snapshot(board: Board, session: str, messages: Vec<gambit.providers.Message>) {
+    board.offer_snapshot_prefix(session, messages, messages.len())
+}
+
+/// The same for the first `upto` messages, such as the last request while tool calls run.
+fn Board.offer_snapshot_prefix(board: Board, session: str, messages: Vec<gambit.providers.Message>, upto: u64) {
+    let claimed: Option<u64> = board.state.with { mut state =>
+        if state.snapshot_wanted && !state.snapshot_claiming && state.snapshot_of == session {
+            state.snapshot_claiming = true
+            state.snapshot_claim_gen = state.snapshot_gen
+            .Some(state.snapshot_gen)
+        } else {
+            .None
+        }
+    }
+    let .Some(gen) = claimed else { return }
+    let count = std.num.min(upto, messages.len())
+    let copy: Option<Vec<gambit.providers.Message>> = .Some(messages.slice(0, count))
+    let old: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
+        if state.snapshot_gen == gen && state.snapshot_wanted && state.snapshot_claim_gen == gen {
+            match std.mem.take(mut copy) {
+                .Some(fresh) => {
+                    let old = std.mem.replace(mut state.snapshot, fresh)
+                    state.snapshot_wanted = false
+                    state.snapshot_claiming = false
+                    state.snapshot_ready = true
+                    .Some(old)
+                }
+                .None => .None,
+            }
+        } else {
+            state.snapshot_claiming = false
+            .None
+        }
+    }
+    board.changed.ring()
+    match old {
+        .Some(previous) => {
+            let _ = free_messages(previous)
+        }
+        .None => (),
+    }
+}

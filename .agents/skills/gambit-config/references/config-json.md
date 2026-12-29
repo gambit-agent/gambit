@@ -13,6 +13,10 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `lsp` | `true` | Use the language servers that are installed |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
+| `autoReviewModel` | none | Model for that, instead of the one in use |
+| `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}` |
+| `imageProtocol` | `"blocks"` | How images are drawn: `blocks`, `auto`, `kitty` or `sixel` |
 | `providers` | `{}` | Keys and logins, see below |
 
 `maxDepth` and `animations` of earlier versions have no effect in this one.
@@ -38,6 +42,8 @@ A key or address in `providers` comes before the environment. The entries are re
 | `chatgpt` | `chatgpt:<model>` | |
 | `zai` | `zai:<model>` | `ZAI_API_KEY` |
 | `lmstudio` | `lmstudio:<model>` | `LMSTUDIO_BASE_URL` |
+| `ollama` | `ollama:<model>` | `OLLAMA_HOST` |
+| `bedrock` | `bedrock:<model or profile id>` | `AWS_BEARER_TOKEN_BEDROCK`; `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; or `AWS_PROFILE` |
 
 `codex/<model>` uses the login of the `codex` program: `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_ACCESS_TOKEN`, or the file in `CODEX_AUTH_FILE` (`~/.codex/auth.json`).
 
@@ -51,7 +57,7 @@ A key or address in `providers` comes before the environment. The entries are re
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` and `PROJECT_DOC_FALLBACK_FILENAMES` do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works or which files are read.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
 
 | Variable | Meaning |
 |---|---|
@@ -60,6 +66,8 @@ Read when Gambit starts, also from a `.env` file in the folder where it starts. 
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
+| `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window asked of Ollama (at most 32,768 unless set) |
+| `GAMBIT_IMAGE_PROTOCOL` | Same as `imageProtocol`, and comes before it |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | Keys of providers | See the table above |

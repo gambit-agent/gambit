@@ -22,7 +22,7 @@ fn write_down(board: Board, id: str, home: str, event: Event) needs { Archive } 
 }
 
 /// Stands between an agent and the user.
-layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: view Option<gambit.permissions.Judge>, home: view Home): Frontend needs { std.sys.Fs, Archive } {
+layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: view Option<gambit.permissions.Judge>, home: view Home, move origin: Origin): Frontend needs { std.sys.Fs, Archive } {
     fn show(event: Event) {
         match event {
             .ToolStart { call, preamble } => board.note_progress(number, (preamble ?? "Using ${call.function.name}").clone()),
@@ -41,18 +41,28 @@ layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: vie
         write_down(board, task.id, home.folder, event)
     }
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
-        let ask = Ask { ticket: 0, who: task.title.clone(), call: call.clone(), limits: limits.clone(), advice: advice.clone(), is_question: false }
+        let ask = Ask { origin: origin.clone(), call: call.clone(), limits: limits.clone(), advice: advice.clone(), is_question: false }
         if board.ask(number, ask) is .Some(response) && response is .Judged(verdict) { verdict.clone() } else { .Deny(CANCELLED_RESULT.clone()) }
     }
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult {
-        let ask = Ask { ticket: 0, who: task.title.clone(), call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: true }
+        let ask = Ask { origin: origin.clone(), call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: true }
         if board.ask(number, ask) is .Some(response) && response is .Consulted(result) { result.clone() } else { gambit.tools.ToolResult { text: CANCELLED_RESULT.clone(), ok: false } }
     }
-    fn read_guard() -> gambit.permissions.ReadGuard { if judge is .Some(known) { known.read_guard() } else { gambit.permissions.ReadGuard.open() } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { if judge is .Some(known) { known.read_guard(tool) } else { gambit.permissions.ReadGuard.open() } }
     fn stopped() -> bool { board.is_stopped(number) }
 }
 
-fn tell_news(board: Board, id: str, event: Event) { let _ = board.news.try_send(News { id: id.clone(), event: event.clone() }) }
+/// Whose the calls of a task are.
+fn origin_of(task: Task, cfg: AgentConfig) -> Origin { Origin { who: task.title.clone(), agent: task.id.clone(), root: cfg.workspace.root.clone(), session: cfg.session.clone() } }
+
+fn tell_news(board: Board, id: str, event: Event) {
+    // Whoever shows agents does not show their pictures, so they are not copied to it.
+    let shown = match event {
+        .ToolEnd { call, preamble, output, status, .. } => Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: output.clone(), status, pictures: [] },
+        _ => event.clone(),
+    }
+    let _ = board.news.try_send(News { id: id.clone(), event: shown })
+}
 
 /// The system prompt of an agent.
 fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
@@ -105,7 +115,7 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         let name = if lost { "${std.text.show(number)}-${std.text.show(std.perf.now_ns() % 100_000)}" } else { task.id.clone() }
         let made = board.trees.with { mut count =>
             count += 1
-            try gambit.roles.create_worktree(work.config.workspace.root, work.config.data_dir, name)
+            try gambit.roles.create_worktree(work.config.workspace.root, work.config.data_dir, name, work.config.git)
         }
         match made {
             .Ok(tree) => {
@@ -122,13 +132,16 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
     let cfg = AgentConfig { system_prompt: agent_prompt(work), ..work.config.clone() }
     if work.tree is .Some(tree) {
         cfg.workspace.root = tree.root.clone()
+        if cfg.judge is .Some(known) && known.called_from(tree.root) is .Some(judge) {
+            cfg.judge = .Some(judge)
+        }
         // Its changes are not in the user's folder.
         cfg.workspace.changes = .None
     } else {
         cfg.begin_changes()
     }
     let reach = reach_of(cfg, board)
-    let outcome = provide { Model.Live(cfg.keys, board), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home) } {
+    let outcome = provide { Model.Live(cfg.keys, board), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home, origin_of(task, cfg)) } {
         let refused: Option<str> = .None
         if work.history.is_empty() {
             let started = run_hooks(cfg, gambit.hooks.Occasion {
@@ -150,7 +163,7 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         // However it ended: one that failed may still have useful changes.
         let finished = board.trees.with { mut count =>
             count += 1
-            try gambit.roles.finish_worktree(tree)
+            try gambit.roles.finish_worktree(tree, work.config.git)
         }
         match finished {
             .Ok(note) => if note is .Some(text) {
@@ -210,6 +223,9 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     run_work(board, number)
     board.state.with { mut state => state.ended.push(id) }
@@ -226,6 +242,9 @@ fn run_work(board: Board, number: u64) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     if board.send_request(number) {
         return
@@ -234,7 +253,7 @@ fn run_work(board: Board, number: u64) needs {
         return run_errand(board, errand)
     }
     board.note_created(number, std.sys.Clock.wall().ns)
-    if board.work_of(number) is .Some((_, .Loop { .. })) {
+    if board.work_is_loop(number) {
         return step_loop(board, number)
     }
     // Saved before and after, so that work that is cut off is found as such.
@@ -316,7 +335,20 @@ fn carry_out(board: Board, number: u64) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
+    if board.is_side(number) {
+        match board.take_side(number) {
+            .Some(found) => {
+                let (task, side) = found
+                run_side(board, number, task, move side)
+            }
+            .None => board.finish(number, .Cancelled, "", "", std.sys.Clock.now()),
+        }
+        return
+    }
     let .Some((task, work)) = board.work_of(number) else { return }
     match work {
         .Agent(assigned) => run_locked(board, number, task, assigned),
@@ -326,7 +358,19 @@ fn carry_out(board: Board, number: u64) needs {
             if is_counted {
                 board.take_core({ => board.is_stopped(number) })
             }
-            match try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) }) {
+            let outcome = if command.tty {
+                try gambit.tools.run_tty_command(
+                    workspace,
+                    command,
+                    { => board.is_stopped(number) },
+                    { text => board.set_output(number, text) },
+                    { => board.take_stdin_request(number) },
+                    { id, reply => board.answer_stdin(number, id, reply) },
+                )
+            } else {
+                try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) })
+            }
+            match outcome {
                 .Ok((text, code)) => {
                     let error = if code == 0 { "" } else { "it exited with code ${code}" }
                     board.finish(number, if code == 0 { .Completed } else { .Failed }, text, error, std.sys.Clock.now())
@@ -340,6 +384,7 @@ fn carry_out(board: Board, number: u64) needs {
         .Loop { .. } => (),
         .Review(review) => carry_review(board, number, task, review),
         .Workflow(flow) => carry_flow(board, number, task, flow),
+        .Side(_) => (),
     }
 }
 
@@ -398,6 +443,9 @@ pub fn dispatch(
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     scope {
         // An agent takes a thread for itself, one for its request and one for a command. Were they all

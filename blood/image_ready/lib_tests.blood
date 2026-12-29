@@ -1,0 +1,45 @@
+namespace gambit.image_ready
+
+/// A BMP of 24 bits, `side` pixels wide and high.
+priv fn bitmap(side: u32) -> Vec<u8> {
+    let row = (side.to_u64() * 3 + 3) / 4 * 4
+    let size = 54 + row * side.to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str("BM")
+    for value in [size.to_u32(), 0u32, 54u32, 40u32, side, side] {
+        out.push_u32_le(value)
+    }
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    for value in [0u32, (size - 54).to_u32(), 0u32, 0u32, 0u32, 0u32] {
+        out.push_u32_le(value)
+    }
+    for i in 0..size - 54 {
+        out.push_byte((i % 251).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "what providers do not take becomes PNG or JPEG" {
+    for side in [16u32, 700u32] {
+        let bytes = bitmap(side)
+        let ready = from_bytes(bytes)?
+        assert ready.mime == "image/png" || ready.mime == "image/jpeg"
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(ready.data), .Standard)?
+        let .Some(header) = image.probe(raw, image.Caps {}) else { assert false; return }
+        assert header.w == side && header.h == side && (header.format is .Png | .Jpeg)
+    }
+    // The others stay as they are.
+    let small = image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] }
+    let png = image.png_encode(small)?
+    assert from_bytes(png)? == Ready { mime: "image/png", data: std.enc.base64_str(png, .Standard) }
+    let gif = image.gif_encode(small)?
+    assert from_bytes(gif)?.mime == "image/gif"
+}
+
+test "AVIF is said to need converting" {
+    let avif = std.bytes.of_str("\u{0}\u{0}\u{0}\u{20}ftypavif\u{0}\u{0}\u{0}\u{0}mif1")
+    let why = ""
+    try { let _ = from_bytes(avif)? } catch { PictureError { message } => why = message.clone() }
+    assert why.starts_with("AVIF") && why.contains("Convert")
+}

@@ -60,7 +60,7 @@ fn inset(rows: Vec<Row>, cols: u64) -> Vec<Row> {
         if row.ground.is_some() && used < cols {
             pieces.push(Piece { text: blanks(cols - used), ground: row.ground })
         }
-        out.push(Row { pieces })
+        out.push(Row { pieces, image: row.image })
     }
     out
 }
@@ -112,12 +112,12 @@ fn markdown_rows(text: str, cols: u64) -> Vec<Row> {
 }
 
 /// One block as rows of `cols` columns.
-fn block_rows(block: Block, cols: u64, open: bool, frame: u64) -> Vec<Row> {
+fn block_rows(block: Block, cols: u64, open: bool, frame: u64, style: ImageStyle) -> Vec<Row> {
     let room = if cols > INSET * 2 + 10 { cols - INSET * 2 } else { 10 }
     match block.kind {
         .User => {
             let rows = user_rows(block.text, block.files, block.time, room, open)
-            rows.append_move(inset(image_rows(block.images, room), room))
+            rows.append_move(inset(image_rows(block.images, room, style), room))
             rows
         }
         .Assistant => {
@@ -179,6 +179,7 @@ struct LaidKey {
     size: u64 = 0,
     flags: u64 = 0,
     frame: u64 = 0,
+    img: u64 = 0,
 }
 
 /// Rows of a block, kept until something about it changes.
@@ -345,6 +346,8 @@ pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
         s.laid.push(Laid {})
     }
     let total: u64 = 0
+    let style = image_style(s)
+    let img_key = image_key(style)
     // Rows that are laid out, and the first block that may have some.
     let kept: u64 = 0
     let oldest: u64 = 0
@@ -362,7 +365,7 @@ pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
                 }
                 let shown = is_shown(block, open)
                 let flags: u64 = (if shown { 1 } else { 0 }) + (if block.streaming { 2 } else { 0 }) + (if moving { 4 } else { 0 }) + (if block.flipped { 8 } else { 0 })
-                let key = LaidKey { cols, size, flags, frame: if moving { frame } else { 0 } }
+                let key = LaidKey { cols, size, flags, frame: if moving { frame } else { 0 }, img: if block.images.is_empty() { 0 } else { img_key } }
                 if s.laid[i].key != key {
                     if block.streaming && block.kind == BlockKind.Assistant {
                         let old = s.laid[i].key
@@ -373,7 +376,7 @@ pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
                         s.laid[i].key = key
                         s.laid[i].count = s.laid[i].rows.len()
                     } else {
-                        let rows = block_rows(block, cols, shown, frame)
+                        let rows = block_rows(block, cols, shown, frame, style)
                         s.laid[i] = Laid { key, count: rows.len(), rows }
                     }
                 }
@@ -425,7 +428,7 @@ pub fn rows_between(s: AppState, from: u64, to: u64) -> Vec<Placed> {
                 let start = if from > at { std.num.min(from - at, count) } else { 0 }
                 let end = std.num.min(count, if to > at { to - at } else { 0 })
                 if start < end {
-                    let again: Vec<Row> = if s.laid[i].rows.is_empty() { block_rows(s.blocks[i], s.laid[i].key.cols, is_shown(s.blocks[i], open), s.laid[i].key.frame) } else { [] }
+                    let again: Vec<Row> = if s.laid[i].rows.is_empty() { block_rows(s.blocks[i], s.laid[i].key.cols, is_shown(s.blocks[i], open), s.laid[i].key.frame, image_style(s)) } else { [] }
                     for k in start..end {
                         let row = if again.is_empty() { s.laid[i].rows[k].clone() } else { again[k].clone() }
                         out.push(Placed { line: at + k, row, target: .Block(i) })

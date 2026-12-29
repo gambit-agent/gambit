@@ -11,6 +11,10 @@ pub enum Provider {
     ZAI,
     /// ChatGPT with the login of OpenAI's own `codex` program.
     Codex,
+    /// A server of the user's own: Ollama.
+    Ollama,
+    /// Amazon Bedrock, with AWS Signature V4.
+    Bedrock,
 }
 
 /// How someone connects to a provider.
@@ -73,14 +77,37 @@ pub fn definitions() -> Vec<Definition> {
             key_variable: "ZAI_API_KEY", page: "https://z.ai/manage-apikey/apikey-list", description: "Connect with a Z.AI Coding Plan API key.",
             usual_models: ["glm-4.6", "glm-4.5", "glm-4.5-air"],
         },
+        Definition {
+            provider: .Ollama, id: "ollama", name: "Ollama", entrance: .Address, base_url: "http://localhost:11434",
+            address_variable: "OLLAMA_HOST", page: "https://ollama.com/download",
+            description: "Connect to a local Ollama server (no API key required).",
+        },
+        Definition {
+            provider: .Bedrock, id: "bedrock", name: "Amazon Bedrock", entrance: .Key, base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+            key_variable: "AWS_BEARER_TOKEN_BEDROCK", address_variable: "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            page: "https://console.aws.amazon.com/bedrock/home#/api-keys",
+            description: "Connect with a Bedrock API key or AWS credentials.",
+            usual_models: [
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "anthropic.claude-opus-4-5-20251101-v1:0",
+                "amazon.nova-pro-v1:0",
+            ],
+        },
     ]
 }
 
 const CHATGPT_URL: str = "https://chatgpt.com/backend-api/codex"
 
 /// Variables of the environment that say something about providers.
-pub const VARIABLES: [str; 7] = [
-    "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY", "LMSTUDIO_BASE_URL", "GAMBIT_LMSTUDIO_CONTEXT_LENGTH",
+pub const VARIABLES: [str; 24] = [
+    "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY",
+    "LMSTUDIO_BASE_URL", "GAMBIT_LMSTUDIO_CONTEXT_LENGTH", "OLLAMA_HOST", "GAMBIT_OLLAMA_CONTEXT_LENGTH",
+    "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE",
 ]
 
 pub fn definition(provider: Provider) -> Definition {
@@ -160,14 +187,61 @@ pub fn ModelName.routed_id(model: ModelName) -> Option<str> {
         .Anthropic => .Some("anthropic/${model.name}"),
         .OpenAI | .ChatGPT | .Codex => .Some("openai/${model.name}"),
         .ZAI => .Some("z-ai/${model.name}"),
-        .LMStudio => .None,
+        .LMStudio | .Ollama => .None,
+        .Bedrock => bedrock_routed(model.name),
     }
 }
 
 /// Whether requests cost nothing by themselves: a subscription, or a model at home.
 pub fn Provider.is_included(provider: Provider) -> bool {
     match provider {
-        .ChatGPT | .Codex | .ZAI | .LMStudio => true,
-        .OpenRouter | .OpenAI | .Anthropic => false,
+        .ChatGPT | .Codex | .ZAI | .LMStudio | .Ollama => true,
+        .OpenRouter | .OpenAI | .Anthropic | .Bedrock => false,
     }
 }
+
+/// What OpenRouter calls the same Bedrock model, for its window and list prices. Bedrock ids are
+/// `us.anthropic.claude-sonnet-4-5-20250929-v1:0`: a region prefix, the maker, and a version.
+fn bedrock_routed(name: str) -> Option<str> {
+    let id = name.trim().lower()
+    let stripped = if id.starts_with("us.") || id.starts_with("eu.") || id.starts_with("jp.") || id.starts_with("au.") || id.starts_with("apac.") {
+        let cut = find_at(id, ".") ?? return .None
+        id[cut + 1..].clone()
+    } else if id.starts_with("global.") {
+        id[7..].clone()
+    } else {
+        id.clone()
+    }
+    let dot = find_at(stripped, ".") ?? return .None
+    let maker = stripped[0..dot].clone()
+    let model = stripped[dot + 1..].clone()
+    let before_tag = if find_at(model, ":") is .Some(colon) { model[0..colon].clone() } else { model.clone() }
+    let without_version = if before_tag.ends_with("-v1") || before_tag.ends_with("-v2") {
+        before_tag[0..before_tag.len() - 3].clone()
+    } else {
+        before_tag
+    }
+    let prefix = match maker {
+        "anthropic" => "anthropic",
+        "amazon" => "amazon",
+        "meta" => "meta-llama",
+        "mistral" => "mistralai",
+        "deepseek" => "deepseek",
+        "qwen" => "qwen",
+        "google" => "google",
+        "openai" => "openai",
+        "cohere" => "cohere",
+        "ai21" => "ai21",
+        "xai" => "x-ai",
+        "moonshot" => "moonshotai",
+        "minimax" => "minimax",
+        "nvidia" => "nvidia",
+        "zai" => "z-ai",
+        _ => return .None,
+    }
+    if without_version.is_empty() {
+        return .None
+    }
+    .Some("${prefix}/${without_version}")
+}
+

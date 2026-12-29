@@ -10,6 +10,8 @@ pub struct LimitArgs {
     pub session: str,
     pub spent: f64,
     pub limit: f64,
+    /// Asked by a side conversation, so stopping ends only that answer.
+    pub side: bool = false,
 }
 
 fn book_of(cfg: AgentConfig) -> gambit.usage.Book { gambit.usage.Book { data_dir: cfg.data_dir.clone(), session: cfg.session.clone() } }
@@ -17,7 +19,10 @@ fn book_of(cfg: AgentConfig) -> gambit.usage.Book { gambit.usage.Book { data_dir
 /// Writes down what a request has cost and tells the front end. `context` is 0 when it says nothing
 /// about how full the window is.
 fn spend(cfg: AgentConfig, board: Option<Board>, purpose: gambit.usage.Purpose, model: str, usage: gambit.providers.Usage, context: u64) needs { Frontend, std.sys.Fs, std.sys.Clock } {
-    let (book, entry) = (book_of(cfg), gambit.usage.entry_of(purpose, cfg.me, model, usage))
+    // Side spending stays its own purpose and carries no task id, so nothing private is saved.
+    let kept = if cfg.side { gambit.usage.Purpose.Side } else { purpose }
+    let task = if cfg.side { "" } else { cfg.me.clone() }
+    let (book, entry) = (book_of(cfg), gambit.usage.entry_of(kept, task, model, usage))
     let problem = if board is .Some(shared) { shared.tally.with { mut tally => tally.record(book, entry) } } else { book.record(entry) }
     if !problem.is_empty() {
         Frontend.show(Event.Warning { text: problem })
@@ -45,7 +50,7 @@ fn out_of_money(cfg: AgentConfig, board: Option<Board>, spent: f64) -> Option<st
     let question = gambit.providers.ToolCall {
         id: "limit",
         kind: "function",
-        function: gambit.providers.FunctionCall { name: LIMIT_QUESTION, arguments: std.json.encode(LimitArgs { session: cfg.session.clone(), spent: reached.spent, limit: reached.limit }) },
+        function: gambit.providers.FunctionCall { name: LIMIT_QUESTION, arguments: std.json.encode(LimitArgs { session: cfg.session.clone(), spent: reached.spent, limit: reached.limit, side: cfg.side }) },
     }
     if Frontend.consult(question).ok {
         return .None

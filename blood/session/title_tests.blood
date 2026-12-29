@@ -1,0 +1,134 @@
+namespace gambit.session
+
+test "a renamed conversation keeps its title, and the model never reads it" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        session.add_user("fix the parser")?
+        session.add_event(.Said { text: "done" })?
+        assert clean_title("  New\n\ttitle\x07 ") == "New title"
+        let long = clean_title("x".repeat(200))
+        assert long.len() <= MAX_TITLE + 3 && long.ends_with("…")
+        let before = session.records()?.len()
+        session.set_title("  Fix\n parser\x01 ")?
+        assert session.title == "Fix parser" && session.records()?.len() == before + 1
+        let (again, records) = open("/data", "/repo", session.id)?
+        assert again.title == "Fix parser" && title_of(records) == "Fix parser"
+        assert title_in(records) == .Some("Fix parser")
+        let messages = to_messages(records)
+        assert messages.len() == 2 && !messages.any({ message => (message.content ?? "").contains("Conversation title") })
+        assert list("/data", "/repo", false)[0].title == "Fix parser"
+        assert tree("/data", "/repo").contains("Fix parser (2 msgs)")
+        // Older versions leave out a local output record, so they do not send the title to the model.
+        let title_record = records.filter({ one => one.content.starts_with("Conversation title:") })[0]
+        assert title_record.hidden == .Some(true) && is_local(title_record)
+        assert title_record.metadata is .Some(data) && data.localOutput == .Some(true)
+        // The last title counts, and the same words save nothing.
+        again.set_title("Fixed it")?
+        let count = again.records()?.len()
+        again.set_title("Fixed it")?
+        assert again.records()?.len() == count && title_in(again.records()?) == .Some("Fixed it")
+        assert (try again.set_title("\n\x07")).is_err()
+    }
+}
+
+test "a fork gets a title of its own, and the original keeps its name" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        session.add_user("fix the parser")?
+        session.add_event(.Said { text: "done" })?
+        session.set_title("Parser")?
+        let (copy, _) = session.fork()?
+        assert copy.title == "Parser (fork)" && open("/data", "/repo", copy.id)?.0.title == "Parser (fork)"
+        let (other, _) = copy.fork()?
+        assert other.title == "Parser (fork 2)"
+        let shown = tree("/data", "/repo")
+        assert shown.contains("Parser (2 msgs)") && shown.contains("Parser (fork) (2 msgs)") && shown.contains("Parser (fork 2) (2 msgs)")
+        // Without a title of its own, the first words still stand for both.
+        let plain = start("/data", "/repo")?
+        plain.add_user("plain talk")?
+        plain.add_event(.Said { text: "ok" })?
+        let (forked, _) = plain.fork()?
+        assert forked.title.is_empty() && title_of(forked.records()?) == "plain talk"
+        let huge = forked_title("X (fork 18446744073709551615)")
+        assert huge == "X (fork 18446744073709551615)"
+    }
+}
+
+test "clearing a conversation removes its title" {
+    provide { Machine } {
+        let session = start("/data", "/repo")?
+        session.add_user("first words")?
+        session.set_title("Mine")?
+        session.clear_title()?
+        let records = session.records()?
+        assert session.title.is_empty() && title_in(records) is .None && title_of(records) == "first words"
+        assert !records.any({ one => one.content.starts_with("Conversation title:") })
+    }
+}
+
+test "titles from a message, from disk and from a fork have no controls or bidi marks" {
+    provide { Machine } {
+        let dirty = "hi \u{1b}]0;evil\u{7} \u{85}ok\u{202e}end\u{2067}\u{200f}\u{061c}"
+        assert clean_title(dirty) == "hi ]0;evil okend"
+        assert clean_title("a\u{202a}b\u{202b}c\u{202c}d\u{202d}e\u{202e}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j\u{200e}k\u{200f}l\u{061c}m") == "abcdefghijklm"
+        assert clean_title("\u{200e}\u{202e}") == ""
+        // Old conversations on disk may hold controls in their title records.
+        let records: Vec<Record> = [
+            Record { hidden: .Some(true), role: "system", content: "Conversation title:\nOld\u{1b}Title\u{202e}" },
+            Record { role: "user", content: "question" },
+        ]
+        assert title_in(records) == .Some("Old Title") && title_of(records) == "Old Title"
+        let .Some(summary) = summarize("id", records) else { assert false; return }
+        assert summary.title == "Old Title"
+        let session = start("/data", "/repo")?
+        session.add_user(dirty)?
+        assert title_of(session.records()?) == "hi ]0;evil okend"
+        // A shortened fork title keeps " (fork)" and cuts between characters.
+        let long = forked_title("a".repeat(80))
+        assert long.len() <= MAX_TITLE && long.ends_with(" (fork)")
+        let wide = forked_title("é".repeat(40))
+        assert wide.len() <= MAX_TITLE && wide.ends_with(" (fork)") && wide.starts_with("é")
+    }
+}
+
+/// Leaves half a record at the end, as a program that was killed does.
+priv fn break_off(session: Session) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(session.transcript_path())?
+    std.sys.write_text(session.transcript_path(), "${text}{\"kind\":\"message\",\"ro")?
+}
+
+test "what follows a half-written line is not lost with it" {
+    provide { Machine } {
+        let session = start("/data", "/repo")?
+        session.add_user("first")?
+        break_off(session)?
+        // The next program opens it again.
+        session = open("/data", "/repo", session.id)?.0
+        session.set_title("Mine")?
+        assert open("/data", "/repo", session.id)?.0.title == "Mine"
+        break_off(session)?
+        session = open("/data", "/repo", session.id)?.0
+        let (copy, _) = session.fork()?
+        assert open("/data", "/repo", copy.id)?.0.title == "Mine (fork)"
+        session.add_user("second")?
+        let texts: Vec<str> = session.records()?.filter({ one => one.role == "user" }).map { one => one.content.clone() }
+        assert texts == ["first", "second"]
+        // A whole file gets no empty lines.
+        assert !std.sys.Fs.read_text(copy.transcript_path())?.contains("\n\n")
+    }
+}
+
+test "titles lose what cannot be seen, but emoji stay whole" {
+    assert clean_title("a\u{200b}b\u{200c}c\u{200d}d\u{2060}e\u{feff}f\u{00ad}g\u{180e}h\u{2064}i\u{206f}j\u{e0041}k") == "abcdefghijk"
+    assert clean_title("\u{200b}\u{200d}") == ""
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    let healer = "\u{1f469}\u{1f3fd}\u{200d}\u{2695}\u{fe0f}"
+    let heart = "\u{2764}\u{fe0f}\u{200d}\u{1f525}"
+    assert clean_title("x ${family} ${healer} ${heart}") == "x ${family} ${healer} ${heart}"
+    // One between an emoji and a letter, or at the end, joins nothing.
+    assert clean_title("\u{1f468}\u{200d}a\u{200d}\u{1f469}\u{200d}") == "\u{1f468}a\u{1f469}"
+    let long = clean_title("\u{1f468}\u{200d}".repeat(30))
+    assert long.len() <= MAX_TITLE + 3 && !long.contains("\u{200d}…")
+}

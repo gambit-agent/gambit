@@ -1,0 +1,644 @@
+/// Reading Claude Code's settings files: permissions, hooks, env names and the rest.
+namespace gambit.bring
+
+const PROJECT_RULES: str = ".gambit/permissions.json"
+const PROJECT_HOOKS: str = ".gambit/hooks.json"
+
+priv fn texts_in_list(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) && item.as_str() is .Some(text) {
+                out.push(text.trim().clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn action_rank(action: str) -> u64 {
+    if action == "deny" {
+        3
+    } else if action == "ask" {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn rule_entries(lists: std.json.Value) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    if !lists.is_object() {
+        return .Err("the rules are not an object")
+    }
+    for action in ["deny", "ask", "allow"] {
+        if field(lists, action) is .Some(given) {
+            if !given.is_array() {
+                return .Err("\"${action}\" is not a list")
+            }
+            for text in texts_in_list(given) {
+                if !text.is_empty() {
+                    out.push((action.clone(), text.clone()))
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Rules already in Gambit's store for one place, with their action.
+priv fn existing_rules(place: str, root: str, data_dir: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    match place {
+        "project" => {
+            let path = gambit.paths.resolve(root, PROJECT_RULES)
+            match read_json_capped(path, MAX_JSON_BYTES) {
+                .Err(why) => .Err(why),
+                .Ok(.None) => .Ok(out),
+                .Ok(.Some(file)) => rule_entries(file),
+            }
+        }
+        _ => {
+            let path = gambit.paths.join(data_dir, "permission-rules.json")
+            match read_json_capped(path, MAX_JSON_BYTES) {
+                .Err(why) => .Err(why),
+                .Ok(.None) => .Ok(out),
+                .Ok(.Some(file)) => {
+                    if place == "everywhere" {
+                        match field(file, "everywhere") {
+                            .None => .Ok(out),
+                            .Some(given) => if given.is_object() { rule_entries(given) } else { .Err("\"everywhere\" is not an object") },
+                        }
+                    } else {
+                        let .Some(projects) = field(file, "projects") else { return .Ok(out) }
+                        if !projects.is_object() {
+                            return .Err("\"projects\" is not an object")
+                        }
+                        for (folder, lists) in object_entries(projects) {
+                            if gambit.paths.same(folder, root) {
+                                match rule_entries(lists) {
+                                    .Ok(found) => out.append_move(found),
+                                    .Err(why) => return .Err(why),
+                                }
+                            }
+                        }
+                        .Ok(out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn strongest_in_rules(rules: Vec<(str, str)>, rule: str) -> Option<str> {
+    let best: Option<str> = .None
+    for (action, text) in rules {
+        if text == rule {
+            match best {
+                .None => best = .Some(action.clone()),
+                .Some(found) => if action_rank(action) > action_rank(found) { best = .Some(action.clone()) },
+            }
+        }
+    }
+    best
+}
+
+priv fn place_label(place: str) -> str {
+    match place {
+        "everywhere" => "in every project",
+        "here" => "in this project",
+        _ => "in the project's rules",
+    }
+}
+
+priv fn place_file(place: str, root: str, data_dir: str) -> str {
+    if place == "project" {
+        gambit.paths.resolve(root, PROJECT_RULES)
+    } else {
+        gambit.paths.join(data_dir, "permission-rules.json")
+    }
+}
+
+struct Candidate {
+    action: str,
+    converted: str,
+    original: str,
+    also: Vec<str>,
+}
+
+priv fn shell_act(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '$' || c == '`' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' || c == '\n' || c == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bash_prefix(body: str) -> str {
+    let text = body.trim().clone()
+    if text.ends_with(":*") || text.ends_with(" *") {
+        return text[0..text.len() - 2].trim().clone()
+    }
+    text
+}
+
+priv fn starts_with_words(text: str, prefix: str) -> bool {
+    text == prefix || text.starts_with("${prefix} ")
+}
+
+priv fn bash_covers(guard_body: str, allow_body: str) -> bool {
+    let guard = guard_body.trim().clone()
+    let allow = allow_body.trim().clone()
+    if guard.is_empty() || guard == "*" || allow.is_empty() || allow == "*" {
+        return true
+    }
+    if shell_act(guard) || shell_act(allow) {
+        return true
+    }
+    let allow_is_prefix = allow.ends_with(":*") || allow.ends_with(" *")
+    let allow_cmd = if allow_is_prefix { bash_prefix(allow) } else { allow.clone() }
+    if allow_cmd.contains("*") {
+        return true
+    }
+    if guard.count("*") == 0 {
+        if allow_is_prefix {
+            return starts_with_words(guard, allow_cmd)
+        }
+        return guard == allow_cmd
+    }
+    // A wildcard deny can match something the allow lets through when the first word agrees.
+    let guard_words = guard.split_whitespace()
+    let allow_words = allow_cmd.split_whitespace()
+    if guard_words.is_empty() || allow_words.is_empty() {
+        return true
+    }
+    if guard_words[0].contains("*") || allow_words[0].contains("*") {
+        return true
+    }
+    guard_words[0] == allow_words[0]
+}
+
+/// The tools of Claude Code that a rule for `tool` is about.
+priv fn tools_of(tool: str) -> Vec<str> {
+    match tool {
+        "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" => ["Read", "Glob", "Grep", "LS", "NotebookRead"],
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ["Edit", "Write", "MultiEdit", "NotebookEdit"],
+        "Agent" | "Task" => ["Agent", "Task"],
+        _ => [tool.clone()],
+    }
+}
+
+/// Whether `text` is `pattern`, where `*` stands for anything. `gambit.permissions` has the same, and
+/// more rights than an import should have.
+priv fn is_like(pattern: str, text: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 {
+        return pattern == text
+    }
+    let last = parts[parts.len() - 1].clone()
+    if !text.starts_with(parts[0]) || !text.ends_with(last) || text.len() < parts[0].len() + last.len() {
+        return false
+    }
+    let at = parts[0].len()
+    let end = text.len() - last.len()
+    for i in 1..parts.len() - 1 {
+        let found = text[at..end].find(parts[i]) ?? return false
+        at += found + parts[i].len()
+    }
+    true
+}
+
+/// Whether a rule about the tool `guard` can be about one that `allow` lets run. `mcp__server` and
+/// `mcp__server__*` stand for all tools of a server.
+priv fn tools_meet(guard: str, allow: str) -> bool {
+    if !allow.starts_with("mcp__") {
+        return tools_of(guard).any { one => tools_of(allow).any { other => is_like(one, other) } }
+    }
+    let wide = if allow.ends_with("__*") { allow[0..allow.len() - 3].clone() } else { allow.clone() }
+    if wide.count("__") == 1 {
+        // A whole server: it is enough that the pattern can begin like its tools.
+        let star = guard.find("*") ?? guard.len()
+        let start = guard[0..star].clone()
+        return start.starts_with("${wide}__") || guard == wide || (star < guard.len() && "${wide}__".starts_with(start))
+    }
+    is_like(guard, wide) || wide.starts_with("${guard}__")
+}
+
+/// Commands whose files Claude Code compares with the rules for `Read` and `Edit`, and commands that
+/// run another one.
+const FILE_COMMANDS: [str; 12] = ["cat", "head", "tail", "sed", "tee", "less", "more", "grep", "cp", "mv", "awk", "nl"]
+const RUNNERS: [str; 10] = ["timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "env", "xargs", "sudo"]
+
+/// Whether an allowed command could reach a file that a `Read` or `Edit` rule is about.
+priv fn reaches_files(body: str) -> bool {
+    let words = bash_prefix(body).split_whitespace()
+    if words.is_empty() || has_any(words[0], ['*', '=']) {
+        return true
+    }
+    let path = words[0].split("/")
+    let name = path[path.len() - 1]
+    FILE_COMMANDS.any { one => one == name } || RUNNERS.any { one => one == name }
+}
+
+/// A deny or ask rule of Claude Code that an allow rule must not get past.
+struct Guard {
+    action: str,
+    rule: str,
+    /// Whether Gambit has the rule too, for its own file tools.
+    is_kept: bool,
+}
+
+/// Notes the deny and ask rules of a settings file that Gambit does not keep to the letter: also
+/// what another settings file allows must not get past them. Of `managed` settings it keeps none.
+priv fn note_guards(base: str, file: str, user_settings: bool, managed: bool, mut guards: Vec<Guard>) needs { std.sys.Fs } {
+    if !stays_in(base, file) {
+        return
+    }
+    let .Ok(.Some(value)) = read_json_capped(file, MAX_JSON_BYTES) else { return }
+    let .Some(lists) = field(value, "permissions") else { return }
+    for action in ["deny", "ask"] {
+        let .Some(given) = field(lists, action) else { continue }
+        if !given.is_array() {
+            continue
+        }
+        for original in texts_in_list(given) {
+            if original.is_empty() {
+                continue
+            }
+            let tool = content_of(original).0
+            // Gambit does not look at the files of commands, whatever becomes of such a rule.
+            let is_kept = !managed && convert_rule(original, false, user_settings).is_ok()
+            if !is_kept || tool == "Read" || tool == "Edit" {
+                guards.push(Guard { action: action.clone(), rule: original.clone(), is_kept })
+            }
+        }
+    }
+}
+
+/// Whether a guard could cover an allow rule and Gambit would not stop it. True when it certainly
+/// does or when that cannot be told.
+priv fn guard_covers(guard: Guard, allow_rule: str) -> bool {
+    let (guard_tool, guard_body, guard_ok) = content_of(guard.rule)
+    let (allow_tool, allow_body, allow_ok) = content_of(allow_rule)
+    if guard_tool.is_empty() {
+        return false
+    }
+    let is_about_files = guard_tool == "Read" || guard_tool == "Edit"
+    if is_about_files && allow_tool == "Bash" {
+        return reaches_files(allow_body)
+    }
+    if guard.is_kept {
+        return false
+    }
+    // Claude Code does not change a file either that must not be read.
+    if !tools_meet(guard_tool, allow_tool) && !(guard_tool == "Read" && tools_meet("Edit", allow_tool)) {
+        return false
+    }
+    if !guard_ok || !allow_ok || guard_tool != allow_tool && !is_about_files {
+        return true
+    }
+    // Only commands are compared: a path that is denied can be anywhere below one that is allowed.
+    guard_tool != "Bash" || bash_covers(guard_body, allow_body)
+}
+
+/// Adds a rule, or makes the one there is stricter.
+priv fn add_candidate(mut candidates: Vec<Candidate>, action: str, converted: str, original: str) {
+    for j in 0..candidates.len() {
+        if candidates[j].converted != converted {
+            continue
+        }
+        let old = candidates[j].action.clone()
+        if action_rank(action) > action_rank(old) {
+            candidates[j].action = action.clone()
+            candidates[j].original = original.clone()
+            if !candidates[j].also.contains(old) {
+                candidates[j].also.push(old)
+            }
+        } else if action != old && !candidates[j].also.contains(action.clone()) {
+            candidates[j].also.push(action.clone())
+        }
+        return
+    }
+    candidates.push(Candidate { action: action.clone(), converted: converted.clone(), original: original.clone(), also: [] })
+}
+
+priv fn collect_candidates(
+    lists: std.json.Value,
+    place: str,
+    user_settings: bool,
+    can_take: bool,
+    guards: Vec<Guard>,
+    mut entries: Vec<Entry>,
+    mut candidates: Vec<Candidate>,
+) {
+    for action in ["deny", "ask", "allow"] {
+        let .Some(given) = field(lists, action) else { continue }
+        if !given.is_array() {
+            entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "is not a list" })
+            continue
+        }
+        for i in 0..given.len() {
+            let .Some(item) = given.at_view(i) else { continue }
+            let .Some(given_text) = item.as_str() else {
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "a rule is not text" })
+                continue
+            }
+            let original = given_text.trim().clone()
+            if original.is_empty() {
+                continue
+            }
+            if !can_take {
+                let detail = if action == "deny" || action == "ask" {
+                    "not taken: this folder is not trusted; this rule is missing from Gambit"
+                } else {
+                    "not taken: this folder is not trusted"
+                }
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail })
+                continue
+            }
+            let for_allow = action == "allow"
+            match convert_rule(original, for_allow, user_settings) {
+                .Err(why) => {
+                    let detail = if action == "deny" || action == "ask" {
+                        "${why}; this rule is missing from Gambit".clone()
+                    } else {
+                        why.clone()
+                    }
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail })
+                }
+                .Ok(converted) => {
+                    let covered_by = ""
+                    if action == "allow" {
+                        for guard in guards {
+                            if guard_covers(guard, original) {
+                                let rule = "${guard.action} ${guard.rule}"
+                                covered_by = if guard.is_kept { "Gambit does not look at the files of commands, which ${rule} is about in Claude Code" } else { "${rule} is not imported and is missing from Gambit, and could cover it" }
+                                break
+                            }
+                        }
+                    }
+                    if !covered_by.is_empty() {
+                        entries.push(Entry { part: .Setup, kind: "Permission rule", name: "allow ${converted}", status: .NotSupported, detail: "not taken: ${covered_by}" })
+                        continue
+                    }
+                    add_candidate(mut candidates, action, converted, original)
+                    // A file that must not be read is not changed by Claude Code either.
+                    if action == "deny" && content_of(original).0 == "Read" {
+                        add_candidate(mut candidates, action, "Edit${converted["Read".len()..]}", original)
+                    }
+                }
+            }
+        }
+    }
+    let _ = place
+}
+
+priv fn inspect_all_rules(
+    lists: std.json.Value,
+    place: str,
+    user_settings: bool,
+    root: str,
+    data_dir: str,
+    can_take: bool,
+    guards: Vec<Guard>,
+    mut entries: Vec<Entry>,
+    mut rules: Vec<RuleAdd>,
+) needs { std.sys.Fs } {
+    if !lists.is_object() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "permissions", status: .NotSupported, detail: "\"permissions\" is not an object" })
+        return
+    }
+    let candidates: Vec<Candidate> = []
+    collect_candidates(lists, place, user_settings, can_take, guards, mut entries, mut candidates)
+    let target = place_file(place, root, data_dir)
+    let existing_result = existing_rules(place, root, data_dir)
+    let existing_problem = match existing_result {
+        .Ok(_) => "",
+        .Err(why) => why.clone(),
+    }
+    let existing: Vec<(str, str)> = match existing_result {
+        .Ok(found) => found,
+        .Err(_) => [],
+    }
+    candidates.sort_by { a, b => action_rank(b.action).cmp(action_rank(a.action)) }
+    for candidate in candidates {
+        let heading = "${candidate.action} ${candidate.converted}"
+        if !existing_problem.is_empty() {
+            entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .NotSupported, detail: "the existing rules in ${target} cannot be read: ${existing_problem}" })
+            continue
+        }
+        let from = if candidate.converted == candidate.original {
+            ""
+        } else {
+            " (from ${candidate.original})"
+        }
+        if !candidate.also.is_empty() {
+            let also = std.text.join(candidate.also, ", ")
+            from = "${from} (also listed as ${also}; ${candidate.action} comes first)".clone()
+        }
+        let existing_action = strongest_in_rules(existing, candidate.converted)
+        match existing_action {
+            .Some(has) => {
+                if action_rank(has) >= action_rank(candidate.action) {
+                    let detail = if has == candidate.action {
+                        "${target}${from}".clone()
+                    } else {
+                        "conflict: ${target} already has it as ${has}, which comes first; it stays${from}".clone()
+                    }
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .AlreadyThere, detail })
+                } else {
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .Taken, detail: "${place_label(place)}${from}; conflict: it replaces the existing ${has} rule → ${target}" })
+                    rules.push(RuleAdd {
+                        label: "rule ${candidate.action} ${candidate.converted}",
+                        action: candidate.action.clone(),
+                        rule: candidate.converted.clone(),
+                        place: place.clone(),
+                        project: root.clone(),
+                        data_dir: data_dir.clone(),
+                    })
+                }
+            }
+            .None => {
+                let status: Status = if candidate.action == "allow" { .NeedsYes } else { .Taken }
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status, detail: "${place_label(place)}${from} → ${target}" })
+                rules.push(RuleAdd {
+                    label: "rule ${candidate.action} ${candidate.converted}",
+                    action: candidate.action.clone(),
+                    rule: candidate.converted.clone(),
+                    place: place.clone(),
+                    project: root.clone(),
+                    data_dir: data_dir.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn inspect_permissions(
+    perms: std.json.Value,
+    place: str,
+    user_settings: bool,
+    root: str,
+    data_dir: str,
+    can_take: bool,
+    guards: Vec<Guard>,
+    mut entries: Vec<Entry>,
+    mut rules: Vec<RuleAdd>,
+) needs { std.sys.Fs } {
+    if !perms.is_object() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "permissions", status: .NotSupported, detail: "\"permissions\" is not an object" })
+        return
+    }
+    let has_lists = field(perms, "deny").is_some() || field(perms, "ask").is_some() || field(perms, "allow").is_some()
+    if has_lists {
+        inspect_all_rules(perms, place, user_settings, root, data_dir, can_take, guards, mut entries, mut rules)
+    }
+    for (key, value) in object_entries(perms) {
+        let name = key.clone()
+        let value = value.clone()
+        if name == "deny" || name == "ask" || name == "allow" {
+            continue
+        } else if name == "defaultMode" {
+            let mode = value.as_str() ?? ""
+            if mode == "bypassPermissions" {
+                entries.push(Entry { part: .Setup, kind: "Permission mode", name: "bypassPermissions", status: .NotSupported, detail: "permission modes of Claude Code, including bypassPermissions, are never taken" })
+            } else if !mode.is_empty() {
+                entries.push(Entry { part: .Setup, kind: "Permission mode", name: "defaultMode ${mode}", status: .NotSupported, detail: "permission modes of Claude Code are not taken" })
+            }
+        } else {
+            entries.push(Entry { part: .Setup, kind: "Settings", name: "permissions.${name}", status: .NotSupported, detail: "not imported" })
+        }
+    }
+}
+
+priv fn inspect_env(value: std.json.Value, mut entries: Vec<Entry>) {
+    if !value.is_object() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "env", status: .NotSupported, detail: "\"env\" is not an object" })
+        return
+    }
+    let names: Vec<str> = []
+    for (name, _) in object_entries(value) {
+        names.push(name.clone())
+    }
+    let shown = if names.is_empty() { "(none)" } else { std.text.join(names, ", ") }
+    entries.push(Entry { part: .Setup, kind: "Settings", name: "env", status: .NotSupported, detail: "values are not shown or imported; variables: ${shown}" })
+}
+
+priv fn is_handled_setting(key: str) -> bool {
+    key == "hooks" || key == "permissions" || key == "env" || key == "disableAllHooks" || key.starts_with("$")
+}
+
+/// Reads one Claude Code settings file. Nothing is written.
+priv fn inspect_settings(
+    base: str,
+    file: str,
+    label: str,
+    to_project: bool,
+    place: str,
+    user_settings: bool,
+    root: str,
+    data_dir: str,
+    can_take: bool,
+    guards: Vec<Guard>,
+    mut entries: Vec<Entry>,
+    mut hooks: Vec<HookAdd>,
+    mut rules: Vec<RuleAdd>,
+) needs { std.sys.Fs } {
+    if !stays_in(base, file) {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: label.clone(), status: .NotSupported, detail: "it is a link that leads out of its folder" })
+        return
+    }
+    let value = match read_json_capped(file, MAX_JSON_BYTES) {
+        .Ok(.None) => return,
+        .Err(why) => {
+            entries.push(Entry { part: .Setup, kind: "Settings", name: label.clone(), status: .NotSupported, detail: "${file}: ${why}" })
+            return
+        }
+        .Ok(.Some(found)) => found,
+    }
+    let disabled = truthy(value, "disableAllHooks")
+    if field(value, "env") is .Some(env) {
+        inspect_env(env, mut entries)
+    }
+    if field(value, "permissions") is .Some(perms) {
+        inspect_permissions(perms, place, user_settings, root, data_dir, can_take, guards, mut entries, mut rules)
+    }
+    if field(value, "hooks") is .Some(hooks_value) {
+        let hooks_file = if to_project { gambit.paths.resolve(root, PROJECT_HOOKS) } else { gambit.paths.join(data_dir, "hooks.json") }
+        inspect_hooks(hooks_value, label, file, to_project, hooks_file, can_take, disabled, user_settings, mut entries, mut hooks)
+    }
+    let others: Vec<str> = []
+    for (key, _) in object_entries(value) {
+        if !is_handled_setting(key) {
+            others.push(key.clone())
+        }
+    }
+    if !others.is_empty() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "other settings in ${label}", status: .NotSupported, detail: "not imported: ${std.text.join(others, ", ")}" })
+    }
+}
+
+/// The folder where an organization puts settings that nobody can override.
+pub fn managed_folder() -> str {
+    match std.os.target() {
+        .Windows => "C:/Program Files/ClaudeCode",
+        .MacOs => "/Library/Application Support/ClaudeCode",
+        _ => "/etc/claude-code",
+    }
+}
+
+/// Names the settings of an organization. They are not imported, and what they deny is not allowed.
+priv fn note_managed(folder: str, mut entries: Vec<Entry>, mut guards: Vec<Guard>) needs { std.sys.Fs } {
+    if folder.is_empty() {
+        return
+    }
+    let files: Vec<str> = [gambit.paths.join(folder, "managed-settings.json")]
+    let parts = gambit.paths.join(folder, "managed-settings.d")
+    for entry in list_dir(parts) {
+        if entry.name.ends_with(".json") && !entry.name.starts_with(".") {
+            files.push(gambit.paths.join(parts, entry.name))
+        }
+    }
+    for file in files {
+        if !exists_follow(file) {
+            continue
+        }
+        let detail = "of your organization, not imported: what it denies or asks is missing from Gambit, and allow rules that it covers are not taken"
+        if read_json_capped(file, MAX_JSON_BYTES) is .Err(why) {
+            // Anything could be denied there.
+            guards.push(Guard { action: "deny", rule: "*", is_kept: false })
+            detail = "of your organization, cannot be read: ${why}. No allow rule is taken".clone()
+        }
+        entries.push(Entry { part: .Setup, kind: "Settings", name: file.clone(), status: .NotSupported, detail })
+        note_guards(folder, file, true, true, mut guards)
+    }
+}
+
+/// Reads the user's settings, the project's shared settings and its local settings.
+priv fn inspect_all_settings(
+    root: str,
+    data_dir: str,
+    claude_dir: str,
+    trusted: bool,
+    managed_dir: str,
+    mut entries: Vec<Entry>,
+    mut hooks: Vec<HookAdd>,
+    mut rules: Vec<RuleAdd>,
+) needs { std.sys.Fs } {
+    let personal = gambit.paths.join(claude_dir, "settings.json")
+    let shared = gambit.paths.resolve(root, ".claude/settings.json")
+    let local = gambit.paths.resolve(root, ".claude/settings.local.json")
+    // First from all files: a deny of one of them also stops what another one allows.
+    let guards: Vec<Guard> = []
+    note_guards(claude_dir, personal, true, false, mut guards)
+    if trusted {
+        note_guards(root, shared, false, false, mut guards)
+        note_guards(root, local, false, false, mut guards)
+    }
+    note_managed(managed_dir, mut entries, mut guards)
+    inspect_settings(claude_dir, personal, "user settings", false, "everywhere", true, root, data_dir, true, guards, mut entries, mut hooks, mut rules)
+    inspect_settings(root, shared, "project settings", true, "project", false, root, data_dir, trusted, guards, mut entries, mut hooks, mut rules)
+    inspect_settings(root, local, "local settings", true, "here", false, root, data_dir, trusted, guards, mut entries, mut hooks, mut rules)
+}

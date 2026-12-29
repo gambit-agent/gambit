@@ -3,7 +3,7 @@
 namespace gambit.launch
 
 /// All commands of the terminal UI. How one is used stands behind the colon.
-pub const COMMANDS: [(str, str); 31] = [
+pub const COMMANDS: [(str, str); 40] = [
     ("/help", "Show commands and keys"),
     ("/clear", "Start a new conversation"),
     ("/model", "Choose a model"),
@@ -16,8 +16,14 @@ pub const COMMANDS: [(str, str); 31] = [
     ("/redo", "Bring back what Esc Esc just undid, files included"),
     ("/fork", "Copy this conversation into a new one"),
     ("/tree", "Show which conversation was forked from which"),
+    ("/rename", "Give this conversation a title: /rename [title]"),
+    ("/recap", "Show where the conversation stands: what was asked, done and left open"),
+    ("/export", "Write this conversation as Markdown: /export [full] [file]"),
+    ("/side", "Ask beside the conversation: /side <question>; alone, open the last one"),
+    ("/btw", "Same as /side: /btw <question>"),
     ("/skill", "Use a skill: /skill <name> [task]"),
     ("/memory", "Show saved memories: /memory [forget <name>]"),
+    ("/import", "Bring setup, memories and chats from Claude Code: /import [setup|memory|chats]"),
     ("/review", "Have a change checked: /review [fix] [deep] [all] [target]"),
     ("/goal", "Work until something is reached: /goal [set|run|clear] <goal>"),
     ("/team", "Have a team of agents work on something: /team <goal>"),
@@ -28,6 +34,9 @@ pub const COMMANDS: [(str, str); 31] = [
     ("/agents", "List the kinds of agents"),
     ("/sidebar", "Show or hide the sidebar"),
     ("/permissions", "Show or change rules: /permissions [allow|ask|deny|remove <rule>] [everywhere]"),
+    ("/auto-review", "Have a model judge risky calls before you are asked: /auto-review [on|off]"),
+    ("/approve", "Allow the call the reviewer denied once"),
+    ("/sandbox", "Show whether commands run in a sandbox of the system, what they may write, and the network"),
     ("/hooks", "Show the hooks that run, and what is wrong with others"),
     ("/lsp", "Show the language servers and how they stand"),
     ("/plugins", "Show the plugins, and what is wrong with others"),
@@ -37,6 +46,9 @@ pub const COMMANDS: [(str, str); 31] = [
     ("/quit", "Exit Gambit"),
 ]
 
+/// Whether a built-in command already has this name.
+pub fn is_builtin_command(name: str) -> bool { COMMANDS.any { one => one.0 == name } }
+
 /// What was typed.
 @derive(std.Eq, std.Show)
 pub enum Typed {
@@ -44,6 +56,8 @@ pub enum Typed {
     Turn { start: TurnStart },
     /// Summarize the conversation.
     Compact { focus: str },
+    /// Summarize where the conversation stands, for the user alone.
+    Recap,
     /// Something Gambit answered itself.
     Answered { text: str, ok: bool },
 }
@@ -59,12 +73,28 @@ fn list_servers(ready: Ready, hub: Option<gambit.mcp.Hub>) -> str needs { std.sy
     if servers.is_empty() {
         return "No MCP servers configured."
     }
-    std.text.join(servers.map { server => "${server.name}  ${server.describe()}${if server.is_enabled() { "" } else { "  (disabled)" }}" }, "\n")
+    std.text.join(servers.map { server =>
+        let state = if hub is .Some(known) { known.status(server.name) } else { "" }
+        let extra = if !server.is_enabled() {
+            "  (disabled)"
+        } else if !state.is_empty() && state != "not started" {
+            "  (${state})"
+        } else {
+            ""
+        }
+        "${server.name}  ${server.describe()}${extra}"
+    }, "\n")
 }
 
 /// Splits off the first word.
 pub fn split_word(text: str) -> (str, str) {
-    let at = text.find(" ") ?? text.len()
+    let at = 0
+    while at < text.len() {
+        if std.text.is_ascii_space(text.byte(at)) {
+            break
+        }
+        at += 1
+    }
     (text[0..at].clone(), text[at..].trim().clone())
 }
 
@@ -88,13 +118,28 @@ fn typed_command(ready: Ready, word: str, argument: str) -> Typed needs { gambit
     }
 }
 
+/// The answer to a `/rename` when nothing has been said, for a run that ends right after it: it would
+/// leave a conversation that no list shows.
+pub fn rename_nothing(typed: str, records: Vec<gambit.session.Record>) -> Option<Typed> {
+    if !records.is_empty() || split_word(typed.trim()).0 != "/rename" {
+        return .None
+    }
+    .Some(.Answered { text: "There is no conversation to rename. Use -c for the last one, or --resume <id>.", ok: false })
+}
+
 /// Reads what someone typed where there is no terminal UI: a command, or a message for the model.
-pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str, mode: gambit.permissions.Mode, hub: Option<gambit.mcp.Hub>, tongues: Option<gambit.lsp.Hub>) -> Typed needs {
+pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str, mode: gambit.permissions.Mode, hub: Option<gambit.mcp.Hub>, tongues: Option<gambit.lsp.Hub>, records: Vec<gambit.session.Record> = []) -> Typed needs {
+    std.tasks.Tasks,
     gambit.hooks.Asker,
+    std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
+    http.Tls,
+    http.HostLookup,
 } fails { gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError } {
     let text = prompt.trim().clone()
     if text.starts_with("!") {
@@ -122,10 +167,59 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
     }
     match word {
         "/memory" => answer_memory(ready, argument)?,
+        "/import" => {
+            let (text, ok) = answer_import(ready, argument)
+            .Answered { text, ok }
+        }
         "/compact" => .Compact(argument),
+        "/export" => {
+            let (text, ok) = if records.is_empty() {
+                export_conversation(ready, session, argument)
+            } else {
+                export_records(ready, session, records, argument)
+            }
+            .Answered { text, ok }
+        },
+        "/rename" => if argument.is_empty() {
+            let shown = if !session.title.is_empty() {
+                session.title.clone()
+            } else if !records.is_empty() {
+                gambit.session.title_of(records)
+            } else {
+                gambit.session.title_of(session.records() ?? [])
+            }
+            .Answered { text: gambit.session.describe_title(shown), ok: true }
+        } else {
+            match try session.set_title(argument) {
+                .Ok(_) => .Answered { text: "Renamed the conversation to \"${session.title}\".", ok: true },
+                .Err(error) => .Answered { text: error.message.clone(), ok: false },
+            }
+        },
+        "/recap" => .Recap,
         "/agents" => .Answered { text: describe_agents(ready), ok: true },
         "/tree" => .Answered { text: gambit.session.tree(ready.data_dir, ready.agent.workspace.root), ok: true },
-        "/mcp" => .Answered { text: list_servers(ready, hub), ok: true },
+        "/mcp" => {
+            let (action, rest) = split_word(argument)
+            let (name, address) = split_word(rest)
+            if action == "login" && !name.is_empty() && address.is_empty() {
+                match provide { PageOpener.Desktop } { mcp_begin(ready, hub, move name, { => false }) } {
+                    .Ok(started) => {
+                        std.sys.Stdio.eprintln(started.note)
+                        let Started { name, login, .. } = move started
+                        match mcp_wait(ready, hub, move name, move login, { => false }) {
+                            .Ok(text) => .Answered { text, ok: true },
+                            .Err(text) => .Answered { text, ok: false },
+                        }
+                    }
+                    .Err(text) => .Answered { text, ok: false },
+                }
+            } else {
+                match mcp_command(ready, hub, argument) {
+                    .Ok(text) => .Answered { text, ok: true },
+                    .Err(text) => .Answered { text, ok: false },
+                }
+            }
+        },
         "/hooks" => .Answered { text: describe_hooks(ready), ok: true },
         "/lsp" => .Answered { text: if tongues is .Some(servers) { servers.describe() } else { "Language servers start with a change of a file. /lsp shows them in the terminal UI and in editors." }, ok: true },
         "/plugins" => .Answered { text: describe_plugins(ready), ok: true },
@@ -133,6 +227,7 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
             let (text, ok) = answer_rules(ready, argument)
             .Answered { text, ok }
         }
+        "/sandbox" => .Answered { text: describe_sandbox(ready), ok: true },
         "/skill" => {
             let (name, task) = split_word(argument)
             if name.is_empty() {
@@ -153,11 +248,17 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
         "/context" => {
             .Answered { text: measure(ready, session, hub, ready.agent.window).report(), ok: true }
         }
+        "/auto-review" => {
+            let (text, ok) = answer_auto_review_now(ready, argument)
+            .Answered { text, ok }
+        }
+        "/approve" => .Answered { text: "No call was denied by the reviewer in this run.", ok: false },
         "/review" => match start_review(ready, session, argument, mode) {
             .Turn(start) => .Turn(start.clone()),
             .Say { text, is_error } => .Answered { text: text.clone(), ok: !is_error },
         },
         "/loop" => .Answered { text: "Loops need an interactive Gambit that stays open. For a script, let cron or the Windows Task Scheduler call gambit -p \"<prompt>\".", ok: false },
+        "/side" | "/btw" => .Answered { text: "/side needs the terminal UI. There it asks beside the main conversation, in a view of its own, and is not kept when Gambit closes.", ok: false },
         "/swarm" => if argument.is_empty() || argument == "help" { .Answered { text: SWARM_USAGE.clone(), ok: argument == "help" } } else { .Turn(start_swarm(ready, argument)) },
         "/workflow" => match read_workflow(ready, session.id, argument) {
             .Turn(start) => .Turn(start.clone()),
@@ -167,6 +268,6 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
         "/team" => if argument.is_empty() || argument == "help" { .Answered { text: TEAM_USAGE.clone(), ok: argument == "help" } } else { .Turn(start_team(ready, argument)) },
         _ => if has_command(ready, word) {
             typed_command(ready, word, argument)?
-        } else { .Answered { text: "Unknown command ${word}. In a run without a user interface there are /agents, /compact, /context, /cost, /goal, /hooks, /lsp, /mcp, /memory, /permissions, /plugins, /review, /skill, /swarm, /team, /tree and /workflow, and those in .gambit/commands.", ok: false } },
+        } else { .Answered { text: "Unknown command ${word}. In a run without a user interface there are /agents, /approve, /auto-review, /compact, /context, /cost, /export, /goal, /hooks, /import, /lsp, /mcp, /memory, /permissions, /plugins, /recap, /rename, /review, /sandbox, /skill, /swarm, /team, /tree and /workflow, and those in .gambit/commands.", ok: false } },
     }
 }

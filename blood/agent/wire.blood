@@ -162,13 +162,29 @@ fn take_heard(mut state: BoardState, number: u64, is_stopped: bool) -> Heard {
 ///
 /// Of hundreds of requests a few get stuck at a slow host, and a batch waits for its last agent. Such
 /// a request is sent a second time, and whichever shows a sign of an answer first is listened to.
-fn Board.ask_model(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, heard: |gambit.providers.Event| -> (), stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+pub fn Board.ask_model(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, heard: |gambit.providers.Event| -> (), stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+    board.ask_model_until(access, request, heard, stopped, { => false })?
+}
+
+/// The same, giving up at once when `give_up` says so. Requests that have not ended are abandoned
+/// and taken off the board, so a stuck provider does not hold the caller.
+pub fn Board.ask_model_until(
+    board: Board,
+    access: gambit.providers.Access,
+    request: gambit.providers.ChatRequest,
+    heard: |gambit.providers.Event| -> (),
+    stopped: || -> bool,
+    give_up: || -> bool,
+) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
     let first = board.post_request(access, request, .None) ?? fail gambit.providers.ChatError.Http { detail: "Gambit is being closed" }
     // With when each was sent.
     let asked: Vec<(u64, u64)> = [(first, std.perf.now_ns())]
     let is_answering = false
     let may_repeat = !request.crowd.is_empty()
     loop {
+        if request.snapshot_source {
+            board.offer_snapshot(request.conversation, request.messages)
+        }
         // The end of an answer comes right after its last words, often while those are being read.
         let seen = board.changed.count_one(first)
         let is_stopped = stopped()
@@ -211,6 +227,14 @@ fn Board.ask_model(board: Board, access: gambit.providers.Access, request: gambi
                 }
                 return done.clone()?
             }
+        }
+        if give_up() {
+            board.state.with { mut state =>
+                for one in asked {
+                    abandon(mut state, one.0)
+                }
+            }
+            fail gambit.providers.ChatError.Http { detail: "the request was given up" }
         }
         if may_repeat && !is_answering && !is_stopped {
             let waited = std.perf.now_ns() - asked[0].1

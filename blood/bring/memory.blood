@@ -1,0 +1,218 @@
+/// Memory files of Claude Code for this project, turned into Gambit memories without duplicates.
+namespace gambit.bring
+
+const MAX_MEMORY_BYTES: u64 = 100_000
+
+priv fn same_memory_name(left: str, right: str) -> bool {
+    std.text.lower(one_line(left)) == std.text.lower(one_line(right))
+}
+
+priv fn existing_memories(store: gambit.memory.Store) -> Vec<gambit.memory.Memory> needs { std.sys.Fs } {
+    store.list()
+}
+
+priv fn existing_with_content(all: Vec<gambit.memory.Memory>, content: str) -> Option<gambit.memory.Memory> {
+    let wanted = content.trim()
+    for memory in all {
+        if memory.content.trim() == wanted {
+            return .Some(memory.clone())
+        }
+    }
+    .None
+}
+
+priv fn taken_name(all: Vec<gambit.memory.Memory>, name: str) -> bool {
+    for memory in all {
+        if same_memory_name(memory.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn free_memory_name(all: Vec<gambit.memory.Memory>, base: str) -> str {
+    if !taken_name(all, base) {
+        return base.clone()
+    }
+    let candidate = "${base} (Claude Code)"
+    if !taken_name(all, candidate) {
+        return candidate
+    }
+    loop (number: u64 = 2) {
+        let next = "${base} (Claude Code ${number})"
+        if !taken_name(all, next) {
+            break next
+        }
+        continue(number + 1)
+    }
+}
+
+priv fn memory_description(content: str, fallback: str) -> str {
+    let line = first_line(content)
+    let source = if line.is_empty() { fallback.clone() } else { line }
+    shorten(source, 200)
+}
+
+priv fn add_memory_candidate(
+    name: str,
+    content: str,
+    truncated: bool,
+    can_take: bool,
+    mut all: Vec<gambit.memory.Memory>,
+    mut entries: Vec<Entry>,
+    mut memories: Vec<MemoryAdd>,
+) {
+    let body = content.trim().clone()
+    let shown = if truncated { "${body}\n\n[truncated when imported from Claude Code]" } else { body.clone() }
+    if shown.trim().is_empty() {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "it is empty" })
+        return
+    }
+    if !can_take {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "not taken: this folder is not trusted" })
+        return
+    }
+    if existing_with_content(all, shown) is .Some(found) {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: found.name.clone(), status: .AlreadyThere, detail: "the same content is already saved" })
+        return
+    }
+    let target_name = free_memory_name(all, name)
+    let description = memory_description(shown, target_name)
+    let suffix = if truncated { " (truncated to 100 KB)" } else { "" }
+    entries.push(Entry { part: .Memory, kind: "Memory", name: target_name.clone(), status: .Taken, detail: "project memory${suffix}" })
+    all.push(gambit.memory.Memory {
+        file: "",
+        name: target_name.clone(),
+        description: "",
+        kind: .project,
+        updated: "",
+        content: shown.clone(),
+    })
+    memories.push(MemoryAdd {
+        label: "memory ${target_name}",
+        kind: .project,
+        name: target_name,
+        description,
+        content: shown,
+    })
+}
+
+priv fn inspect_memory_file(
+    base: str,
+    path: str,
+    name: str,
+    can_take: bool,
+    mut all: Vec<gambit.memory.Memory>,
+    mut entries: Vec<Entry>,
+    mut memories: Vec<MemoryAdd>,
+) needs { std.sys.Fs } {
+    if stat_of(path) is .None {
+        return
+    }
+    if !stays_in(base, path) {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "a link leads out of its folder" })
+        return
+    }
+    if !regular_file(path) {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "a link is not followed" })
+        return
+    }
+    let .Some((text, cut)) = read_capped(path, MAX_MEMORY_BYTES) else {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "it cannot be read" })
+        return
+    }
+    let doc = gambit.files.parse(text)
+    let content = doc.body.trim().clone()
+    add_memory_candidate(name, content, cut, can_take, mut all, mut entries, mut memories)
+}
+
+priv fn inspect_rules_dir(
+    base: str,
+    dir: str,
+    prefix: str,
+    can_take: bool,
+    mut all: Vec<gambit.memory.Memory>,
+    mut entries: Vec<Entry>,
+    mut memories: Vec<MemoryAdd>,
+) needs { std.sys.Fs } {
+    if exists_follow(dir) && !stays_in(base, dir) {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: "rules", status: .NotSupported, detail: "the rules folder is a link that leads out of its folder" })
+        return
+    }
+    let found: Vec<(str, str)> = []
+    walk_files(dir, dir, "", 0, 6, false, mut found)
+    for (rel, path) in found {
+        if !rel.ends_with(".md") {
+            continue
+        }
+        if !safe_rel(rel) {
+            entries.push(Entry { part: .Memory, kind: "Memory", name: rel.clone(), status: .NotSupported, detail: "its name is not a safe path" })
+            continue
+        }
+        let stem = rel[0..rel.len() - 3].clone()
+        let name = "${prefix}${stem}"
+        let .Some((text, cut)) = read_capped(path, MAX_MEMORY_BYTES) else {
+            entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "it cannot be read or is a link" })
+            continue
+        }
+        if header_has_key(text, "paths") {
+            entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "a path-scoped rule has no equivalent as a Gambit memory" })
+            continue
+        }
+        let doc = gambit.files.parse(text)
+        let content = if doc.has_header { doc.body.trim().clone() } else { doc.body.trim().clone() }
+        add_memory_candidate(name, content, cut, can_take, mut all, mut entries, mut memories)
+    }
+}
+
+priv fn inspect_auto_memory(
+    claude_dir: str,
+    root: str,
+    mut all: Vec<gambit.memory.Memory>,
+    mut entries: Vec<Entry>,
+    mut memories: Vec<MemoryAdd>,
+) needs { std.sys.Fs } {
+    let dir = gambit.paths.join(gambit.paths.join(gambit.paths.join(claude_dir, "projects"), project_key(root)), "memory")
+    if exists_follow(dir) && !stays_in(claude_dir, dir) {
+        entries.push(Entry { part: .Memory, kind: "Memory", name: "auto memory", status: .NotSupported, detail: "the auto memory folder is a link that leads out of its folder" })
+        return
+    }
+    let found: Vec<(str, str)> = []
+    walk_files(dir, dir, "", 0, 4, false, mut found)
+    for (rel, path) in found {
+        if !rel.ends_with(".md") {
+            continue
+        }
+        let file = rel.clone()
+        if std.text.lower(file) == "memory.md" || std.text.lower(rel[0..rel.len() - 3].clone()) == "memory" {
+            continue
+        }
+        let stem = rel[0..rel.len() - 3].clone()
+        let name = "Claude auto memory ${stem}"
+        let .Some((text, cut)) = read_capped(path, MAX_MEMORY_BYTES) else {
+            entries.push(Entry { part: .Memory, kind: "Memory", name: name.clone(), status: .NotSupported, detail: "it cannot be read or is a link" })
+            continue
+        }
+        let doc = gambit.files.parse(text)
+        let content = doc.body.trim().clone()
+        add_memory_candidate(name, content, cut, true, mut all, mut entries, mut memories)
+    }
+}
+
+/// Finds the memory files of this project: its instructions, rules and auto memory.
+priv fn inspect_memory(
+    root: str,
+    data_dir: str,
+    claude_dir: str,
+    trusted: bool,
+    mut entries: Vec<Entry>,
+    mut memories: Vec<MemoryAdd>,
+) needs { std.sys.Fs } {
+    let store = gambit.memory.Store.new(data_dir, root)
+    let all = existing_memories(store)
+    inspect_memory_file(root, gambit.paths.resolve(root, "CLAUDE.md"), "CLAUDE.md", trusted, mut all, mut entries, mut memories)
+    inspect_memory_file(root, gambit.paths.resolve(root, ".claude/CLAUDE.md"), ".claude/CLAUDE.md", trusted, mut all, mut entries, mut memories)
+    inspect_memory_file(root, gambit.paths.resolve(root, "CLAUDE.local.md"), "CLAUDE.local.md", trusted, mut all, mut entries, mut memories)
+    inspect_rules_dir(root, gambit.paths.resolve(root, ".claude/rules"), "Claude rule ", trusted, mut all, mut entries, mut memories)
+    inspect_auto_memory(claude_dir, root, mut all, mut entries, mut memories)
+}

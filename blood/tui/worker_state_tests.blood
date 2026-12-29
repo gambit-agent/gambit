@@ -1,0 +1,140 @@
+namespace gambit.tui
+
+priv fn state_wait_opened(inbox: std.sync.Channel<Msg>) -> Option<str> {
+    loop {
+        match inbox.recv_timeout(5_000_000_000) {
+            .Ok(msg) => match msg {
+                .Opened { id, .. } => return .Some(id),
+                _ => (),
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn state_wait_done(inbox: std.sync.Channel<Msg>) -> bool {
+    loop {
+        match inbox.recv_timeout(5_000_000_000) {
+            .Ok(msg) => match msg {
+                .TurnDone { .. } => return true,
+                _ => (),
+            },
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn state_wake(requests: std.sync.Channel<Job>) { let _ = requests.try_send(Job.OfferToSide) }
+
+test "the main messages side sees follow open, new and compact" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Reactor(gambit.providers.client_config()),
+        gambit.session.AgentFiles,
+        gambit.hooks.Asker.Nobody,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-worker-state")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let data = gambit.paths.join(root, "data")
+        std.sys.Fs.make_dir_all(data)?
+        let other = gambit.session.start(data, root)?
+        other.add_prompt("other question", "Time: now")?
+        let other_messages = gambit.session.to_messages(other.records()?)
+        let current = gambit.session.start(data, root)?
+        let before: Vec<gambit.providers.Message> = []
+        for i in 0..20u64 {
+            if i % 2 == 0 {
+                before.push(gambit.providers.user_message("${i}: ${"long ".repeat(1000)}"))
+            } else {
+                before.push(gambit.providers.assistant_message(.Some("${i}: ${"answer ".repeat(1000)}"), []))
+            }
+        }
+        let hooks = gambit.hooks.Hooks { root: root.clone(), bash: gambit.paths.bash_program(), data_dir: data.clone(), session: "s" }
+        let ready = ask_ready(root, data, hooks)
+        let requests = std.sync.Channel.new<Job>(4)
+        let request_sink = requests.sink()
+        let answers = std.sync.Channel.new<Reply>(0)
+        let answer_sink = answers.sink()
+        let asking = std.sync.Semaphore.new(1)
+        let inbox = std.sync.Channel.new<Msg>(32)
+        let inbox_sink = inbox.sink()
+        let earlier = std.sync.Channel.new<Vec<gambit.providers.Message>>(1)
+        let _ = earlier.try_send(before.clone())
+        let controls = Controls.new(.Normal)
+        let review = std.sync.Mutex.new(gambit.guardian.State.new(false, .None))
+        let side_base = std.sync.Mutex.new(ready.agent.clone())
+        let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<gambit.agent.News>(0)
+        let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root, false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = gambit.agent.Outer { mcp, lsp }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        scope {
+            let worker = fork {
+                work(requests, answers, asking, inbox_sink, waker, controls, board, ready, current, earlier, gambit.guardian.Watch { state: review }, "", side_base)
+            }
+            let _ = requests.try_send(Job.Compact { focus: "" })
+            assert state_wait_done(inbox)
+            let compacted = board.take_snapshot(current.id, 5_000_000_000, { => state_wake(requests) }) ?? []
+            assert compacted.len() < before.len()
+            assert compacted.any({ message => (message.content ?? "").starts_with("[Context compaction]") })
+            let _ = requests.try_send(Job.OpenSession { id: other.id.clone() })
+            assert state_wait_opened(inbox) == .Some(other.id.clone())
+            let opened = board.take_snapshot(other.id, 5_000_000_000, { => state_wake(requests) }) ?? []
+            assert opened == other_messages
+            let _ = requests.try_send(Job.NewSession)
+            let .Some(started) = state_wait_opened(inbox) else { assert false; return }
+            assert board.take_snapshot(started, 5_000_000_000, { => state_wake(requests) }) == .Some([])
+            // The one before is not open any more.
+            assert board.take_snapshot(other.id, 100_000_000, { => state_wake(requests) }).is_none()
+            std.tasks.Task.cancel(move worker)
+        }
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(answers)
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(earlier)
+        std.sync.Channel.close(news)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(queue)
+        std.sync.Channel.close(calls)
+        let _ = std.sync.Mutex.into_inner(move side_base)
+        let _ = std.sync.Mutex.into_inner(move review)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Sink.release<Job>(move request_sink)
+        std.sync.Sink.release<Reply>(move answer_sink)
+        std.sync.Sink.release<Msg>(move inbox_sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move answers)
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move earlier)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move calls)
+    }
+}

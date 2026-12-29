@@ -155,10 +155,132 @@ fn draw_options(s: AppState, mut v: tui.View<Msg>, efforts: Vec<Choice>, selecte
     draw_ends(mut v, theme, key_hints(hints), key_hints([("Esc", "close")]))
 }
 
-fn draw_question(theme: Look, question: Question, mut v: tui.View<Msg>, width: u64, height: u64) {
+priv fn question_hint_groups(overflow: bool, at_end: bool, yes_only: bool) -> Vec<(str, str, u8)> {
+    let out: Vec<(str, str, u8)> = []
+    if !overflow || at_end {
+        out.push(("Y", "allow", 1))
+    }
+    out.push(("N", "deny", 2))
+    if !yes_only {
+        out.push(("Shift+Tab", "change mode", 0))
+    }
+    if overflow && !at_end {
+        out.push(("PgDn", "scroll", 0))
+        out.push(("End", "to the end to answer", 0))
+    } else if overflow {
+        out.push(("PgUp", "scroll back", 0))
+    }
+    out
+}
+
+priv fn hint_width(item: (str, str, u8)) -> u64 {
+    gambit.markdown.width_of(item.0) + 1 + gambit.markdown.width_of(item.1)
+}
+
+priv fn wrap_hints(groups: Vec<(str, str, u8)>, cols: u64) -> Vec<Vec<(str, str, u8)>> {
+    let out: Vec<Vec<(str, str, u8)>> = []
+    let line: Vec<(str, str, u8)> = []
+    let used: u64 = 0
+    for group in groups {
+        let width = hint_width(group)
+        let extra = if line.is_empty() { width } else { width + 2 }
+        if !line.is_empty() && used + extra > cols {
+            out.push(std.mem.replace(mut line, []))
+            line.push(group.clone())
+            used = width
+        } else {
+            line.push(group.clone())
+            used += extra
+        }
+    }
+    if !line.is_empty() {
+        out.push(line)
+    }
+    out
+}
+
+priv fn question_hint_rows(overflow: bool, at_end: bool, yes_only: bool, cols: u64) -> u64 {
+    wrap_hints(question_hint_groups(overflow, at_end, yes_only), cols).len()
+}
+
+/// How the rows of a question are shared out.
+@derive(Copy)
+struct QuestionRows {
+    /// Blank lines between the parts.
+    airy: bool = false,
+    /// Rows of the command, or whatever it is about, and whether it has to be scrolled.
+    subject: u64 = 0,
+    overflow: bool = false,
+    /// Rows of a changed file, the line about what is left out included.
+    change: u64 = 0,
+    because: u64 = 0,
+}
+
+/// Rows of a change that are worth more than blank lines.
+const LEAST_CHANGE: u64 = 6
+
+/// Shares out `rows`. The command comes first and is never without a row while there is one at all,
+/// the change gets everything the command leaves, and blank lines are for when there is room.
+priv fn share_rows(rows: u64, subject: u64, change: u64, because: u64, always: u64, yes_only: bool, cols: u64) -> QuestionRows {
+    let hints = question_hint_rows(false, true, yes_only, cols)
+    let parts = 3 + (if change > 0 { 1 } else { 0 }) + (if because > 0 { 1 } else { 0 }) + always
+    for (airy, least) in [(true, LEAST_CHANGE), (false, 1u64)] {
+        let taken = 1 + subject + because + always + hints + (if airy { parts - 1 } else { 0 })
+        if taken + std.num.min(change, least) <= rows {
+            return QuestionRows { airy, subject, change: std.num.min(change, rows - taken), because }
+        }
+    }
+    // The command alone is too long. A row says which lines of it are shown.
+    let most_hints = std.num.max(question_hint_rows(true, false, yes_only, cols), question_hint_rows(true, true, yes_only, cols))
+    let out = QuestionRows { overflow: true, because }
+    let taken = 2 + always + most_hints
+    if out.because > 0 && taken + out.because + 3 > rows {
+        out.because = 1
+    }
+    if taken + out.because >= rows {
+        out.because = 0
+    }
+    let left = if rows > taken + out.because { rows - taken - out.because } else { std.num.min(rows / 4, 1) }
+    out.change = if left > LEAST_CHANGE { std.num.min(change, left / 3) } else { 0 }
+    out.subject = left - out.change
+    out
+}
+
+fn draw_question(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let .Some(question) = s.question.clone() else { return }
+    let theme = s.look.clone()
     let wanted: u64 = if question.change.is_some() { 130 } else { 90 }
     let popup = std.num.min(wanted, if width > 8 { width - 4 } else { width })
     let cols = if popup > 6 { popup - 6 } else { 1 }
+    if s.question_wrap_cols != cols || s.question_wrap_subject != question.subject {
+        s.question_wrap_lines = gambit.markdown.wrap_text(question.subject, cols)
+        s.question_wrap_subject = question.subject.clone()
+        s.question_wrap_cols = cols
+    }
+    let lines = std.mem.replace(mut s.question_wrap_lines, [])
+    let because_lines: Vec<str> = if question.because is .Some(rule) { gambit.markdown.wrap_text("Asked because: ${rule}", cols) } else { [] }
+    // The overlay has a blank line above and below.
+    let rows = if height > 2 { height - 2 } else { 0 }
+    if s.question_change_height != height {
+        s.question_change = if question.change is .Some(change) { change_rows(change, rows) } else { [] }
+        s.question_change_wanted = s.question_change.len()
+        s.question_change_height = height
+        s.question_change_room = s.question_change_wanted
+    }
+    let share = share_rows(rows, lines.len(), s.question_change_wanted, std.num.min(because_lines.len(), if rows > 24 { rows / 4 } else { 2 }), if question.always.is_some() { 1 } else { 0 }, question.yes_only, cols)
+    if question.change is .Some(change) && s.question_change_room != share.change {
+        // One row says how much is left out.
+        s.question_change = if share.change == 0 { [] } else { change_rows(change, if share.change < s.question_change_wanted { share.change - 1 } else { share.change }) }
+        s.question_change_room = share.change
+    }
+    let overflow = share.overflow
+    let first = std.num.min(s.question_scroll, lines.len() - std.num.min(share.subject, lines.len()))
+    s.question_scroll = first
+    s.question_page = share.subject
+    s.question_lines = lines.len()
+    s.question_ready = true
+    let end = std.num.min(first + share.subject, lines.len())
+    let at_end = question_at_end(s)
     v.overlay("question", tui.Overlay {
         width: .fixed(popup.to_u16()),
         background: color(theme, .Header),
@@ -166,37 +288,56 @@ fn draw_question(theme: Look, question: Question, mut v: tui.View<Msg>, width: u
         border_color: color(theme, .Warning),
         backdrop_alpha: BACKDROP,
         padding: .xy(2, 1),
-        gap: 1,
+        gap: if share.airy { 1 } else { 0 },
     }) { mut v =>
-        draw_row(mut v, theme, Row { pieces: [Piece { text: if question.who.is_empty() { "Permission Required" } else { "Permission Required · ${question.who}" }, ink: .Accent, bold: true }] })
-        // The whole command is shown: what is cut off could be what matters.
+        draw_row(mut v, theme, Row { pieces: fit([
+            Piece { text: if question.who.is_empty() && s.zoom.is_some() { "Permission Required · the main conversation" } else if question.who.is_empty() { "Permission Required" } else { "Permission Required · ${question.who}" }, ink: .Accent, bold: true },
+        ], cols) })
+        if overflow {
+            let tail = if at_end { " · end" } else { "" }
+            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "  Lines ${first + 1}–${end} of ${lines.len()}${tail}", ink: .Status }], cols) })
+        }
         v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-            for line in gambit.markdown.wrap_text(question.subject, cols) {
-                draw_row(mut v, theme, Row { pieces: [Piece { text: line.clone(), ink: .User }] })
+            for i in first..end {
+                draw_row(mut v, theme, Row { pieces: [Piece { text: lines[i].clone(), ink: .User }] })
             }
         }
-        if question.change is .Some(change) {
+        if share.change > 0 {
             v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-                for row in change_rows(change, if height > 18 { height - 14 } else { 4 }) {
+                for row in s.question_change {
                     draw_row(mut v, theme, Row { pieces: fit(row.pieces, cols), ground: row.ground })
                 }
             }
         }
-        if question.because is .Some(rule) {
-            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "Asked because of your rules: ${rule}", ink: .Status }], cols) })
+        if share.because > 0 {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                for i in 0..share.because {
+                    let is_cut = i + 1 == share.because && because_lines.len() > share.because
+                    let text = if is_cut { "${gambit.files.shorten(because_lines[i], cols - 2)} …" } else { because_lines[i].clone() }
+                    draw_row(mut v, theme, Row { pieces: fit([Piece { text, ink: .Status }], cols) })
+                }
+            }
         }
-        if question.always is .Some(rule) {
+        if question.always is .Some(rule) && at_end {
             draw_row(mut v, theme, Row { pieces: fit([
                 Piece { text: "A", ink: .Heading, bold: true }, Piece { text: " always allow in this project: ", ink: .Muted }, Piece { text: rule.clone(), ink: .User },
             ], cols) })
             v.on_click(Msg.Click { hit: .Reply(.Always) })
         }
-        v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
-            draw_pieces(mut v, theme, key_hints([("Y", "allow")]))
-            v.on_click(Msg.Click { hit: .Reply(.Allow) })
-            draw_pieces(mut v, theme, key_hints([("N", "deny")]))
-            v.on_click(Msg.Click { hit: .Reply(.Deny) })
-            draw_pieces(mut v, theme, key_hints([("Shift+Tab", "change mode")]))
+        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            for line in wrap_hints(question_hint_groups(overflow, at_end, question.yes_only), cols) {
+                v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
+                    for (key, action, click) in line {
+                        draw_pieces(mut v, theme, key_hints([(key.clone(), action.clone())]))
+                        if click == 1 {
+                            v.on_click(Msg.Click { hit: .Reply(.Allow) })
+                        } else if click == 2 {
+                            v.on_click(Msg.Click { hit: .Reply(.Deny) })
+                        }
+                    }
+                }
+            }
         }
     }
+    s.question_wrap_lines = lines
 }

@@ -24,12 +24,14 @@ const READ_BYTES: u64 = 65_536
 const MAX_CONNECTIONS: u64 = 256
 const IDLE_MS: u64 = 55_000
 
-/// The three forms of an answer.
+/// The forms of an answer.
 @derive(std.Eq, Copy)
 enum Form {
     Chat,
     Responses,
     Messages,
+    Ollama,
+    Bedrock,
 }
 
 fn form_of(provider: Provider) -> Form {
@@ -37,6 +39,8 @@ fn form_of(provider: Provider) -> Form {
         .OpenAI | .ChatGPT | .Codex => .Responses,
         .Anthropic => .Messages,
         .OpenRouter | .LMStudio | .ZAI => .Chat,
+        .Ollama => .Ollama,
+        .Bedrock => .Bedrock,
     }
 }
 
@@ -46,6 +50,8 @@ struct Reader {
     chat: ChatReader = ChatReader {},
     responses: ResponsesReader = ResponsesReader {},
     messages: MessagesReader = MessagesReader {},
+    ollama: OllamaReader = OllamaReader {},
+    bedrock: BedrockReader = BedrockReader {},
 }
 
 fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
@@ -53,6 +59,8 @@ fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event
         .Chat => reader.chat.take(mut draft, data, on_event)?,
         .Responses => reader.responses.take(mut draft, data, on_event)?,
         .Messages => reader.messages.take(mut draft, data, on_event)?,
+        .Ollama => reader.ollama.take(mut draft, data, on_event)?,
+        .Bedrock => reader.bedrock.take(mut draft, data, on_event)?,
     }
 }
 
@@ -62,6 +70,8 @@ fn Reader.finish(reader: Reader, mut draft: Draft, model: ModelName) {
         // Its items are complete when they arrive.
         .Responses => (),
         .Messages => reader.messages.finish(mut draft),
+        .Ollama => (),
+        .Bedrock => reader.bedrock.finish(mut draft),
     }
 }
 
@@ -92,7 +102,7 @@ fn with_access(move request: http.ClientRequest, provider: Provider, access: Acc
 
 /// Only what stays on this machine or in the user's network may go without encryption.
 fn is_own_server(provider: Provider, base_url: str) -> bool {
-    provider == Provider.LMStudio || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
+    provider == Provider.LMStudio || provider == Provider.Ollama || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
 }
 
 fn transport(provider: Provider, base_url: str) -> http.StreamConfig {
@@ -109,14 +119,16 @@ pub fn client_config() -> http.ClientReactorConfig {
     }
 }
 
-fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest fails { ChatError } {
+fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock } fails { ChatError } {
     let (path, body) = match form_of(model.provider) {
         .Responses => ("responses", responses_body(request, model)),
         .Messages => ("messages", messages_body(request, model)),
         .Chat => ("chat/completions", chat_body(request, model)),
+        .Ollama => ("api/chat", ollama_body(request, model)),
+        .Bedrock => return bedrock_request(access, request, model)?,
     }
     let out = with_access(http.ClientRequest.post("${access.base_url}/${path}"), model.provider, access)?
-    out = with_header(out, "Accept", "text/event-stream")?
+    out = with_header(out, "Accept", if form_of(model.provider) == .Ollama { "application/x-ndjson" } else { "text/event-stream" })?
     let betas = if model.provider == Provider.Anthropic { messages_betas(request, model) } else { "" }
     if !betas.is_empty() {
         out = with_header(out, "anthropic-beta", betas)?
@@ -135,6 +147,15 @@ fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http
 /// What a provider says is wrong, from the body of its answer.
 fn read_error(body: str) -> (str, Option<str>) {
     let doc = std.json.Cursor.new(body)
+    // Ollama says `{"error":"..."}` with a word, others with an object.
+    let error_word: Option<str> = try { doc.opt_str("error")? } catch { std.json.Bad { .. } => .None }
+    if error_word is .Some(why) && !why.is_empty() {
+        let text = why.clone()
+        if text.len() > MAX_ERROR {
+            return ("${text[0..text.floor_char_boundary(MAX_ERROR)]}...", .None)
+        }
+        return (text, .None)
+    }
     let place = (doc.opt_field("error") ?? .None) ?? doc
     let limit = usage_limit(place) ?? .None
     // OpenRouter passes on what the provider behind it said.
@@ -142,7 +163,7 @@ fn read_error(body: str) -> (str, Option<str>) {
     if (place.opt_field("metadata") ?? .None) is .Some(metadata) {
         raw = metadata.opt_str("raw") ?? .None
     }
-    let said = (place.opt_str("message") ?? .None) ?? (doc.opt_str("detail") ?? .None) ?? body.trim()
+    let said = (place.opt_str("message") ?? .None) ?? (doc.opt_str("message") ?? .None) ?? (doc.opt_str("detail") ?? .None) ?? body.trim()
     let text = if raw is .Some(more) && !more.is_empty() { "${said} (${more.trim()})" } else { said }
     if text.len() > MAX_ERROR {
         text = "${text[0..text.floor_char_boundary(MAX_ERROR)]}..."
@@ -173,8 +194,100 @@ fn read_rest(mut body: http.BodyHandle) -> str needs { http.Client } {
     std.text.from_utf8_lossy(kept)
 }
 
+/// Reads Ollama's stream: one JSON object for each line, sometimes cut across reads.
+fn read_ollama_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    let reader = Reader { form: .Ollama }
+    let pending: Vec<u8> = []
+    while !stopped() {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return .Some(.Http(error.describe())) }
+        pending.append_move(chunk.data)
+        let from: u64 = 0
+        loop {
+            let line_end: Option<u64> = .None
+            for i in from..pending.len() {
+                if pending[i] == '\n' {
+                    line_end = .Some(i)
+                    break
+                }
+            }
+            let .Some(at) = line_end else { break }
+            let line = std.text.from_utf8_lossy(pending.slice(from, at)).trim().clone()
+            from = at + 1
+            if line.is_empty() {
+                continue
+            }
+            let going = reader.take(mut draft, line, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+            if !going {
+                draft.is_over = true
+                reader.finish(mut draft, model)
+                return .None
+            }
+        }
+        if from > 0 {
+            pending = pending.slice(from, pending.len())
+        }
+        if chunk.done {
+            let rest = std.text.from_utf8_lossy(pending).trim().clone()
+            if !rest.is_empty() {
+                let going = reader.take(mut draft, rest, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+                if !going {
+                    draft.is_over = true
+                    reader.finish(mut draft, model)
+                    return .None
+                }
+            }
+            break
+        }
+    }
+    reader.finish(mut draft, model)
+    .None
+}
+
+/// Reads Bedrock's event stream: framed messages with checksums, and failure frames among them.
+fn read_bedrock_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    let reader = Reader { form: .Bedrock }
+    let stream = EventStream.new()
+    while !stopped() {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return .Some(.Http(error.describe())) }
+        stream.push_bytes(chunk.data)
+        loop {
+            let stepped = match try stream.next() {
+                .Ok(found) => found,
+                .Err(error) => return .Some(.BadStream(error.detail.clone())),
+            }
+            let .Some(frame) = stepped else { break }
+            let kind = EventFrame.header(frame, ":message-type") ?? ""
+            if kind == "exception" || kind == "error" {
+                draft.failure = .Some(exception_frame(frame))
+                return .None
+            }
+            let .Some(name) = EventFrame.header(frame, ":event-type") else { continue }
+            let going = reader.take(mut draft, event_json(name, std.text.from_utf8_lossy(frame.payload)), on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+            if !going {
+                draft.is_over = true
+                reader.finish(mut draft, model)
+                return .None
+            }
+        }
+        if chunk.done {
+            if !stream.is_empty() {
+                return .Some(.BadStream("the answer ended in the middle of an event"))
+            }
+            break
+        }
+    }
+    reader.finish(mut draft, model)
+    .None
+}
+
 /// Reads the answer while it comes. Answers with what went wrong.
 fn read_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    if form_of(model.provider) == .Ollama {
+        return read_ollama_answer(mut body, model, mut draft, on_event, stopped)
+    }
+    if form_of(model.provider) == .Bedrock {
+        return read_bedrock_answer(mut body, model, mut draft, on_event, stopped)
+    }
     let reader = Reader { form: form_of(model.provider) }
     let parser = http.SseParser.new()
     while !stopped() {
@@ -185,6 +298,7 @@ fn read_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on
             let .Some(one) = event else { break }
             let going = reader.take(mut draft, one.data, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
             if !going {
+                draft.is_over = true
                 reader.finish(mut draft, model)
                 return .None
             }
@@ -206,7 +320,7 @@ fn attempt(
     mut draft: Draft,
     on_event: |Event| -> bool,
     stopped: || -> bool,
-) -> Turn needs { http.Client } fails { ChatError } {
+ ) -> Turn needs { http.Client, std.sys.Clock } fails { ChatError } {
     if !is_own_server(model.provider, access.base_url) && !access.base_url.starts_with("https://") {
         fail ChatError.Http { detail: "${access.base_url} is not encrypted" }
     }
@@ -231,10 +345,13 @@ fn attempt(
     if problem is .Some(error) {
         fail error.clone()
     }
-    if !draft.is_begun() && draft.finish_reason.is_none() && !stopped() {
-        fail ChatError.BadStream { detail: "the answer ended before it began" }
+    // Only a complete answer becomes a turn: its tool calls could otherwise run from half an answer.
+    // Some servers end one properly without a reason. Stopping by the user keeps what there is.
+    let is_complete = draft.finish_reason.is_some() || (draft.is_over && draft.is_begun())
+    if !is_complete && !stopped() {
+        fail ChatError.BadStream { detail: "the answer ended before it was complete" }
     }
-    std.mem.replace(mut draft, Draft {}).turn(request.model)
+    std.mem.replace(mut draft, Draft {}).turn(request.model, request.messages)
 }
 
 /// Opens a request, with a new connection when one does not come about.
@@ -261,7 +378,7 @@ fn is_unconnected(error: http.ClientError) -> bool { error is .Request { kind: .
 fn is_passing(error: ChatError) -> bool {
     match error {
         .Http(_) | .BadStream(_) => true,
-        .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
+        .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 424 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
         .InvalidHeader(_) | .Refused(_) => false,
     }
 }
@@ -298,7 +415,7 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         let draft = Draft {}
         let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
             .Ok(turn) => return turn,
-            .Err(error) => error,
+            .Err(error) => named_error(error, model.provider),
         }
         // What was said cannot be taken back.
         if draft.is_begun() || stopped() {

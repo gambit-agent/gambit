@@ -72,6 +72,8 @@ pub enum Job {
     Remember { note: str },
     ListMemories,
     Forget { name: str },
+    /// `/import [setup|memory|chats]`.
+    Import { argument: str },
     /// Use a model from now on, and remember it.
     SetModel { id: str, effort: Option<str>, host: Option<str> },
     SetTheme { id: str },
@@ -84,14 +86,21 @@ pub enum Job {
     ListPlugins,
     ListLanguageServers,
     ListServers,
+    ListSandbox,
+    /// Offer the conversation to a side conversation that has asked for it.
+    OfferToSide,
     /// Summarize older messages.
     Compact { focus: str },
+    /// Summarize where the conversation stands, for the user alone.
+    Recap,
     /// Go back to before the last message, with the files changed since.
     Rewind,
     /// Undo that.
     Redo,
     /// Copy the conversation into a new one.
     Fork,
+    /// Give the conversation a title.
+    Rename { title: str },
 }
 
 /// Work that must not wait for a running turn.
@@ -116,12 +125,22 @@ pub enum Chore {
     Cost { session: str, argument: str, titles: Vec<(str, str)> },
     /// Tell which permission rules apply, or change them.
     Rules { argument: str },
+    /// Tell whether a model judges risky calls, or turn it on or off.
+    AutoReview { argument: str },
+    /// Allow the call the reviewer denied last once.
+    Approve,
     /// Read what a conversation has changed, or everything that is not committed.
     ReadChanges { session: str, all: bool },
     /// The same, only counted, for the sidebar.
     CountChanges { session: str },
     /// Show which conversation was forked from which.
     ShowTree,
+    /// Sign in to an MCP server, waiting for its redirect.
+    McpLogin { name: str },
+    /// `/mcp` with an argument: sign out, or finish a sign-in with a pasted address.
+    McpCommand { argument: str },
+    /// Write the conversation as Markdown.
+    Export { session: str, model: str, argument: str },
     /// Tell what fills the window of the model.
     Context { session: str, model: str, window: u64, mode: gambit.permissions.Mode },
     /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
@@ -165,6 +184,8 @@ pub struct Question {
     pub because: Option<str> = .None,
     /// What a file change would do, as a unified diff.
     pub change: Option<str> = .None,
+    /// Only the yes and no keys answer it; changing the mode to Auto-accept does not.
+    pub yes_only: bool = false,
 }
 
 /// News from the agent worker.
@@ -182,6 +203,8 @@ pub enum Msg {
     /// Questions of a plugin, during the work of the agent `who` or for the conversation.
     AskDialog { who: str, dialog: gambit.tools.Dialog },
     ReviewPlan { plan: str },
+    /// Nobody waits for the answer to the question on the screen any more.
+    Withdraw,
     /// A loop sent this prompt.
     LoopRun { label: str, prompt: str },
     /// Plan mode began or ended.
@@ -204,9 +227,11 @@ pub enum Msg {
     SignInCode { page: str, code: str },
     Sessions { items: Vec<Choice> },
     /// Another conversation is open now.
-    Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str, used: gambit.providers.Usage },
+    Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str, used: gambit.providers.Usage, title: str },
     /// What the conversation is to reach now, or nothing.
     GoalSet { goal: str },
+    /// The title of the conversation now.
+    TitleSet { session: str, title: str },
     Branch { name: str },
     /// Something an agent did.
     Agent { id: str, event: gambit.agent.Event },
@@ -270,11 +295,14 @@ pub struct Setup {
     pub sidebar: bool = true,
     pub session: str = "",
     pub goal: str = "",
+    pub title: str = "",
     /// Folder shown in the header.
     pub place: str = "",
     /// The agent it runs as, or empty.
     pub runs_as: str = "",
     pub piece: ChessPiece = .Pawn,
+    /// Whether pictures are kept for sharp drawing.
+    pub sharp: bool = false,
 }
 
 /// Everything `draw` needs. Owned by `tui.run`.
@@ -294,6 +322,8 @@ pub struct AppState {
     pub session: str,
     /// What the conversation is to reach.
     pub goal: str,
+    /// The title shown in the header and in the terminal's title.
+    pub title: str = "",
     pub place: str,
     pub runs_as: str = "",
     pub branch: str = "",
@@ -317,6 +347,22 @@ pub struct AppState {
     /// Work not yet handed to the worker, oldest first.
     pub jobs: Vec<Job> = [],
     pub question: Option<Question> = .None,
+    /// Whether draw_question has measured this question on screen.
+    pub question_ready: bool = false,
+    /// Wrapped subject lines kept while the text and width stay the same.
+    pub question_wrap_cols: u64 = 0,
+    pub question_wrap_subject: str = "",
+    pub question_wrap_lines: Vec<str> = [],
+    /// Rows of the change in the question, as many as were drawn last. How many there could be is
+    /// counted once for a height; both are forgotten with the question.
+    pub question_change: Vec<Row> = [],
+    pub question_change_height: u64 = 0,
+    pub question_change_wanted: u64 = 0,
+    pub question_change_room: u64 = 0,
+    /// Scroll of the wrapped subject of the question, and its rows as last drawn.
+    pub question_scroll: u64 = 0,
+    pub question_page: u64 = 1,
+    pub question_lines: u64 = 0,
     pub form: Option<Form> = .None,
     pub form_input: tui.TextInputState,
     /// Rows of the form or the plan in view, as last drawn.
@@ -355,6 +401,8 @@ pub struct AppState {
 
     /// Selected row of the slash-command menu.
     pub menu_index: u64 = 0,
+    /// The user moved it, so what was typed in full no longer wins over it.
+    pub menu_moved: bool = false,
     pub files: Vec<str> = [],
     /// Command files, and agents with what they are for.
     pub commands: Vec<SlashCommand> = [],
@@ -382,6 +430,15 @@ pub struct AppState {
     pub image_count: u64 = 0,
     /// Looking at images and long pastes in full.
     pub peek: Option<Peek> = .None,
+    /// Whether pictures are kept for sharp drawing.
+    pub sharp: bool = false,
+    /// How images are drawn sharply, and the size of a cell in pixels.
+    pub image_mode: ImageMode = .Blocks,
+    pub cell_w: u32 = 8,
+    pub cell_h: u32 = 16,
+    /// What the last draw saw, for the screen to draw images.
+    pub image_bands: Vec<ImageBand> = [],
+    pub peek_canvas: Option<PeekCanvas> = .None,
     /// The message that the last answer offered for the next step.
     pub offer: str = "",
 
@@ -392,6 +449,14 @@ pub struct AppState {
     /// The agent whose conversation is shown, and the main one meanwhile.
     pub zoom: Option<str> = .None,
     pub parked: Vec<Block> = [],
+    /// The last side conversation, and a question the host still has to start.
+    pub side: str = "",
+    pub side_start: Option<str> = .None,
+    pub side_count: u64 = 0,
+    /// Side conversations nobody can open any more, to be forgotten by the host.
+    pub drops: Vec<str> = [],
+    /// What side conversations of this conversation have used, also before Gambit was started.
+    pub beside: gambit.usage.Totals = gambit.usage.Totals {},
     /// Messages for a running turn that the model has not read yet.
     pub waiting: Vec<str> = [],
     /// The user wants the last of them back to change it.
@@ -477,7 +542,9 @@ pub fn new_state(move setup: Setup) -> AppState {
         sidebar: setup.sidebar,
         session: setup.session.clone(),
         goal: setup.goal.clone(),
+        title: setup.title.clone(),
         place: setup.place.clone(),
+        sharp: setup.sharp,
         runs_as: setup.runs_as.clone(),
         piece: setup.piece,
     }
@@ -616,10 +683,26 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.offer = last_offer(s.blocks)
             }
         }
-        .Ask(question) => s.question = .Some(question.clone()),
+        .Ask(question) => {
+            s.question = .Some(question.clone())
+            s.question_ready = false
+            s.question_wrap_cols = 0
+            s.question_wrap_subject = ""
+            s.question_wrap_lines = []
+            s.question_change = []
+            s.question_change_height = 0
+            s.question_scroll = 0
+            s.question_page = 1
+            s.question_lines = 0
+        }
         .AskAll { who, questions } => show_form(mut s, Form.new(who, questions)),
         .AskDialog { who, dialog } => show_form(mut s, Form.of_plugin(who, dialog)),
         .ReviewPlan(plan) => s.plan = .Some(PlanReview { text: plan.clone() }),
+        .Withdraw => {
+            s.question = .None
+            s.form = .None
+            s.plan = .None
+        }
         .ModeSet(mode) => {
             s.mode = mode
             s.mode_changed = false
@@ -673,9 +756,22 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             }
         }
         .GoalSet(goal) => s.goal = goal.clone(),
-        .Opened { id, blocks, tokens, goal, used } => {
+        .TitleSet { session, title } => if session == s.session {
+            s.title = title.clone()
+        },
+        .Opened { id, blocks, tokens, goal, used, title } => {
+            // Not one that has answered, and not one that was closed before it was even seen.
+            let cut_off = if task_of(s, s.side) is .Some(task) { !task.status.is_over() } else { showing_side(s) }
+            if !s.side.is_empty() {
+                // Even when the task list has not seen it yet.
+                s.drops.push(s.side.clone())
+            }
+            s.side = ""
+            s.side_start = .None
+            s.beside = gambit.usage.Totals {}
             s.session = id.clone()
             s.goal = goal.clone()
+            s.title = title.clone()
             s.offer = ""
             s.zoom = .None
             s.views = []
@@ -684,8 +780,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.counting_changes = false
             count_changes(mut s)
             s.used = used
-            s.blocks = blocks.clone()
             s.todos = todos_of(blocks)
+            s.blocks = blocks
+            if cut_off {
+                s.blocks.push(Block { kind: .Notice, text: "/side was closed with the conversation it was asked in." })
+            }
             s.laid = []
             s.selection = .None
             s.context = s.overhead + tokens
@@ -748,8 +847,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
     }
 }
 
-/// A saved conversation as it is shown.
-pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
+/// A saved conversation as it is shown, without pictures kept for sharp drawing.
+pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> { blocks_for(records, false) }
+
+/// A saved conversation as it is shown, keeping one copy of each picture when `sharp`.
+pub fn blocks_for(records: Vec<gambit.session.Record>, sharp: bool) -> Vec<Block> {
     let out: Vec<Block> = []
     for record in records {
         let data = record.metadata ?? gambit.session.Metadata {}
@@ -792,7 +894,17 @@ pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
         }
         if record.role == "user" {
             let sent = gambit.mentions.split_attached(text)
-            let images: Vec<Shown> = gambit.session.pictures_of(data).map { picture => shown_of(picture, gambit.pictures.preview(picture)) }
+            let images: Vec<Shown> = []
+            for ai in 0..data.attachments.len() {
+                let one = data.attachments[ai]
+                let small = gambit.pictures.preview_data(one.data)
+                if sharp {
+                    let picture = gambit.providers.Picture { name: one.name.clone(), mime: one.mediaType.clone(), data: one.data.clone() }
+                    images.push(sharp_shown_of(move picture, move small))
+                } else {
+                    images.push(Shown { name: one.name.clone(), bytes: one.data.len() / 4 * 3, small })
+                }
+            }
             out.push(Block { kind: .User, text: sent.content, files: sent.files, images })
             continue
         }

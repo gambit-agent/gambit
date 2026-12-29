@@ -105,6 +105,13 @@ test "calls that matter stay in view" {
     assert call_rows(ran("bash", "{\"command\":\"ls\"}", "", .Cancelled), 0)[0].text() == "• Ran ls (cancelled)"
 }
 
+test "a viewed image shows its path and size" {
+    let viewing = ran("viewImage", "{\"path\":\"shots/a.png\"}", "Viewed image shots/a.png (image/png, 12 KB).", .Completed)
+    let rows = call_rows(viewing, 0)
+    assert rows[0].text() == "• Viewed shots/a.png" && rows[1].text() == "  └ image/png, 12 KB"
+    assert !is_quiet(viewing)
+}
+
 test "edits show what changed" {
     let rows = call_rows(ran("edit", "{\"path\":\"src/a.ts\"}", EDITED, .Completed), 0)
     assert rows[0].text() == "• Edited src/a.ts (+1 -1)"
@@ -172,11 +179,24 @@ test "a message can have several lines, and earlier ones come back with the arro
     assert s.input.text() == "draft a\nb"
 }
 
+test "auto-review commands are chores, and the menu offers them once typed" {
+    let s = state()
+    let _ = enter(mut s, "/auto-review on")
+    assert s.chores == [Chore.AutoReview { argument: "on" }] && s.waiting.is_empty()
+    s.busy = true
+    let _ = enter(mut s, "/approve")
+    assert s.chores[1] == Chore.Approve
+    assert menu_items("/au", s.commands).any { one => one.name == "/auto-review" } && menu_items("/ap", s.commands).any { one => one.name == "/approve" }
+    assert menu_items("/", s.commands).len() == gambit.launch.COMMANDS.len()
+}
+
 test "the command menu filters, completes and runs" {
     let s = state()
     s.input.set_text("/")
     let menu = screen(mut s, 90, 30)
     assert menu.contains("/ — ${gambit.launch.COMMANDS.len()} commands") && menu.contains("/help  command · Show commands and keys") && menu.contains("/themes")
+    s.input.set_text("/si")
+    assert screen(mut s, 90, 30).contains("/side")
     s.input.set_text("/pe")
     let _ = press(mut s, terminal.KEY_TAB)
     assert s.input.text() == "/permissions"
@@ -190,6 +210,26 @@ test "the command menu filters, completes and runs" {
     assert enter(mut s, "/quit") is .Quit
     let _ = enter(mut s, "/bogus x")
     assert last(s).text.starts_with("Unknown command /bogus")
+}
+
+test "the command menu moves with the arrows even when a whole command is typed" {
+    let s = state()
+    s.commands = [SlashCommand { name: "/mcp-extra", description: "extra" }]
+    let _ = enter(mut s, "/mcp")
+    assert s.jobs == [Job.ListServers]
+    s.jobs = []
+    s.busy = false
+    s.input.set_text("/mcp")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs == [Job.Custom { name: "/mcp-extra", argument: "" }]
+    s.jobs = []
+    s.busy = false
+    s.input.set_text("/mcp")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_UP)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.jobs == [Job.ListServers]
 }
 
 test "mentions suggest files and complete them" {
@@ -326,6 +366,7 @@ test "changing to Auto-accept settles a question, unless a rule asked it" {
         let s = state()
         s.mode = .Plan
         apply_msg(mut s, .Ask(Question { subject: "x", because: because.clone() }))
+        let _ = screen(mut s, 100, 40)
         let _ = handle_key(mut s, back_tab)
         assert s.mode == gambit.permissions.Mode.AutoAccept && s.question.is_none() == settled
     }
@@ -424,7 +465,7 @@ test "a saved conversation opens from the picker" {
     let _ = press(mut s, terminal.KEY_ENTER)
     assert s.jobs[1] == Job.OpenSession("1")
     let call = gambit.session.Metadata { toolName: .Some("edit"), toolPreamble: .Some("Fixing it"), toolArgs: .Some(std.json.Value.parse("{\"path\":\"src/a.ts\"}")?), toolResult: .Some(std.json.Value.Str { value: EDITED.clone() }) }
-    apply_msg(mut s, .Opened { id: "77aa88bb", goal: "", blocks: blocks_of([
+    apply_msg(mut s, .Opened { id: "77aa88bb", goal: "", title: "", blocks: blocks_of([
         gambit.session.Record { role: "user", content: "change it" },
         gambit.session.Record { role: "assistant", content: "Fixing it" },
         gambit.session.Record { role: "tool", content: "Edit", metadata: .Some(call) },
@@ -496,6 +537,14 @@ test "calls of servers are asked about with their arguments" {
     assert question_for(call) == "Call MCP tool git:push\n{\n  \"branch\": \"main\"\n}"
     assert question_for(ran("add-mcp-server", "{\"name\":\"x\",\"type\":\"stdio\",\"command\":\"npx\"}", "", .Completed)).starts_with("Add MCP server: x (stdio)\n{")
     assert question_for(ran("webSearch", "{\"query\":\"q\"}", "", .Completed)).starts_with("Search the web: q\n") && question_for(ran("webFetch", "{\"url\":\"https://a.b\"}", "", .Completed)) == "Load web page: https://a.b"
+}
+
+test "a writeStdin question shows the text and the program" {
+    let call = ran("writeStdin", "{\"taskId\":\"t\",\"text\":\"ls\\n\"}", "", .Completed)
+    assert question_for_with(call, "bash") == "Write to running command \"bash\": ls⏎"
+    assert question_for(call) == "Write to running command: ls⏎"
+    let facts = gambit.tools.CallFacts { tool: "writeStdin", command: "m keep.txt\n", typed: ["rm keep.txt\n"], target: "t" }
+    assert question_for_facts(call, "bash", facts) == "Write to running command \"bash\": rm keep.txt⏎"
 }
 
 test "an answer looks the same while it grows as when it is laid out at once" {
@@ -664,4 +713,41 @@ test "a plugin brings a theme, and mistakes in one are named" {
     type_text(mut s, "sea")
     let _ = press(mut s, terminal.KEY_ENTER)
     assert s.look.colors[3] == 0x00CCFF && s.jobs == [Job.SetTheme("deep-sea")]
+}
+
+test "an address pasted for a sign-in is not saved with what was typed" {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    let _ = enter(mut s, "/mcp login remote")
+    let _ = enter(mut s, "/mcp login remote http://127.0.0.1:1/callback?code=secret&state=s")
+    let _ = enter(mut s, "/mcp  login remote  http://127.0.0.1:1/callback?code=secret&state=s")
+    assert s.typed == ["/mcp login remote"]
+}
+
+test "a sign-in that is beginning ends for a logout or for another one" {
+    let chores = std.sync.Channel.new<Chore>(0)
+    let ahead = std.VecDeque.new<Chore>()
+    let _ = chores.send(.ShowTree)
+    let _ = chores.send(.McpCommand { argument: "logout other" })
+    assert !is_sign_in_over(chores, mut ahead, "remote")
+    let _ = chores.send(.McpCommand { argument: "logout remote" })
+    assert is_sign_in_over(chores, mut ahead, "remote")
+    // Nothing is lost, and the order stays.
+    assert ahead.pop_front() == .Some(Chore.ShowTree) && ahead.pop_front() == .Some(Chore.McpCommand { argument: "logout other" })
+    assert ahead.pop_front() == .Some(Chore.McpCommand { argument: "logout remote" }) && ahead.is_empty()
+    let nothing = std.VecDeque.new<Chore>()
+    let _ = chores.send(.McpLogin { name: "other" })
+    assert is_sign_in_over(chores, mut nothing, "remote")
+    std.sync.Channel.release(move chores)
+}
+
+test "/mcp login runs beside the turn, and logout and listing go to the worker" {
+    let s = state()
+    let _ = enter(mut s, "/mcp login remote")
+    assert s.chores == [Chore.McpLogin { name: "remote" }]
+    let _ = enter(mut s, "/mcp logout remote")
+    assert s.chores[s.chores.len() - 1] == Chore.McpCommand { argument: "logout remote" }
+    let _ = enter(mut s, "/mcp login remote http://127.0.0.1:1/callback?code=1&state=s")
+    assert s.chores[s.chores.len() - 1] == Chore.McpCommand { argument: "login remote http://127.0.0.1:1/callback?code=1&state=s" }
+    let _ = enter(mut s, "/mcp")
+    assert s.jobs[s.jobs.len() - 1] == Job.ListServers
 }

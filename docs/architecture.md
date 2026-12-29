@@ -60,6 +60,8 @@ network.
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
+| `gambit.guardian` | Auto-review: a model that judges a call before the user is asked | |
+| `gambit.sandbox` | The OS sandbox for the model's commands: policy, bubblewrap and seatbelt invocations, what this machine can enforce | `std.sys` |
 | `gambit.compaction` | Summarizing older messages | |
 | `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
 | `gambit.hooks` | Commands from `hooks.json` and plugins that hear of certain events, and what their answers mean | `regex` |
@@ -153,5 +155,5 @@ Version 0.25 and earlier wrote the same files, so their conversations can be con
 
 - A package can only do what its `caps` allow, and what the packages it uses are granted.
 - Until a folder is trusted, its hooks, plugins and allow rules do not count.
-- Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing.
+- Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing. The optional [command sandbox](sandbox.md) confines commands the model starts with `bash`; `!` commands and hooks run outside it.
 - Blood's TLS and cryptography have not been audited, and they carry the keys of providers.

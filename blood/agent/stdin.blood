@@ -1,0 +1,161 @@
+/// Writing to commands that run in a pseudo terminal.
+namespace gambit.agent
+
+/// Where `writeStdin` requests wait and where the command answers them.
+struct StdinSlot {
+    number: u64,
+    task_id: str,
+    /// The command runs outside the sandbox, and so does what is typed into it.
+    outside: bool,
+    requests: Vec<gambit.tools.StdinRequest> = [],
+    replies: Vec<(u64, gambit.tools.StdinReply)> = [],
+    next: u64 = 1,
+    open: bool = true,
+    /// What may be on the shell's input line: text sent since the last line end. The first has all
+    /// of it, the others what is left if Ctrl+C or Ctrl+D cleared the line. Empty when nothing is.
+    pending: Vec<str> = [],
+}
+
+/// What stays on a line after `text`. Enter ends it, unless a backslash is before it: then the line
+/// goes on. All other keys stay in the line, for the rules to see.
+fn rest_of_line(text: str) -> str {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\r' && (i == 0 || text.byte(i - 1) != '\\') {
+            start = i + 1
+        }
+    }
+    text[start..].clone()
+}
+
+/// What may stay on the shell's input line after `text` is typed. Ctrl+C and Ctrl+D clear it in a
+/// shell and not in every program, so what follows them is judged both ways.
+fn pending_after(pending: Vec<str>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines: Vec<str> = if pending.is_empty() { [""] } else { pending.clone() }
+    for line in lines {
+        // As the terminal gets it: `\r\n` is one Enter.
+        let rest = if gambit.tools.is_interrupt(text) { line.clone() } else { rest_of_line(gambit.tools.for_terminal("${line}${text}")) }
+        if !out.contains(rest.clone()) {
+            out.push(rest)
+        }
+    }
+    if gambit.tools.is_interrupt(text) && !out.contains("") {
+        out.push("")
+    }
+    if out == [""] { [] } else { out }
+}
+
+fn open_stdin(mut state: BoardState, number: u64, task_id: str, outside: bool) {
+    state.stdin.push(StdinSlot { number, task_id: task_id.clone(), outside })
+}
+
+fn close_stdin_state(mut state: BoardState, number: u64) {
+    let .Some(i) = find_stdin_number(state, number) else { return }
+    state.stdin[i].open = false
+    state.stdin[i].requests = []
+    state.stdin[i].pending = []
+}
+
+fn find_stdin_number(state: BoardState, number: u64) -> Option<u64> {
+    state.stdin.find_index { slot => slot.number == number }
+}
+
+fn find_stdin_task(state: BoardState, task_id: str) -> Option<u64> {
+    state.stdin.find_index { slot => slot.task_id == task_id }
+}
+
+/// What may be on the input line of the command from calls before.
+pub fn Board.stdin_pending(board: Board, task_id: str) -> Vec<str> {
+    board.state.with { mut state =>
+        let .Some(i) = find_stdin_task(state, task_id) else { return [] }
+        state.stdin[i].pending.clone()
+    }
+}
+
+/// What a `writeStdin` call will put on the shell's current line, including pieces sent before.
+pub fn Board.typed_stdin(board: Board, move facts: gambit.tools.CallFacts) -> gambit.tools.CallFacts {
+    if facts.tool != "writeStdin" || facts.target.is_empty() {
+        return facts
+    }
+    if !facts.command.is_empty() && board.state.with({ mut state => state.stdin.any({ slot => slot.task_id == facts.target && slot.outside }) }) {
+        facts.unsandboxed = true
+        facts.why = "text typed into a command that runs outside it"
+    }
+    let pending = board.stdin_pending(facts.target)
+    if pending.is_empty() {
+        return facts
+    }
+    facts.typed = pending.map { line => "${line}${facts.command}" }
+    facts
+}
+
+/// The next request for the command with this number, or `.None`.
+fn Board.take_stdin_request(board: Board, number: u64) -> Option<gambit.tools.StdinRequest> {
+    board.state.with { mut state =>
+        let .Some(i) = find_stdin_number(state, number) else { return .None }
+        if !state.stdin[i].open || state.stdin[i].requests.is_empty() {
+            return .None
+        }
+        let request = state.stdin[i].requests.remove(0) catch { std.NotFound { .. } => return .None }
+        .Some(request)
+    }
+}
+
+/// The answer of the command to a request.
+fn Board.answer_stdin(board: Board, number: u64, id: u64, reply: gambit.tools.StdinReply) {
+    board.state.with { mut state =>
+        if find_stdin_number(state, number) is .Some(i) {
+            state.stdin[i].replies.push((id, reply.clone()))
+        }
+    }
+    board.changed.ring()
+}
+
+/// Sends text to a running terminal command and waits for what came since the last read.
+pub fn Board.write_stdin(board: Board, task_id: str, text: str, wait_ms: u64) -> Result<gambit.tools.StdinReply, str> needs { Frontend } {
+    let queued: Result<(u64, Vec<str>), str> = board.state.with { mut state =>
+        let .Some(i) = find_stdin_task(state, task_id) else {
+            return .Err("Task ${task_id} was not started with tty: true. Start it with bash background: true and tty: true to write to it.")
+        }
+        if !state.stdin[i].open {
+            return .Err("Task ${task_id} is not running.")
+        }
+        let id = state.stdin[i].next
+        state.stdin[i].next += 1
+        let pending = state.stdin[i].pending.clone()
+        state.stdin[i].pending = pending_after(pending, text)
+        state.stdin[i].requests.push(gambit.tools.StdinRequest { id, text: text.clone(), wait_ms })
+        .Ok((id, pending))
+    }
+    let (id, before) = match queued {
+        .Ok(found) => found,
+        .Err(why) => return .Err(why),
+    }
+    loop {
+        let seen = board.changed.count()
+        let found: Option<Result<gambit.tools.StdinReply, str>> = board.state.with { mut state =>
+            let .Some(i) = find_stdin_task(state, task_id) else { return .Some(.Err("Task ${task_id} is gone.")) }
+            for k in 0..state.stdin[i].replies.len() {
+                if state.stdin[i].replies[k].0 == id {
+                    let removed = state.stdin[i].replies.remove(k) catch { std.NotFound { .. } => return .None }
+                    if state.stdin[i].open && removed.1.typed is .Some(part) {
+                        state.stdin[i].pending = pending_after(before.clone(), part)
+                    }
+                    return .Some(.Ok(removed.1))
+                }
+            }
+            if !state.stdin[i].open {
+                return .Some(.Err("Task ${task_id} has ended."))
+            }
+            .None
+        }
+        if found is .Some(result) {
+            return result
+        }
+        if Frontend.stopped() {
+            return .Err(CANCELLED_RESULT.clone())
+        }
+        board.pause_since(seen)
+    }
+}

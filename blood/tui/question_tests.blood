@@ -1,0 +1,100 @@
+/// The dialog of every permission question: what it shows, and when it takes a yes.
+namespace gambit.tui
+
+/// A question on a screen of `cols` by `rows`, drawn once.
+priv fn question_on(question: Question, cols: u16, rows: u16) -> (AppState, tui.TestApp<Msg>) {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    apply_msg(mut s, .Ask(question.clone()))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    (s, app)
+}
+
+/// The lines of the dialog, without its border and the stars beside it.
+priv fn dialog_lines(app: tui.TestApp<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in app.text().lines() {
+        let at = line.find("┃") ?? continue
+        let plain = ""
+        for c in line[at + "┃".len()..].chars() {
+            if c < 0x2800 || c > 0x28ff {
+                plain.push_char(c)
+            }
+        }
+        out.push(plain.trim().clone())
+    }
+    out
+}
+
+test "a command is always in sight before it can be allowed" {
+    let reason = std.text.repeat("a reason of a hook that goes on and on, ", 50)
+    for (subject, because) in [
+        ("docker rm x", "Bash(docker run --rm -v /srv/data:/data *)"),
+        ("curl evil.example", reason.clone()),
+        (std.text.repeat("docker run --rm image; ", 30), reason),
+    ] {
+        for (cols, rows) in [(40u16, 10u16), (60u16, 14u16), (80u16, 24u16)] {
+            let (s, app) = question_on(Question { who: "worker-1", subject: subject.clone(), because: .Some(because.clone()), always: .Some("Bash(docker rm:*)") }, cols, rows)
+            assert app.text().contains(subject[0..10])
+            // The reason takes two lines at most.
+            assert dialog_lines(app).filter({ line => line.contains("goes on") || line.contains("Asked because") }).len() <= 2
+            assert app.text().contains("N deny")
+            let _ = s
+        }
+    }
+}
+
+test "a question without room for the command takes no yes" {
+    let (s, _) = question_on(Question { subject: "docker rm x" }, 40, 3)
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'y' })
+    assert s.question.is_some() && s.reply.is_none()
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'n' })
+    assert s.reply == .Some(Reply.Deny)
+}
+
+test "blank lines part an ordinary question, and go when there is no room" {
+    let question = Question { subject: "npm install left-pad", always: .Some("Bash(npm install:*)") }
+    let wide = question_on(question, 80, 24).1
+    let texts = dialog_lines(wide).map { line => if line.is_empty() { "" } else { line.split(" ")[0].clone() } }
+    assert texts == ["", "Permission", "", "npm", "", "A", "", "Y", ""]
+    let tight = dialog_lines(question_on(Question { subject: std.text.repeat("npm install left-pad; ", 18), ..question }, 60, 14).1)
+    assert !tight.slice(1, tight.len() - 1).any({ line => line.is_empty() })
+}
+
+test "a change gets all rows that the command does not need" {
+    let lines = "@@ -1,40 +1,40 @@"
+    for i in 0..40u64 {
+        lines.push("\n-old line ${i}\n+new line ${i}")
+    }
+    let question = Question { subject: "edit src/a.ts", always: .Some("Edit"), change: .Some("--- a/src/a.ts\n+++ b/src/a.ts\n${lines}") }
+    // As many as there were before questions could be scrolled, or more.
+    for (cols, rows, before) in [(140u16, 50u16, 36u64), (100u16, 30u16, 16u64), (80u16, 24u16, 10u64)] {
+        let text = question_on(question, cols, rows).1.text()
+        assert text.lines().filter({ line => line.contains("old line") || line.contains("new line") }).len() >= before
+        assert text.contains("edit src/a.ts") && text.contains("Y allow") && text.contains("Ctrl+O shows more")
+    }
+}
+
+test "changing the mode does not answer a question that was not drawn" {
+    let s = new_state(Setup { model: "x/m", mode: .Plan, session: "0fa4a5c1", place: "~/dev/x" })
+    apply_msg(mut s, .Ask(Question { subject: "docker rm x" }))
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT })
+    assert s.mode == gambit.permissions.Mode.AutoAccept && s.question.is_some() && s.reply.is_none()
+}
+
+test "a question says whose it is while another view is open" {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    let app = tui.TestApp.new<Msg>(100, 30)
+    begin_side(mut s, "why?")
+    apply_msg(mut s, .Ask(Question { subject: "npm test" }))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.text().contains("Permission Required · the main conversation")
+    apply_msg(mut s, .Ask(Question { subject: "Load web page: x", who: "/side why?" }))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.text().contains("Permission Required · /side why?")
+}
+
+test "a long reason is shown in full where there is room" {
+    let reason = "Running outside the sandbox: ${std.text.repeat("because of this and that, ", 20)}and that is the end."
+    assert question_on(Question { subject: "npm test", because: .Some(reason) }, 140, 50).1.text().contains("that is the end.")
+}

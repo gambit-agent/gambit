@@ -4,6 +4,12 @@ priv fn here() -> Place { Place { root: "/w", home: .Some("/home/u") } }
 
 priv fn bash(command: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "bash", command: command.clone() } }
 
+priv fn stdin(text: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "writeStdin", command: text.clone(), target: "t" } }
+
+priv fn stdin_typed(command: str, typed: str) -> gambit.tools.CallFacts {
+    gambit.tools.CallFacts { tool: "writeStdin", command: command.clone(), typed: [typed.clone()], target: "t" }
+}
+
 priv fn on_file(tool: str, path: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: tool.clone(), paths: [path.clone()] } }
 
 /// What `rules`, given as `deny Bash(x)`, say about a call.
@@ -40,7 +46,7 @@ test "a rule about editing covers every way to edit, one about reading every way
             assert ruled(["deny Edit"], on_file(tool, "a")) == .Some(.Deny)
             assert ruled(["deny Write"], on_file(tool, "a")) == .Some(.Deny)
         }
-        for tool in ["read", "grep", "lsp", "glob"] {
+        for tool in ["read", "viewImage", "grep", "lsp", "glob"] {
             assert ruled(["deny Read(src/**)"], on_file(tool, "src/a.ts")) == .Some(.Deny)
         }
         let two = gambit.tools.CallFacts { tool: "patchFile", paths: ["ok.ts", "src/x.ts"] }
@@ -48,6 +54,35 @@ test "a rule about editing covers every way to edit, one about reading every way
         assert ruled(["allow Edit(src/**)"], two).is_none()
         assert ruled(["allow Edit(src/**)"], on_file("edit", "src/deep/x.ts")) == .Some(.Allow)
         assert ruled(["allow Edit(src/**)"], on_file("edit", "src/../a.ts")).is_none()
+    }
+}
+
+test "paths with spaces around them are seen as the tools see them" {
+    provide { std.sys.MemFs } {
+        let spaced = gambit.tools.call_facts("viewImage", "{\"path\":\" secret/hidden.png\"}")
+        assert spaced.paths == ["secret/hidden.png"] && ruled(["deny viewImage(secret/**)"], spaced) == .Some(.Deny)
+        let padded = gambit.tools.call_facts("read", "{\"path\":\" pic.png \"}")
+        assert padded.paths == ["pic.png"] && ruled(["ask Read(pic.png)"], padded) == .Some(.Ask)
+        // A file whose name really begins with a space keeps that space.
+        let real = gambit.tools.call_facts("read", "{\"path\":\" ./ secret/hidden.png \"}")
+        assert real.paths == ["./ secret/hidden.png"] && ruled(["deny Read(./ secret/**)"], real) == .Some(.Deny) && ruled(["deny Read(**/ secret/**)"], real) == .Some(.Deny)
+    }
+}
+
+test "ViewImage is known by its other spelling" {
+    provide { std.sys.MemFs } {
+        assert explain_invalid("ViewImage(secret/**)").is_none()
+        assert ruled(["deny ViewImage"], on_file("viewImage", "pic.png")) == .Some(.Deny)
+        assert ruled(["deny ViewImage(secret/**)"], on_file("viewImage", "secret/a.png")) == .Some(.Deny)
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "ViewImage(secret/**)", source: .Here }], "viewImage")
+        assert !guard.allows("secret/a.png", "/w/secret/a.png")
+        // It says nothing about searches. `Read` is about all of them.
+        for tool in ["read", "grep", "glob", "lsp"] {
+            assert ReadGuard.new(here(), [Rule { action: .Deny, text: "ViewImage(secret/**)", source: .Here }], tool).allows("secret/a.png", "/w/secret/a.png")
+        }
+        for tool in ["read", "grep", "glob", "lsp", "viewImage"] {
+            assert !ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(secret/**)", source: .Here }], tool).allows("secret/a.png", "/w/secret/a.png")
+        }
     }
 }
 
@@ -61,7 +96,7 @@ test "paths match by name anywhere, or from the project" {
     ]
     provide { std.sys.MemFs } {
         for (pattern, target, expected) in cases {
-            let answer = matches_path(here(), pattern, target)
+            let answer = is_named(here(), pattern, names_of(here(), target), true)
             if answer != expected {
                 let _ = dbg("${pattern} on ${target}")
             }
@@ -75,14 +110,14 @@ test "a link to a forbidden file is that file" {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/.env", "x")?
         std.sys.Fs.symlink("/w/.env", "/w/innocent.txt")?
-        assert matches_path(here(), ".env", "innocent.txt")
+        assert is_named(here(), ".env", names_of(here(), "innocent.txt"), true)
     }
 }
 
 test "searches leave out what may not be read, by either name" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w")?
-        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }])
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }], "grep")
         assert guard.denied.len() == 2
         assert !guard.allows(".env", "/w/.env") && !guard.allows("web/.env", "/w/web/.env")
         assert !guard.allows("linked/x", "/secret/x") && !guard.allows("innocent.txt", "/w/.env")
@@ -115,12 +150,83 @@ test "modes decide what no rule speaks about" {
     assert Mode.AutoAccept.decide(run) == .Allow && Mode.AutoAccept.decide(write) == .Allow
     assert Mode.Normal.decide(on_file("read", "a")) == .Allow && Mode.Normal.decide(write) == .Ask && Mode.Normal.decide(look) == .Ask
     assert Mode.Plan.decide(look) == .Allow && Mode.Plan.decide(run) == .Deny && Mode.Plan.decide(write) == .Deny
+    assert Mode.Plan.decide(on_file("viewImage", "a.png")) == .Allow && Mode.Normal.decide(on_file("viewImage", "a.png")) == .Allow
     assert Mode.AcceptEdits.decide(write) == .Allow && Mode.AcceptEdits.decide(look) == .Allow && Mode.AcceptEdits.decide(run) == .Ask
     // What an agent does is judged by the same mode, so starting one is nothing more.
     let agent = gambit.tools.CallFacts { tool: "runAgents", roles: ["worker"] }
     assert Mode.AcceptEdits.decide(agent) == .Allow && Mode.Plan.decide(agent) == .Allow && Mode.Normal.decide(agent) == .Ask
     assert Mode.AutoAccept.next().next().next() == Mode.AutoAccept
     assert Mode.parse("acceptEdits") == .Some(.AcceptEdits) && Mode.parse("yolo").is_none()
+}
+
+test "text written to a shell is treated like a command" {
+    provide { std.sys.MemFs } {
+        // Modes treat writeStdin like bash.
+        assert Mode.AutoAccept.decide(stdin("ls\n")) == .Allow
+        assert Mode.Normal.decide(stdin("ls\n")) == .Ask
+        assert Mode.AcceptEdits.decide(stdin("ls\n")) == .Ask
+        assert Mode.Plan.decide(stdin("ls\n")) == .Deny
+        // Bash rules cover what is typed into an open shell.
+        assert ruled(["deny Bash(rm:*)"], stdin("rm -rf /tmp/x\n")) == .Some(.Deny)
+        assert ruled(["deny Bash(git push:*)"], stdin("git status\ngit push\n")) == .Some(.Deny)
+        assert ruled(["deny Bash(rm:*)"], stdin("ls\n")).is_none()
+        assert ruled(["allow Bash(git:*)"], stdin("git status\n")) == .Some(.Allow)
+        assert ruled(["allow Bash(git:*)"], stdin("rm -rf /tmp/x\n")).is_none()
+        assert ruled(["deny Bash"], stdin("ls\n")) == .Some(.Deny)
+        // Enter is also sent as a carriage return, and what is taken back does not hide a command.
+        for text in ["true\rrm x\r", "r\\\r\nm x\n", "echo\x17rm x\n", "echo a\x03rm x\n", "r\x1b[Dm x\nrm x\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin(text)) == .Some(.Deny)
+        }
+        // What Backspace takes back is another thing in each program, so nobody guesses.
+        for text in ["rx\x7fm x\n", "rm x #\x08\x08\x08\x08\x08\x08\n", "echo a\x15rm x\n", "Xe\u{301}\x7f\x7frm x\n", "z\u{c8}rm x\n", "echo \u{e9}\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin(text)) is .Some(.Deny | .Ask) && ruled(["deny Bash(git:*)"], stdin(text)) == .Some(.Ask)
+            assert ruled(["allow Bash"], stdin(text)) == .Some(.Allow) && ruled(["allow Bash(echo:*)", "allow Bash(rm:*)"], stdin(text)).is_none()
+        }
+        // Ctrl+C and Ctrl+D alone pass. What follows is looked at with and without what was there.
+        for key in ["\u{3}", "\u{4}"] {
+            assert ruled(["deny Bash(rm:*)"], stdin_typed(key, "echo a${key}")).is_none()
+        }
+        for (whole, rest) in [("rm x\n", "m x\n"), ("echo rm x\n", "rm x\n")] {
+            let call = gambit.tools.CallFacts { tool: "writeStdin", command: "x\n", typed: [whole.clone(), rest.clone()], target: "t" }
+            assert ruled(["deny Bash(rm:*)"], call) == .Some(.Deny) && ruled(["allow Bash(echo:*)"], call).is_none() && suggest(call).is_none()
+        }
+        assert ruled(["allow Bash(echo:*)"], stdin("echo a\n")) == .Some(.Allow)
+        for text in ["echo a\rrm x\r", "echo a\nrm x\n", "echo a\x15rm x\n", "echo a\x17\x17rm x\n", "echo \x1b[A\n"] {
+            assert ruled(["allow Bash(echo:*)"], stdin(text)) != .Some(.Allow)
+        }
+        // writeStdin rules work too.
+        assert ruled(["deny WriteStdin(rm:*)"], stdin("rm -rf /tmp/x\n")) == .Some(.Deny)
+        assert ruled(["allow WriteStdin(ls)"], stdin("ls\n")) == .Some(.Allow)
+        assert ruled(["allow WriteStdin(ls)"], stdin("ls -la\n")).is_none()
+        assert explain_invalid("WriteStdin(ls)").is_none()
+        assert suggest(stdin("ls\n")) == .Some("WriteStdin(ls)") && suggest(stdin("\u{3}")).is_none()
+        // A command sent in pieces is checked as one line, with or without a line end.
+        let piece = gambit.tools.CallFacts { tool: "writeStdin", command: "m -rf /tmp/x\n", typed: ["rm -rf /tmp/x\n"], target: "t" }
+        assert ruled(["deny Bash(rm:*)"], piece) == .Some(.Deny)
+        assert suggest(piece) == .Some("WriteStdin(rm -rf /tmp/x)")
+        let no_end = gambit.tools.CallFacts { tool: "writeStdin", command: "rm -rf /tmp/x", typed: ["rm -rf /tmp/x"], target: "t" }
+        assert ruled(["deny Bash(rm:*)"], no_end) == .Some(.Deny)
+        // Control keys the shell keeps in the line do not hide the command.
+        for typed in ["r\u{4}m keep.txt\n", "r\u{5}m keep.txt\n", "r\u{0}m keep.txt\n", "r\u{c}m keep.txt\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin_typed("m keep.txt\n", typed)) == .Some(.Deny)
+        }
+        // Other keys are not guessed: with a rule about Bash they ask, or are refused where nobody can ask.
+        for typed in ["\u{5}", "\u{1b}[A", "\u{9}", "echo \u{5}hi\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin_typed(typed, typed)) == .Some(.Ask)
+            assert ruled(["ask Bash(rm:*)"], stdin_typed(typed, typed)) == .Some(.Ask)
+        }
+        assert ruled(["ask Bash(rm:*)"], stdin_typed("m keep.txt\n", "r\u{5}m keep.txt\n")) == .Some(.Ask)
+        assert ruled(["deny Bash(rm:*)"], stdin_typed("echo hi\n", "echo hi\n")).is_none()
+        // Reading never asks. Only a rule against the tool itself forbids it.
+        let read = gambit.tools.call_facts("writeStdin", "{\"taskId\":\"t\",\"text\":\"\"}")
+        assert ruled(["ask WriteStdin", "ask Bash", "deny Bash", "deny Bash(rm:*)"], read).is_none() && ruled(["deny WriteStdin"], read) == .Some(.Deny)
+        for mode in [Mode.Plan, Mode.Normal, Mode.AcceptEdits] {
+            assert mode.decide(read) == .Allow
+        }
+        // Without such rules nothing changes.
+        assert ruled([], stdin_typed("\u{5}", "\u{5}")).is_none()
+        assert ruled(["allow Bash(ls)"], stdin_typed("\u{5}", "\u{5}")).is_none()
+    }
 }
 
 test "rules and modes together" {
@@ -176,7 +282,7 @@ test "an unreadable rules file asks, hides files, and is not overwritten" {
         let judge = Judge.new("/home/u/.gambit", "/w")
         let ruling = judge.ruling(bash("ls")) ?? Ruling { action: .Allow, rule: "" }
         assert ruling.action == Action.Ask && ruling.rule.starts_with("Could not read the permission rules")
-        assert !judge.read_guard().allows("a.txt", "/w/a.txt")
+        assert !judge.read_guard("grep").allows("a.txt", "/w/a.txt")
         assert (try judge.store.add(.Allow, "Edit", false)).is_err()
         assert std.sys.Fs.read_text("/home/u/.gambit/permission-rules.json")? == broken
     }
@@ -199,7 +305,7 @@ test "hooks advise, and the user's rules come first" {
     let allows = Advice { allows: true }
     let deny = Ruling { action: .Deny, rule: "Bash" }
     assert heed(.Some(deny.clone()), asks) == .Some(deny.clone()) && heed(.Some(deny.clone()), allows) == .Some(deny)
-    assert heed(.None, asks) == .Some(Ruling { action: .Ask, rule: "look twice" }) && heed(.None, allows) == .Some(Ruling { action: .Allow, rule: "a hook" })
+    assert heed(.None, asks) == .Some(Ruling { action: .Ask, rule: "look twice" }) && heed(.None, allows) == .Some(Ruling { action: .Allow, rule: "a hook", from_hook: true })
     let ask = Ruling { action: .Ask, rule: "Bash" }
     assert heed(.Some(ask.clone()), allows) == .Some(ask) && heed(.None, Advice {}).is_none()
 }
@@ -262,4 +368,149 @@ test "a rule for one kind of agent is about every call that starts it" {
             assert evaluate(place, [Rule { action: .Allow, text: "Agent(worker)", source: .Here }], call).is_some() == all
         }
     }
+}
+
+/// What the rules say about writing `target` for a call made in `folder`. Gambit was opened in `root`.
+priv fn on_write(root: str, folder: str, rule: str, target: str) -> Option<Action> needs { std.sys.Fs } {
+    let judge = Judge { store: RuleStore { data_dir: "/data", project: "/repo", trusted: true }, root: root.clone(), home: .None }
+    let at = rule.find(" ") ?? 0
+    let (action, text) = (rule[0..at].clone(), rule[at + 1..].clone())
+    let ruling = evaluate(place(judge.called_from(folder) ?? judge), [Rule { action: Action.parse(action) ?? .Deny, text, source: .Here }], on_file("write", target))
+    if ruling is .Some(said) { .Some(said.action) } else { .None }
+}
+
+test "what stops something holds in a worktree and in the project" {
+    provide { std.sys.MemFs } {
+        // Gambit was opened in a folder of the repository, and so the agent works in one as well.
+        let tree = "/data/worktrees/repo-abc"
+        std.sys.Fs.make_dir_all("${tree}/.git")?
+        std.sys.Fs.make_dir_all("${tree}/web")?
+        for folder in ["${tree}/web", "/repo/web"] {
+            for target in ["${tree}/web/lib/a.ts", "${tree}/lib/a.ts", "/repo/web/lib/a.ts", "/repo/lib/a.ts", "lib/a.ts", "../lib/a.ts"] {
+                // From the project alone, nobody knows of the worktree.
+                if folder == "/repo/web" && target.starts_with(tree) {
+                    continue
+                }
+                assert on_write("/repo/web", folder, "deny Edit(lib/**)", target) == .Some(Action.Deny)
+                assert on_write("/repo/web", folder, "ask Edit(lib/**)", target) == .Some(Action.Ask)
+            }
+            for name in ["hooks.json", "permissions.json", "plugins/x.lua"] {
+                assert on_write("/repo/web", folder, "allow Edit", "/repo/.gambit/${name}") == .Some(Action.Ask) && on_write("/repo/web", folder, "allow Edit", "../.gambit/${name}") == .Some(Action.Ask)
+            }
+        }
+        assert on_write("/repo/web", "${tree}/web", "allow Edit", "${tree}/.gambit/hooks.json") == .Some(Action.Ask) && on_write("/repo/web", "${tree}/web", "allow Edit", "${tree}/web/.gambit/hooks.json") == .Some(Action.Ask)
+    }
+}
+
+test "what is allowed does not grow with the folders that are looked at" {
+    provide { std.sys.MemFs } {
+        let tree = "/data/worktrees/repo-abc"
+        let rule = "allow Edit(src/**)"
+        assert on_write("/repo", "/repo", rule, "src/a.ts") == .Some(Action.Allow) && on_write("/repo", tree, rule, "src/a.ts") == .Some(Action.Allow)
+        assert on_write("/repo", tree, rule, "/repo/src/a.ts") == .Some(Action.Allow)
+        // Paths that the rule did not cover before there were worktrees to look at.
+        assert on_write("/repo", tree, rule, "${tree}/src/a.ts").is_none()
+        assert on_write("/repo/web", "/repo/web", rule, "/repo/src/a.ts").is_none() && on_write("/repo/web", "/repo/web", rule, "../src/a.ts").is_none()
+        // Read from the project it would be in `src`, but it is not where the agent works.
+        assert on_write("/repo/web", tree, rule, "../web/src/a.ts").is_none()
+    }
+}
+
+test "rules hold when the project is behind a link, for files that do not exist yet as well" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/disk/repo/src/secret")?
+        std.sys.Fs.make_dir_all("/disk/repo/.gambit")?
+        std.sys.write_text("/disk/repo/src/secret/old.ts", "x")?
+        std.sys.Fs.symlink("/disk/repo", "/repo")?
+        std.sys.Fs.symlink("/disk/repo/.gambit", "/disk/repo/notes")?
+        for name in ["old.ts", "new.ts"] {
+            for target in ["/disk/repo/src/secret/${name}", "/repo/src/secret/${name}", "src/secret/${name}"] {
+                for folder in ["/repo", "/data/worktrees/x"] {
+                    if folder == "/data/worktrees/x" && target.starts_with("src") {
+                        continue
+                    }
+                    assert on_write("/repo", folder, "deny Edit(src/secret/**)", target) == .Some(Action.Deny)
+                }
+            }
+        }
+        for target in ["/disk/repo/.gambit/hooks.json", "/repo/notes/hooks.json", "notes/plugins/x.lua"] {
+            assert on_write("/repo", "/repo", "allow Edit", target) == .Some(Action.Ask)
+        }
+        let judge = Judge { store: RuleStore { data_dir: "/data", project: "/repo", trusted: true }, root: "/repo", home: .None }
+        let guard = ReadGuard.new(place(judge.called_from("/data/worktrees/x") ?? judge), [Rule { action: .Deny, text: "Read(src/secret/**)", source: .Here }], "grep")
+        assert !guard.allows("src/secret/a.ts", "/data/worktrees/x/src/secret/a.ts") && !guard.allows("link/a.ts", "/disk/repo/src/secret/a.ts") && guard.allows("src/a.ts", "/data/worktrees/x/src/a.ts")
+    }
+}
+
+@target(os: "windows")
+test "on Windows neither case nor slashes hide a file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("GambitRules")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let repo = gambit.paths.join(root, "Repo")
+        let tree = gambit.paths.join(root, "Tree")
+        std.sys.Fs.make_dir_all(gambit.paths.join(repo, ".gambit"))?
+        std.sys.Fs.make_dir_all(gambit.paths.join(tree, "src"))?
+        let judge = Judge { store: RuleStore { data_dir: root.clone(), project: repo.clone(), trusted: true }, root: repo.clone(), home: .None }
+        let rules: Vec<Rule> = [Rule { action: .Deny, text: "Edit(src/Secret/**)", source: .Here }, Rule { action: .Allow, text: "Edit", source: .Here }]
+        for (target, expected) in [
+            ("${std.text.upper(repo)}\\SRC\\secret\\a.ts", Action.Deny),
+            ("${gambit.paths.to_slash(std.text.lower(tree))}/src/SECRET/a.ts", Action.Deny),
+            ("SRC\\secret/a.ts", Action.Deny),
+            ("${std.text.lower(repo)}/.GAMBIT\\Hooks.json", Action.Ask),
+            ("${std.text.upper(tree)}\\.gambit\\HOOKS.JSON", Action.Ask),
+            ("${tree}\\src\\a.ts", Action.Allow),
+        ] {
+            let ruling = evaluate(place(judge.called_from(std.text.lower(tree)) ?? judge), rules, gambit.tools.CallFacts { tool: "write", paths: [target.clone()] })
+            assert ruling is .Some(said) && said.action == expected
+        }
+    }
+}
+
+
+test "a command outside the sandbox always asks unless a rule allows it" {
+    let outside = gambit.tools.CallFacts { tool: "bash", command: "npm install", unsandboxed: true, why: "needs postinstall", sandbox: gambit.sandbox.State.Active }
+    // Every mode asks, including Auto-accept and Plan for a read-only command.
+    for mode in [Mode.AutoAccept, Mode.Normal, Mode.AcceptEdits] {
+        assert decide(mode, .None, outside) is .Ask { because: .Some(why) } && why.contains("needs postinstall")
+    }
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash(npm install:*)", from_hook: false }), outside) == Outcome.Allow
+    // A broad rule that allows every bash command is not a decision to run outside the sandbox.
+    for broad in ["Bash", "Bash(*)", "Bash(*:*)", "Bash(:*)", "Bash(**)", "Bash( * )", "Bash(**:**)"] {
+        assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: broad.clone(), from_hook: false }), outside) is .Ask { .. }
+    }
+    // A hook's yes is not a rule that allows it.
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "a hook", from_hook: true }), outside) is .Ask { .. }
+    // Deny still wins, and Plan still refuses commands that change things.
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Deny, rule: "Bash" }), outside) is .Deny { .. }
+    assert decide(Mode.Plan, .None, gambit.tools.CallFacts { tool: "bash", command: "rm -rf /", unsandboxed: true, why: "x", sandbox: gambit.sandbox.State.Active }) is .Deny { .. }
+    // A read-only command in Plan still asks to run outside the sandbox.
+    assert decide(Mode.Plan, .None, gambit.tools.CallFacts { tool: "bash", command: "ls", unsandboxed: true, why: "x", sandbox: gambit.sandbox.State.Active }) is .Ask { .. }
+    // With the sandbox off, the argument changes nothing.
+    let off = gambit.tools.CallFacts { tool: "bash", command: "ls", unsandboxed: true, why: "x" }
+    assert decide(Mode.AutoAccept, .None, off) == Outcome.Allow
+}
+
+test "adding an MCP server asks while the sandbox is on, because it runs outside" {
+    let call = gambit.tools.CallFacts { tool: "add-mcp-server", sandbox: gambit.sandbox.State.Active }
+    assert decide(Mode.AutoAccept, .None, call) is .Ask { always: .None, because: .Some(why) } && why.contains("outside the sandbox")
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "a hook", from_hook: true }), call) is .Ask { .. }
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "add-mcp-server" }), call) == Outcome.Allow
+    assert decide(Mode.AutoAccept, .None, gambit.tools.CallFacts { tool: "add-mcp-server" }) == Outcome.Allow
+}
+
+test "when the sandbox is on but unavailable, commands are refused with the reason" {
+    let call = gambit.tools.CallFacts { tool: "bash", command: "ls", sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }
+    match decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash" }), call) {
+        .Deny { reason } => assert reason.contains("not available on this system: no sandbox on this system: test") && reason.contains("unsandboxed: true"),
+        _ => assert false,
+    }
+    // Asking to run outside, as a rule allows it, is the way through.
+    let outside = gambit.tools.CallFacts { tool: "bash", command: "ls", unsandboxed: true, why: "test", sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }
+    assert decide(Mode.AutoAccept, .None, outside) is .Ask { because: .Some(why) } && why.contains("not available")
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash(ls)" }), outside) == Outcome.Allow
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash" }), outside) is .Ask { .. }
+    // Other tools are not about the sandbox.
+    assert decide(Mode.AutoAccept, .None, gambit.tools.CallFacts { tool: "read", paths: ["a"], sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }) == Outcome.Allow
 }

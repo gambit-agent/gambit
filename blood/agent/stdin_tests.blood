@@ -1,0 +1,338 @@
+namespace gambit.agent
+
+/// Sleeps without spinning the CPU. Only checks wait here, never exact times.
+priv fn pause_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn wait_for_file(path: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.perf.now_ns() + limit_ms * 1_000_000
+    loop {
+        if (std.sys.Fs.exists(path) ?? false) {
+            return true
+        }
+        if std.perf.now_ns() >= until {
+            return false
+        }
+        pause_ms(10)
+    }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    text.len()
+}
+
+/// Whether a heartbeat file that was growing stopped growing: the child that wrote it is gone.
+priv fn beat_stopped(path: str, window_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let first = file_len(path)
+    if first == 0 {
+        return false
+    }
+    pause_ms(window_ms)
+    file_len(path) == first
+}
+
+priv fn work_command_tty() -> Work {
+    Work.Command {
+        workspace: gambit.tools.Workspace { root: "/w" },
+        command: gambit.tools.Command { text: "bash", folder: "/w", timeout_ms: .None, tty: true },
+        data_dir: "",
+    }
+}
+
+/// Reads a terminal task again until `wanted` is in what came, or it ends.
+priv fn read_until(cfg: AgentConfig, board: Board, id: str, wanted: str, tries: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let out = ""
+    for _ in 0..tries {
+        out = use_tool(cfg, board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: id.clone(), text: "", waitMs: .Some(5_000) }))
+        if out.contains(wanted) || out.starts_with("Task ") {
+            break
+        }
+    }
+    out
+}
+
+priv fn work_command_pipe() -> Work {
+    Work.Command {
+        workspace: gambit.tools.Workspace { root: "/w" },
+        command: gambit.tools.Command { text: "bash", folder: "/w", timeout_ms: .None },
+        data_dir: "",
+    }
+}
+
+test "an agent writes only to commands it started itself" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "a" }, work_command_tty())
+            // Another agent cannot write to it.
+            let foreign = use_tool(AgentConfig { me: "b", depth: 1, ..lead() }, board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\n\"}")
+            assert foreign == "ERROR a is not a command you started."
+            // A command started without tty says so.
+            board.add(Task { id: "b", kind: .Command, title: "pipe", status: .Running, background: true, session: "s", started_by: "a" }, work_command_pipe())
+            let pipe = use_tool(AgentConfig { me: "a", depth: 1, ..lead() }, board, "writeStdin", "{\"taskId\":\"b\",\"text\":\"ls\\n\"}")
+            assert pipe.contains("was not started with tty: true")
+            // An agent that started it can write to it.
+            let own = scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "hi\n", running: true })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let own = use_tool(AgentConfig { me: "a", depth: 1, ..lead() }, board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                own
+            }
+            assert own.starts_with("status: running") && own.contains("hi")
+        })
+        assert ran
+    }
+}
+
+test "bash with tty starts a command that writeStdin can find" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            let refused = use_tool(lead(), board, "bash", "{\"command\":\"ls\",\"tty\":true}")
+            assert refused.contains("tty: true needs background: true")
+            let started = use_tool(lead(), board, "bash", "{\"command\":\"cat\",\"background\":true,\"tty\":true}")
+            assert started.starts_with("task_id: ")
+            let id = started.lines()[0][9..].clone()
+            let task = board.task(id) ?? task("missing", "", false)
+            assert task.kind == .Command && task.background && task.title == "cat"
+            assert use_tool(lead(), board, "listTasks", "{}").contains("\"id\":\"${id}\"")
+            let answer = scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "ready\n", running: true })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let answer = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"${id}\",\"text\":\"hi\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                answer
+            }
+            assert answer.starts_with("status: running") && answer.contains("ready")
+            // Cancelling closes it, and writing afterwards says it ended.
+            board.stop(id)
+            board.finish(1, .Cancelled, "", "", 2)
+            assert use_tool(lead(), board, "writeStdin", "{\"taskId\":\"${id}\",\"text\":\"hi\\n\"}").starts_with("Task ${id} has ended")
+        })
+        assert ran
+    }
+}
+
+test "a terminal command runs on the board, takes input and is cancelled" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-board")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+        let cfg = AgentConfig { workspace: ws.clone(), model: "m", session: "s" }
+        let ran = with_board({ board =>
+            let command = gambit.tools.Command { text: "read -p 'Name: ' name; echo \"Hello $$name\"", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "a", kind: .Command, title: "ask", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command, data_dir: "" })
+            assert board.begin(1, 1)
+            let done = scope {
+                let runner = fork { carry_out(board, 1) }
+                let prompt = read_until(cfg.clone(), board, "a", "Name:", 10)
+                assert prompt.starts_with("status: running") && prompt.contains("Name:")
+                let answer = use_tool(cfg.clone(), board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: "a", text: "Ada\n", waitMs: .Some(1000) }))
+                let finished = if answer.contains("Hello Ada") { answer } else { read_until(cfg.clone(), board, "a", "Hello Ada", 10) }
+                assert finished.contains("Hello Ada") || finished.starts_with("Task ")
+                std.tasks.Task.join_ok(move runner)
+                finished
+            }
+            let _ = done
+            let first = board.task("a") ?? task("missing", "", false)
+            assert first.status == TaskStatus.Completed && board.output("a").contains("Hello Ada")
+
+            // Cancelling a command in a terminal ends it and its children.
+            let long = gambit.tools.Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready > ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "b", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command: long, data_dir: "" })
+            assert board.begin(2, 1)
+            scope {
+                let runner = fork { carry_out(board, 2) }
+                assert wait_for_file("${root}/ready", 3_000)
+                board.stop("b")
+                std.tasks.Task.join_ok(move runner)
+            }
+            assert (board.task("b") ?? task("missing", "", false)).status == TaskStatus.Cancelled
+            assert beat_stopped("${root}/beat", 800)
+        })
+        assert ran
+    }
+}
+
+test "pending input is what may be on the line" {
+    assert pending_after([], "r") == ["r"] && pending_after(["r"], "m") == ["rm"] && pending_after(["rm"], " -rf /tmp/x\n").is_empty()
+    // Ctrl+C and Ctrl+D clear the line, or they do not.
+    assert pending_after(["r"], "\u{3}") == ["r", ""] && pending_after(["r"], "\u{4}") == ["r", ""] && pending_after([], "\u{3}").is_empty()
+    assert pending_after(["r", ""], "m keep.txt") == ["rm keep.txt", "m keep.txt"] && pending_after(["r", ""], "m\n").is_empty()
+    assert pending_after(["ab", "b"], "\u{3}") == ["ab", "b", ""]
+    // Other keys, and those together with text, stay for the rules to see.
+    assert pending_after(["r"], "\u{5}m") == ["r\u{5}m"] && pending_after(["rm"], "\u{8}") == ["rm\u{8}"] && pending_after(["r"], "\u{4}m") == ["r\u{4}m"]
+    assert pending_after(["r\u{8}"], "x\n").is_empty()
+}
+
+test "a program that takes a part leaves that part on the line" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "", running: true, error: "stuck", typed: .Some("ls\rr") })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let answer = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\nrx\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                assert answer.contains("error: stuck") && board.stdin_pending("a") == ["r"]
+            }
+        })
+        assert ran
+    }
+}
+
+test "pieces sent to a shell are checked as one line" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            let answers = scope {
+                let receiver = fork {
+                    for _ in 0..2u64 {
+                        loop {
+                            let seen = board.changed.count()
+                            if board.take_stdin_request(1) is .Some(req) {
+                                board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "", running: true })
+                                break
+                            }
+                            board.pause_since(seen)
+                        }
+                    }
+                }
+                let first = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"r\"}")
+                assert board.stdin_pending("a") == ["r"]
+                let facts = board.typed_stdin(gambit.tools.call_facts("writeStdin", "{\"taskId\":\"a\",\"text\":\"m -rf /tmp/x\"}"))
+                assert facts.typed == ["rm -rf /tmp/x"]
+                let second = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"m -rf /tmp/x\"}")
+                assert board.stdin_pending("a") == ["rm -rf /tmp/x"]
+                std.tasks.Task.join_ok(move receiver)
+                (first, second)
+            }
+            assert answers.0.starts_with("status: running") && answers.1.starts_with("status: running")
+        })
+        assert ran
+    }
+}
+
+test "a terminal command ends when its conversation ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-stop-all")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+        let ran = with_board({ board =>
+            let long = gambit.tools.Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready > ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "b", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command: long, data_dir: "" })
+            assert board.begin(1, 1)
+            scope {
+                let runner = fork { carry_out(board, 1) }
+                assert wait_for_file("${root}/ready", 3_000)
+                board.stop_all("s")
+                std.tasks.Task.join_ok(move runner)
+            }
+            assert (board.task("b") ?? task("missing", "", false)).status == TaskStatus.Cancelled
+            assert beat_stopped("${root}/beat", 800)
+        })
+        assert ran
+    }
+}
+
+test "a terminal command is shown as ended after a restart" {
+    provide { std.sys.Host, Archive.Nothing } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-saved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ran = with_board({ board =>
+            let command = gambit.tools.Command { text: "sleep 9", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "t", kind: .Command, title: "sleep 9", status: .Waiting, background: true, session: "s", started_by: "", created: 1 }, Work.Command { workspace: gambit.tools.Workspace { root: root.clone() }, command, data_dir: root.clone() })
+            board.note_created(1, 1)
+            board.save(1)
+            let _ = board.begin(1, 5)
+            board.close()
+            board.save(1)
+        })
+        let again = with_board({ board =>
+            board.restore(AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s", data_dir: root.clone() }, saved_tasks(root, "s"))
+            let kept = board.task("t") ?? task("missing", "", false)
+            assert kept.status == TaskStatus.Cancelled && kept.progress == "Stopped when Gambit was closed"
+        })
+        assert ran && again
+    }
+}
+
+test "the conversation writes to a command in its terminal" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            let answer = scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "hi\n", running: true })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let answer = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                answer
+            }
+            assert answer.starts_with("status: running") && answer.contains("hi")
+        })
+        assert ran
+    }
+}
+
+test "a line that ends with a backslash goes on after Enter" {
+    for enter in ["\n", "\r", "\r\n"] {
+        assert pending_after([], "r\\${enter}") == ["r\\\r"]
+    }
+    assert pending_after(["r\\\r"], "m keep.txt") == ["r\\\rm keep.txt"] && pending_after(["r\\\r"], "m keep.txt\n").is_empty()
+    let judged = gambit.permissions.may_run("rm:*", "r\\\nm keep.txt\n")
+    assert judged
+}
+
+priv fn typed_into(board: Board, task: str, text: str) -> gambit.tools.CallFacts { board.typed_stdin(gambit.tools.call_facts("writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: task.clone(), text: text.clone() }))) }
+
+test "text typed into a command outside the sandbox runs outside as well" {
+    let ran = with_board({ board =>
+        board.state.with { mut state =>
+            open_stdin(mut state, 1, "in", false)
+            open_stdin(mut state, 2, "out", true)
+        }
+        assert typed_into(board, "out", "ls\n").unsandboxed && !typed_into(board, "in", "ls\n").unsandboxed && !typed_into(board, "out", "").unsandboxed
+        // Auto-accept is not enough for it, as with a command that asks to run outside.
+        let outside = gambit.tools.CallFacts { sandbox: .Active, ..typed_into(board, "out", "ls\n") }
+        let judged = gambit.permissions.decide(.AutoAccept, .None, outside)
+        assert judged is .Ask { because: .Some(why), .. } && why.contains("outside")
+        assert gambit.permissions.decide(.AutoAccept, .None, gambit.tools.CallFacts { sandbox: .Active, ..typed_into(board, "in", "ls\n") }) is .Allow
+    })
+    assert ran
+}

@@ -1,0 +1,138 @@
+/// Many calls at once, and a server that must not wait for another one's renewal.
+namespace gambit.mcp
+
+test "60 calls at once make one renewal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-60")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("access-2") }
+        put_oauth_entry(dir.path(), resource, TokenEntry {
+            issuer: base,
+            token_endpoint: "${base}/token",
+            client_id: "cid-1",
+            access_token: "access-old",
+            refresh_token: "refresh-old",
+            expires_at: oauth_wall_ms() - 1_000,
+            scope: "files:read",
+        })?
+        let root = dir.path()
+        let started = std.perf.now_ns()
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let calls: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..60u64 {
+                calls.push(fork { ask_token_once(root, resource, i) })
+            }
+            std.Vec.drain_with(move calls, { move call => std.tasks.Task.join_ok(move call) })
+            let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000
+            dbg("60 calls at once: ${elapsed_ms} ms")
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        for i in 0..60u64 {
+            assert (std.sys.Fs.read_text(gambit.paths.join(dir.path(), "out-${i}.txt")) ?? "") == "access-2"
+        }
+        let renewals = asks.filter { ask => ask.target == "/token" }.len()
+        dbg("60 calls at once: ${renewals} renewal(s)")
+        assert renewals == 1
+    }
+}
+
+test "a server without a token does not wait for another server's renewal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-wait")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let release = gambit.paths.join(dir.path(), "release.txt")
+        let arrived = gambit.paths.join(dir.path(), "arrived.txt")
+        // The renewing server: its token endpoint answers only once `release` exists.
+        let slow_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move slow_listener)
+        std.sys.Net.set_nonblocking(slow_listener, true)?
+        let slow_port = std.sys.Net.local_port(slow_listener)?
+        let slow_base = "http://127.0.0.1:${slow_port}"
+        let slow_resource = "${slow_base}/mcp"
+        let slow_cfg = Fake {
+            port: slow_port,
+            resource: slow_resource.clone(),
+            issuer: slow_base.clone(),
+            token_waits_for: release.clone(),
+            token_arrived: arrived.clone(),
+        }
+        put_oauth_entry(dir.path(), slow_resource, TokenEntry {
+            issuer: slow_base,
+            token_endpoint: "${slow_base}/token",
+            client_id: "cid-1",
+            access_token: "old",
+            refresh_token: "refresh-old",
+            expires_at: oauth_wall_ms() - 1_000,
+            scope: "files:read",
+        })?
+        // The server without any token.
+        let bare_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move bare_listener)
+        std.sys.Net.set_nonblocking(bare_listener, true)?
+        let bare_port = std.sys.Net.local_port(bare_listener)?
+        let bare_resource = "http://127.0.0.1:${bare_port}/mcp"
+        let bare_cfg = Fake { port: bare_port, resource: bare_resource.clone(), issuer: "http://127.0.0.1:${bare_port}" }
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let finished = std.sync.Atomic.new(0u64)
+        let outcome = scope {
+            let slow = fork { serve_fake(slow_listener, slow_cfg, stop_path) }
+            let bare = fork { serve_fake(bare_listener, bare_cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move slow)
+                let _ = std.tasks.Task.join_ok(move bare)
+            }
+            let root = dir.path()
+            let renewing = fork {
+                let token: Result<Option<str>, McpError> = access_token_for(root, slow_resource, { => false })
+                dbg("renewal answered ${match token { .Ok(.Some(_)) => "a token", _ => "none" }}")
+                ()
+            }
+            // Wait until the renewal is at the token endpoint.
+            let arrival = std.perf.now_ns() + 6_000_000_000
+            while !(std.sys.Fs.exists(arrived) ?? false) && std.perf.now_ns() < arrival {
+                let _ = std.perf.now_ns()
+            }
+            assert std.sys.Fs.exists(arrived) ?? false
+            let asking = fork {
+                let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
+                let reply = try { post_authorized(Hub { state, queue, changed }, Server { name: "bare", type: "streamable-http", url: .Some(bare_resource.clone()) }, Posted { line, method: "server/discover", era: .Modern }, 30_000, { => false })? }
+                let _ = reply
+                let _ = finished.fetch_add(1, .AcqRel)
+            }
+            // The server without a token may not wait for the other's renewal.
+            let limit = std.perf.now_ns() + 3_000_000_000
+            while finished.load(.Acquire) == 0 && std.perf.now_ns() < limit {
+                let _ = std.perf.now_ns()
+            }
+            let answered_while_renewing = finished.load(.Acquire) == 1
+            std.sys.write_text(release, "1") ?? ()
+            std.tasks.Task.join_ok(move renewing)
+            std.tasks.Task.join_ok(move asking)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let slow_asks = std.tasks.Task.join_ok(move slow)
+            let _ = std.tasks.Task.join_ok(move bare)
+            assert slow_asks.filter { ask => ask.target == "/token" }.len() == 1
+            answered_while_renewing
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert outcome
+    }
+}

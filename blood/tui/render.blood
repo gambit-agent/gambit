@@ -4,6 +4,9 @@ namespace gambit.tui
 /// Rows of the header with the space around it, and of the status line.
 const HEADER_ROWS: u64 = 3
 const FOOTER_ROWS: u64 = 2
+/// Most and fewest columns of the title in the header. Less than that says nothing.
+const TITLE_COLUMNS: u64 = 40
+const LEAST_TITLE: u64 = 4
 /// Most rows the composer grows to.
 const COMPOSER_ROWS: u64 = 8
 const MENU_ROWS: u64 = 12
@@ -34,10 +37,16 @@ fn draw_header(mut v: tui.View<Msg>, s: AppState, cols: u64, frame: u64) {
         return
     }
     v.row(tui.Box { width: .Fill, height: .fixed(HEADER_ROWS.to_u16()), padding: .y(1) }) { mut v =>
-        draw_pieces(mut v, theme, [
-            Piece { text: "GAMBIT | v${gambit.launch.VERSION} | ", ink: .Logo, bold: true },
-            Piece { text: s.clock.clone(), ink: .Status, bold: true, dim: true },
-        ])
+        let name = "GAMBIT | v${gambit.launch.VERSION} | "
+        let heading: Vec<Piece> = [Piece { text: name.clone(), ink: .Logo, bold: true }]
+        // The clock and the folder keep their room, with a space between them.
+        let taken = gambit.markdown.width_of(name) + gambit.markdown.width_of(s.clock) + gambit.markdown.width_of(s.place) + 4
+        let room = if cols > taken { std.num.min(cols - taken, TITLE_COLUMNS) } else { 0 }
+        if !s.title.is_empty() && room >= LEAST_TITLE {
+            heading.push(Piece { text: "${ui.tokens.fit(s.title, room, .Right)} | ", ink: .Accent, bold: true })
+        }
+        heading.push(Piece { text: s.clock.clone(), ink: .Status, bold: true, dim: true })
+        draw_pieces(mut v, theme, heading)
         v.spacer(.Fill, .fixed(1))
         draw_pieces(mut v, theme, [Piece { text: s.place.clone(), ink: .Status, dim: true }])
     }
@@ -142,11 +151,12 @@ fn menu_title(typed: str, counted: str) -> Row {
 
 /// How many entries of the menu above the composer are scrolled out of view.
 fn first_suggestion(s: AppState) -> u64 {
-    let count = if s.mention_items.is_empty() { menu_items(s.input.text(), s.commands).len() } else { s.mention_items.len() }
+    let items = menu_items(s.input.text(), s.commands)
+    let count = if s.mention_items.is_empty() { items.len() } else { s.mention_items.len() }
     if count == 0 {
         return 0
     }
-    let selected = s.menu_index % count
+    let selected = if s.mention_items.is_empty() { menu_selected(s, items) } else { s.menu_index % count }
     if selected >= MENU_ROWS { selected + 1 - MENU_ROWS } else { 0 }
 }
 
@@ -190,7 +200,7 @@ fn menu_rows(s: AppState) -> Vec<Row> {
     if items.is_empty() {
         return []
     }
-    let selected = s.menu_index % items.len()
+    let selected = menu_selected(s, items)
     let position = if items.len() > MENU_ROWS { " · ${selected + 1}/${items.len()}" } else { "" }
     let count = if items.len() == 1 { "1 command" } else { "${items.len()} commands${position}" }
     let out: Vec<Row> = [menu_title(typed, count)]
@@ -232,7 +242,7 @@ fn strip_rows(s: AppState, with_sidebar: bool, cols: u64) -> Vec<Row> {
 fn draw_composer(mut s: AppState, mut v: tui.View<Msg>, menu: Vec<Row>, lines: u64) {
     let theme = s.look.clone()
     let offer = open_offer(s)
-    let hint = if s.zoom.is_some() { "Message this agent" } else if s.busy { "Add something for the next step" } else if !offer.is_empty() { offer.clone() } else { "Ask anything or @ tag files" }
+    let hint = if showing_side(s) { "Ask beside the conversation · Esc closes · Ctrl+T takes the answer" } else if s.zoom.is_some() { "Message this agent" } else if s.busy { "Add something for the next step" } else if !offer.is_empty() { offer.clone() } else { "Ask anything or @ tag files" }
     let ground = color(theme, .Background)
     v.col(tui.Box { width: .Fill, height: .Hug, border: .Rounded, border_color: color(theme, .Border), background: ground }) { mut v =>
         for i in 0..menu.len() {
@@ -334,7 +344,7 @@ fn status_pieces(s: AppState, frame: u64) -> (Vec<Piece>, Vec<Piece>) {
         let ink: Ink = if full > 85 { .Error } else if full > 60 { .Warning } else { .Status }
         right.push(Piece { text: " ${gambit.usage.count_text(s.context)}/${gambit.usage.count_text(window)}", ink, dim: true })
     }
-    let cost = s.cost + agents_cost(s)
+    let cost = whole_cost(s)
     if cost > 0.0 {
         right.push(Piece { text: "  ${gambit.usage.money(cost)}", ink: .Status })
     }
@@ -356,8 +366,15 @@ fn bar_cells(s: AppState) -> (u64, u64) {
     (from, from + size)
 }
 
+/// The title of the terminal window.
+pub fn window_title(title: str) -> str {
+    if title.is_empty() { "Gambit" } else { "Gambit — ${title}" }
+}
+
 /// Draws the whole screen from `s`.
 pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
+    s.image_bands.clear()
+    s.peek_canvas = .None
     let themed = widget_theme(v.theme(), s.look)
     v.with_theme(themed) { mut v => draw_screen(mut s, mut v) }
 }
@@ -403,6 +420,11 @@ fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
                 let rows = visible_rows(mut s, if main_cols > 1 { main_cols - 1 } else { 1 }, body, frame)
                 let (from, to) = bar_cells(s)
                 for i in 0..rows.len() {
+                    let mark = rows[i].image
+                    if mark != 0 && (s.image_mode is .Sixel || s.image_mode is .KittyDirect) {
+                        let (id, cols, rows) = (row_image_id(mark), row_image_cols(mark), row_image_rows(mark))
+                        s.image_bands.push(ImageBand { id, row: row_image_row(mark), rows, cols, x: 4, y: HEADER_ROWS + i, layer: 0 })
+                    }
                     v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
                         draw_row(mut v, theme, rows[i])
                         draw_pieces(mut v, theme, [Piece { text: if i >= from && i < to { "┃" } else { " " }, ink: .Status }])
@@ -446,8 +468,8 @@ fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
 
 /// What waits for an answer of the user, over everything else.
 fn draw_dialogs(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
-    if s.question is .Some(question) {
-        draw_question(s.look, question, mut v, width, height)
+    if s.question.is_some() {
+        draw_question(mut s, mut v, width, height)
     }
     draw_plan(mut s, mut v, width, height)
     draw_form(mut s, mut v, width, height)

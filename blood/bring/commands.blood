@@ -1,0 +1,108 @@
+/// Slash commands and prompt files of Claude Code, turned into Gambit's command files.
+namespace gambit.bring
+
+const UNSET_COMMAND_FIELDS: [str; 11] = [
+    "when_to_use", "arguments", "user-invocable", "disallowed-tools", "effort", "context", "agent", "background", "hooks", "paths", "shell",
+]
+
+priv fn render_command(doc: gambit.files.Document, original: str) -> (str, str) {
+    let header: Vec<str> = []
+    let description = one_line(doc.get("description"))
+    if !description.is_empty() {
+        header.push("description: ${description}")
+    }
+    let hint = one_line(doc.get("argument-hint"))
+    if !hint.is_empty() {
+        header.push("argument-hint: ${hint}")
+    }
+    let tools = gambit.files.split_tools(doc.get("allowed-tools"))
+    if !tools.is_empty() {
+        header.push("allowed-tools: ${std.text.join(tools, ", ")}")
+    }
+    let model = one_line(doc.get("model"))
+    if !model.is_empty() {
+        header.push("model: ${model}")
+    }
+    if std.text.lower(doc.get("disable-model-invocation")) == "true" {
+        header.push("disable-model-invocation: true")
+    }
+    let notes: Vec<str> = []
+    for key in UNSET_COMMAND_FIELDS {
+        if header_has_key(original, key) {
+            notes.push(key.clone())
+        }
+    }
+    if !model.is_empty() {
+        notes.push("model is kept but Gambit commands do not use it yet")
+    }
+    let body = doc.body.trim().clone()
+    let text = if header.is_empty() {
+        "${body}\n"
+    } else {
+        "---\n${std.text.join(header, "\n")}\n---\n\n${body}\n"
+    }
+    let note = if notes.is_empty() { "" } else { "ignored: ${std.text.join(notes, ", ")}" }
+    (text, note)
+}
+
+priv fn inspect_command_shelf(
+    base: str,
+    source: str,
+    target_base: str,
+    can_take: bool,
+    mut entries: Vec<Entry>,
+    mut commands: Vec<CommandAdd>,
+) needs { std.sys.Fs } {
+    if !stays_in(base, source) {
+        entries.push(Entry { part: .Setup, kind: "Command", name: "commands", status: .NotSupported, detail: "the commands folder is a link that leads out of its folder" })
+        return
+    }
+    let found: Vec<(str, str)> = []
+    walk_files(source, source, "", 0, 6, false, mut found)
+    for (rel, path) in found {
+        if !rel.ends_with(".md") {
+            continue
+        }
+        if !safe_rel(rel) {
+            entries.push(Entry { part: .Setup, kind: "Command", name: "/${rel}", status: .NotSupported, detail: "its name is not a safe path" })
+            continue
+        }
+        let id = rel[0..rel.len() - 3].clone()
+        let name = "/${id}"
+        let target = gambit.paths.join(target_base, rel)
+        if !can_take {
+            entries.push(Entry { part: .Setup, kind: "Command", name, status: .NotSupported, detail: "not taken: this folder is not trusted" })
+            continue
+        }
+        if stat_of(target) is .Some(_) {
+            entries.push(Entry { part: .Setup, kind: "Command", name, status: .AlreadyThere, detail: target.clone() })
+            continue
+        }
+        let .Some((text, cut)) = read_capped(path, MAX_TEXT_BYTES) else {
+            entries.push(Entry { part: .Setup, kind: "Command", name, status: .NotSupported, detail: "it cannot be read" })
+            continue
+        }
+        if cut {
+            entries.push(Entry { part: .Setup, kind: "Command", name, status: .NotSupported, detail: "it is larger than 200 KB" })
+            continue
+        }
+        let doc = gambit.files.parse(text)
+        let (body, note) = render_command(doc, text)
+        let detail = if note.is_empty() { "→ ${target}" } else { "→ ${target} (${note})" }
+        entries.push(Entry { part: .Setup, kind: "Command", name: name.clone(), status: .Taken, detail })
+        commands.push(CommandAdd { label: "command ${name}", target, text: body })
+    }
+}
+
+/// Finds the commands of the user and of this project.
+priv fn inspect_commands(
+    root: str,
+    data_dir: str,
+    claude_dir: str,
+    trusted: bool,
+    mut entries: Vec<Entry>,
+    mut commands: Vec<CommandAdd>,
+) needs { std.sys.Fs } {
+    inspect_command_shelf(claude_dir, gambit.paths.join(claude_dir, "commands"), gambit.paths.join(data_dir, "commands"), true, mut entries, mut commands)
+    inspect_command_shelf(root, gambit.paths.resolve(root, ".claude/commands"), gambit.paths.resolve(root, ".gambit/commands"), trusted, mut entries, mut commands)
+}

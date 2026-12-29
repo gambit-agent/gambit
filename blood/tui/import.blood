@@ -1,0 +1,61 @@
+/// `/import` in the terminal UI: show the list, ask, then write what was confirmed.
+namespace gambit.tui
+
+priv fn import_question(subject: str) -> Question {
+    Question {
+        who: "",
+        subject: subject.clone(),
+        always: .None,
+        because: .None,
+        change: .None,
+        yes_only: true,
+    }
+}
+
+priv fn ask_import(desk: Desk, ready: gambit.launch.Ready, subject: str) -> bool needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    match desk.ask(ready, "permission_prompt", "Gambit needs your permission: Import from Claude Code?", Msg.Ask { question: import_question(subject) }, { => true }) {
+        .Some(.Allow) | .Some(.Always) => true,
+        _ => false,
+    }
+}
+
+pub fn import_from_claude(desk: Desk, ready: gambit.launch.Ready, argument: str) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let line = desk.line
+    let plan = match try gambit.launch.plan_import(ready, argument) {
+        .Ok(found) => found,
+        .Err(error) => {
+            tell(line, Msg.Note { text: error.message.clone() })
+            return
+        }
+    }
+    // As it is, not as Markdown, which could leave out a part of a command.
+    tell(line, Msg.Note { text: gambit.launch.describe_plan(plan) })
+    if !plan.has_actions() {
+        return
+    }
+    // The question covers the conversation, so the list is in it as well.
+    if !ask_import(desk, ready, "${gambit.launch.describe_plan(plan)}\n\nTake these items into Gambit? Y to take them, N to cancel.") {
+        tell(line, Msg.Note { text: "Nothing was written." })
+        return
+    }
+    let allow_rules = false
+    if plan.has_allow() {
+        allow_rules = ask_import(desk, ready, "${gambit.launch.describe_allow_rules(plan)}\n\nTake these allow rules too? Y to take them, N to skip them.")
+    }
+    let applied = gambit.launch.confirm_import(plan, allow_rules)
+    let took = !applied.taken.is_empty()
+    tell(line, Msg.Note { text: gambit.launch.describe_applied(applied) })
+    if took {
+        tell_known(line, ready)
+    }
+}

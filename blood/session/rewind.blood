@@ -23,53 +23,100 @@ fn starts_turn(record: Record) -> bool {
     told || record.content.starts_with("!") || record.content.starts_with("#")
 }
 
-/// Where the last message of the user begins, with what was hidden in front of it, and the message.
-pub fn last_start(records: Vec<Record>) -> Option<(u64, str)> {
+/// Where the last message of the user begins, with what was hidden in front of it, the index of the
+/// message itself, and the message. Titles are no part of what a turn starts with.
+pub fn last_start(records: Vec<Record>) -> Option<(u64, u64, str)> {
     for i in 0..records.len() {
         let at = records.len() - 1 - i
         if !starts_turn(records[at]) {
             continue
         }
         let from = at
-        while from > 0 && (records[from - 1].hidden ?? false) && !(if records[from - 1].metadata is .Some(data) { data.compactionSummary ?? false } else { false }) {
-            from -= 1
+        let scan = at
+        while scan > 0 {
+            let previous = records[scan - 1]
+            if is_title(previous) {
+                scan -= 1
+                continue
+            }
+            let hidden = previous.hidden ?? false
+            let summary = if previous.metadata is .Some(data) { data.compactionSummary ?? false } else { false }
+            if hidden && !summary {
+                from = scan - 1
+                scan -= 1
+                continue
+            }
+            break
         }
-        return .Some((from, records[at].content.clone()))
+        return .Some((from, at, records[at].content.clone()))
     }
     .None
 }
 
 fn trouble(error: std.sys.IoError) -> SessionError { failure("Could not save the conversation", error) }
 
-/// Removes the record `id` and all after it. Answers with their lines.
-pub fn Session.cut(session: Session, id: str) -> str needs { std.sys.Fs } fails { SessionError } {
-    let path = session.transcript_path()
-    let text = std.sys.Fs.read_text(path) catch {
+/// The transcript without the record `id` and all after it, and the lines that go. Titles stay: they
+/// are about the whole conversation.
+fn parted(session: Session, id: str) -> (str, str) needs { std.sys.Fs } fails { SessionError } {
+    let text = std.sys.Fs.read_text(session.transcript_path()) catch {
         _ => fail SessionError { message: "Could not read the conversation." }
     }
     // Quotes inside of texts are escaped, so this is found in records alone.
     let at = text.find("\"id\":\"${id}\"") catch { std.NotFound { .. } => fail SessionError { message: "The message is not in the conversation any more." } }
     let start = text[0..at].rfind("\n") ?? 0
     let from = if start == 0 { 0 } else { start + 1 }
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(text[0..from])) catch { error => fail trouble(error) }
-    text[from..].clone()
+    let before = text[0..from].clone()
+    let rest = text[from..].clone()
+    let kept = ""
+    let gone = ""
+    let pos: u64 = 0
+    while pos < rest.len() {
+        let end = pos
+        while end < rest.len() && rest.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end < rest.len() { end + 1 } else { end }
+        let line = rest[pos..end]
+        let parsed: Option<Record> = if line.is_empty() { .None } else { try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None } }
+        if parsed is .Some(record) && is_title(record) {
+            kept.push(rest[pos..line_end])
+        } else {
+            gone.push(rest[pos..line_end])
+        }
+        pos = line_end
+    }
+    before.push(kept)
+    if !before.is_empty() && !before.ends_with("\n") {
+        before.push("\n")
+    }
+    (before, gone)
 }
 
-/// Saves what Gambit tells both the user and the model. Answers with the id of the record.
-pub fn Session.add_status(session: Session, text: str) -> str needs {
+fn rewrite(session: Session, text: str) needs { std.sys.Fs } fails { SessionError } {
+    std.sys.Fs.write_atomic(session.transcript_path(), std.bytes.of_str(text)) catch { error => fail trouble(error) }
+}
+
+/// Removes the record `id` and all after it for good, except titles.
+pub fn Session.cut(session: Session, id: str) needs { std.sys.Fs } fails { SessionError } {
+    rewrite(session, parted(session, id)?.0)?
+}
+
+/// Takes the conversation back to before the record `id`. `text` stands there instead, for the user
+/// and the model, and `files` are what brings its changes back. What goes is saved first, and the
+/// transcript changes in one step: when Gambit is killed, nothing said is in neither.
+pub fn Session.go_back(session: Session, id: str, text: str, files: Vec<gambit.changes.Redo> = []) needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
 } fails { SessionError } {
+    let (left, gone) = parted(session, id)?
     let record = new_record("system", text, .Some(Metadata { runtimeNotice: .Some(true) })) catch {
         errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
     }
-    append(session, record)?
-    record.id.clone()
-}
-
-pub fn Session.keep_removed(session: Session, removed: Removed) needs { std.sys.Fs } fails { SessionError } {
+    let removed = Removed { after: record.id.clone(), gone, files: files.clone() }
     std.sys.Fs.write_atomic(removed_path(session), std.bytes.of_str(std.json.encode(removed))) catch { error => fail trouble(error) }
+    left.push("${std.json.encode(record)}\n")
+    rewrite(session, left)?
 }
 
 /// What was removed last, unless the conversation has gone on since.
@@ -77,22 +124,32 @@ pub fn Session.last_removed(session: Session) -> Option<Removed> needs { std.sys
     let text = std.sys.Fs.read_text(removed_path(session)) ?? return .None
     let removed = std.json.decode<Removed>(text) ?? return .None
     let records = session.records() ?? []
-    if records.is_empty() || records[records.len() - 1].id != removed.after { .None } else { .Some(removed) }
+    let i: u64 = 0
+    while i < records.len() {
+        let record = records[records.len() - 1 - i]
+        i += 1
+        // A title after an undo does not end the redo.
+        if is_title(record) {
+            continue
+        }
+        if record.id != removed.after {
+            return .None
+        }
+        return .Some(removed)
+    }
+    .None
 }
 
 /// Makes the transcript what it was before `removed` went.
 pub fn Session.bring_back(mut session: Session, removed: Removed) needs { std.sys.Fs } fails { SessionError } {
-    // Only what Gambit said about it stands there instead.
-    let _ = session.cut(removed.after)?
-    try {
-        let fd = std.sys.Fs.open(session.transcript_path(), .Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str(removed.gone))?
-    } catch {
-        error => fail trouble(error)
-    }
+    // Only what Gambit said about it stands there instead. In one step, as it went.
+    let (left, _) = parted(session, removed.after)?
+    left.push(removed.gone)
+    rewrite(session, left)?
     std.sys.Fs.remove(removed_path(session)) ?? ()
-    session.goal = goal_in(session.records()?)
+    let restored = session.records()?
+    session.goal = goal_in(restored)
+    session.title = title_in(restored) ?? ""
 }
 
 /// Copies the conversation into a new one. Answers with it and how many messages it has.
@@ -117,6 +174,15 @@ pub fn Session.fork(session: Session) -> (Session, u64) needs { std.sys.Fs, std.
     } catch {
         std.sys.IoError { kind, .. } => fail SessionError { message: "Could not copy the conversation: ${std.text.show(kind)}" },
         std.Malformed { .. } => fail SessionError { message: "Could not copy the conversation: it is damaged." },
+    }
+    // A fork keeps a name of its own, so it is not taken for the one it came from.
+    if title_in(records) is .Some(parent) {
+        let forked = forked_title(parent)
+        let record = new_record("system", "${TITLE_HEADER}${forked}", .Some(title_metadata())) catch {
+            errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+        }
+        append(copy, Record { hidden: .Some(true), ..record })?
+        copy.title = forked
     }
     (copy, records.filter({ record => !(record.hidden ?? false) }).len())
 }

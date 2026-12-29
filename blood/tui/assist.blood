@@ -8,6 +8,7 @@ const LONG_NS: u64 = 3_600_000_000_000
 /// Tells the models of every connected provider, one provider after the other.
 fn tell_models(line: Line, keys: gambit.accounts.Keys, with_codex: bool) needs {
     terminal.TermWakeSys,
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -70,7 +71,7 @@ fn connect_typed(line: Line, keys: gambit.accounts.Keys, about: gambit.providers
     std.sys.Fs,
 } {
     let credential = gambit.accounts.typed_credential(about.provider, typed)
-    if !trusting && gambit.providers.check(about.provider, gambit.accounts.access_with(about.provider, credential)) is .Some(problem) {
+    if !trusting && gambit.providers.check(about.provider, keys.typed_access(about.provider, typed)) is .Some(problem) {
         tell(line, Msg.ConnectFailed { reason: "Could not verify ${about.name}: ${problem.text()}" })
         return
     }
@@ -110,6 +111,7 @@ fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, mode
 /// Asks providers what they have, once at the start and then when told to.
 pub fn look_up(lookups: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, keys: gambit.accounts.Keys) needs {
     terminal.TermWakeSys,
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -134,9 +136,36 @@ pub fn look_up(lookups: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, wake
     }
 }
 
+/// Whether a chore that waits ends the sign-in to `name` that is just beginning.
+fn ends_sign_in(chore: Chore, name: str) -> bool {
+    match chore {
+        .McpLogin { .. } => true,
+        .McpCommand { argument } => {
+            let (action, rest) = gambit.launch.split_word(argument)
+            action == "logout" && gambit.launch.split_word(rest).0 == name
+        }
+        _ => false,
+    }
+}
+
+/// Moves what waits in the channel to `ahead`, in its order. True when one of these chores ends the
+/// sign-in to `name` that is just beginning.
+fn is_sign_in_over(chores: std.sync.Channel<Chore>, mut ahead: std.VecDeque<Chore>, name: str) -> bool {
+    while chores.try_recv() is .Ok(chore) {
+        ahead.push_back(chore)
+    }
+    for i in 0..ahead.len() {
+        if ahead.get(i) is .Some(one) && ends_sign_in(one, name) {
+            return true
+        }
+    }
+    false
+}
+
 /// Does chores until the UI closes the channel. While someone signs in, it asks now and then
 /// whether they are done.
-pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard) needs {
+pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard, review: gambit.guardian.Watch) needs {
+    std.tasks.Tasks,
     terminal.TermWakeSys,
     http.Tls,
     std.sys.Net,
@@ -155,22 +184,69 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
     tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
     gambit.changes.tidy(ready.data_dir)
     let signing: Option<gambit.accounts.SignIn> = .None
+    let mcp_login: Option<gambit.mcp.Login> = .None
+    let mcp_deadline: u64 = 0
+    // Chores that came while a sign-in was beginning.
+    let ahead = std.VecDeque.new<Chore>()
     loop {
-        let pause = if signing is .Some(sign_in) { sign_in.pause_ms * 1_000_000 } else { LONG_NS }
-        let chore = match chores.recv_timeout(pause) {
+        let pause = if signing is .Some(sign_in) {
+            sign_in.pause_ms * 1_000_000
+        } else if mcp_login is .Some(_) {
+            20_000_000
+        } else {
+            LONG_NS
+        }
+        let waiting: Result<Chore, std.sync.RecvTimeoutError> = if ahead.pop_front() is .Some(chore) { .Ok(chore) } else { chores.recv_timeout(pause) }
+        let chore = match waiting {
             .Ok(chore) => chore,
-            .Err(.Closed) => return,
+            .Err(.Closed) => {
+                gambit.mcp.stop_login(move mcp_login, ready.data_dir)
+                return
+            },
             .Err(_) => {
-                let .Some(sign_in) = signing.clone() else { continue }
-                match try sign_in.poll() {
-                    .Ok(.Some(credential)) => {
-                        signing = .None
-                        keep_connection(line, keys, gambit.providers.definition(.ChatGPT), credential)
+                if signing is .Some(sign_in) {
+                    match try sign_in.poll() {
+                        .Ok(.Some(credential)) => {
+                            signing = .None
+                            keep_connection(line, keys, gambit.providers.definition(.ChatGPT), credential)
+                        }
+                        .Ok(.None) => (),
+                        .Err(error) => {
+                            signing = .None
+                            tell(line, Msg.ConnectFailed { reason: error.text() })
+                        }
                     }
-                    .Ok(.None) => (),
-                    .Err(error) => {
-                        signing = .None
-                        tell(line, Msg.ConnectFailed { reason: error.text() })
+                }
+                if mcp_login is .Some(login) {
+                    let progress = gambit.launch.mcp_poll(ready, .Some(hub), login)
+                    match progress {
+                        .Waiting => if std.perf.now_ns() / 1_000_000 >= mcp_deadline {
+                            let old = std.mem.replace(mut mcp_login, .None)
+                            match old {
+                                .Some(expired) => {
+                                    let name = expired.name.clone()
+                                    expired.cancel(ready.data_dir)
+                                    tell(line, Msg.Fault { text: "The sign-in to ${name} did not finish in time. Run /mcp login ${name} again." })
+                                }
+                                .None => (),
+                            }
+                        },
+                        .Done { text } => {
+                            let old = std.mem.replace(mut mcp_login, .None)
+                            match old {
+                                .Some(done) => done.close(),
+                                .None => (),
+                            }
+                            tell(line, Msg.Note { text: text.clone() })
+                        }
+                        .Failed { message } => {
+                            let old = std.mem.replace(mut mcp_login, .None)
+                            match old {
+                                .Some(failed) => failed.cancel(ready.data_dir),
+                                .None => (),
+                            }
+                            tell(line, Msg.Fault { text: message.clone() })
+                        }
                     }
                 }
                 continue
@@ -204,7 +280,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
             },
             .ReadAgent { session, id } => {
                 let records = gambit.session.agent_records(gambit.agent.task_folder(ready.data_dir, session, id))
-                tell(line, Msg.AgentRead { id: id.clone(), blocks: blocks_of(records) })
+                tell(line, Msg.AgentRead { id: id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)) })
             }
             .ListProviders => tell_providers(line, keys),
             .Cost { session, argument, titles } => {
@@ -215,10 +291,18 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 let (text, ok) = gambit.launch.answer_rules(ready, argument)
                 tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
             }
+            .AutoReview { argument } => {
+                let (text, ok) = gambit.launch.answer_auto_review(ready, review, argument)
+                tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
+            }
+            .Approve => {
+                let (text, ok) = gambit.guardian.approve(review)
+                tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
+            }
             .ReadChanges { session, all } => {
                 let root = ready.agent.workspace.root
                 let files: Option<Vec<ChangedFile>> = if all {
-                    if gambit.review.uncommitted(root) is .Some(patch) { .Some(read_change(patch)) } else { .None }
+                    if gambit.review.uncommitted(root, ready.agent.git) is .Some(patch) { .Some(read_change(patch)) } else { .None }
                 } else {
                     .Some(changed_files(ready, session))
                 }
@@ -231,6 +315,58 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 tell(line, Msg.ChangesCounted { session: session.clone(), changes })
             }
             .ShowTree => tell(line, Msg.Note { text: "Conversations:\n\n${gambit.session.tree(ready.data_dir, ready.agent.workspace.root)}" }),
+            .McpLogin { name } => {
+                // A second sign-in replaces the first.
+                let old = std.mem.replace(mut mcp_login, .None)
+                match old {
+                    .Some(previous) => previous.cancel(ready.data_dir),
+                    .None => (),
+                }
+                let wanted = name.clone()
+                match provide { gambit.launch.PageOpener.Desktop } { gambit.launch.mcp_begin(ready, .Some(hub), move wanted, { => is_sign_in_over(chores, mut ahead, name) }) } {
+                    .Ok(started) => {
+                        tell(line, Msg.Note { text: "${started.note}\n\nStop the wait with /mcp logout ${started.name}." })
+                        let gambit.launch.Started { login, .. } = move started
+                        let replaced = std.mem.replace(mut mcp_login, .Some(login))
+                        match replaced {
+                            .Some(previous) => previous.cancel(ready.data_dir),
+                            .None => (),
+                        }
+                        mcp_deadline = std.perf.now_ns() / 1_000_000 + gambit.mcp.LOGIN_WAIT_MS
+                    }
+                    .Err(why) => tell(line, Msg.Fault { text: why.clone() }),
+                }
+            },
+            .McpCommand { argument } => {
+                let (action, rest) = gambit.launch.split_word(argument)
+                let (name, _) = gambit.launch.split_word(rest)
+                // A sign-in of this UI that the command ends is not reported a second time.
+                let is_about_it = if mcp_login is .Some(login) { login.name == name } else { false }
+                if is_about_it && action == "logout" {
+                    gambit.mcp.stop_login(move mcp_login, ready.data_dir)
+                    mcp_login = .None
+                }
+                match gambit.launch.mcp_command(ready, .Some(hub), argument) {
+                    .Ok(text) => {
+                        if is_about_it && action == "login" {
+                            let ended = std.mem.replace(mut mcp_login, .None)
+                            match ended {
+                                .Some(done) => done.close(),
+                                .None => (),
+                            }
+                        }
+                        tell(line, Msg.Note { text: text.clone() })
+                    },
+                    .Err(text) => tell(line, Msg.Fault { text: text.clone() }),
+                }
+            },
+            .Export { session, model, argument } => {
+                let chosen = ready.clone()
+                chosen.agent.model = model.clone()
+                let target = gambit.session.Session { id: session.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone() }
+                let (text, ok) = gambit.launch.export_conversation(chosen, target, argument)
+                tell(line, if ok { Msg.Note { text } } else { Msg.Fault { text } })
+            }
             .Context { session, model, window, mode } => {
                 let chart = measure_window(ready, hub, session, model, window, mode)
                 tell(line, Msg.Page { text: chart.details(), chart: .Some(chart) })

@@ -1,0 +1,235 @@
+namespace gambit.accounts
+
+priv fn bedrock_keys(home: str, variables: Vec<(str, str)>) -> Keys {
+    Keys { data_dir: gambit.paths.join(home, "gambit"), home: home.clone(), variables: variables.clone() }
+}
+
+priv fn put(home: str, path: str, text: str) needs { std.sys.Fs } {
+    let folder = if path.starts_with(".aws/") { gambit.paths.join(home, ".aws") } else { gambit.paths.join(home, "gambit") }
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    std.sys.write_text(gambit.paths.join(home, path), text) ?? ()
+}
+
+test "Bedrock credentials come from a bearer token, the environment, or a profile" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        // Nothing at all is a clear message that names Bedrock and the ways in.
+        let empty = bedrock_keys(home, [])
+        assert !empty.is_connected(.Bedrock) && empty.missing("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0") == .Some("Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials.")
+        assert (try empty.access(.Bedrock)).is_err()
+        // A bearer token with a region.
+        let bearer = bedrock_keys(home, [("AWS_BEARER_TOKEN_BEDROCK", "bearer-secret"), ("AWS_REGION", "eu-west-1")])
+        assert bearer.is_connected(.Bedrock) && bearer.is_from_outside(.Bedrock) && bearer.missing("bedrock:x").is_none()
+        let token_access = bearer.access(.Bedrock)?
+        assert token_access.key == "bearer-secret" && token_access.aws_region == "eu-west-1"
+        assert token_access.base_url == "https://bedrock-runtime.eu-west-1.amazonaws.com" && token_access.control_url == "https://bedrock.eu-west-1.amazonaws.com"
+        assert !std.text.show(token_access).contains("bearer-secret")
+        // Env keys and a session token beat a profile, and the bearer token beats both.
+        let env = bedrock_keys(home, [
+            ("AWS_ACCESS_KEY_ID", "AKIAENV"), ("AWS_SECRET_ACCESS_KEY", "env-secret"), ("AWS_SESSION_TOKEN", "env-token"), ("AWS_DEFAULT_REGION", "us-west-2"),
+        ])
+        let env_access = env.access(.Bedrock)?
+        assert env_access.access_key == "AKIAENV" && env_access.secret_key == "env-secret" && env_access.session_token == "env-token" && env_access.aws_region == "us-west-2"
+        assert env_access.key.is_empty() && !std.text.show(env_access).contains("env-secret") && !std.text.show(env_access).contains("env-token")
+        let both = bedrock_keys(home, [
+            ("AWS_BEARER_TOKEN_BEDROCK", "bearer-secret"), ("AWS_ACCESS_KEY_ID", "AKIAENV"), ("AWS_SECRET_ACCESS_KEY", "env-secret"), ("AWS_REGION", "us-east-2"),
+        ])
+        assert (both.access(.Bedrock)?).key == "bearer-secret"
+    }
+}
+
+test "Bedrock profiles are read from ~/.aws/credentials and ~/.aws/config" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-profile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        put(home, ".aws/credentials", "[work]\naws_access_key_id = AKIAWORK\naws_secret_access_key = work-secret\naws_session_token = work-token\n")
+        put(home, ".aws/config", "[profile work]\nregion = eu-central-1\n")
+        let mine = bedrock_keys(home, [("AWS_PROFILE", "work")])
+        assert mine.is_connected(.Bedrock) && mine.missing("bedrock:x").is_none()
+        let access = mine.access(.Bedrock)?
+        assert access.access_key == "AKIAWORK" && access.secret_key == "work-secret" && access.session_token == "work-token"
+        assert access.aws_region == "eu-central-1" && access.base_url == "https://bedrock-runtime.eu-central-1.amazonaws.com"
+        // A named profile that is not there is told by name.
+        let gone = bedrock_keys(home, [("AWS_PROFILE", "missing")])
+        assert gone.missing("bedrock:x") == .Some("Bedrock profile \"missing\" was not found in ~/.aws/credentials or ~/.aws/config.")
+        // A saved Bedrock key is used before the environment's.
+        put(home, "gambit/config.json", "{\"providers\":{\"bedrock\":{\"apiKey\":\"saved-key\"}}}")
+        let saved = bedrock_keys(dir.path(), [("AWS_BEARER_TOKEN_BEDROCK", "env-key"), ("AWS_REGION", "us-east-1")])
+        assert (saved.access(.Bedrock)?).key == "saved-key" && !saved.is_from_outside(.Bedrock)
+    }
+}
+
+priv fn refused_profile(home: str, profile: str, body: str, wanted: str) -> Option<str> needs { std.sys.Fs } {
+    put(home, ".aws/credentials", body)
+    let mine = bedrock_keys(home, [("AWS_PROFILE", profile.clone()), ("AWS_REGION", "us-east-1")])
+    let said = mine.missing("bedrock:x")
+    assert !mine.is_connected(.Bedrock)
+    if said is .Some(text) {
+        assert text.contains("Bedrock profile \"${profile}\"") && text.contains(wanted) && text.contains("which Gambit does not support") && !text.contains("top-secret")
+    }
+    said
+}
+
+test "a Bedrock profile that needs SSO or an assumed role says so, without secrets" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-sso")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        assert refused_profile(home, "sso", "[sso]
+sso_start_url = https://example.awsapps.com/start
+aws_secret_access_key = top-secret
+", "AWS SSO") == .Some("Bedrock profile \"sso\" uses AWS SSO, which Gambit does not support. Use AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.")
+        assert refused_profile(home, "role", "[role]
+role_arn = arn:aws:iam::123:role/Agent
+aws_secret_access_key = top-secret
+", "an assumed role").is_some()
+        assert refused_profile(home, "proc", "[proc]
+credential_process = /bin/get-creds
+aws_secret_access_key = top-secret
+", "a credential process").is_some()
+        // An instance role is not supported either.
+        put(home, ".aws/credentials", "")
+        let instance = bedrock_keys(home, [("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/x"), ("AWS_REGION", "us-east-1")])
+        assert (instance.missing("bedrock:x") ?? "").contains("instance role are not supported")
+        // A region is needed even with keys.
+        let no_zone = bedrock_keys(home, [("AWS_ACCESS_KEY_ID", "AKIA1"), ("AWS_SECRET_ACCESS_KEY", "secret1")])
+        assert no_zone.missing("bedrock:x") == .Some("Bedrock needs a region. Set AWS_REGION, AWS_DEFAULT_REGION or add region to the AWS profile.")
+    }
+}
+
+test "a Bedrock API key typed in /connect goes in the bearer header, and disconnect follows the environment" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        put(home, "gambit/config.json", "{\"providers\":{\"bedrock\":{\"apiKey\":\"typed-key\"}}}")
+        let mine = bedrock_keys(home, [("AWS_REGION", "us-east-1")])
+        assert mine.is_connected(.Bedrock) && !mine.is_from_outside(.Bedrock)
+        assert (mine.access(.Bedrock)?).key == "typed-key"
+        let typed = mine.typed_access(.Bedrock, "other-key")
+        assert typed.key == "other-key" && typed.aws_region == "us-east-1" && typed.base_url == "https://bedrock-runtime.us-east-1.amazonaws.com"
+        assert mine.disconnect(.Bedrock) && !mine.is_connected(.Bedrock)
+        let from_env = bedrock_keys(home, [("AWS_BEARER_TOKEN_BEDROCK", "env-key"), ("AWS_REGION", "us-east-1")])
+        assert from_env.is_connected(.Bedrock) && from_env.is_from_outside(.Bedrock)
+    }
+}
+
+test "Bedrock windows and prices come from the catalogue when OpenRouter knows the model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-cost")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let mine = bedrock_keys(home, [("AWS_REGION", "us-east-1"), ("AWS_BEARER_TOKEN_BEDROCK", "key")])
+        let price = gambit.providers.Price { input: 3.0, output: 15.0 }
+        mine.save_list(.OpenRouter, SavedList { at: wall_ms(), models: [gambit.providers.ModelInfo { id: "anthropic/claude-sonnet-4.5", name: "Claude Sonnet 4.5", context_length: 200_000, prices: [price] }] })
+        assert mine.window("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0") == 200_000
+        assert mine.window("bedrock:global.anthropic.claude-sonnet-4-5-20250929-v1:0") == 200_000
+        let usage = gambit.providers.Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 }
+        assert mine.cost("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", usage) == 21.0
+        // A model nobody lists stays at zero dollars, which /cost reports as unknown.
+        assert mine.cost("bedrock:us.anthropic.claude-unknown-v1:0", usage) == 0.0
+    }
+}
+
+priv fn bedrock_read_http(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let asked = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(asked)
+        let end = try { text.find("\r\n\r\n")? } catch { std.NotFound { .. } => 0 }
+        let head = text[0..end].lower()
+        let at = try { head.find("content-length: ")? } catch { std.NotFound { .. } => head.len() }
+        let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+        let line_end = try { rest.find("\r\n")? } catch { std.NotFound { .. } => rest.len() }
+        let size = std.num.parse_u64(rest[0..line_end]) ?? 0
+        if end > 0 && asked.len() >= end + 4 + size {
+            return text
+        }
+        if (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+            return std.text.from_utf8_lossy(asked)
+        }
+    }
+    ""
+}
+
+priv fn answer_get(listener: std.os.Fd, body: str) -> Option<str> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return .None }
+    let asked = bedrock_read_http(fd)
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(response)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    .Some(asked)
+}
+
+test "Bedrock list reads OpenRouter's catalogue once for all its models" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-twins")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let price = gambit.providers.Price { input: 3.0, output: 15.0 }
+        let twins: Vec<gambit.providers.ModelInfo> = []
+        let entries = ""
+        for i in 0..60u64 {
+            twins.push(gambit.providers.ModelInfo { id: "anthropic/claude-t${i}", name: "t${i}", context_length: 200_000, prices: [price] })
+            entries.push("{\"modelId\":\"anthropic.claude-t${i}-v1:0\",\"modelName\":\"T ${i}\",\"responseStreamingSupported\":true,\"inputModalities\":[\"TEXT\"],\"outputModalities\":[\"TEXT\"]}${if i < 59 { "," } else { "" }}")
+        }
+        let mine = bedrock_keys(dir.path(), [
+            ("AWS_REGION", "us-east-1"), ("AWS_BEARER_TOKEN_BEDROCK", "key"),
+            ("AWS_ENDPOINT_URL_BEDROCK", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"),
+        ])
+        mine.save_list(.OpenRouter, SavedList { at: wall_ms(), models: twins.clone() })
+        let foundation = "{\"modelSummaries\":[${entries}]}"
+        let span = scope {
+            let server = fork {
+                let _ = answer_get(listener, foundation)
+                let _ = answer_get(listener, "{\"inferenceProfileSummaries\":[]}")
+            }
+            let span = std.perf.Span.begin()
+            let models = mine.fetch_models(.Bedrock) ?? []
+            let delta = span.end()
+            std.tasks.Task.join_ok(move server)
+            assert models.len() == 60 && models.all({ one => one.context_length == 200_000 && one.prices.len() == 1 })
+            delta
+        }
+        assert span.heap_bytes < 1_150_000
+    }
+}
+
+test "instance-role variables reach the configuration and say so" {
+    for name in ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE"] {
+        let map = std.sys.EnvMap.from([("HOME", "/home/u"), (name.clone(), "token"), ("AWS_REGION", "us-east-1")])?
+        provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+            let cfg = gambit.config.load_config("/w", Option.None, false)?
+            let mine = bedrock_keys("/home/u", cfg.provider_keys)
+            assert cfg.provider_keys.any({ pair => pair.0 == name })
+            assert (mine.missing("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0") ?? "").contains("instance role are not supported")
+        }
+    }
+}
+
+test "Bedrock refuses a region that is not only letters, digits and dashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-region")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        for bad in ["us-east-1.evil.com", "us east", "us/east", "us:east", "us_east", "us+1"] {
+            let mine = bedrock_keys(home, [("AWS_BEARER_TOKEN_BEDROCK", "key"), ("AWS_REGION", bad.clone())])
+            let hint = mine.missing("bedrock:x") ?? ""
+            assert hint.contains("not valid") && hint.contains("letters, digits and -")
+            let access = try mine.access(.Bedrock)
+            assert access.is_err()
+            if access is .Err(.Refused { detail, .. }) {
+                assert detail.contains("not valid")
+            }
+        }
+        // The same from a profile's region.
+        put(home, ".aws/credentials", "[work]\naws_access_key_id = AK\naws_secret_access_key = S\nregion = bad.region\n")
+        let profile = bedrock_keys(home, [("AWS_PROFILE", "work")])
+        assert (profile.missing("bedrock:x") ?? "").contains("not valid")
+        let good = bedrock_keys(home, [("AWS_BEARER_TOKEN_BEDROCK", "key"), ("AWS_REGION", "eu-west-1")])
+        assert (good.access(.Bedrock)?).aws_region == "eu-west-1"
+    }
+}

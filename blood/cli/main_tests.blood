@@ -1,5 +1,21 @@
 namespace gambit.cli
 
+layer Silent: gambit.guardian.Reviewer {
+    fn step(request: gambit.providers.ChatRequest, deadline_ns: u64, stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        fail gambit.providers.ChatError.Refused { detail: "no model in tests" }
+    }
+}
+
+layer Answering(move reply: str): gambit.guardian.Reviewer {
+    fn step(request: gambit.providers.ChatRequest, deadline_ns: u64, stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(reply.clone()), []),
+            usage: gambit.providers.Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.1 },
+            finish_reason: .Some("stop"), model: .None, reasoning: "",
+        }
+    }
+}
+
 priv fn parse(args: Vec<str>) -> Options fails { cli.Usage } { cli.parse<Options>(args)? }
 
 test "options read as documented" {
@@ -40,21 +56,50 @@ test "a run without a user denies what would be asked" {
     let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
     let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
     let bash = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"npm test\"}" } }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Silent, std.tasks.Tasks.Deterministic } {
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(false, .None))
+        let review = gambit.guardian.Watch { state: slot }
         let settings = RunSettings { format: .Text, verbose: false, partial: false, mode: .Normal, allowed: [], workspace: gambit.tools.Workspace { root: "/w" } }
-        provide { Headless(settings, judge, session) } {
+        provide { Headless(settings, judge, session, review, Option.None) } {
             assert gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) is .Deny(_)
             gambit.agent.Frontend.show(gambit.agent.Event.Said { text: "hi" })
         }
-        assert std.sys.Fs.read_text("/data/conversations/s/transcript.jsonl")?.contains("\"content\":\"hi\"")
+        assert (std.sys.Fs.read_text("/data/conversations/s/transcript.jsonl") ?? "").contains("\"content\":\"hi\"")
         let free = RunSettings { mode: .AutoAccept, ..settings.clone() }
-        provide { Headless(free, judge, session) } {
+        provide { Headless(free, judge, session, review, Option.None) } {
             assert gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) == gambit.agent.Verdict.Allow
         }
         let listed = RunSettings { mode: .AutoAccept, allowed: ["Read"], ..settings.clone() }
-        provide { Headless(listed, judge, session) } {
+        provide { Headless(listed, judge, session, review, Option.None) } {
             assert gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) is .Deny(_)
         }
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "auto-review allows, denies and fails closed in a run without a user" {
+    let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
+    let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
+    let bash = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"npm test\"}" } }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(true, .None))
+        let review = gambit.guardian.Watch { state: slot }
+        let settings = RunSettings {
+            format: .Text, verbose: false, partial: false, mode: .Normal, allowed: [],
+            workspace: gambit.tools.Workspace { root: "/w" }, model: "m", data_dir: "/data",
+        }
+        provide { Answering("{\"verdict\":\"allow\",\"reason\":\"runs the tests\"}"), Headless(settings, judge, session, review, Option.None) } {
+            assert gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) == gambit.agent.Verdict.Allow
+        }
+        provide { Answering("{\"verdict\":\"deny\",\"reason\":\"runs commands outside the task\"}"), Headless(settings, judge, session, review, Option.None) } {
+            assert gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) is .Deny(_)
+        }
+        provide { Silent, Headless(settings, judge, session, review, Option.None) } {
+            assert gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) is .Deny(_)
+        }
+        let entries = gambit.usage.Book { data_dir: "/data", session: "s" }.entries()
+        assert entries.len() == 2 && entries[0].source == "review" && entries[0].costUsd == 0.1 && entries[0].modelId == "m"
+        let _ = std.sync.Mutex.into_inner(move slot)
     }
 }
 
@@ -70,6 +115,7 @@ test "commands are told from prompts" {
 
 test "a command that Git Bash took for a path is a command again" {
     assert undo_path("C:/Program Files/Git/review fix src") == "/review fix src" && undo_path("C:/Program Files/Git/usr/x") == "C:/Program Files/Git/usr/x"
+    assert undo_path("C:/Program Files/Git/auto-review on") == "/auto-review on" && undo_path("C:/Program Files/Git/approve") == "/approve"
     assert undo_path("fix C:/Git/review") == "fix C:/Git/review" && undo_path("hi") == "hi"
 }
 
@@ -88,4 +134,35 @@ test "the pauses of a lead without a provider grow, but not without end" {
         first.push(pause_before(i))
     }
     assert first == [1, 2, 4, 8, 16, 30, 30] && pause_before(LEAD_TRIES) == 30
+}
+
+test "--max-cost leaves out what the conversation has cost before, for its turns and for reviews" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Answering("{\"verdict\":\"allow\",\"reason\":\"runs the tests\"}") } {
+        let book = gambit.usage.Book { data_dir: "/data", session: "s" }
+        assert book.record(gambit.usage.entry_of(.Conversation, "", "m", gambit.providers.Usage { cost: 5.0 })).is_empty()
+        let settings = RunSettings { format: .Text, verbose: false, partial: false, mode: .Normal, allowed: [], workspace: gambit.tools.Workspace { root: "/w" }, model: "m", data_dir: "/data" }
+        settings.count_from_here("s")
+        assert settings.spent_before == 0.0
+        settings.max_cost = .Some(0.15)
+        settings.count_from_here("s")
+        assert settings.spent_before == 5.0
+        let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
+        let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
+        let bash = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"npm test\"}" } }
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(true, .None))
+        let review = gambit.guardian.Watch { state: slot }
+        provide { Headless(settings, judge, session, review, .None) } {
+            // A review costs 0.1, so that there is money for two.
+            for expected in [true, true, false] {
+                assert (gambit.agent.Frontend.authorize(bash, [], gambit.permissions.Advice {}) is .Allow) == expected
+            }
+        }
+        assert review.spent().cost == 0.2 && review.spent().total_tokens == 30
+        // Both forms of the report tell what the reviews have cost.
+        let outcome = with_reviews(gambit.agent.RunOutcome { text: "done", usage: gambit.providers.Usage { total_tokens: 100, cost: 1.0 }, context_tokens: 0, steps: 1, error: .None, interrupted: false, messages: [] }, review)
+        report(RunSettings { format: .Json, ..settings.clone() }, "s", "m", outcome, 1)
+        report(RunSettings { verbose: true, ..settings.clone() }, "s", "m", outcome, 1)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"total_cost_usd\":1.2,") && (std.sys.Stdio.Capture.stderr_text() ?? "").contains("tokens: 130 cost: 1.2000")
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
 }

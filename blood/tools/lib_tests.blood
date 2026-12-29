@@ -2,6 +2,23 @@ namespace gambit.tools
 
 const W: Workspace = Workspace { root: "/w" }
 
+priv fn missing_sandbox() -> gambit.sandbox.Gate {
+    gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .None, reason: "no sandbox on this system: test" }, temp_dirs: [] }
+}
+
+priv fn bash_def(ws: Workspace) -> str needs { std.sys.Fs } {
+    for one in tool_defs(ws) {
+        if one.function.name == "bash" {
+            return one.function.description.clone()
+        }
+    }
+    ""
+}
+
+priv fn running_sandbox() -> gambit.sandbox.Gate {
+    gambit.sandbox.Gate { settings: gambit.sandbox.Settings { network: true, extra_writable: [] }, availability: gambit.sandbox.Availability { backend: .Some(.Seatbelt), reason: "" }, temp_dirs: ["/tmp"] }
+}
+
 /// Runs a tool for someone who works alone.
 priv fn alone(ws: Workspace, name: str, arguments: str, visible: |str, str| -> bool, stopped: || -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     provide { Drafts.Alone } { execute(ws, name, arguments, visible, stopped) }
@@ -32,13 +49,44 @@ priv fn refused(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Pr
 
 test "schemas come from the argument structs" {
     let defs = provide { std.sys.MemFs } { tool_defs(W) }
-    assert defs.len() == 8
+    assert defs.len() == 9
     let read = std.json.Value.parse(defs[0].function.parameters)?
     assert read.get("type")?.as_str() == .Some("object")
     let path = read.get("properties")?.get("path")?
     assert (path.get("description")?.as_str() ?? "").starts_with("Workspace-relative file or directory path")
     let required = read.get("required")?
     assert required.len() == 1 && required.at(0)?.as_str() == .Some("path")
+    assert defs[1].function.name == "viewImage" && defs[1].function.description.contains("image")
+}
+
+const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn png_bytes() -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(PNG), .Standard) ?? [] }
+
+test "viewImage opens pictures under the rules of read" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.Fs.write("/w/pic.png", png_bytes())?
+        std.sys.write_text("/w/note.txt", "hello")?
+        std.sys.Fs.write("/w/empty.png", [])?
+        std.sys.write_text("/secret.png", "x")?
+        let result = ok("viewImage", "{\"path\":\"pic.png\"}")
+        assert result.contains("Viewed image pic.png (image/png, 1 KB).")
+        let opened = call("viewImage", "{\"path\":\"pic.png\"}")
+        assert opened.ok && opened.pictures.len() == 1 && opened.pictures[0].name == "pic.png" && opened.pictures[0].mime == "image/png" && opened.pictures[0].data.starts_with("iVBOR")
+        assert refused("viewImage", "{\"path\":\"nothing.png\"}") == "File not found: nothing.png"
+        assert refused("viewImage", "{\"path\":\"sub\"}") == "Path is a directory, not an image: sub"
+        assert refused("viewImage", "{\"path\":\"note.txt\"}").starts_with("Unsupported image format.")
+        assert refused("viewImage", "{\"path\":\"empty.png\"}").starts_with("The image is empty.")
+        assert refused("viewImage", "{\"path\":\"../secret.png\"}").starts_with("Access denied")
+        assert refused("viewImage", "{\"path\":\"/secret.png\"}").starts_with("Access denied")
+        let hidden = alone(W, "viewImage", "{\"path\":\"pic.png\"}", { _, _ => false }, { => false })
+        assert !hidden.ok && hidden.text.starts_with("Access denied")
+        assert refused("viewImage", "{\"path\":\" \"}") == "Parameter \"path\" must be a non-empty string."
+        std.sys.Fs.write("/w/huge.png", Vec.filled<u8>(gambit.image_ready.MAX_BYTES + 1, 0))?
+        assert refused("viewImage", "{\"path\":\"huge.png\"}").contains("20 MB or smaller")
+        assert call_facts("viewImage", "{\"path\":\"pic.png\"}") == CallFacts { tool: "viewImage", paths: ["pic.png"] }
+    }
 }
 
 test "calls with wrong arguments explain what is wrong" {
@@ -64,6 +112,29 @@ test "read shows numbered lines and paging" {
     }
 }
 
+test "paths with spaces around them open the trimmed file, and real spaces stay" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.write_text("/w/a.txt", "plain")?
+        std.sys.write_text("/w/ a.txt", "spaced")?
+        std.sys.write_text("/w/sub/x.txt", "sub")?
+        std.sys.Fs.write("/w/pic.png", png_bytes())?
+        std.sys.Fs.write("/w/ pic.png", png_bytes())?
+        assert ok("read", "{\"path\":\" a.txt \"}").contains("1: plain")
+        assert ok("read", "{\"path\":\"./ a.txt\"}").contains("1: spaced")
+        assert ok("write", "{\"path\":\" new.txt \",\"content\":\"x\"}") == "Wrote 1 bytes to new file new.txt."
+        assert ok("edit", "{\"path\":\" a.txt \",\"oldString\":\"plain\",\"newString\":\"P\"}").starts_with("Edited a.txt.")
+        assert ok("patchFile", "{\"path\":\" a.txt \",\"patch\":\"@@ -1 +1 @@\\n-P\\n+Q\\n\"}") == "Updated a.txt via patch."
+        assert ok("viewImage", "{\"path\":\" pic.png \"}") == "Viewed image pic.png (image/png, 1 KB)."
+        let real = call("viewImage", "{\"path\":\"./ pic.png\"}")
+        assert real.ok && real.pictures.len() == 1 && real.pictures[0].name == " pic.png"
+        assert ok("glob", "{\"pattern\":\"*.txt\",\"path\":\" sub \"}") == "sub/x.txt"
+        assert ok("grep", "{\"pattern\":\"sub\",\"path\":\" sub \"}") == "sub/x.txt:1:sub"
+        assert call_facts("read", "{\"path\":\" a.txt \"}").paths == ["a.txt"]
+    }
+}
+
 test "read lists folders" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w/sub")?
@@ -80,6 +151,7 @@ test "tools stay inside the workspace" {
         std.sys.write_text("/secret.txt", "s")?
         for path in ["../secret.txt", "/secret.txt", "/workshop/x.txt", "a/../../secret.txt"] {
             assert refused("read", "{\"path\":\"${path}\"}").starts_with("Access denied")
+            assert refused("viewImage", "{\"path\":\"${path}\"}").starts_with("Access denied")
             assert refused("write", "{\"path\":\"${path}\",\"content\":\"x\"}").starts_with("Access denied")
         }
         let patch = "{\"patch\":\"--- a/../secret.txt\\n+++ b/../secret.txt\\n@@ -1 +1 @@\\n-s\\n+t\\n\"}"
@@ -96,6 +168,22 @@ test "a link does not lead out of the workspace" {
         std.sys.Fs.symlink("/out", "/w/link")?
         assert refused("read", "{\"path\":\"link/secret.txt\"}").starts_with("Access denied")
         assert refused("write", "{\"path\":\"link/new.txt\",\"content\":\"x\"}").starts_with("Access denied")
+    }
+}
+
+test "what belongs to git is read but not changed" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/.git/hooks")?
+        std.sys.Fs.make_dir_all("/w/sub/.git")?
+        std.sys.write_text("/w/.git/config", "[core]\n")?
+        std.sys.Fs.symlink("/w/.git", "/w/link")?
+        for path in [".git/config", "./.git/hooks/pre-commit", "sub/.git/config", "link/config", "/w/.git/info/attributes", ".git"] {
+            assert refused("write", "{\"path\":\"${path}\",\"content\":\"x\"}").contains("belongs to git")
+        }
+        assert refused("edit", "{\"path\":\".git/config\",\"oldString\":\"core\",\"newString\":\"x\"}").contains("belongs to git")
+        assert refused("patchFile", "{\"patch\":\"--- /dev/null\\n+++ b/.git/hooks/post-commit\\n@@ -0,0 +1 @@\\n+x\\n\"}").contains("belongs to git")
+        assert ok("read", "{\"path\":\".git/config\"}").contains("[core]") && std.sys.Fs.read_text("/w/.git/config")? == "[core]\n"
+        let _ = ok("write", "{\"path\":\".gitattributes\",\"content\":\"x\"}")
     }
 }
 
@@ -236,11 +324,11 @@ test "memories and skills are tools once there is a place for them" {
     let ws = Workspace { root: "/w", memory: .Some(memory), shelves: gambit.skills.shelves("/w", "/data", .None) }
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w")?
-        assert tool_defs(ws).len() == 10
+        assert tool_defs(ws).len() == 11
         gambit.files.save("/w/.agents/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\nallowed-tools: Read, Bash(git add:*)\n---\nDo it.")?
         let defs = tool_defs(ws)
-        assert defs.len() == 11 && defs[10].function.description.contains("- tidy (project) — Tidies up")
-        assert defs[8].function.parameters.contains("\"enum\":[\"user\",\"feedback\",\"project\",\"reference\"]")
+        assert defs.len() == 12 && defs[11].function.description.contains("- tidy (project) — Tidies up")
+        assert defs[9].function.parameters.contains("\"enum\":[\"user\",\"feedback\",\"project\",\"reference\"]")
 
         let note = "{\"type\":\"project\",\"name\":\"Host\",\"description\":\"Runs on Fly\",\"content\":\"Fly\"}"
         assert run_in(ws, "writeMemory", note).text == "Saved project memory \"Host\" (this project)."
@@ -267,5 +355,193 @@ test "numbers that are far too large do no harm" {
     provide { std.sys.MemFs, Drafts.Alone } {
         gambit.files.save("/w/a.txt", "1\n2\n3")?
         assert read_plain(W, ReadArgs { path: "a.txt", offset: .Some(2), limit: .Some(18_446_744_073_709_551_615) })? == "2\n3"
+    }
+}
+
+test "bash accepts a request to run outside the sandbox, with a reason" {
+    let asked = call_facts("bash", "{\"command\":\"ls\",\"unsandboxed\":true,\"reason\":\" needs it \"}")
+    assert asked.unsandboxed && asked.why == "needs it" && asked.sandbox is .Off
+    let plain = call_facts("bash", "{\"command\":\"ls\"}")
+    assert !plain.unsandboxed && plain.why.is_empty()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert command_of(W, BashArgs { command: "ls", unsandboxed: .Some(true) })?.unsandboxed
+        assert !command_of(W, BashArgs { command: "ls" })?.unsandboxed
+    }
+}
+
+test "the bash tool description says when a sandbox is on" {
+    provide { std.sys.MemFs } {
+        assert !bash_def(W).contains("OS sandbox")
+        assert bash_def(Workspace { sandbox: .Some(running_sandbox()), ..W.clone() }).contains("OS sandbox") && bash_def(Workspace { sandbox: .Some(running_sandbox()), ..W.clone() }).contains("unsandboxed: true")
+        assert bash_def(Workspace { sandbox: .Some(missing_sandbox()), ..W.clone() }).contains("not available on this system")
+    }
+}
+
+test "an unavailable sandbox refuses commands unless they ask to run outside" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-nosandbox")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(missing_sandbox()) }
+        let refused = alone(ws.clone(), "bash", "{\"command\":\"echo hi\"}", { _, _ => true }, { => false })
+        assert !refused.ok && refused.text.contains("not available on this system: no sandbox on this system: test") && refused.text.contains("unsandboxed: true")
+        let outside = alone(ws, "bash", "{\"command\":\"echo hi\",\"unsandboxed\":true,\"reason\":\"test\"}", { _, _ => true }, { => false })
+        assert outside.ok && outside.text.starts_with("exit_code: 0") && outside.text.contains("hi")
+    }
+}
+
+test "a command with the sandbox on is started through the backend" {
+    let target = std.os.target()
+    assert target is .Windows || target is .Linux || target is .MacOs || target is .Wasm
+    if target is .Windows {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("gambit-backend")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let ws = Workspace { root, bash: gambit.paths.bash_program(), sandbox: .Some(running_sandbox()) }
+            let out = alone(ws, "bash", "{\"command\":\"echo hi\"}", { _, _ => true }, { => false })
+            assert !out.ok && out.text.contains("Cannot start /usr/bin/sandbox-exec")
+        }
+    } else {
+        assert !(target is .Windows)
+    }
+}
+
+test "where a sandbox is installed, bash is confined and says how to ask to leave it" {
+    let target = std.os.target()
+    if target is .Linux || target is .MacOs {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("gambit-realsandbox")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let data = std.r#test.TempDir.with_prefix("gambit-realsandbox-data")?
+            defer std.r#test.TempDir.close_quiet(move data)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let data_dir = std.sys.Fs.resolve(data.path())?
+            let found = gambit.sandbox.detect(data_dir)
+            if found.backend is .Some(_) {
+                std.sys.Fs.make_dir_all(gambit.paths.join(root, ".git"))?
+                std.sys.Fs.make_dir_all(gambit.paths.join(root, ".gambit"))?
+                let seccomp_file = if found.backend is .Some(.Bwrap) { gambit.sandbox.write_seccomp(data_dir) ?? "" } else { "" }
+                let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: found.clone(), temp_dirs: gambit.sandbox.temp_dirs(), seccomp_file, data_dir: data_dir.clone() }
+                let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(gate) }
+                let inside = alone(ws.clone(), "bash", "{\"command\":\"touch inside.txt\"}", { _, _ => true }, { => false })
+                assert inside.ok && inside.text.starts_with("exit_code: 0")
+                assert std.sys.Fs.exists(gambit.paths.join(root, "inside.txt"))?
+                let blocked = alone(ws.clone(), "bash", "{\"command\":\"touch .gambit/evil\"}", { _, _ => true }, { => false })
+                assert blocked.ok && !blocked.text.starts_with("exit_code: 0") && blocked.text.contains("This command ran in the OS sandbox") && blocked.text.contains("unsandboxed: true")
+                assert !std.sys.Fs.exists(gambit.paths.join(root, ".gambit/evil"))?
+                let outside = alone(ws, "bash", "{\"command\":\"touch .gambit/allowed\",\"unsandboxed\":true,\"reason\":\"test\"}", { _, _ => true }, { => false })
+                assert outside.ok && outside.text.starts_with("exit_code: 0") && std.sys.Fs.exists(gambit.paths.join(root, ".gambit/allowed"))?
+            } else {
+                assert found.reason.starts_with("no sandbox on this system")
+            }
+        }
+    } else {
+        assert !(target is .Linux) && !(target is .MacOs)
+    }
+}
+
+test "a command that leaves a bare repository in the workspace says so" {
+    provide { std.sys.MemFs } {
+        for name in ["objects", "refs"] {
+            std.sys.Fs.make_dir_all("/w/${name}")?
+        }
+        std.sys.write_text("/w/HEAD", "ref: refs/heads/main\n")?
+        let policy = gambit.sandbox.Policy { workspace: "/w", writable: ["/w"], protected: [], network: false }
+        let made = Prepared { cmd: std.sys.command("bash"), program: "bash", sandboxed: true, policy }
+        assert leave_sandbox(made, .None).contains("left a bare git repository") && std.sys.Fs.exists("/w/HEAD")?
+        // It was one before, or the command did not run in the sandbox.
+        assert leave_sandbox(Prepared { was_bare: true, ..made.clone() }, .None).is_empty()
+        assert leave_sandbox(Prepared { sandboxed: false, ..made.clone() }, .None).is_empty()
+        std.sys.Fs.remove("/w/HEAD")?
+        assert leave_sandbox(made, .None).is_empty()
+    }
+}
+
+test "command files and loop checks obey an unavailable sandbox" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let ws = Workspace { root: "/w", bash: "bash", sandbox: .Some(missing_sandbox()) }
+        match try run_quietly(ws, "echo hi", 1_000_000_000, { => false }) {
+            .Err(error) => assert error.message.contains("not available on this system") && error.message.contains("unsandboxed: true"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+priv fn process_runs(pattern: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("bash")
+    for arg in ["-c", "pgrep -f '${pattern}' >/dev/null"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+        out.status is .Code(0)
+    } else {
+        false
+    }
+}
+
+test "where a sandbox is installed, stopping and time limits end commands and leave nothing" {
+    let target = std.os.target()
+    if target is .Linux || target is .MacOs {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("gambit-stop-sandbox")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let data = std.r#test.TempDir.with_prefix("gambit-stop-data")?
+            defer std.r#test.TempDir.close_quiet(move data)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let data_dir = std.sys.Fs.resolve(data.path())?
+            let found = gambit.sandbox.detect(data_dir)
+            if found.backend is .Some(.Bwrap) || found.backend is .Some(.Seatbelt) {
+                let seccomp_file = if found.backend is .Some(.Bwrap) { gambit.sandbox.write_seccomp(data_dir) ?? "" } else { "" }
+                let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: found.clone(), temp_dirs: gambit.sandbox.temp_dirs(), seccomp_file, data_dir: data_dir.clone() }
+                let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(gate) }
+                let late = gambit.paths.join(root, "late.txt")
+                let (_, code) = gambit.tools.run_command(ws.clone(), Command { text: "nohup sleep 41 >/dev/null 2>&1 & sleep 40", folder: root.clone(), timeout_ms: .Some(1200) }, { => false }, { _ => () }) catch {
+                    ToolError { .. } => { assert false; return }
+                }
+                assert code == 124 && !std.sys.Fs.exists(late)?
+                assert !std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, ".gambit"))?
+                assert !process_runs("sleep 41") && !process_runs("sleep 40")
+                let started = std.sys.Clock.now()
+                let stopped = ""
+                match try gambit.tools.run_command(ws.clone(), Command { text: "sleep 39; echo late > late.txt", folder: root.clone(), timeout_ms: .None }, { => std.sys.Clock.now() - started > 400_000_000 }, { _ => () }) {
+                    .Ok(_) => assert false,
+                    .Err(error) => stopped = error.message.clone(),
+                }
+                assert stopped == "[command stopped by the user]" && !std.sys.Fs.exists(late)?
+                assert !std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, ".gambit"))?
+                assert !process_runs("sleep 39")
+                let (_, done) = gambit.tools.run_command(ws, Command { text: "nohup sleep 38 >/dev/null 2>&1 & echo started", folder: root.clone(), timeout_ms: .None }, { => false }, { _ => () }) catch {
+                    ToolError { .. } => { assert false; return }
+                }
+                assert done == 0 && !process_runs("sleep 38")
+                assert !std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, ".gambit"))?
+            } else {
+                assert found.reason.starts_with("no sandbox on this system")
+            }
+        }
+    } else {
+        assert !(target is .Linux) && !(target is .MacOs)
+    }
+}
+
+test "a sandboxed command too long for one argument gives a clear error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-long-cmd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .Some(.Seatbelt), reason: "" }, temp_dirs: [], seccomp_file: "" }
+        let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(gate) }
+        let long = "a"
+        for _ in 0..17 {
+            long = "${long}${long}"
+        }
+        let failed = ""
+        match try gambit.tools.run_command(ws, Command { text: "echo ${long}", folder: root, timeout_ms: .None }, { => false }, { _ => () }) {
+            .Ok(_) => assert false,
+            .Err(error) => failed = error.message.clone(),
+        }
+        assert failed.contains("too long to run in the OS sandbox") && failed.contains("bytes in one argument")
     }
 }

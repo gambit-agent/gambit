@@ -1,0 +1,535 @@
+/// Recent Claude Code conversations of this project, turned into Gambit conversations.
+namespace gambit.bring
+
+const MAX_CHAT_BYTES: u64 = 8_000_000
+const MAX_CHAT_FILES: u64 = 20
+const MAX_SAVED_RESULT: u64 = 16_384
+
+struct PendingCall {
+    id: str,
+    name: str,
+    input: std.json.Value,
+    timestamp: str,
+}
+
+struct ChatState {
+    records: Vec<SavedRecord>,
+    pending: Map<str, PendingCall>,
+    group_open: bool,
+    group_id: str,
+    group_uuid: str,
+    group_text: str,
+    group_calls: Vec<PendingCall>,
+    group_time: str,
+    custom_title: str,
+    ai_title: str,
+    summary_title: str,
+    first_user: str,
+    last_time: str,
+    counter: u64,
+    broken: u64,
+    dropped: u64,
+}
+
+pub struct ChatConversion {
+    pub records: Vec<SavedRecord>,
+    pub title: str,
+    pub broken: u64,
+    pub dropped_calls: u64,
+}
+
+priv fn new_chat_state(fallback_time: str) -> ChatState {
+    ChatState {
+        records: [],
+        pending: Map.new(),
+        group_open: false,
+        group_id: "",
+        group_uuid: "",
+        group_text: "",
+        group_calls: [],
+        group_time: fallback_time.clone(),
+        custom_title: "",
+        ai_title: "",
+        summary_title: "",
+        first_user: "",
+        last_time: fallback_time.clone(),
+        counter: 0,
+        broken: 0,
+        dropped: 0,
+    }
+}
+
+priv fn next_id(mut s: ChatState, given: str) -> str {
+    if !given.is_empty() {
+        return given.clone()
+    }
+    let id = "claude-${s.counter}"
+    s.counter += 1
+    id
+}
+
+priv fn gambit_tool_name(name: str) -> str {
+    match name {
+        "Bash" => "bash",
+        "Read" => "read",
+        "Edit" => "edit",
+        "Write" => "write",
+        "Glob" => "glob",
+        "Grep" => "grep",
+        "WebFetch" => "webFetch",
+        "WebSearch" => "webSearch",
+        "TodoWrite" => "updateTodos",
+        "Task" | "Agent" => "spawnAgent",
+        "Skill" => "activateSkill",
+        "AskUserQuestion" => "askUserQuestion",
+        _ => name.clone(),
+    }
+}
+
+priv fn saved_result(output: str) -> str {
+    if output.len() <= MAX_SAVED_RESULT {
+        return output.clone()
+    }
+    "${output[0..output.floor_char_boundary(MAX_SAVED_RESULT)]}\n[truncated for persistence]"
+}
+
+priv fn tool_result_text(value: Option<std.json.Value>) -> str {
+    let .Some(found) = value else { return "" }
+    if found.is_str() {
+        return (found.as_str() ?? "").clone()
+    }
+    if !found.is_array() {
+        return if found.is_null() { "" } else { found.encode() }
+    }
+    let parts: Vec<str> = []
+    for i in 0..found.len() {
+        let .Some(item) = found.at_view(i) else { continue }
+        let block = item.to_owned()
+        if !block.is_object() {
+            if block.as_str() is .Some(text) {
+                parts.push(text.clone())
+            }
+            continue
+        }
+        match text_field(block, "type") {
+            "text" => parts.push(text_field(block, "text")),
+            "image" => parts.push("[image]"),
+            "tool_reference" => parts.push("[tool reference]"),
+            _ => (),
+        }
+    }
+    saved_result(std.text.join(parts, "\n"))
+}
+
+priv fn flush_group(mut s: ChatState) {
+    if !s.group_open {
+        return
+    }
+    let text = s.group_text.trim().clone()
+    if !text.is_empty() {
+        let id = next_id(mut s, s.group_uuid.clone())
+        s.records.push(SavedRecord {
+            id,
+            role: "assistant",
+            content: text,
+            timestamp: s.group_time.clone(),
+        })
+    }
+    let calls = std.mem.replace(mut s.group_calls, [])
+    for call in move calls {
+        s.pending.insert(call.id.clone(), call)
+    }
+    s.group_open = false
+    s.group_id = ""
+    s.group_uuid = ""
+    s.group_text = ""
+    s.group_time = ""
+}
+
+priv fn emit_tool(mut s: ChatState, call: PendingCall, result: str, failed: bool, timestamp: str) {
+    let name = gambit_tool_name(call.name)
+    let status = if failed { "failed" } else { "completed" }
+    let stamp = if timestamp.is_empty() { if call.timestamp.is_empty() { s.last_time.clone() } else { call.timestamp.clone() } } else { timestamp.clone() }
+    s.records.push(SavedRecord {
+        id: call.id.clone(),
+        role: "tool",
+        content: "${name}: ${if failed { "failed" } else { "done" }}",
+        timestamp: stamp,
+        metadata: .Some(SavedMetadata {
+            toolCallId: .Some(call.id.clone()),
+            toolName: .Some(name),
+            toolArgs: .Some(call.input.clone()),
+            toolResult: .Some(text_value(saved_result(result))),
+            toolStatus: .Some(status.clone()),
+        }),
+    })
+}
+
+priv fn add_user_text(mut s: ChatState, text: str, id: str, timestamp: str) {
+    let content = text.trim().clone()
+    if content.is_empty() {
+        return
+    }
+    if s.first_user.is_empty() {
+        s.first_user = shorten(one_line(content), 80)
+    }
+    let made_id = next_id(mut s, id)
+    let stamp = if timestamp.is_empty() { s.last_time.clone() } else { timestamp.clone() }
+    s.records.push(SavedRecord {
+        id: made_id,
+        role: "user",
+        content,
+        timestamp: stamp,
+    })
+}
+
+priv fn handle_assistant(mut s: ChatState, value: std.json.Value, stamp: str) {
+    let .Some(message) = field(value, "message") else { return }
+    if !message.is_object() {
+        return
+    }
+    let msg_id = text_field(message, "id")
+    let msg_uuid = text_field(value, "uuid")
+    let content = field(message, "content")
+    let .Some(content) = content else { return }
+    if !content.is_array() {
+        return
+    }
+    let key = if msg_id.is_empty() { "${msg_uuid}#${s.counter}" } else { msg_id.clone() }
+    if s.group_open && s.group_id != key {
+        flush_group(mut s)
+    }
+    if !s.group_open {
+        s.group_open = true
+        s.group_id = key
+        s.group_uuid = msg_uuid
+        s.group_time = if stamp.is_empty() { s.last_time.clone() } else { stamp.clone() }
+    }
+    for i in 0..content.len() {
+        let .Some(item) = content.at_view(i) else { continue }
+        let block = item.to_owned()
+        if !block.is_object() {
+            continue
+        }
+        match text_field(block, "type") {
+            "text" => {
+                let text = text_field(block, "text")
+                if !text.is_empty() {
+                    if !s.group_text.is_empty() {
+                        s.group_text.push("\n")
+                    }
+                    s.group_text.push(text)
+                }
+            }
+            "thinking" => (),
+            "tool_use" => {
+                let id = text_field(block, "id")
+                let name = text_field(block, "name")
+                if id.is_empty() || name.is_empty() {
+                    s.dropped += 1
+                    continue
+                }
+                let input = field(block, "input") ?? empty_object()
+                s.group_calls.push(PendingCall { id, name, input, timestamp: s.group_time.clone() })
+            }
+            _ => (),
+        }
+    }
+}
+
+priv fn handle_user(mut s: ChatState, value: std.json.Value, stamp: str) {
+    let .Some(message) = field(value, "message") else { return }
+    if !message.is_object() {
+        return
+    }
+    let uuid = text_field(value, "uuid")
+    let .Some(content) = field(message, "content") else { return }
+    if content.is_str() {
+        add_user_text(mut s, (content.as_str() ?? "").clone(), uuid, stamp)
+        return
+    }
+    if !content.is_array() {
+        return
+    }
+    let texts: Vec<str> = []
+    for i in 0..content.len() {
+        let .Some(item) = content.at_view(i) else { continue }
+        let block = item.to_owned()
+        if !block.is_object() {
+            continue
+        }
+        match text_field(block, "type") {
+            "text" => {
+                let text = text_field(block, "text")
+                if !text.trim().is_empty() {
+                    texts.push(text)
+                }
+            }
+            "tool_result" => {
+                let call_id = text_field(block, "tool_use_id")
+                if call_id.is_empty() {
+                    s.dropped += 1
+                    continue
+                }
+                let result = tool_result_text(field(block, "content"))
+                let failed = truthy(block, "is_error")
+                let found = s.pending.shift_remove(call_id.clone())
+                if found is .Some(call) {
+                    emit_tool(mut s, call, result, failed, stamp)
+                } else {
+                    s.dropped += 1
+                }
+            }
+            _ => (),
+        }
+    }
+    if !texts.is_empty() {
+        add_user_text(mut s, std.text.join(texts, "\n"), uuid, stamp)
+    }
+}
+
+/// Turns the JSON lines of a Claude Code transcript into Gambit records. Broken lines are skipped
+/// and counted; thinking and unknown records are dropped; tool calls are only kept together with
+/// their results, and unfinished ones are dropped and counted.
+pub fn convert_chat(text: str, fallback_time: str) -> ChatConversion {
+    let s = new_chat_state(fallback_time)
+    let lines = text.replace("\r\n", "\n").split("\n")
+    for line in lines {
+        let plain = line.trim()
+        if plain.is_empty() {
+            continue
+        }
+        let parsed = match try std.json.Value.parse(plain) {
+            .Ok(value) => value,
+            .Err(_) => {
+                s.broken += 1
+                continue
+            }
+        }
+        if !parsed.is_object() {
+            s.broken += 1
+            continue
+        }
+        let kind = text_field(parsed, "type")
+        if kind.is_empty() {
+            s.broken += 1
+            continue
+        }
+        let stamp = text_field(parsed, "timestamp")
+        if !stamp.is_empty() {
+            s.last_time = stamp.clone()
+        }
+        match kind {
+            "assistant" => {
+                if truthy(parsed, "isSidechain") || truthy(parsed, "isMeta") {
+                    continue
+                }
+                handle_assistant(mut s, parsed, stamp)
+            }
+            "user" => {
+                if truthy(parsed, "isSidechain") || truthy(parsed, "isMeta") || truthy(parsed, "isCompactSummary") || truthy(parsed, "isVisibleInTranscriptOnly") {
+                    continue
+                }
+                flush_group(mut s)
+                handle_user(mut s, parsed, stamp)
+            }
+            "custom-title" => {
+                let title = text_field(parsed, "customTitle")
+                if !title.trim().is_empty() {
+                    s.custom_title = title.trim().clone()
+                }
+            }
+            "ai-title" => {
+                let title = text_field(parsed, "aiTitle")
+                if !title.trim().is_empty() {
+                    s.ai_title = title.trim().clone()
+                }
+            }
+            "summary" => {
+                let title = text_field(parsed, "summary")
+                if !title.trim().is_empty() {
+                    s.summary_title = title.trim().clone()
+                }
+            }
+            _ => (),
+        }
+    }
+    flush_group(mut s)
+    let leftover = s.pending.len()
+    s.dropped += leftover
+    let title = if !s.custom_title.is_empty() {
+        s.custom_title.clone()
+    } else if !s.ai_title.is_empty() {
+        s.ai_title.clone()
+    } else if !s.summary_title.is_empty() {
+        s.summary_title.clone()
+    } else if !s.first_user.is_empty() {
+        s.first_user.clone()
+    } else {
+        "Imported conversation"
+    }
+    ChatConversion {
+        records: s.records.clone(),
+        title: shorten(one_line(title), 120),
+        broken: s.broken,
+        dropped_calls: s.dropped,
+    }
+}
+
+priv fn imported_from_claude(data_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let dir = gambit.paths.join(data_dir, "conversations")
+    for entry in list_dir(dir) {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let meta_path = gambit.paths.join(gambit.paths.join(dir, entry.name), "meta.json")
+        if read_json_capped(meta_path, MAX_JSON_BYTES) is .Ok(.Some(meta)) {
+            if text_field(meta, "importedFrom") == "claude-code" {
+                let source = text_field(meta, "claudeSession")
+                if !source.is_empty() {
+                    out.push((source, entry.name.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn conversation_ids(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in list_dir(gambit.paths.join(data_dir, "conversations")) {
+        if entry.kind is .Dir {
+            out.push(entry.name.clone())
+        }
+    }
+    out
+}
+
+priv fn project_dir_of(claude_dir: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let base = gambit.paths.join(claude_dir, "projects")
+    let key = project_key(root)
+    let exact = gambit.paths.join(base, key)
+    if stat_of(exact) is .Some(stat) && stat.kind is .Dir {
+        return .Some(exact)
+    }
+    for entry in list_dir(base) {
+        if entry.kind is .Dir && std.text.lower(entry.name) == std.text.lower(key) {
+            return .Some(gambit.paths.join(base, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn uuid_id(text: str) -> Option<str> {
+    match try std.Uuid.parse(text) {
+        .Ok(uuid) => .Some(uuid.text()),
+        .Err(_) => .None,
+    }
+}
+
+/// Finds the last conversations of this project under `~/.claude/projects/<project>`.
+priv fn inspect_chats(
+    where: Where,
+    now: str,
+    mut entries: Vec<Entry>,
+    mut chats: Vec<ChatAdd>,
+) needs { std.sys.Fs, std.sys.Random } {
+    let root = where.root
+    let data_dir = where.data_dir
+    let .Some(project_dir) = project_dir_of(where.claude_dir, root) else { return }
+    if !stays_in(where.claude_dir, project_dir) {
+        entries.push(Entry { part: .Chats, kind: "Chat", name: "project chats", status: .NotSupported, detail: "the project folder is a link that leads out of its folder" })
+        return
+    }
+    let imported = imported_from_claude(data_dir)
+    let taken_ids = conversation_ids(data_dir)
+    let files: Vec<(str, str, i64)> = []
+    for entry in list_dir(project_dir) {
+        if !(entry.kind is .File) || !entry.name.ends_with(".jsonl") || entry.name.starts_with(".") {
+            continue
+        }
+        if entry.name.contains(".orphaned-") || entry.name.contains(".superseded") {
+            continue
+        }
+        let path = gambit.paths.join(project_dir, entry.name)
+        let modified = if stat_of(path) is .Some(stat) { stat.modified.ns } else { 0 }
+        files.push((entry.name.clone(), path, modified))
+    }
+    files.sort_by { a, b =>
+        match b.2.cmp(a.2) {
+            .Equal => std.text.cmp(a.0, b.0),
+            order => order,
+        }
+    }
+    let count = std.num.min(files.len(), MAX_CHAT_FILES)
+    if files.len() > count {
+        let left = files.len() - count
+        entries.push(Entry { part: .Chats, kind: "Chat", name: "older conversations", status: .NotSupported, detail: "${left} older ${if left == 1 { "conversation is" } else { "conversations are" }} not imported; only the last 20 are" })
+    }
+    for i in 0..count {
+        let (file, path, _) = files[i].clone()
+        let source_id = file[0..file.len() - 6].clone()
+        if imported.any({ pair => pair.0 == source_id }) {
+            let found = imported.filter { pair => pair.0 == source_id }
+            let target = if found.is_empty() { "" } else { found[0].1.clone() }
+            entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .AlreadyThere, detail: "already imported as ${target}" })
+            continue
+        }
+        let size = if stat_of(path) is .Some(stat) { stat.len } else { 0 }
+        if size > MAX_CHAT_BYTES {
+            entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .NotSupported, detail: "the conversation is larger than 8 MB" })
+            continue
+        }
+        let id = match uuid_id(source_id) {
+            .Some(found) => found,
+            .None => {
+                let made = match try std.Uuid.v4() {
+                    .Ok(uuid) => uuid.text(),
+                    .Err(_) => {
+                        entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .NotSupported, detail: "could not make a conversation id" })
+                        continue
+                    }
+                }
+                made
+            }
+        }
+        if taken_ids.contains(id.clone()) || chats.any({ one => one.id == id }) {
+            entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .AlreadyThere, detail: "a conversation with this id already exists" })
+            continue
+        }
+        let .Some((text, cut)) = read_capped(path, MAX_CHAT_BYTES) else {
+            entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .NotSupported, detail: "the conversation cannot be read or is a link" })
+            continue
+        }
+        if cut {
+            entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .NotSupported, detail: "the conversation is larger than 8 MB" })
+            continue
+        }
+        let made = convert_chat(text, now)
+        if made.records.is_empty() {
+            let extra = if made.broken > 0 { " (${made.broken} broken ${if made.broken == 1 { "line" } else { "lines" }})" } else { "" }
+            entries.push(Entry { part: .Chats, kind: "Chat", name: source_id.clone(), status: .NotSupported, detail: "it has no messages${extra}" })
+            continue
+        }
+        let created = if made.records[0].timestamp.is_empty() { now.clone() } else { made.records[0].timestamp.clone() }
+        let parts: Vec<str> = ["${made.records.len()} messages".clone()]
+        if made.broken > 0 {
+            parts.push("${made.broken} broken ${if made.broken == 1 { "line" } else { "lines" }}")
+        }
+        if made.dropped_calls > 0 {
+            parts.push("${made.dropped_calls} unfinished tool ${if made.dropped_calls == 1 { "call" } else { "calls" }} dropped")
+        }
+        let detail = "conversation ${id} · ${std.text.join(parts, " · ")}"
+        entries.push(Entry { part: .Chats, kind: "Chat", name: made.title.clone(), status: .Taken, detail })
+        chats.push(ChatAdd {
+            label: "chat \"${made.title}\"",
+            source_id,
+            id,
+            title: made.title.clone(),
+            createdAt: created,
+            records: made.records.clone(),
+            broken: made.broken,
+        })
+    }
+}

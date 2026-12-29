@@ -1,0 +1,381 @@
+/// What `/import` would do, before anything is written, and how it reports what happened.
+namespace gambit.bring
+
+/// Which parts of Claude Code to look at.
+@derive(std.Eq, std.Show, Copy)
+pub enum Part {
+    Setup,
+    Memory,
+    Chats,
+}
+
+pub fn Part.name(part: Part) -> str {
+    match part {
+        .Setup => "setup",
+        .Memory => "memory",
+        .Chats => "chats",
+    }
+}
+
+/// What would happen to something that was found.
+@derive(std.Eq, std.Show, Copy)
+pub enum Status {
+    /// Written when the user confirms.
+    Taken,
+    AlreadyThere,
+    /// An allow rule: listed, and taken only on a separate yes.
+    NeedsYes,
+    NotSupported,
+}
+
+pub fn Status.word(status: Status) -> str {
+    match status {
+        .Taken => "take",
+        .AlreadyThere => "already there",
+        .NeedsYes => "needs a separate yes",
+        .NotSupported => "not supported",
+    }
+}
+
+/// One thing that was found.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub part: Part,
+    /// Such as `MCP server`, `Hook` or `Chat`.
+    pub kind: str,
+    /// What it is called.
+    pub name: str,
+    pub status: Status,
+    /// Where it would go, or why it is not taken.
+    pub detail: str = "",
+}
+
+/// An MCP server entry in Gambit's `mcp-servers.json`.
+@derive(std.Eq, std.Show)
+pub struct ServerAdd {
+    pub label: str,
+    pub name: str,
+    pub value: std.json.Value,
+    pub target: str,
+    pub detail: str,
+}
+
+/// A command file to write.
+@derive(std.Eq, std.Show)
+pub struct CommandAdd {
+    pub label: str,
+    pub target: str,
+    pub text: str,
+}
+
+/// A file of a skill.
+pub struct SkillFile {
+    pub rel: str,
+    pub bytes: Vec<u8>,
+}
+
+/// A skill folder to write.
+pub struct SkillAdd {
+    pub label: str,
+    pub dir: str,
+    pub files: Vec<SkillFile>,
+}
+
+/// A hook handler to add to a `hooks.json`.
+@derive(std.Eq, std.Show)
+pub struct HookAdd {
+    pub label: str,
+    pub to_project: bool,
+    pub event: str,
+    pub matcher: str,
+    pub handler: std.json.Value,
+}
+
+/// A permission rule to add.
+@derive(std.Eq, std.Show)
+pub struct RuleAdd {
+    pub label: str,
+    pub action: str,
+    pub rule: str,
+    /// `everywhere`, `here` or `project`.
+    pub place: str,
+    pub project: str,
+    pub data_dir: str,
+}
+
+/// A memory to save.
+pub struct MemoryAdd {
+    pub label: str,
+    pub kind: gambit.memory.Kind,
+    pub name: str,
+    pub description: str,
+    pub content: str,
+}
+
+/// One record of a Gambit transcript, in the shape `gambit.session` reads.
+@derive(std.Json)
+pub struct SavedMetadata {
+    @std.Json(omit_empty)
+    pub toolCallId: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub toolName: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub toolArgs: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub toolResult: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub toolStatus: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub localOutput: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct SavedRecord {
+    pub kind: str = "message",
+    pub id: str = "",
+    pub role: str = "",
+    pub content: str = "",
+    pub timestamp: str = "",
+    @std.Json(omit_empty)
+    pub hidden: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub metadata: Option<SavedMetadata> = .None,
+}
+
+/// A conversation to write.
+pub struct ChatAdd {
+    pub label: str,
+    pub source_id: str,
+    pub id: str,
+    pub title: str,
+    pub createdAt: str,
+    pub records: Vec<SavedRecord>,
+    pub broken: u64,
+}
+
+/// Where Claude Code's files and this project are.
+@derive(std.Eq, std.Show)
+pub struct Where {
+    pub root: str,
+    pub data_dir: str,
+    pub claude_dir: str,
+    pub claude_json: str,
+    pub trusted: bool,
+    /// Where settings of an organization are; see `managed_folder`.
+    pub managed_dir: str = "",
+}
+
+/// Everything `/import` found and would do.
+pub struct Plan {
+    pub root: str,
+    pub data_dir: str,
+    pub claude_dir: str,
+    pub claude_json: str,
+    pub trusted: bool,
+    pub parts: Vec<Part>,
+    pub entries: Vec<Entry>,
+    pub servers: Vec<ServerAdd>,
+    pub commands: Vec<CommandAdd>,
+    pub skills: Vec<SkillAdd>,
+    pub hooks: Vec<HookAdd>,
+    pub rules: Vec<RuleAdd>,
+    pub memories: Vec<MemoryAdd>,
+    pub chats: Vec<ChatAdd>,
+}
+
+/// What the import did.
+@derive(std.Eq, std.Show)
+pub struct Applied {
+    pub taken: Vec<str>,
+    pub already: Vec<str>,
+    pub skipped: Vec<str>,
+    pub failed: Vec<str>,
+}
+
+/// What `/import` takes after the slash: nothing, or one or more of `setup`, `memory` and `chats`.
+pub fn parse_parts(argument: str) -> Result<Vec<Part>, str> {
+    let parts: Vec<Part> = []
+    let rest = argument.trim().clone()
+    let all: Vec<Part> = [Part.Setup, Part.Memory, Part.Chats]
+    if rest.is_empty() {
+        return .Ok(all)
+    }
+    let words = rest.replace(",", " ").split_whitespace()
+    if words.is_empty() {
+        return .Ok(all)
+    }
+    for word in words {
+        let part: Option<Part> = match std.text.lower(word) {
+            "setup" => .Some(.Setup),
+            "memory" => .Some(.Memory),
+            "chats" => .Some(.Chats),
+            _ => .None,
+        }
+        let .Some(found) = part else { return .Err(USAGE.clone()) }
+        if !parts.contains(found) {
+            parts.push(found)
+        }
+    }
+    .Ok(parts)
+}
+
+pub const USAGE: str = "Usage: /import [setup|memory|chats]"
+
+/// Where Claude Code keeps its user files: its folder and `claude.json`. `config_dir` is
+/// `CLAUDE_CONFIG_DIR` when it is set.
+pub fn claude_locations(home: Option<str>, config_dir: Option<str>) -> Option<(str, str)> {
+    if config_dir is .Some(folder) {
+        if !folder.trim().is_empty() {
+            let dir = gambit.paths.resolve(folder.trim(), ".")
+            return .Some((dir.clone(), gambit.paths.join(dir, ".claude.json")))
+        }
+    }
+    match home {
+        .Some(folder) => .Some((gambit.paths.resolve(folder, ".claude"), gambit.paths.resolve(folder, ".claude.json"))),
+        .None => .None,
+    }
+}
+
+/// Claude Code names a project folder after its path, with everything that is not a letter or a
+/// digit made a dash.
+pub fn project_key(root: str) -> str {
+    let out = ""
+    let text = gambit.paths.to_slash(root)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alnum(c) {
+            out.push(text[i..i + 1])
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+pub fn Plan.has_actions(plan: Plan) -> bool {
+    for entry in plan.entries {
+        if entry.status is .Taken | .NeedsYes {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Plan.has_allow(plan: Plan) -> bool {
+    plan.rules.any { rule => rule.action == "allow" }
+}
+
+priv fn push_line(mut lines: Vec<str>, text: str) { lines.push(text.clone()) }
+
+
+
+/// The list shown before anything is written.
+pub fn Plan.text(plan: Plan) -> str {
+    let lines: Vec<str> = ["Import from Claude Code", "Project: ${plan.root}", "Claude data: ${plan.claude_dir}", ""]
+    if plan.parts.contains(.Setup) {
+        push_line(mut lines, "Setup")
+        append_kind(mut lines, plan, "MCP server")
+        append_kind(mut lines, plan, "Command")
+        append_kind(mut lines, plan, "Skill")
+        append_kind(mut lines, plan, "Hook")
+        append_kind(mut lines, plan, "Permission rule")
+        append_kind(mut lines, plan, "Permission mode")
+        append_kind(mut lines, plan, "Settings")
+        lines.push("")
+    }
+    if plan.parts.contains(.Memory) {
+        push_line(mut lines, "Memory")
+        append_kind(mut lines, plan, "Memory")
+        lines.push("")
+    }
+    if plan.parts.contains(.Chats) {
+        push_line(mut lines, "Chats")
+        append_kind(mut lines, plan, "Chat")
+        lines.push("")
+    }
+    if plan.entries.is_empty() {
+        lines.push("Nothing was found in Claude Code for this.")
+    } else if !plan.has_actions() {
+        lines.push("Nothing would be written.")
+    } else {
+        lines.push("Nothing has been written yet.")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn append_kind(mut lines: Vec<str>, plan: Plan, kind: str) {
+    let found: Vec<Entry> = []
+    for entry in plan.entries {
+        if entry.kind == kind {
+            found.push(entry.clone())
+        }
+    }
+    if found.is_empty() {
+        return
+    }
+    let heading = match kind {
+        "Settings" => "Settings",
+        "Memory" => "Memory",
+        "Chat" => "Conversations",
+        _ => "${kind}s".clone(),
+    }
+    lines.push("  ${heading}:")
+    for entry in found {
+        let detail = if entry.detail.is_empty() {
+            ""
+        } else if entry.detail.starts_with("→") {
+            "  ${visible(entry.detail)}"
+        } else {
+            " — ${visible(entry.detail)}"
+        }
+        lines.push("    ${entry.status.word()}  ${visible(entry.name)}${detail}")
+    }
+}
+
+/// The rules that need a separate yes, one per line.
+pub fn Plan.allow_text(plan: Plan) -> str {
+    let lines: Vec<str> = ["These allow rules of Claude Code would let actions run without asking:", ""]
+    for entry in plan.entries {
+        if entry.status is .NeedsYes {
+            lines.push("- ${visible(entry.name)}${if entry.detail.is_empty() { "" } else { " — ${visible(entry.detail)}" }}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// What was taken and what was not.
+pub fn Applied.report(applied: Applied) -> str {
+    let lines: Vec<str> = ["Import finished."]
+    if applied.taken.is_empty() {
+        lines.push("")
+        lines.push("Nothing was taken.")
+    } else {
+        lines.push("")
+        lines.push("Taken:")
+        for item in applied.taken {
+            lines.push("- ${visible(item)}")
+        }
+    }
+    if !applied.already.is_empty() {
+        lines.push("")
+        lines.push("Already there:")
+        for item in applied.already {
+            lines.push("- ${visible(item)}")
+        }
+    }
+    if !applied.skipped.is_empty() {
+        lines.push("")
+        lines.push("Not taken:")
+        for item in applied.skipped {
+            lines.push("- ${visible(item)}")
+        }
+    }
+    if !applied.failed.is_empty() {
+        lines.push("")
+        lines.push("Failed:")
+        for item in applied.failed {
+            lines.push("- ${visible(item)}")
+        }
+    }
+    std.text.join(lines, "\n")
+}

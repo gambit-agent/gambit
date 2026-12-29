@@ -47,14 +47,15 @@ A rule that is there with another action is replaced. `A` in a permission questi
 |---|---|
 | `Bash(npm test)` | Exactly that command |
 | `Bash(git push:*)`, `Bash(git push *)` | It with anything after it |
+| `WriteStdin(rm:*)` | Text typed into a running command. `Bash(...)` rules cover it, too |
 | `Edit`, `Write`, `PatchFile` | All three tools that change files, whichever is named |
-| `Read(...)` | `read`, `grep` and `glob`; with `deny`, searches do not show the files either |
+| `Read(...)` | `read`, `viewImage`, `grep`, `glob` and `lsp`; with `deny`, searches do not show the files either |
 | `Agent`, `Agent(worker)` | `spawnAgent`, `runAgents` and `startTeam`; or only for that kind of agent |
 | `WebFetch(docs.python.org)`, `WebFetch(*.python.org)`, `WebFetch(localhost:3000)` | Pages of a site |
 | `WebSearch`, `writeMemory`, `mcp__github`, `mcp__github__create_issue` | That tool, or a whole server |
 | `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 
-Only commands, files, agents and `WebFetch` take a limit.
+Only commands, typed text, files, agents and `WebFetch` take a limit.
 
 - **Commands:** `allow` covers one simple command, without pipes, redirects, `&&` or `$(...)`. `deny` and `ask` also find the command in chains, behind `sudo` and the like, and in nested shells.
 - **Files:** a pattern without a slash fits the name in any folder, as in `.gitignore`. Others start in the workspace, at `~/` or at the root of the disk. `**` is any depth, and a folder covers what is in it. `allow` needs every file of a call to fit; `deny` and `ask` need one.

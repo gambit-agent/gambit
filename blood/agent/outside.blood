@@ -51,13 +51,15 @@ pub struct Reach {
     /// Where the work goes on, and which agent does it.
     pub root: str,
     pub me: str,
+    /// A side conversation looks with the tools known now, starts nothing and takes no warnings.
+    pub side: bool = false,
 }
 
-pub fn reach_of(cfg: AgentConfig, board: Board) -> Reach { Reach { hub: board.outer.mcp.to_owned(), lsp: board.outer.lsp.to_owned(), root: cfg.workspace.root.clone(), me: cfg.me.clone(), keys: cfg.keys.clone(), servers: cfg.mcp_file.clone(), manages: cfg.me.is_empty() } }
+pub fn reach_of(cfg: AgentConfig, board: Board) -> Reach { Reach { hub: board.outer.mcp.to_owned(), lsp: board.outer.lsp.to_owned(), root: cfg.workspace.root.clone(), me: cfg.me.clone(), keys: cfg.keys.clone(), servers: cfg.mcp_file.clone(), manages: cfg.me.is_empty() || cfg.side, side: cfg.side } }
 
-fn mcp_result(result: Result<str, gambit.mcp.McpError>) -> gambit.tools.ToolResult {
-    match result {
-        .Ok(text) => gambit.tools.ToolResult { text: text.clone(), ok: true },
+fn mcp_result(move result: Result<gambit.mcp.Answer, gambit.mcp.McpError>) -> gambit.tools.ToolResult {
+    match move result {
+        .Ok(gambit.mcp.Answer { text, pictures }) => gambit.tools.ToolResult { text, ok: true, pictures },
         .Err(error) => gambit.tools.ToolResult { text: error.message.clone(), ok: false },
     }
 }
@@ -73,11 +75,18 @@ pub layer Outside.Live(reach: view Reach): Outside needs {
 } {
     fn tools() -> Vec<gambit.providers.ToolDef> {
         let out = gambit.web.tools(reach.keys.is_connected(.OpenRouter))
-        for tool in reach.hub.tools(reach.servers, { => Frontend.stopped() }) {
-            out.push(tool.def())
-        }
-        for text in reach.hub.take_warnings() {
-            Frontend.show(Event.Warning { text: text.clone() })
+        if reach.side {
+            // No server is started, and warnings are left for the main conversation.
+            for tool in reach.hub.known_tools() {
+                out.push(tool.def())
+            }
+        } else {
+            for tool in reach.hub.tools(reach.servers, { => Frontend.stopped() }) {
+                out.push(tool.def())
+            }
+            for text in reach.hub.take_warnings() {
+                Frontend.show(Event.Warning { text: text.clone() })
+            }
         }
         if reach.lsp.is_useful(reach.root) {
             out.push(def<gambit.lsp.LspArgs>(gambit.lsp.TOOL, gambit.lsp.DESCRIPTION))
@@ -89,7 +98,7 @@ pub layer Outside.Live(reach: view Reach): Outside needs {
     }
 
     fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { 
-        let guard = Frontend.read_guard()
+        let guard = Frontend.read_guard(call.function.name)
         reach_out(reach, call, { => Frontend.stopped() }, { shown, real => guard.allows(shown, real) })
     }
 
@@ -134,13 +143,19 @@ fn reach_out(reach: Reach, call: gambit.providers.ToolCall, stopped: || -> bool,
             for tool in reach.hub.known_tools() {
                 if tool.id() == call.function.name {
                     let arguments = std.json.Value.parse(call.function.arguments) ?? std.json.object().finish()
-                    return .Some(mcp_result(try reach.hub.call(reach.servers, tool.server, tool.name, arguments, { => stopped() })))
+                    let result = try reach.hub.call(reach.servers, tool.server, tool.name, arguments, { => stopped() })
+                    return .Some(mcp_result(move result))
                 }
             }
-            .Some(gambit.tools.ToolResult { text: "The server of ${call.function.name} is not connected any more.", ok: false })
+            let waiting = reach.hub.needing_sign_in(call.function.name)
+            .Some(gambit.tools.ToolResult {
+                text: if waiting.is_empty() { "The server of ${call.function.name} is not connected any more." } else { "MCP server '${waiting}' needs sign-in. Ask the user to run /mcp login ${waiting}." },
+                ok: false,
+            })
         } else if reach.manages && call.function.name.contains("-mcp-") {
-            match try reach.hub.manage(reach.servers, call.function.name, call.function.arguments, { => stopped() }) {
-                .Ok(.Some(text)) => .Some(gambit.tools.ToolResult { text: text.clone(), ok: true }),
+            let managed = try reach.hub.manage(reach.servers, call.function.name, call.function.arguments, { => stopped() })
+            match move managed {
+                .Ok(.Some(gambit.mcp.Answer { text, pictures })) => .Some(gambit.tools.ToolResult { text, ok: true, pictures }),
                 .Ok(.None) => .None,
                 .Err(error) => .Some(gambit.tools.ToolResult { text: error.message.clone(), ok: false }),
             }

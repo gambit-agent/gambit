@@ -19,8 +19,11 @@ fn drop_old_views(mut s: AppState) {
     for k in 0..s.views.len() {
         let at = s.views.len() - 1 - k
         let id = s.views[at].id.clone()
-        let is_over = if task_of(s, id) is .Some(task) { task.status.is_over() } else { false }
-        if s.views[at].stored || s.views[at].blocks.is_empty() || !is_over || s.zoom == .Some(id.clone()) {
+        // Looking for the task takes longest, and most views are stored after many agents.
+        if s.views[at].stored || s.views[at].blocks.is_empty() || is_side_id(s, id) || s.zoom == .Some(id.clone()) {
+            continue
+        }
+        if !(if task_of(s, id) is .Some(task) { task.status.is_over() } else { false }) {
             continue
         }
         kept += 1
@@ -78,6 +81,10 @@ fn finish_call(mut s: AppState, who: str, output: str, status: gambit.agent.Tool
 
 /// Applies something an agent did to its conversation.
 fn apply_agent_event(mut s: AppState, id: str, event: gambit.agent.Event) {
+    // A newer side conversation replaced this one; its view and what it knew are gone.
+    if id.starts_with("side-") && id != s.side {
+        return
+    }
     match event {
         .Text(text) => change(mut s, id, { mut blocks => stream(mut blocks, .Assistant, text) }),
         .Reasoning(text) => change(mut s, id, { mut blocks => stream(mut blocks, .Reasoning, text) }),
@@ -191,16 +198,24 @@ pub fn waiting_loops(s: AppState) -> Vec<gambit.agent.Task> { s.tasks.filter { t
 pub fn agents_cost(s: AppState) -> f64 {
     let sum = s.gone_cost
     for task in s.tasks {
-        sum += task.usage.cost
+        if task.kind != gambit.agent.TaskKind.Side {
+            sum += task.usage.cost
+        }
     }
     sum
 }
+
+/// Dollars all of the conversation has cost.
+pub fn whole_cost(s: AppState) -> f64 { s.cost + agents_cost(s) + s.beside.cost }
 
 /// Reads the board before each drawing, and goes on by itself when results arrived.
 fn look_at_board(mut s: AppState, board: gambit.agent.Board) {
     s.tasks = board.tasks(s.session)
     s.team = board.team_glance(s.session)
     s.gone_cost = board.gone_cost(s.session)
+    if board.tally.with({ mut tally => tally.known_beside(s.session) }) is .Some(used) {
+        s.beside = used
+    }
     if s.views.len() > KEPT_VIEWS {
         drop_old_views(mut s)
     }
@@ -256,9 +271,10 @@ fn status_mark(status: gambit.agent.TaskStatus, frame: u64) -> (str, Ink) {
     }
 }
 
-/// The two rows above an agent's conversation.
+/// The two rows above an agent's or side conversation's view.
 fn agent_heading(s: AppState, id: str, cols: u64, frame: u64) -> Vec<(Vec<Piece>, Vec<Piece>)> {
-    let .Some(task) = task_of(s, id) else { return [([Piece { text: "← Main", ink: .Accent, bold: true }], [])] }
+    let label = if is_side_id(s, id) { "SIDE" } else { "AGENT" }
+    let .Some(task) = task_of(s, id) else { return [([Piece { text: "← Main / ${label}", ink: .Accent, bold: true }], [])] }
     let (mark, ink) = status_mark(task.status, frame)
     let status = "${mark} ${std.text.upper(task.status.word())}"
     let room = if cols > status.len() + 4 { cols - status.len() - 4 } else { 10 }
@@ -269,7 +285,7 @@ fn agent_heading(s: AppState, id: str, cols: u64, frame: u64) -> Vec<(Vec<Piece>
     }
     parts.push(if task.error.is_empty() { task.progress.clone() } else { task.error.clone() })
     [
-        (fit([Piece { text: "← Main / AGENT  ${task.title}", ink: .Accent, bold: true }], room), [Piece { text: status, ink, bold: true }]),
+        (fit([Piece { text: "← Main / ${label}  ${task.title}", ink: .Accent, bold: true }], room), [Piece { text: status, ink, bold: true }]),
         (fit([Piece { text: gambit.files.one_line(std.text.join(parts, " · ")), ink: .Status }], cols), []),
     ]
 }

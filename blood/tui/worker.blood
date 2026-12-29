@@ -36,6 +36,11 @@ fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.
 
 fn current_window(controls: Controls) -> u64 { controls.window.load(.Acquire) }
 
+/// Gives the model the window the UI knows for it.
+fn set_window(mut ready: gambit.launch.Ready, controls: Controls) {
+    ready.agent.window = current_window(controls)
+}
+
 /// Notes the mode to go back to after Plan mode.
 fn keep_mode(controls: Controls) { controls.before_plan.store(controls.mode.load(.Acquire), .Release) }
 
@@ -64,12 +69,17 @@ fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
     let _ = line.waker.wake()
 }
 
+/// Keeps the main conversation as it is now for the next side conversation to start from.
+fn publish_side(desk: Desk, ready: gambit.launch.Ready) {
+    desk.side_base.with { mut kept => kept = ready.agent.clone() }
+}
+
 /// Shows a turn in the UI, saves it, and asks the user.
 layer Screen(
     desk: view Desk,
     ready: view gambit.launch.Ready,
     session: view gambit.session.Session,
-): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, gambit.guardian.Reviewer } {
     fn show(event: gambit.agent.Event) {
         let line = desk.line
         session.add_event(event) catch {
@@ -93,12 +103,12 @@ layer Screen(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        desk.judge(ready, "", call, limits, advice)
+        desk.judge(ready, session.id, call, limits, advice)
     }
 
-    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { desk.consult(ready, "", call) }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { desk.consult(ready, "", call, { => !is_stopping(desk.controls) }) }
 
-    fn read_guard() -> gambit.permissions.ReadGuard { ready.judge.read_guard() }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { ready.judge.read_guard(tool) }
 
     fn stopped() -> bool { is_stopping(desk.controls) }
 }
@@ -108,11 +118,12 @@ pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.S
     let line = Line { inbox, waker }
     loop {
         let item = news.recv() catch { std.sync.ChannelClosed { .. } => return }
-        tell(line, Msg.Agent { id: item.id.clone(), event: item.event.clone() })
+        let gambit.agent.News { id, event } = item
+        tell(line, Msg.Agent { id, event })
     }
 }
 
-/// Answers the calls of agents, asking the user when it has to, until the channel is closed.
+/// Answers the calls of agents until the channel is closed.
 pub fn answer_agents(
     board: gambit.agent.Board,
     answers: std.sync.Channel<Reply>,
@@ -121,16 +132,21 @@ pub fn answer_agents(
     waker: terminal.Waker,
     controls: Controls,
     ready: gambit.launch.Ready,
-) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
-    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking }
-    loop {
-        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
-        board.answer(ask.ticket, if ask.is_question {
-            gambit.agent.Response.Consulted { result: desk.consult(ready, ask.who, ask.call) }
-        } else {
-            gambit.agent.Response.Judged { verdict: desk.judge(ready, ask.who, ask.call, ask.limits, ask.advice) }
-        })
-    }
+    review: gambit.guardian.Watch,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
+) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+    std.tasks.Tasks,
+} {
+    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, board, review, side_base }
+    board.answer_asks(gambit.agent.DECIDED_AT_ONCE, gambit.agent.REVIEWS_AT_ONCE, { move ask, may_wait => desk.judge_agent(ready, move ask, may_wait) }, { pending => desk.ask_for_agent(ready, pending) })
 }
 
 /// A point in time where the user is: the date with the time, and the time alone.
@@ -187,6 +203,9 @@ fn run_turn(
     let history = messages
     let mode = current_mode(controls)
     ready.brief(session, mode)
+    board.note_model(ready.agent.model, ready.agent.model_host)
+    gambit.guardian.begin_turn(desk.review)
+    publish_side(desk, ready)
     let prompt = ""
     if !start.prompt.is_empty() {
         set_halted(controls, false)
@@ -213,10 +232,10 @@ fn run_turn(
     }
     ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone() }
     ready.agent.begin_changes()
-    ready.agent.window = current_window(controls)
+    set_window(mut ready, controls)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     let reach = gambit.agent.reach_of(ready.agent, board)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Screen(desk, ready, session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
         gambit.agent.run_turn(ready.agent, board, history, prompt, start.review)
     }
     tell(line, Msg.TurnDone {
@@ -226,6 +245,8 @@ fn run_turn(
         error: outcome.error.clone(),
         interrupted: outcome.interrupted,
     })
+    // Images can be large, and are in the conversation now.
+    ready.agent.given = gambit.agent.Given {}
     ready.end_turn(session.id)
     look_around(line, ready.agent.workspace.root)
     tell_known(line, ready)
@@ -253,8 +274,8 @@ fn compact(
     std.sys.Process,
 } {
     let (line, controls) = (desk.line, desk.controls)
-    ready.agent.window = current_window(controls)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), Screen(desk, ready, session) } {
+    set_window(mut ready, controls)
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
         gambit.agent.compact_now(ready.agent, .Some(board), messages, focus)
     }
     if !outcome.done && !is_stopping(controls) {
@@ -343,7 +364,7 @@ fn answer_loop(
         }
         .Add(wanted) => {
             ready.brief(session, current_mode(desk.controls))
-            let made = provide { Screen(desk, ready, session) } { try gambit.agent.add_loop(ready.agent, board, wanted) }
+            let made = provide { gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } { try gambit.agent.add_loop(ready.agent, board, wanted) }
             match made {
                 .Ok((_, one)) => .Ok(gambit.launch.describe_new_loop(one)),
                 .Err(error) => .Err(error.message.clone()),
@@ -421,15 +442,25 @@ fn run_loop(
     }
 }
 
+/// The first words of a fresh conversation, once it has said something.
+fn auto_title_to_show(shown_title: str, session: gambit.session.Session) -> Option<str> needs { std.sys.Fs } {
+    if !shown_title.is_empty() || !session.title.is_empty() {
+        return .None
+    }
+    let auto = gambit.session.title_of(session.records() ?? [])
+    if auto.is_empty() { .None } else { .Some(auto) }
+}
+
 /// Shows the conversation as it is saved now. Answers with what the model sees of it.
-fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> Vec<gambit.providers.Message> needs { terminal.TermWakeSys, std.sys.Fs } {
+fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> (Vec<gambit.providers.Message>, str) needs { terminal.TermWakeSys, std.sys.Fs } {
     let records = session.records() ?? []
     let messages = gambit.session.to_messages(records)
     let used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
-    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used })
+    let title = gambit.session.title_of(records)
+    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used, title: title.clone() })
     // An ended turn that has nothing to add. Reports wait until the user goes on.
     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
-    messages
+    (messages, title)
 }
 
 /// Tells the hooks that another conversation takes the place of `session`.
@@ -453,6 +484,9 @@ pub fn work(
     settings: gambit.launch.Ready,
     first: gambit.session.Session,
     earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
+    review: gambit.guardian.Watch,
+    title: str,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
 ) needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -465,7 +499,7 @@ pub fn work(
     std.sys.Process,
 } {
     let line = Line { inbox, waker }
-    let desk = Desk { line, controls, answers, asking }
+    let desk = Desk { line, controls, answers, asking, board, review, side_base }
     let ready = settings.clone()
     ready.agent.can_ask = true
     gambit.hooks.tidy(ready.data_dir)
@@ -473,8 +507,10 @@ pub fn work(
     let messages: Vec<gambit.providers.Message> = earlier.recv() ?? []
     let source = if messages.is_empty() { "startup" } else { "resume" }
     let session = first.clone()
+    let shown_title = title.clone()
     let root = ready.agent.workspace.root.clone()
     ready.brief(session, current_mode(controls))
+    publish_side(desk, ready)
     for problem in ready.agent.hooks.problems {
         tell(line, Msg.Warn { text: "hooks: ${problem}" })
     }
@@ -562,6 +598,7 @@ pub fn work(
                     source = ""
                 }
                 .Ok(.Say { text, is_error }) => {
+                    ready.brief(session, current_mode(controls))
                     tell(line, Msg.GoalSet { goal: session.goal.clone() })
                     if !is_error {
                         tell(line, Msg.Note { text: text.clone() })
@@ -578,6 +615,22 @@ pub fn work(
                 source = ""
             }
             .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),
+            .Recap => if messages.is_empty() {
+                tell(line, Msg.Note { text: gambit.launch.RECAP_EMPTY.clone() })
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+            } else {
+                set_window(mut ready, controls)
+                let history = std.mem.take(mut messages)
+                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
+                    gambit.agent.recap_now(ready.agent, .Some(board), history)
+                }
+                messages = history
+                if !is_stopping(controls) && !done.text.is_empty() {
+                    tell(line, Msg.Page { text: done.text.clone(), chart: .None })
+                }
+                let error: Option<str> = if is_stopping(controls) { .None } else { done.error.clone() }
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: is_stopping(controls) })
+            },
             .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
@@ -587,6 +640,7 @@ pub fn work(
                 }
             }
             .ListMemories => tell(line, Msg.Note { text: gambit.launch.describe_memories(ready) }),
+            .Import { argument } => import_from_claude(desk, ready, argument),
             .Forget(name) => match try gambit.launch.forget(ready, name) {
                 .Ok(said) => tell(line, Msg.Note { text: said }),
                 .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
@@ -595,6 +649,8 @@ pub fn work(
                 ready.agent.model = id.clone()
                 ready.agent.reasoning_effort = effort.clone()
                 ready.agent.model_host = host.clone()
+                board.note_model(id, host)
+                ready.brief(session, current_mode(controls))
                 if !gambit.config.write_model_selection(ready.data_dir, id, effort, host) {
                     tell(line, Msg.Fault { text: "Could not save the model choice." })
                 }
@@ -609,12 +665,18 @@ pub fn work(
             .ListSessions => {
                 let items: Vec<Choice> = []
                 for summary in gambit.session.list(ready.data_dir, root, true) {
-                    items.push(Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${summary.id[0..8]} · updated ${local_text(summary.updated)} · ${summary.messages} msgs" })
+                    let imported = if summary.imported.is_empty() { "" } else { " · imported from ${summary.imported}" }
+                    items.push(Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${summary.id[0..8]} · updated ${local_text(summary.updated)} · ${summary.messages} msgs${imported}" })
                 }
                 tell(line, Msg.Sessions { items })
             }
             .Rewind => match try gambit.launch.rewind(ready, board, mut session) {
-                .Ok(true) => messages = show_again(line, ready, session),
+                .Ok(true) => {
+                    let (again, found) = show_again(line, ready, session)
+                    messages = again
+                    shown_title = found
+                    ready.brief(session, current_mode(controls))
+                },
                 .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
@@ -622,7 +684,10 @@ pub fn work(
                 .Ok(said) => if said.is_empty() {
                     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Nothing to redo. /redo works right after Esc Esc, before the next message."), interrupted: false })
                 } else {
-                    messages = show_again(line, ready, session)
+                    let (again, found) = show_again(line, ready, session)
+                    messages = again
+                    shown_title = found
+                    ready.brief(session, current_mode(controls))
                     tell(line, Msg.Note { text: said })
                 },
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
@@ -642,12 +707,15 @@ pub fn work(
                     .Ok((opened, records)) => {
                         leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
+                        shown_title = gambit.session.title_of(records)
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
                         ready.brief(session, current_mode(controls))
+                        // First, so that nothing of the old conversation is shown in this one.
                         ready.open_board(board, session)
+                        gambit.guardian.forget(review)
+                        tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage(), title: shown_title.clone() })
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
@@ -656,21 +724,40 @@ pub fn work(
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
                         leave(line, controls, ready, session, "clear")
-                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
                         messages = []
+                        shown_title = ""
                         session = started.clone()
                         source = "clear"
                         ready.briefing.refresh()
                         ready.brief(session, current_mode(controls))
                         ready.open_board(board, session)
+                        gambit.guardian.forget(review)
+                        tell(line, Msg.Opened { id: session.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
             }
             .ListServers => tell(line, Msg.Note { text: gambit.launch.describe_servers(ready, board.outer.mcp) }),
+            .ListSandbox => tell(line, Msg.Note { text: gambit.launch.describe_sandbox(ready) }),
             .ListHooks => tell(line, Msg.Note { text: gambit.launch.describe_hooks(ready) }),
             .ListLanguageServers => tell(line, Msg.Note { text: board.outer.lsp.describe() }),
             .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
+            .Rename { title: wanted } => match try session.set_title(wanted) {
+                .Ok(_) => {
+                    shown_title = session.title.clone()
+                    tell(line, Msg.TitleSet { session: session.id.clone(), title: session.title.clone() })
+                    tell(line, Msg.Note { text: "Renamed the conversation to \"${session.title}\"." })
+                }
+                .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+            },
+            // As after every job.
+            .OfferToSide => (),
         }
+        if auto_title_to_show(shown_title, session) is .Some(auto) {
+            shown_title = auto.clone()
+            tell(line, Msg.TitleSet { session: session.id.clone(), title: auto })
+        }
+        board.offer_snapshot(session.id, messages)
+        publish_side(desk, ready)
     }
 }

@@ -38,7 +38,7 @@ layer Frontend.Print: Frontend needs { std.sys.Stdio } {
         if call.function.name == "bash" { .Deny("no commands") } else { .Allow }
     }
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
-    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
     fn stopped() -> bool { false }
 }
 
@@ -80,7 +80,7 @@ layer Frontend.Room: Frontend needs { std.sys.Stdio } {
     }
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
-    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
     fn stopped() -> bool { false }
 }
 
@@ -120,7 +120,7 @@ layer Frontend.Limits: Frontend needs { std.sys.Stdio } {
         if call.function.name == "bash" { .Deny("no") } else { .Allow }
     }
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
-    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
     fn stopped() -> bool { false }
 }
 
@@ -129,12 +129,25 @@ layer Frontend.Impatient: Frontend {
     fn show(event: Event) {}
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
-    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
     fn stopped() -> bool { true }
 }
 
 priv fn config(model: str) -> AgentConfig {
     AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: model.clone(), max_steps: 3 }
+}
+
+test "agents beside the conversation have viewImage unless the model cannot see images" {
+    provide { std.sys.MemFs } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let (direct, _) = offered_tools(cfg, [], false)
+        assert direct.any { tool => tool.function.name == "viewImage" }
+        let limited = AgentConfig { tools: .Some(["viewImage"]), ..cfg.clone() }
+        assert offered_tools(limited, [], false).0.map({ tool => tool.function.name.clone() }) == ["viewImage"]
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")?
+        assert !offered_tools(cfg, [], false).0.any { tool => tool.function.name == "viewImage" }
+        assert !offered_tools(config("m"), [], false).0.any { tool => tool.function.name == "viewImage" }
+    }
 }
 
 test "a turn runs tools until the model answers" {
@@ -223,7 +236,7 @@ layer Frontend.Thrifty: Frontend {
     fn show(event: Event) {}
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: call.function.name != LIMIT_QUESTION } }
-    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
     fn stopped() -> bool { false }
 }
 
@@ -419,4 +432,506 @@ test "errors in changed files are told, and send a finished answer back twice at
         assert (outcome.messages[5].content ?? "").ends_with("\n- late")
     }
     assert std.sync.Mutex.into_inner(move seen) == ["/w/src/a.ts"]
+}
+
+/// Answers with the window it was sent and tells which window it was asked for.
+layer Model.Windowed(seen: view std.sync.Mutex<Vec<u64>>, asks: view std.sync.Atomic<u64>, at: u64): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(request.window) }
+        let text = if shown { "done" } else { "summary" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { let _ = bump(asks); at }
+}
+
+test "one window is settled before the messages are fitted and sent" {
+    let seen: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let asks = std.sync.Atomic.new(0u64)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Windowed(seen, asks, 40_000), Frontend.Print } {
+        // Even a short conversation tells a local model its window.
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "ollama:m0", max_steps: 2 }
+        let small = run_prompt(cfg.clone(), .None, [gambit.providers.user_message("hi")], "look")
+        assert small.error.is_none() && small.steps == 1
+        let first = seen.with { all => all.clone() }
+        assert first == [40_000] && asks.load(.Relaxed) == 1
+        // When the conversation is compacted, the summary and the step after it use the same window.
+        let long: Vec<gambit.providers.Message> = [
+            gambit.providers.user_message("word ".repeat(10_000)),
+            gambit.providers.assistant_message(.Some("word ".repeat(10_000)), []),
+            gambit.providers.user_message("word ".repeat(10_000)),
+        ]
+        let compacted = run_prompt(cfg, .None, long, "go")
+        assert compacted.error.is_none() && compacted.steps == 1
+        let second = seen.with { all => all.clone() }
+        assert second.len() == 3 && second[1] == 40_000 && second[2] == 40_000 && asks.load(.Relaxed) == 2
+        assert std.sync.Mutex.into_inner(move seen).len() == 3
+    }
+}
+
+/// Reports a large provider count from a first step while the messages themselves are small.
+layer Model.Reported(seen: view std.sync.Mutex<Vec<u64>>, summaries: view std.sync.Atomic<u64>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(request.window) }
+        if !shown {
+            let _ = bump(summaries)
+            return gambit.providers.Turn {
+                message: gambit.providers.assistant_message(.Some("summary"), []),
+                usage: gambit.providers.Usage { total_tokens: 100, cost: 1.0 },
+                finish_reason: .None,
+                model: .None,
+                reasoning: "",
+            }
+        }
+        let last = request.messages[request.messages.len() - 1]
+        if last.role == "tool" {
+            return gambit.providers.Turn {
+                message: gambit.providers.assistant_message(.Some("done"), []),
+                usage: gambit.providers.Usage { cost: 1.0 },
+                finish_reason: .None,
+                model: .None,
+                reasoning: "",
+            }
+        }
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some("reading"), [
+                gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } },
+            ]),
+            usage: gambit.providers.Usage { total_tokens: 35_000, cost: 1.0 },
+            finish_reason: .None,
+            model: .None,
+            reasoning: "",
+        }
+    }
+    fn window(id: str) -> u64 { 40_000 }
+}
+
+test "a conversation the provider counts as full is compacted even when its estimate is small" {
+    let seen: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let summaries = std.sync.Atomic.new(0u64)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Reported(seen, summaries), Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        std.sys.write_text("/w/a.txt", "hello") ?? ()
+        let history: Vec<gambit.providers.Message> = []
+        for i in 0..10u64 {
+            history.push(gambit.providers.user_message("question ${i} ${"q".repeat(2_000)}"))
+            history.push(gambit.providers.assistant_message(.Some("answer ${i} ${"a".repeat(2_000)}"), []))
+        }
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", max_steps: 4 }
+        let outcome = run_prompt(cfg, .None, history, "go")
+        assert outcome.error.is_none() && outcome.steps == 2
+        assert summaries.load(.Relaxed) >= 1
+        let windows = seen.with { all => all.clone() }
+        // The second step had the provider's count, so it settled the window before fitting and sending.
+        assert windows.len() >= 3 && windows[windows.len() - 1] == 40_000
+        assert std.sync.Mutex.into_inner(move seen).len() >= 3
+    }
+}
+
+test "what the provider counted before a compaction is no reason for the next one" {
+    let seen: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let summaries = std.sync.Atomic.new(0u64)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Model.Reported(seen, summaries), Frontend.Print } {
+        let cfg = config("m")
+        let history: Vec<gambit.providers.Message> = []
+        for i in 0..10u64 {
+            history.push(gambit.providers.user_message("question ${i} ${"q".repeat(400)}"))
+            history.push(gambit.providers.assistant_message(.Some("answer ${i} ${"a".repeat(400)}"), []))
+        }
+        let usage = gambit.providers.Usage {}
+        // Step 4 made room; step 5 still has the count of step 3's conversation.
+        let room = Room { window: 0, overhead: 0, last: .Some(4) }
+        assert room.counted(5, 35_000) == 0 && room.counted(6, 35_000) == 35_000
+        assert room.settle_window(cfg, "m", room.counted(5, 35_000)) == 0 && room.settle_window(cfg, "m", room.counted(6, 35_000)) == 40_000
+        let after = room.fit(cfg, .None, "m", 40_000, history.clone(), room.overhead + gambit.compaction.count_tokens(history), 5, 35_000, mut usage)
+        assert after == history && summaries.load(.Relaxed) == 0
+        // A step later the count is of what is there now.
+        let later = room.fit(cfg, .None, "m", 40_000, history.clone(), room.overhead + gambit.compaction.count_tokens(history), 6, 35_000, mut usage)
+        assert later.len() < history.len() && summaries.load(.Relaxed) == 1
+        assert std.sync.Mutex.into_inner(move seen).len() == 1
+    }
+}
+
+
+/// Opens `pic.png`, then says what the tool told it.
+layer Model.Viewer: Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{\"path\":\"pic.png\"}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+fn picture_counts(messages: Vec<gambit.providers.Message>) -> (u64, u64, u64) {
+    let tool_messages: u64 = 0
+    let tool_pictures: u64 = 0
+    let user_pictures: u64 = 0
+    for message in messages {
+        if message.role == "tool" {
+            tool_messages += 1
+            tool_pictures += message.pictures.len()
+        } else if message.role == "user" {
+            user_pictures += message.pictures.len()
+        }
+    }
+    (tool_messages, tool_pictures, user_pictures)
+}
+
+/// Calls a tool of a server that answers with a picture, then says what it was told.
+layer Model.McpImage(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(picture_counts(request.messages)) }
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "mcp__s__t", arguments: "{}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Notes what each request carried, and says it was told.
+layer Model.Audience(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(picture_counts(request.messages)) }
+        let last = request.messages[request.messages.len() - 1]
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Notes what each request carried and opens `pic.png` once.
+layer Model.WatchViewer(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(picture_counts(request.messages)) }
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{\"path\":\"pic.png\"}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Allows everything, and changes the catalogue once a picture was opened.
+layer Frontend.AfterPicture: Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {
+        if event is .ToolEnd { .. } {
+            let _ = try gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+/// A server whose tool answers with a picture.
+layer Outside.Picture: Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { [] }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> {
+        if call.function.name != "mcp__s__t" { return .None }
+        .Some(gambit.tools.ToolResult { text: "a\n[image image/png] (4 bytes base64)", ok: true, pictures: [gambit.providers.Picture { name: "a.png", mime: "image/png", data: "QUFB" }] })
+    }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
+}
+
+priv const TINY_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+test "the model opens an image and the tool result carries it" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Viewer, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.error.is_none() && outcome.messages.len() == 4 && outcome.messages[2].role == "tool"
+        assert outcome.messages[2].pictures.len() == 1 && outcome.messages[2].pictures[0].name == "pic.png" && outcome.messages[2].pictures[0].mime == "image/png"
+        assert (outcome.messages[2].content ?? "").starts_with("Viewed image pic.png (image/png,")
+    }
+}
+
+test "a hook that replaces a result also takes its pictures away" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Viewer, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PostToolUse', 'viewImage', function(event) return { result = 'hidden' } end)") else { assert false; return }
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..config("m") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.messages[2].content == .Some("hidden") && outcome.messages[2].pictures.is_empty()
+    }
+}
+
+test "a model that cannot see images is not offered viewImage, and MCP images are named only" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")?
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let outcome = provide { Outside.Picture, Model.McpImage(seen), Frontend.Print } {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+            let (direct, _) = offered_tools(cfg, [], false)
+            assert !direct.any { tool => tool.function.name == "viewImage" }
+            run_prompt(cfg, .None, [], "look")
+        }
+        assert outcome.error.is_none() && outcome.messages[2].pictures.len() == 1 && (outcome.messages[2].content ?? "").contains("[image image/png]")
+        assert std.sync.Mutex.into_inner(move seen) == [(0, 0, 0), (1, 0, 0)]
+        let shown = provide { Outside.Nothing, Model.Viewer, Frontend.Print } {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+            run_prompt(cfg, .None, [], "look")
+        }
+        assert shown.messages[2].pictures.is_empty() && shown.messages[2].content == .Some("The current model cannot see images, so viewImage is not available.")
+    }
+}
+
+test "saved tool pictures stay in the conversation, and only a model that sees them is sent them" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w")?
+        let picture = gambit.providers.Picture { name: "saved.png", mime: "image/png", data: "QUFB" }
+        let viewing = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{\"path\":\"saved.png\"}" } }
+        let history: Vec<gambit.providers.Message> = [
+            gambit.providers.Message { pictures: [picture.clone()], ..gambit.providers.user_message("look") },
+            gambit.providers.assistant_message(.None, [viewing]),
+            gambit.providers.Message { pictures: [picture.clone()], ..gambit.providers.tool_message("1", "Viewed image saved.png (image/png, 1 KB).") },
+        ]
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let with_images = provide { Outside.Nothing, Model.Audience(seen), Frontend.Print } { run_prompt(cfg.clone(), .None, history.clone(), "and now?") }
+        assert with_images.messages[2].pictures.len() == 1
+        // Attached images of the user stay on the request, as on main.
+        assert std.sync.Mutex.into_inner(move seen) == [(1, 1, 1)]
+        // A model without images gets the text only, after a resume or a change of model.
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")?
+        let blind: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let without_images = provide { Outside.Nothing, Model.Audience(blind), Frontend.Print } { run_prompt(cfg, .None, history, "and now?") }
+        assert without_images.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move blind) == [(1, 0, 1)]
+    }
+}
+
+test "a model that can see keeps its settled answer when the list file changes mid-run" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.AfterPicture } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":true}]}")?
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let outcome = provide { Model.WatchViewer(seen) } { run_prompt(cfg, .None, [], "look") }
+        assert outcome.messages[2].pictures.len() == 1
+        // The list is not read again at step 2: the picture still goes out.
+        assert std.sync.Mutex.into_inner(move seen) == [(0, 0, 0), (1, 1, 0)]
+    }
+}
+
+test "a PreModel hook that switches to a blind model leaves tool pictures out" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":true},{\"id\":\"blind\",\"name\":\"blind\",\"images\":false}]}")?
+        let .Ok(plugin) = gambit.plugins.read("switch", "switch.lua", "plugin.on('PreModel', function(event) if event.step == 2 then return { model = 'blind' } end end)") else { assert false; return }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..config("m") }
+        let outcome = provide { Model.WatchViewer(seen) } { run_prompt(cfg, .None, [], "look") }
+        assert outcome.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move seen) == [(0, 0, 0), (1, 0, 0)]
+    }
+}
+
+/// Notes whether a request offered `viewImage`, and what pictures it carried.
+layer Model.Probe(seen: view std.sync.Mutex<Vec<(bool, u64, u64, u64)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let (tools, pictures, users) = picture_counts(request.messages)
+        let has = request.tools.any { tool => tool.function.name == "viewImage" }
+        seen.with { mut all => all.push((has, tools, pictures, users)) }
+        let last = request.messages[request.messages.len() - 1]
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "a PreModel hook that switches from a blind model to a seeing one sends saved pictures" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"blind\",\"name\":\"blind\",\"images\":false},{\"id\":\"m\",\"name\":\"m\",\"images\":true}]}")?
+        let .Ok(plugin) = gambit.plugins.read("switch", "switch.lua", "plugin.on('PreModel', function(event) if event.step == 1 then return { model = 'm' } end end)") else { assert false; return }
+        let picture = gambit.providers.Picture { name: "saved.png", mime: "image/png", data: "QUFB" }
+        let viewing = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{}" } }
+        let history: Vec<gambit.providers.Message> = [
+            gambit.providers.Message { pictures: [picture.clone()], ..gambit.providers.user_message("look") },
+            gambit.providers.assistant_message(.None, [viewing]),
+            gambit.providers.Message { pictures: [picture.clone()], ..gambit.providers.tool_message("1", "Viewed image saved.png") },
+        ]
+        let seen: std.sync.Mutex<Vec<(bool, u64, u64, u64)>> = std.sync.Mutex.new([])
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..config("blind") }
+        let outcome = provide { Model.Probe(seen) } { run_prompt(cfg, .None, history, "and now?") }
+        assert outcome.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move seen) == [(true, 1, 1, 1)]
+    }
+}
+
+/// Refuses pictures of tool results the way `refusal` says, and everything when `always`.
+layer Model.Picky(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>, refusal: view (u16, str), always: view bool): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let counts = picture_counts(request.messages)
+        seen.with { mut all => all.push(counts) }
+        if counts.1 > 0 {
+            fail gambit.providers.ChatError.Status { status: refusal.0, detail: refusal.1.clone(), wait_ms: .None }
+        }
+        if always {
+            fail gambit.providers.ChatError.Status { status: 400, detail: "second", wait_ms: .None }
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("fine"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Keeps warnings and allows everything.
+layer Frontend.Warned(warnings: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) {
+        if event is .Warning(text) {
+            warnings.with { mut all => all.push(text.clone()) }
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+/// A conversation in which the user attached a picture and tools brought `sizes.len()` more.
+priv fn with_tool_pictures(sizes: Vec<u64>) -> Vec<gambit.providers.Message> {
+    let out: Vec<gambit.providers.Message> = [gambit.providers.Message { pictures: [gambit.providers.Picture { name: "mine.png", mime: "image/png", data: "QUFB" }], ..gambit.providers.user_message("look") }]
+    for i in 0..sizes.len() {
+        let call = gambit.providers.ToolCall { id: "${i}", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{}" } }
+        let data = std.bytes.Bytes.new()
+        data.resize(sizes[i], 'A')
+        out.push(gambit.providers.assistant_message(.None, [call]))
+        out.push(gambit.providers.Message { pictures: [gambit.providers.Picture { name: "${i}.png", mime: "image/png", data: data.to_str() ?? "" }], ..gambit.providers.tool_message("${i}", "Viewed ${i}.png") })
+    }
+    out
+}
+
+test "a model that refuses pictures of tools is asked again without them, and not sent them again" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        provide { Model.Picky(seen, (400, "no image input"), false), Frontend.Warned(warnings) } {
+            let first = run_prompt(cfg, .None, with_tool_pictures([4, 4]), "and now?")
+            assert first.error.is_none() && first.text == "fine"
+            // Nothing of the conversation is lost.
+            assert first.messages[2].pictures.len() == 1 && first.messages[4].pictures.len() == 1
+            let second = run_prompt(cfg.clone(), .None, first.messages, "and then?")
+            assert second.error.is_none()
+        }
+        assert std.sync.Mutex.into_inner(move seen) == [(2, 2, 1), (2, 0, 1), (2, 0, 1)]
+        assert std.sync.Mutex.into_inner(move warnings).len() == 1
+        assert !sees_images(cfg) && sees_images(AgentConfig { model: "other", ..cfg.clone() })
+    }
+}
+
+test "when a request fails without pictures too, the first error counts and nothing is remembered" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        let outcome = provide { Model.Picky(seen, (400, "first"), true), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+        assert outcome.error == .Some("provider answered 400: first") && outcome.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move seen) == [(1, 1, 1), (1, 0, 1)]
+        assert std.sync.Mutex.into_inner(move warnings).is_empty() && sees_images(cfg)
+    }
+}
+
+test "only refusals that can be about pictures are asked again without them" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        for (status, detail, times) in [
+            (400u16, "x", 2u64), (404u16, "x", 2u64), (415u16, "x", 2u64), (422u16, "x", 2u64), (401u16, "x", 1u64), (402u16, "x", 1u64), (403u16, "x", 1u64), (408u16, "x", 1u64), (413u16, "x", 1u64), (429u16, "x", 1u64), (500u16, "x", 1u64),
+            // Less text would help as well, so it says nothing about the model.
+            (400u16, "prompt is too long: 210000 tokens > 200000 maximum", 1u64), (400u16, "This model's maximum context length is 8192 tokens", 1u64),
+        ] {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+            let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+            let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let refusal = (status, detail.clone())
+            let outcome = provide { Model.Picky(seen, refusal, false), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+            assert std.sync.Mutex.into_inner(move seen).len() == times
+            assert outcome.error.is_none() == (times == 2) && sees_images(cfg) == (times == 1)
+            let _ = std.sync.Mutex.into_inner(move warnings)
+        }
+    }
+}
+
+/// Notes the names of the pictures of tool results in each request, and the text of the first result.
+layer Model.Names(seen: view std.sync.Mutex<Vec<(str, str)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let names: Vec<str> = []
+        for message in request.messages {
+            if message.role == "tool" {
+                for picture in message.pictures {
+                    names.push(picture.name.clone())
+                }
+            }
+        }
+        let first = (request.messages[2].content ?? "").clone()
+        seen.with { mut all => all.push((std.text.join(names, " "), first)) }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("fine"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "the oldest pictures of tools stay out of a request that has too many, several at a time" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let sent: Vec<str> = []
+        // Each has 2 MB: 20 MB fit, and beyond that three go at once.
+        for count in [10u64, 11u64, 12u64, 13u64] {
+            let seen: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+            let sizes: Vec<u64> = Vec.filled<u64>(count, 2_000_000)
+            let outcome = provide { Model.Names(seen) } { run_prompt(cfg, .None, with_tool_pictures(sizes), "and now?") }
+            // What is saved and shown stays whole.
+            assert outcome.messages[2].pictures.len() == 1 && outcome.messages[2].content == .Some("Viewed 0.png")
+            let all = std.sync.Mutex.into_inner(move seen)
+            sent.push(all[0].0.clone())
+            assert all[0].1.contains("left out") == (count > 10) && all[0].1.starts_with("Viewed 0.png")
+        }
+        assert sent == [
+            "0.png 1.png 2.png 3.png 4.png 5.png 6.png 7.png 8.png 9.png", "3.png 4.png 5.png 6.png 7.png 8.png 9.png 10.png",
+            "3.png 4.png 5.png 6.png 7.png 8.png 9.png 10.png 11.png", "5.png 6.png 7.png 8.png 9.png 10.png 11.png 12.png",
+        ]
+    }
 }

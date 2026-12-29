@@ -1,0 +1,143 @@
+namespace gambit.tui
+
+priv fn tiny_state() -> AppState {
+    new_state(Setup { model: "m", mode: .Normal, session: "s1", place: "~/w", title: "Old" })
+}
+
+priv fn tiny_enter(mut s: AppState, text: str) -> tui.Action {
+    s.input.set_text(text.clone())
+    handle_key(mut s, tui.KeyEvent { code: terminal.KEY_ENTER })
+}
+
+priv fn tiny_screen(mut s: AppState, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+test "/rename shows and sets the title in the header" {
+    let s = tiny_state()
+    assert tiny_screen(mut s, 120, 30).contains("GAMBIT | v") && tiny_screen(mut s, 120, 30).contains("Old |")
+    let _ = tiny_enter(mut s, "/rename")
+    assert s.blocks[s.blocks.len() - 1].text == "Title: Old"
+    let _ = tiny_enter(mut s, "/rename New\nName")
+    assert s.jobs == [Job.Rename { title: "New\nName" }] && s.chores.is_empty()
+    // A title for another conversation does not change this one.
+    apply_msg(mut s, .TitleSet { session: "other", title: "Wrong" })
+    assert s.title == "Old"
+    apply_msg(mut s, .TitleSet { session: "s1", title: "New Name" })
+    assert s.title == "New Name" && tiny_screen(mut s, 120, 30).contains("New Name |")
+}
+
+test "the first words are the title in the header and in /rename alone" {
+    let s = new_state(Setup { model: "m", mode: .Normal, session: "s1", place: "~/w" })
+    apply_msg(mut s, .TitleSet { session: "s1", title: "Fix the parser" })
+    assert tiny_screen(mut s, 120, 30).contains("Fix the parser |")
+    let _ = tiny_enter(mut s, "/rename")
+    assert s.blocks[s.blocks.len() - 1].text == "Title: Fix the parser"
+}
+
+test "/export and /recap are in the menu, and /recap can be stopped" {
+    let s = tiny_state()
+    s.input.set_text("/ex")
+    let menu = menu_items("/ex", s.commands)
+    assert menu.len() == 1 && menu[0].name == "/export"
+    s.input.set_text("")
+    let _ = tiny_enter(mut s, "/help")
+    let help = s.blocks[s.blocks.len() - 1].text.clone()
+    assert help.contains("/export") && help.contains("/rename") && help.contains("/recap")
+    let _ = tiny_enter(mut s, "/export full notes.md")
+    assert s.chores == [Chore.Export { session: "s1", model: "m", argument: "full notes.md" }]
+    let _ = tiny_enter(mut s, "/recap")
+    assert s.busy && s.jobs == [Job.Recap]
+    apply_msg(mut s, .Page { text: "- Asked: x", chart: .None })
+    apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+    assert !s.busy && s.blocks[s.blocks.len() - 1].text.contains("Asked: x")
+    let _ = tiny_enter(mut s, "/recap")
+    assert s.busy
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert s.stopping
+}
+
+test "menu_items does not copy every command for each own command" {
+    let own: Vec<SlashCommand> = []
+    for i in 0..100u64 {
+        own.push(SlashCommand { name: "/own${i}", description: "A description for command ${i}" })
+    }
+    let before = std.perf.heap_bytes()
+    let items = menu_items("/own", own)
+    let used = std.perf.heap_bytes() - before
+    assert items.len() == 100 && used < 50_000
+}
+
+test "a fresh conversation takes its first words as title after it has said something" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let session = gambit.session.start("/data", "/w")?
+        assert auto_title_to_show("", session) is .None
+        session.add_user("Fix the parser")?
+        assert auto_title_to_show("", session) == .Some("Fix the parser")
+        assert auto_title_to_show("Mine", session) is .None
+        session.set_title("Own")?
+        assert auto_title_to_show("", session) is .None
+    }
+}
+
+test "drawing does not add title rows above the screen" {
+    let s = new_state(Setup { model: "m", mode: .Normal, session: "s1", place: "~/w", title: "UniqueTitle" })
+    let app = tui.TestApp.new<Msg>(80, 20)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    let s2 = new_state(Setup { model: "m", mode: .Normal, session: "s1", place: "~/w", title: "UniqueTitle" })
+    let app2 = tui.TestApp.new<Msg>(80, 20)
+    let _ = app2.draw({ mut v => draw_screen(mut s2, mut v) })
+    assert app.rt.laid.rect.len() == app2.rt.laid.rect.len() && app.text() == app2.text()
+    assert window_title("") == "Gambit" && window_title("Mine") == "Gambit — Mine"
+}
+
+priv fn mini_ready() -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Env } {
+    let memory = gambit.memory.Store.new("/w", "/w")
+    let judge = gambit.permissions.Judge.new("/w", "/w")
+    let workspace = gambit.tools.Workspace { root: "/w", plan: "/plans/x.md" }
+    gambit.launch.Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.load("/w", "/w", gambit.paths.bash_program(), false) },
+        judge,
+        briefing: gambit.prompt.Briefing.new("/w", "1", memory, gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: "/w",
+        theme: .None,
+        sidebar: true,
+    }
+}
+
+test "recap gets the model window the UI knows" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        let controls = Controls.new(.Normal)
+        controls.window.store(40_000, .Release)
+        let ready = mini_ready()
+        set_window(mut ready, controls)
+        assert ready.agent.window == 40_000
+    }
+}
+
+test "a long title gives way to the clock and the folder" {
+    let s = new_state(Setup { model: "m", mode: .Normal, session: "s1", place: "~/DEV/gambit/some/folder", title: "A rather long title that says a lot about it" })
+    s.clock = "Dec 29, 11:55 AM"
+    let narrow = tiny_screen(mut s, 80, 24)
+    assert narrow.contains("| Dec 29, 11:55 AM") && narrow.contains("~/DEV/gambit/some/folder") && !narrow.contains("about it")
+    assert narrow.contains("| A ra")
+    let wide = tiny_screen(mut s, 160, 24)
+    assert wide.contains("A rather long title") && wide.contains("| Dec 29, 11:55 AM")
+    // Without room for a few letters there is no title at all.
+    s.place = "~/a/very/long/folder/name/indeed/here"
+    let full = tiny_screen(mut s, 80, 24)
+    assert full.contains("v${gambit.launch.VERSION} | Dec 29, 11:55 AM") && full.contains(s.place)
+}
+
+test "/rename during a turn says when the title changes" {
+    let s = tiny_state()
+    s.busy = true
+    let _ = tiny_enter(mut s, "/rename Later")
+    assert s.jobs == [Job.Rename { title: "Later" }] && s.title == "Old"
+    assert s.blocks[s.blocks.len() - 1].text == "The title changes to \"Later\" when this turn ends."
+    let _ = tiny_enter(mut s, "/rename \u{200b}")
+    assert s.blocks[s.blocks.len() - 1].text == "A title needs some letters." && s.jobs.len() == 1
+}

@@ -3,6 +3,9 @@ namespace gambit.launch
 /// Whether a text names something as code, alone or with what follows it.
 priv fn names(text: str, word: str) -> bool { text.contains("`${word}`") || text.contains("`${word} ") }
 
+/// What `read_typed` needs for a sign-in, for tests that begin none.
+bundle NoSignIn = { std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, http.LiteralLookup, std.sys.TlsRoots.Live, http.tls.Live }
+
 test "the built-in skill knows every command and every tool" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
         let commands = "${gambit.skills.built_in_text("gambit/references/cli-and-tui.md")}\n${gambit.skills.built_in_text("gambit/references/tools-and-agents.md")}"
@@ -26,5 +29,46 @@ test "the built-in skill knows every command and every tool" {
             }
         }
         assert missing == []
+    }
+}
+
+test "the user's ! commands run outside the sandbox of the model" {
+    provide { gambit.hooks.Asker.Nobody, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bang")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ready = ready_in(root)
+        ready.agent.workspace.sandbox = .Some(gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .None, reason: "no sandbox on this system: test" }, temp_dirs: [] })
+        let session = gambit.session.start(root, root)?
+        let result = run_command(ready, session, "echo free", { => false })?
+        assert result.ok && result.text.starts_with("exit_code: 0") && result.text.contains("free")
+        // The same command from the model is refused while the sandbox is on but unavailable.
+        let model = provide { gambit.tools.Drafts.Alone } { gambit.tools.execute(ready.agent.workspace, "bash", "{\"command\":\"echo no\"}", { _, _ => true }, { => false }) }
+        assert !model.ok && model.text.contains("not available on this system")
+    }
+}
+
+test "/sandbox tells whether commands are confined, what they may write and the network" {
+    provide { NoSignIn, gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        match read_typed(ready, mut session, "/sandbox", gambit.permissions.Mode.AutoAccept, .None, .None)? {
+            .Answered { text, ok } => assert ok && text.contains("sandbox is off") && text.contains("cannot be enforced here"),
+            _ => assert false,
+        }
+        ready.agent.workspace.sandbox = .Some(gambit.sandbox.Gate {
+            settings: gambit.sandbox.Settings { network: true, extra_writable: [] },
+            availability: gambit.sandbox.Availability { backend: .Some(.Seatbelt), reason: "" },
+            temp_dirs: [],
+        })
+        match read_typed(ready, mut session, "/sandbox", gambit.permissions.Mode.AutoAccept, .None, .None)? {
+            .Answered { text, ok } => {
+                assert ok && text.contains("sandbox is on, with macOS sandbox-exec")
+                assert text.contains("Writable folders:") && text.contains(".gambit")
+                assert text.contains("Network: on.")
+            }
+            _ => assert false,
+        }
     }
 }

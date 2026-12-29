@@ -1,0 +1,157 @@
+/// Decisions about calls, from the turn of a conversation and from agents beside it.
+namespace gambit.acp
+
+/// A reviewer. `meanwhile` is what the user does while it thinks.
+layer Thinks(move reply: str, board: gambit.agent.Board, meanwhile: Meanwhile, desk: Desk): gambit.guardian.Reviewer {
+    fn step(request: gambit.providers.ChatRequest, deadline_ns: u64, stopped: () -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        match meanwhile {
+            .Nothing => (),
+            .Stops => desk.stop("s"),
+            .StopsAgent => board.stop("a"),
+            .Opens => desk.close("s"),
+        }
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some("{\"verdict\":\"${reply}\",\"reason\":\"because\"}"), []),
+            usage: gambit.providers.Usage { cost: 0.1 }, finish_reason: .Some("stop"), model: .None, reasoning: "",
+        }
+    }
+}
+
+@derive(Copy)
+enum Meanwhile {
+    Nothing,
+    /// The turn of the conversation, with Esc.
+    Stops,
+    StopsAgent,
+    /// Another conversation.
+    Opens,
+}
+
+priv fn a_call() -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"npm test\"}" } } }
+
+priv fn an_ask(id: str) -> gambit.agent.Ask { gambit.agent.Ask { origin: gambit.agent.Origin { who: "job ${id}", agent: id.clone(), root: "/w", session: "s" }, call: a_call(), limits: [], advice: gambit.permissions.Advice {}, is_question: false } }
+
+priv fn reason(verdict: gambit.agent.Verdict) -> str { if verdict is .Deny(text) { text.clone() } else { "" } }
+
+/// What a front end knows in a folder without any settings.
+priv fn a_ready() -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Env } {
+    let workspace = gambit.tools.Workspace { root: "/w" }
+    gambit.launch.Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.load("/d", "/w", "bash", false) },
+        judge: gambit.permissions.Judge.new("/d", "/w"),
+        briefing: gambit.prompt.Briefing.new("/w", "1", gambit.memory.Store.new("/d", "/w"), gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: "/d",
+        theme: .None,
+        sidebar: true,
+    }
+}
+
+/// Runs `body` with the conversation `s` in Normal mode and the agents `a` and `b` at work.
+priv fn with_desk(body: (Desk, gambit.launch.Ready, gambit.agent.Board, gambit.guardian.Watch) -> ()) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let work = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let rung = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = gambit.agent.Outer { mcp, lsp }
+    let board = gambit.agent.Board { state: work, queue, changed: rung, trees, tally, news, asks, outer }
+    board.open("s")
+    for id in ["a", "b"] {
+        let task = gambit.agent.Task { id: id.clone(), kind: .Command, title: "job ${id}", status: .Running, background: true, session: "s" }
+        board.add(task, .Command { workspace: gambit.tools.Workspace { root: "/w" }, command: gambit.tools.Command { text: "x", folder: "/w", timeout_ms: .None }, data_dir: "" })
+    }
+    let state = std.sync.Mutex.new(DeskState { entries: [Entry { session: "s", cwd: "/w", setup: Setup { model: "m" } }] })
+    let changed = gambit.bell.Bell.new()
+    let out = std.sync.Mutex.new(0u64)
+    let review = std.sync.Mutex.new(gambit.guardian.State.new(true, .None))
+    body(Desk { state, changed, out }, a_ready(), board, gambit.guardian.Watch { state: review })
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Mutex.into_inner(move review)
+    let _ = std.sync.Mutex.into_inner(move work)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+priv fn asks_editor(desk: Desk) -> bool { desk.state.with { mut state => state.next > 1 } }
+
+test "a cancel or a close during a review asks the editor nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        for (meanwhile, expected) in [(Meanwhile.Stops, gambit.agent.CANCELLED_RESULT), (Meanwhile.Opens, "another conversation")] {
+            for reply in ["allow", "deny", "ask"] {
+                assert with_desk({ desk, ready, board, review =>
+                    let verdict = provide { Thinks(reply.clone(), board, meanwhile, desk) } { judge_call(desk, ready, board, "s", a_call(), [], gambit.permissions.Advice {}, review) }
+                    // Closing one stops it as well.
+                    assert reason(verdict).contains(expected) || reason(verdict) == gambit.agent.CANCELLED_RESULT
+                    assert !asks_editor(desk) && !gambit.guardian.approve(review).1
+                })
+            }
+        }
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("Auto-review")
+    }
+}
+
+/// Puts an agent's question, and then does what `end` says.
+priv fn ask_until(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Board, pending: gambit.agent.Pending, end: str) -> gambit.agent.Verdict needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let response = scope {
+        let asked = fork { ask_for_agent(desk, ready, board, pending) }
+        while desk.state.with({ mut state => state.waiting.is_empty() }) {
+            let _ = std.perf.now_ns()
+        }
+        if end == "reply" {
+            desk.take_reply(desk.state.with({ mut state => state.waiting[0].id }), .Some("{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow-once\"}}"))
+        } else if end == "stop" {
+            board.stop(pending.ask.origin.agent)
+        } else {
+            desk.close("s")
+        }
+        std.tasks.Task.join_ok(move asked)
+    }
+    if response is .Judged(verdict) { verdict.clone() } else { .Deny("no verdict") }
+}
+
+test "a cancel is for the turn, and an agent's question goes on until it is stopped itself" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert with_desk({ desk, ready, board, review =>
+            scope {
+                let agent = fork { board.ask(1, an_ask("a")).is_some() }
+                let ask = board.asks.recv() ?? an_ask("a")
+                desk.stop("s")
+                let .Some((outcome, tool)) = provide { Thinks("deny", board, .Nothing, desk) } { assess(desk, ready, board, ask.origin, ask.call, [], ask.advice, review, { => !board.is_awaited(ask) }) } else { assert false; return }
+                assert outcome is .Deny(why) && why.contains("because") && tool == "bash"
+                let pending = gambit.agent.Pending { ask, tool }
+                assert ask_until(desk, ready, board, pending, "reply") == .Allow
+                assert ask_until(desk, ready, board, pending, "stop") == .Deny(gambit.agent.CANCELLED_RESULT.clone())
+                let before = desk.state.with { mut state => state.next }
+                assert ask_for_agent(desk, ready, board, pending) is .Judged { .. } && desk.state.with { mut state => state.next == before && state.waiting.is_empty() }
+                let _ = std.tasks.Task.join_ok(move agent)
+            }
+            // One that still waits when its conversation is closed.
+            scope {
+                let agent = fork { board.ask(2, an_ask("b")).is_some() }
+                let ask = board.asks.recv() ?? an_ask("b")
+                let pending = gambit.agent.Pending { ask, tool: "bash" }
+                assert ask_until(desk, ready, board, pending, "close") == .Deny(gambit.agent.CANCELLED_RESULT.clone())
+                assert board.is_awaited(pending.ask) && desk.state.with { mut state => state.waiting.is_empty() }
+                board.stop("b")
+                let _ = std.tasks.Task.join_ok(move agent)
+            }
+        })
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Auto-review denied bash of the agent \\\"job a\\\": because")
+    }
+}

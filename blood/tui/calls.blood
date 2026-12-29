@@ -100,6 +100,7 @@ pub fn subject_of(call: Call) -> str {
     let facts = gambit.tools.call_facts(call.name, call.arguments)
     match facts.tool {
         "bash" => one_line(facts.command),
+        "writeStdin" => gambit.tools.shown_keys(facts.typed_text()),
         "glob" | "grep" => one_line(argument(call, "pattern")),
         "lsp" => one_line("${argument(call, "operation")} ${if argument(call, "symbol").is_empty() { argument(call, "path") } else { argument(call, "symbol") }}"),
         "writeMemory" => one_line(argument(call, "description")),
@@ -128,12 +129,20 @@ fn server_tool(name: str) -> str { name[(name.find("__") ?? 0) + 2..].clone().re
 fn arguments_of(call: Call) -> str { std.json.format_pretty(call.arguments) ?? call.arguments.clone() }
 
 /// How the user is asked about a call.
-pub fn question_for(call: Call) -> str {
-    let facts = gambit.tools.call_facts(call.name, call.arguments)
+pub fn question_for(call: Call) -> str { question_for_with(call, "") }
+
+/// The same, with the name of the program that `writeStdin` writes to.
+pub fn question_for_with(call: Call, target: str) -> str {
+    question_for_facts(call, target, gambit.tools.call_facts(call.name, call.arguments))
+}
+
+/// The same, with facts that already include what was typed before, as the conversation knows it.
+pub fn question_for_facts(call: Call, target: str, facts: gambit.tools.CallFacts) -> str {
     let paths = std.text.join(facts.paths, ", ")
     match facts.tool {
         // All of it: what is cut off could be what matters.
         "bash" => "Execute shell command: ${facts.command}",
+        "writeStdin" => "Write to running command${if target.is_empty() { "" } else { " \"${target}\"" }}: ${gambit.tools.shown_keys(facts.typed_text())}",
         "write" => "Write file: ${paths}",
         "edit" => "Edit file: ${paths}",
         "patchFile" => "Apply patch: ${paths}",
@@ -150,6 +159,7 @@ pub fn question_for(call: Call) -> str {
         "cancelTask" => "Cancel task: ${argument(call, "taskId")}",
         "webFetch" => "Load web page: ${facts.address}",
         "webSearch" => "Search the web: ${argument(call, "query")}\nUses your OpenRouter credits, a little under one cent.",
+        "viewImage" => "View image: ${paths}",
         "read-mcp-resource" => "Read MCP resource ${argument(call, "uri")}",
         "get-mcp-prompt" => "Get MCP prompt ${argument(call, "serverName")}:${argument(call, "name")}",
         "call-mcp-tool" => "Call MCP tool ${argument(call, "serverName")}:${argument(call, "toolName")}\n${arguments_of(call)}",
@@ -197,16 +207,23 @@ fn change_of(call: Call) -> Option<str> {
     .Some("--- /dev/null\n+++ b/${argument(call, "path")}\n@@ -0,0 +1,${lines.len()} @@\n${std.text.join(lines, "\n")}\n")
 }
 
+/// The format and size shown below a call of `viewImage`.
+fn view_detail(output: str) -> str {
+    let start = output.rfind("(") ?? return ""
+    let end = output.rfind(")") ?? return ""
+    if end > start + 1 { output[start + 1..end].clone() } else { "" }
+}
+
 /// Whether a call is folded into a line such as `+ 2 commands, 1 read`.
 pub fn is_quiet(call: Call) -> bool {
-    !call.own && call.name != "review" && call.name != "reviewVerify" && call.status == .Some(gambit.agent.ToolStatus.Completed) && failed_exit(call).is_none() && change_of(call).is_none()
+    !call.own && call.name != "review" && call.name != "reviewVerify" && gambit.tools.canonical_id(call.name) != "viewImage" && call.status == .Some(gambit.agent.ToolStatus.Completed) && failed_exit(call).is_none() && change_of(call).is_none()
 }
 
 /// What a call counts as in that line.
 fn activity(name: str) -> u64 {
     match gambit.tools.canonical_id(name) {
-        "bash" => 0,
-        "read" | "webFetch" => 2,
+        "bash" | "writeStdin" => 0,
+        "read" | "viewImage" | "webFetch" => 2,
         "glob" | "grep" | "lsp" | "webSearch" => 3,
         "write" | "edit" | "patchFile" => 4,
         "runScript" => 5,
@@ -238,6 +255,7 @@ fn action_of(call: Call) -> (str, str) {
     let subject = subject_of(call)
     match gambit.tools.canonical_id(call.name) {
         "read" => ("Explored", "Read ${subject}"),
+        "viewImage" => ("Viewed ${subject}", view_detail(call.output)),
         "glob" => ("Explored", "Matched ${subject}"),
         "grep" => ("Explored", "Searched ${subject}"),
         "lsp" => ("Explored", "Looked up ${subject}"),
@@ -249,6 +267,7 @@ fn action_of(call: Call) -> (str, str) {
         "call-mcp-tool" => ("Ran ${argument(call, "serverName")}:${argument(call, "toolName")}", ""),
         "add-mcp-server" | "remove-mcp-server" | "toggle-mcp-server" => ("Edited MCP server ${argument(call, "name")}", ""),
         "bash" => ("Ran ${subject}", ""),
+        "writeStdin" => if subject.is_empty() { ("Explored", "Read what a command says") } else { ("Typed ${subject}", "") },
         "write" | "edit" | "patchFile" => ("Edited ${subject}", ""),
         "writeMemory" => ("Saved ${argument(call, "type")} memory", subject),
         "deleteMemory" => ("Forgot memory", subject),

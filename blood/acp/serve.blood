@@ -18,6 +18,7 @@ struct Room {
 
 /// Tells the editor which commands there are, and which models once they are known.
 fn introduce(desk: Desk, ready: gambit.launch.Ready, session: str) needs {
+    http.Client,
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Net,
@@ -95,8 +96,9 @@ struct Ended {
 fn forget(mut room: Room) needs { std.sys.Fs } fails { gambit.session.SessionError } {
     let records = room.session.records()?
     if !records.is_empty() {
-        let _ = room.session.cut(records[0].id)?
+        room.session.cut(records[0].id)?
     }
+    room.session.clear_title()?
     room.session.goal = ""
     room.messages = []
 }
@@ -111,7 +113,8 @@ fn leave(mut room: Room, mode: gambit.permissions.Mode, reason: str) needs { std
 }
 
 /// Works on one prompt.
-fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Input) -> Ended needs {
+fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Input, review: gambit.guardian.Watch) -> Ended needs {
+    std.tasks.Tasks,
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
@@ -137,6 +140,8 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
         ready.agent.window = model.context_length
     }
     ready.brief(room.session, setup.mode)
+    board.note_model(setup.model, setup.host)
+    gambit.guardian.begin_turn(review)
 
     let (word, argument) = gambit.launch.split_word(input.text)
     let start = gambit.launch.TurnStart { prompt: input.text.clone(), pictures: input.pictures.clone() }
@@ -150,12 +155,34 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 desk.say(id, choose_model(desk, ready, id, argument))
                 return Ended {}
             }
+            "/auto-review" => {
+                let (text, _) = gambit.launch.answer_auto_review(ready, review, argument)
+                desk.say(id, text)
+                return Ended {}
+            }
+            "/approve" => {
+                let (text, _) = gambit.guardian.approve(review)
+                desk.say(id, text)
+                return Ended {}
+            }
             "/clear" | "/reset" => {
                 leave(mut room, setup.mode, "clear")
+                // Its agents would go on in a conversation that knows nothing of them.
+                board.stop_all(id)
+                let _ = board.take("")
                 forget(mut room)?
+                gambit.guardian.forget(review)
                 room.source = "clear"
                 desk.say(id, "Forgot the conversation so far.")
                 return Ended {}
+            }
+            "/mcp" => {
+                let (action, rest) = gambit.launch.split_word(argument)
+                let (name, address) = gambit.launch.split_word(rest)
+                if action == "login" && !name.is_empty() && address.is_empty() {
+                    let _ = provide { gambit.launch.PageOpener.Desktop } { login_in_editor(desk, ready, board.outer.mcp, id, name) }
+                    return Ended { reason: if desk.is_stopping(id) { "cancelled" } else { "end_turn" } }
+                }
             }
             _ => (),
         }
@@ -170,7 +197,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 return Ended {}
             }
             .Compact(focus) => {
-                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), Editor(desk, ready, room.session) } {
+                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Editor(desk, ready, room.session, review, board) } {
                     gambit.agent.compact_now(ready.agent, .Some(board), std.mem.take(mut room.messages), focus)
                 }
                 room.messages = done.messages.clone()
@@ -178,6 +205,21 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                     desk.say(id, gambit.launch.not_compacted(done))
                 }
                 return Ended { reason: if desk.is_stopping(id) { "cancelled" } else { "end_turn" } }
+            }
+            .Recap => {
+                if room.messages.is_empty() {
+                    desk.say(id, gambit.launch.RECAP_EMPTY.clone())
+                    return Ended {}
+                }
+                let history = std.mem.take(mut room.messages)
+                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Editor(desk, ready, room.session, review, board) } {
+                    gambit.agent.recap_now(ready.agent, .Some(board), history)
+                }
+                room.messages = history
+                if !done.text.is_empty() && !desk.is_stopping(id) {
+                    desk.say(id, done.text)
+                }
+                return Ended { reason: if desk.is_stopping(id) { "cancelled" } else { "end_turn" }, error: (done.error ?? "").clone() }
             }
             .Turn(typed) => start = gambit.launch.TurnStart { pictures: input.pictures.clone(), ..typed.clone() },
         }
@@ -203,7 +245,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     ready.agent.begin_changes()
     board.note_mode(setup.mode)
     let reach = gambit.agent.reach_of(ready.agent, board)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Editor(desk, ready, room.session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Editor(desk, ready, room.session, review, board) } {
         gambit.agent.run_turn(ready.agent, board, std.mem.take(mut room.messages), begun.prompt, start.review)
     }
     room.messages = outcome.messages.clone()
@@ -218,7 +260,8 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
 }
 
 /// Answers the prompts of the conversation at `place` until it is closed.
-fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) needs {
+fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room, review: gambit.guardian.Watch) needs {
+    std.tasks.Tasks,
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
@@ -234,7 +277,7 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
     room.source = if room.messages.is_empty() { "startup" } else { "resume" }
     while desk.next(place) is .Some(asked) {
         mode = (desk.setup(room.session.id) ?? Setup {}).mode
-        let ended = run_prompt(desk, board, mut room, asked.input) catch {
+        let ended = run_prompt(desk, board, mut room, asked.input, review) catch {
             gambit.session.SessionError { message } | gambit.memory.MemoryError { message } | gambit.tools.ToolError { message } | gambit.launch.HeldBack { message } => Ended { error: message.clone() }
         }
         // Before the answer, because the next prompt may follow at once.
@@ -262,11 +305,16 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     std.sys.Random,
     http.Tls,
     http.HostLookup,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     let .Some(room) = desk.state.with({ mut state => std.mem.take(mut state.entries[place].room) }) else { return }
     let ready = room.ready.clone()
     ready.brief(room.session, .Normal)
     let session = room.session.clone()
+    let review_state = std.sync.Mutex.new(gambit.guardian.State.new(ready.agent.auto_review, ready.agent.auto_review_model))
+    let review = gambit.guardian.Watch { state: review_state }
     let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
@@ -276,7 +324,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
     // Editors hear of agents through the calls that start them.
     std.sync.Channel.close(news)
-    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.in_dir(ready.data_dir))
     let calls = std.sync.Channel.new<u64>(0)
     let linked = gambit.bell.Bell.new()
     let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
@@ -289,11 +337,11 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
-        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) }
+        let clerk = fork { answer_agents(desk, ready, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }, review) }
         let scout = fork { introduce(desk, ready, session.id) }
         let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
-        work(desk, place, board, move room)
+        work(desk, place, board, move room, review)
         board.close()
         board.keep_teams()
         board.stop_all(session.id)
@@ -311,6 +359,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         std.tasks.Task.join_ok(move linguist)
     }
     let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move review_state)
     let _ = std.sync.Mutex.into_inner(move trees)
     let _ = std.sync.Mutex.into_inner(move tally)
     std.sync.Channel.release(move queue)
@@ -339,7 +388,7 @@ fn folder_in(cwd: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
 }
 
 /// Opens a new conversation, or `asked.sessionId`. Answers with its place and its id.
-fn open_room(desk: Desk, asked: Workspace) -> (u64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { jsonrpc.RpcError } {
+fn open_room(desk: Desk, asked: Workspace) -> (u64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { jsonrpc.RpcError } {
     if !(asked.additionalDirectories ?? []).is_empty() {
         fail invalid("Gambit does not support additional workspace directories yet.")
     }
@@ -371,7 +420,7 @@ fn open_room(desk: Desk, asked: Workspace) -> (u64, str) needs { std.sys.Fs, std
     (place, session.id.clone())
 }
 
-fn list_sessions(desk: Desk, asked: ListAsked) -> Sessions needs { std.sys.Fs, std.sys.Env } fails { jsonrpc.RpcError } {
+fn list_sessions(desk: Desk, asked: ListAsked) -> Sessions needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { jsonrpc.RpcError } {
     if asked.cursor is .Some(cursor) && !cursor.is_empty() {
         fail invalid("Gambit does not split its list of sessions.")
     }
@@ -424,7 +473,7 @@ fn set_option(desk: Desk, asked: OptionAsked) -> Vec<ConfigOption> needs { std.s
 fn unknown_session(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(-32002, "Session not found: ${id}") }
 
 /// Does what a request asks for. Answers with the place of a conversation that it opens, to be run.
-fn answer_request(desk: Desk, request: jsonrpc.Request) -> Option<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } fails { jsonrpc.RpcError } {
+fn answer_request(desk: Desk, request: jsonrpc.Request) -> Option<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { jsonrpc.RpcError } {
     let id = request.id.clone()
     match request.method {
         "initialize" => desk.answer(id, Hello { agentInfo: AgentInfo { name: "Gambit", version: gambit.launch.VERSION.clone() } }),
@@ -484,7 +533,7 @@ fn answer_request(desk: Desk, request: jsonrpc.Request) -> Option<u64> needs { s
 }
 
 /// Takes one message of the editor.
-fn take_message(desk: Desk, line: Vec<u8>) -> Option<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
+fn take_message(desk: Desk, line: Vec<u8>) -> Option<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     let read = try jsonrpc.parse_message_bytes_with(line, jsonrpc.Options.default().with_max_payload_bytes(MAX_MESSAGE))
     match read {
         .Ok(.Request(request)) => match try answer_request(desk, request) {
@@ -520,6 +569,9 @@ pub fn run() -> u8 needs {
     std.sys.Random,
     http.Tls,
     http.HostLookup,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     let state = std.sync.Mutex.new(DeskState {})
     let changed = gambit.bell.Bell.new()
