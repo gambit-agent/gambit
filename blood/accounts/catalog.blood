@@ -191,18 +191,14 @@ struct Stamp {
 struct Seen {
     key: str,
     value: Option<bool>,
+    own_path: str,
+    shared_path: str,
     own: Stamp,
     shared: Stamp,
 }
 
 struct SeenCache {
     entries: Vec<Seen> = [],
-}
-
-@derive(Copy)
-struct Hit {
-    found: bool = false,
-    value: Option<bool> = .None,
 }
 
 /// One in-memory cache for one set of keys; copies of the keys share it.
@@ -220,38 +216,31 @@ fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
     }
 }
 
-fn Keys.image_stamps(keys: Keys, provider: gambit.providers.Provider) -> (Stamp, Stamp) needs { std.sys.Fs } {
-    let own = stamp_of(keys.list_file(provider))
-    let shared = if provider == gambit.providers.Provider.OpenRouter { own } else { stamp_of(keys.list_file(.OpenRouter)) }
-    (own, shared)
-}
-
-fn Keys.cached_images(keys: Keys, key: str, own: Stamp, shared: Stamp) -> Option<Option<bool>> {
+fn Keys.cached_images(keys: Keys, key: str) -> Option<Seen> {
     if keys.cache == 0 {
         return .None
     }
-    let got: Option<Hit> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+    let got: Option<Option<Seen>> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
         for i in 0..cache.entries.len() {
-            if cache.entries[i].key == key && cache.entries[i].own == own && cache.entries[i].shared == shared {
-                return Hit { found: true, value: cache.entries[i].value }
+            if cache.entries[i].key == key {
+                return .Some(cache.entries[i].clone())
             }
         }
-        Hit {}
+        .None
     })
     match got {
-        .Some(hit) => if hit.found { .Some(hit.value) } else { .None },
+        .Some(found) => found,
         .None => .None,
     }
 }
 
-fn Keys.remember_images(keys: Keys, key: str, value: Option<bool>, own: Stamp, shared: Stamp) {
+fn Keys.remember_images(keys: Keys, entry: Seen) {
     if keys.cache == 0 {
         return
     }
-    let entry = Seen { key: key.clone(), value, own, shared }
     let _ = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
         for i in 0..cache.entries.len() {
-            if cache.entries[i].key == key {
+            if cache.entries[i].key == entry.key {
                 cache.entries[i] = entry.clone()
                 return ()
             }
@@ -274,11 +263,19 @@ fn Keys.forget_images(keys: Keys) {
 /// Whether a remembered list says a model takes images. `.None` when no list says.
 pub fn Keys.sees_images(keys: Keys, id: str) -> Option<bool> needs { std.sys.Fs } {
     let model = gambit.providers.model_name(id)
-    let (own, shared) = keys.image_stamps(model.provider)
-    let key = "${keys.data_dir}\n${id}"
-    if keys.cached_images(key, own, shared) is .Some(value) {
-        return value
+    let key = "${keys.data_dir}
+${id}"
+    if keys.cached_images(key) is .Some(found) {
+        let own = stamp_of(found.own_path)
+        let shared = if found.own_path == found.shared_path { own } else { stamp_of(found.shared_path) }
+        if own == found.own && shared == found.shared {
+            return found.value
+        }
     }
+    let own_path = keys.list_file(model.provider)
+    let shared_path = if model.provider == gambit.providers.Provider.OpenRouter { own_path.clone() } else { keys.list_file(.OpenRouter) }
+    let own = stamp_of(own_path)
+    let shared = if own_path == shared_path { own } else { stamp_of(shared_path) }
     let saved = keys.saved_list(model.provider)
     let own_answer = found_images(saved.models, id)
     let answer: Option<bool> = if own_answer.is_some() || model.provider == gambit.providers.Provider.OpenRouter {
@@ -288,7 +285,7 @@ pub fn Keys.sees_images(keys: Keys, id: str) -> Option<bool> needs { std.sys.Fs 
     } else {
         .None
     }
-    keys.remember_images(key, answer, own, shared)
+    keys.remember_images(Seen { key, value: answer, own_path, shared_path, own, shared })
     answer
 }
 
