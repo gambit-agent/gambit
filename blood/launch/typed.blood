@@ -65,7 +65,17 @@ fn list_servers(ready: Ready, hub: Option<gambit.mcp.Hub>) -> str needs { std.sy
     if servers.is_empty() {
         return "No MCP servers configured."
     }
-    std.text.join(servers.map { server => "${server.name}  ${server.describe()}${if server.is_enabled() { "" } else { "  (disabled)" }}" }, "\n")
+    std.text.join(servers.map { server =>
+        let state = if hub is .Some(known) { known.status(server.name) } else { "" }
+        let extra = if !server.is_enabled() {
+            "  (disabled)"
+        } else if !state.is_empty() && state != "not started" {
+            "  (${state})"
+        } else {
+            ""
+        }
+        "${server.name}  ${server.describe()}${extra}"
+    }, "\n")
 }
 
 /// Splits off the first word.
@@ -96,11 +106,17 @@ fn typed_command(ready: Ready, word: str, argument: str) -> Typed needs { gambit
 
 /// Reads what someone typed where there is no terminal UI: a command, or a message for the model.
 pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str, mode: gambit.permissions.Mode, hub: Option<gambit.mcp.Hub>, tongues: Option<gambit.lsp.Hub>) -> Typed needs {
+    std.tasks.Tasks,
     gambit.hooks.Asker,
+    std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
+    http.Tls,
+    http.HostLookup,
 } fails { gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError } {
     let text = prompt.trim().clone()
     if text.starts_with("!") {
@@ -131,7 +147,28 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
         "/compact" => .Compact(argument),
         "/agents" => .Answered { text: describe_agents(ready), ok: true },
         "/tree" => .Answered { text: gambit.session.tree(ready.data_dir, ready.agent.workspace.root), ok: true },
-        "/mcp" => .Answered { text: list_servers(ready, hub), ok: true },
+        "/mcp" => {
+            let (action, rest) = split_word(argument)
+            let (name, address) = split_word(rest)
+            if action == "login" && !name.is_empty() && address.is_empty() {
+                match provide { PageOpener.Desktop } { mcp_begin(ready, hub, move name, { => false }) } {
+                    .Ok(started) => {
+                        std.sys.Stdio.eprintln(started.note)
+                        let Started { name, login, .. } = move started
+                        match mcp_wait(ready, hub, move name, move login, { => false }) {
+                            .Ok(text) => .Answered { text, ok: true },
+                            .Err(text) => .Answered { text, ok: false },
+                        }
+                    }
+                    .Err(text) => .Answered { text, ok: false },
+                }
+            } else {
+                match mcp_command(ready, hub, argument) {
+                    .Ok(text) => .Answered { text, ok: true },
+                    .Err(text) => .Answered { text, ok: false },
+                }
+            }
+        },
         "/hooks" => .Answered { text: describe_hooks(ready), ok: true },
         "/lsp" => .Answered { text: if tongues is .Some(servers) { servers.describe() } else { "Language servers start with a change of a file. /lsp shows them in the terminal UI and in editors." }, ok: true },
         "/plugins" => .Answered { text: describe_plugins(ready), ok: true },

@@ -1,0 +1,182 @@
+/// `/mcp login <name>` and `/mcp logout <name>`, shared by the terminal UI and the other front ends.
+namespace gambit.launch
+
+pub const MCP_USAGE: str = "Usage: /mcp [login <name> [address] | logout <name>]"
+
+/// What one look at a sign-in that is underway found.
+@derive(std.Eq, std.Show)
+pub enum LoginProgress {
+    Waiting,
+    Done { text: str },
+    Failed { message: str },
+}
+
+/// Opens a page for the user. A sign-in asks for it only because the user asked to sign in.
+pub service PageOpener {
+    fn open(url: str) from {};
+}
+
+/// The browser of the desktop, started without waiting. Over SSH it fails quietly, and the
+/// address is still shown as text.
+pub layer PageOpener.Desktop: PageOpener needs { std.sys.Process } {
+    fn open(url: str) { gambit.mcp.open_browser(url) }
+}
+
+/// A sign-in that began, with what to show the user before waiting for its redirect.
+pub struct Started {
+    pub name: str,
+    pub note: str,
+    pub login: gambit.mcp.Login,
+}
+
+fn server_named(ready: Ready, hub: Option<gambit.mcp.Hub>, name: str) -> Result<gambit.mcp.Server, str> needs { std.sys.Fs } {
+    let found: Result<Vec<gambit.mcp.Server>, gambit.mcp.McpError> = if hub is .Some(known) {
+        try known.servers(ready.agent.mcp_file)
+    } else {
+        try gambit.mcp.read_servers(ready.agent.mcp_file)
+    }
+    let servers = match found {
+        .Ok(list) => list,
+        .Err(gambit.mcp.McpError { message }) => return .Err(message.clone()),
+    }
+    for server in servers {
+        if server.name == name {
+            return .Ok(server.clone())
+        }
+    }
+    .Err("MCP server '${name}' not found.")
+}
+
+/// Begins a sign-in to the named server. The note holds the address to open, and the address to
+/// paste back over SSH. The browser is opened only because the user asked to sign in, and not when
+/// `stopped` says meanwhile that they changed their mind.
+pub fn mcp_begin(ready: Ready, hub: Option<gambit.mcp.Hub>, move name: str, stopped: || -> bool) -> Result<Started, str> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Random,
+    PageOpener,
+} {
+    let server = match server_named(ready, hub, name) {
+        .Ok(found) => found,
+        .Err(why) => return .Err(why),
+    }
+    let login = gambit.mcp.begin_login(ready.data_dir, server, stopped) catch {
+        gambit.mcp.McpError { message } => return .Err(message.clone()),
+    }
+    let note = "Signing in to ${name}.\n\nOpen this address in a browser:\n${login.url}\n\nIf the browser cannot reach it (for example over SSH), copy the address it shows and run:\n  /mcp login ${name} <address>"
+    PageOpener.open(login.url)
+    .Ok(Started { name, note, login })
+}
+
+/// Looks once at a sign-in that is underway, without waiting. A finished sign-in drops the old
+/// connection so that the next use connects with the new token.
+pub fn mcp_poll(ready: Ready, hub: Option<gambit.mcp.Hub>, login: gambit.mcp.Login) -> LoginProgress needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    match login.poll(ready.data_dir) {
+        .Waiting => .Waiting,
+        .SignedIn { text } => {
+            if hub is .Some(known) {
+                known.drop_link(login.name)
+            }
+            .Done { text }
+        }
+        .Failed { message } => .Failed { message },
+    }
+}
+
+/// Waits for the redirect of a sign-in that began, or for its address to be pasted back.
+pub fn mcp_wait(ready: Ready, hub: Option<gambit.mcp.Hub>, move name: str, move login: gambit.mcp.Login, stopped: || -> bool) -> Result<str, str> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    match login.wait(ready.data_dir, gambit.mcp.LOGIN_WAIT_MS, stopped) {
+        .Ok(text) => {
+            if hub is .Some(known) {
+                known.drop_link(name)
+            }
+            .Ok(text.clone())
+        }
+        .Err(gambit.mcp.McpError { message }) => .Err(message.clone()),
+    }
+}
+
+/// Answers `/mcp` after its name: the list, `/mcp logout <name>`, or `/mcp login <name> <address>`
+/// to finish a sign-in with the address the browser was sent to.
+pub fn mcp_command(ready: Ready, hub: Option<gambit.mcp.Hub>, argument: str) -> Result<str, str> needs {
+    std.tasks.Tasks,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let (action, rest) = split_word(argument.trim().clone())
+    match action {
+        "" | "list" => .Ok(list_servers(ready, hub)),
+        "login" => {
+            let (name, address) = split_word(rest)
+            if name.is_empty() {
+                return .Err(MCP_USAGE.clone())
+            }
+            if address.is_empty() {
+                return .Err("Start the sign-in with /mcp login ${name}.".clone())
+            }
+            let server = match server_named(ready, hub, name) {
+                .Ok(found) => found,
+                .Err(why) => return .Err(why),
+            }
+            let resource = gambit.mcp.canonical_resource((server.url ?? "").clone())
+            match gambit.mcp.finish_login(ready.data_dir, resource, address) {
+                .Ok(text) => {
+                    if hub is .Some(known) {
+                        known.drop_link(name)
+                    }
+                    .Ok(text.clone())
+                }
+                .Err(gambit.mcp.McpError { message }) => .Err(message.clone()),
+            }
+        }
+        "logout" => {
+            let name = rest.trim().clone()
+            if name.is_empty() {
+                return .Err(MCP_USAGE.clone())
+            }
+            let server = match server_named(ready, hub, name) {
+                .Ok(found) => found,
+                .Err(why) => return .Err(why),
+            }
+            let resource = gambit.mcp.canonical_resource((server.url ?? "").clone())
+            let had = match gambit.mcp.forget_login(ready.data_dir, resource) {
+                .Ok(found) => found,
+                .Err(gambit.mcp.McpError { message }) => return .Err(message.clone()),
+            }
+            if hub is .Some(known) {
+                known.drop_link(name)
+            }
+            if had {
+                .Ok("Signed out of ${name}.")
+            } else {
+                .Ok("No sign-in was saved for ${name}.")
+            }
+        }
+        _ => .Err(MCP_USAGE.clone()),
+    }
+}

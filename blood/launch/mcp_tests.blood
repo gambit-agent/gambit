@@ -1,0 +1,205 @@
+/// Sign-ins looked at one step at a time beside the terminal UI.
+namespace gambit.launch
+
+priv fn stub_read(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(buf)
+        let head_end = text.find("\r\n\r\n") ?? 0
+        if head_end > 0 {
+            let head = std.text.lower(text[0..head_end].clone())
+            let at = head.find("content-length: ") ?? head.len()
+            let size = if at < head.len() {
+                let rest = head[at + 16..].clone()
+                let line_end = rest.find("\r\n") ?? rest.len()
+                std.num.parse_u64(rest[0..line_end].clone()) ?? 0
+            } else {
+                0
+            }
+            if buf.len() >= head_end + 4 + size {
+                break
+            }
+        }
+        if (std.sys.Net.recv(fd, mut buf) ?? 0) == 0 {
+            break
+        }
+    }
+    let text = std.text.from_utf8_lossy(buf)
+    let line_end = text.find("\r\n") ?? text.len()
+    let parts = text[0..line_end].clone().split(" ")
+    if parts.len() >= 2 { parts[1].clone() } else { "" }
+}
+
+priv fn stub_reply(move fd: std.os.Fd, status: u16, headers: Vec<(str, str)>, body: str) needs { std.sys.Net } {
+    let text = "HTTP/1.1 ${status} ${if status == 200 { "OK" } else { "Error" }}\r\n"
+    for (name, value) in headers {
+        text.push("${name}: ${value}\r\n")
+    }
+    text.push("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    let _ = std.sys.Net.send(fd, std.bytes.of_str(text)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_stub(listener: std.os.Fd, base: str, stop_path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    while !(std.sys.Fs.exists(stop_path) ?? false) {
+        let accepted: Option<std.os.Fd> = match try { std.sys.Net.accept_nonblocking(listener)? } {
+            .Ok(fd) => .Some(fd),
+            .Err(_) => .None,
+        }
+        match move accepted {
+            .Some(fd) => {
+                match try std.sys.Net.set_nonblocking(fd, false) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                let target = stub_read(fd)
+                let q = target.find("?") ?? target.len()
+                let path = target[0..q].clone()
+                if path == "/mcp" {
+                    let challenge = "Bearer resource_metadata=\"${base}/.well-known/oauth-protected-resource/mcp\", scope=\"files:read\""
+                    stub_reply(move fd, 401, [("WWW-Authenticate", challenge)], "{}")
+                } else if path == "/.well-known/oauth-protected-resource/mcp" {
+                    stub_reply(move fd, 200, [], "{\"resource\":\"${base}/mcp\",\"authorization_servers\":[\"${base}\"],\"scopes_supported\":[\"files:read\"]}")
+                } else if path == "/.well-known/oauth-authorization-server" {
+                    let body = "{\"issuer\":\"${base}\",\"authorization_endpoint\":\"${base}/authorize\",\"token_endpoint\":\"${base}/token\",\"code_challenge_methods_supported\":[\"S256\"],\"authorization_response_iss_parameter_supported\":true}"
+                    stub_reply(move fd, 200, [], body)
+                } else if path == "/token" {
+                    stub_reply(move fd, 200, [], "{\"access_token\":\"stub-access\",\"refresh_token\":\"stub-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+                } else {
+                    stub_reply(move fd, 404, [], "{}")
+                }
+            }
+            .None => std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }),
+        }
+    }
+}
+
+priv fn ready_at(root: str) -> Ready needs { std.sys.Fs, std.sys.Env } {
+    let memory = gambit.memory.Store.new(root, root)
+    let judge = gambit.permissions.Judge.new(root, root)
+    let workspace = gambit.tools.Workspace { root: root.clone(), plan: "/plans/x.md" }
+    Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.load(root, root, gambit.paths.bash_program(), false) },
+        judge,
+        briefing: gambit.prompt.Briefing.new(root, "1", memory, gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: root.clone(),
+        theme: .None,
+        sidebar: true,
+    }
+}
+
+/// Says what opens the page in a test: no browser, only a note of each address in `path`.
+layer PageOpener.Recording(move path: str): PageOpener needs { std.sys.Fs } {
+    fn open(url: str) { std.sys.write_text(path, "${std.sys.Fs.read_text(path) ?? ""}${url}\n") ?? () }
+}
+
+priv fn begin(ready: Ready, name: str, move other: Option<gambit.mcp.Login>) -> gambit.mcp.Login needs {
+    std.tasks.Tasks,
+    PageOpener,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.mcp.McpError } {
+    match mcp_begin(ready, .None, name.clone(), { => false }) {
+        .Ok(started) => {
+            let gambit.launch.Started { login, .. } = move started
+            match other {
+                .Some(older) => older.close(),
+                .None => (),
+            }
+            login
+        }
+        .Err(text) => {
+            match other {
+                .Some(older) => older.close(),
+                .None => (),
+            }
+            fail gambit.mcp.McpError { message: text }
+        },
+    }
+}
+
+test "a sign-in can be looked at without blocking, stopped, replaced and finished" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-launch-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let pages = gambit.paths.join(dir.path(), "pages.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        std.sys.write_text(file, "{\"servers\":{\"remote\":{\"name\":\"remote\",\"type\":\"streamable-http\",\"url\":\"${resource}\",\"auth\":{\"clientId\":\"cid-stub\"}}}}")?
+        let ready = ready_at(dir.path())
+        ready.agent.mcp_file = file
+        provide { PageOpener.Recording(move pages.clone()) } {
+            scope {
+                let server = fork { serve_stub(listener, base, stop_path) }
+                errdefer {
+                    std.sys.write_text(stop_path, "1") ?? ()
+                    let _ = std.tasks.Task.join_ok(move server)
+                }
+                // Waiting is immediate, not a three minute block.
+                let first = begin(ready, "remote", .None)?
+                assert mcp_poll(ready, .None, first) == LoginProgress.Waiting
+                // Logging out stops it.
+                match try { gambit.mcp.forget_login(ready.data_dir, resource)? } {
+                    .Ok(_) => (),
+                    .Err(error) => {
+                        first.close()
+                        fail error
+                    },
+                }
+                let stopped = mcp_poll(ready, .None, first)
+                assert match stopped { .Failed { message } => message.contains("stopped"), _ => false }
+                first.close()
+
+                // A second sign-in replaces the first.
+                let old = begin(ready, "remote", .None)?
+                let fresh = match mcp_begin(ready, .None, "remote", { => false }) {
+                    .Ok(started) => {
+                        let gambit.launch.Started { login, .. } = move started
+                        login
+                    },
+                    .Err(text) => {
+                        old.close()
+                        fail gambit.mcp.McpError { message: text }
+                    },
+                }
+                let replaced = mcp_poll(ready, .None, old)
+                assert match replaced { .Failed { message } => message.contains("replaced"), _ => false }
+                old.close()
+
+                // A pasted address from another process finishes it.
+                let marked = fresh.url.find("state=") ?? 0
+                let rest = fresh.url[marked + 6..]
+                let end = rest.find("&") ?? rest.len()
+                let state = rest[0..end]
+                let redirect = fresh.redirect_uri
+                match try { gambit.mcp.finish_login(ready.data_dir, resource, "${redirect}?code=code-1&state=${state}&iss=${base}")? } {
+                    .Ok(_) => (),
+                    .Err(error) => {
+                        fresh.close()
+                        fail error
+                    },
+                }
+                let done = mcp_poll(ready, .None, fresh)
+                assert done == LoginProgress.Done { text: "Signed in to remote." }
+                fresh.close()
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+        }
+        // Each sign-in asked the opener of the test for its page, and nothing else was opened.
+        let opened = std.sys.Fs.read_text(pages) ?? ""
+        assert opened.len() > 0 && !opened.contains("secret") && !(std.sys.Fs.exists(gambit.paths.join(dir.path(), "no-browser")) ?? false)
+        assert std.text.lines(opened).len() == 3 && std.text.lines(opened).all { line => line.starts_with("${base}/authorize?") }
+    }
+}

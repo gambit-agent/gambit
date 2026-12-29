@@ -1,0 +1,183 @@
+/// Refusals that keep tokens and metadata where they belong.
+namespace gambit.mcp
+
+test "plain HTTP servers and remote loopback metadata are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert token_url_allowed("https://mcp.example.com/mcp")
+        assert token_url_allowed("http://127.0.0.1:1234/mcp")
+        assert !token_url_allowed("http://mcp.example.com/mcp")
+        assert !endpoint_allowed("http://127.0.0.1:1234/info", false)
+        assert endpoint_allowed("http://127.0.0.1:1234/info", true)
+        assert !endpoint_allowed("https://mcp.example.com/mcp#x", false)
+
+        let plain = Server { name: "plain", type: "streamable-http", url: .Some("http://mcp.example.com/mcp") }
+        let refused = try { begin_login(dir.path().clone(), plain, { => false })? }
+        let message = match refused {
+            .Ok(login) => {
+                login.close()
+                "began"
+            }
+            .Err(McpError { message }) => message.clone(),
+        }
+        assert message.contains("HTTPS") && message.contains("plain")
+
+        // A remote server cannot point Gambit at a local service.
+        let local_metadata = protected_resource("https://mcp.example.com/mcp", "https://mcp.example.com/mcp", Challenge { resource_metadata: .Some("http://127.0.0.1:9/info") }, false, { => false })
+        let metadata_error = match local_metadata {
+            .Ok(_) => "accepted",
+            .Err(McpError { message }) => message.clone(),
+        }
+        assert metadata_error.contains("not allowed")
+        let local_issuer = server_info("http://127.0.0.1:9", false, { => false })
+        let issuer_error = match local_issuer {
+            .Ok(_) => "accepted",
+            .Err(McpError { message }) => message.clone(),
+        }
+        assert issuer_error.contains("issuer is not allowed")
+    }
+}
+
+test "a token is not attached to a plain HTTP server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put_oauth_entry(dir.path().clone(), "http://mcp.example.com/mcp", TokenEntry {
+            issuer: "https://auth.example.com",
+            token_endpoint: "https://auth.example.com/token",
+            client_id: "cid",
+            access_token: "should-not-leave",
+            refresh_token: "refresh",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let hub = Hub { state, queue, changed }
+        let token = try { token_for_server(hub, "http://mcp.example.com/mcp", { => false })? }
+        let safe = try { token_for_server(hub, "https://mcp.example.com/mcp", { => false })? }
+        assert match token { .Ok(.None) => true, _ => false }
+        assert match safe { .Ok(.None) => true, _ => false }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+    }
+}
+
+test "a changed issuer takes nothing over from the old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone() }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: "http://127.0.0.1:1",
+            token_endpoint: "http://127.0.0.1:1/token",
+            client_id: "old-client",
+            access_token: "old-access",
+            refresh_token: "old-refresh",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "old:scope",
+            registered: true,
+        })?
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
+            // Scopes granted by the other issuer are not asked for from this one.
+            let asked = param_of(query_params(login.url), "scope") ?? ""
+            assert asked == "files:read"
+            // Until it is finished, the old login stays.
+            assert (get_oauth_entry(dir.path(), resource) ?? TokenEntry {}).access_token == "old-access"
+            let state = param_of(query_params(login.url), "state") ?? ""
+            let address = "${login.redirect_uri}?code=code-1&state=${state}&iss=${base}"
+            login.close()
+            assert finish_login(dir.path(), resource, address).is_ok()
+            let entry = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
+            assert entry.issuer == base && entry.token_endpoint == "${base}/token"
+            assert entry.client_id == "cid-1" && entry.access_token == "access-1" && entry.refresh_token == "refresh-1"
+            assert entry.scope == "files:read" && entry.needed_scope.is_empty()
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a resource prefix on a segment border is accepted and sent as resource" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        assert resource_covers("https://mcp.example.com", "https://mcp.example.com/mcp")
+        assert resource_covers("https://mcp.example.com/mcp", "https://mcp.example.com/mcp/sub")
+        assert resource_covers("https://mcp.example.com/mcp", "https://mcp.example.com/mcp")
+        assert !resource_covers("https://mcp.example.com/mc", "https://mcp.example.com/mcp")
+        assert !resource_covers("https://other.example.com/mcp", "https://mcp.example.com/mcp")
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-res")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), resource_in_metadata: base.clone(), issuer: base.clone(), required_token: .Some("access-1"), access_token: "access-1" }
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let login = begin_login(dir.path().clone(), server_def, { => false })?
+            let params = query_params(login.url)
+            assert param_of(params, "resource") == .Some(base.clone())
+            let state = param_of(params, "state") ?? ""
+            let redirect = login.redirect_uri.clone()
+            login.close()
+            match finish_login(dir.path(), resource, "${redirect}?code=code-1&state=${state}&iss=${base}") {
+                .Ok(_) => (),
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let entry = get_oauth_entry(dir.path(), resource) ?? TokenEntry {}
+            assert entry.access_token == "access-1" && entry.resource == base
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        let token_params = query_params(asks.filter { ask => ask.target == "/token" }[0].body.clone())
+        assert param_of(token_params, "resource") == .Some(base)
+    }
+}
+
+test "loopback under any scheme and addresses with user information are refused for a remote server" {
+    // A remote server may not send Gambit to a local service, whatever the scheme.
+    assert !endpoint_allowed("https://localhost/metadata", false)
+    assert !endpoint_allowed("https://127.0.0.1/metadata", false)
+    assert endpoint_allowed("https://auth.example.com/metadata", false)
+    assert endpoint_allowed("http://127.0.0.1:9/metadata", true)
+    assert endpoint_allowed("https://localhost/metadata", true)
+    // User information makes the host ambiguous: such addresses are refused altogether.
+    assert !endpoint_allowed("http://a@127.0.0.1:@evil.com/metadata", true)
+    assert !endpoint_allowed("http://user@host.example.com/metadata", false)
+    assert !token_url_allowed("http://user@127.0.0.1/mcp")
+    assert !token_url_allowed("https://user@mcp.example.com/mcp")
+    assert token_url_allowed("https://localhost/mcp")
+    assert token_url_allowed("https://mcp.example.com/mcp")
+    // The parser names the host the connection would really use, and the user information.
+    let parsed = try { std.url.parse("http://a@127.0.0.1:@evil.com/metadata")? }
+    match parsed {
+        .Ok(found) => {
+            assert found.host == "evil.com" && !found.userinfo.is_empty()
+        },
+        .Err(_) => (),
+    }
+}

@@ -691,3 +691,40 @@ test "a plugin brings a theme, and mistakes in one are named" {
     let _ = press(mut s, terminal.KEY_ENTER)
     assert s.look.colors[3] == 0x00CCFF && s.jobs == [Job.SetTheme("deep-sea")]
 }
+
+test "an address pasted for a sign-in is not saved with what was typed" {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    let _ = enter(mut s, "/mcp login remote")
+    let _ = enter(mut s, "/mcp login remote http://127.0.0.1:1/callback?code=secret&state=s")
+    let _ = enter(mut s, "/mcp  login remote  http://127.0.0.1:1/callback?code=secret&state=s")
+    assert s.typed == ["/mcp login remote"]
+}
+
+test "a sign-in that is beginning ends for a logout or for another one" {
+    let chores = std.sync.Channel.new<Chore>(0)
+    let ahead = std.VecDeque.new<Chore>()
+    let _ = chores.send(.ShowTree)
+    let _ = chores.send(.McpCommand { argument: "logout other" })
+    assert !is_sign_in_over(chores, mut ahead, "remote")
+    let _ = chores.send(.McpCommand { argument: "logout remote" })
+    assert is_sign_in_over(chores, mut ahead, "remote")
+    // Nothing is lost, and the order stays.
+    assert ahead.pop_front() == .Some(Chore.ShowTree) && ahead.pop_front() == .Some(Chore.McpCommand { argument: "logout other" })
+    assert ahead.pop_front() == .Some(Chore.McpCommand { argument: "logout remote" }) && ahead.is_empty()
+    let nothing = std.VecDeque.new<Chore>()
+    let _ = chores.send(.McpLogin { name: "other" })
+    assert is_sign_in_over(chores, mut nothing, "remote")
+    std.sync.Channel.release(move chores)
+}
+
+test "/mcp login runs beside the turn, and logout and listing go to the worker" {
+    let s = state()
+    let _ = enter(mut s, "/mcp login remote")
+    assert s.chores == [Chore.McpLogin { name: "remote" }]
+    let _ = enter(mut s, "/mcp logout remote")
+    assert s.chores[s.chores.len() - 1] == Chore.McpCommand { argument: "logout remote" }
+    let _ = enter(mut s, "/mcp login remote http://127.0.0.1:1/callback?code=1&state=s")
+    assert s.chores[s.chores.len() - 1] == Chore.McpCommand { argument: "login remote http://127.0.0.1:1/callback?code=1&state=s" }
+    let _ = enter(mut s, "/mcp")
+    assert s.jobs[s.jobs.len() - 1] == Job.ListServers
+}

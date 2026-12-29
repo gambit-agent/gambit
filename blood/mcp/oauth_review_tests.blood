@@ -1,0 +1,125 @@
+/// What a second review found: another Gambit's sign-in, challenges, a first answer that is an
+/// error, and what the management tools say.
+namespace gambit.mcp
+
+test "a server that needs sign-in is connected again when another Gambit signed in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-elsewhere")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let resource = "https://mcp.example.com/mcp"
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let server = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+        let number = Hub { state, queue, changed }.link_to(server, false)
+        Hub { state, queue, changed }.set_state(number, .NeedsSignIn { why: "sign-in required" })
+        // Nothing changed: the next use keeps waiting for the user.
+        let unchanged = Hub { state, queue, changed }.link_to(server, false) == number && Hub { state, queue, changed }.status("remote") == "needs sign-in"
+        // Another Gambit signed in: the next use begins a new connection.
+        let token = TokenEntry {
+            issuer: "https://auth.example.com",
+            token_endpoint: "https://auth.example.com/token",
+            client_id: "cid",
+            access_token: "access-1",
+            expires_at: oauth_wall_ms() + 3_600_000,
+        }
+        let written = match try { put_oauth_entry(dir.path(), resource, token)? } {
+            .Ok(_) => true,
+            .Err(McpError { message }) => {
+                let _ = dbg("could not save the other Gambit's login: ${message}")
+                false
+            },
+        }
+        let again = Hub { state, queue, changed }.link_to(server, false)
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert unchanged && written && again != number
+    }
+}
+
+test "the scheme of a challenge is read, not a word inside another one" {
+    assert parse_challenge("Basic realm=\"bearer\", charset=\"UTF-8\"") == Challenge {}
+    assert parse_challenge("Bearer realm=\"a,b\", scope=\"files:read\"").scope == "files:read"
+    let both = parse_challenge("Basic realm=\"Bearer x\", Bearer resource_metadata=\"https://a.example/b\", scope=\"files:write\"")
+    assert both.resource_metadata == .Some("https://a.example/b") && both.scope == "files:write"
+    assert parse_challenge("bearer error=\"insufficient_scope\", scope=\"w\"").error == "insufficient_scope"
+    let several = parse_challenge("Bearer resource_metadata=\"https://a.example/b\", Bearer error=\"invalid_token\"")
+    assert several.resource_metadata == .Some("https://a.example/b") && several.error == "invalid_token"
+}
+
+test "a server that answers the first request with an error still leads to its well-known address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-probe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        // No challenge: the server answers 400 with a JSON-RPC error to everything at /mcp.
+        let cfg = Fake {
+            port,
+            resource: resource.clone(),
+            issuer: base.clone(),
+            reject_status: 400,
+            reject_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"bad\"}}",
+        }
+        let url = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let begun = try { begin_login(dir.path(), Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }, { => false })? }
+            let login = match begun {
+                .Ok(found) => found,
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let url = login.url.clone()
+            login.close()
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            url
+        }
+        assert url.starts_with("${base}/authorize?")
+    }
+}
+
+test "list-mcp-servers says a server with a sign-in has auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        write_server(file, "signed", .Some(std.json.Value.parse("{\"name\":\"signed\",\"type\":\"streamable-http\",\"url\":\"https://mcp.example.com/mcp\"}")?))?
+        write_server(file, "bare", .Some(std.json.Value.parse("{\"name\":\"bare\",\"type\":\"streamable-http\",\"url\":\"https://other.example.com/mcp\"}")?))?
+        let token = TokenEntry {
+            issuer: "https://auth.example.com",
+            token_endpoint: "https://auth.example.com/token",
+            client_id: "cid",
+            access_token: "access-1",
+            expires_at: oauth_wall_ms() + 3_600_000,
+        }
+        let written = match try { put_oauth_entry(dir.path(), "https://mcp.example.com/mcp", token)? } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let answer: Option<Answer> = Hub { state, queue, changed }.manage(file, "list-mcp-servers", "{}", { => false }) catch { McpError { .. } => .None }
+        let listed = (answer ?? text_answer("")).text
+        let _ = std.sync.Mutex.into_inner(move state)
+        assert written
+        std.sync.Channel.release(move queue)
+        let signed = listed.find("\"name\": \"signed\"") ?? 0
+        let bare = listed.find("\"name\": \"bare\"") ?? 0
+        let first_auth = listed.find("\"hasAuth\": ") ?? 0
+        let second_auth = listed.find_from("\"hasAuth\": ", first_auth + 1) ?? 0
+        assert signed > 0 && bare > signed && first_auth > 0 && second_auth > first_auth
+        let auth_of_signed = listed[first_auth..first_auth + 16]
+        let auth_of_bare = listed[second_auth..second_auth + 16]
+        assert auth_of_signed.contains("true") && auth_of_bare.contains("false")
+    }
+}
