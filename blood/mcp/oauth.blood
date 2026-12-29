@@ -335,66 +335,83 @@ fn param_of(params: Vec<(str, str)>, name: str) -> Option<str> {
     .None
 }
 
-/// The parameters of a `WWW-Authenticate` challenge whose scheme is Bearer.
-fn parse_challenge(header: str) -> Challenge {
-    let out = Challenge {}
-    let lower = std.text.lower(header)
-    let start = lower.find("bearer") ?? return out
-    let i = start + 6
-    let bytes = std.bytes.Bytes.new()
-    while i < header.len() {
-        while i < header.len() {
-            let c = header.byte(i)
-            if c == ' ' || c == ',' || c == '\t' {
-                i += 1
-            } else {
-                break
-            }
+/// The pieces of a `WWW-Authenticate` header: one for each challenge, split at commas that are
+/// not inside quotes.
+fn challenge_pieces(header: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    let start = 0
+    for i in 0..header.len() {
+        let c = header.byte(i)
+        if c == '"' && (i == 0 || header.byte(i - 1) != '\\') {
+            quoted = !quoted
         }
-        if i >= header.len() {
+        if c == ',' && !quoted {
+            out.push(header[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    let last = header[start..header.len()].trim()
+    if !last.is_empty() {
+        out.push(last)
+    }
+    out
+}
+
+/// The parameters after the scheme of one challenge.
+fn challenge_values(text: str) -> Challenge {
+    let out = Challenge {}
+    let bytes = std.bytes.Bytes.new()
+    let i = 0
+    while i < text.len() {
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+            i += 1
+        }
+        if i >= text.len() {
             break
         }
         let name_start = i
-        while i < header.len() {
-            let c = header.byte(i)
+        while i < text.len() {
+            let c = text.byte(i)
             if c == '=' || c == ',' || c == ' ' || c == '\t' {
                 break
             }
             i += 1
         }
-        let plain = std.text.lower(header[name_start..i].clone())
-        while i < header.len() && (header.byte(i) == ' ' || header.byte(i) == '\t') {
+        let plain = std.text.lower(text[name_start..i].clone())
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
             i += 1
         }
-        if i >= header.len() || header.byte(i) != '=' {
-            while i < header.len() && header.byte(i) != ',' {
+        if i >= text.len() || text.byte(i) != '=' {
+            while i < text.len() && text.byte(i) != ',' {
                 i += 1
             }
+            i += 1
             continue
         }
         i += 1
-        while i < header.len() && (header.byte(i) == ' ' || header.byte(i) == '\t') {
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
             i += 1
         }
         bytes.clear()
-        if i < header.len() && header.byte(i) == '"' {
+        if i < text.len() && text.byte(i) == '"' {
             i += 1
-            while i < header.len() && header.byte(i) != '"' {
-                if header.byte(i) == '\\' && i + 1 < header.len() {
+            while i < text.len() && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1 < text.len() {
                     i += 1
                 }
-                bytes.push_byte(header.byte(i))
+                bytes.push_byte(text.byte(i))
                 i += 1
             }
-            if i < header.len() {
+            if i < text.len() {
                 i += 1
             }
         } else {
             let value_start = i
-            while i < header.len() && header.byte(i) != ',' && header.byte(i) != ' ' && header.byte(i) != '\t' {
+            while i < text.len() && text.byte(i) != ',' && text.byte(i) != ' ' && text.byte(i) != '\t' {
                 i += 1
             }
-            bytes.push_str(header[value_start..i])
+            bytes.push_str(text[value_start..i])
         }
         let value = std.text.from_utf8_lossy(bytes)
         match plain {
@@ -403,8 +420,39 @@ fn parse_challenge(header: str) -> Challenge {
             "error" => out.error = value,
             _ => (),
         }
+        while i < text.len() && text.byte(i) != ',' {
+            i += 1
+        }
+        i += 1
     }
     out
+}
+
+/// The parameters of the `Bearer` challenges of a `WWW-Authenticate` header. Challenges and
+/// their parameters are both separated by commas; what tells them apart is that a challenge
+/// begins with a scheme. A word inside the quoted value of another scheme is not a scheme.
+fn parse_challenge(header: str) -> Challenge {
+    let values = ""
+    let scheme = ""
+    for piece in challenge_pieces(header) {
+        let space: Option<u64> = try { Option<u64>.Some(piece.find(" ")?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let equals: Option<u64> = try { Option<u64>.Some(piece.find("=")?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let starts_scheme = equals.is_none() || (space is .Some(at) && at < (equals ?? 0))
+        let rest = if starts_scheme {
+            let name_end = space ?? piece.len()
+            scheme = std.text.lower(piece[0..name_end].trim().clone())
+            piece[name_end..].trim().clone()
+        } else {
+            piece.clone()
+        }
+        if scheme == "bearer" && !rest.is_empty() {
+            if !values.is_empty() {
+                values.push(",")
+            }
+            values.push(rest)
+        }
+    }
+    challenge_values(values)
 }
 
 /// Asks the server for its challenge, without a token, as the authorization flow begins.
@@ -416,8 +464,12 @@ fn probe_challenge(server: Server) -> Challenge needs {
     http.HostLookup,
 } fails { McpError } {
     let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
-    let reply = send(server, Posted { line, method: "server/discover", era: .Modern }, .None, START_MS, { => false })?
-    parse_challenge(reply.challenge)
+    // What the server answers is only a hint: without a challenge, the well-known addresses are tried.
+    let reply = try { send(server, Posted { line, method: "server/discover", era: .Modern }, .None, START_MS, { => false })? }
+    match reply {
+        .Ok(answer) => parse_challenge(answer.challenge),
+        .Err(_) => Challenge {},
+    }
 }
 
 /// One request to the authorization server. Only a loopback address may use HTTP.
@@ -514,6 +566,20 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
     }
     if candidates.is_empty() {
         return .Err(failed("the server's address cannot be used to find its sign-in information."))
+    }
+    // A challenge names one address; when that one has no metadata, the well-known ones are tried.
+    if challenge.resource_metadata is .Some(named) {
+        if split_url(server_url) is .Some(server_parts) {
+            let root_metadata = "${origin_of(server_parts)}/.well-known/oauth-protected-resource"
+            let base = origin_of(server_parts)
+            if named != root_metadata {
+                let path = if server_parts.path.is_empty() || server_parts.path == "/" { "" } else { server_parts.path.clone() }
+                if !path.is_empty() {
+                    candidates.push("${base}/.well-known/oauth-protected-resource${path}")
+                }
+                candidates.push(root_metadata)
+            }
+        }
     }
     let found: Option<ResourceInfo> = .None
     for where in candidates {
@@ -842,7 +908,12 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     let client = choose_client(dir, server, meta, resource, redirect_uri, allow_loopback)?
     let verifier = make_verifier()?
     let state = make_state()?
-    let scope = scope_to_ask(challenge, info, saved)
+    // Scopes were granted by one authorization server: another one is asked only for its own.
+    let same_issuer = match saved {
+        .Some(entry) => entry.issuer == meta.issuer,
+        .None => false,
+    }
+    let scope = if same_issuer { scope_to_ask(challenge, info, saved) } else { scope_to_ask(challenge, info, .None) }
     let audience = info.resource.clone()
     let made_url = build_authorize_url(meta, client, redirect_uri, verifier, state, audience, scope)
     let pending = Pending {

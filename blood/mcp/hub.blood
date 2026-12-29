@@ -93,10 +93,22 @@ fn new_ticket(hub: Hub) -> u64 {
 
 /// The link to a server as it is configured now. Begins one when there is none, when the
 /// configuration has changed, or when the last one failed a while ago.
-fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 {
+fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 needs { std.sys.Fs } {
     let key = server.key()
     let now = now_ms()
+    // A server that waits for the user may have been signed in to from another Gambit meanwhile.
+    let signed_in_elsewhere = hub.state.with { mut state =>
+        if state.links.find_index({ link => link.server.name == server.name }) is .Some(i) && state.links[i].state is .NeedsSignIn(_) {
+            let url = state.links[i].server.url ?? ""
+            !url.is_empty() && has_login(state.data_dir, canonical_resource(url))
+        } else {
+            false
+        }
+    }
     let (number, is_new) = hub.state.with { mut state =>
+        if signed_in_elsewhere {
+            state.links.retain { link => link.server.name != server.name }
+        }
         if state.links.find_index({ link => link.server.name == server.name }) is .Some(i) {
             let is_old = state.links[i].key != key
             let is_over = state.links[i].state is .Failed(_) && (again || now - state.links[i].since > COOL_DOWN_MS)
