@@ -1,0 +1,70 @@
+/// Whole runs against a provider on this computer.
+namespace gambit.cli
+
+priv fn chunk(delta: str, reason: str, tokens: u64, cost: str) -> str {
+    let usage = "{\"prompt_tokens\":${tokens},\"completion_tokens\":${tokens / 10},\"total_tokens\":${tokens + tokens / 10},\"cost\":${cost}}"
+    "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":${delta},\"finish_reason\":\"${reason}\"}],\"usage\":${usage}}\n\ndata: [DONE]\n\n"
+}
+
+/// Gives its answers to one question after the other, until there are none left.
+priv fn be_provider(listener: std.os.Fd, answers: Vec<str>) needs { std.sys.Net } {
+    let next: u64 = 0
+    while next < answers.len() {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        let asked = std.bytes.Bytes.new()
+        loop {
+            let text = std.text.from_utf8_lossy(asked)
+            let end = text.find("\r\n\r\n") ?? 0
+            let head = text[0..end].lower()
+            let at = head.find("content-length: ") ?? head.len()
+            let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+            let size = std.num.parse_u64(rest[0..rest.find("\r\n") ?? rest.len()]) ?? 0
+            if end > 0 && asked.len() >= end + 4 + size || (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+                break
+            }
+        }
+        // It may also be asked for its models.
+        let is_question = std.text.from_utf8_lossy(asked).starts_with("POST")
+        let body = if is_question { answers[next].clone() } else { "{\"data\":[]}" }
+        next += if is_question { 1 } else { 0 }
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: ${if is_question { "text/event-stream" } else { "application/json" }}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Input and output tokens and the cost in the last line of the output.
+priv fn told(output: str) -> (u64, u64, f64) fails { std.json.Bad } {
+    let lines = output.trim().lines()
+    let doc = std.json.Cursor.new(lines[lines.len() - 1])
+    let usage = doc.field("usage")?
+    (usage.field("input_tokens")?.as_u64()?, usage.field("output_tokens")?.as_u64()?, doc.field("total_cost_usd")?.as_f64()?)
+}
+
+test "the result of a run has what its agents took, but not what came before the run" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-run")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let folder = dir.path().clone()
+        let map = std.sys.EnvMap.from([
+            ("HOME", folder.clone()), ("USERPROFILE", folder.clone()), ("GAMBIT_DATA_HOME", gambit.paths.join(folder, "data")),
+            ("OPENROUTER_API_KEY", "k"), ("OPENROUTER_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"),
+        ])?
+        let call = "{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"spawnAgent\",\"arguments\":\"{\\\"description\\\":\\\"look\\\",\\\"prompt\\\":\\\"look\\\"}\"}}]}"
+        let answers: Vec<str> = [chunk(call, "tool_calls", 10, "0.25"), chunk("{\"content\":\"found\"}", "stop", 200, "0.5"), chunk("{\"content\":\"done\"}", "stop", 30, "0.25"), chunk("{\"content\":\"hi\"}", "stop", 40, "0.125")]
+        provide { std.sys.Env.Fixed(move map), std.sys.Stdio.Capture } {
+            let (first, second) = scope {
+                let provider = fork { be_provider(listener, answers) }
+                let _ = run(["-p", "ask someone", "--model", "m", "--output-format", "json"])
+                let first = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+                let _ = run(["-p", "and now", "-c", "--model", "m", "--output-format", "json"])
+                let second = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+                std.tasks.Task.join_ok(move provider)
+                (first, second)
+            }
+            assert told(first)? == (240, 24, 1.0)
+            assert second.starts_with(first) && told(second)? == (40, 4, 0.125)
+        }
+    }
+}
