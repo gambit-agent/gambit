@@ -467,10 +467,8 @@ pub fn Board.has_team(board: Board, session: str) -> bool { board.state.with { m
 /// Writes down how far the teams are. Call it when Gambit ends, before their agents are stopped.
 pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
     // Someone may be writing an older copy right now.
-    for _ in 0..100u64 {
-        if !board.state.with({ mut state => state.is_saving_teams }) {
-            break
-        }
+    let end = std.perf.now_ns() + SAVE_NS
+    while std.perf.now_ns() < end && board.state.with({ mut state => state.is_saving_teams }) {
         board.pause()
     }
     let due: Vec<(str, gambit.teams.Team)> = board.state.with { mut state =>
@@ -501,12 +499,14 @@ fn Board.teams_to_save(board: Board) -> Vec<(str, gambit.teams.Team)> {
         }
         for i in 0..state.teams.len() {
             let one = state.teams[i]
-            if one.is_saved || one.config.data_dir.is_empty() || (!one.team.is_over && one.saved_at > 0 && now < one.saved_at + SAVE_NS) {
+            // Also in a team that has ended some may still finish what they have.
+            let is_final = one.team.is_over && !one.team.members.any({ member => !member.state.is_gone() })
+            if one.is_saved || one.config.data_dir.is_empty() || (!is_final && one.saved_at > 0 && now < one.saved_at + SAVE_NS) {
                 continue
             }
             out.push((team_file(one.config.data_dir, one.session), one.team.clone()))
             state.teams[i].saved_at = now
-            state.teams[i].is_saved = state.teams[i].team.is_over
+            state.teams[i].is_saved = is_final
         }
         state.is_saving_teams = !out.is_empty()
         out

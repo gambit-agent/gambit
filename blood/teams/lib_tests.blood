@@ -259,6 +259,7 @@ test "a task that always meets trouble is left when others get through" {
         assert !team.end_member(name, .Failed, "", "provider answered 429: no quota")
         // Something else works in between, so there is no outage.
         team.failed_in_row = 0
+        team.completions += 1
         tries += 1
     }
     assert tries == MAX_STUMBLES + MAX_REFUSALS && team.recruits() == [(0, 2)]
@@ -279,4 +280,31 @@ test "a task that always meets trouble is left when others get through" {
         count += 1
     }
     assert count == MAX_FAILURES && gone.is_over && gone.report().contains("no route")
+}
+
+test "the only task that is ready outlives a long outage" {
+    let team = probes([task("last", [], "probe"), task("after", [1], "probe")], 5)?
+    for _ in 0..60u64 {
+        let name = hire(mut team)[0].clone()
+        assert !team.end_member(name, .Failed, "", "ChatGPT usage limit reached. It resets in 5 h.")
+        if team.resting {
+            let _ = team.begin_rest()
+            team.end_rest()
+        }
+    }
+    assert team.recruits() == [(0, 1)] && !team.is_over && team.tasks[0].refused_by.is_empty()
+}
+
+test "nothing waits for a member that has left" {
+    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "a"), task("y", [1], "a")])?
+    assert team.claim_next("a") == .Some(1u64)
+    // It has reached its limit of steps, which is no failure.
+    assert !team.end_member("a", .Finished, "", "") && team.claim_next("b") == .Some(1u64) && team.tasks[0].notes[0].contains("before this was done")
+    team.complete(1, "b", "")?
+    let _ = team.add([task("z", [], "a")])?
+    assert team.claim_next("b") == .Some(2u64) && team.tasks[2].assignee.is_empty()
+    // After its end a team gives nobody anything new, but takes what is still finished.
+    assert !team.give_up("the role is gone") && team.claim_next("b").is_none()
+    team.complete(2, "b", "late")?
+    assert team.count_completed() == 2 && team.end_member("b", .Finished, "", "") && team.report().contains("the role is gone")
 }
