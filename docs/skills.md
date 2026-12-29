@@ -1,5 +1,7 @@
 # Agent Skills
 
+A skill is a set of instructions that the model loads when a task needs them, such as how to write your release notes. The model picks one by its description, or you do with `/skill <name> [task]`.
+
 Agent Skills follow the [agentskills.io](https://agentskills.io) specification: each skill is a directory containing a `SKILL.md` file with YAML frontmatter (`name`, `description`) plus any supporting `scripts/`, `references/`, or `assets/`. Gambit uses progressive disclosure to keep the context window small:
 
 1. **Catalog (~100 tokens per skill)** — discovered skills are listed with name, scope and description in the description of the `activateSkill` tool, where scope is `project`, `user` or `builtin`. The model sees the list up front.
@@ -16,11 +18,13 @@ Skills are discovered, in precedence order, from:
 - `~/.agents/skills/` — user scope, cross-client convention.
 - Built-in skills — `gambit` (answers questions about Gambit itself) and `gambit-config` (inspects and safely changes Gambit's settings). They are embedded in the compiled binary, need no files next to it, and are available in every folder.
 
-Project-scope skills shadow user-scope skills with the same `name`, and both shadow built-in skills with the same `name`. Built-in skills show as `builtin` in the catalog, `/help`, and slash-command completions.
+Project-scope skills shadow user-scope skills with the same `name`, and both shadow built-in skills with the same `name`. [`/import`](import.md) copies skills from Claude Code.
 
-Built-in reference files are written to `<user data>/builtin-skills/<version>/` (inside `~/.gambit` or `GAMBIT_DATA_HOME`) the first time skills are loaded, so the `read` tool can open them with the paths returned by `activateSkill`. Copies from older Gambit versions are removed.
+The files of a built-in skill are written to `~/.gambit/builtin-skills/<version>/` when it is first used, so that the `read` tool can open them.
 
-## `SKILL.md` format
+## An example
+
+`.agents/skills/pdf-processing/SKILL.md`:
 
 ```markdown
 ---
@@ -36,4 +40,11 @@ Use pdfplumber for text extraction. For scanned documents, fall back to pdf2imag
 See `references/pdf-spec-summary.md` and `scripts/extract.py`.
 ```
 
-Supported frontmatter fields: `name` (optional; defaults to the directory name, a mismatch warns and the frontmatter name is used), `description` (required; keep ≤1024 chars per agentskills.io), `license`, `compatibility`, `allowed-tools` (limits the rest of the turn to those tools). Skills without a description are skipped.
+| Field | |
+|---|---|
+| `description` | Needed: what the skill does and when to use it. Without it the skill is left out. All descriptions together get 8,000 characters, so keep it short |
+| `name` | The name of the folder unless set |
+| `allowed-tools` | Limits the rest of the turn to these tools, agents included |
+| `compatibility` | Shown to the model with the skill |
+
+Other fields, such as `license`, have no effect. A new skill is found without a restart.

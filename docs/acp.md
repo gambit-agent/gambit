@@ -55,14 +55,17 @@ hold keys. One of the editor comes before one of the same name in the file. `/mc
 only the editor can change its own.
 
 Programs and streamable HTTP work. A server that is only reached over SSE is not connected, and Gambit
-says so once.
+says so once. `/mcp login <name>` [signs in](mcp.md#signing-in) to a server that needs it: Gambit writes the
+address into the conversation and waits. Cancel the prompt to stop the wait.
 
 ## Settings of a session
 
 - **Model** (`model`): the models of all connected providers. Known ones are there at once, the current
   lists follow when the providers have answered. The choice is kept for later sessions.
-- **Permission mode** (`permission-mode`): Normal, Accept edits, Auto-accept or Plan.
-- **Reasoning effort** (`reasoning-effort`): Default, or a level the model knows.
+- **Permission mode** (`permission-mode`): Normal, Accept edits, Auto-accept or Plan. A session starts in
+  Normal. See [Permissions](permissions.md#modes).
+- **Reasoning effort** (`reasoning-effort`): Default, or a level the model knows. For models of Ollama there
+  is only Default.
 
 `/model` shows the model, and `/model <model-id>` changes it, without asking the language model.
 
@@ -78,10 +81,10 @@ Gambit tells the editor which commands there are when a session is opened or res
 | `/help` | Lists the commands. |
 | `/model [model-id]` | Shows or changes the model. |
 | `/clear` | Forgets the conversation so far. The session stays the same. |
-| `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`, `/lsp`, `/plugins`, `/sandbox`, `/export`, `/rename` | Answer with text. |
-| `/recap` | Summarizes where the conversation stands, for the user only. Costs one request to the model. |
+| `/compact`, `/context`, `/cost`, `/recap`, `/rename`, `/export`, `/tree`, `/memory`, `/permissions`, `/auto-review`, `/approve`, `/sandbox`, `/agents`, `/hooks`, `/mcp`, `/lsp`, `/plugins` | Work as in the [terminal UI](guide.md#commands) and answer with text. |
+| `/import` | Only lists what could be [taken from Claude Code](import.md). |
 | `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and your own commands | Start a turn. |
-| `/connect`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar` | Are not offered. Typed anyway, they say what to use instead. |
+| `/connect`, `/side`, `/btw`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`, `/quit` | Are not offered. Typed anyway, they say what to use instead. |
 
 ## What the editor gets
 

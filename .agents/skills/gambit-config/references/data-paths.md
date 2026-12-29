@@ -10,7 +10,7 @@ trusted-folders.json       trusted repositories
 hooks.json                 hooks for all projects
 plugins/                   plugins for all projects, Lua files
 mcp-servers.json           MCP servers
-mcp-oauth.json             logins of MCP servers, written by Gambit
+mcp-oauth.json             logins of MCP servers; mcp-oauth-pending.json has those underway
 lsp-servers.json           language servers
 agents/<name>.md           own agents
 commands/**/*.md           slash commands
@@ -25,10 +25,10 @@ usage/<day>.jsonl          costs by day
 worktrees/                 worktrees of agents
 cache/                     lists of models
 plugin-data/<name>.json    what plugins keep
-tmp/                       input of hooks
+tmp/                       files on their way, such as input of hooks
 ```
 
-Gambit writes the last nine and `builtin-skills` itself: do not edit those. Two folders stay in the home folder whatever `GAMBIT_DATA_HOME` says: `~/.agents/skills/` and `~/.claude/agents/`.
+Gambit writes `mcp-oauth.json` and everything from `builtin-skills` on itself: do not edit those. Two folders stay in the home folder whatever `GAMBIT_DATA_HOME` says: `~/.agents/skills/` and `~/.claude/agents/`.
 
 ## Of a project
 

@@ -46,13 +46,13 @@ network.
 | `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
-| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages | `http`, `schedule`, `std.Json` |
+| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages, Ollama's chat, Bedrock's Converse | `http`, `schedule`, `std.Json` |
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
 | `gambit.lsp` | Client for language servers: errors in changed files, and the tool `lsp` | `gambit.pipes` |
 | `gambit.pipes` | Programs that are spoken to over their standard input and output | `std.sys` |
-| `gambit.mcp` | Client for MCP servers. Blood's `mcp` package is a server | `http`, `jsonrpc` |
+| `gambit.mcp` | Client for MCP servers, with signing in. Blood's `mcp` package is a server | `http`, `jsonrpc` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | |
@@ -73,7 +73,9 @@ network.
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
 | `gambit.acp` | `gambit acp`: conversations inside of editors | `jsonrpc` |
-| `gambit.pictures` | Images made ready for models, and small versions to show | `image` |
+| `gambit.image_ready` | An image in a form and size that models take | `image` |
+| `gambit.pictures` | Images of the user: files, dropped paths, and small versions to show | `gambit.image_ready`, `image` |
+| `gambit.bring` | `/import`: what Claude Code has, and what becomes of it here | |
 | `gambit.commands` | Commands and templates people write as files, and filling them in | |
 | `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
 | `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
@@ -101,8 +103,9 @@ network.
 There is one way from the model to a tool, also for scripts, workflows, `useTool` and agents:
 
 `PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
-allow), then the permission mode, which may ask the user; then the tool; then `PostToolUse` hooks and plugins, which can
-replace the result.
+allow), then the permission mode. Where these leave the decision to the user, auto-review (`gambit.guardian`) may
+answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox
+(`gambit.sandbox`) when that is on. Then `PostToolUse` hooks and plugins, which can replace the result.
 
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
@@ -132,6 +135,10 @@ conversation. A dispatcher starts them, each in a task of its own.
   work goes on in the background.
 - **Worktrees.** With `isolation: "worktree"` an agent works in a git worktree in
   `~/.gambit/worktrees/`, made from the last commit.
+- **Side conversations** (`/side`) run on the board, too, with a copy of what the main conversation
+  knows. Only tools that read work there, and nothing of them is saved.
+- **Commands in a terminal** (`blood/tools/tty.blood`) take text from `writeStdin` through the board, which
+  also remembers the line that is being typed, for the rules.
 
 ### Teams, workflows, loops and reviews
 
@@ -155,5 +162,5 @@ Version 0.25 and earlier wrote the same files, so their conversations can be con
 
 - A package can only do what its `caps` allow, and what the packages it uses are granted.
 - Until a folder is trusted, its hooks, plugins and allow rules do not count.
-- Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing. The optional [command sandbox](sandbox.md) confines commands the model starts with `bash`; `!` commands and hooks run outside it.
+- Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing. The optional [sandbox](sandbox.md) confines the commands of the model; `!` commands, hooks, plugins, MCP servers and language servers run outside it.
 - Blood's TLS and cryptography have not been audited, and they carry the keys of providers.

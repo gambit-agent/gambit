@@ -7,5 +7,6 @@ Please do not open a public issue. Use [private vulnerability reporting](https:/
 Fixes go into the latest release. Run `gambit update` to get it.
 
 ## Good to know
-- Permission rules are guard rails, not a sandbox. The optional [command sandbox](docs/sandbox.md) confines commands the model starts with `bash` on Linux (bubblewrap: files, Unix sockets, processes, `/run` and network) and macOS (`sandbox-exec`, not yet tested); it is off by default, and there is no sandbox on Windows. For code you do not trust, use a container or a separate account.
+- Permission rules are guard rails, not a sandbox: a script can do what a rule forbids typing. The optional [sandbox](docs/sandbox.md) limits where commands of the model write and whether they use the network. It is off by default, works on Linux, has hardly been tested on macOS, and does not exist for Windows. Commands in it can still read your files. For code you do not trust, use a container or a separate account.
+- A `.env` file in a folder cannot decide where your keys go or where your settings are; see [Configuration](docs/configuration.md#environment-variables).
 - Nobody has audited Blood's encryption code, which protects API keys on their way to the provider.

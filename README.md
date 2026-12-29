@@ -9,14 +9,15 @@
 [![Release](https://img.shields.io/github/v/release/gambit-agent/gambit?labelColor=14151a)](https://github.com/gambit-agent/gambit/releases/latest)
 ![Linux, macOS and Windows](https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS%20%7C%20Windows-14151a?labelColor=14151a)
 
-Gambit reads and edits your code, runs commands, and hands work to other agents, with the model you choose. It is one program of about 13 MB.
+Gambit reads and edits your code, runs commands, and hands work to other agents, with the model you choose. It is one program of less than 20 MB.
 
 - **Any model.** OpenRouter, OpenAI, Anthropic, ChatGPT Plus/Pro, Z.AI Coding Plan, Amazon Bedrock, or your own computer with LM Studio or Ollama.
 - **Many agents.** Start one on the side, a team that shares a list of tasks, or one for each of up to 1,000 files. You can go on talking to Gambit meanwhile.
+- **You decide what it may do.** From asking about everything to asking about nothing, with rules for single commands and files. A second model can judge the doubtful calls first, and on Linux a sandbox can confine commands to your project.
 - **Undo that includes files.** `Esc Esc` takes back your last message and what Gambit changed because of it.
 - **Reviews that check themselves.** In `/review`, fresh agents look for problems, and others try to refute what they found.
 - **Costs in view.** See what every conversation, agent and model has cost, and set a limit.
-- **Yours to shape.** Agents, commands and skills are Markdown files. Plugins are Lua, and hooks, rules and MCP servers are JSON.
+- **Yours to shape.** Agents, commands and skills are Markdown files. Plugins are Lua, and hooks, rules and MCP servers are JSON. `/import` brings what you have from Claude Code.
 - **Not only a terminal UI.** Use it in scripts with `gambit -p`, in editors over ACP, or on pull requests in GitHub Actions.
 
 ## Swarms
@@ -77,6 +78,8 @@ gambit
 | `/goal make all tests pass` | Keep working until it is done |
 | `/swarm`, `/team`, `/workflow` | Have several agents work |
 | `/loop 10m check the build` | Repeat something |
+| `/side what does this function do?` | Ask beside the conversation, while Gambit works on |
+| `/recap`, `/export` | See where things stand; write the conversation to a file |
 | `Ctrl+G`, `Ctrl+B` | See what changed, and what is running |
 | `gambit -c`, `gambit -r` | Go on with the last conversation, or pick one |
 
@@ -91,24 +94,33 @@ gambit -p "Write a commit message for what is staged" --permission-mode Plan
 
 **In a folder you trust, Gambit starts in Auto mode: it edits files and runs commands without asking.** It asks whether you trust a folder when you first open it. If you say no, it starts in Normal mode and asks first. `gambit -p` also runs in Auto unless you pass `--permission-mode`.
 
-Rules allow, ask about or forbid single commands, files, sites and tools in every mode, such as `/permissions deny Bash(git push:*) everywhere`. They are guard rails and not a sandbox. For code you do not trust, use a container or a separate account. More in [Permissions](docs/permissions.md).
+Rules allow, ask about or forbid single commands, files, sites and tools in every mode, such as `/permissions deny Bash(git push:*) everywhere`. They are guard rails: a script can still do what a rule forbids typing. More in [Permissions](docs/permissions.md).
+
+Two more things are off until you turn them on:
+
+- [Auto-review](docs/permissions.md#auto-review) is for the modes that ask. A model looks at each call first, so that only the doubtful ones reach you: `/auto-review on`.
+- [The sandbox](docs/sandbox.md) lets commands write only in your project and in temporary folders, and keeps them off the network: `"sandbox": true` in `~/.gambit/config.json`. It is for Linux and WSL, hardly tested on macOS, and there is none for Windows.
+
+For code you do not trust, use a container or a separate account.
 
 ## Guides
 
 | Guide | About |
 |---|---|
-| [Using Gambit](docs/guide.md) | Commands, keys, undo, loops, memory, context, costs, tools |
-| [Permissions](docs/permissions.md) | Modes, trusted folders, rules |
+| [Using Gambit](docs/guide.md) | Commands, keys, side conversations, undo, loops, memory, costs, images, tools |
+| [Permissions](docs/permissions.md) | Modes, rules, auto-review, trusted folders |
+| [Sandbox](docs/sandbox.md) | Confining what commands can do |
 | [Agents, teams and workflows](docs/agents.md) | Everything with more than one agent, and agents of your own |
 | [Reviewing changes](docs/review.md) | `/review`, and what its findings mean |
 | [Agent Skills](docs/skills.md) | Instructions the model loads when it needs them |
 | [Hooks](docs/hooks.md) | Your own commands before and after what Gambit does |
 | [Plugins](docs/plugins.md) | Tools, commands and reactions of your own, in Lua |
-| [MCP](docs/mcp.md) | Connecting servers with more tools |
+| [MCP](docs/mcp.md) | Connecting servers with more tools, and signing in to them |
 | [Language servers](docs/lsp.md) | Errors after a change, and finding code by meaning |
 | [Scripts and CI](docs/headless.md) | `gambit -p` and its options |
 | [Reviewing pull requests](docs/pull-request-reviews.md) | The GitHub Actions workflow |
 | [Editors](docs/acp.md) | `gambit acp` for Zed and others |
+| [Moving from Claude Code](docs/import.md) | What `/import` brings along |
 | [Configuration](docs/configuration.md) | Providers, settings, variables, where files are |
 
 You can also ask Gambit. It knows its own manual: "how do I stop you from pushing?"
@@ -117,7 +129,7 @@ You can also ask Gambit. It knows its own manual: "how do I stop you from pushin
 
 - Version 0.27 is a rewrite of the TypeScript version, 0.25. `gambit update` brings you from there to here. Conversations, settings, rules and memories in `~/.gambit` go on working. Plugins and workflow scripts in JavaScript do not: both are Lua now. The [changelog](CHANGELOG.md) lists everything.
 - Blood is a young language, and nobody has audited its encryption code, which protects your API keys on their way to the provider.
-- Images are drawn in coloured blocks for now.
+- New and little tried: the sandbox on macOS, Ollama and Amazon Bedrock, and [sharp images](docs/guide.md#images). Tell us [how they work for you](https://github.com/gambit-agent/gambit/issues).
 
 ## Development
 

@@ -22,12 +22,13 @@ They are listed in [`architecture.md`](architecture.md#packages).
 ## Parity checklist
 
 Done means it works and is tested. Partly says what is missing. Last checked against the code on
-2026-12-29, at commit `1b1bde5`: all 462 tests pass on Windows.
+2026-12-29, for `0.29.0`.
 
 ### Tools
 
 - [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`, confined to the workspace
-- [x] `bash`: time limit, stops when the user stops, `background`
+- [x] `bash`: time limit, stops when the user stops, `background`, and `tty` with `writeStdin`
+- [x] `viewImage`. New, not in the TypeScript version
 - [x] `updateTodos`
 - [x] `askUserQuestion`, `enterPlanMode`, `exitPlanMode`
 - [x] `webFetch`, `webSearch`, with rules by site
@@ -58,7 +59,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 ### Providers
 
 - [x] OpenRouter, with the choice of a host for a model
-- [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, `/connect`; `codex/` models with the login of the `codex` program
+- [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, Ollama, Amazon Bedrock, `/connect`; `codex/` models with the login of the `codex` program
 - [x] New attempts after network errors and when a provider is busy (`schedule`)
 - [x] What a model thought goes back to it with the next request, also after a restart
 
@@ -100,11 +101,10 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 
 ## Next
 
-1 to 10 are done, on the branch `feat/codex-parity`, each with a review of its own and two of all of
-them together.
+1 to 10 are done and in `0.29.0` (#97), each with a review of its own and two of all of them together.
 
 1. [x] OS sandbox for commands ([`sandbox.md`](sandbox.md)): bubblewrap on Linux, seatbelt on macOS, off by default.
-   Partly: nobody has run it on a Mac, and there is none for Windows.
+   Partly: on macOS it has only run in the tests, and there is none for Windows.
 2. [x] Auto-review and `/approve` ([`permissions.md`](permissions.md#auto-review)), off by default.
 3. [x] Commands in a terminal (`tty`), and `writeStdin` to type into them. Partly: on Windows at most 4,000 bytes at once.
 4. [x] `viewImage`, and images of MCP tools for the model.
@@ -112,15 +112,14 @@ them together.
 6. [x] `/export`, `/rename`, `/recap`.
 7. [x] `/side` and `/btw`.
 8. [x] `/import` from Claude Code ([`import.md`](import.md)).
-9. [x] Ollama and Amazon Bedrock. Partly: tried with servers made for the tests only, and no SSO, assumed roles or
-   instance roles for AWS.
+9. [x] Ollama and Amazon Bedrock. Partly: tried with servers made for the tests only, no SSO, assumed roles or
+   instance roles for AWS, and editors do not offer how hard a model of Ollama thinks.
 10. [x] Sharp images with Kitty and Sixel, when asked for with `imageProtocol`. Partly: not tried in the terminals
     themselves, and no AVIF, which Blood's `image` cannot read.
 11. [ ] Network rules by domain and credential masking. Needs 1.
 12. [ ] A daemon and app-server transport, when editors need more than stdio.
 
-All the time: more use on macOS and Linux. `0.27.0` was the first full release in Blood, `0.28.0` is
-the latest.
+All the time: more use on macOS and Linux. `0.27.0` was the first full release in Blood.
 
 ## Compared with Codex
 

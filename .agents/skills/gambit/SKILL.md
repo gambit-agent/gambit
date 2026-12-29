@@ -1,6 +1,6 @@
 ---
 name: gambit
-description: "Answers questions about Gambit itself, the terminal coding agent you run in: its command line, terminal UI, slash commands, keys, tools, agents, teams, loops, reviews, permission modes, hooks, MCP, memory, skills, costs and editor support. Use when the user asks how Gambit works or how to do something in it."
+description: "Answers questions about Gambit itself, the terminal coding agent you run in: its command line, terminal UI, slash commands, keys, tools, agents, teams, loops, reviews, permission modes, auto-review, sandbox, hooks, MCP, memory, skills, images, costs, import from Claude Code and editor support. Use when the user asks how Gambit works or how to do something in it."
 license: MIT
 ---
 

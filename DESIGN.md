@@ -7,7 +7,8 @@ colors:
   panel: "#141414"
   header-surface: "#181818"
   mist: "#C9D1D9"
-  ash: "#4D4E4E"
+  ash: "#707272"
+  fog: "#919393"
   border-header: "#292929"
   border-body: "#222222"
   border-divider: "#1F2940"
@@ -18,13 +19,8 @@ colors:
   success: "#7EE787"
   success-bg: "#16351F"
   info: "#79C0FF"
-  selected-bg: "#1A1A1A"
-  reasoning-bg: "#1C1C1C"
-  tool-bg: "#321F33"
-  tool-border: "#9B73AA"
-  input-bg: "#0F1726"
+  selected-bg: "#241E22"
   input-border: "#808080"
-  input-focused-bg: "#141414"
   code-inline-bg: "#26313A"
   code-inline-fg: "#F4D3DD"
   code-block-bg: "#171B22"
@@ -84,12 +80,12 @@ components:
     textColor: "{colors.user-fg}"
     padding: "{spacing.message-padding-y} {spacing.message-padding-x}"
   message-tool:
-    backgroundColor: "{colors.tool-bg}"
-    textColor: "{colors.blossom}"
+    backgroundColor: "{colors.ink}"
+    textColor: "{colors.fog}"
     padding: "{spacing.message-padding-y} {spacing.message-padding-x}"
   reasoning-block:
-    backgroundColor: "{colors.reasoning-bg}"
-    textColor: "{colors.blossom}"
+    backgroundColor: "{colors.ink}"
+    textColor: "{colors.fog}"
     padding: "0 1 0 1"
   popup-overlay:
     backgroundColor: "{colors.panel}"
@@ -131,7 +127,7 @@ A single-accent system on a near-black canvas. Blossom carries the brand; the ne
 
 ### Primary
 
-- **Blossom** (#FFB6C1): The signature. Used on the logo, composer prompt (`›`), active/selected text, reasoning block text and border, tool message text, warning indicator, link-accented elements, and the `›` focus marker in pickers. Blossom appears wherever the eye should go first. It is never used as a background fill — always as foreground, border, or accent.
+- **Blossom** (#FFB6C1): The signature. Used on the logo, composer prompt (`›`), active/selected text, the label of a reasoning block, the first word of a tool line, the bar beside user messages, and the warning indicator. Blossom appears wherever the eye should go first. It is foreground, border, or accent. It fills only what is chosen right now: the selected row of the menu inside the composer, and the filter in Activity.
 
 ### Secondary
 
@@ -139,7 +135,6 @@ A single-accent system on a near-black canvas. Blossom carries the brand; the ne
 
 ### Tertiary
 
-- **Tool Border** (#9B73AA): A muted purple that distinguishes tool-call containers from regular borders. Only appears on tool message backgrounds as a border accent.
 - **Info** (#79C0FF): A cool blue for informational text, links in light context, and code-block syntax accents. Secondary to Blossom in the accent hierarchy.
 
 ### Neutral
@@ -148,7 +143,8 @@ A single-accent system on a near-black canvas. Blossom carries the brand; the ne
 - **Panel** (#141414): One step above Ink. Used for popup/overlay backgrounds.
 - **Header Surface** (#181818): Two steps above Ink. Used for the header bar and permission prompt background.
 - **Mist** (#C9D1D9): Primary body text color. Cool silver with sufficient contrast against Ink.
-- **Ash** (#4D4E4E): Muted text — status labels, timestamps, de-emphasized metadata. The quietest visible text; anything dimmer is invisible.
+- **Ash** (#707272): Muted text — status labels, timestamps, de-emphasized metadata. The quietest visible text; anything dimmer is invisible.
+- **Fog** (#919393): One step above Ash. What tools did, their output, and notices of Gambit.
 - **User Background** (#1B1B1B): Slightly lighter than Ink to distinguish user messages from the canvas.
 - **Border Header** (#292929): Subtle border for the header bar.
 - **Border Body** (#222222): Standard border for body-level containers (composer, message wrappers).
@@ -157,7 +153,7 @@ A single-accent system on a near-black canvas. Blossom carries the brand; the ne
 ### Semantic
 
 - **Error** (#FF6B6B) / **Error Background** (#3A1F1F): Failure states, failed tool calls, context-usage overflow above 85%.
-- **Success** (#7EE787) / **Success Background** (#16351F): Completed tool calls, active theme marker (`*`), diff added lines.
+- **Success** (#7EE787) / **Success Background** (#16351F): Completed tool calls, a provider that is connected, the ground of added lines.
 - **Warning** (#FFB6C1): In gambit-dark, warning shares Blossom — the accent pulls double duty. This is intentional; warnings are warm.
 - **Diff Added** (#3FB950) / **Diff Removed** (#F85149) / **Diff Line Number** (#8B949E): Standard git diff coloring, independent of the brand palette.
 
@@ -168,11 +164,11 @@ A single-accent system on a near-black canvas. Blossom carries the brand; the ne
 
 ### Named Rules
 
-**The One Accent Rule.** Blossom (`#FFB6C1`) is the only brand color. It appears on focus, prompts, active selection, reasoning, and the logo — never as a background fill, never as decoration. If a new surface needs color, ask whether it's signaling state. If not, it doesn't get Blossom.
+**The One Accent Rule.** Blossom (`#FFB6C1`) is the only brand color. It appears on focus, prompts, active selection, reasoning, and the logo — never as decoration, and as a fill only behind what is chosen right now. If a new surface needs color, ask whether it's signaling state. If not, it doesn't get Blossom.
 
 **The Warm Warning Rule.** In gambit-dark, warning uses Blossom rather than a separate yellow/amber. This is intentional — Gambit's warnings are warm, not alarming. Do not introduce a separate warning hue unless the theme explicitly defines one.
 
-**The Ash Floor Rule.** Ash (`#4D4E4E`) is the quietest text that remains readable. Any text dimmer than Ash is invisible against Ink and is prohibited. If something needs to be de-emphasized further, remove it — don't dim it into nothing.
+**The Ash Floor Rule.** Ash (`#707272`) is the quietest text that remains readable. Any text dimmer than Ash is invisible against Ink and is prohibited. If something needs to be de-emphasized further, remove it — don't dim it into nothing.
 
 ## 3. Typography
 
@@ -182,9 +178,9 @@ A single-accent system on a near-black canvas. Blossom carries the brand; the ne
 
 ### Hierarchy
 
-- **Heading** (700, 1cell, lineHeight 1): All markdown headings (H1–H6) map to BOLD. No size differentiation between heading levels — the terminal doesn't support it. Hierarchy is conveyed through surrounding spacing, not font size.
+- **Heading** (700, 1cell, lineHeight 1): All markdown headings (H1–H6) map to BOLD, and H1 is underlined, too. No size differentiation between heading levels — the terminal doesn't support it. Hierarchy is conveyed through surrounding spacing, not font size.
 - **Body** (400, 1cell, lineHeight 1): Default text. Mist (`#C9D1D9`) on Ink (`#131313`) for assistant messages. White on User Background for user messages.
-- **Label** (400, 1cell, DIM): Status text, timestamps, metadata, keyboard hints. Ash (`#4D4E4E`) on Ink. Always paired with DIM attribute — the color and attribute work together.
+- **Label** (400, 1cell, DIM): Status text, timestamps, metadata, keyboard hints. Ash (`#707272`) on Ink. Always paired with DIM attribute — the color and attribute work together.
 
 ### Named Rules
 
@@ -212,7 +208,7 @@ No CSS box-shadows. The "elevation" tokens are:
 
 **The No-Shadow Rule.** Never use CSS box-shadow, text-shadow, or any shadow-like effect. The terminal is a flat medium. Depth comes from background color and border weight, never from simulated light. If a surface needs to feel "raised," give it a lighter background — not a shadow.
 
-**The Border-Weight Ladder Rule.** Border styles encode importance: `rounded` for the composer (the primary interaction surface), `heavy` for permission prompts (high-stakes, demands attention), single-line for standard containers, and custom `▌` left-border for reasoning blocks (visually distinct, signals "internal monologue"). Never use the same border style for two different importance levels.
+**The Border-Weight Ladder Rule.** Border styles encode importance: `rounded` for the composer (the primary interaction surface) and the views that open over the conversation, `heavy` on the left for what waits for an answer (permission prompts, plans, questions, trust), and a thin `│` bar for user messages, opened tool calls and errors. Never use the same border style for two different importance levels.
 
 ## 5. Components
 
@@ -223,7 +219,7 @@ Each component leads with a character line, then specifies shape, color, states,
 The top bar. Brand presence without decoration.
 
 - **Shape:** Full-width row, no border. Padding top/bottom 1 row.
-- **Primary:** Bold Blossom text — `GAMBIT | v{version} |` followed by a DIM timestamp in Ash.
+- **Primary:** Bold Blossom text — `GAMBIT | v{version} |`, the title of the conversation when there is one (up to 40 columns), and a DIM timestamp in Ash.
 - **Right side:** Workspace path in DIM Ash.
 - **States:** Static — no hover or focus states.
 
@@ -251,53 +247,50 @@ The input box. The primary interaction surface — must feel tactile and invitin
 Conversation messages, color-coded by role. Each role has a distinct background/foreground pair.
 
 - **Assistant:** Ink background, Mist foreground. The default reading surface — recedes into the canvas.
-- **User:** User Background (`#1B1B1B`), White foreground. Slightly raised from the canvas to distinguish user input.
-- **Tool:** Tool Background (`#321F33`, a dark muted purple), Blossom foreground. Visually distinct from both user and assistant — the purple tint signals "tool action."
-- **Tool heading:** `• ` bullet in status color (Success for completed, Error for failed, Blossom for started), followed by tool name in Blossom, detail in DIM Ash.
-- **Tool detail lines:** `└` tree character in White, followed by key in Blossom, value in DIM Ash.
-- **System:** System Background (`#1A2236`, a dark blue), System Foreground (`#B2C3F0`). Cool-toned to separate system messages from conversation.
+- **User:** User Background (`#1B1B1B`), White foreground, a Blossom `│` bar on the left. Slightly raised from the canvas to distinguish user input.
+- **Tool:** One line on Ink. Calls that only looked around are folded into one line, such as `+ 3 reads, 1 search`. Opened, a call shows its output on the Code Block Background with a `│` bar.
+- **Tool heading:** `• ` bullet in status color (Success for completed, Error for failed, Blossom for started), followed by the first word in Blossom, the rest in Fog.
+- **Tool detail lines:** `└` tree character in White, followed by the first word in Blossom, the rest in Fog.
+- **Notices:** What Gambit itself says is plain Fog text on Ink. Errors have a red `│` bar on Panel.
 
 ### Reasoning Block
 
-Collapsible internal-monologue display. The most distinctive visual pattern in the system.
+What the model thinks. Quiet, because it is not the answer.
 
-- **Shape:** Left-border only. Custom border character: `▌` (left half block) on all sides — creates a solid vertical bar effect.
-- **Background:** Reasoning Background (`#1C1C1C`). One step above Ink.
-- **Foreground:** Blossom. The reasoning text itself is pink — this is the one place Blossom is used as body text, not just accent.
-- **Border:** Blossom. The left bar is pink, matching the text.
-- **Toggle:** `+`/`-` marker in BOLD Blossom, followed by "Thought" label and optional duration in DIM Ash.
-- **States:** Collapsed by default. Expanded reveals the full reasoning markdown.
+- **When:** Only with `"showThinking": true` or after `Ctrl+O`. Otherwise thoughts are counted in the line of the calls after them.
+- **Label:** `▾ Thinking` while it is written, `▾ Reasoning summary` afterwards, in Blossom. A click folds it to `▸ Reasoning summary · {first words}`.
+- **Text:** Fog on Ink, indented by 2. No background, no border.
 
 ### Popup / Overlay
 
 Modal dialogs for pickers, theme selection, and configuration.
 
-- **Shape:** Centered panel, no border. Semi-transparent backdrop (`rgba(0,0,0,150)`) covers the full screen.
-- **Sizes:** Medium (60 cols), Large (88 cols), XLarge (116 cols). Clamped to terminal width minus 2.
+- **Shape:** Panel in the middle, near the top, no border. Semi-transparent backdrop (`rgba(0,0,0,150)`) covers the full screen.
+- **Sizes:** 60 columns for themes and options, 76 for providers, 88 for models, 92 for conversations. Clamped to terminal width minus 2.
 - **Background:** Panel (`#141414`).
 - **Header:** BOLD Blossom title, DIM Ash "esc" hint on the right.
-- **Focus indicator:** `›` in BOLD Blossom for the selected row. `*` in BOLD Success for the active item (e.g., current theme).
-- **Footer hints:** Key + label pairs (`↑↓` preview, `Enter` apply, `Esc` cancel) in Ash/Blossom.
+- **Focus indicator:** ` ▶ ` and the Selected Background (`#241E22`) for the selected row, `›` in BOLD Blossom in the list of providers.
+- **Footer hints:** Key + label pairs (`Enter` select, `↑↓` move, `Esc` close), the key in BOLD, the label in Ash.
 
 ### Permission Prompt
 
 High-stakes modal. Must demand attention without being aggressive.
 
-- **Shape:** Left-border only, `heavy` style. Border color: Input Border (`#808080`).
+- **Shape:** Left-border only, `heavy` style. Border color: Warning.
 - **Background:** Header Surface (`#181818`).
-- **Width:** 60–90 cols, centered.
+- **Width:** 90 cols, 130 when it shows a change, centered. Clamped to the terminal.
 - **Title:** "Permission Required" in BOLD Blossom.
-- **Body:** Subject text in White. Explanation details (optional, toggled with `Ctrl+E`) in Ash.
-- **Footer hints:** `Y/Enter` allow, `N/Esc` deny, `Shift+Tab` change mode, `Ctrl+E` details — all in DIM Ash.
+- **Body:** The whole command or file in White, then the change, then why it asks in Ash. What does not fit is scrolled, and `Y` works only once the end has been seen.
+- **Footer hints:** `A` always allow with the rule it would add, `Y` allow, `N` deny, `Shift+Tab` change mode. `Enter` does nothing, so that nobody allows something by accident.
 
 ### Diff View
 
 Inline code diff display within tool messages.
 
-- **Shape:** Full-width box, margin-top 1. Height: `min(18, max(6, lineCount + 1))`.
+- **Shape:** Rows below the heading of the call, 14 at most; `Ctrl+O` shows more.
 - **Added lines:** Success Background (`#16351F`), Diff Added foreground (`#3FB950`).
 - **Removed lines:** Error Background (`#3A1F1F`), Diff Removed foreground (`#F85149`).
-- **Line numbers:** Diff Line Number (`#8B949E`), DIM.
+- **Line numbers:** In the colour of the line; Diff Line Number (`#8B949E`) for lines that did not change.
 - **No border.** The background color difference is the separator.
 
 ## 6. Do's and Don'ts
@@ -308,11 +301,10 @@ Inline code diff display within tool messages.
 - **Do** convey hierarchy through background tonal shifts (Ink → Panel → Header Surface) — never through shadows.
 - **Do** use BOLD for emphasis and DIM for de-emphasis. These are the only two attribute tiers besides regular.
 - **Do** pair every color with a text label, icon, or position cue. Never rely on color alone to convey meaning.
-- **Do** use the `›` character as the universal focus/selection marker in pickers and the composer prompt.
-- **Do** use the `▌` left-border character for reasoning blocks — it's the signature visual pattern.
+- **Do** use the `›` character for the composer prompt, and `▶` with the Selected Background for the selected row of a picker.
 - **Do** maintain the 3-step tonal ladder: Ink (`#131313`) → Panel (`#141414`) → Header Surface (`#181818`). Each step is 1–2 luminance values.
 - **Do** color-code context usage by threshold: Ash ‹60%, Warning 60–85%, Error ›85%.
-- **Do** keep the Ash floor (`#4D4E4E`) as the minimum readable text color. Anything dimmer is invisible.
+- **Do** keep the Ash floor (`#707272`) as the minimum readable text color. Anything dimmer is invisible.
 - **Do** embrace the character grid — every element aligns to terminal cells.
 
 ### Don't:
@@ -322,8 +314,7 @@ Inline code diff display within tool messages.
 - **Don't** create generic terminal drab — "dense walls of monochrome text, no visual hierarchy, no color signaling. Tools that are function-first to the point of hostility." Every surface needs at least one visual cue (border, color, or attribute) to guide the eye.
 - **Don't** mimic web-app layouts — "pseudo-windows, fake shadows, rounded boxes, attempting to recreate a browser layout inside a character grid. The terminal is its own medium; embrace its constraints instead of fighting them."
 - **Don't** over-design with SaaS-in-terminal patterns — "too many colors, gradient effects, bloated chrome that wastes terminal rows on decoration instead of content. Slick but wasteful."
-- **Don't** use Blossom as a background fill. It is always foreground, border, or accent — never a surface.
+- **Don't** use Blossom as a background fill, except behind what is chosen right now.
 - **Don't** introduce a second font family. Monospace is the only family; the terminal doesn't support alternatives.
-- **Don't** use border-left greater than 1px as a colored stripe — the `▌` reasoning border is a custom character pattern, not a CSS border-left accent.
-- **Don't** dim text below Ash (`#4D4E4E`). If it needs to be quieter than Ash, remove it.
-- **Don't** add the same border style to two different importance levels. The border-weight ladder (rounded → heavy → single → custom) is semantic.
+- **Don't** dim text below Ash (`#707272`). If it needs to be quieter than Ash, remove it.
+- **Don't** add the same border style to two different importance levels. The border-weight ladder (rounded → heavy → bar) is semantic.

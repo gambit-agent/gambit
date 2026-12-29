@@ -1,6 +1,6 @@
 # Using Gambit
 
-The terminal UI from day to day. For other topics see the [README](../README.md#guides).
+The terminal UI from day to day. New here? Start `gambit` in your project, type `/connect` to add a [provider](configuration.md#providers), `/model` to pick a model, and say what you want done. Other topics have guides of their own; the [README](../README.md#guides) lists them.
 
 ## Start
 
@@ -22,43 +22,71 @@ Type `/` for the list.
 
 | Command | What it does |
 |---|---|
-| `/help` | Show commands and keys |
+| **Conversation** | |
 | `/clear` (`/reset`, `/new`) | Start a new conversation |
-| `/model [id]`, `/connect [provider]`, `/themes` | Choose a model, a provider, the colours |
-| `/mode [mode]` | Change the permission mode |
 | `/resume` | Open a saved conversation |
-| `/compact [what matters]` | Summarize older messages now |
-| `/context` | Show what fills the model's window, and what would free room |
-| `/cost` | Show what the conversation cost, and today and the last 30 days |
-| `/cost limit <amount>\|off [everywhere]` | Set or lift a spending limit for this conversation, or for all |
-| `/diff` | Look through what has changed (`Ctrl+G`) |
-| `/redo` | Bring back what `Esc Esc` just undid, files included |
+| `/rename [title]` | [Give the conversation a title](#titles-recaps-and-exports), or show it |
+| `/recap` | [Show where the conversation stands](#titles-recaps-and-exports) |
+| `/export [full] [file]` | [Write the conversation to a Markdown file](#titles-recaps-and-exports) |
+| `/side <question>`, `/btw <question>` | [Ask beside the conversation](#side-conversations). `/side` alone opens the last one |
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
-| `/rename [title]` | Give the conversation a title; alone, show it. During a turn, the title changes when the turn ends |
-| `/export [full] [file]` | Write the conversation as Markdown, with tool calls and changes as diffs. `full` adds thinking and tool output |
-| `/recap` | Show where the conversation stands: what was asked, done and left open |
-| `/skill <name> [task]` | Use a skill |
-| `/memory`, `/memory forget <name>` | Show saved memories, or forget one |
-| `/import [setup\|memory\|chats]` | [Bring setup, memory and chats from Claude Code](import.md). Shows the list first |
-| `/goal <goal>` | Work until it is reached. `/goal set` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
+| `/redo` | Bring back what `Esc Esc` just [undid](#undo), files included |
+| `/compact [what matters]`, `/context` | [Summarize older messages now](#long-conversations); [show what fills the model's window](#context) |
+| `/diff` | Look through what has changed (`Ctrl+G`) |
+| **Work** | |
+| `/goal <goal>` | Work until it is reached. `/goal set <goal>` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
 | `/review` | [Have a change checked](review.md) |
 | `/team`, `/workflow`, `/swarm` | [Have several agents work](agents.md) |
 | `/loop` | [Repeat a prompt](#loops) |
-| `/side <question>`, `/btw <question>` | [Ask beside the conversation](#side-conversations) in a view of its own. `/side` alone opens the last one |
+| `/skill <name> [task]` | Use a [skill](skills.md) |
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
-| `/permissions` | Show the permission rules that apply |
-| `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
-| `/agents`, `/hooks`, `/plugins`, `/mcp`, `/sandbox` | Show what is set up. They change nothing |
+| **What Gambit may do** | |
+| `/mode [mode]` | Change the [permission mode](permissions.md) |
+| `/permissions` | Show the [permission rules](permissions.md#rules) that apply, or change them |
+| `/auto-review [on\|off]`, `/approve` | [Have a model judge calls](permissions.md#auto-review) before you are asked; allow the one it denied last |
+| `/sandbox` | Show whether commands run in a [sandbox](sandbox.md) |
+| **Setup** | |
+| `/connect [provider]`, `/model [id]`, `/themes` | Choose a [provider](configuration.md#providers), a model, the colours |
+| `/cost`, `/cost limit` | Show what the conversation cost, or [set a limit](#costs) |
+| `/memory`, `/memory forget <name>` | Show saved [memories](#memory), or forget one |
+| `/import [setup\|memory\|chats]` | [Bring your things from Claude Code](import.md). Shows a list and asks first |
+| `/mcp`, `/mcp login <name>`, `/mcp logout <name>` | Show the [MCP servers](mcp.md); [sign in](mcp.md#signing-in) to one, and out again |
+| `/agents`, `/hooks`, `/plugins`, `/lsp` | Show the [agents](agents.md#custom-agents), [hooks](hooks.md), [plugins](plugins.md) and [language servers](lsp.md) that are set up |
 | `/sidebar` | Show or hide the sidebar |
-| `/quit` | Exit |
+| `/help`, `/quit` | Show commands and keys; exit |
 
-`/export` writes to the path you type, also one outside the workspace; without a file name it writes in the workspace folder. `~/` is your home folder.
+Many of these also work [without the terminal UI](headless.md#commands) and [in editors](acp.md#slash-commands).
 
 ### Your own commands
 
-Your own commands are Markdown files in `~/.gambit/commands/` and `./.gambit/commands/`; a file in a subfolder is called `/git/commit`. Their header can have `description`, `argument-hint`, `allowed-tools`, `model` and `disable-model-invocation`.
+A Markdown file in `~/.gambit/commands/`, or in `.gambit/commands/` of a project, is a command. This one, saved as `security.md`, is `/security`; `git/commit.md` in a subfolder is `/git/commit`:
 
-A command's `allowed-tools` limits the turn it starts to those tools, including anything it delegates. Gambit and Claude Code tool names both work, and `Bash(git add:*)` allows one command starting with `git add`, without pipes, redirects or chaining.
+```markdown
+---
+description: Look for security problems in the current change
+argument-hint: "[path]"
+allowed-tools: Read, Grep, Bash(git diff:*)
+---
+Changed files: !`git diff --name-only`
+
+Check $1 for security problems. $ARGUMENTS
+```
+
+- `$ARGUMENTS` is everything typed after the command, `$1` and `$2` are single words.
+- `` !`command` `` puts the output of a shell command there. It runs without a question when you start the command.
+- `allowed-tools` limits the turn to those tools, including anything it delegates. Gambit's and Claude Code's names both work. `Bash(git add:*)` allows one command starting with `git add`, without pipes, redirects or chaining.
+- The model can start your commands, too, unless the header says `disable-model-invocation: true`.
+
+A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/prompts/`. A message that starts with `@name` uses it. `{{ARGUMENTS}}`, `{{1}}` and `{{issue}}` (from `issue=12`) are filled in.
+
+## In the message field
+
+| Typed | Effect |
+|---|---|
+| `@path/to/file` | Attach a file: up to 8, 24 KB each. Quote names with spaces: `@"my notes.txt"` |
+| `@reviewer check the parser` | Have an [agent](agents.md#custom-agents) do it |
+| `!npm test` | Run a command yourself. The model sees it and its output. Neither rules nor the sandbox apply |
+| `# Write commits in Spanish` | Save a [memory](#memory) |
 
 ## Keys
 
@@ -73,14 +101,16 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
 | `Up` / `Down` | Earlier prompts, also of earlier sessions |
 | `Ctrl+R` | Search earlier prompts |
 | `Ctrl+S` | Set the draft aside, and bring it back |
+| `Ctrl+V` | Attach an image from the clipboard |
 | `Ctrl+Y` | Look at attached images and long pastes |
 | `Ctrl+O` | Show or fold what tools did |
 | `Ctrl+B` | Activity: agents, commands, loops |
 | `Ctrl+G` | Changes |
+| `Ctrl+T` | In a [side conversation](#side-conversations): put its last answer into the composer |
 | `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll |
 | Drag | Copy text |
 
-- **Permission question:** `Y` allows, `A` always allows (when it is offered), `N` or `Esc` denies.
+- **Permission question:** `Y` allows, `A` always allows (when it is offered), `N` or `Esc` denies. When a command is too long for the screen, scroll to its end first (`Down`, `PageDown`, `End`): only then `Y` and `A` work.
 - **Activity:** arrows or `j`/`k` move, `Enter` opens an agent's conversation, where a message goes to that agent and `Esc` leads back; `f` filters, `/` searches, `o` widens the output, `c` copies it, `x` stops the task.
 - **Changes:** `Left`/`Right` change the file, `s` shows both sides next to each other, `g` switches to everything not committed, `Shift+Left`/`Shift+Right` move sideways.
 - **Questions of the model:** arrows move, numbers pick, `Ctrl+Space` ticks several, `Tab`/`Shift+Tab` go to the next or previous question, `?` helps.
@@ -94,8 +124,8 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
 
   ![The view of all changes, with one file open](images/changes.png)
 
-- **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
-- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured half blocks; `Ctrl+Y` enlarges them. With `"imageProtocol": "auto"` in `config.json`, or `GAMBIT_IMAGE_PROTOCOL=auto`, they are drawn sharply where the terminal says it can do it: with Kitty placements in Kitty, Ghostty, WezTerm and other Kitty graphics terminals, and with Sixel in Windows Terminal 1.22 and later, foot and others. Everywhere else, inside tmux, screen and Zellij, and while support has not been answered, half blocks stay. `kitty` and `sixel` force a way. The model can also open image files with `viewImage`, and gets the images that MCP tools return. AVIF cannot be read yet: convert it to PNG, JPEG, WebP or GIF.
+- **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it.
+- **Files.** A file of the project that you drop on the terminal is mentioned with `@`, an image is attached. See [Images](#images).
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
 - **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
 
@@ -105,7 +135,7 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
 
 You can send something at any time and get an answer right away, whatever is going on. If Gambit is waiting for an agent, a command or a workflow when you write, the wait ends, the work goes on in the background, and Gambit reads your message. Independent work becomes its own job, and a change to a running job is passed on to the agent doing it. That agent hears it right away as well, even while it waits for a command. The same goes for `/goal`, `/swarm`, workflows, and commands you type with `!`.
 
-A `/command`, `!command` or `# memory` you type meanwhile is not a message for the model. It runs as its own turn as soon as the current one ends, which is soon, because what the turn was waiting for moves to the background.
+Some things have to wait for the end of the turn: images, `!command`, `# memory`, and commands that begin work of their own, such as `/review` or `/compact`. Gambit then says so, and `Esc` stops the turn. Others work at any time, such as `/cost`, `/diff`, `/side`, `/mode` and `/permissions`. A few, such as `/import` and `/hooks`, answer as soon as the turn has ended.
 
 Long commands such as test runs, builds and servers can also start in the background. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
 
@@ -115,16 +145,41 @@ The model reads your message before its next step. In editors using ACP, a messa
 
 ## Side conversations
 
-`/side <question>` (or `/btw <question>`) asks beside the main conversation, whether Gambit is working or idle. The answer comes in a view of its own, marked `SIDE`, which knows the main conversation up to then as the model saw it. The main turn goes on untouched in the background.
+`/side <question>`, or `/btw <question>`, asks something beside the conversation, also while Gambit works:
 
-- Write more questions in that view, also while it is still at work; they go to the same side conversation. **Esc** closes the view and stops the side conversation, never the main turn. A command such as `/cost` closes the view as well, but the side conversation goes on; `/side` opens it again. The main conversation is as it was, with everything that happened meanwhile.
-- `/side` alone opens the last side conversation again while Gambit is open.
-- A side conversation only looks. It can use `read`, `glob`, `grep`, `lsp`, `webFetch` and `webSearch` under the usual permission rules. It cannot change files, run commands, or start agents, in any permission mode; a call of another tool is refused before hooks hear of it.
-- Hooks that guard or change what it does still run: `PreToolUse`, `PostToolUse`, `PreModel`, `PostModel`, `PreCompact`, `PostCompact`, `PreConnect` and the like. Hooks that report the end of the main work, such as `Stop`, `SubagentStop` and their failures, do not run for a side conversation.
-- Nothing of it enters the main conversation: not its messages, saved file, todos or goal. **Ctrl+T** in the side view puts its last answer into the composer, to edit and send yourself if you want.
-- Its requests start as the main conversation's do, so the provider's cache is used. What it costs counts in this conversation's usage and against its spending limit; the sidebar shows it in a line of its own.
-- A side conversation belongs to the conversation it was asked in. It ends when you open another one, start a new one or undo a message.
-- Side conversations are not saved. They disappear when Gambit is closed; reopening Gambit or switching conversation leaves none. They need the terminal UI: `gambit -p` and editors answer that `/side` needs it.
+```
+/side what does the word "idempotent" mean in that plan?
+/btw which file has the database settings?
+```
+
+The answer comes in a view of its own, marked `SIDE`. It knows the conversation up to that moment, and the main work goes on.
+
+![A question and its answer in the side view, while the main work goes on](images/side.png)
+
+- **Ask more** by writing in that view. `Esc` closes it and stops an answer that is still being written, never the main work. `/side` alone opens the last one again.
+- **It only looks.** It can read and search files, ask language servers, and use the web, under your usual rules. It cannot change files, run commands or start agents, in any mode.
+- **Nothing of it enters the conversation.** `Ctrl+T` puts its last answer into the composer, if you want to use it there.
+- **It is not saved.** It is gone when you close Gambit, open or start another conversation, or undo a message.
+- **It costs like any question.** The cost counts toward this conversation and its limit, with a line of its own in `/cost`.
+- It needs the terminal UI. With `gambit -p` and in editors, `/side` only says so.
+- Hooks around tools, requests, summaries and connections run for it as well. Those about the end of the work, such as `Stop`, do not.
+
+## Titles, recaps and exports
+
+- **`/rename Fix the login page`** gives the conversation a title, which `/resume` and the top line show. `/rename` alone shows the title. Without one, the first words you wrote stand for it. During a turn, the title changes when the turn ends.
+- **`/recap`** tells you what was asked, what is done and what is still open, for example when you come back after a break. It is one request to the model, and nothing of it is kept in the conversation.
+
+  ![A recap below the conversation: what was asked, done and left open](images/recap.png)
+
+- **`/export`** writes the conversation to a Markdown file, with the calls of tools in one line each and the changed files as diffs.
+
+| Example | Writes |
+|---|---|
+| `/export` | A file in the project folder, named after the title and the day |
+| `/export notes/login.md` | This file. A path outside the project works, too |
+| `/export full ~/login.md` | Also thinking and the output of tools |
+
+It never replaces a file. **Look through it before you share it**: what Gambit has read is in there, and that can include secrets.
 
 ## Undo
 
@@ -177,23 +232,59 @@ For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 
 ## Long conversations
 
-When a conversation nears the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
+When a conversation fills 85% of the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
 
 ## Costs
 
 ![What the conversation has cost, with requests, tokens and the share from the cache](images/cost.png)
 
-The footer, or the sidebar when it is open, shows what the conversation has cost: every request of the conversation and its agents, web searches, compaction and prompt suggestions. `/cost` breaks it down by purpose, agent and model, with the totals of today and the last 30 days.
+The footer, or the sidebar when it is open, shows what the conversation has cost: every request of the conversation and its agents, side conversations, web searches, summaries, recaps and [auto-review](permissions.md#auto-review). `/cost` breaks it down by purpose, agent and model, with the totals of today and the last 30 days.
 
-With OpenRouter, these are the amounts it charged. For Anthropic and OpenAI directly, Gambit works them out from the list prices in OpenRouter's public model catalog and marks them with `~`; discounts and taxes are not in there. Requests you interrupt are estimated as well. ChatGPT Plus/Pro, Z.AI Coding Plan and LM Studio count as $0.00.
+With OpenRouter, these are the amounts it charged. For Anthropic, OpenAI and Amazon Bedrock, Gambit works them out from the list prices in OpenRouter's public model catalog and marks them with `~`; discounts and taxes are not in there. Requests you interrupt are estimated as well. ChatGPT Plus/Pro, Z.AI Coding Plan, LM Studio and Ollama count as $0.00.
 
-```text
-/cost limit 5               ask before going on once this conversation has cost $5
-/cost limit 5 everywhere    the same for every conversation without a limit of its own
-/cost limit off
-```
+| Command | Does |
+|---|---|
+| `/cost limit 5` | Ask before going on once this conversation has cost $5 |
+| `/cost limit 5 everywhere` | The same for every conversation without a limit of its own |
+| `/cost limit off`, `/cost limit off everywhere` | Lift the limit |
 
 At the limit, everything waits before its next request, background agents included, until you raise it or stop. A request that is already on its way is finished, so the final amount can be a little higher. `gambit -p` has nobody to ask and stops; `--max-cost 0.50` limits a single run, and the JSON output has `total_cost_usd`.
+
+## Images
+
+**Give Gambit an image** with `Ctrl+V`, or drop the file on the terminal. With `-p` it is `--image PATH`. `Ctrl+Y` shows attached images larger.
+
+**Gambit can open images itself**, in your project, with the tool `viewImage`: "look at `docs/logo.png` and describe it". It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
+
+PNG, JPEG, GIF, WebP and BMP work, up to 20 MB each. AVIF cannot be read yet, so convert it first.
+
+**Sharp images.** Images are drawn in coloured blocks unless you ask for more in `~/.gambit/config.json`:
+
+```json
+{ "imageProtocol": "auto" }
+```
+
+After a restart, images are sharp where the terminal says that it can draw them, with the Kitty protocol (Kitty, Ghostty, WezTerm) or Sixel (Windows Terminal from 1.22, foot). Elsewhere, and in tmux, screen and Zellij, the blocks stay. `"kitty"` and `"sixel"` choose one way without asking the terminal. To try it once, set the variable `GAMBIT_IMAGE_PROTOCOL=auto`.
+
+This is new, and nobody has looked at it in all these terminals yet. If the screen looks wrong, go back to `"blocks"`.
+
+When the images of tools in one conversation pass 20 MB, the oldest are no longer sent to the model. They stay saved.
+
+## Programs that ask for something
+
+Some programs want an answer while they run: a debugger, `npm init`, a Python prompt. Gambit can start them in a terminal of their own and type into it. Ask for it in your own words:
+
+```
+start the debugger for test/cart.test.js, stop in total() and tell me what sum is
+run npm init and answer its questions for a library called "carts"
+```
+
+![Gambit types into a debugger: it sets a breakpoint, goes on, and looks at a variable](images/terminal.png)
+
+- The program runs in the background. `Ctrl+B` shows what it prints, and `x` there stops it. `Ctrl+O` shows what was typed and answered, as in the picture.
+- What Gambit types is checked like a command, by the permission mode and by [your rules](permissions.md#text-typed-into-a-program). The [sandbox](sandbox.md) holds for the program, too.
+- You cannot type into it yourself. For that, open another terminal.
+- The terminal has 24 rows and 80 columns, and the last 2,000 lines are kept. On Windows, Gambit types at most 4,000 bytes at once.
 
 ## Web
 
@@ -208,12 +299,12 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | Tool | What it does |
 |---|---|
 | `read` | Read a file or folder, in pages of 2,000 lines |
-| `viewImage` | Open an image file from the workspace and see it |
+| `viewImage` | Open an [image](#images) and see it. Only for models that can see images |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `background: true` and `tty: true` it runs in a pseudo terminal, so programs that ask for input or use a terminal work |
-| `writeStdin` | Send text to a background command started with `bash` and `tty: true`, and read what came since the last read. Add `\n` for Enter; control characters such as Ctrl+C and Ctrl+D work. Empty text only reads. Returns when output stops for about 0.1 s, or after `waitMs` when nothing comes. A screen that was cleared or redrawn, such as a menu or a watch mode, is shown as it stands. Only the last 2,000 lines are kept, and it says how many were left out. On Windows at most 4,000 bytes are typed at once |
+| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
+| `writeStdin` | Type into such a program, and read what it has printed since |
 | `runScript` | Run a small Lua script that calls other tools |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |
@@ -229,4 +320,4 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace. `viewImage` opens an image file under the same rules as `read`, and a model whose catalogue entry says it cannot see images is not offered it. A model that turns down the images of tools is asked again without them, and gets only their text until Gambit is closed. When the images of tools in a conversation pass 20 MB, the oldest stay out of the requests, but they stay saved. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools change files only inside the workspace, and never what is in `.git`. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).

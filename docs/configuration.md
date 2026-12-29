@@ -4,11 +4,51 @@
 
 ![The list of providers, with OpenRouter connected](images/connect.png)
 
-Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), **Z.AI Coding Plan**, **Ollama** (local, no API key required), or **Amazon Bedrock**. API-key providers ask for a key, LM Studio and Ollama accept a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. Bedrock takes a Bedrock API key, or uses AWS credentials from the environment or a profile in `~/.aws/credentials` and `~/.aws/config` (SSO, assumed roles and instance roles are not supported, and a profile that needs one says so). OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, `LMSTUDIO_BASE_URL`, or `OLLAMA_HOST`.
+Type `/connect` and pick one. `/model` then lists its models. `/connect <provider>` on one that is connected disconnects it.
+
+| Provider | It asks for | Models are called | Or set |
+|---|---|---|---|
+| OpenRouter | An API key | `anthropic/claude-sonnet-5.6` | `OPENROUTER_API_KEY` |
+| OpenAI | An API key | `openai:gpt-6-astra` | `OPENAI_API_KEY` |
+| ChatGPT Plus/Pro | A sign-in in the browser, with a code | `chatgpt:<model>` | |
+| Anthropic | An API key | `anthropic:claude-opus-5-6` | `ANTHROPIC_API_KEY` |
+| Z.AI Coding Plan | An API key | `zai:<model>` | `ZAI_API_KEY` |
+| [LM Studio](#models-on-your-own-computer) | Its address, no key | `lmstudio:<model>` | `LMSTUDIO_BASE_URL` |
+| [Ollama](#models-on-your-own-computer) | Its address, no key | `ollama:<model>` | `OLLAMA_HOST` |
+| [Amazon Bedrock](#amazon-bedrock) | A Bedrock API key | `bedrock:<model or profile id>` | `AWS_BEARER_TOKEN_BEDROCK` |
+
+Models without a provider in front are OpenRouter's. `codex/<model>` uses the login of OpenAI's `codex` program, when you have that.
+
+### Models on your own computer
+
+Start [LM Studio](https://lmstudio.ai/docs/local-server) or [Ollama](https://ollama.com/download), get a model there, and use `/connect ollama` or `/connect lmstudio`. The address that Gambit offers is right when it runs on the same computer. It costs nothing, and the conversation stays on your computer. Web pages, MCP servers and commands still use the network.
+
+- **The model has to be able to call tools**, and needs a window of at least 8,000 tokens; more is much better. The list of Ollama's models marks those that cannot.
+- **Window of Ollama:** Gambit asks for what the model's Modelfile sets (`num_ctx`), and otherwise for up to 32,768 tokens. A larger one needs more memory: `GAMBIT_OLLAMA_CONTEXT_LENGTH=65536` in your environment asks for that. A model never gets more than it can take.
+- **On another computer** in your network, type its address, such as `http://192.168.1.20:11434`. Without `https://`, anybody on the way can read what is sent, a key included.
+- How hard a model of Ollama thinks can be chosen with `/model` in the terminal UI, but not in editors.
+
+Ollama support is new, and has only been tried with a server made for the tests, not with Ollama itself.
+
+### Amazon Bedrock
+
+Bedrock needs a **region** and a way to sign in:
+
+```bash
+export AWS_REGION=us-east-1
+export AWS_BEARER_TOKEN_BEDROCK=...    # a Bedrock API key
+gambit
+```
+
+Instead of setting the key, you can type it into `/connect bedrock`. Without a key, Gambit takes `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or the profile in `AWS_PROFILE` (`default` unless set) from `~/.aws/credentials` and `~/.aws/config`. The region can be in the profile, too.
+
+Not supported are SSO, assumed roles, credential processes, and the roles of an instance or container. Gambit says so when a profile needs one.
+
+This is new, and has only been tried with a server made for the tests, not with Amazon's.
 
 ## Settings
 
-Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/connect`, `/themes`, `/sidebar` and `/cost limit` write to it, and every key is optional:
+Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/connect`, `/themes`, `/sidebar`, `/auto-review` and `/cost limit … everywhere` write to it. Every entry is optional. What you change by hand counts after a restart, `providers` and `spendingLimit` at once:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -17,47 +57,62 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
-| `imageProtocol` | `"blocks"` | How images are drawn. `auto` draws them sharply where the terminal says it can, `kitty` and `sixel` force a way. New, so it has to be asked for |
-| `sandbox` | `false` | Confine commands the model starts with `bash`: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
+| `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
+| `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
-| `autoReview` | `false` | Have a model judge risky calls before you are asked; see [Auto-review](permissions.md#auto-review) |
+| `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
 | `providers` | `{}` | Keys and logins, see below |
 
-`providers` has the credentials that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
+For example:
+
+```json
+{
+  "theme": "nord",
+  "spendingLimit": 5,
+  "sandbox": true
+}
+```
+
+`providers` has the keys that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
 
 ![The list of themes](images/themes.png)
 
-Environment variables, also from a `.env` file in the folder where Gambit starts. Those marked with ¹ count only in the environment itself.
+## Environment variables
+
+They also count in a `.env` file in the folder where Gambit starts, except for those marked with ¹.
 
 | Variable | Meaning |
 |---|---|
+| **Gambit** | |
 | `GAMBIT_DATA_HOME` ¹ | Folder instead of `~/.gambit` |
 | `WORKSPACE_ROOT` ¹ | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
-| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
+| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only [listed by name](mcp.md#tools-on-demand) (2,000) |
 | `GAMBIT_IMAGE_PROTOCOL` | The same as `imageProtocol`, and comes before it |
-| `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
-| `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window sent as `num_ctx` to Ollama (by default the `num_ctx` of its Modelfile, or else up to 32,768 tokens; more needs more memory). No model gets more than it can take |
-| `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
+| `PROJECT_DOC_MAX_BYTES` | Most that `AGENTS.md` files add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` ¹ | Names to try where there is no `AGENTS.md`, separated by commas |
-| `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
-| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` ¹ | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`). Without encryption (`http://`), OpenRouter's has to be on this computer. LM Studio's and Ollama's may be anywhere, so that they can be in your own network; Gambit does not check that, and anybody on the way can read what is sent, a key included |
-| `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host` and so on. Without a port it is 11434, or the usual one with `https://` |
-| `AWS_BEARER_TOKEN_BEDROCK` ¹ | Bedrock API key. Without one, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) ¹ sign requests |
-| `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` ¹ | AWS profile and region for Bedrock (an explicit region variable wins over the profile's) |
-| `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` ¹ | Other locations of the AWS files |
-| `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL` ¹ | Other addresses for Bedrock's runtime and control plane |
-| `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_WEB_IDENTITY_TOKEN_FILE` ¹ | Roles of a container or instance. Gambit does not support them and says so |
-| `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` ¹ | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
-| `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
+| `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` ¹ | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
+| **Providers** | |
+| `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys |
+| `OPENROUTER_BASE_URL` ¹ | Another address for OpenRouter. It has to be `https://`, unless it is on this computer |
+| `LMSTUDIO_BASE_URL` ¹ | Address of LM Studio (`http://localhost:1234/v1`) |
+| `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host`. Without a port it is 11434, or the usual one with `https://` |
+| `GAMBIT_LMSTUDIO_CONTEXT_LENGTH`, `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window of the models there, in tokens |
+| `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` ¹ | Login of the `codex` program (`~/.codex/auth.json`) |
+| **Amazon Bedrock** | |
+| `AWS_BEARER_TOKEN_BEDROCK` ¹ | Bedrock API key |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` ¹ | Access keys, when there is no Bedrock API key |
+| `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` ¹ | Profile and region. A region here comes before that of the profile |
+| `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` ¹ | Other places of the files in `~/.aws` |
+| `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL` ¹ | Other addresses of Bedrock: for requests, for the list of models, for both |
 
-Variables marked with ¹ do not count in a `.env` file, and Gambit says so when it leaves one out: a folder must not decide where requests and keys go, which files are read, where your settings are, where Gambit works, or whose AWS or Codex account gets the conversation. Many projects keep the AWS keys of their own program in a `.env`. The AWS region, also the one of a profile, becomes part of the host's name and may hold only letters, digits and `-`.
+¹ Counts only in the environment itself. A `.env` file can come with a repository, and a folder must not decide where your keys go, whose account is used, which files are read, or where your settings are. Gambit says so when it leaves one out. Many projects also keep the AWS keys of their own program in a `.env`.
 
 ## Files
 
-Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in the repository:
+Gambit keeps its things in `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in the repository. `config.json` and `mcp-oauth.json` hold keys, so do not share them:
 
 - `config.json` — settings, including provider credentials (see [Settings](#settings)).
 - `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation.
@@ -65,6 +120,7 @@ Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in
 - `plans/` — plans of Plan mode.
 - `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — your own additions.
 - `builtin-skills/<version>/` — files of the built-in skills, written by Gambit.
+- `mcp-oauth.json` — logins of [MCP servers](mcp.md#signing-in).
 - `hooks.json`, `mcp-servers.json`, `lsp-servers.json`, `permission-rules.json`, `trusted-folders.json`, `model-selection.json` — hooks, MCP and language servers, permission rules, trusted folders and the chosen model.
 - `usage/` — costs by day.
 - `sessions/` — earlier prompts.
@@ -72,4 +128,4 @@ Gambit writes runtime state under `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in
 - `plugin-data/` — what plugins keep, a file for each.
 - `cache/`, `tmp/` — lists of models, and files on their way.
 
-Project-level `.gambit/` holds customization only: `skills/`, `agents/`, `commands/`, `prompts/`, `plugins/`, `hooks.json`, and `permissions.json`. Commit what the whole team should have, such as `permissions.json` or `agents/`, and ignore the rest.
+A project's `.gambit/` holds only what changes how Gambit works there: `skills/`, `agents/`, `commands/`, `prompts/`, `plugins/`, `hooks.json`, and `permissions.json`. Commit what the whole team should have, such as `permissions.json` or `agents/`, and ignore the rest.

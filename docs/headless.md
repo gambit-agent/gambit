@@ -19,17 +19,25 @@ Flags:
 | `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls |
 | `--include-partial-messages` | With `--verbose` and `stream-json`, text as it arrives |
 | `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)` |
-| `--image PATH` | Attach an image; may be repeated |
+| `--image PATH` | Attach an [image](guide.md#images); may be repeated |
 | `--system-prompt TEXT` | Replace the system prompt |
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |
 | `--max-cost USD` | Stop when the run has cost this much |
 | `--max-steps N` | Most model steps, 200 unless set |
-| `--mcp-config PATH` | MCP servers from this file |
-| `--trust` | Trust the folder for this run |
+| `--mcp-config PATH` | [MCP servers](mcp.md) from this file instead of your own |
+| `--trust` | [Trust the folder](permissions.md#trusted-folders) for this run |
 | `-c`, `-r ID`, `--agent NAME`, `-m ID` (`--model`) | As without `-p` |
 | `--permission-mode MODE` | `Normal`, `Plan`, `Auto-accept` (used unless you say otherwise) or `acceptEdits`. What would have to be asked is denied |
 
-`gambit -p --help` lists them all.
+`gambit -p --help` lists them all. The exit code is 0 when it worked, and something else when it did not.
+
+A model has to be chosen: with `--model`, with an earlier `/model` in the terminal UI, or with the variable `GAMBIT_MODEL`. In CI, set the key of its provider as a [variable](configuration.md#environment-variables), too.
+
+## Commands
+
+The prompt can also be a command, such as `gambit -p "/review"`, `gambit -p "/swarm ..."` or `gambit -c -p "/export"`. Those that work here are `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only the list), `/lsp`, `/mcp` with `login` and `logout`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow` and [your own](guide.md#your-own-commands). `!command` and `# note` work, too.
+
+In Git Bash on Windows, a prompt that begins with `/` can turn into a path such as `C:/Program Files/Git/review`. Gambit turns it back.
 
 ## What a run has cost
 

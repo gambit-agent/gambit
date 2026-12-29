@@ -56,4 +56,3 @@ Security problems are always listed. Where nobody can ask, such as in a comment 
 - A change over about 8,000 lines is not reviewed in part. The largest files are named, and a smaller target is suggested.
 - In Normal mode it asks once for permission to start. In Plan mode it works, but `/review fix` does not.
 - If you write while a review runs, it goes on in the background and the result arrives as a report.
-- In Git Bash on Windows, `/review` in a `-p` prompt can turn into a path such as `C:/Program Files/Git/review`. Gambit turns it back.

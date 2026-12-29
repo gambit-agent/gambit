@@ -9,9 +9,9 @@ every project and in `.gambit/hooks.json` for one. A project's hooks only run in
 [trusted folder](permissions.md#trusted-folders). `/hooks` lists what is active.
 Changes apply after a restart.
 
-The format is that of Claude Code: the `hooks` part of its `settings.json` can be
-copied over. Gambit does not read Claude Code's settings by itself. A top-level
-`"disableAllHooks": true` turns all hooks in that file off.
+The format is that of Claude Code. [`/import`](import.md) brings your hooks from there,
+or copy the `hooks` part of its `settings.json`. A top-level `"disableAllHooks": true`
+turns all hooks in that file off.
 
 ## Examples
 
@@ -74,7 +74,7 @@ Format each file after a change:
 |---|---|---|---|
 | `SessionStart` | Before the first message of a conversation | `startup`, `resume` or `clear` | Add context |
 | `UserPromptSubmit` | You send a message, also while Gambit works | | Hold it back, add context |
-| `PreToolUse` | Before a tool call, ahead of permission prompts. Hooks for `Bash` also hear what `writeStdin` types into a command: `command` is then the whole line, and `text` what is new | The tool | Block, ask, allow, change the arguments, add context |
+| `PreToolUse` | Before a tool call, ahead of permission prompts. Hooks for `Bash` also hear what is typed into a [running program](guide.md#programs-that-ask-for-something): `command` is then the whole line, and `text` what is new | The tool | Block, ask, allow, change the arguments, add context |
 | `PostToolUse` | After a call that worked | The tool | Replace the result, add context |
 | `PostToolUseFailure` | After a call that failed. Not for refused calls | The tool | Replace the result, add context |
 | `PreModel` | Before each request to the model | The model | Stop it, choose another model or effort, add context |
@@ -92,7 +92,8 @@ Format each file after a change:
 | `PostConnect` | A server is connected, its tools change, or the connection fails or is lost. Not after `PreConnect` refused it | The server's name | Hide tools |
 | `SessionEnd` | You close Gambit, or another conversation takes the place of one in which you sent a message | `clear`, `resume`, `prompt_input_exit` or `other` | Nothing |
 
-Hooks for tools also run for the calls of agents and workflows. After a Stop hook
+Hooks for tools also run for the calls of agents, workflows and
+[side conversations](guide.md#side-conversations). After a Stop hook
 has sent the model back 8 times for one message, Gambit finishes anyway.
 
 - **Replaced results** are what the model reads, what you see and what is saved with
@@ -162,7 +163,7 @@ Depending on the event there are also `tool_response`, `error`, `prompt`,
 
 | Event | Fields |
 |---|---|
-| `PreModel` | `purpose` (`step` or `summary`), `model`, `effort`, `step`, `context_tokens`, `turn_cost_usd` (without agents) |
+| `PreModel` | `purpose` (`step`, `summary` or `recap`), `model`, `effort`, `step`, `context_tokens`, `turn_cost_usd` (without agents) |
 | `PostModel` | `purpose`, `model`, `duration_ms`, and `usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`), `assistant_message` and the number of `tool_calls`, or `error` and `error_details` |
 | `PreCompact`, `PostCompact` | `trigger`, and `custom_instructions` or `compact_summary` |
 | `SubagentStart` | `description`, `prompt`, `model` |
