@@ -11,6 +11,8 @@ const MAX_BATCH: u64 = 50
 const MAX_ITEMS: u64 = 1_000
 /// Where the item goes in an assignment for many.
 const ITEM: str = "{item}"
+const MAX_FIELD: u64 = 40
+const SHORTEST_NAME: u64 = 5
 const FOR_EACH: str = "Do the same with each of many things, such as files, with one agent for each, up to 1000 at once. Example: { \"prompt\": \"Read {item}. purpose: what it does, in at most 15 words. export: the name of its main export.\", \"files\": \"src/**/*.ts\", \"answer\": \"`{item}` - {purpose} (`{export}`)\", \"role\": \"explorer\" }. The user gets the list of all results at once, in the order of the items, so do not repeat it. You get it too, and can go on with it if there is more to do."
 /// Longest answer of all agents of a batch together: this, or more for a large batch.
 const MAX_BATCH_OUTPUT: u64 = 40_000
@@ -447,13 +449,23 @@ fn items_for(cfg: AgentConfig, args: RunForEachArgs) -> Vec<str> needs { Fronten
     items
 }
 
-fn is_field(name: str) -> bool {
-    for c in name.chars() {
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-            return false
-        }
+/// The name of the field that something in braces stands for. Models also write what belongs into it,
+/// such as `{purpose, 20 words at most}`, or a name of several words.
+fn field_name(inside: str) -> Option<str> {
+    let end = inside.len()
+    for mark in [",", ":", "(", "<", "="] {
+        end = std.num.min(end, inside.find(mark) ?? inside.len())
     }
-    !name.is_empty()
+    let name = inside[0..end].trim().clone()
+    let is_first = true
+    for c in name.chars() {
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && (is_first || !((c >= '0' && c <= '9') || c == '_' || c == '-' || c == ' ')) {
+            return .None
+        }
+        is_first = false
+    }
+    if name.is_empty() || name.len() > MAX_FIELD || inside.starts_with(" ") { .None } else { .Some(name.replace(" ", "_").replace("-", "_")) }
 }
 
 /// The names in braces in a text, each once.
@@ -461,12 +473,24 @@ fn fields_of(template: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in template.split("{") {
         let end = part.find("}") ?? continue
-        let name = part[0..end].clone()
-        if is_field(name) && !out.contains(name) {
-            out.push(name)
+        if field_name(part[0..end]) is .Some(name) && !out.contains(name) {
+            out.push(name.clone())
         }
     }
     out
+}
+
+/// `template` with a place for the item. Now and then a model writes the first item there instead, and
+/// then every text would be about that one.
+fn with_item(template: str, items: Vec<str>) -> str fails { gambit.tools.ToolError } {
+    if fields_of(template).contains("item") {
+        return template.clone()
+    }
+    // Not a short word that could be a part of another one.
+    if items[0].len() >= SHORTEST_NAME && template.contains(items[0]) {
+        return template.replace(items[0], ITEM)
+    }
+    fail gambit.tools.ToolError { message: "answer has to contain ${ITEM}, so that the user sees what each text is about, such as \"`${ITEM}` - {purpose}\"." }
 }
 
 /// The tool with which an agent fills in the fields of `template`.
@@ -504,7 +528,7 @@ fn fill_in(template: str, item: str, given: str) -> Option<str> {
     loop {
         let start = rest.find("{") ?? break
         let end = rest[start..].find("}") ?? break
-        let name = rest[start + 1..start + end].clone()
+        let name = field_name(rest[start + 1..start + end]) ?? ""
         let value: Option<str> = if name == "item" {
             .Some(item.clone())
         } else if answer.get_view(name) is .Some(field) {
@@ -516,7 +540,7 @@ fn fill_in(template: str, item: str, given: str) -> Option<str> {
             let is_quoted = rest[0..start].ends_with("`") && rest[start + end + 1..].starts_with("`")
             out = "${out}${rest[0..start]}${if is_quoted { unquoted(text) } else { text.clone() }}"
             rest = rest[start + end + 1..].clone()
-        } else if !is_field(name) {
+        } else if name.is_empty() {
             out = "${out}${rest[0..start + 1]}"
             rest = rest[start + 1..].clone()
         } else {
@@ -631,9 +655,9 @@ fn run_for_each(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
     if prompt.is_empty() {
         fail gambit.tools.ToolError { message: "The agents need a prompt." }
     }
-    let template = args.answer.trim().clone()
-    let form = form_for(template)?
     let items = items_for(cfg, args)?
+    let template = with_item(args.answer.trim(), items)?
+    let form = form_for(template)?
     let agents = items.map { item =>
         AgentArgs {
             role: args.role.clone(),
