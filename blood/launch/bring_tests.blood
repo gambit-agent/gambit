@@ -1,0 +1,63 @@
+namespace gambit.launch
+
+bundle BringMachine = { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live }
+
+const BRING_CHAT: str = r#"{"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"Fix it"}}
+{"type":"assistant","uuid":"a1","timestamp":"2026-01-01T10:00:01Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Looking"}]}}
+{"type":"assistant","uuid":"a2","timestamp":"2026-01-01T10:00:01Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"a.txt"}}]}}
+{"type":"user","uuid":"u2","timestamp":"2026-01-01T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a.txt"}]}}
+{"type":"assistant","uuid":"a3","timestamp":"2026-01-01T10:00:03Z","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Done."}]}}
+{"type":"ai-title","aiTitle":"Fix it","sessionId":"s"}
+"#
+
+test "import lists without writing in -p, then writes and the model gets a valid history" {
+    provide { BringMachine, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        let root = "/w"
+        let claude = "/home/u/.claude"
+        let session_id = "22222222-2222-4222-8222-222222222222"
+        let key = gambit.bring.project_key(root)
+        gambit.files.save("/home/u/.claude.json", r#"{"mcpServers":{"srv":{"command":"node","args":["srv.js"]}}}"#)?
+        gambit.files.save(gambit.paths.join(gambit.paths.join(gambit.paths.join(claude, "projects"), key), "${session_id}.jsonl"), BRING_CHAT)?
+        gambit.files.save(gambit.paths.resolve(root, "CLAUDE.md"), "# Rule\nRun the tests.\n")?
+        let ready = ready_in(root)
+        ready.claude_dir = claude.clone()
+        ready.claude_json = "/home/u/.claude.json"
+
+        // -p and editors only see the list and are told it needs the terminal UI.
+        let (list, ok) = answer_import(ready, "")
+        assert ok && list.contains("Import from Claude Code") && list.contains("MCP server") && list.contains("Run /import in the terminal UI to confirm.")
+        assert !std.sys.Fs.exists(gambit.paths.join(ready.data_dir, "mcp-servers.json"))?
+        assert !std.sys.Fs.exists(gambit.paths.join(ready.data_dir, "conversations"))?
+        let session = gambit.session.start(ready.data_dir, root)?
+        let typed = provide { gambit.hooks.Asker.Nobody, std.sys.Process.Test } { read_typed(ready, mut session, "/import", .AutoAccept, .None, .None)? }
+        match typed {
+            .Answered { text, ok } => assert ok && text.contains("Run /import in the terminal UI to confirm."),
+            _ => assert false,
+        }
+
+        let plan = plan_import(ready, "setup")?
+        assert plan.has_actions() && plan.servers.len() == 1 && plan.chats.is_empty()
+        let only_chats = plan_import(ready, "chats")?
+        assert only_chats.chats.len() == 1 && only_chats.servers.is_empty() && only_chats.memories.is_empty()
+        let applied = confirm_import(only_chats, false)
+        assert applied.failed.is_empty() && applied.taken.len() == 1
+
+        let summaries = gambit.session.list(ready.data_dir, root, false)
+        assert summaries.len() == 1 && summaries[0].title == "Fix it" && summaries[0].imported == "claude-code"
+        let (opened, records) = gambit.session.open(ready.data_dir, root, summaries[0].id.clone())?
+        assert opened.id == session_id
+        let messages = gambit.session.to_messages(records)
+        assert messages.len() == 4
+        assert messages[0].role == "user" && messages[0].content == .Some("Fix it")
+        assert messages[1].role == "assistant" && messages[1].content == .Some("Looking") && messages[1].tool_calls.len() == 1
+        assert messages[1].tool_calls[0].function.name == "read" && messages[1].tool_calls[0].id == "toolu_1"
+        assert messages[2].role == "tool" && messages[2].tool_call_id == .Some("toolu_1") && messages[2].content == .Some("a.txt")
+        assert messages[3].role == "assistant" && messages[3].content == .Some("Done.")
+
+        // A second import of chats changes nothing more.
+        let again = plan_import(ready, "chats")?
+        assert !again.has_actions() && again.chats.is_empty()
+        let nothing = confirm_import(again, true)
+        assert nothing.taken.is_empty() && nothing.failed.is_empty()
+    }
+}
