@@ -44,6 +44,7 @@ pub fn Keys.first_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 
 /// The provider's models, fresh from there.
 pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -53,10 +54,15 @@ pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 } fails { gambit.providers.ChatError } {
     let access = if provider == gambit.providers.Provider.OpenRouter && !keys.is_connected(provider) { access_with(provider, Credential {}) } else { keys.access(provider)? }
     let models = gambit.providers.list_models(provider, access)?
+    // OpenRouter's list is read once, however many models look for a twin in it.
+    let asks_twin = provider == gambit.providers.Provider.Bedrock || (provider != gambit.providers.Provider.OpenRouter && provider != gambit.providers.Provider.LMStudio && models.any({ model => model.context_length == 0 }))
+    let openrouter = if asks_twin { keys.known_models(.OpenRouter) } else { [] }
     if provider != gambit.providers.Provider.OpenRouter && provider != gambit.providers.Provider.LMStudio {
         for i in 0..models.len() {
             if models[i].context_length == 0 {
-                models[i].context_length = keys.usual_window(gambit.providers.model_name(models[i].id))
+                let model = gambit.providers.model_name(models[i].id)
+                let twin = twin_in(openrouter, model)
+                models[i].context_length = if twin is .Some(found) && found.context_length > 0 { found.context_length } else { gambit.providers.usual_window(model) }
             }
         }
     }
@@ -64,7 +70,7 @@ pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
     if provider == gambit.providers.Provider.Bedrock {
         for i in 0..models.len() {
             let model = gambit.providers.model_name(models[i].id)
-            if keys.routed_twin(model) is .Some(twin) {
+            if twin_in(openrouter, model) is .Some(twin) {
                 if models[i].prices.is_empty() {
                     models[i].prices = twin.prices.clone()
                 }
@@ -77,6 +83,7 @@ pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 
 /// The provider's models as they were not long ago. Empty when nothing is known.
 fn Keys.known_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -113,23 +120,16 @@ fn plain_name(id: str) -> str {
     std.text.join(parts.slice(0, if is_date { last } else if is_split_date { last - 2 } else { parts.len() }), "-")
 }
 
-/// Ollama calls a model without a tag the same as the one tagged `:latest`.
-fn ollama_tagged(name: str) -> str {
-    let at: Option<u64> = try { .Some(name.rfind("/")?) } catch { std.NotFound { .. } => .None }
-    let tail = if at is .Some(slash) { name[slash + 1..].clone() } else { name.clone() }
-    if tail.contains(":") { name.clone() } else { "${name}:latest" }
-}
-
 fn find_model(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<gambit.providers.ModelInfo> {
     if gambit.providers.find_listed(models, id) is .Some(found) {
         return .Some(found.clone())
     }
     let wanted = gambit.providers.model_name(id)
     if wanted.provider == gambit.providers.Provider.Ollama {
-        let tagged = ollama_tagged(wanted.name)
+        let tagged = gambit.providers.ollama_tagged(wanted.name)
         for model in models {
             let known = gambit.providers.model_name(model.id)
-            if known.provider == gambit.providers.Provider.Ollama && ollama_tagged(known.name) == tagged {
+            if known.provider == gambit.providers.Provider.Ollama && gambit.providers.ollama_tagged(known.name) == tagged {
                 return .Some(model.clone())
             }
         }
@@ -144,7 +144,13 @@ fn find_model(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<gambit
 }
 
 /// What OpenRouter's list tells about a model of anyone.
+fn twin_in(openrouter: Vec<gambit.providers.ModelInfo>, model: gambit.providers.ModelName) -> Option<gambit.providers.ModelInfo> {
+    let .Some(id) = model.routed_id() else { return .None }
+    find_model(openrouter, id)
+}
+
 fn Keys.routed_twin(keys: Keys, model: gambit.providers.ModelName) -> Option<gambit.providers.ModelInfo> needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -152,12 +158,12 @@ fn Keys.routed_twin(keys: Keys, model: gambit.providers.ModelName) -> Option<gam
     http.HostLookup,
     std.sys.Fs,
 } {
-    let .Some(id) = model.routed_id() else { return .None }
-    find_model(keys.known_models(.OpenRouter), id)
+    twin_in(keys.known_models(.OpenRouter), model)
 }
 
 /// Tokens a model takes in going by OpenRouter's list, or else by its name.
 fn Keys.usual_window(keys: Keys, model: gambit.providers.ModelName) -> u64 needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -173,6 +179,7 @@ fn Keys.usual_window(keys: Keys, model: gambit.providers.ModelName) -> u64 needs
 
 /// Tokens a model takes in, or 0 when that cannot be found out.
 pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -194,20 +201,31 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
             return size
         }
     }
+    // An Ollama server is asked only about the one model in use.
+    if model.provider == gambit.providers.Provider.Ollama {
+        match try keys.access(.Ollama) {
+            .Ok(access) => {
+                let size = gambit.providers.ollama_window(access, gambit.providers.ollama_tagged(model.name))
+                if size > 0 {
+                    return size
+                }
+            },
+            .Err(_) => (),
+        }
+        // The same fallback the Ollama request uses when nothing is known.
+        return gambit.providers.OLLAMA_FALLBACK_CONTEXT
+    }
     // At home a model may have been loaded with another window since.
     let own = if is_local { keys.fetch_models(model.provider) ?? [] } else { keys.known_models(model.provider) }
     if find_model(own, id) is .Some(found) && found.context_length > 0 {
         return found.context_length
-    }
-    // The same fallback the Ollama request uses when nothing is known.
-    if model.provider == gambit.providers.Provider.Ollama {
-        return gambit.providers.OLLAMA_FALLBACK_CONTEXT
     }
     keys.usual_window(model)
 }
 
 /// US dollars for a request. Providers other than OpenRouter do not say, so it is worked out.
 pub fn Keys.cost(keys: Keys, id: str, usage: gambit.providers.Usage) -> f64 needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,

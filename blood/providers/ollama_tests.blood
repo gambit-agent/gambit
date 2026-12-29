@@ -146,7 +146,7 @@ test "a window that the user chose for a model counts" {
 }
 
 test "Ollama's list has the window each model really gets, and warns about what it cannot do" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let tags = "{\"models\":[{\"name\":\"llama3.2:latest\"},{\"name\":\"tiny:1b\"},{\"name\":\"llama3.2:latest\"}]}"
@@ -171,7 +171,8 @@ test "Ollama's list has the window each model really gets, and warns about what 
         assert models[0].context_length == OLLAMA_USUAL_WINDOW && models[0].warning == "" && models[0].efforts == ["none", "medium"] && models[0].usual_effort == "medium"
         assert models[1].context_length == 2_048 && models[1].warning.contains("no tools") && models[1].warning.contains("too small")
         assert asked.len() == 4 && asked[0].starts_with("GET /api/tags ") && asked[1].starts_with("GET /api/ps ")
-        assert asked[2].starts_with("POST /api/show ") && asked[2].contains("\"model\":\"llama3.2:latest\"")
+        assert asked.slice(2, 4).all({ one => one.starts_with("POST /api/show ") })
+        assert asked.slice(2, 4).any({ one => one.contains("\"model\":\"llama3.2:latest\"") }) && asked.slice(2, 4).any({ one => one.contains("\"model\":\"tiny:1b\"") })
         assert ollama_provider()[0].base_url == "http://localhost:11434" && ollama_provider()[0].address_variable == "OLLAMA_HOST"
     }
 }
@@ -302,4 +303,60 @@ test "Ollama keeps call ids unique and names only the result's own call" {
     let draft = Draft { calls: [PartialCall { name: "read", arguments: "{}" }, PartialCall { name: "bash", arguments: "{}" }], finish_reason: .Some("tool_calls") }
     let turn = draft.turn("ollama:m", used)
     assert turn.message.tool_calls.map({ call => call.id.clone() }) == ["call_1", "call_2"]
+}
+
+priv fn reply_to(move fd: std.os.Fd, body: str) needs { std.sys.Net } {
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(response)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_concurrent_list(listener: std.os.Fd, tags: str, show: str) -> (u64, Vec<str>) needs { std.sys.Net, std.sys.Clock } {
+    let _ = answer(listener, "200 OK", "", tags)
+    let _ = answer(listener, "200 OK", "", "{\"models\":[]}")
+    let seen: Vec<str> = []
+    let first = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return (0, seen) }
+    let fds: Vec<std.os.Fd> = Vec.new_linear()
+    seen.push(read_request(first) ?? "")
+    fds.push_linear(move first)
+    // Let the other requests arrive while the first is unanswered.
+    std.sys.Clock.sleep(std.time.Duration { ns: 120_000_000 })
+    let waited: u64 = 0
+    while fds.len() < 4 && waited < 400_000_000 {
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => .None }
+        match next {
+            .Some(fd) => {
+                seen.push(read_request(fd) ?? "")
+                fds.push_linear(move fd)
+            },
+            .None => std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }),
+        }
+        waited += 5_000_000
+    }
+    let together = fds.len()
+    fds.drain_with { move fd => reply_to(fd, show.clone()) }
+    // The one-at-a-time way still finishes any that are left.
+    while seen.len() < 4 {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        seen.push(read_request(fd) ?? "")
+        reply_to(move fd, show)
+    }
+    (together, seen)
+}
+
+test "Ollama asks about several models at once for the list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let tags = "{\"models\":[{\"name\":\"m1\"},{\"name\":\"m2\"},{\"name\":\"m3\"},{\"name\":\"m4\"}]}"
+        let show = "{\"capabilities\":[\"completion\",\"tools\"],\"model_info\":{\"m.context_length\":65536}}"
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "" }
+        let (models, result) = scope {
+            let server = fork { serve_concurrent_list(listener, tags.clone(), show.clone()) }
+            let models = ollama_models(access) ?? []
+            (models, std.tasks.Task.join_ok(move server))
+        }
+        assert models.len() == 4 && models[0].context_length == OLLAMA_USUAL_WINDOW
+        assert result.0 >= 2 && result.1.len() == 4
+    }
 }

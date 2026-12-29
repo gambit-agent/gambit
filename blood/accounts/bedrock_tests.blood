@@ -118,7 +118,7 @@ test "a Bedrock API key typed in /connect goes in the bearer header, and disconn
 }
 
 test "Bedrock windows and prices come from the catalogue when OpenRouter knows the model" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-cost")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = dir.path().clone()
@@ -131,5 +131,69 @@ test "Bedrock windows and prices come from the catalogue when OpenRouter knows t
         assert mine.cost("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", usage) == 21.0
         // A model nobody lists stays at zero dollars, which /cost reports as unknown.
         assert mine.cost("bedrock:us.anthropic.claude-unknown-v1:0", usage) == 0.0
+    }
+}
+
+priv fn bedrock_read_http(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let asked = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(asked)
+        let end = try { text.find("\r\n\r\n")? } catch { std.NotFound { .. } => 0 }
+        let head = text[0..end].lower()
+        let at = try { head.find("content-length: ")? } catch { std.NotFound { .. } => head.len() }
+        let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+        let line_end = try { rest.find("\r\n")? } catch { std.NotFound { .. } => rest.len() }
+        let size = std.num.parse_u64(rest[0..line_end]) ?? 0
+        if end > 0 && asked.len() >= end + 4 + size {
+            return text
+        }
+        if (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+            return std.text.from_utf8_lossy(asked)
+        }
+    }
+    ""
+}
+
+priv fn answer_get(listener: std.os.Fd, body: str) -> Option<str> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return .None }
+    let asked = bedrock_read_http(fd)
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(response)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    .Some(asked)
+}
+
+test "Bedrock list reads OpenRouter's catalogue once for all its models" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-twins")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let price = gambit.providers.Price { input: 3.0, output: 15.0 }
+        let twins: Vec<gambit.providers.ModelInfo> = []
+        let entries = ""
+        for i in 0..60u64 {
+            twins.push(gambit.providers.ModelInfo { id: "anthropic/claude-t${i}", name: "t${i}", context_length: 200_000, prices: [price] })
+            entries.push("{\"modelId\":\"anthropic.claude-t${i}-v1:0\",\"modelName\":\"T ${i}\",\"responseStreamingSupported\":true,\"inputModalities\":[\"TEXT\"],\"outputModalities\":[\"TEXT\"]}${if i < 59 { "," } else { "" }}")
+        }
+        let mine = bedrock_keys(dir.path(), [
+            ("AWS_REGION", "us-east-1"), ("AWS_BEARER_TOKEN_BEDROCK", "key"),
+            ("AWS_ENDPOINT_URL_BEDROCK", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"),
+        ])
+        mine.save_list(.OpenRouter, SavedList { at: wall_ms(), models: twins.clone() })
+        let foundation = "{\"modelSummaries\":[${entries}]}"
+        let span = scope {
+            let server = fork {
+                let _ = answer_get(listener, foundation)
+                let _ = answer_get(listener, "{\"inferenceProfileSummaries\":[]}")
+            }
+            let span = std.perf.Span.begin()
+            let models = mine.fetch_models(.Bedrock) ?? []
+            let delta = span.end()
+            std.tasks.Task.join_ok(move server)
+            assert models.len() == 60 && models.all({ one => one.context_length == 200_000 && one.prices.len() == 1 })
+            delta
+        }
+        assert span.heap_bytes < 5_000_000
     }
 }

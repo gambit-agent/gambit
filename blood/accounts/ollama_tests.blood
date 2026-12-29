@@ -1,7 +1,36 @@
 namespace gambit.accounts
 
+priv fn read_http(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let asked = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(asked)
+        let end = try { text.find("\r\n\r\n")? } catch { std.NotFound { .. } => 0 }
+        let head = text[0..end].lower()
+        let at = try { head.find("content-length: ")? } catch { std.NotFound { .. } => head.len() }
+        let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+        let line_end = try { rest.find("\r\n")? } catch { std.NotFound { .. } => rest.len() }
+        let size = std.num.parse_u64(rest[0..line_end]) ?? 0
+        if end > 0 && asked.len() >= end + 4 + size {
+            return text
+        }
+        if (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+            return std.text.from_utf8_lossy(asked)
+        }
+    }
+    ""
+}
+
+priv fn answer_ollama(listener: std.os.Fd, status: str, body: str) -> Option<str> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return .None }
+    let asked = read_http(fd)
+    let response = "HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(response)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    .Some(asked)
+}
+
 test "Ollama's host and window are taken from the environment and its models" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let dir = std.r#test.TempDir.with_prefix("gambit-ollama")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let mine = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "box"), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "9000")] }
@@ -10,23 +39,64 @@ test "Ollama's host and window are taken from the environment and its models" {
         assert access_with(.Ollama, typed_credential(.Ollama, "http://localhost:11434/v1/")).base_url == "http://localhost:11434"
         assert access_with(.Ollama, typed_credential(.Ollama, "localhost:11435")).base_url == "http://localhost:11435"
         assert mine.window("ollama:llama3") == 9_000
-        // Without the variable, the window is the one the server gave the model.
-        let plain = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "localhost:11434")] }
-        plain.save_list(.Ollama, SavedList { at: 1, models: [gambit.providers.ModelInfo { id: "ollama:llama3", name: "llama3", context_length: 4_096 }] })
-        assert plain.window("ollama:llama3") == 4_096
+        // Without the variable, the window is the one the server gave the model, asked about that model alone.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let show = "{\"capabilities\":[\"completion\",\"tools\"],\"model_info\":{\"llama.context_length\":4096}}"
+        let plain = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "127.0.0.1:${std.sys.Net.local_port(listener)?}")] }
+        let (size, asked) = scope {
+            let server = fork {
+                let seen: Vec<str> = []
+                for body in [show.clone(), "{\"models\":[]}"] {
+                    if answer_ollama(listener, "200 OK", body) is .Some(one) {
+                        seen.push(one)
+                    }
+                }
+                seen
+            }
+            let size = plain.window("ollama:llama3")
+            (size, std.tasks.Task.join_ok(move server))
+        }
+        assert size == 4_096 && asked.len() == 2
+        assert asked[0].starts_with("POST /api/show ") && asked[0].contains("\"model\":\"llama3:latest\"")
+        assert asked[1].starts_with("GET /api/ps ") && !asked.any({ one => one.contains("/api/tags") })
         assert gambit.providers.model_name("ollama:llama3.2:latest") == gambit.providers.ModelName { provider: .Ollama, name: "llama3.2:latest" }
         assert gambit.providers.model_name("ollama:llama3.2:latest").id() == "ollama:llama3.2:latest"
     }
 }
 
 test "an Ollama model without a tag is the one with :latest" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let dir = std.r#test.TempDir.with_prefix("gambit-ollama-latest")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let mine = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "localhost:11434")] }
-        mine.save_list(.Ollama, SavedList { at: 1, models: [gambit.providers.ModelInfo { id: "ollama:m0:latest", name: "m0:latest", context_length: 32_768 }] })
-        assert mine.window("ollama:m0") == 32_768 && mine.window("ollama:m0:latest") == 32_768
-        // A model the list does not know gets the same fallback its request uses.
-        assert mine.window("ollama:unknown") == gambit.providers.OLLAMA_FALLBACK_CONTEXT
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let show = "{\"capabilities\":[\"completion\",\"tools\"],\"model_info\":{\"m0.context_length\":32768}}"
+        let mine = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "127.0.0.1:${std.sys.Net.local_port(listener)?}")] }
+        let (first, second, unknown, asked) = scope {
+            let server = fork {
+                let seen: Vec<str> = []
+                for (status, body) in [
+                    ("200 OK", show.clone()), ("200 OK", "{\"models\":[]}"),
+                    ("200 OK", show.clone()), ("200 OK", "{\"models\":[]}"),
+                    ("404 Not Found", "{\"error\":\"model 'unknown' not found\"}"),
+                ] {
+                    if answer_ollama(listener, status, body) is .Some(one) {
+                        seen.push(one)
+                    }
+                }
+                seen
+            }
+            let first = mine.window("ollama:m0")
+            let second = mine.window("ollama:m0:latest")
+            let unknown = mine.window("ollama:unknown")
+            (first, second, unknown, std.tasks.Task.join_ok(move server))
+        }
+        assert first == 32_768 && second == 32_768
+        // A model the server does not know gets the same fallback its request uses.
+        assert unknown == gambit.providers.OLLAMA_FALLBACK_CONTEXT
+        assert asked.len() == 5 && asked.slice(0, 4).all({ one => !one.contains("/api/tags") })
+        assert asked[0].contains("\"model\":\"m0:latest\"") && asked[2].contains("\"model\":\"m0:latest\"")
+        assert asked[4].contains("\"model\":\"unknown:latest\"")
     }
 }

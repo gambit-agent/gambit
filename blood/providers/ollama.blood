@@ -174,56 +174,116 @@ fn parse_show(text: str) -> OllamaShow {
     out
 }
 
+/// Ollama calls a model without a tag the same as the one tagged `:latest`.
+pub fn ollama_tagged(name: str) -> str {
+    let at: Option<u64> = try { .Some(name.rfind("/")?) } catch { std.NotFound { .. } => .None }
+    let tail = if at is .Some(slash) { name[slash + 1..].clone() } else { name.clone() }
+    if tail.contains(":") { name.clone() } else { "${name}:latest" }
+}
+
 fn loaded_context(list: OllamaRunningList, name: str) -> u64 {
+    let wanted = ollama_tagged(name)
     for running in list.models {
-        if (running.name == name || running.model == name) && running.context_length is .Some(size) && size > 0 {
+        if (ollama_tagged(running.name) == wanted || ollama_tagged(running.model) == wanted) && running.context_length is .Some(size) && size > 0 {
             return size
         }
     }
     0
 }
 
-/// Models of an Ollama server, with the window each really gets and what it cannot do.
+fn show_window(show: OllamaShow, loaded: u64) -> u64 {
+    let most = if show.window > 0 { show.window } else { std.num.max(loaded, OLLAMA_FALLBACK_CONTEXT) }
+    // A model that is loaded with more goes on with that, so it need not be loaded again.
+    std.num.min(most, if show.chosen > 0 { show.chosen } else { std.num.max(loaded, OLLAMA_USUAL_WINDOW) })
+}
+
+fn ollama_root(access: Access) -> str {
+    if access.base_url.ends_with("/") { access.base_url[0..access.base_url.len() - 1].clone() } else { access.base_url.clone() }
+}
+
+/// The window one model really gets, without asking the server about any other.
+pub fn ollama_window(access: Access, name: str) -> u64 needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let tagged = ollama_tagged(name)
+    let shown = try post_json(.Ollama, access, "api/show", "{\"model\":${std.json.encode(tagged)}}")
+    let .Some((status, text)) = shown.ok() else { return 0 }
+    if status < 200 || status >= 300 {
+        return 0
+    }
+    let root = ollama_root(access)
+    let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
+    let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
+    show_window(parse_show(text), loaded_context(running, tagged))
+}
+
+fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
+    let window = show_window(show, loaded)
+    let reasons: Vec<str> = []
+    if !show.capabilities.is_empty() && !show.capabilities.contains("tools") {
+        reasons.push("no tools")
+    }
+    if window < OLLAMA_MIN_WINDOW {
+        reasons.push("window too small (${window} tokens)")
+    }
+    let said = efforts_of(ModelName { provider: .Ollama, name: name.clone() })
+    let efforts = if show.efforts.known.is_empty() { said } else { show.efforts }
+    ModelInfo {
+        id: "ollama:${name}",
+        name: name.clone(),
+        context_length: window,
+        efforts: efforts.known.clone(),
+        usual_effort: efforts.usual.clone(),
+        warning: std.text.join(reasons, "; "),
+    }
+}
+
+/// Models of an Ollama server, with the window each really gets and what it cannot do. What a model
+/// can do is asked about several at once, because every answer is a trip to the server.
 fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
+    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
 } fails { ChatError } {
-    let root = if access.base_url.ends_with("/") { access.base_url[0..access.base_url.len() - 1].clone() } else { access.base_url.clone() }
+    let root = ollama_root(access)
     let tags = std.json.decode<OllamaTags>(fetch("${root}/api/tags", .Ollama, access)?) ?? OllamaTags {}
     let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
     let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
-    let out: Vec<ModelInfo> = []
+    let names: Vec<str> = []
     for tag in tags.models {
         let name = if !tag.name.is_empty() { tag.name.clone() } else { tag.model.clone() }
-        if name.is_empty() || out.any({ known => known.name == name }) {
-            continue
+        if !name.is_empty() && !names.contains(name) {
+            names.push(name)
         }
-        let (status, shown) = post_json(.Ollama, access, "api/show", "{\"model\":${std.json.encode(name)}}")?
-        let show = if status >= 200 && status < 300 { parse_show(shown) } else { OllamaShow {} }
-        let loaded = loaded_context(running, name)
-        let most = if show.window > 0 { show.window } else { std.num.max(loaded, OLLAMA_FALLBACK_CONTEXT) }
-        // A model that is loaded with more goes on with that, so it need not be loaded again.
-        let window = std.num.min(most, if show.chosen > 0 { show.chosen } else { std.num.max(loaded, OLLAMA_USUAL_WINDOW) })
-        let reasons: Vec<str> = []
-        if !show.capabilities.is_empty() && !show.capabilities.contains("tools") {
-            reasons.push("no tools")
+    }
+    let requests: Vec<http.ClientRequest> = []
+    for name in names {
+        let request = with_access(http.ClientRequest.post("${root}/api/show"), .Ollama, access)?
+        request.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 45_000, idle_ms: 45_000, total_ms: 45_000 }
+        request.body = .Json { data: "{\"model\":${std.json.encode(name)}}" }
+        requests.push(request)
+    }
+    let answers = http.Client.execute_all(requests, 8)
+    let out: Vec<ModelInfo> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let show = if answers[i] is .Ok(response) {
+            if response.status >= 200 && response.status < 300 {
+                parse_show(std.text.from_utf8_lossy(response.bytes()))
+            } else {
+                OllamaShow {}
+            }
+        } else {
+            OllamaShow {}
         }
-        if window < OLLAMA_MIN_WINDOW {
-            reasons.push("window too small (${window} tokens)")
-        }
-        let said = efforts_of(ModelName { provider: .Ollama, name: name.clone() })
-        let efforts = if show.efforts.known.is_empty() { said } else { show.efforts }
-        out.push(ModelInfo {
-            id: "ollama:${name}",
-            name: name.clone(),
-            context_length: window,
-            efforts: efforts.known.clone(),
-            usual_effort: efforts.usual.clone(),
-            warning: std.text.join(reasons, "; "),
-        })
+        out.push(ollama_model_info(name, show, loaded_context(running, name)))
     }
     out.sort_by { a, b => a.id.cmp(b.id) }
     out

@@ -1,5 +1,6 @@
 namespace gambit.agent
 
+
 layer Frontend.Quiet: Frontend {
     fn show(event: Event) {}
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
@@ -39,7 +40,7 @@ priv fn with_live_board(body: |Board| -> ()) -> bool {
 }
 
 test "the live model sends the request it was given, with the window already settled" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let ran = with_live_board({ board =>
             let keys = gambit.accounts.Keys {
                 data_dir: "",
@@ -54,33 +55,35 @@ test "the live model sends the request it was given, with the window already set
                 reasoning: "",
                 finish_reason: .Some("stop"),
             }
-            scope {
-                let dispatcher = fork {
-                    let number = board.queue.recv() ?? 0
-                    let window = board.state.with { mut state =>
-                        if wire_at(state, number) is .Some(at) && state.wires[at].request is .Some(asked) { asked.window } else { 999 }
-                    }
-                    seen.with { mut value => value = window }
-                    board.state.with { mut state =>
-                        if wire_at(state, number) is .Some(at) {
-                            state.wires[at].result = .Some(.Ok(turn.clone()))
-                            state.wires[at].has_ended = true
+            let answer = provide { Frontend.Quiet, Model.Live(keys, board) } {
+                scope {
+                    let dispatcher = fork {
+                        let number = board.queue.recv() ?? 0
+                        let window = board.state.with { mut state =>
+                            if wire_at(state, number) is .Some(at) && state.wires[at].request is .Some(asked) { asked.window } else { 999 }
                         }
+                        seen.with { mut value => value = window }
+                        board.state.with { mut state =>
+                            if wire_at(state, number) is .Some(at) {
+                                state.wires[at].result = .Some(.Ok(turn.clone()))
+                                state.wires[at].has_ended = true
+                            }
+                        }
+                        board.changed.ring_one(number)
+                        number
                     }
-                    board.changed.ring_one(number)
-                    number
+                    let answer = try Model.step(gambit.providers.ChatRequest { model: "ollama:m0", messages: [gambit.providers.user_message("hi")], window: 0 }, false)
+                    let number = std.tasks.Task.join_ok(move dispatcher)
+                    (number, answer)
                 }
-                let answer = provide { Frontend.Quiet, Model.Live(keys, board) } {
-                    try Model.step(gambit.providers.ChatRequest { model: "ollama:m0", messages: [gambit.providers.user_message("hi")], window: 0 }, false)
-                }
-                let number = std.tasks.Task.join_ok(move dispatcher)
-                let said = match answer {
-                    .Ok(turn) => (turn.message.content ?? "").clone(),
-                    .Err(_) => "",
-                }
-                assert number == 1 && said == "Hi"
-                assert std.sync.Mutex.into_inner(move seen) == 0
             }
+            let (number, answer) = answer
+            let said = match answer {
+                .Ok(turn) => (turn.message.content ?? "").clone(),
+                .Err(_) => "",
+            }
+            assert number == 1 && said == "Hi"
+            assert std.sync.Mutex.into_inner(move seen) == 0
         })
         assert ran
     }
