@@ -51,7 +51,7 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, the [command sandbox](sandbox.md) for confinement, or use a separate account.
-- **Commands outside the sandbox always ask.** A model's `bash` call with `unsandboxed: true` asks in every mode, including Auto, unless a rule names that command and allows it, such as `Bash(npm install:*)`; a broad `Bash` or `Bash(*)` is not enough. With `-p` it is refused.
+- **Commands outside the sandbox always ask.** A model's `bash` call with `unsandboxed: true` asks in every mode, including Auto, unless a rule names that command and allows it, such as `Bash(npm install:*)`; a broad `Bash`, `Bash(*)`, `Bash(*:*)`, `Bash(:*)` or `Bash(**)` is not enough. With `-p` it is refused.
 - Allow rules do not apply in Plan mode where it forbids something.
 
 Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file, or the project's hooks and plugins, always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
