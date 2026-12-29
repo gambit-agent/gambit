@@ -678,11 +678,9 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
   QOI, PPM, TGA, TIFF), and the providers take PNG, JPEG, WebP and GIF, not AVIF. An AVIF file is
   recognized by its `ftyp` brand and told to convert it; no decoder was written.
 - Blood's `tui` has no image leaf and `terminal` only asks for and resolves graphics capabilities.
-  `gambit.tui` adds Kitty and Sixel encoding and its own host loop. Kitty uses Unicode placeholders
-  in cells, so scrolling and overlays hide images with the cells; terminals that have Kitty graphics
-  but no placeholders (WezTerm) use placements, and Sixel is placed and clipped over cells.
-  Half blocks stay where support is not directly answered, inside tmux, screen and Zellij, and in
-  `blocks`.
+  `gambit.tui` adds Kitty and Sixel encoding and its own host loop. Kitty images are placed and
+  clipped over cells with Kitty placements; Sixel is placed and clipped over cells too. Half blocks
+  stay where support is not directly answered, inside tmux, screen and Zellij, and in `blocks`.
 - **Checked:** unit tests of the bytes for each protocol, clipping, cleanup, theme and size changes,
   and the data limit; the built program was run in a Windows ConPTY capture to check startup,
   attachment and mode choice. ConPTY removes APC and DCS sequences from its

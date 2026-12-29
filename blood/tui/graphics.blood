@@ -1,14 +1,11 @@
-/// Sharp images in the terminal: Kitty placeholders, Kitty placements, Sixel, and when half
-/// blocks stay.
+/// Sharp images in the terminal: Kitty placements, Sixel, and when half blocks stay.
 namespace gambit.tui
 
 /// How images are drawn.
 @derive(std.Eq, std.Show, Copy)
 pub enum ImageMode {
     Blocks,
-    /// Kitty's Unicode placeholders: the terminal places images at the cells of the frame.
-    Kitty,
-    /// Kitty without placeholders: images are placed at cell positions by the program.
+    /// Kitty images are placed at cell positions by the program.
     KittyDirect,
     Sixel,
 }
@@ -26,9 +23,6 @@ pub struct ImageStyle {
 pub const MAX_SHARP_BYTES: u64 = 256 * 1024
 /// Most pixels an image drawn sharply may have.
 pub const MAX_SHARP_PIXELS: u64 = 360_000
-/// Kitty placeholder diacritics address 297 rows and columns at most.
-pub const MAX_PLACEHOLDER_CELLS: u64 = 296
-const KITTY_QUERY_ID: u32 = 31338
 
 /// A cell row of an image, packed into one word: 24 bits of id, then 9 bits each of row, rows
 /// and columns. Zero means no image; ids are never zero.
@@ -40,16 +34,6 @@ pub fn row_image_id(mark: u64) -> u32 { (mark & 0x00ff_ffff).to_u32() }
 pub fn row_image_row(mark: u64) -> u32 { ((mark >> 24) & 0x1ff).to_u32() }
 pub fn row_image_rows(mark: u64) -> u32 { ((mark >> 33) & 0x1ff).to_u32() }
 pub fn row_image_cols(mark: u64) -> u32 { ((mark >> 42) & 0x1ff).to_u32() }
-
-/// An image the frame shows, for Kitty placeholders.
-@derive(std.Eq, std.Show, Copy)
-pub struct UsedImage {
-    pub id: u32,
-    pub cols: u32,
-    pub rows: u32,
-    /// 0 in the conversation, 1 in the peek.
-    pub layer: u8 = 0,
-}
 
 /// A visible row of an image placed by the program.
 @derive(std.Eq, std.Show, Copy)
@@ -74,7 +58,7 @@ pub struct PeekCanvas {
     pub rows: u32,
 }
 
-/// One image placement on the screen of a protocol without placeholders.
+/// One image placement on the screen.
 @derive(std.Eq, std.Show, Copy)
 pub struct PlacedImage {
     pub id: u32,
@@ -97,14 +81,6 @@ pub struct DrawnGraphics {
     pub redraw: bool,
 }
 
-/// How a reply to the placeholder feature query was understood.
-@derive(std.Eq, std.Show, Copy)
-pub enum FeatureReply {
-    None,
-    Unsupported,
-    Supported,
-}
-
 /// Applies `auto`, `kitty`, `sixel` or `blocks` from `config.json` or the environment.
 pub fn apply_choice(move caps: terminal.Caps, value: Option<str>) -> terminal.Caps {
     let .Some(raw) = value else { return caps }
@@ -122,17 +98,13 @@ pub fn apply_choice(move caps: terminal.Caps, value: Option<str>) -> terminal.Ca
 }
 
 /// The way images are drawn. Auto needs the terminal's own answer; a forced way trusts the user.
-priv fn choose_mode(caps: terminal.Caps, placeholders: bool, feature_answered: bool) -> ImageMode {
+priv fn choose_mode(caps: terminal.Caps) -> ImageMode {
     if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Zellij {
         return .Blocks
     }
     match caps.image_protocol {
         .Blocks => .Blocks,
-        .Kitty => if terminal.Caps.resolve_image_protocol(caps) is .Kitty {
-            if placeholders { .Kitty } else { .KittyDirect }
-        } else {
-            .Blocks
-        },
+        .Kitty => if terminal.Caps.resolve_image_protocol(caps) is .Kitty { .KittyDirect } else { .Blocks },
         .Sixel => if terminal.Caps.resolve_image_protocol(caps) is .Sixel { .Sixel } else { .Blocks },
         .Auto => {
             if caps.mux is .Tmux {
@@ -140,31 +112,13 @@ priv fn choose_mode(caps: terminal.Caps, placeholders: bool, feature_answered: b
             }
             let kitty_ok = caps.kitty_graphics && caps.kitty_graphics_queried && !(caps.from_xtversion && caps.kind is .XTermJs)
             if kitty_ok {
-                if placeholders {
-                    .Kitty
-                } else if feature_answered {
-                    .KittyDirect
-                } else {
-                    .Blocks
-                }
+                .KittyDirect
             } else if caps.sixel && caps.sixel_queried {
                 .Sixel
             } else {
                 .Blocks
             }
         },
-    }
-}
-
-/// Whether automatically chosen Kitty graphics may send the placeholder feature query now.
-pub fn ready_for_query(caps: terminal.Caps) -> bool {
-    if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Zellij | .Tmux {
-        return false
-    }
-    match caps.image_protocol {
-        .Auto => caps.kitty_graphics && caps.kitty_graphics_queried,
-        .Kitty => terminal.Caps.resolve_image_protocol(caps) is .Kitty,
-        _ => false,
     }
 }
 
@@ -183,144 +137,20 @@ pub fn Graphics.ask_graphics(mut g: Graphics, caps: terminal.Caps) {
     probe_graphics_into(mut g.pending)
 }
 
-/// The query for Kitty's Unicode placeholders.
-pub fn feature_query_into(mut out: std.bytes.Bytes) {
-    out.push_str("\u{1b}_Ga=q,i=")
-    out.push_u64(KITTY_QUERY_ID.to_u64())
-    out.push_str(",e=T,U=1\u{1b}\\")
-}
-
-/// Reads a reply to the placeholder feature query.
-pub fn parse_feature_reply(frame: [u8]) -> FeatureReply {
-    let n = frame.len
-    if n < 8 || frame[0] != 27 || frame[1] != '_' || frame[2] != 'G' {
-        return .None
-    }
-    if frame[n - 2] != 27 || frame[n - 1] != 92 {
-        return .None
-    }
-    let body = frame[3..n - 2]
-    let semi = std.bytes.find_byte(body, 0, body.len(), ';')
-    if semi >= body.len() {
-        return .None
-    }
-    let control = body[0..semi]
-    let status = body[semi + 1..body.len()]
-    let ok = std.bytes.eq(status, b"OK")
-    let knows_id = false
-    let has_e = false
-    let has_u = false
-    let at = 0u64
-    while at <= control.len() {
-        let end = std.bytes.find_byte(control, at, control.len(), ',')
-        let part = control[at..end]
-        if std.bytes.eq(part, b"U=1") {
-            has_u = true
-        }
-        if part.len >= 2 && part[0] == 'e' && part[1] == '=' {
-            has_e = true
-        }
-        if part.len > 2 && part[0] == 'i' && part[1] == '=' && std.bytes.eq(part[2..part.len()], b"31338") {
-            knows_id = true
-        }
-        if end >= control.len() {
-            break
-        }
-        at = end + 1
-    }
-    if !knows_id && !has_e {
-        return .None
-    }
-    if ok && has_e && has_u {
-        .Supported
-    } else {
-        .Unsupported
-    }
-}
-
 /// Cells of an image of `w` by `h` pixels that fit `cols` by `rows`, keeping its shape and never
 /// making it larger. Uses the real size of a cell when it is known.
 pub fn fit_cells(img_w: u32, img_h: u32, cols: u64, rows: u64, cell_w: u32, cell_h: u32) -> (u32, u32) {
     if img_w == 0 || img_h == 0 || cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 {
         return (0, 0)
     }
-    let lim_cols = std.num.min(cols, MAX_PLACEHOLDER_CELLS)
-    let lim_rows = std.num.min(rows, MAX_PLACEHOLDER_CELLS)
     let cw = cell_w.to_u64()
     let ch = cell_h.to_u64()
-    let share = std.f64.min(1.0, std.f64.min((lim_cols * cw).to_f64() / img_w.to_f64(), (lim_rows * ch).to_f64() / img_h.to_f64()))
+    let share = std.f64.min(1.0, std.f64.min((cols * cw).to_f64() / img_w.to_f64(), (rows * ch).to_f64() / img_h.to_f64()))
     let w_px = std.num.max(1u64, (img_w.to_f64() * share).round().to_u64())
     let h_px = std.num.max(1u64, (img_h.to_f64() * share).round().to_u64())
     let c = std.num.max(1u64, (w_px + cw - 1) / cw)
     let r = std.num.max(1u64, (h_px + ch - 1) / ch)
-    (std.num.min(c, lim_cols).to_u32(), std.num.min(r, lim_rows).to_u32())
-}
-
-/// The 297 Kitty placeholder diacritics, from Kitty's `rowcolumn-diacritics.txt` (same table as
-/// `ui.tokens.kitty_diacritic_index`).
-const DIACRITICS: [u32; 297] = [
-    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
-    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
-    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
-    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
-    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
-    0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
-    0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611,
-    0x0612, 0x0613, 0x0614, 0x0615, 0x0616, 0x0617, 0x0657, 0x0658,
-    0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6, 0x06D7, 0x06D8,
-    0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2,
-    0x06E4, 0x06E7, 0x06E8, 0x06EB, 0x06EC, 0x0730, 0x0732, 0x0733,
-    0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743,
-    0x0745, 0x0747, 0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE,
-    0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817, 0x0818, 0x0819,
-    0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822,
-    0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C,
-    0x082D, 0x0951, 0x0953, 0x0954, 0x0F82, 0x0F83, 0x0F86, 0x0F87,
-    0x135D, 0x135E, 0x135F, 0x17DD, 0x193A, 0x1A17, 0x1A75, 0x1A76,
-    0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C, 0x1B6B, 0x1B6D,
-    0x1B6E, 0x1B6F, 0x1B70, 0x1B71, 0x1B72, 0x1B73, 0x1CD0, 0x1CD1,
-    0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4,
-    0x1DC5, 0x1DC6, 0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1,
-    0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5, 0x1DD6, 0x1DD7, 0x1DD8, 0x1DD9,
-    0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF, 0x1DE0, 0x1DE1,
-    0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5, 0x1DE6, 0x1DFE, 0x20D0, 0x20D1,
-    0x20D4, 0x20D5, 0x20D6, 0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7,
-    0x20E9, 0x20F0, 0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2,
-    0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6, 0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA,
-    0x2DEB, 0x2DEC, 0x2DED, 0x2DEE, 0x2DEF, 0x2DF0, 0x2DF1, 0x2DF2,
-    0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8, 0x2DF9, 0x2DFA,
-    0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D,
-    0xA6F0, 0xA6F1, 0xA8E0, 0xA8E1, 0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5,
-    0xA8E6, 0xA8E7, 0xA8E8, 0xA8E9, 0xA8EA, 0xA8EB, 0xA8EC, 0xA8ED,
-    0xA8EE, 0xA8EF, 0xA8F0, 0xA8F1, 0xAAB0, 0xAAB2, 0xAAB3, 0xAAB7,
-    0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xFE20, 0xFE21, 0xFE22, 0xFE23,
-    0xFE24, 0xFE25, 0xFE26, 0x10A0F, 0x10A38, 0x1D185, 0x1D186, 0x1D187,
-    0x1D188, 0x1D189, 0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243,
-    0x1D244,
-]
-
-fn diacritic(index: u64) -> u32 {
-    DIACRITICS[index % ui.tokens.KITTY_DIACRITIC_COUNT]
-}
-
-/// One Kitty placeholder cell for row and column of image `id`.
-pub fn placeholder_cluster(id: u32, row: u32, col: u32) -> str {
-    let out: str = ""
-    std.text.push_scalar(mut out, ui.tokens.KITTY_PLACEHOLDER)
-    std.text.push_scalar(mut out, diacritic(row.to_u64()))
-    std.text.push_scalar(mut out, diacritic(col.to_u64()))
-    out
-}
-
-/// A row of `cols` Kitty placeholders for `row` of image `id`.
-pub fn placeholder_row(id: u32, row: u32, cols: u32) -> str {
-    let out: str = ""
-    for col in 0..cols {
-        std.text.push_scalar(mut out, ui.tokens.KITTY_PLACEHOLDER)
-        std.text.push_scalar(mut out, diacritic(row.to_u64()))
-        std.text.push_scalar(mut out, diacritic(col.to_u64()))
-    }
-    out
+    (std.num.min(c, cols).to_u32(), std.num.min(r, rows).to_u32())
 }
 
 /// Sends PNG data as Kitty image `id`, in chunks, without a reply.
@@ -352,17 +182,6 @@ pub fn kitty_upload_into(mut out: std.bytes.Bytes, id: u32, png: [u8]) {
         at += take
         first = false
     }
-}
-
-/// Creates or replaces the virtual placement of image `id` for Unicode placeholders.
-pub fn kitty_virtual_into(mut out: std.bytes.Bytes, id: u32, cols: u32, rows: u32) {
-    out.push_str("\u{1b}_Ga=p,U=1,i=")
-    out.push_u64(id.to_u64())
-    out.push_str(",p=1,c=")
-    out.push_u64(cols.to_u64())
-    out.push_str(",r=")
-    out.push_u64(rows.to_u64())
-    out.push_str(",q=2\u{1b}\\")
 }
 
 /// Deletes one Kitty image with its placements and stored data.
@@ -833,8 +652,6 @@ struct Asset {
     kitty_req_area: u64 = 0,
     kitty_w: u32 = 0,
     kitty_h: u32 = 0,
-    virt_cols: u32 = 0,
-    virt_rows: u32 = 0,
     sixel_cols: u32 = 0,
     sixel_rows: u32 = 0,
     sixel_w: u32 = 0,
@@ -849,10 +666,6 @@ pub struct Graphics {
     pub mode: ImageMode = .Blocks,
     pub mux: terminal.Mux = .None,
     style: ImageStyle = ImageStyle {},
-    pub placeholders: bool = false,
-    pub feature_answered: bool = false,
-    pub feature_sent: bool = false,
-    pub feature_deadline_ns: u64 = 0,
     assets: Vec<Asset>,
     placed: Vec<PlacedImage>,
     stored: Vec<u32>,
@@ -861,7 +674,7 @@ pub struct Graphics {
 }
 
 pub fn Graphics.new(mode: ImageMode) -> Graphics {
-    Graphics { mode, mux: .None, style: ImageStyle {}, placeholders: false, feature_answered: false, feature_sent: false, feature_deadline_ns: 0, assets: [], placed: [], stored: [], pending: std.bytes.Bytes.with_capacity(64u64), pending_redraw: false }
+    Graphics { mode, mux: .None, style: ImageStyle {}, assets: [], placed: [], stored: [], pending: std.bytes.Bytes.with_capacity(64u64), pending_redraw: false }
 }
 
 /// Notes the style of image rows. True when it changed.
@@ -871,43 +684,6 @@ pub fn Graphics.sync_style(mut g: Graphics, style: ImageStyle) -> bool {
     }
     g.style = style
     true
-}
-
-/// Remembers a reply to the placeholder feature query. True when anything changed.
-pub fn Graphics.note_reply(mut g: Graphics, frame: [u8]) -> bool {
-    match parse_feature_reply(frame) {
-        .None => false,
-        .Supported => {
-            if g.placeholders && g.feature_answered { return false }
-            g.placeholders = true
-            g.feature_answered = true
-            true
-        },
-        .Unsupported => {
-            if g.feature_answered { return false }
-            g.feature_answered = true
-            true
-        },
-    }
-}
-
-/// Sends the placeholder feature query once, when the terminal has answered for Kitty graphics.
-pub fn Graphics.ask_placeholders(mut g: Graphics, caps: terminal.Caps, now_ns: u64) -> bool {
-    if g.feature_sent || g.placeholders || g.feature_answered || !ready_for_query(caps) {
-        return false
-    }
-    feature_query_into(mut g.pending)
-    g.feature_sent = true
-    g.feature_deadline_ns = now_ns.saturating_add(150_000_000)
-    true
-}
-
-pub fn Graphics.deadline_due(mut g: Graphics, now_ns: u64) -> bool {
-    if g.feature_sent && !g.feature_answered && g.feature_deadline_ns != 0 && now_ns >= g.feature_deadline_ns {
-        g.feature_answered = true
-        return true
-    }
-    false
 }
 
 /// Changes how images are drawn, removing what the old way left on the screen.
@@ -932,7 +708,7 @@ pub fn Graphics.set_mode(mut g: Graphics, next: ImageMode) {
         g.placed.clear()
         g.pending_redraw = true
     }
-    if !(next is .Kitty) && !(next is .KittyDirect) && !g.stored.is_empty() {
+    if !(next is .KittyDirect) && !g.stored.is_empty() {
         for si in 0..g.stored.len() {
             kitty_delete_into(mut g.pending, g.stored[si])
         }
@@ -941,8 +717,6 @@ pub fn Graphics.set_mode(mut g: Graphics, next: ImageMode) {
             g.assets[ai].kitty_w = 0
             g.assets[ai].kitty_h = 0
             g.assets[ai].kitty_req_area = 0
-            g.assets[ai].virt_cols = 0
-            g.assets[ai].virt_rows = 0
         }
     }
     g.mode = next
@@ -1094,8 +868,6 @@ fn ensure_kitty(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, 
     g.assets[index].kitty_w = rw
     g.assets[index].kitty_h = rh
     g.assets[index].kitty_req_area = area
-    g.assets[index].virt_cols = 0
-    g.assets[index].virt_rows = 0
     if !g.stored.contains(id) {
         g.stored.push(id)
     }
@@ -1250,31 +1022,6 @@ pub fn Graphics.plan(mut g: Graphics, s: AppState, d: tui.engine.Decl, l: tui.en
     let cell_h = s.cell_h
     let bg = hex_of(s.look, .Background)
     match g.mode {
-        .Kitty => {
-            let seen: Vec<u32> = []
-            for ui in 0..s.used_images.len() {
-                let used = s.used_images[ui]
-                if overlays > 0 && used.layer == 0 {
-                    continue
-                }
-                if overlays == 0 && used.layer != 0 {
-                    continue
-                }
-                if seen.contains(used.id) {
-                    continue
-                }
-                seen.push(used.id)
-                let .Some(index) = asset_index(mut g, s, used.id) else { continue }
-                if !ensure_kitty(mut g, index, used.cols, used.rows, cell_w, cell_h, mut before) {
-                    continue
-                }
-                if g.assets[index].virt_cols != used.cols || g.assets[index].virt_rows != used.rows {
-                    kitty_virtual_into(mut before, used.id, used.cols, used.rows)
-                    g.assets[index].virt_cols = used.cols
-                    g.assets[index].virt_rows = used.rows
-                }
-            }
-        },
         .KittyDirect | .Sixel => {
             let desired = placements_of(s, d, l)
             if !same_placed(g.placed.view_of(), desired) {

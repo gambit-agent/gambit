@@ -75,22 +75,6 @@ fn apply_caps_replies(mut caps: terminal.Caps, events: [terminal.Event], input: 
     }
 }
 
-fn note_feature_replies(mut g: Graphics, events: [terminal.Event], input: [u8]) -> bool {
-    let changed = false
-    for i in 0..events.len() {
-        if events[i] is .Unknown { span } {
-            let off = span.off.to_u64()
-            let len = span.len.to_u64()
-            if off + len <= input.len {
-                if g.note_reply(input[off..off + len]) {
-                    changed = true
-                }
-            }
-        }
-    }
-    changed
-}
-
 fn update_cell_size(mut state: AppState, cols: u32, rows: u32, width: u32, height: u32) -> bool {
     if cols == 0 || rows == 0 || width == 0 || height == 0 || width < cols || height < rows {
         return false
@@ -109,20 +93,12 @@ fn refresh_images<Msg: std.Portable + std.Clone + std.Storable>(
     mut state: AppState,
     mut rt: tui.Runtime<Msg>,
     mut graphics: Graphics,
-    now: u64,
 ) -> bool {
     let changed = false
     if graphics.mux != rt.caps.mux {
         graphics.mux = rt.caps.mux
     }
-    if graphics.mode is .Kitty && !(rt.caps.color is .Truecolor) {
-        let _ = rt.route_event(terminal.Event.Truecolor)
-        if !(rt.caps.color is .Truecolor) {
-            graphics.placeholders = false
-            graphics.feature_answered = true
-        }
-    }
-    let mode = choose_mode(rt.caps, graphics.placeholders, graphics.feature_answered)
+    let mode = choose_mode(rt.caps)
     if mode != graphics.mode {
         graphics.set_mode(mode)
         state.image_mode = mode
@@ -134,18 +110,6 @@ fn refresh_images<Msg: std.Portable + std.Clone + std.Storable>(
         state.laid = []
         graphics.invalidate()
         changed = true
-    }
-    if graphics.ask_placeholders(rt.caps, now) {
-        changed = true
-    }
-    if graphics.deadline_due(now) {
-        let next = choose_mode(rt.caps, graphics.placeholders, graphics.feature_answered)
-        if next != graphics.mode {
-            graphics.set_mode(next)
-            state.image_mode = next
-            state.laid = []
-            changed = true
-        }
     }
     changed
 }
@@ -193,7 +157,7 @@ pub fn run_screen<Msg: std.Portable + std.Clone + std.Storable>(
     let graphics = Graphics.new(state.image_mode)
     graphics.mux = rt.caps.mux
     graphics.ask_graphics(rt.caps)
-    let _ = refresh_images(mut state, mut rt, mut graphics, h.now())
+    let _ = refresh_images(mut state, mut rt, mut graphics)
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64u64)
     let empty: [u8] = []
@@ -289,9 +253,6 @@ pub fn run_screen<Msg: std.Portable + std.Clone + std.Storable>(
             let caps = rt.caps.clone()
             apply_caps_replies(mut caps, events.view_of(), rt.rx.view_of(), ev_now)
             rt.caps = caps
-            if note_feature_replies(mut graphics, events.view_of(), rt.rx.view_of()) {
-                rt.mark_dirty()
-            }
             for i in 0..events.len() {
                 let ev = events[i]
                 if rt.layout_dirty {
@@ -327,7 +288,7 @@ pub fn run_screen<Msg: std.Portable + std.Clone + std.Storable>(
             rt.compact_rx()
         }
         let now_after = h.now()
-        if refresh_images(mut state, mut rt, mut graphics, now_after) {
+        if refresh_images(mut state, mut rt, mut graphics) {
             rt.mark_dirty()
         }
         if config.tick_ms > 0 && now_after >= next_tick {
