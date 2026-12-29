@@ -118,6 +118,8 @@ def run(prompt, timeout=90):
 
 
 def opened_pages():
+    if not os.path.exists(opened):
+        return []
     with open(opened) as f:
         return [line for line in f.read().splitlines() if line]
 
