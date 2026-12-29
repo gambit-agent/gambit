@@ -49,6 +49,23 @@ pub fn menu_items(text: str, own: Vec<SlashCommand>) -> Vec<SlashCommand> {
     out
 }
 
+/// Which command of the menu is chosen: what is typed in full while the user has not moved the
+/// selection, and the moved row after that.
+pub fn menu_selected(s: AppState, items: Vec<SlashCommand>) -> u64 {
+    if items.is_empty() {
+        return 0
+    }
+    if !s.menu_moved {
+        let text = s.input.text().clone()
+        for i in 0..items.len() {
+            if items[i].name == text {
+                return i
+            }
+        }
+    }
+    s.menu_index % items.len()
+}
+
 /// The row after moving by one in a list that wraps around.
 fn moved(index: u64, count: u64, down: bool) -> u64 {
     let at = index % count
@@ -316,10 +333,12 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
     let text = s.input.text().clone()
     let items: Vec<SlashCommand> = if menu_open(text) { menu_items(text, s.commands) } else { [] }
     if !items.is_empty() {
-        // What is typed in full runs as it is, even when a longer command starts the same way.
-        let picked = if items.any({ command => command.name == text }) { text.clone() } else { items[s.menu_index % items.len()].name.clone() }
+        // What is typed in full is chosen until the arrows move the selection elsewhere.
+        let selected = menu_selected(s, items)
+        let picked = items[selected].name.clone()
         if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
-            s.menu_index = moved(s.menu_index, items.len(), ev.code == terminal.KEY_DOWN)
+            s.menu_moved = true
+            s.menu_index = moved(selected, items.len(), ev.code == terminal.KEY_DOWN)
             return .Redraw
         }
         if ev.code == terminal.KEY_TAB {
@@ -347,6 +366,7 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
     match s.input.handle_key(ev) {
         .Changed => {
             s.menu_index = 0
+            s.menu_moved = false
             s.history_pos = .None
         }
         .Submit => return submit(mut s),
@@ -374,6 +394,7 @@ pub fn submit(mut s: AppState) -> tui.Action {
         clear_draft(mut s)
         remember_input(mut s, text)
         s.menu_index = 0
+        s.menu_moved = false
         return run_command(mut s, text)
     }
     if s.busy && (text.starts_with("!") || text.starts_with("#")) {
