@@ -15,6 +15,12 @@ const SCROLLBACK_LINES: u64 = 2_000
 const TTY_ROWS: u16 = 24
 const TTY_COLS: u16 = 80
 
+/// How often the board's copy of the output is rebuilt while a command runs.
+const SHOW_NS: u64 = 75_000_000
+
+/// How long `writeStdin` waits for more output after some came.
+const STDIN_QUIET_NS: u64 = 120_000_000
+
 /// A request from `writeStdin` to a running terminal command.
 @derive(std.Eq, std.Show)
 pub struct StdinRequest {
@@ -56,43 +62,79 @@ struct Plain {
     sent_lines: u64 = 0,
     /// The last partial line handed to the model.
     sent_partial: str = "",
-    /// How many complete lines the terminal had last time, to notice dropped scrollback.
-    last_complete: u64 = 0,
+    /// The bottom row's id and row count at the start, to count rows dropped from scrollback.
+    first_bottom: u64 = 0,
+    first_total: u64 = 0,
+    last_dropped: u64 = 0,
     /// The current line was redrawn or the cursor moved back.
     volatile: bool = false,
+    /// The current line has something on it, so a carriage return redraws it.
+    line_has_text: bool = false,
     /// The last byte was a carriage return, to fold `\r\n` split across reads.
     after_cr: bool = false,
 }
 
 fn Plain.new() -> Plain {
     let config = vt.Config { size: vt.GridSize { rows: TTY_ROWS.to_u64(), cols: TTY_COLS.to_u64() }, scrollback: .Lines(SCROLLBACK_LINES), color_scheme: .Dark }
-    Plain { term: vt.Terminal.with_config(config) }
+    let term = vt.Terminal.with_config(config)
+    let rows = term.rows()
+    let first_bottom = if rows > 0 { term.row_id(rows - 1).raw() } else { 0 }
+    let first_total = term.total_rows()
+    Plain { term, first_bottom, first_total }
 }
 
 fn Plain.feed(mut p: Plain, bytes: [u8]) {
+    p.term.clear_dirty()
     for i in 0..bytes.len() {
         let b = bytes[i]
         if p.after_cr {
             p.after_cr = false
             if b == '\n' {
                 p.volatile = false
+                p.line_has_text = false
                 continue
             }
         }
         if b == '\r' {
             if i + 1 < bytes.len() && bytes[i + 1] == '\n' {
                 p.volatile = false
+                p.line_has_text = false
             } else if i + 1 == bytes.len() {
                 p.after_cr = true
-                p.volatile = true
+                p.volatile = p.line_has_text
             } else {
-                p.volatile = true
+                p.volatile = p.line_has_text
             }
         } else if b == '\n' {
             p.volatile = false
+            p.line_has_text = false
+        } else if b >= 32 && b != 127 {
+            p.line_has_text = true
         }
     }
     p.term.feed(bytes)
+}
+
+/// Whether the last feed changed any cell of the screen, so plain text may have come.
+fn Plain.changed(p: Plain) -> bool { p.term.has_dirty() }
+
+/// Rows that fell out of scrollback so far. The bottom row id only grows; the terminal keeps a
+/// bounded number of rows.
+fn Plain.dropped(p: Plain) -> u64 {
+    let rows = p.term.rows()
+    if rows == 0 || p.term.is_alt_screen() || p.first_bottom == 0 {
+        return p.last_dropped
+    }
+    let bottom = p.term.row_id(rows - 1).raw()
+    if bottom < p.first_bottom || bottom % 2 == 0 {
+        return p.last_dropped
+    }
+    let added = (bottom - p.first_bottom) / 2
+    let ever = p.first_total + added
+    let sb = p.term.scrollback_len()
+    let shown_sb = if sb > SCROLLBACK_LINES { SCROLLBACK_LINES } else { sb }
+    let window = shown_sb + rows
+    if ever > window { ever - window } else { 0 }
 }
 
 /// Complete lines, the current line, and whether the current line is still being written.
@@ -130,12 +172,17 @@ fn Plain.full(p: Plain) -> str {
 
 /// What came since the last call, as plain text.
 fn Plain.take_new(mut p: Plain) -> str {
+    let dropped_now = p.dropped()
+    let since = if dropped_now >= p.last_dropped { dropped_now - p.last_dropped } else { 0 }
+    p.last_dropped = dropped_now
     let (complete, current, is_current) = p.parts()
-    if complete.len() < p.last_complete {
-        let dropped = p.last_complete - complete.len()
-        p.sent_lines = if p.sent_lines > dropped { p.sent_lines - dropped } else { 0 }
+    if since > 0 {
+        p.sent_lines = if p.sent_lines > since { p.sent_lines - since } else { 0 }
     }
-    p.last_complete = complete.len()
+    if p.sent_lines > complete.len() {
+        p.sent_lines = 0
+    }
+    let had_complete = complete.len() > p.sent_lines
     let out: Vec<str> = []
     let i = p.sent_lines
     while i < complete.len() {
@@ -149,7 +196,7 @@ fn Plain.take_new(mut p: Plain) -> str {
     let old_partial = p.sent_partial.clone()
     p.sent_partial = ""
     if is_current && !p.volatile && !current.is_empty() {
-        if old_partial.is_empty() {
+        if had_complete || old_partial.is_empty() {
             out.push(current.clone())
         } else if current.starts_with(old_partial) {
             out.push(current[old_partial.len()..].clone())
@@ -224,6 +271,31 @@ fn ended(mut p: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.C
     }
 }
 
+/// Kills the process group of a terminal command on POSIX. Never signals the leader's pid, which
+/// may be used again after it was waited for; the group is only signalled while it still exists.
+fn kill_group(pgid: u32) needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows | .Wasm || pgid == 0 {
+        return
+    }
+    let group = 0 - pgid.to_i32()
+    if std.sys.ProcSys.kill(group, 0) == 0 {
+        let _ = std.sys.ProcSys.kill(group, std.sys.SIGKILL)
+    }
+}
+
+/// Shows the board the output at most every [[SHOW_NS]], and always when `force` is true.
+priv fn maybe_show(plain: Plain, show: |str| -> (), mut last_show: u64, mut dirty: bool, force: bool) {
+    if !dirty {
+        return
+    }
+    let now = std.perf.now_ns()
+    if force || last_show == 0 || now - last_show >= SHOW_NS {
+        show(plain.full())
+        last_show = now
+        dirty = false
+    }
+}
+
 /// Reads once, waiting a moment. False when nothing came or the stream ended.
 fn read_once(mut p: pty.Pty, mut chunk: std.bytes.Bytes, mut eof: bool) -> bool needs { pty.PtySys, std.os.Libc } {
     match try pty.Pty.read_within(mut p, mut chunk, std.time.nanos(POLL_NS)) {
@@ -242,7 +314,7 @@ fn read_once(mut p: pty.Pty, mut chunk: std.bytes.Bytes, mut eof: bool) -> bool 
     }
 }
 
-fn handle_request(
+priv fn handle_request(
     mut p: pty.Pty,
     mut plain: Plain,
     req: StdinRequest,
@@ -250,6 +322,8 @@ fn handle_request(
     show: |str| -> (),
     mut eof: bool,
     mut exit: Option<pty.ExitStatus>,
+    mut last_show: u64,
+    mut dirty: bool,
 ) -> StdinReply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
     let error = ""
     if !req.text.is_empty() {
@@ -260,6 +334,8 @@ fn handle_request(
         }
     }
     let deadline = std.perf.now_ns() + req.wait_ms * 1_000_000
+    let saw_output = false
+    let quiet_until: u64 = 0
     loop {
         if stopped() {
             break
@@ -268,12 +344,26 @@ fn handle_request(
         if now >= deadline {
             break
         }
-        let slice = std.num.min(deadline - now, POLL_NS)
+        if saw_output && now >= quiet_until {
+            break
+        }
+        let until = deadline
+        if saw_output && quiet_until < until {
+            until = quiet_until
+        }
+        let slice = std.num.min(until - now, POLL_NS)
         let chunk = std.bytes.Bytes.new()
+        let got = false
         match try pty.Pty.read_within(mut p, mut chunk, std.time.nanos(slice)) {
             .Ok(count) => if count > 0 {
                 plain.feed(chunk.view_of())
-                show(plain.full())
+                let visible = plain.changed()
+                dirty = dirty || visible
+                got = true
+                if visible {
+                    saw_output = true
+                    quiet_until = std.perf.now_ns() + STDIN_QUIET_NS
+                }
             } else {
                 eof = true
             },
@@ -281,13 +371,22 @@ fn handle_request(
                 eof = true
             },
         }
+        if exit.is_none() {
+            exit = pty.Pty.try_wait(mut p)
+        }
         if eof {
             exit = ended(mut p)
             break
         }
+        if exit.is_some() && !got {
+            break
+        }
+        maybe_show(plain, show, mut last_show, mut dirty, false)
     }
+    maybe_show(plain, show, mut last_show, mut dirty, true)
     let output = plain.take_new()
-    let code: Option<i64> = if eof {
+    let ended_now = eof || exit.is_some()
+    let code: Option<i64> = if ended_now {
         match exit {
             .Some(status) => .Some(pty_code(status)),
             .None => .None,
@@ -295,7 +394,7 @@ fn handle_request(
     } else {
         .None
     }
-    StdinReply { output, running: !eof, code, error }
+    StdinReply { output, running: !ended_now, code, error }
 }
 
 /// Runs a command in a pseudo terminal until it ends, is stopped, or runs out of time. `show` gets
@@ -307,17 +406,21 @@ pub fn run_tty_command(
     show: |str| -> (),
     take_request: || -> Option<StdinRequest>,
     answer: |u64, StdinReply| -> (),
-) -> (str, i64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { ToolError } {
+) -> (str, i64) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.ProcSys } fails { ToolError } {
     let cmd = shell_command(ws, command)
     let options = pty.SpawnOptions { cwd: cmd.cwd.clone(), env: .Inherit, size: pty.WinSize.new(TTY_ROWS, TTY_COLS), raw_win_args: .None }
     let p = pty.Pty.spawn(cmd.program, cmd.args.view_of(), options) catch {
         std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },
     }
+    let pgid = pty.Pty.process_id(p).raw()
     let plain = Plain.new()
     let eof = false
     let exit: Option<pty.ExitStatus> = .None
     let stopped_by_user = false
     let timed_out = false
+    let quiet: u64 = 0
+    let last_show: u64 = 0
+    let dirty = false
     let started = std.perf.now_ns()
     let limit_ns: Option<u64> = if command.timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     loop {
@@ -329,30 +432,47 @@ pub fn run_tty_command(
             timed_out = true
             break
         }
-        if take_request() is .Some(req) {
-            let reply = handle_request(mut p, mut plain, req, stopped, show, mut eof, mut exit)
+        if exit.is_none() && take_request() is .Some(req) {
+            let reply = handle_request(mut p, mut plain, req, stopped, show, mut eof, mut exit, mut last_show, mut dirty)
             answer(req.id, reply)
+            if eof || exit.is_some() {
+                break
+            }
             continue
         }
         let chunk = std.bytes.Bytes.new()
-        if read_once(mut p, mut chunk, mut eof) {
+        let got = read_once(mut p, mut chunk, mut eof)
+        if got {
             plain.feed(chunk.view_of())
-            show(plain.full())
+            dirty = dirty || plain.changed()
         }
         if eof {
             exit = ended(mut p)
             break
         }
+        if exit.is_none() {
+            exit = pty.Pty.try_wait(mut p)
+        }
+        quiet = if got { 0 } else { quiet + 1 }
+        maybe_show(plain, show, mut last_show, mut dirty, false)
+        if exit.is_some() && quiet >= QUIET_POLLS {
+            break
+        }
     }
-    let status = if stopped_by_user || timed_out {
-        pty.Pty.kill_and_close(move p)
-    } else {
-        pty.Pty.close(move p)
-    }
+    maybe_show(plain, show, mut last_show, mut dirty, true)
+    kill_group(pgid)
+    let status = pty.Pty.kill_and_close(move p)
     if stopped_by_user {
         fail ToolError { message: "[command stopped by the user]" }
     }
-    let code = if timed_out { TIMEOUT_CODE } else { pty_code(status) }
+    let code = if timed_out {
+        TIMEOUT_CODE
+    } else {
+        match exit {
+            .Some(ended) => pty_code(ended),
+            .None => pty_code(status),
+        }
+    }
     let text = plain.full()
     if timed_out {
         text = "${text}\n\n(command timed out after ${command.timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)"
