@@ -91,7 +91,7 @@ Done means it works and is tested. Partly says what is missing.
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
-- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: MCP servers of the editor are not connected, and agents cannot ask questions there
+- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time. Partly: agents cannot ask questions there
 - [x] Trajectory export: not ported (2026-12-28). No command of the TypeScript version reaches it
 - [x] One `gambit` program, `gambit install`, `gambit update`, installers, `build.yml` and `release.yml` for all seven platforms. Partly: they build and test on all of them, but have published nothing yet
 - [x] `src/` and the Bun toolchain removed

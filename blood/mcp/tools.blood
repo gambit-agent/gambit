@@ -149,7 +149,12 @@ fn Hub.list(hub: Hub, server: Server, method: str, key: str, stopped: || -> bool
     out
 }
 
-fn enabled_server(file: str, name: str) -> Server needs { std.sys.Fs } fails { McpError } {
+fn Hub.enabled_server(hub: Hub, file: str, name: str) -> Server needs { std.sys.Fs } fails { McpError } {
+    for given in hub.given() {
+        if given.name == name {
+            return given.clone()
+        }
+    }
     let server = find_server(file, name)?
     if !server.is_enabled() {
         fail failed("MCP server '${name}' is disabled.")
@@ -179,7 +184,7 @@ pub fn Hub.call(hub: Hub, file: str, name: str, tool: str, arguments: std.json.V
     http.HostLookup,
     std.sys.Fs,
 } fails { McpError } {
-    let server = enabled_server(file, name)?
+    let server = hub.enabled_server(file, name)?
     // Only a server that is there has told which tools it has.
     let _ = hub.await_ready(hub.link_to(server, true), name, START_MS, stopped)?
     if hub.hides(name, tool) {
@@ -190,6 +195,7 @@ pub fn Hub.call(hub: Hub, file: str, name: str, tool: str, arguments: std.json.V
 }
 
 fn save_new(hub: Hub, file: str, args: AddArgs) -> str needs { std.sys.Fs } fails { McpError } {
+    hub.check_own(args.name)?
     let is_local = args.type == Transport.stdio
     if is_local && (args.command ?? "").trim().is_empty() {
         fail failed("stdio transport requires 'command'.")
@@ -219,6 +225,7 @@ fn some_text(text: Option<str>) -> Option<std.json.Value> { if text is .Some(val
 
 /// Turns a server on or off, and leaves the rest of its entry as it is.
 pub fn Hub.toggle(hub: Hub, file: str, name: str, enabled: bool) needs { std.sys.Fs } fails { McpError } {
+    hub.check_own(name)?
     let _ = find_server(file, name)?
     let entry = read_file(file)?.get("servers")?.get(name) catch { _ => fail failed("MCP server '${name}' not found.") }
     write_server(file, name, .Some(with_entries(entry, [("enabled", .Some(.Bool(enabled)))])))?
@@ -237,21 +244,21 @@ pub fn Hub.manage(hub: Hub, file: str, tool: str, arguments: str, stopped: || ->
     .Some(match tool {
         "list-mcp-resources" => {
             let name = args_of<ServerArgs>(arguments)?.serverName
-            list_text(hub.list(enabled_server(file, name)?, "resources/list", "resources", stopped)?.map({ entry =>
+            list_text(hub.list(hub.enabled_server(file, name)?, "resources/list", "resources", stopped)?.map({ entry =>
                 with_entries(picked(entry, ["uri", "name", "title", "description", "mimeType", "annotations"]), [("uri", .Some(text_value("mcp://${name}/${text_of(entry, "uri")}")))])
             }))
         }
-        "list-mcp-resource-templates" => list_text(hub.list(enabled_server(file, args_of<ServerArgs>(arguments)?.serverName)?, "resources/templates/list", "resourceTemplates", stopped)?.map({ entry =>
+        "list-mcp-resource-templates" => list_text(hub.list(hub.enabled_server(file, args_of<ServerArgs>(arguments)?.serverName)?, "resources/templates/list", "resourceTemplates", stopped)?.map({ entry =>
             picked(entry, ["uriTemplate", "name", "title", "description", "mimeType", "annotations"])
         })),
         "read-mcp-resource" => {
             let (name, uri) = parse_uri(args_of<ReadArgs>(arguments)?.uri)?
             let params = with_entries(empty_object(), [("uri", .Some(text_value(uri)))])
-            read_resource_result(hub.request_done(enabled_server(file, name)?, "resources/read", params, LIST_MS, stopped)?)
+            read_resource_result(hub.request_done(hub.enabled_server(file, name)?, "resources/read", params, LIST_MS, stopped)?)
         }
         "list-mcp-tools" => {
             let name = args_of<ServerArgs>(arguments)?.serverName
-            list_text(hub.list(enabled_server(file, name)?, "tools/list", "tools", stopped)?.filter({ entry => !hub.hides(name, text_of(entry, "name")) }).map({ entry =>
+            list_text(hub.list(hub.enabled_server(file, name)?, "tools/list", "tools", stopped)?.filter({ entry => !hub.hides(name, text_of(entry, "name")) }).map({ entry =>
                 with_entries(picked(entry, ["name", "title", "description", "inputSchema", "outputSchema", "annotations"]), [("namespacedId", .Some(text_value(tool_id(name, text_of(entry, "name")))))])
             }))
         }
@@ -259,17 +266,17 @@ pub fn Hub.manage(hub: Hub, file: str, tool: str, arguments: str, stopped: || ->
             let args = args_of<CallArgs>(arguments)?
             hub.call(file, args.serverName, args.toolName, args.arguments ?? empty_object(), stopped)?
         }
-        "list-mcp-prompts" => list_text(hub.list(enabled_server(file, args_of<ServerArgs>(arguments)?.serverName)?, "prompts/list", "prompts", stopped)?.map({ entry =>
+        "list-mcp-prompts" => list_text(hub.list(hub.enabled_server(file, args_of<ServerArgs>(arguments)?.serverName)?, "prompts/list", "prompts", stopped)?.map({ entry =>
             picked(entry, ["name", "title", "description", "arguments"])
         })),
         "get-mcp-prompt" => {
             let args = args_of<PromptArgs>(arguments)?
             let params = with_entries(empty_object(), [("name", .Some(text_value(args.name))), ("arguments", args.arguments.clone())])
-            read_prompt_result(hub.request_done(enabled_server(file, args.serverName)?, "prompts/get", params, LIST_MS, stopped)?)
+            read_prompt_result(hub.request_done(hub.enabled_server(file, args.serverName)?, "prompts/get", params, LIST_MS, stopped)?)
         }
         "list-mcp-servers" => {
             let all = args_of<ListArgs>(arguments)?.includeDisabled ?? false
-            let servers = read_servers(file)?.filter { server => all || server.is_enabled() }
+            let servers = hub.servers(file)?.filter { server => all || server.is_enabled() }
             list_text(servers.map({ server =>
                 with_entries(empty_object(), [
                     ("name", .Some(text_value(server.name))),
@@ -284,6 +291,7 @@ pub fn Hub.manage(hub: Hub, file: str, tool: str, arguments: str, stopped: || ->
         "add-mcp-server" => save_new(hub, file, args_of<AddArgs>(arguments)?)?,
         "remove-mcp-server" => {
             let name = args_of<RemoveArgs>(arguments)?.name
+            hub.check_own(name)?
             let _ = find_server(file, name)?
             write_server(file, name, .None)?
             hub.drop_link(name)

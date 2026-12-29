@@ -1,6 +1,6 @@
 # Gambit CLI
 
-> A fast coding agent for the terminal, written in Blood.
+> An agent harness for the terminal, written in Blood. [Guides](https://gambit-docs.vercel.app)
 
 <img width="1760" alt="Gambit in a terminal: the start screen, a question and its answer, the model list and /context" src="docs/images/demo.webp" />
 
@@ -18,6 +18,16 @@ Gambit reads and edits your code, runs commands, and hands work to other agents,
 - **Costs in view.** See what every conversation, agent and model has cost, and set a limit.
 - **Yours to shape.** Agents, commands and skills are Markdown files. Plugins are Lua, and hooks, rules and MCP servers are JSON.
 - **Not only a terminal UI.** Use it in scripts with `gambit -p`, in editors over ACP, or on pull requests in GitHub Actions.
+
+## Swarms
+
+```
+/swarm poke holes in the security of this application
+```
+
+The agent you talk to becomes the lead. It plans the job, decides how the parts fit together, and starts as many specialists as it needs. They share a list of tasks, write to each other, and call in more agents for what they find. Agents that built none of it check the result.
+
+On a small invoice app this took 23 agents, 18 minutes and $0.64, and ended in a report with 16 findings, after others had tried to refute them. There is no limit to the number of agents: your computer decides how many work at the same time. A swarm costs as much as all its agents, so set a limit first, for example `/cost limit 5`. [How swarms work](docs/agents.md#swarms).
 
 ## Install
 
@@ -65,7 +75,8 @@ gambit
 | `Esc`, `Esc Esc` | Stop; undo the last message with its file changes |
 | `/review` | Have your changes checked before you commit |
 | `/goal make all tests pass` | Keep working until it is done |
-| `/team`, `/workflow`, `/loop 10m` | Have several agents work, or repeat something |
+| `/swarm`, `/team`, `/workflow` | Have several agents work |
+| `/loop 10m check the build` | Repeat something |
 | `Ctrl+G`, `Ctrl+B` | See what changed, and what is running |
 | `gambit -c`, `gambit -r` | Go on with the last conversation, or pick one |
 
