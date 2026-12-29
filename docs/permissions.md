@@ -21,7 +21,7 @@ Rules, below, come before the mode. Nothing here is a sandbox: a command that ru
 
 ![The question whether to trust a folder](images/trust.png)
 
-The first time you open a repository, Gambit asks whether you trust it. Until you do, its hooks and plugins do not run and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to run the hooks of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
+The first time you open a repository, Gambit asks whether you trust it. Until you do, its hooks and plugins do not run, an `AGENTS.md` or `system.prompt.md` that is a link to a file outside of the project is not read, and the session starts in Normal mode, which asks before edits and commands. The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to run the hooks of a folder you have not trusted. Editors using `gambit acp` follow the stored answer.
 
 ## Rules
 
