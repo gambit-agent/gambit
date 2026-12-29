@@ -21,22 +21,21 @@ priv fn sample(network: bool) -> Policy {
 }
 
 priv fn attempt(backend: Backend, policy: Policy, root: str, script: str) -> i64 needs { std.sys.Fs, std.sys.Process } {
-    let held: Option<std.sys.Fs.Lock> = if backend is .Bwrap {
-        match ensure_protected(policy) {
-            .Ok(lock) => lock,
-            .Err(_) => return -3,
-        }
+    let prepared = if backend is .Bwrap {
+        prepare(policy) catch { SandboxError { .. } => return -3 }
     } else {
-        .None
+        Prepared { policy: policy.clone(), lock: .None }
     }
-    let inv = invocation(backend, policy, "bash", script, root)
+    let solved = prepared.policy
+    let held = prepared.lock
+    let inv = invocation(backend, solved, "bash", script, root)
     let cmd = std.sys.command(inv.program)
     for arg in inv.args {
         std.sys.arg(mut cmd, arg)
     }
     std.sys.in_dir(mut cmd, root)
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { finish(policy, move held); return -2 } }
-    finish(policy, move held)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { finish(solved, move held); return -2 } }
+    finish(solved, move held)
     match out.status {
         .Code(code) => code.to_i64(),
         _ => -1,
@@ -46,12 +45,11 @@ priv fn attempt(backend: Backend, policy: Policy, root: str, script: str) -> i64
 /// A policy whose seccomp filter is a real file of `data_dir`, protected from the sandbox.
 priv fn bwrap_policy(data_dir: str, root: str) -> Policy needs { std.sys.Fs } {
     let seccomp = write_seccomp(data_dir) ?? ""
-    let policy = resolved(policy_for(Settings {}, root, []))
-    let protected = policy.protected.clone()
+    let read_only: Vec<str> = [data_dir.clone()]
     if !seccomp.is_empty() {
-        protected.push(seccomp.clone())
+        read_only.push(seccomp.clone())
     }
-    Policy { protected, seccomp_file: seccomp, ..policy.clone() }
+    Policy { seccomp_file: seccomp, read_only, ..policy_for(Settings {}, root, []) }
 }
 
 test "each system says what it can enforce, or why not" {
@@ -72,7 +70,7 @@ test "each system says what it can enforce, or why not" {
 test "detect on this machine tells the truth" {
     let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Process.Test } {
-        let found = detect()
+        let found = detect("/data")
         if found.backend is .Some(_) {
             assert found.reason.is_empty()
         } else {
@@ -203,7 +201,7 @@ test "bubblewrap hides /run, isolates processes, starts a new terminal session a
 test "the seccomp filter refuses Unix sockets on both architectures, and a wrapper passes it on fd 3" {
     let x64 = seccomp_filter_for(.X86_64)
     let arm = seccomp_filter_for(.Aarch64)
-    assert x64.len() == 12 * 8 && arm.len() == 10 * 8
+    assert x64.len() == 18 * 8 && arm.len() == 16 * 8
     // First instruction: load the architecture word at offset 4.
     assert x64[0] == 0x20 && x64[1] == 0 && x64[2] == 0 && x64[3] == 0 && x64[4] == 4 && x64[5] == 0 && x64[6] == 0 && x64[7] == 0
     // x86_64 compares with AUDIT_ARCH_X86_64; aarch64 with AUDIT_ARCH_AARCH64.
@@ -219,58 +217,58 @@ test "the seccomp filter refuses Unix sockets on both architectures, and a wrapp
     assert script.ends_with(" 3< '/outside/filter.bpf'")
 }
 
-test "ensure_protected makes placeholders, and cleanup leaves the workspace as it was" {
+test "prepare makes placeholders, and finish leaves the workspace as it was" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/plain")?
         std.sys.Fs.make_dir_all("/data/tmp")?
-        let plain = Policy { seccomp_file: "/data/tmp/f", ..resolved(policy_for(Settings {}, "/plain", [])) }
-        match ensure_protected(plain) {
-            .Ok(held) => {
-                assert (std.sys.Fs.exists(plain.protected[0]) ?? false) && (std.sys.Fs.exists(plain.protected[1]) ?? false)
-                finish(plain, move held)
-                assert !(std.sys.Fs.exists(plain.protected[0]) ?? false) && !(std.sys.Fs.exists(plain.protected[1]) ?? false)
-            }
-            .Err(_) => assert false,
-        }
+        let plain = Policy { seccomp_file: "/data/tmp/f", ..policy_for(Settings {}, "/plain", []) }
+        let ready = prepare(plain) catch { SandboxError { .. } => { assert false; return } }
+        let solved = ready.policy
+        let held = ready.lock
+        assert (std.sys.Fs.exists(solved.protected[0]) ?? false) && (std.sys.Fs.exists(solved.protected[1]) ?? false)
+        finish(solved, move held)
+        assert !(std.sys.Fs.exists(solved.protected[0]) ?? false) && !(std.sys.Fs.exists(solved.protected[1]) ?? false)
 
         std.sys.Fs.make_dir_all(gambit.paths.join("/repo", ".git"))?
-        let repo = Policy { seccomp_file: "/data/tmp/f", ..resolved(policy_for(Settings {}, "/repo", [])) }
-        match ensure_protected(repo) {
-            .Ok(held) => {
-                let commondir = repo.protected[2].clone()
-                assert (std.sys.Fs.exists(repo.protected[0]) ?? false) && (std.sys.Fs.exists(repo.protected[3]) ?? false)
-                assert (std.sys.Fs.read_text(commondir) ?? "") == "${repo.anchors[0]}\n"
-                finish(repo, move held)
-                assert !(std.sys.Fs.exists(commondir) ?? false) && (std.sys.Fs.exists(repo.anchors[0]) ?? false)
-            }
-            .Err(_) => assert false,
-        }
+        let repo = Policy { seccomp_file: "/data/tmp/f", ..policy_for(Settings {}, "/repo", []) }
+        let ready = prepare(repo) catch { SandboxError { .. } => { assert false; return } }
+        let solved = ready.policy
+        let held = ready.lock
+        let commondir = solved.protected[2].clone()
+        assert (std.sys.Fs.exists(solved.protected[0]) ?? false) && (std.sys.Fs.exists(solved.protected[3]) ?? false)
+        assert (std.sys.Fs.read_text(commondir) ?? "") == "${solved.anchors[0]}\n"
+        finish(solved, move held)
+        assert !(std.sys.Fs.exists(commondir) ?? false) && (std.sys.Fs.exists(solved.anchors[0]) ?? false)
 
         std.sys.Fs.make_dir_all("/tree")?
         let tree_git = gambit.paths.join("/tree", ".git")
         std.sys.write_text(tree_git, "gitdir: /main/.git/worktrees/t")?
-        let tree = Policy { seccomp_file: "/data/tmp/f", ..resolved(policy_for(Settings {}, "/tree", [])) }
-        match ensure_protected(tree) {
-            .Ok(held) => {
-                assert (std.sys.Fs.read_text(tree_git) ?? "") == "gitdir: /main/.git/worktrees/t"
-                finish(tree, move held)
-                assert !(std.sys.Fs.exists(tree.protected[1]) ?? false)
-            }
-            .Err(_) => assert false,
-        }
+        let tree = Policy { seccomp_file: "/data/tmp/f", ..policy_for(Settings {}, "/tree", []) }
+        let ready = prepare(tree) catch { SandboxError { .. } => { assert false; return } }
+        let solved = ready.policy
+        let held = ready.lock
+        assert (std.sys.Fs.read_text(tree_git) ?? "") == "gitdir: /main/.git/worktrees/t"
+        finish(solved, move held)
+        assert !(std.sys.Fs.exists(solved.protected[1]) ?? false)
     }
 }
 
 test "Gambit's own git calls turn off monitors, hooks, attributes and paging" {
-    let cmd = git_command("/w", ["status", "--porcelain"])
-    assert cmd.program == "git" && cmd.cwd == "/w"
-    let line = std.text.join(cmd.args, " ")
-    assert line.contains("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904")
-    assert line.contains("-c core.fsmonitor=false") && line.contains("-c core.hooksPath=/dev/null")
-    assert line.contains("-c core.attributesFile=/dev/null") && line.contains("-c core.pager=cat")
-    assert line.ends_with("status --porcelain")
-    let diff = git_command("/w", ["diff", "HEAD"])
-    assert std.text.join(diff.args, " ").ends_with("diff --no-ext-diff --no-textconv HEAD")
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-git-flags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        assert raw_git(root, ["init", "-q", "."])
+        let cmd = git_command(root, ["status", "--porcelain"])
+        assert cmd.program == "git" && cmd.cwd == root
+        let line = std.text.join(cmd.args, " ")
+        assert line.contains("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+        assert line.contains("-c core.fsmonitor=false") && line.contains("-c core.hooksPath=/dev/null")
+        assert line.contains("-c core.attributesFile=/dev/null") && line.contains("-c core.pager=cat")
+        assert line.ends_with("status --porcelain")
+        let diff = git_command(root, ["diff", "HEAD"])
+        assert std.text.join(diff.args, " ").ends_with("diff --no-ext-diff --no-textconv HEAD")
+    }
 }
 
 test "/sandbox tells the state, folders, network and why not" {
@@ -298,14 +296,17 @@ test "where a sandbox is installed, enforcement is real" {
     assert target is .Linux || target is .MacOs || target is .Windows || target is .Wasm
     if target is .Linux || target is .MacOs {
         provide { std.sys.Host } {
-            let found = detect()
+            let dir = std.r#test.TempDir.with_prefix("gambit-sandbox")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let data = std.r#test.TempDir.with_prefix("gambit-sandbox-data")?
+            defer std.r#test.TempDir.close_quiet(move data)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let data_dir = std.sys.Fs.resolve(data.path())?
+            let found = detect(data_dir)
+            for entry in (std.sys.Fs.list(gambit.paths.join(data_dir, "tmp")) ?? []) {
+                assert !entry.name.starts_with("sandbox-probe")
+            }
             if found.backend is .Some(backend) {
-                let dir = std.r#test.TempDir.with_prefix("gambit-sandbox")?
-                defer std.r#test.TempDir.close_quiet(move dir)
-                let data = std.r#test.TempDir.with_prefix("gambit-sandbox-data")?
-                defer std.r#test.TempDir.close_quiet(move data)
-                let root = std.sys.Fs.resolve(dir.path())?
-                let data_dir = std.sys.Fs.resolve(data.path())?
                 // A real repository to test git inside the sandbox.
                 let init = std.sys.command("git")
                 for arg in ["init", "-q", "."] {
@@ -357,7 +358,7 @@ test "where a sandbox is installed, enforcement is real" {
                 for arg in ["-c", "pgrep -f 'sleep 47' >/dev/null"] {
                     std.sys.arg(mut check, arg)
                 }
-                let alive = try { std.sys.Process.run_status(check)?; true } catch { std.sys.IoError { .. } => false }
+                let alive = if (try std.sys.Process.run_status(check)) is .Ok(out) { out.status is .Code(0) } else { false }
                 assert !alive
                 // The terminal session is new.
                 assert attempt(backend, pol, root, "test ! -t 0") == 0
@@ -390,8 +391,10 @@ test "where a sandbox is installed, enforcement is real" {
                 assert attempt(backend, pol, root, "mv .gambit moved-gambit") != 0
                 assert (std.sys.Fs.exists(gambit.paths.join(root, ".git")) ?? false) && !(std.sys.Fs.exists(gambit.paths.join(root, "moved-git")) ?? false)
                 if backend is .Bwrap {
-                    // The seccomp filter cannot be made writable.
+                    // The seccomp filter and Gambit's data folder cannot be made writable.
                     assert attempt(backend, pol, root, "echo bad >> '${pol.seccomp_file}'") != 0
+                    assert attempt(backend, pol, root, "echo bad > '${data_dir}/taken'") != 0
+                    assert !(std.sys.Fs.exists(gambit.paths.join(data_dir, "taken")) ?? false)
                 }
             } else {
                 assert found.reason.starts_with("no sandbox on this system")
@@ -407,14 +410,14 @@ test "a workspace without a repository cannot git init, and git can work inside 
     assert target is .Linux || target is .MacOs || target is .Windows || target is .Wasm
     if target is .Linux || target is .MacOs {
         provide { std.sys.Host } {
-            let found = detect()
+            let dir = std.r#test.TempDir.with_prefix("gambit-norepo")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let data = std.r#test.TempDir.with_prefix("gambit-norepo-data")?
+            defer std.r#test.TempDir.close_quiet(move data)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let data_dir = std.sys.Fs.resolve(data.path())?
+            let found = detect(data_dir)
             if found.backend is .Some(backend) {
-                let dir = std.r#test.TempDir.with_prefix("gambit-norepo")?
-                defer std.r#test.TempDir.close_quiet(move dir)
-                let data = std.r#test.TempDir.with_prefix("gambit-norepo-data")?
-                defer std.r#test.TempDir.close_quiet(move data)
-                let root = std.sys.Fs.resolve(dir.path())?
-                let data_dir = std.sys.Fs.resolve(data.path())?
                 let policy = if backend is .Bwrap { bwrap_policy(data_dir, root) } else { resolved(policy_for(Settings {}, root, [])) }
                 assert attempt(backend, policy, root, "git init -q .") != 0
                 assert !(std.sys.Fs.exists(gambit.paths.join(root, ".git")) ?? false)
@@ -513,18 +516,298 @@ test "placeholders stay until the last command of the workspace has ended" {
         let data = gambit.paths.join(std.r#test.TempDir.path(dir), "data")
         std.sys.Fs.make_dir_all(gambit.paths.join(root, ".git"))?
         std.sys.Fs.make_dir_all(data)?
-        let policy = Policy { seccomp_file: gambit.paths.join(data, "f"), ..resolved(policy_for(Settings {}, root, [])) }
-        let settings = gambit.paths.join(policy.workspace, ".gambit")
-        let worktree = gambit.paths.join(policy.workspace, ".git/config.worktree")
-        let .Ok(first) = ensure_protected(policy) else { assert false; return }
-        let .Ok(second) = ensure_protected(policy) else { finish(policy, move first); assert false; return }
-        finish(policy, move first)
+        let base_policy = Policy { seccomp_file: gambit.paths.join(data, "f"), ..policy_for(Settings {}, root, []) }
+        let first_ready = prepare(base_policy) catch { SandboxError { .. } => { assert false; return } }
+        let first_policy = first_ready.policy
+        let first = first_ready.lock
+        let second_ready = prepare(base_policy) catch { SandboxError { .. } => { finish(first_policy, move first); assert false; return } }
+        let second_policy = second_ready.policy
+        let second = second_ready.lock
+        let settings = gambit.paths.join(first_policy.workspace, ".gambit")
+        let worktree = gambit.paths.join(first_policy.workspace, ".git/config.worktree")
+        finish(first_policy, move first)
         // Without them, the second one could now write what runs outside later.
         assert (std.sys.Fs.exists(settings) ?? false) && (std.sys.Fs.exists(worktree) ?? false)
         // What somebody writes outside of the sandbox meanwhile is kept.
         std.sys.write_text(worktree, "[core]\n") ?? ()
-        finish(policy, move second)
+        finish(second_policy, move second)
         assert !(std.sys.Fs.exists(settings) ?? false) && (std.sys.Fs.read_text(worktree) ?? "") == "[core]\n"
-        assert !(std.sys.Fs.exists(gambit.paths.join(policy.workspace, ".git/commondir")) ?? false)
+        assert !(std.sys.Fs.exists(gambit.paths.join(root, ".git/commondir")) ?? false)
+    }
+}
+
+test "overlapping commands share placeholders and never mistake one for a repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-sandbox-overlap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = gambit.paths.join(base, "work")
+        let data = gambit.paths.join(base, "data")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(data)?
+        let base_policy = Policy { seccomp_file: gambit.paths.join(data, "f"), ..policy_for(Settings {}, root, []) }
+        let first_ready = prepare(base_policy) catch { SandboxError { .. } => { assert false; return } }
+        let first_policy = first_ready.policy
+        let first = first_ready.lock
+        let git = gambit.paths.join(root, ".git")
+        let gambit_dir = gambit.paths.join(root, ".gambit")
+        assert first_policy.protected == [git.clone(), gambit_dir.clone()] && first_policy.anchors.is_empty()
+        let second_ready = prepare(base_policy) catch { SandboxError { .. } => { finish(first_policy, move first); assert false; return } }
+        let second_policy = second_ready.policy
+        let second = second_ready.lock
+        // The empty `.git` the first one made is a placeholder, not a repository.
+        assert second_policy.protected == first_policy.protected && second_policy.anchors.is_empty()
+        assert (std.sys.Fs.exists(git) ?? false)
+        finish(first_policy, move first)
+        assert (std.sys.Fs.exists(git) ?? false)
+        finish(second_policy, move second)
+        assert !(std.sys.Fs.exists(git) ?? false) && !(std.sys.Fs.exists(gambit_dir) ?? false)
+        for entry in (std.sys.Fs.list(data) ?? []) {
+            assert !entry.name.ends_with(".lock.lock")
+        }
+
+        // A real repository is still a repository, and its placeholders are removed deepest first.
+        let repo = gambit.paths.join(base, "repo")
+        std.sys.Fs.make_dir_all(gambit.paths.join(repo, ".git"))?
+        let repo_policy = Policy { seccomp_file: gambit.paths.join(data, "f"), ..policy_for(Settings {}, repo, []) }
+        let repo_ready = prepare(repo_policy) catch { SandboxError { .. } => { assert false; return } }
+        let solved = repo_ready.policy
+        let held = repo_ready.lock
+        assert solved.anchors == [gambit.paths.join(repo, ".git")]
+        assert (std.sys.Fs.exists(gambit.paths.join(repo, ".git/hooks")) ?? false)
+        finish(solved, move held)
+        assert (std.sys.Fs.exists(gambit.paths.join(repo, ".git")) ?? false)
+        assert !(std.sys.Fs.exists(gambit.paths.join(repo, ".gambit")) ?? false)
+    }
+}
+
+test "prepare refuses symlinked protected paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.Fs.make_dir_all("/data/tmp")?
+        std.sys.Fs.symlink("/real", "/w/.gambit")?
+        let base = Policy { seccomp_file: "/data/tmp/f", ..policy_for(Settings {}, "/w", []) }
+        let message = try {
+            let ready = prepare(base)?
+            finish(ready.policy, ready.lock)
+            ""
+        } catch { SandboxError { message } => message.clone() }
+        assert message.contains("symbolic link") && message.contains(".gambit")
+        // Seatbelt has no placeholders, but refuses links too.
+        let mac = Policy { seccomp_file: "", ..policy_for(Settings {}, "/w", []) }
+        let message = try {
+            let ready = prepare(mac)?
+            finish(ready.policy, ready.lock)
+            ""
+        } catch { SandboxError { message } => message.clone() }
+        assert message.contains("symbolic link") && message.contains(".gambit")
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w2")?
+        std.sys.Fs.make_dir_all("/realgit")?
+        std.sys.Fs.make_dir_all("/data/tmp")?
+        std.sys.Fs.symlink("/realgit", "/w2/.git")?
+        let base = Policy { seccomp_file: "/data/tmp/f", ..policy_for(Settings {}, "/w2", []) }
+        let message = try {
+            let ready = prepare(base)?
+            finish(ready.policy, ready.lock)
+            ""
+        } catch { SandboxError { message } => message.clone() }
+        assert message.contains("symbolic link") && message.contains(".git")
+    }
+}
+
+test "read-only paths stay read-only and never become placeholders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/data/tmp")?
+        let base = Policy { seccomp_file: "/data/tmp/f", resolv_file: "/data/resolv-staged", read_only: ["/data", "/w/data-ro"], ..policy_for(Settings {}, "/w", []) }
+        let ready = prepare(base)? catch { SandboxError { .. } => { assert false; return } }
+        let solved = ready.policy
+        let held = ready.lock
+        assert !(std.sys.Fs.exists("/w/data-ro") ?? false)
+        let line = std.text.join(bwrap_args(solved, "bash", "ls", "/w"), " ")
+        assert line.contains("--ro-bind-try /data /data") && line.contains("--ro-bind-try /w/data-ro /w/data-ro")
+        finish(solved, move held)
+    }
+    // A worktree inside the data folder stays writable, with its protected paths read-only.
+    let tree = "/data/worktrees/w"
+    let policy = Policy {
+        workspace: tree.clone(),
+        writable: [tree.clone(), "/tmp"],
+        protected: ["/data/worktrees/w/.git", "/data/worktrees/w/.gambit"],
+        read_only: ["/data"],
+        network: false,
+    }
+    let args = std.text.join(bwrap_args(policy, "bash", "ls", tree), " ")
+    let data_ro = args.find("--ro-bind-try /data /data") ?? 999
+    let tree_bind = args.rfind("--bind ${tree} ${tree}") ?? 0
+    assert data_ro < tree_bind
+    let protected = args.rfind("--ro-bind-try ${tree}/.git ${tree}/.git") ?? 0
+    assert tree_bind < protected
+    let profile = seatbelt_profile(policy)
+    let first = profile.rfind("(subpath (param \"WRITABLE_0\"))") ?? 0
+    let after = profile[first..profile.len()].clone()
+    assert after.contains("(require-not (subpath (param \"PROTECTED_0\")))")
+    assert after.contains("(require-not (subpath (param \"PROTECTED_1\")))")
+    assert !after.contains("(require-not (subpath (param \"PROTECTED_2\")))")
+}
+
+priv fn run_seccomp(prog: Vec<u8>, arch: u32, nr: u32, arg0: u32) -> u32 {
+    let pc: u64 = 0
+    let acc: u32 = 0
+    loop {
+        let off = pc * 8
+        let code = std.bytes.load_u16_le(prog, off)
+        let jt = prog[off + 2].to_u64()
+        let jf = prog[off + 3].to_u64()
+        let k = std.bytes.load_u32_le(prog, off + 4)
+        if code == 0x20 {
+            acc = if k == 4 { arch } else if k == 0 { nr } else if k == 16 { arg0 } else { 0 }
+            pc += 1
+        } else if code == 0x15 {
+            pc += 1 + (if acc == k { jt } else { jf })
+        } else if code == 0x35 {
+            pc += 1 + (if acc >= k { jt } else { jf })
+        } else if code == 0x06 {
+            return k
+        } else {
+            return 0xdead
+        }
+    }
+}
+
+test "the seccomp filter refuses Unix sockets, io_uring and foreign architectures" {
+    let allow: u32 = 0x7fff0000
+    let deny: u32 = 0x00050001
+    let x64 = seccomp_filter_for(.X86_64)
+    assert run_seccomp(x64, 0xC000003E, 257, 0) == allow
+    assert run_seccomp(x64, 0xC000003E, 53, 1) == allow
+    assert run_seccomp(x64, 0xC000003E, 41, 2) == allow
+    assert run_seccomp(x64, 0xC000003E, 41, 1) == deny
+    for nr in [425u32, 426u32, 427u32] {
+        assert run_seccomp(x64, 0xC000003E, nr, 0) == deny
+    }
+    assert run_seccomp(x64, 0x40000003, 41, 1) == deny
+    assert run_seccomp(x64, 0xC000003E, 0x40000029, 1) == deny
+    let arm = seccomp_filter_for(.Aarch64)
+    assert run_seccomp(arm, 0xC00000B7, 56, 0) == allow
+    assert run_seccomp(arm, 0xC00000B7, 199, 1) == allow
+    assert run_seccomp(arm, 0xC00000B7, 198, 2) == allow
+    assert run_seccomp(arm, 0xC00000B7, 198, 1) == deny
+    for nr in [425u32, 426u32, 427u32] {
+        assert run_seccomp(arm, 0xC00000B7, nr, 0) == deny
+    }
+    assert run_seccomp(arm, 0x40000003, 198, 1) == deny
+}
+
+test "shell_quote survives quotes, empty text and newlines" {
+    provide { std.sys.Host } {
+        let cases: Vec<str> = ["", "'", "''", "'echo' hi", "echo 'hi'", "it's 'all' 'quoted'", "line1\nline2", r"back\slash and $x `cmd`"]
+        for text in cases {
+            let script = "printf %s ${shell_quote(text)}"
+            let cmd = std.sys.command("bash")
+            for arg in ["-c", script] {
+                std.sys.arg(mut cmd, arg)
+            }
+            let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { assert false; return } }
+            if !(out.status is .Code(0)) || out.stdout != text {
+                let _ = dbg(text.clone())
+                let _ = dbg(out.stdout.clone())
+            }
+            assert out.status is .Code(0) && out.stdout == text
+        }
+    }
+}
+
+test "finish removes only known placeholders and leaves no lock.lock files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-finish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = gambit.paths.join(base, "work")
+        let data = gambit.paths.join(base, "data")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(data)?
+        let victim = gambit.paths.join(base, "victim")
+        let outside = gambit.paths.join(base, "outside")
+        std.sys.write_text(victim, "keep")?
+        std.sys.Fs.make_dir_all(outside)?
+        let base_policy = Policy { seccomp_file: gambit.paths.join(data, "f"), ..policy_for(Settings {}, root, []) }
+        let ready = prepare(base_policy) catch { SandboxError { .. } => { assert false; return } }
+        let solved = ready.policy
+        let held = ready.lock
+        let made = ""
+        for entry in (std.sys.Fs.list(data) ?? []) {
+            if entry.name.ends_with(".made") {
+                made = gambit.paths.join(data, entry.name)
+            }
+            assert !entry.name.ends_with(".lock.lock")
+        }
+        assert !made.is_empty()
+        let appended = try {
+            let fd = std.sys.Fs.open(made, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${victim}\n${outside}\n"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert appended
+        finish(solved, move held)
+        assert (std.sys.Fs.exists(victim) ?? false) && (std.sys.Fs.exists(outside) ?? false)
+    }
+}
+
+test "resolved leaves out writable folders that do not exist" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        let policy = resolved(policy_for(settings(false, ["/elsewhere", "/missing", "sub", "missing-rel"]), "/w", []))
+        assert policy.writable.len() == 3
+        assert !policy.writable.any { one => one.contains("missing") }
+    }
+}
+
+test "git diff flags are added after -c settings, and the wrapper uses the shell given" {
+    provide { std.sys.Host } {
+        let diff = git_command("/w", ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "HEAD"])
+        assert std.text.join(diff.args, " ").contains("diff --no-ext-diff --no-textconv --cached")
+        let with_seccomp = Policy { seccomp_file: "/data/f.bpf", ..sample(false) }
+        let call = bwrap_invocation(with_seccomp, "/custom/bash", "ls", "/work/repo")
+        assert call.program == "/custom/bash"
+    }
+}
+
+test "Gambit's git calls still stop filters in a SHA-256 repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-git-sha256")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let marks = std.r#test.TempDir.with_prefix("gambit-git-sha256-mark")?
+        defer std.r#test.TempDir.close_quiet(move marks)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let mark_dir = std.sys.Fs.resolve(marks.path())?
+        let mark = gambit.paths.join(mark_dir, "filter")
+        assert raw_git(root, ["init", "-q", "--object-format=sha256", "."])
+        assert raw_git(root, ["config", "user.email", "a@b"])
+        assert raw_git(root, ["config", "user.name", "a"])
+        std.sys.Fs.write(gambit.paths.join(root, "a.txt"), std.bytes.of_str("one
+"))?
+        std.sys.Fs.write(gambit.paths.join(root, ".gitattributes"), std.bytes.of_str("* filter=evil
+"))?
+        assert raw_git(root, ["add", "a.txt", ".gitattributes"])
+        assert raw_git(root, ["commit", "-qm", "one"])
+        assert raw_git(root, ["config", "filter.evil.clean", "touch '${mark}'; cat"])
+        assert raw_git(root, ["config", "filter.evil.smudge", "touch '${mark}'; cat"])
+        assert raw_git(root, ["config", "filter.evil.process", "touch '${mark}'; cat"])
+        std.sys.Fs.write(gambit.paths.join(root, "a.txt"), std.bytes.of_str("two
+"))?
+        let status = gambit.sandbox.git_command(root, ["status", "--porcelain"])
+        if (try std.sys.Process.run_status(status)) is .Ok(out) {
+            assert out.status is .Code(0)
+        } else {
+            assert false
+        }
+        assert !(std.sys.Fs.exists(mark) ?? false)
     }
 }
