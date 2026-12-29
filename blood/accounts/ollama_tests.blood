@@ -33,13 +33,12 @@ test "Ollama's host and window are taken from the environment and its models" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-ollama")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let mine = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "box"), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "9000")] }
+        let mine = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", "box")] }
         assert mine.is_connected(.Ollama) && mine.is_from_outside(.Ollama) && mine.missing("ollama:llama3").is_none()
         assert access_with(.Ollama, mine.credential(.Ollama) ?? Credential {}).base_url == "http://box:11434"
         assert access_with(.Ollama, typed_credential(.Ollama, "http://localhost:11434/v1/")).base_url == "http://localhost:11434"
         assert access_with(.Ollama, typed_credential(.Ollama, "localhost:11435")).base_url == "http://localhost:11435"
-        assert mine.window("ollama:llama3") == 9_000
-        // Without the variable, the window is the one the server gave the model, asked about that model alone.
+        // The window is the one the server gave the model, asked about that model alone.
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let show = "{\"capabilities\":[\"completion\",\"tools\"],\"model_info\":{\"llama.context_length\":4096}}"
@@ -98,5 +97,43 @@ test "an Ollama model without a tag is the one with :latest" {
         assert asked.len() == 5 && asked.slice(0, 4).all({ one => !one.contains("/api/tags") })
         assert asked[0].contains("\"model\":\"m0:latest\"") && asked[2].contains("\"model\":\"m0:latest\"")
         assert asked[4].contains("\"model\":\"unknown:latest\"")
+    }
+}
+
+priv fn serve_ollama(listener: std.os.Fd, bodies: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    for body in bodies {
+        if answer_ollama(listener, "200 OK", body) is .Some(one) {
+            seen.push(one)
+        }
+    }
+    seen
+}
+
+test "GAMBIT_OLLAMA_CONTEXT_LENGTH counts for the list and the window, up to what a model can take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-ollama-wish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let plain = Keys { data_dir: dir.path().clone(), home: dir.path().clone(), variables: [("OLLAMA_HOST", host.clone())] }
+        let small = Keys { variables: [("OLLAMA_HOST", host.clone()), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "9000")], ..plain.clone() }
+        let large = Keys { variables: [("OLLAMA_HOST", host), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "500000")], ..plain.clone() }
+        let show = "{\"capabilities\":[\"tools\"],\"model_info\":{\"m.context_length\":65536}}"
+        let (listed, window, most, asked) = scope {
+            let server = fork { serve_ollama(listener, ["{\"models\":[{\"name\":\"m:latest\"}]}", "{\"models\":[]}", show.clone(), show.clone(), show.clone()]) }
+            let listed = small.fetch_models(.Ollama) ?? []
+            let window = small.window("ollama:m")
+            let most = large.window("ollama:m")
+            (listed, window, most, std.tasks.Task.join_ok(move server))
+        }
+        assert asked.len() == 5 && listed.len() == 1 && listed[0].context_length == 9_000
+        assert window == 9_000 && most == 65_536
+        // What is saved is what the server said, and the wish counts for it as well.
+        assert plain.saved_list(.Ollama).models[0].context_length == 32_768 && plain.first_models(.Ollama)[0].context_length == 32_768
+        assert small.first_models(.Ollama)[0].context_length == 9_000 && large.first_models(.Ollama)[0].context_length == 65_536
+        // Without a server there is only the wish.
+        assert Keys { variables: [("OLLAMA_HOST", "127.0.0.1:1"), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "9000")], ..plain }.window("ollama:m") == 9_000
     }
 }

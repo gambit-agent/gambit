@@ -174,11 +174,13 @@ fn parse_show(text: str) -> OllamaShow {
     out
 }
 
+const LATEST: str = ":latest"
+
 /// Ollama calls a model without a tag the same as the one tagged `:latest`.
 pub fn ollama_tagged(name: str) -> str {
     let at: Option<u64> = try { .Some(name.rfind("/")?) } catch { std.NotFound { .. } => .None }
     let tail = if at is .Some(slash) { name[slash + 1..].clone() } else { name.clone() }
-    if tail.contains(":") { name.clone() } else { "${name}:latest" }
+    if tail.contains(":") { name.clone() } else { "${name}${LATEST}" }
 }
 
 fn loaded_context(list: OllamaRunningList, name: str) -> u64 {
@@ -191,18 +193,26 @@ fn loaded_context(list: OllamaRunningList, name: str) -> u64 {
     0
 }
 
-fn show_window(show: OllamaShow, loaded: u64) -> u64 {
+/// `wished` is what the user wants for all models, or 0. No model gets more than it can take.
+fn show_window(show: OllamaShow, loaded: u64, wished: u64 = 0) -> u64 {
+    if wished > 0 {
+        return fitting(wished, show.window)
+    }
     let most = if show.window > 0 { show.window } else { std.num.max(loaded, OLLAMA_FALLBACK_CONTEXT) }
     // A model that is loaded with more goes on with that, so it need not be loaded again.
     std.num.min(most, if show.chosen > 0 { show.chosen } else { std.num.max(loaded, OLLAMA_USUAL_WINDOW) })
 }
 
+/// `size`, or the most a model takes when that is known and less.
+fn fitting(size: u64, largest: u64) -> u64 { if largest > 0 { std.num.min(size, largest) } else { size } }
+
 fn ollama_root(access: Access) -> str {
     if access.base_url.ends_with("/") { access.base_url[0..access.base_url.len() - 1].clone() } else { access.base_url.clone() }
 }
 
-/// The window one model really gets, without asking the server about any other.
-pub fn ollama_window(access: Access, name: str) -> u64 needs {
+/// The window one model really gets, without asking the server about any other. `wished` is what the
+/// user wants for all models, or 0. Answers 0 when the server does not tell.
+pub fn ollama_window(access: Access, name: str, wished: u64 = 0) -> u64 needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -215,21 +225,38 @@ pub fn ollama_window(access: Access, name: str) -> u64 needs {
     if status < 200 || status >= 300 {
         return 0
     }
+    let show = parse_show(text)
+    // How it is loaded now makes no difference to a wish.
+    if wished > 0 {
+        return show_window(show, 0, wished)
+    }
     let root = ollama_root(access)
     let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
     let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
-    show_window(parse_show(text), loaded_context(running, tagged))
+    show_window(show, loaded_context(running, tagged))
 }
 
-fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
-    let window = show_window(show, loaded)
+const NO_TOOLS: str = "no tools"
+
+fn ollama_warning(has_tools: bool, window: u64) -> str {
     let reasons: Vec<str> = []
-    if !show.capabilities.is_empty() && !show.capabilities.contains("tools") {
-        reasons.push("no tools")
+    if !has_tools {
+        reasons.push(NO_TOOLS.clone())
     }
     if window < OLLAMA_MIN_WINDOW {
         reasons.push("window too small (${window} tokens)")
     }
+    std.text.join(reasons, "; ")
+}
+
+/// A listed model with the window the user wants for all of them.
+pub fn with_window(model: ModelInfo, wished: u64) -> ModelInfo {
+    let window = fitting(wished, model.largest)
+    ModelInfo { context_length: window, warning: ollama_warning(!model.warning.starts_with(NO_TOOLS), window), ..model.clone() }
+}
+
+fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
+    let window = show_window(show, loaded)
     let said = efforts_of(ModelName { provider: .Ollama, name: name.clone() })
     let efforts = if show.efforts.known.is_empty() { said } else { show.efforts }
     ModelInfo {
@@ -238,7 +265,8 @@ fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
         context_length: window,
         efforts: efforts.known.clone(),
         usual_effort: efforts.usual.clone(),
-        warning: std.text.join(reasons, "; "),
+        warning: ollama_warning(show.capabilities.is_empty() || show.capabilities.contains("tools"), window),
+        largest: show.window,
     }
 }
 

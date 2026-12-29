@@ -39,7 +39,18 @@ fn Keys.drop_models(keys: Keys, provider: gambit.providers.Provider) needs { std
 /// the usual ones.
 pub fn Keys.first_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs { std.sys.Fs } {
     let saved = keys.saved_list(provider)
-    if saved.models.is_empty() { gambit.providers.usual_models(provider) } else { saved.models.clone() }
+    let models = if saved.models.is_empty() { gambit.providers.usual_models(provider) } else { saved.models.clone() }
+    keys.as_wished(provider, models)
+}
+
+/// The window the user wants for all models of Ollama, or 0.
+fn Keys.wished_window(keys: Keys) -> u64 { std.num.parse_u64(keys.variable("GAMBIT_OLLAMA_CONTEXT_LENGTH") ?? "") ?? 0 }
+
+/// The list as it counts now. The saved one stays as the server told it, so it is right again once
+/// the wish is gone.
+fn Keys.as_wished(keys: Keys, provider: gambit.providers.Provider, move models: Vec<gambit.providers.ModelInfo>) -> Vec<gambit.providers.ModelInfo> {
+    let size = keys.wished_window()
+    if provider != gambit.providers.Provider.Ollama || size == 0 { models } else { models.map { model => gambit.providers.with_window(model, size) } }
 }
 
 /// The provider's models, fresh from there.
@@ -104,7 +115,7 @@ fn Keys.finish_fetch(keys: Keys, provider: gambit.providers.Provider, move model
         }
     }
     keys.save_list(provider, SavedList { at: wall_ms(), models: models.clone() })
-    models
+    keys.as_wished(provider, models)
 }
 
 /// The provider's models as they were not long ago. Empty when nothing is known.
@@ -148,16 +159,6 @@ fn plain_name(id: str) -> str {
 fn find_model(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<gambit.providers.ModelInfo> {
     if gambit.providers.find_listed(models, id) is .Some(found) {
         return .Some(found.clone())
-    }
-    let wanted = gambit.providers.model_name(id)
-    if wanted.provider == gambit.providers.Provider.Ollama {
-        let tagged = gambit.providers.ollama_tagged(wanted.name)
-        for model in models {
-            let known = gambit.providers.model_name(model.id)
-            if known.provider == gambit.providers.Provider.Ollama && gambit.providers.ollama_tagged(known.name) == tagged {
-                return .Some(model.clone())
-            }
-        }
     }
     let plain = plain_name(gambit.providers.without_routes(id))
     for model in models {
@@ -217,17 +218,12 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
             return size
         }
     }
-    if model.provider == gambit.providers.Provider.Ollama && keys.variable("GAMBIT_OLLAMA_CONTEXT_LENGTH") is .Some(text) {
-        let size = std.num.parse_u64(text) ?? 0
-        if size > 0 {
-            return size
-        }
-    }
     // An Ollama server is asked only about the one model in use.
     if model.provider == gambit.providers.Provider.Ollama {
+        let wished = keys.wished_window()
         match try keys.access(.Ollama) {
             .Ok(access) => {
-                let size = gambit.providers.ollama_window(access, gambit.providers.ollama_tagged(model.name))
+                let size = gambit.providers.ollama_window(access, model.name, wished)
                 if size > 0 {
                     return size
                 }
@@ -235,7 +231,7 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
             .Err(_) => (),
         }
         // The same fallback the Ollama request uses when nothing is known.
-        return gambit.providers.OLLAMA_FALLBACK_CONTEXT
+        return if wished > 0 { wished } else { gambit.providers.OLLAMA_FALLBACK_CONTEXT }
     }
     // At home a model may have been loaded with another window since.
     let own = if is_local { keys.fetch_models_plain(model.provider) ?? [] } else { keys.known_models(model.provider) }

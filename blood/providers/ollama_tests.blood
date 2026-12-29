@@ -142,6 +142,19 @@ priv fn answer(listener: std.os.Fd, status: str, headers: str, body: str) -> Opt
     .Some(asked)
 }
 
+test "a wish for all models is brought to what each can take" {
+    let show = parse_show("{\"model_info\":{\"llama.context_length\":40000},\"parameters\":\"num_ctx 4096\"}")
+    assert show_window(show, 0) == 4_096 && show_window(show, 0, 16_000) == 16_000 && show_window(show, 0, 100_000) == 40_000
+    // Nobody knows better than the user when the server does not say.
+    assert show_window(OllamaShow {}, 0, 100_000) == 100_000
+    let small = ollama_model_info("m:latest", show, 0)
+    assert small.context_length == 4_096 && small.largest == 40_000 && small.warning == "window too small (4096 tokens)"
+    let more = with_window(small, 100_000)
+    assert more.context_length == 40_000 && more.warning == ""
+    let mute = ollama_model_info("m:latest", OllamaShow { capabilities: ["completion"], window: 40_000 }, 0)
+    assert with_window(mute, 5_000).warning == "no tools; window too small (5000 tokens)" && with_window(mute, 9_000).warning == "no tools"
+}
+
 test "a window that the user chose for a model counts" {
     let show = parse_show("{\"model_info\":{\"llama.context_length\":131072},\"parameters\":\"num_ctx    65536\\nstop \\\"x\\\"\"}")
     assert show.window == 131_072 && show.chosen == 65_536
@@ -399,4 +412,13 @@ test "Ollama asks about several models at once for the list" {
         assert models.len() == 4 && models[0].context_length == OLLAMA_USUAL_WINDOW
         assert result.0 >= 2 && result.1.len() == 4
     }
+}
+
+test "a model list finds an Ollama model written with or without its tag" {
+    let models: Vec<ModelInfo> = [ModelInfo { id: "ollama:m:latest", name: "m:latest", context_length: 32_768 }]
+    assert find_listed(models, "ollama:m") == .Some(ModelInfo { id: "ollama:m", name: "m:latest", context_length: 32_768 })
+    assert find_listed(models, "ollama:m:latest") is .Some(found) && found.context_length == 32_768
+    let bare: Vec<ModelInfo> = [ModelInfo { id: "ollama:m", name: "m", context_length: 9_000 }]
+    assert find_listed(bare, "ollama:m:latest") is .Some(found) && found.id == "ollama:m:latest" && found.context_length == 9_000
+    assert find_listed(models, "ollama:other").is_none()
 }
