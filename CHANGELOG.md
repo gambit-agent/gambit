@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The last output of a command is no longer lost when the command was silent for a while, left something running in the background and ended right after it.
+
 ## [0.29.0] — 2026-12-29
 
 ### Security

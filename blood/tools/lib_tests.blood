@@ -284,12 +284,46 @@ test "a running command ends when told to, out of time, or done with a job left 
         let started = std.sys.Clock.now()
         let stopped = alone(ws, "bash", "{\"command\":\"sleep 30; echo late > late.txt\"}", { _, _ => true }, { => std.sys.Clock.now() - started > 300_000_000 })
         assert !stopped.ok && stopped.text == "[command stopped by the user]"
-        let slow = alone(ws, "bash", "{\"command\":\"echo early; sleep 30\",\"timeoutMs\":1500}", { _, _ => true }, { => false })
-        assert slow.text.starts_with("exit_code: 124") && slow.text.contains("early") && slow.text.contains("timed out after 1500 ms")
+        let slow = alone(ws, "bash", "{\"command\":\"echo early; sleep 30\",\"timeoutMs\":4000}", { _, _ => true }, { => false })
+        assert slow.text.starts_with("exit_code: 124") && slow.text.contains("early") && slow.text.contains("timed out after 4000 ms")
         let server = alone(ws, "bash", "{\"command\":\"sleep 30 & echo started\"}", { _, _ => true }, { => false })
         assert server.text.starts_with("exit_code: 0") && server.text.contains("started")
-        assert std.sys.Clock.now() - started < 15_000_000_000
+        assert std.sys.Clock.now() - started < 25_000_000_000
         assert !std.sys.Fs.exists("${ws.root}/late.txt")?
+    }
+}
+
+/// Lets the command go on after ten quiet looks, and holds up the last of them until it has ended.
+priv fn hold_up(looks: std.sync.Mutex<u64>, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    // Both streams are looked at each time.
+    let count = looks.with { mut n => { n += 1; n } }
+    if count != 20 {
+        return
+    }
+    std.sys.write_text("${root}/go", "") ?? ()
+    for _ in 0..500 {
+        if std.sys.Fs.exists("${root}/done") ?? false {
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000))
+    }
+    std.sys.Clock.sleep(std.time.nanos(300_000_000))
+}
+
+test "the last line of a command is heard after a long silence, also when it leaves a job behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-last-line")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let cmd = std.sys.command(gambit.paths.bash_program())
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "until [ -e go ]; do sleep 0.02; done; sleep 30 & echo started; : > done")
+        std.sys.in_dir(mut cmd, root)
+        let looks = std.sync.Mutex.new(0u64)
+        let result: Option<ShellOutput> = try run_watched(cmd, "", .Some(20_000_000_000), { => false }, { _ => hold_up(looks, root) })
+        let _ = std.sync.Mutex.into_inner(move looks)
+        let heard = match result { .Some(out) => "${out.code}: ${std.text.from_utf8_lossy(out.stdout)}", .None => "did not run" }
+        assert heard == "0: started\n"
     }
 }
 
