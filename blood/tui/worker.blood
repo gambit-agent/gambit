@@ -422,14 +422,15 @@ fn run_loop(
 }
 
 /// Shows the conversation as it is saved now. Answers with what the model sees of it.
-fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> Vec<gambit.providers.Message> needs { terminal.TermWakeSys, std.sys.Fs } {
+fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> (Vec<gambit.providers.Message>, str) needs { terminal.TermWakeSys, std.sys.Fs } {
     let records = session.records() ?? []
     let messages = gambit.session.to_messages(records)
     let used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
-    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used, title: gambit.session.title_of(records) })
+    let title = gambit.session.title_of(records)
+    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used, title: title.clone() })
     // An ended turn that has nothing to add. Reports wait until the user goes on.
     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
-    messages
+    (messages, title)
 }
 
 /// Tells the hooks that another conversation takes the place of `session`.
@@ -453,6 +454,7 @@ pub fn work(
     settings: gambit.launch.Ready,
     first: gambit.session.Session,
     earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
+    title: str,
 ) needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -473,6 +475,7 @@ pub fn work(
     let messages: Vec<gambit.providers.Message> = earlier.recv() ?? []
     let source = if messages.is_empty() { "startup" } else { "resume" }
     let session = first.clone()
+    let shown_title = title.clone()
     let root = ready.agent.workspace.root.clone()
     ready.brief(session, current_mode(controls))
     for problem in ready.agent.hooks.problems {
@@ -629,7 +632,11 @@ pub fn work(
                 tell(line, Msg.Sessions { items })
             }
             .Rewind => match try gambit.launch.rewind(ready, board, mut session) {
-                .Ok(true) => messages = show_again(line, ready, session),
+                .Ok(true) => {
+                    let (again, found) = show_again(line, ready, session)
+                    messages = again
+                    shown_title = found
+                },
                 .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
@@ -637,7 +644,9 @@ pub fn work(
                 .Ok(said) => if said.is_empty() {
                     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Nothing to redo. /redo works right after Esc Esc, before the next message."), interrupted: false })
                 } else {
-                    messages = show_again(line, ready, session)
+                    let (again, found) = show_again(line, ready, session)
+                    messages = again
+                    shown_title = found
                     tell(line, Msg.Note { text: said })
                 },
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
@@ -657,7 +666,9 @@ pub fn work(
                     .Ok((opened, records)) => {
                         leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage(), title: gambit.session.title_of(records) })
+                        let found = gambit.session.title_of(records)
+                        shown_title = found.clone()
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage(), title: found })
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
@@ -673,6 +684,7 @@ pub fn work(
                         leave(line, controls, ready, session, "clear")
                         tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
                         messages = []
+                        shown_title = ""
                         session = started.clone()
                         source = "clear"
                         ready.briefing.refresh()
@@ -686,6 +698,21 @@ pub fn work(
             .ListHooks => tell(line, Msg.Note { text: gambit.launch.describe_hooks(ready) }),
             .ListLanguageServers => tell(line, Msg.Note { text: board.outer.lsp.describe() }),
             .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
+            .Rename { title: wanted } => match try session.set_title(wanted) {
+                .Ok(_) => {
+                    shown_title = session.title.clone()
+                    tell(line, Msg.TitleSet { session: session.id.clone(), title: session.title.clone() })
+                    tell(line, Msg.Note { text: "Renamed the conversation to \"${session.title}\"." })
+                }
+                .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+            },
+        }
+        if shown_title.is_empty() && session.title.is_empty() {
+            let auto = gambit.session.title_of(session.records() ?? [])
+            if !auto.is_empty() {
+                shown_title = auto.clone()
+                tell(line, Msg.TitleSet { session: session.id.clone(), title: auto })
+            }
         }
     }
 }
