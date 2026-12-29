@@ -242,6 +242,25 @@ fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
     }
 }
 
+/// The names of an Ollama server's models.
+fn ollama_names(access: Access) -> Vec<str> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let tags = std.json.decode<OllamaTags>(fetch("${ollama_root(access)}/api/tags", .Ollama, access)?) ?? OllamaTags {}
+    let names: Vec<str> = []
+    for tag in tags.models {
+        let name = if !tag.name.is_empty() { tag.name.clone() } else { tag.model.clone() }
+        if !name.is_empty() && !names.contains(name) {
+            names.push(name)
+        }
+    }
+    names
+}
+
 /// Models of an Ollama server, with the window each really gets and what it cannot do. What a model
 /// can do is asked about several at once, because every answer is a trip to the server.
 fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
@@ -253,16 +272,9 @@ fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
     http.HostLookup,
 } fails { ChatError } {
     let root = ollama_root(access)
-    let tags = std.json.decode<OllamaTags>(fetch("${root}/api/tags", .Ollama, access)?) ?? OllamaTags {}
+    let names = ollama_names(access)?
     let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
     let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
-    let names: Vec<str> = []
-    for tag in tags.models {
-        let name = if !tag.name.is_empty() { tag.name.clone() } else { tag.model.clone() }
-        if !name.is_empty() && !names.contains(name) {
-            names.push(name)
-        }
-    }
     let requests: Vec<http.ClientRequest> = []
     for name in names {
         let request = with_access(http.ClientRequest.post("${root}/api/show"), .Ollama, access)?
@@ -283,35 +295,6 @@ fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
         } else {
             OllamaShow {}
         }
-        out.push(ollama_model_info(name, show, loaded_context(running, name)))
-    }
-    out.sort_by { a, b => a.id.cmp(b.id) }
-    out
-}
-
-/// The same list, one model after another, for paths that hold no `http.Client`.
-fn ollama_models_plain(access: Access) -> Vec<ModelInfo> needs {
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    http.HostLookup,
-} fails { ChatError } {
-    let root = ollama_root(access)
-    let tags = std.json.decode<OllamaTags>(fetch("${root}/api/tags", .Ollama, access)?) ?? OllamaTags {}
-    let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
-    let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
-    let names: Vec<str> = []
-    for tag in tags.models {
-        let name = if !tag.name.is_empty() { tag.name.clone() } else { tag.model.clone() }
-        if !name.is_empty() && !names.contains(name) {
-            names.push(name)
-        }
-    }
-    let out: Vec<ModelInfo> = []
-    for name in names {
-        let (status, shown) = post_json(.Ollama, access, "api/show", "{\"model\":${std.json.encode(name)}}")?
-        let show = if status >= 200 && status < 300 { parse_show(shown) } else { OllamaShow {} }
         out.push(ollama_model_info(name, show, loaded_context(running, name)))
     }
     out.sort_by { a, b => a.id.cmp(b.id) }
