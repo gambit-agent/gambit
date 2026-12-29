@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A base URL that is not encrypted, or is no address at all, is refused at once. Before, Gambit tried it four times over 14 seconds and more. (#94)
 - `http://[::1]`, all of `127.0.0.0/8` and `http://LOCALHOST` count as this computer. (#94)
 - What a workflow paid for web searches of its own script was in no book: `/cost` did not show it, and limits did not count it. (#93)
+- When a script or a workflow of the model fails, it says how many of its calls ran. Before, calls that were not allowed to begin counted too, so the model was told that something may have changed when nothing had run. (#92)
 
 ## [0.28.1] — 2026-12-29
 
