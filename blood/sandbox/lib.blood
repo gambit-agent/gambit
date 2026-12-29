@@ -59,6 +59,9 @@ pub struct Gate {
     pub temp_dirs: Vec<str> = [],
     /// A file outside the sandbox's writable folders holding the seccomp filter; empty for seatbelt.
     pub seccomp_file: str = "",
+    /// Where a copy of resolv.conf is staged and the path its symlink points at inside /run.
+    pub resolv_file: str = "",
+    pub resolv_target: str = "",
 }
 
 /// Whether a bash call runs under the sandbox, for `gambit.permissions`.
@@ -83,6 +86,9 @@ pub struct Policy {
     pub anchors: Vec<str> = [],
     /// The seccomp filter bubblewrap reads from a file descriptor; empty when none is needed.
     pub seccomp_file: str = "",
+    /// The staged resolv.conf and its target inside /run, when network is on and the link points there.
+    pub resolv_file: str = "",
+    pub resolv_target: str = "",
     pub network: bool,
 }
 
@@ -205,6 +211,29 @@ pub fn write_seccomp(data_dir: str) -> Option<str> needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => .None,
     }
+}
+
+/// Copies `/etc/resolv.conf` into `data_dir/tmp` when its link points into `/run`, which the
+/// sandbox hides. Answers with the staged file and the path inside `/run` the link points at.
+pub fn stage_resolv(data_dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve("/etc/resolv.conf")? } catch { std.sys.IoError { .. } => return .None }
+    if !real.starts_with("/run/") {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(real)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let folder = gambit.paths.join(data_dir, "tmp")
+    let path = gambit.paths.join(folder, "resolv.conf")
+    let ok = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { .Some((path, real)) } else { .None }
 }
 
 /// A trivial command built with the real policy generation and invocation, so a probe checks the
@@ -403,12 +432,12 @@ pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
     if is_dir(git) {
         // An existing repository: git keeps working inside `.git`, but it cannot be renamed, and the
         // files that run code later stay read-only.
-        return Policy { workspace: root, writable, protected: inner, anchors: [git], seccomp_file: policy.seccomp_file.clone(), network: policy.network }
+        return Policy { workspace: root, writable, protected: inner, anchors: [git], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
     }
     // No repository, or a worktree's `.git` file: `.git` itself stays read-only, so `git init` and
     // edits of the pointer fail.
     let protected: Vec<str> = [git, gambit.paths.join(root, ".gambit")]
-    Policy { workspace: root, writable, protected, anchors: [], seccomp_file: policy.seccomp_file.clone(), network: policy.network }
+    Policy { workspace: root, writable, protected, anchors: [], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
 }
 
 /// Answers with the placeholder paths created for `ensure_protected`, to remove after the command.
@@ -537,6 +566,28 @@ pub fn seatbelt_invocation(policy: Policy, bash: str, command: str) -> Invocatio
     Invocation { program: SEATBELT_EXEC.clone(), args }
 }
 
+/// Parent folders of `target` inside /run, outermost first, to create with `--dir`.
+fn run_parents(target: str) -> Vec<str> {
+    let inside: Vec<str> = []
+    let at = std.path.parent_in(std.path.PathFlavor.Posix, target) ?? return []
+    loop {
+        if at.is_empty() || at == "/run" || !at.starts_with("/run/") {
+            break
+        }
+        inside.push(at.clone())
+        let up = std.path.parent_in(std.path.PathFlavor.Posix, at) ?? break
+        if up == at {
+            break
+        }
+        at = up
+    }
+    let out: Vec<str> = []
+    for i in 0..inside.len() {
+        out.push(inside[inside.len() - 1 - i].clone())
+    }
+    out
+}
+
 fn shell_quote(text: str) -> str {
     let out = "'"
     for part in text.split("'") {
@@ -555,14 +606,19 @@ fn shell_quote(text: str) -> str {
 /// dropped.
 pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<str> {
     let args: Vec<str> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    // Name resolution when the network is on reads resolv.conf, which may link into /run.
-    if policy.network {
-        args.push("--ro-bind-try")
-        args.push("/etc/resolv.conf")
-        args.push("/etc/resolv.conf")
-    }
     args.push("--tmpfs")
     args.push("/run")
+    // Name resolution when the network is on may need resolv.conf, whose link points into the
+    // hidden /run. A staged copy is bound at its target path, with the parent folders created.
+    if policy.network && !policy.resolv_target.is_empty() && !policy.resolv_file.is_empty() {
+        for dir in run_parents(policy.resolv_target.clone()) {
+            args.push("--dir")
+            args.push(dir.clone())
+        }
+        args.push("--ro-bind-try")
+        args.push(policy.resolv_file.clone())
+        args.push(policy.resolv_target.clone())
+    }
     for root in policy.writable {
         args.push("--bind")
         args.push(root.clone())
