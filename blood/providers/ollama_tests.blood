@@ -323,10 +323,25 @@ test "Ollama keeps call ids unique and names only the result's own call" {
     assert field(body, "messages.2.tool_name") == "\"write\"" && field(body, "messages.5.tool_name") == "\"read\""
     assert key_count(body, 2, "tool_name") == 1 && key_count(body, 5, "tool_name") == 1
     // Unnamed calls of later turns avoid the ids already in the conversation.
-    let used = message_call_ids([user_message("x"), assistant_message(.None, [ToolCall { id: "call_0", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }]), tool_message("call_0", "y")])
+    let before = [user_message("x"), assistant_message(.None, [ToolCall { id: "call_0", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }]), tool_message("call_0", "y")].to_vec()
     let draft = Draft { calls: [PartialCall { name: "read", arguments: "{}" }, PartialCall { name: "bash", arguments: "{}" }], finish_reason: .Some("tool_calls") }
-    let turn = draft.turn("ollama:m", used)
+    let turn = draft.turn("ollama:m", before)
     assert turn.message.tool_calls.map({ call => call.id.clone() }) == ["call_1", "call_2"]
+    // Also those of the same answer.
+    let mixed = Draft { calls: [PartialCall { name: "read" }, PartialCall { id: "call_0", name: "bash" }] }
+    assert mixed.turn("ollama:m").message.tool_calls.map({ call => call.id.clone() }) == ["call_1", "call_0"]
+}
+
+test "the ids of a conversation are only collected for a call without one" {
+    let before: Vec<Message> = []
+    for i in 0..2_000u64 {
+        before.push(assistant_message(.None, [ToolCall { id: "a-call-with-a-rather-long-id-${i}", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }]))
+    }
+    let draft = Draft { calls: [PartialCall { id: "x", name: "read", arguments: "{}" }] }
+    let span = std.perf.Span.begin()
+    let turn = draft.turn("openai:gpt-5.6", before)
+    let used = span.end()
+    assert turn.message.tool_calls[0].id == "x" && used.heap_bytes < 20_000
 }
 
 priv fn reply_to(move fd: std.os.Fd, body: str) needs { std.sys.Net } {
