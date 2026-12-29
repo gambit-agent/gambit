@@ -244,7 +244,8 @@ fn ollama_array(items: Vec<std.json.Value>) -> std.json.Value {
 /// What to send to `/api/chat`.
 fn ollama_body(request: ChatRequest, model: ModelName) -> str {
     let messages: Vec<std.json.Value> = []
-    let call_names: Vec<(str, str)> = []
+    // Only the calls of the answer just before a result can be the ones it belongs to.
+    let previous_calls: Vec<(str, str)> = []
     if !request.system.is_empty() {
         let sys = std.json.object()
         sys.push("role", .Str("system"))
@@ -256,21 +257,26 @@ fn ollama_body(request: ChatRequest, model: ModelName) -> str {
         let item = std.json.object()
         item.push("role", .Str(message.role.clone()))
         item.push("content", .Str(text))
-        if message.role == "assistant" && !message.tool_calls.is_empty() {
-            let calls: Vec<std.json.Value> = []
-            for call in message.tool_calls {
-                let function = std.json.object()
-                function.push("name", .Str(call.function.name.clone()))
-                function.push("arguments", ollama_arguments(call.function.arguments))
-                let entry = std.json.object()
-                if !call.id.is_empty() {
-                    entry.push("id", .Str(call.id.clone()))
-                    call_names.push((call.id.clone(), call.function.name.clone()))
+        if message.role == "assistant" {
+            previous_calls = []
+            if !message.tool_calls.is_empty() {
+                let calls: Vec<std.json.Value> = []
+                for call in message.tool_calls {
+                    let function = std.json.object()
+                    function.push("name", .Str(call.function.name.clone()))
+                    function.push("arguments", ollama_arguments(call.function.arguments))
+                    let entry = std.json.object()
+                    if !call.id.is_empty() {
+                        entry.push("id", .Str(call.id.clone()))
+                        previous_calls.push((call.id.clone(), call.function.name.clone()))
+                    }
+                    entry.push("function", function.finish())
+                    calls.push(entry.finish())
                 }
-                entry.push("function", function.finish())
-                calls.push(entry.finish())
+                item.push("tool_calls", ollama_array(calls))
             }
-            item.push("tool_calls", ollama_array(calls))
+        } else if message.role != "tool" {
+            previous_calls = []
         }
         if message.role == "user" && !message.pictures.is_empty() {
             let images: Vec<std.json.Value> = message.pictures.map { picture => std.json.Value.Str { value: picture.data.clone() } }
@@ -279,10 +285,14 @@ fn ollama_body(request: ChatRequest, model: ModelName) -> str {
         if message.role == "tool" {
             if message.tool_call_id is .Some(id) {
                 item.push("tool_call_id", .Str(id.clone()))
-                for (known, name) in call_names.clone() {
+                let call_name: Option<str> = .None
+                for (known, name) in previous_calls {
                     if known == id {
-                        item.push("tool_name", .Str(name.clone()))
+                        call_name = .Some(name.clone())
                     }
+                }
+                if call_name is .Some(name) {
+                    item.push("tool_name", .Str(name.clone()))
                 }
             }
         }
