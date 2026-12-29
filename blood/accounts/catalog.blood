@@ -31,9 +31,13 @@ fn Keys.save_list(keys: Keys, provider: gambit.providers.Provider, list: SavedLi
     // Without it the list is only asked for more often.
     std.sys.Fs.make_dir_all(gambit.paths.join(keys.data_dir, "cache")) ?? return
     std.sys.Fs.write_atomic(keys.list_file(provider), std.json.encode(list)) ?? ()
+    keys.forget_images()
 }
 
-fn Keys.drop_models(keys: Keys, provider: gambit.providers.Provider) needs { std.sys.Fs } { std.sys.Fs.remove(keys.list_file(provider)) ?? () }
+fn Keys.drop_models(keys: Keys, provider: gambit.providers.Provider) needs { std.sys.Fs } {
+    std.sys.Fs.remove(keys.list_file(provider)) ?? ()
+    keys.forget_images()
+}
 
 /// What to offer before the provider has been asked: its list from last time, however old, or else
 /// the usual ones.
@@ -115,6 +119,13 @@ fn find_model(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<gambit
     .None
 }
 
+fn found_images(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<bool> {
+    match find_model(models, id) {
+        .Some(found) => found.images,
+        .None => .None,
+    }
+}
+
 /// What OpenRouter's list tells about a model of anyone.
 fn Keys.routed_twin(keys: Keys, model: gambit.providers.ModelName) -> Option<gambit.providers.ModelInfo> needs {
     http.Tls,
@@ -168,24 +179,117 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
     keys.usual_window(model)
 }
 
+/// When a list was last seen to be what it was.
+@derive(Copy, std.Eq, std.Show)
+struct Stamp {
+    len: u64 = 0,
+    modified: i64 = 0,
+    changed: i64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+struct Seen {
+    key: str,
+    value: Option<bool>,
+    own: Stamp,
+    shared: Stamp,
+}
+
+struct SeenCache {
+    entries: Vec<Seen> = [],
+}
+
+@derive(Copy)
+struct Hit {
+    found: bool = false,
+    value: Option<bool> = .None,
+}
+
+/// One in-memory cache for one set of keys; copies of the keys share it.
+priv fn new_image_cache() -> u64 {
+    match std.hot.try_box_new_shared(SeenCache {}) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => Stamp { len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns },
+        .Err(_) => Stamp {},
+    }
+}
+
+fn Keys.image_stamps(keys: Keys, provider: gambit.providers.Provider) -> (Stamp, Stamp) needs { std.sys.Fs } {
+    let own = stamp_of(keys.list_file(provider))
+    let shared = if provider == gambit.providers.Provider.OpenRouter { own } else { stamp_of(keys.list_file(.OpenRouter)) }
+    (own, shared)
+}
+
+fn Keys.cached_images(keys: Keys, key: str, own: Stamp, shared: Stamp) -> Option<Option<bool>> {
+    if keys.cache == 0 {
+        return .None
+    }
+    let got: Option<Hit> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for i in 0..cache.entries.len() {
+            if cache.entries[i].key == key && cache.entries[i].own == own && cache.entries[i].shared == shared {
+                return Hit { found: true, value: cache.entries[i].value }
+            }
+        }
+        Hit {}
+    })
+    match got {
+        .Some(hit) => if hit.found { .Some(hit.value) } else { .None },
+        .None => .None,
+    }
+}
+
+fn Keys.remember_images(keys: Keys, key: str, value: Option<bool>, own: Stamp, shared: Stamp) {
+    if keys.cache == 0 {
+        return
+    }
+    let entry = Seen { key: key.clone(), value, own, shared }
+    let _ = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for i in 0..cache.entries.len() {
+            if cache.entries[i].key == key {
+                cache.entries[i] = entry.clone()
+                return ()
+            }
+        }
+        cache.entries.push(entry.clone())
+    })
+}
+
+fn Keys.forget_images(keys: Keys) {
+    if keys.cache == 0 {
+        return
+    }
+    for _ in 0..4 {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache => cache.entries.clear() }) is .Some(_) {
+            break
+        }
+    }
+}
+
 /// Whether a remembered list says a model takes images. `.None` when no list says.
 pub fn Keys.sees_images(keys: Keys, id: str) -> Option<bool> needs { std.sys.Fs } {
     let model = gambit.providers.model_name(id)
-    let own = keys.saved_list(model.provider)
-    match find_model(own.models, id) {
-        .Some(found) => if found.images is .Some(known) { return .Some(known) },
-        .None => (),
+    let (own, shared) = keys.image_stamps(model.provider)
+    let key = "${keys.data_dir}\n${id}"
+    if keys.cached_images(key, own, shared) is .Some(value) {
+        return value
     }
-    if model.provider == gambit.providers.Provider.OpenRouter {
-        return .None
+    let saved = keys.saved_list(model.provider)
+    let own_answer = found_images(saved.models, id)
+    let answer: Option<bool> = if own_answer.is_some() || model.provider == gambit.providers.Provider.OpenRouter {
+        own_answer
+    } else if model.routed_id() is .Some(routed) {
+        found_images(keys.saved_list(.OpenRouter).models, routed)
+    } else {
+        .None
     }
-    let .Some(routed) = model.routed_id() else { return .None }
-    let shared = keys.saved_list(.OpenRouter)
-    match find_model(shared.models, routed) {
-        .Some(found) => if found.images is .Some(known) { return .Some(known) },
-        .None => (),
-    }
-    .None
+    keys.remember_images(key, answer, own, shared)
+    answer
 }
 
 /// US dollars for a request. Providers other than OpenRouter do not say, so it is worked out.
