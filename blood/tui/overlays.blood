@@ -155,12 +155,66 @@ fn draw_options(s: AppState, mut v: tui.View<Msg>, efforts: Vec<Choice>, selecte
     draw_ends(mut v, theme, key_hints(hints), key_hints([("Esc", "close")]))
 }
 
+priv fn question_hint_groups(overflow: bool, at_end: bool, yes_only: bool) -> Vec<(str, str, u8)> {
+    let out: Vec<(str, str, u8)> = []
+    if !overflow || at_end {
+        out.push(("Y", "allow", 1))
+    }
+    out.push(("N", "deny", 2))
+    if !yes_only {
+        out.push(("Shift+Tab", "change mode", 0))
+    }
+    if overflow && !at_end {
+        out.push(("PgDn", "scroll", 0))
+        out.push(("End", "to the end to answer", 0))
+    } else if overflow {
+        out.push(("PgUp", "scroll back", 0))
+    }
+    out
+}
+
+priv fn hint_width(item: (str, str, u8)) -> u64 {
+    gambit.markdown.width_of(item.0) + 1 + gambit.markdown.width_of(item.1)
+}
+
+priv fn wrap_hints(groups: Vec<(str, str, u8)>, cols: u64) -> Vec<Vec<(str, str, u8)>> {
+    let out: Vec<Vec<(str, str, u8)>> = []
+    let line: Vec<(str, str, u8)> = []
+    let used: u64 = 0
+    for group in groups {
+        let width = hint_width(group)
+        let extra = if line.is_empty() { width } else { width + 2 }
+        if !line.is_empty() && used + extra > cols {
+            out.push(std.mem.replace(mut line, []))
+            line.push(group.clone())
+            used = width
+        } else {
+            line.push(group.clone())
+            used += extra
+        }
+    }
+    if !line.is_empty() {
+        out.push(line)
+    }
+    out
+}
+
+priv fn question_hint_rows(overflow: bool, at_end: bool, yes_only: bool, cols: u64) -> u64 {
+    wrap_hints(question_hint_groups(overflow, at_end, yes_only), cols).len()
+}
+
 fn draw_question(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
     let .Some(question) = s.question.clone() else { return }
     let theme = s.look.clone()
     let wanted: u64 = if question.change.is_some() { 130 } else { 90 }
     let popup = std.num.min(wanted, if width > 8 { width - 4 } else { width })
     let cols = if popup > 6 { popup - 6 } else { 1 }
+    if s.question_wrap_cols != cols || s.question_wrap_subject != question.subject {
+        s.question_wrap_lines = gambit.markdown.wrap_text(question.subject, cols)
+        s.question_wrap_subject = question.subject.clone()
+        s.question_wrap_cols = cols
+    }
+    let lines = std.mem.replace(mut s.question_wrap_lines, [])
     v.overlay("question", tui.Overlay {
         width: .fixed(popup.to_u16()),
         background: color(theme, .Header),
@@ -168,40 +222,59 @@ fn draw_question(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64)
         border_color: color(theme, .Warning),
         backdrop_alpha: BACKDROP,
         padding: .xy(2, 1),
-        gap: 1,
+        gap: 0,
     }) { mut v =>
-        draw_row(mut v, theme, Row { pieces: [Piece { text: if question.who.is_empty() { "Permission Required" } else { "Permission Required · ${question.who}" }, ink: .Accent, bold: true }] })
-        // The whole command is shown: what is cut off could be what matters. Long rules scroll.
-        let lines = gambit.markdown.wrap_text(question.subject, cols)
-        let chrome: u64 = if question.change.is_some() { 13 } else { 9 }
-        let room = if height > chrome + 5 { height - chrome } else { 1 }
-        let overflow = lines.len() > room
-        let max_scroll = if overflow { lines.len() - room } else { 0 }
+        draw_row(mut v, theme, Row { pieces: fit([
+            Piece { text: if question.who.is_empty() { "Permission Required" } else { "Permission Required · ${question.who}" }, ink: .Accent, bold: true },
+        ], cols) })
+        let available = if height > 2 { height - 2 } else { 1 }
+        let hint_max = std.num.max(
+            question_hint_rows(true, false, question.yes_only, cols),
+            question_hint_rows(true, true, question.yes_only, cols),
+        )
+        let because_lines: Vec<str> = if question.because is .Some(rule) {
+            gambit.markdown.wrap_text("Asked because of your rules: ${rule}", cols)
+        } else {
+            []
+        }
+        let always_rows: u64 = if question.always.is_some() { 1 } else { 0 }
+        // One row is kept for the line count when the subject needs scrolling.
+        let fixed = 1 + hint_max + because_lines.len() + always_rows + 1
+        let left = if available > fixed { available - fixed } else { 0 }
+        let diff_cap = if question.change.is_some() && left > 1 { left / 2 } else { 0 }
+        let diff_rows: Vec<Row> = if question.change is .Some(change) && diff_cap > 0 {
+            let rows = change_rows(change, diff_cap)
+            if rows.len() > diff_cap { change_rows(change, diff_cap - 1) } else { rows }
+        } else {
+            []
+        }
+        let subject_room = if left > diff_rows.len() { left - diff_rows.len() } else { 0 }
+        if subject_room == 0 && left > 0 {
+            subject_room = left
+        }
+        let overflow = lines.len() > subject_room
+        let max_scroll = if overflow { lines.len() - subject_room } else { 0 }
         let first = std.num.min(s.question_scroll, max_scroll)
         s.question_scroll = first
-        s.question_page = room
+        s.question_page = if subject_room > 0 { subject_room } else { 1 }
         s.question_lines = lines.len()
         s.question_ready = true
-        let end = std.num.min(first + room, lines.len())
-        let at_end = !overflow || first + room >= lines.len()
+        let end = std.num.min(first + subject_room, lines.len())
+        let at_end = !overflow || first + subject_room >= lines.len()
         if overflow {
-            let hint = if at_end { "end" } else { "↑↓ PgUp PgDn scroll · End goes to the end" }
-            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "  Lines ${first + 1}–${end} of ${lines.len()} · ${hint}", ink: .Status }], cols) })
+            let tail = if at_end { " · end" } else { "" }
+            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "  Lines ${first + 1}–${end} of ${lines.len()}${tail}", ink: .Status }], cols) })
         }
-        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-            for i in first..end {
-                draw_row(mut v, theme, Row { pieces: [Piece { text: lines[i].clone(), ink: .User }] })
+        for i in first..end {
+            draw_row(mut v, theme, Row { pieces: [Piece { text: lines[i].clone(), ink: .User }] })
+        }
+        if !diff_rows.is_empty() {
+            for row in diff_rows {
+                draw_row(mut v, theme, Row { pieces: fit(row.pieces, cols), ground: row.ground })
             }
         }
-        if question.change is .Some(change) {
-            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-                for row in change_rows(change, if height > 18 { height - 14 } else { 4 }) {
-                    draw_row(mut v, theme, Row { pieces: fit(row.pieces, cols), ground: row.ground })
-                }
-            }
-        }
-        if question.because is .Some(rule) {
-            draw_row(mut v, theme, Row { pieces: fit([Piece { text: "Asked because of your rules: ${rule}", ink: .Status }], cols) })
+        for line in because_lines {
+            draw_row(mut v, theme, Row { pieces: fit([Piece { text: line.clone(), ink: .Status }], cols) })
         }
         if question.always is .Some(rule) && at_end {
             draw_row(mut v, theme, Row { pieces: fit([
@@ -209,19 +282,18 @@ fn draw_question(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64)
             ], cols) })
             v.on_click(Msg.Click { hit: .Reply(.Always) })
         }
-        v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
-            if at_end {
-                draw_pieces(mut v, theme, key_hints([("Y", "allow")]))
-                v.on_click(Msg.Click { hit: .Reply(.Allow) })
-            }
-            draw_pieces(mut v, theme, key_hints([("N", "deny")]))
-            v.on_click(Msg.Click { hit: .Reply(.Deny) })
-            if !question.yes_only {
-                draw_pieces(mut v, theme, key_hints([("Shift+Tab", "change mode")]))
-            }
-            if overflow && !at_end {
-                draw_pieces(mut v, theme, key_hints([("↑↓ PgUp PgDn", "scroll"), ("End", "go to the end to answer")]))
+        for line in wrap_hints(question_hint_groups(overflow, at_end, question.yes_only), cols) {
+            v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2 }) { mut v =>
+                for (key, action, click) in line {
+                    draw_pieces(mut v, theme, key_hints([(key.clone(), action.clone())]))
+                    if click == 1 {
+                        v.on_click(Msg.Click { hit: .Reply(.Allow) })
+                    } else if click == 2 {
+                        v.on_click(Msg.Click { hit: .Reply(.Deny) })
+                    }
+                }
             }
         }
     }
+    s.question_wrap_lines = lines
 }

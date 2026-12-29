@@ -91,3 +91,57 @@ test "a key before the question is drawn does not answer it" {
     keys_without_draw(mut app, mut s, b"y")
     assert s.question.is_none() && s.reply == .Some(Reply.Allow)
 }
+
+test "a question fits every screen and scrolls all its lines before yes" {
+    let parts: Vec<str> = []
+    for i in 0..40u64 {
+        parts.push("Rule ${i} stays in sight")
+    }
+    let subject = std.text.join(parts, "\n")
+    let change = "--- a/file\n+++ b/file\n@@ -1,30 +1,30 @@\n-${std.text.join(parts.clone(), "\n-")}\n+${std.text.join(parts.clone(), "\n+")}"
+    for (cols, rows) in [(60u16, 14u16), (80u16, 14u16), (80u16, 24u16), (100u16, 24u16), (200u16, 60u16)] {
+        for with_diff in [false, true] {
+            let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            apply_msg(mut s, .Ask(Question { subject: subject.clone(), change: if with_diff { .Some(change.clone()) } else { .None }, always: .Some("Bash(rm:*)") }))
+            let _ = app.draw({ mut v => draw(mut s, mut v) })
+            let top = app.text()
+            assert top.contains("Permission Required") && top.contains("Rule 0") && top.contains("N deny")
+            assert question_at_end(s) || top.contains("End")
+            for _ in 0..60 {
+                if question_at_end(s) {
+                    break
+                }
+                real_keys(mut app, mut s, b"\x1b[6~")
+            }
+            assert question_at_end(s)
+            let bottom = app.text()
+            assert bottom.contains("Rule 39") && bottom.contains("Y allow") && bottom.contains("N deny")
+            if with_diff {
+                assert bottom.contains("Ctrl+O shows more") || bottom.contains("Rule 39")
+            }
+            keys_without_draw(mut app, mut s, b"y")
+            assert s.question.is_none() && s.reply == .Some(Reply.Allow)
+        }
+    }
+}
+
+test "wrapped question lines are kept until the text or width changes" {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    apply_msg(mut s, .Ask(Question { subject: "One line that fits." }))
+    let app = tui.TestApp.new<Msg>(100, 30)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert s.question_wrap_cols > 0 && !s.question_wrap_lines.is_empty()
+    // A second frame at the same width uses the same wrapped lines.
+    s.question_wrap_lines.push("CACHED MARKER")
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.text().contains("CACHED MARKER")
+    // A new width wraps again.
+    app.resize(60, 30)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert !s.question_wrap_lines.contains("CACHED MARKER")
+    // New text wraps again.
+    apply_msg(mut s, .Ask(Question { subject: "Another text entirely." }))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert s.question_wrap_lines.len() == 1 && app.text().contains("Another text")
+}
