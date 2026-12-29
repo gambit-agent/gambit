@@ -1,0 +1,306 @@
+/// Commands in a pseudo terminal, and the plain text the model reads from them.
+namespace gambit.tools
+
+/// How long `writeStdin` waits for output when it does not say.
+pub const DEFAULT_STDIN_WAIT_MS: u64 = 1_000
+
+/// Longest `writeStdin` waits, however much it asks for.
+pub const MAX_STDIN_WAIT_MS: u64 = 10_000
+
+/// Lines kept in the terminal emulator. Older ones are dropped; the board and results are capped
+/// anyway.
+const SCROLLBACK_LINES: u64 = 2_000
+
+/// Rows and columns of the pseudo terminal.
+const TTY_ROWS: u16 = 24
+const TTY_COLS: u16 = 80
+
+/// A request from `writeStdin` to a running terminal command.
+@derive(std.Eq, std.Show)
+pub struct StdinRequest {
+    pub id: u64,
+    pub text: str,
+    pub wait_ms: u64,
+}
+
+/// What a terminal command answers to `writeStdin`.
+@derive(std.Eq, std.Show)
+pub struct StdinReply {
+    /// What came since the last read, as plain text.
+    pub output: str,
+    pub running: bool,
+    /// How it ended, when it did.
+    pub code: Option<i64> = .None,
+    pub error: str = "",
+}
+
+/// What `writeStdin` tells the model.
+pub fn stdin_answer(reply: StdinReply) -> str {
+    let status = if reply.running {
+        "running"
+    } else {
+        match reply.code {
+            .Some(code) => "exited with code ${code}",
+            .None => "ended",
+        }
+    }
+    let output = if reply.output.is_empty() { "(no new output)" } else { clip(reply.output, MAX_RESULT_CHARS) }
+    let error = if reply.error.is_empty() { "" } else { "\nerror: ${reply.error}" }
+    "status: ${status}${error}\n\noutput:\n${output}"
+}
+
+/// A terminal screen that hands out plain text, with redrawn lines folded across reads.
+struct Plain {
+    term: vt.Terminal,
+    /// Complete lines already handed to the model.
+    sent_lines: u64 = 0,
+    /// The last partial line handed to the model.
+    sent_partial: str = "",
+    /// How many complete lines the terminal had last time, to notice dropped scrollback.
+    last_complete: u64 = 0,
+    /// The current line was redrawn or the cursor moved back.
+    volatile: bool = false,
+    /// The last byte was a carriage return, to fold `\r\n` split across reads.
+    after_cr: bool = false,
+}
+
+fn Plain.new() -> Plain {
+    let config = vt.Config { size: vt.GridSize { rows: TTY_ROWS.to_u64(), cols: TTY_COLS.to_u64() }, scrollback: .Lines(SCROLLBACK_LINES), color_scheme: .Dark }
+    Plain { term: vt.Terminal.with_config(config) }
+}
+
+fn Plain.feed(mut p: Plain, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if p.after_cr {
+            p.after_cr = false
+            if b == '\n' {
+                p.volatile = false
+                continue
+            }
+        }
+        if b == '\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == '\n' {
+                p.volatile = false
+            } else if i + 1 == bytes.len() {
+                p.after_cr = true
+                p.volatile = true
+            } else {
+                p.volatile = true
+            }
+        } else if b == '\n' {
+            p.volatile = false
+        }
+    }
+    p.term.feed(bytes)
+}
+
+/// Complete lines, the current line, and whether the current line is still being written.
+fn Plain.parts(p: Plain) -> (Vec<str>, str, bool) {
+    let full = p.term.format_plain(SCROLLBACK_LINES)
+    let lines = full.split("\n")
+    let last = lines.len()
+    while last > 0 && lines[last - 1].is_empty() {
+        last -= 1
+    }
+    lines.truncate(last)
+    if lines.is_empty() {
+        return ([], "", false)
+    }
+    let cursor = p.term.cursor()
+    let at = lines.len() - 1
+    let current = lines[at].clone()
+    let is_current = cursor.col > 0 || p.volatile
+    if is_current {
+        (lines.slice(0, at), current, true)
+    } else {
+        (lines, "", false)
+    }
+}
+
+/// All plain text so far, for the board.
+fn Plain.full(p: Plain) -> str {
+    let (complete, current, is_current) = p.parts()
+    let out = std.text.join(complete, "\n")
+    if is_current && !current.is_empty() {
+        out = if out.is_empty() { current.clone() } else { "${out}\n${current}" }
+    }
+    out
+}
+
+/// What came since the last call, as plain text.
+fn Plain.take_new(mut p: Plain) -> str {
+    let (complete, current, is_current) = p.parts()
+    if complete.len() < p.last_complete {
+        let dropped = p.last_complete - complete.len()
+        p.sent_lines = if p.sent_lines > dropped { p.sent_lines - dropped } else { 0 }
+    }
+    p.last_complete = complete.len()
+    let out: Vec<str> = []
+    let i = p.sent_lines
+    while i < complete.len() {
+        let line = complete[i].clone()
+        if !(i == p.sent_lines && !p.sent_partial.is_empty() && line == p.sent_partial) {
+            out.push(line)
+        }
+        i += 1
+    }
+    p.sent_lines = complete.len()
+    let old_partial = p.sent_partial.clone()
+    p.sent_partial = ""
+    if is_current && !p.volatile && !current.is_empty() {
+        if old_partial.is_empty() {
+            out.push(current.clone())
+        } else if current.starts_with(old_partial) {
+            out.push(current[old_partial.len()..].clone())
+        } else if current != old_partial {
+            out.push("\n${current}")
+        }
+        p.sent_partial = current
+    }
+    std.text.join(out, "\n")
+}
+
+fn pty_code(status: pty.ExitStatus) -> i64 {
+    match status {
+        .Exited(code) => code.to_i64(),
+        .Signaled(number) => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+/// Reads once, waiting a moment. False when nothing came or the stream ended.
+fn read_once(mut p: pty.Pty, mut chunk: std.bytes.Bytes, mut eof: bool) -> bool needs { pty.PtySys, std.os.Libc } {
+    match try pty.Pty.read_within(mut p, mut chunk, std.time.nanos(POLL_NS)) {
+        .Ok(count) => if count > 0 {
+            true
+        } else {
+            eof = true
+            false
+        },
+        .Err(error) => if error.kind is .TimedOut | .WouldBlock {
+            false
+        } else {
+            eof = true
+            false
+        },
+    }
+}
+
+fn handle_request(
+    mut p: pty.Pty,
+    mut plain: Plain,
+    req: StdinRequest,
+    stopped: || -> bool,
+    show: |str| -> (),
+    mut eof: bool,
+    mut exit: Option<pty.ExitStatus>,
+) -> StdinReply needs { pty.PtySys, std.os.Libc } {
+    let error = ""
+    if !req.text.is_empty() {
+        match try pty.Pty.write_all(mut p, std.bytes.of_str(req.text).view_of()) {
+            .Ok(_) => (),
+            .Err(err) => error = "Cannot write: ${std.text.show(err.kind)}",
+        }
+    }
+    let deadline = std.perf.now_ns() + req.wait_ms * 1_000_000
+    loop {
+        if stopped() {
+            break
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let slice = std.num.min(deadline - now, POLL_NS)
+        let chunk = std.bytes.Bytes.new()
+        match try pty.Pty.read_within(mut p, mut chunk, std.time.nanos(slice)) {
+            .Ok(count) => if count > 0 {
+                plain.feed(chunk.view_of())
+                show(plain.full())
+            } else {
+                eof = true
+            },
+            .Err(err) => if !(err.kind is .TimedOut | .WouldBlock) {
+                eof = true
+            },
+        }
+        if eof {
+            exit = pty.Pty.try_wait(mut p)
+            break
+        }
+    }
+    let output = plain.take_new()
+    let code: Option<i64> = if eof {
+        match exit {
+            .Some(status) => .Some(pty_code(status)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    StdinReply { output, running: !eof, code, error }
+}
+
+/// Runs a command in a pseudo terminal until it ends, is stopped, or runs out of time. `show` gets
+/// the plain text so far; `take_request` and `answer` connect `writeStdin` to the running program.
+pub fn run_tty_command(
+    ws: Workspace,
+    command: Command,
+    stopped: || -> bool,
+    show: |str| -> (),
+    take_request: || -> Option<StdinRequest>,
+    answer: |u64, StdinReply| -> (),
+) -> (str, i64) needs { pty.PtySys, std.os.Libc } fails { ToolError } {
+    let cmd = shell_command(ws, command)
+    let options = pty.SpawnOptions { cwd: cmd.cwd.clone(), env: .Inherit, size: pty.WinSize.new(TTY_ROWS, TTY_COLS), raw_win_args: .None }
+    let p = pty.Pty.spawn(cmd.program, cmd.args.view_of(), options) catch {
+        std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },
+    }
+    let plain = Plain.new()
+    let eof = false
+    let exit: Option<pty.ExitStatus> = .None
+    let stopped_by_user = false
+    let timed_out = false
+    let started = std.perf.now_ns()
+    let limit_ns: Option<u64> = if command.timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
+    loop {
+        if stopped() {
+            stopped_by_user = true
+            break
+        }
+        if limit_ns is .Some(limit) && std.perf.now_ns() - started >= limit {
+            timed_out = true
+            break
+        }
+        if take_request() is .Some(req) {
+            let reply = handle_request(mut p, mut plain, req, stopped, show, mut eof, mut exit)
+            answer(req.id, reply)
+            continue
+        }
+        let chunk = std.bytes.Bytes.new()
+        if read_once(mut p, mut chunk, mut eof) {
+            plain.feed(chunk.view_of())
+            show(plain.full())
+        }
+        if eof {
+            exit = pty.Pty.try_wait(mut p)
+            break
+        }
+    }
+    let status = if stopped_by_user || timed_out {
+        pty.Pty.kill_and_close(move p)
+    } else {
+        pty.Pty.close(move p)
+    }
+    if stopped_by_user {
+        fail ToolError { message: "[command stopped by the user]" }
+    }
+    let code = if timed_out { TIMEOUT_CODE } else { pty_code(status) }
+    let text = plain.full()
+    if timed_out {
+        text = "${text}\n\n(command timed out after ${command.timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)"
+    }
+    let shown = if text.is_empty() { "<empty>" } else { clip(text, MAX_RESULT_CHARS) }
+    ("exit_code: ${code}\n\noutput:\n${shown}", code)
+}

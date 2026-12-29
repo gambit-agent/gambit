@@ -126,6 +126,8 @@ pub struct Command {
     /// Where it runs.
     pub folder: str,
     pub timeout_ms: Option<u64>,
+    /// Run in a pseudo terminal, so it can ask for input and use a terminal.
+    pub tty: bool = false,
 }
 
 pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs } fails { ToolError } {
@@ -136,11 +138,25 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
     let folder = (args.workdir ?? "").trim()
     let timeout: Option<u64> = if args.timeoutMs == .Some(0) { .None } else { args.timeoutMs }
     let is_background = args.background ?? false
+    let is_tty = args.tty ?? false
+    if is_tty && !is_background {
+        fail ToolError { message: "tty: true needs background: true. Start the command in the background and talk to it with writeStdin." }
+    }
     Command {
         text,
         folder: if folder.is_empty() { ws.root.clone() } else { writable(ws, folder)?.path },
         timeout_ms: if timeout.is_none() && !is_background { .Some(DEFAULT_TIMEOUT_MS) } else { timeout },
+        tty: is_tty,
     }
+}
+
+/// The command line of a shell command, in one place for every way it is started.
+pub fn shell_command(ws: Workspace, command: Command) -> std.sys.Command {
+    let cmd = std.sys.command(ws.bash)
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command.text)
+    std.sys.in_dir(mut cmd, command.folder)
+    cmd
 }
 
 /// Milliseconds as nanoseconds. Models give any number, and one that is too large must not end the
@@ -152,10 +168,7 @@ pub fn nanos(ms: u64) -> u64 { std.num.min(ms, 1_000_000_000_000) * 1_000_000 }
 pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: |[u8]| -> ()) -> (str, i64) needs {
     std.sys.Process,
 } fails { ToolError } {
-    let cmd = std.sys.command(ws.bash)
-    std.sys.arg(mut cmd, "-lc")
-    std.sys.arg(mut cmd, command.text)
-    std.sys.in_dir(mut cmd, command.folder)
+    let cmd = shell_command(ws, command)
     let limit: Option<u64> = if command.timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     let out = run_watched(cmd, "", limit, stopped, heard) catch {
         std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },

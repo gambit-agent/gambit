@@ -1,0 +1,134 @@
+namespace gambit.tools
+
+priv fn workspace(root: str) -> Workspace needs { std.sys.Env, std.sys.Fs } {
+    Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+}
+
+priv fn wait_ms(ms: u64) {
+    let until = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < until {}
+}
+
+priv fn next_input(started: u64, step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
+    let now = std.perf.now_ns()
+    step.with { mut n =>
+        if n == 0 && now - started > 200_000_000 {
+            n = 1
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 300 })
+        } else if n == 1 && now - started > 700_000_000 {
+            n = 2
+            .Some(StdinRequest { id: 2, text: "Ada\n", wait_ms: 500 })
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn next_ctrl_c(started: u64, ready: view std.sync.Mutex<bool>, step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
+    if !(ready.with { r => r }) {
+        return .None
+    }
+    let now = std.perf.now_ns()
+    step.with { mut n =>
+        if n == 0 && now - started > 500_000_000 {
+            n = 1
+            .Some(StdinRequest { id: 1, text: "\u{3}", wait_ms: 500 })
+        } else if n == 1 && now - started > 1_500_000_000 {
+            n = 2
+            .Some(StdinRequest { id: 2, text: "\u{3}", wait_ms: 500 })
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn keep_reply(replies: view std.sync.Mutex<Vec<StdinReply>>, id: u64, reply: StdinReply) {
+    replies.with { mut all => all.push(reply.clone()) }
+}
+
+test "a command in a terminal prints plain text and ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let command = Command { text: "printf '\\033[31mred\\033[0m\\n'; printf '10%%\\r20%%\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let out = run_tty_command(ws, command, { => false }, { _ => () }, { => .None }, { _, _ => () })?
+        assert out.1 == 0
+        assert out.0.starts_with("exit_code: 0\n\noutput:\n")
+        assert out.0.contains("red\n20%")
+        assert !out.0.contains("\x1b")
+    }
+}
+
+test "a program in a terminal asks for input and gets it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-input")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let step = std.sync.Mutex.new(0u64)
+        let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
+        let started = std.perf.now_ns()
+        let command = Command { text: "read -p 'Name: ' name; echo \"Hello $$name\"", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { _ => () },
+            { => next_input(started, step) },
+            { id, reply => keep_reply(replies, id, reply) },
+        )
+        let _ = std.sync.Mutex.into_inner(move step)
+        let got = std.sync.Mutex.into_inner(move replies)
+        let out = result?
+        assert out.1 == 0
+        assert out.0.contains("Hello Ada")
+        assert got.len() == 2 && got[0].output.contains("Name:") && got[1].output.contains("Hello Ada")
+    }
+}
+
+test "a terminal command ends when told to, and its children with it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let started = std.sys.Clock.now()
+        let command = Command { text: "sleep 30; echo late > late.txt", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(ws, command, { => std.sys.Clock.now() - started > 300_000_000 }, { _ => () }, { => .None }, { _, _ => () })
+        let error = match result {
+            .Ok(_) => "",
+            .Err(failed) => failed.message.clone(),
+        }
+        assert error == "[command stopped by the user]"
+        wait_ms(500)
+        assert !std.sys.Fs.exists("${root}/late.txt")?
+    }
+}
+
+test "Ctrl+C ends a program in a terminal" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-int")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let ready = std.sync.Mutex.new(false)
+        let step = std.sync.Mutex.new(0u64)
+        let started = std.perf.now_ns()
+        let command = Command { text: "echo ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { text => if text.contains("ready") { ready.with { mut r => r = true } } },
+            { => next_ctrl_c(started, ready, step) },
+            { _, _ => () },
+        )
+        let _ = std.sync.Mutex.into_inner(move ready)
+        let _ = std.sync.Mutex.into_inner(move step)
+        let out = result?
+        assert out.1 != 0
+        assert std.perf.now_ns() - started < 10_000_000_000
+    }
+}
