@@ -24,6 +24,8 @@ pub enum TaskKind {
     Workflow,
     /// Waits for its next time and then wakes the conversation; it does no work itself.
     Loop,
+    /// A side conversation beside the main one. It only reads and is not kept.
+    Side,
 }
 
 /// Whether agents work in it, which may still change what comes next.
@@ -139,6 +141,7 @@ pub enum Work {
     Workflow(FlowWork),
     /// `config` is what its check runs with.
     Loop { one: gambit.loops.Loop, config: AgentConfig },
+    Side(SideWork),
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -310,7 +313,7 @@ pub fn Board.add(board: Board, task: Task, work: Work) {
         let number = state.next
         state.next += 1
         let kept = stow(mut state, work.clone())
-        state.entries.push(Entry { number, task: task.clone(), work: kept, reads: task.kind == TaskKind.Agent })
+        state.entries.push(Entry { number, task: task.clone(), work: kept, reads: task.kind is .Agent | .Side })
         number
     }
     let _ = board.queue.try_send(number)
@@ -536,13 +539,29 @@ fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
         if !state.entries[i].task.status.is_over() {
             return .None
         }
-        let .Agent(old) = state.entries[i].work.clone() else { return .None }
-        let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
-        let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
-        state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+        let is_side = state.entries[i].task.kind is .Side
+        match state.entries[i].work.clone() {
+            .Agent(old) => {
+                let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
+                let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}
+
+${prompt}" }
+                state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+            }
+            .Side(old) => state.entries[i].work = .Side(SideWork { prompt: prompt.clone(), ..old }),
+            _ => return .None,
+        }
         state.entries[i].reads = true
         state.entries[i].stop = false
-        state.entries[i].task = Task { status: .Waiting, background, finished: 0, error: "", progress: "Continuing after a message", ..state.entries[i].task.clone() }
+        state.entries[i].task = Task {
+            status: .Waiting,
+            // A side conversation is never reported to the main one.
+            background: if is_side { false } else { background },
+            finished: 0,
+            error: "",
+            progress: if is_side { "Answering" } else { "Continuing after a message" },
+            ..state.entries[i].task.clone()
+        }
         .Some(state.entries[i].number)
     }
     let .Some(found) = number else { return false }
@@ -586,6 +605,7 @@ fn name_of(kind: TaskKind) -> str {
         .Loop => "loop",
         .Review => "review",
         .Workflow => "workflow",
+        .Side => "side",
     }
 }
 
@@ -657,8 +677,8 @@ fn end_entry(mut state: BoardState, i: u64, status: TaskStatus, output: str, err
         }
         return
     }
-    // What was cancelled on request is no news.
-    if !task.background || state.entries[i].awaited > 0 || was_stopped {
+    // What was cancelled on request is no news. A side conversation never reports to the main one.
+    if task.kind is .Side || !task.background || state.entries[i].awaited > 0 || was_stopped {
         return
     }
     let others: Vec<Task> = []
