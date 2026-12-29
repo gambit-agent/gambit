@@ -9,7 +9,8 @@ test "a conversation takes one prompt at a time, and others go on" {
         let state = std.sync.Mutex.new(DeskState { entries: [entry("a"), entry("b")] })
         let changed = gambit.bell.Bell.new()
         let out = std.sync.Mutex.new(0u64)
-        let desk = Desk { state, changed, out }
+        let asking = std.sync.Semaphore.new(1)
+        let desk = Desk { state, changed, out, asking }
         assert desk.hand_on("a", asked("one")) && !desk.hand_on("a", asked("two")) && desk.hand_on("b", asked("three"))
         assert desk.next(0) is .Some(first) && first.input.text == "one"
         desk.stop("a")
@@ -30,12 +31,44 @@ test "a conversation takes one prompt at a time, and others go on" {
     }
 }
 
+
+test "questions to the editor go one after the other" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let state = std.sync.Mutex.new(DeskState { entries: [entry("a")] })
+        let changed = gambit.bell.Bell.new()
+        let out = std.sync.Mutex.new(0u64)
+        let asking = std.sync.Semaphore.new(1)
+        let desk = Desk { state, changed, out, asking }
+        scope {
+            let first = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            while desk.state.with({ mut state => state.waiting.is_empty() }) {
+                let _ = std.perf.now_ns()
+            }
+            let second = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            // The second waits for its turn instead of asking the editor at the same time.
+            desk.changed.wait(30_000_000)
+            assert desk.state.with { mut state => state.waiting.len() == 1 && state.waiting[0].id == 1 }
+            desk.take_reply(1, .Some("{\"ok\":1}"))
+            assert std.tasks.Task.join_ok(move first) == .Some("{\"ok\":1}")
+            while desk.state.with({ mut state => state.waiting.is_empty() }) {
+                let _ = std.perf.now_ns()
+            }
+            assert desk.state.with { mut state => state.waiting.len() == 1 && state.waiting[0].id == 2 }
+            desk.take_reply(2, .Some("{\"ok\":2}"))
+            assert std.tasks.Task.join_ok(move second) == .Some("{\"ok\":2}")
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move out)
+    }
+}
+
 test "a question to the editor ends with its answer or with the user's stop" {
     provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let state = std.sync.Mutex.new(DeskState { entries: [entry("a")] })
         let changed = gambit.bell.Bell.new()
         let out = std.sync.Mutex.new(0u64)
-        let desk = Desk { state, changed, out }
+        let asking = std.sync.Semaphore.new(1)
+        let desk = Desk { state, changed, out, asking }
         scope {
             let answered = fork { desk.ask("a", "session/request_permission", Nothing {}) }
             while desk.state.with({ mut state => state.waiting.is_empty() }) {

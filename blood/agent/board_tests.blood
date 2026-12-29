@@ -226,3 +226,86 @@ test "reviewer cost goes through the shared tally and stops at the limit" {
         assert ran
     }
 }
+
+test "asks of agents are answered together, with a limit, and questions one by one" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let ran = with_board({ board =>
+            let starts = std.sync.Mutex.new(Vec.new<u64>())
+            let active = std.sync.Atomic.new(0u64)
+            let peak = std.sync.Atomic.new(0u64)
+            let questions = std.sync.Atomic.new(0u64)
+            let question_peak = std.sync.Atomic.new(0u64)
+            let serialized = std.sync.Atomic.new(false)
+            let started = std.sync.Channel.new<u64>(0)
+            let release = std.sync.Channel.new<u64>(0)
+            let qstarted = std.sync.Channel.new<u64>(0)
+            let qrelease = std.sync.Channel.new<u64>(0)
+            let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
+            scope {
+                let driver = fork {
+                    for ticket in 1..=5u64 {
+                        let _ = board.asks.try_send(Ask { ticket, who: "a", call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: false, agent: "a" })
+                    }
+                    for _ in 0..4u64 {
+                        let _: Result<u64, std.sync.ChannelClosed> = try started.recv()
+                    }
+                    for _ in 0..4u64 {
+                        let _ = release.try_send(1)
+                    }
+                    let _: Result<u64, std.sync.ChannelClosed> = try started.recv()
+                    let _ = release.try_send(1)
+                    for ticket in 6..=7u64 {
+                        let _ = board.asks.try_send(Ask { ticket, who: "a", call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: true, agent: "a" })
+                    }
+                    let _: Result<u64, std.sync.ChannelClosed> = try qstarted.recv()
+                    let early: Result<u64, std.sync.RecvTimeoutError> = qstarted.recv_timeout(50_000_000)
+                    if early is .Ok(_) {
+                        serialized.store(false, .Relaxed)
+                        let _ = qrelease.try_send(1)
+                        let _ = qrelease.try_send(1)
+                    } else {
+                        serialized.store(true, .Relaxed)
+                        let _ = qrelease.try_send(1)
+                        let _: Result<u64, std.sync.ChannelClosed> = try qstarted.recv()
+                        let _ = qrelease.try_send(1)
+                    }
+                    while board.state.with({ mut state => state.answers.len() }) < 7 {
+                        board.changed.wait(1_000_000)
+                    }
+                    std.sync.Channel.close(board.asks)
+                }
+                board.answer_asks(4, { ask =>
+                    if ask.is_question {
+                        let n = questions.fetch_add(1, .Relaxed) + 1
+                        if n > question_peak.load(.Relaxed) { question_peak.store(n, .Relaxed) }
+                        let _ = qstarted.try_send(1)
+                        let _: Result<u64, std.sync.ChannelClosed> = try qrelease.recv()
+                        let _ = questions.fetch_sub(1, .Relaxed)
+                        gambit.agent.Response.Consulted { result: gambit.tools.ToolResult { text: "ok", ok: true } }
+                    } else {
+                        let n = active.fetch_add(1, .Relaxed) + 1
+                        if n > peak.load(.Relaxed) { peak.store(n, .Relaxed) }
+                        starts.with { mut all => all.push(std.perf.now_ns()) }
+                        let _ = started.try_send(1)
+                        let _: Result<u64, std.sync.ChannelClosed> = try release.recv()
+                        let _ = active.fetch_sub(1, .Relaxed)
+                        gambit.agent.Response.Judged { verdict: .Allow }
+                    }
+                })
+                std.tasks.Task.join_ok(move driver)
+            }
+            std.sync.Channel.release(move started)
+            std.sync.Channel.release(move release)
+            std.sync.Channel.release(move qstarted)
+            std.sync.Channel.release(move qrelease)
+            assert peak.load(.Relaxed) == 4 && question_peak.load(.Relaxed) == 1 && serialized.load(.Relaxed)
+            let first_four = starts.with { all =>
+                let last = std.num.min(4, all.len()) - 1
+                all[last] - all[0]
+            }
+            assert first_four < 40_000_000
+            let _ = std.sync.Mutex.into_inner(move starts)
+        })
+        assert ran
+    }
+}

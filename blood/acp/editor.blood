@@ -156,6 +156,31 @@ fn consult_user(desk: Desk, ready: gambit.launch.Ready, session: str, call: gamb
     gambit.tools.ToolResult { text: "Questions cannot be asked in an editor. Ask in your answer instead.", ok: false }
 }
 
+/// Judges one call of an agent with the reviewer.
+fn judge_agent(
+    desk: Desk,
+    ready: gambit.launch.Ready,
+    board: gambit.agent.Board,
+    caller: gambit.guardian.Caller,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+    advice: gambit.permissions.Advice,
+    review: gambit.guardian.Watch,
+    stopped: || -> bool,
+) -> gambit.agent.Verdict needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+} {
+    provide { gambit.guardian.Reviewer.Live(board) } {
+        judge_call(desk, ready, board, caller, call, limits, advice, review, stopped)
+    }
+}
+
 /// Answers the agents of a conversation until the channel is closed.
 fn answer_agents(desk: Desk, ready: gambit.launch.Ready, session: str, board: gambit.agent.Board, review: gambit.guardian.Watch) needs {
     std.sys.Stdio,
@@ -165,17 +190,15 @@ fn answer_agents(desk: Desk, ready: gambit.launch.Ready, session: str, board: ga
     std.sys.Net,
     std.sys.Poll,
     http.HostLookup,
+    std.tasks.Tasks,
 } {
-    loop {
-        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
-        board.answer(ask.ticket, if ask.is_question {
+    board.answer_asks(gambit.guardian.AT_ONCE, { ask =>
+        if ask.is_question {
             gambit.agent.Response.Consulted { result: consult_user(desk, ready, session, ask.call) }
         } else {
-            gambit.agent.Response.Judged { verdict: provide { gambit.guardian.Reviewer.Live(board) } {
-                judge_call(desk, ready, board, gambit.guardian.Caller { who: ask.who.clone(), root: ask.root.clone(), session: if ask.session.is_empty() { session } else { ask.session.clone() }, agent: ask.agent.clone() }, ask.call, ask.limits, ask.advice, review, { => desk.is_stopping(session) || board.is_agent_stopped(ask.agent) })
-            } }
-        })
-    }
+            gambit.agent.Response.Judged { verdict: judge_agent(desk, ready, board, gambit.guardian.Caller { who: ask.who.clone(), root: ask.root.clone(), session: if ask.session.is_empty() { session } else { ask.session.clone() }, agent: ask.agent.clone() }, ask.call, ask.limits, ask.advice, review, { => desk.is_stopping(session) || board.is_agent_stopped(ask.agent) }) }
+        }
+    })
 }
 
 /// Shows a turn in the editor, saves it, and asks the user.

@@ -57,6 +57,22 @@ layer TurnsOff(watch: Watch): Reviewer {
     }
 }
 
+layer Denies: Reviewer {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(DENY.clone()), []),
+            usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
+            finish_reason: .Some("stop"),
+            model: .None,
+            reasoning: "",
+        }
+    }
+}
+
 layer Fails: Reviewer {
     fn step(
         request: gambit.providers.ChatRequest,
@@ -519,6 +535,40 @@ test "an approval belongs to its folder, agent and conversation, and the reviewe
         let prompt = user_prompt(ctx_b, run)
         assert prompt.contains("<workspace>/tree-b</workspace>") && !prompt.contains("/tree-a")
         let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+
+test "denials of concurrent reviews are all counted and an approval is used once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test")
+        provide { Denies } {
+            scope {
+                let one = fork { decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome }
+                let two = fork { decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome }
+                let (a, b) = (std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two))
+                assert a is .Deny(_) && b is .Deny(_)
+            }
+            // Both denials were counted: one more denial reaches the limit, the next asks the user.
+            assert decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome is .Deny(_)
+            let asked = decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) })
+            assert asked.outcome is .Ask { because: .None, .. }
+            // One approval is used by exactly one of two concurrent calls.
+            forget(watch)
+            assert decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome is .Deny(_)
+            assert approve(watch).1
+            scope {
+                let one = fork { decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome }
+                let two = fork { decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome }
+                let (a, b) = (std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two))
+                let allowed: u64 = (if a is .Allow { 1u64 } else { 0u64 }) + (if b is .Allow { 1u64 } else { 0u64 })
+                assert allowed == 1
+            }
+            assert decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "", session: "s", model: "m" }, watch, { => false }, { => live_for(.Normal, .None) }).outcome is .Deny(_)
+        }
         let _ = std.sync.Mutex.into_inner(move slot)
     }
 }

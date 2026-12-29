@@ -87,6 +87,31 @@ fn judge_call(
 
 fn nobody() -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
 
+/// Judges one call of an agent with the reviewer.
+fn judge_agent(
+    settings: RunSettings,
+    judge: gambit.permissions.Judge,
+    board: gambit.agent.Board,
+    caller: gambit.guardian.Caller,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+    advice: gambit.permissions.Advice,
+    review: gambit.guardian.Watch,
+    stopped: || -> bool,
+) -> gambit.agent.Verdict needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+} {
+    provide { gambit.guardian.Reviewer.Live(board) } {
+        judge_call(settings, judge, .Some(board), caller, call, limits, advice, review, stopped)
+    }
+}
+
 /// Answers the agents of the run until the channel is closed.
 fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board, review: gambit.guardian.Watch) needs {
     std.sys.Stdio,
@@ -96,17 +121,15 @@ fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: 
     std.sys.Net,
     std.sys.Poll,
     http.HostLookup,
+    std.tasks.Tasks,
 } {
-    loop {
-        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
-        board.answer(ask.ticket, if ask.is_question {
+    board.answer_asks(gambit.guardian.AT_ONCE, { ask =>
+        if ask.is_question {
             gambit.agent.Response.Consulted { result: nobody() }
         } else {
-            gambit.agent.Response.Judged { verdict: provide { gambit.guardian.Reviewer.Live(board) } {
-                judge_call(settings, judge, .Some(board), gambit.guardian.Caller { who: ask.who.clone(), root: ask.root.clone(), session: if ask.session.is_empty() { board.session() } else { ask.session.clone() }, agent: ask.agent.clone() }, ask.call, ask.limits, ask.advice, review, { => board.is_agent_stopped(ask.agent) })
-            } }
-        })
-    }
+            gambit.agent.Response.Judged { verdict: judge_agent(settings, judge, board, gambit.guardian.Caller { who: ask.who.clone(), root: ask.root.clone(), session: if ask.session.is_empty() { board.session() } else { ask.session.clone() }, agent: ask.agent.clone() }, ask.call, ask.limits, ask.advice, review, { => board.is_agent_stopped(ask.agent) }) }
+        }
+    })
 }
 
 /// Prints the turn, saves it, and answers for a user who is not there: what would be asked is

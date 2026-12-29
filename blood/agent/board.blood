@@ -836,6 +836,35 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
     may_run
 }
 
+/// Answers the calls of agents until the channel is closed, from several tasks at once. Only
+/// questions to the user are answered one after the other.
+@inline
+pub fn Board.answer_asks(board: Board, workers: u64, response: |Ask| -> Response) needs { std.tasks.Tasks } {
+    let questions = std.sync.Semaphore.new(1)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..std.num.max(workers, 1) {
+            tasks.push_linear(fork {
+                loop {
+                    let received: Result<Ask, std.sync.ChannelClosed> = try board.asks.recv()
+                    let .Ok(ask) = received else { break }
+                    let ticket = ask.ticket
+                    let is_question = ask.is_question
+                    if is_question {
+                        questions.acquire(1)
+                    }
+                    let answered = response(ask)
+                    if is_question {
+                        questions.release(1)
+                    }
+                    board.answer(ticket, answered)
+                }
+            })
+        }
+        std.Vec.drain_with(move tasks, { move one => std.tasks.Task.join_ok(move one) })
+    }
+}
+
 /// Answers an agent that asked.
 pub fn Board.answer(board: Board, ticket: u64, response: Response) {
     board.state.with { mut state => state.answers.push((ticket, response.clone())) }
