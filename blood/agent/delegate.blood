@@ -168,13 +168,16 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
     out.push(def<TaskArgs>("getTaskStatus", "Read the status of a task. Use readTaskOutput for its output."))
     out.push(def<WaitArgs>("waitForTasks", "Wait until background commands or agents finish. Use this instead of sleeping or polling; then call readTaskOutput when full output is needed."))
     out.push(def<TaskArgs>("cancelTask", "Cancel a pending or running task and what it started."))
+    if !cfg.session.is_empty() {
+        out.push(def<gambit.tools.WriteStdinArgs>("writeStdin", "Send text to a background command started with bash and tty: true, and read what came since the last read. Add \"\\n\" for Enter; control characters such as Ctrl+C (\\u0003) and Ctrl+D (\\u0004) work. Empty text only reads. Waits waitMs for output (default 1000, max 10000)."))
+    }
     out
 }
 
 /// Whether a tool is one of those above.
 pub fn is_delegation(name: str) -> bool {
     match name {
-        "runAgents" | "runForEach" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" | "schedule" | "workflow" => true,
+        "runAgents" | "runForEach" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "writeStdin" | "startTeam" | "teamTasks" | "messageTeam" | "schedule" | "workflow" => true,
         _ => false,
     }
 }
@@ -781,6 +784,26 @@ fn read_output(cfg: AgentConfig, board: Board, args: TaskOutputArgs) -> str fail
     if output.len() <= most { output } else { "[showing last ${most} bytes]\n${output[output.floor_char_boundary(output.len() - most)..]}" }
 }
 
+fn write_stdin(cfg: AgentConfig, board: Board, args: gambit.tools.WriteStdinArgs) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    let task = known_task(cfg, board, args.taskId)?
+    if task.kind != TaskKind.Command {
+        fail gambit.tools.ToolError { message: "${task.id} is not a command." }
+    }
+    // An agent may only talk to commands it started itself.
+    if !cfg.me.is_empty() && task.started_by != cfg.me {
+        fail gambit.tools.ToolError { message: "${task.id} is not a command you started." }
+    }
+    if task.status.is_over() {
+        return "Task ${task.id} has ended (${task.status.word()}).${if task.error.is_empty() { "" } else { " ${task.error}." }}"
+    }
+    let wait_ms = std.num.min(args.waitMs ?? gambit.tools.DEFAULT_STDIN_WAIT_MS, gambit.tools.MAX_STDIN_WAIT_MS)
+    let reply = match board.write_stdin(task.id, args.text, wait_ms) {
+        .Ok(reply) => reply,
+        .Err(why) => fail gambit.tools.ToolError { message: why },
+    }
+    gambit.tools.stdin_answer(reply)
+}
+
 /// Runs a command on the board, so that a message can end the wait for it.
 fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
     let command = gambit.tools.command_of(cfg.workspace, args)?
@@ -852,6 +875,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
             "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,
             "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?)?,
             "readTaskOutput" => read_output(cfg, board, gambit.tools.parse_args<TaskOutputArgs>(arguments)?)?,
+            "writeStdin" => write_stdin(cfg, board, gambit.tools.parse_args<gambit.tools.WriteStdinArgs>(arguments)?)?,
             "getTaskStatus" => {
                 let args = gambit.tools.parse_args<TaskArgs>(arguments)?
                 std.json.encode(summary_of(known_task(cfg, board, args.taskId)?, std.perf.now_ns()))

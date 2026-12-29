@@ -1,0 +1,181 @@
+namespace gambit.agent
+
+priv fn wait_ms(ms: u64) {
+    let until = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < until {}
+}
+
+priv fn work_command_tty() -> Work {
+    Work.Command {
+        workspace: gambit.tools.Workspace { root: "/w" },
+        command: gambit.tools.Command { text: "bash", folder: "/w", timeout_ms: .None, tty: true },
+        data_dir: "",
+    }
+}
+
+priv fn work_command_pipe() -> Work {
+    Work.Command {
+        workspace: gambit.tools.Workspace { root: "/w" },
+        command: gambit.tools.Command { text: "bash", folder: "/w", timeout_ms: .None },
+        data_dir: "",
+    }
+}
+
+test "an agent writes only to commands it started itself" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "a" }, work_command_tty())
+            // Another agent cannot write to it.
+            let foreign = use_tool(AgentConfig { me: "b", depth: 1, ..lead() }, board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\n\"}")
+            assert foreign == "ERROR a is not a command you started."
+            // A command started without tty says so.
+            board.add(Task { id: "b", kind: .Command, title: "pipe", status: .Running, background: true, session: "s", started_by: "a" }, work_command_pipe())
+            let pipe = use_tool(AgentConfig { me: "a", depth: 1, ..lead() }, board, "writeStdin", "{\"taskId\":\"b\",\"text\":\"ls\\n\"}")
+            assert pipe.contains("was not started with tty: true")
+            // An agent that started it can write to it.
+            let own = scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "hi\n", running: true })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let own = use_tool(AgentConfig { me: "a", depth: 1, ..lead() }, board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                own
+            }
+            assert own.starts_with("status: running") && own.contains("hi")
+        })
+        assert ran
+    }
+}
+
+test "bash with tty starts a command that writeStdin can find" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            let refused = use_tool(lead(), board, "bash", "{\"command\":\"ls\",\"tty\":true}")
+            assert refused.contains("tty: true needs background: true")
+            let started = use_tool(lead(), board, "bash", "{\"command\":\"cat\",\"background\":true,\"tty\":true}")
+            assert started.starts_with("task_id: ")
+            let id = started.lines()[0][9..].clone()
+            let task = board.task(id) ?? task("missing", "", false)
+            assert task.kind == .Command && task.background && task.title == "cat"
+            assert use_tool(lead(), board, "listTasks", "{}").contains("\"id\":\"${id}\"")
+            let answer = scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "ready\n", running: true })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let answer = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"${id}\",\"text\":\"hi\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                answer
+            }
+            assert answer.starts_with("status: running") && answer.contains("ready")
+            // Cancelling closes it, and writing afterwards says it ended.
+            board.stop(id)
+            board.finish(1, .Cancelled, "", "", 2)
+            assert use_tool(lead(), board, "writeStdin", "{\"taskId\":\"${id}\",\"text\":\"hi\\n\"}").starts_with("Task ${id} has ended")
+        })
+        assert ran
+    }
+}
+
+test "a terminal command runs on the board, takes input and is cancelled" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-board")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+        let cfg = AgentConfig { workspace: ws.clone(), model: "m", session: "s" }
+        let ran = with_board({ board =>
+            let command = gambit.tools.Command { text: "read -p 'Name: ' name; echo \"Hello $$name\"", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "a", kind: .Command, title: "ask", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command, data_dir: "" })
+            assert board.begin(1, 1)
+            let done = scope {
+                let runner = fork { carry_out(board, 1) }
+                let prompt = use_tool(cfg.clone(), board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: "a", text: "", waitMs: .Some(500) }))
+                assert prompt.starts_with("status: running") && prompt.contains("Name:")
+                let answer = use_tool(cfg.clone(), board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: "a", text: "Ada\n", waitMs: .Some(500) }))
+                assert answer.contains("Hello Ada") || answer.contains("Ada")
+                std.tasks.Task.join_ok(move runner)
+                answer
+            }
+            let _ = done
+            let first = board.task("a") ?? task("missing", "", false)
+            assert first.status == TaskStatus.Completed && board.output("a").contains("Hello Ada")
+
+            // Cancelling a command in a terminal ends it and its children.
+            let long = gambit.tools.Command { text: "sleep 30; echo late > late.txt", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "b", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command: long, data_dir: "" })
+            assert board.begin(2, 1)
+            scope {
+                let runner = fork { carry_out(board, 2) }
+                wait_ms(300)
+                board.stop("b")
+                std.tasks.Task.join_ok(move runner)
+            }
+            assert (board.task("b") ?? task("missing", "", false)).status == TaskStatus.Cancelled
+            wait_ms(500)
+            assert !(std.sys.Fs.exists("${root}/late.txt") ?? true)
+        })
+        assert ran
+    }
+}
+
+test "a terminal command is shown as ended after a restart" {
+    provide { std.sys.Host, Archive.Nothing } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-saved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ran = with_board({ board =>
+            let command = gambit.tools.Command { text: "sleep 9", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "t", kind: .Command, title: "sleep 9", status: .Waiting, background: true, session: "s", started_by: "", created: 1 }, Work.Command { workspace: gambit.tools.Workspace { root: root.clone() }, command, data_dir: root.clone() })
+            board.note_created(1, 1)
+            board.save(1)
+            let _ = board.begin(1, 5)
+            board.close()
+            board.save(1)
+        })
+        let again = with_board({ board =>
+            board.restore(AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s", data_dir: root.clone() }, saved_tasks(root, "s"))
+            let kept = board.task("t") ?? task("missing", "", false)
+            assert kept.status == TaskStatus.Cancelled && kept.progress == "Stopped when Gambit was closed"
+        })
+        assert ran && again
+    }
+}
+
+test "the conversation writes to a command in its terminal" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            let answer = scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "hi\n", running: true })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let answer = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                answer
+            }
+            assert answer.starts_with("status: running") && answer.contains("hi")
+        })
+        assert ran
+    }
+}
