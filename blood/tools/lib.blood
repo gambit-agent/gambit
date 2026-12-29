@@ -27,6 +27,8 @@ pub struct Workspace {
     pub commands: Vec<gambit.commands.Shelf> = [],
     /// Where changes of files are noted, so that they can be undone.
     pub changes: Option<gambit.changes.Log> = .None,
+    /// The OS sandbox for commands the model starts with bash; off when None.
+    pub sandbox: Option<gambit.sandbox.Gate> = .None,
 }
 
 /// What the model gets back from a call.
@@ -59,7 +61,7 @@ pub fn tool_defs(ws: Workspace) -> Vec<gambit.providers.ToolDef> needs { std.sys
         def<ReadArgs>("read", "Read a file or directory with line-numbered, paged output using path, offset, and limit."),
         def<WriteArgs>("write", "Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes."),
         def<EditArgs>("edit", "Replace exact text in an existing workspace file using oldString and newString."),
-        def<BashArgs>("bash", "Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations. Use background: true for anything that takes long, such as a full test run, a build or a server."),
+        def<BashArgs>("bash", "Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations. Use background: true for anything that takes long, such as a full test run, a build or a server.${sandbox_note(ws)}"),
         def<GlobArgs>("glob", "Find files by glob pattern, optionally scoped to a workspace-relative path."),
         def<GrepArgs>("grep", "Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names."),
         def<PatchArgs>("patchFile", "Apply a git-style unified diff in the workspace. Supports single-file or multi-file update/create/delete/rename patches; omit path for multi-file patches. Do not use apply_patch formatted patches."),
@@ -78,6 +80,17 @@ pub fn tool_defs(ws: Workspace) -> Vec<gambit.providers.ToolDef> needs { std.sys
         out.push(def<SlashCommandArgs>("slashCommand", commands))
     }
     out
+}
+
+fn sandbox_note(ws: Workspace) -> str {
+    match ws.sandbox {
+        .None => "",
+        .Some(gate) => if gate.availability.backend is .Some(_) {
+            " Commands run in an OS sandbox and can write only in the workspace, the temp folder and folders the user allows, and reading is allowed everywhere. If a command fails because the sandbox blocks it, call bash again with unsandboxed: true and a reason; that always asks the user."
+        } else {
+            " The OS sandbox is enabled in the settings but is not available on this system, so bash calls are refused unless they carry unsandboxed: true and a reason, which asks the user to run outside the sandbox."
+        },
+    }
 }
 
 /// The id a tool goes by today. Saved conversations and prompts may hold an older one.
@@ -184,6 +197,12 @@ pub struct CallFacts {
     pub also: str = "",
     /// It changes the plan and nothing else.
     pub plan_only: bool = false,
+    /// `bash` asks to run outside the sandbox.
+    pub unsandboxed: bool = false,
+    /// Why it asks to run outside, for the user.
+    pub why: str = "",
+    /// Whether the command sandbox is on for this call; the front end fills it from the workspace.
+    pub sandbox: gambit.sandbox.State = gambit.sandbox.State.Off,
 }
 
 /// The roles of the agents in the list `key` of a call. One without a role is a `default` agent. Only
@@ -209,7 +228,10 @@ pub fn call_facts(name: str, arguments: str) -> CallFacts {
     let tool = canonical_id(name)
     try {
         match tool {
-            "bash" => CallFacts { tool: tool.clone(), command: parse_args<BashArgs>(arguments)?.command },
+            "bash" => {
+                let args = parse_args<BashArgs>(arguments)?
+                CallFacts { tool: tool.clone(), command: args.command.clone(), unsandboxed: args.unsandboxed ?? false, why: (args.reason ?? "").trim().clone() }
+            },
             "read" => CallFacts { tool: tool.clone(), paths: [parse_args<ReadArgs>(arguments)?.path] },
             "write" => CallFacts { tool: tool.clone(), paths: [parse_args<WriteArgs>(arguments)?.path] },
             "edit" => CallFacts { tool: tool.clone(), paths: [parse_args<EditArgs>(arguments)?.path] },

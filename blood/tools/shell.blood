@@ -17,6 +17,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 600_000
 /// Exit code reported for a command that ran out of time, as `timeout` does.
 const TIMEOUT_CODE: i64 = 124
 
+/// Told to the model when a sandboxed command fails, so it knows how to ask to run it outside.
+priv const SANDBOX_NOTE: str = "This command ran in the OS sandbox. If the sandbox blocked it, call bash again with unsandboxed: true and a reason; that asks the user to run it outside."
+
 struct ShellOutput {
     code: i64,
     stdout: std.bytes.Bytes,
@@ -126,6 +129,8 @@ pub struct Command {
     /// Where it runs.
     pub folder: str,
     pub timeout_ms: Option<u64>,
+    /// Run outside the OS sandbox although it is on.
+    pub unsandboxed: bool = false,
 }
 
 pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs } fails { ToolError } {
@@ -140,6 +145,7 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
         text,
         folder: if folder.is_empty() { ws.root.clone() } else { writable(ws, folder)?.path },
         timeout_ms: if timeout.is_none() && !is_background { .Some(DEFAULT_TIMEOUT_MS) } else { timeout },
+        unsandboxed: args.unsandboxed ?? false,
     }
 }
 
@@ -147,24 +153,64 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
 /// program; some thirty years are as good as no limit.
 pub fn nanos(ms: u64) -> u64 { std.num.min(ms, 1_000_000_000_000) * 1_000_000 }
 
-/// Runs a command to its end. The answer is what the model reads, and the exit code: a command
-/// that ran is a result whatever its code. `heard` gets the output while it comes.
-pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: |[u8]| -> ()) -> (str, i64) needs {
-    std.sys.Process,
-} fails { ToolError } {
+/// A command ready to spawn, under the sandbox when one is on.
+struct Prepared {
+    cmd: std.sys.Command,
+    program: str,
+    sandboxed: bool,
+}
+
+fn plain_command(ws: Workspace, command: Command) -> std.sys.Command {
     let cmd = std.sys.command(ws.bash)
     std.sys.arg(mut cmd, "-lc")
     std.sys.arg(mut cmd, command.text)
     std.sys.in_dir(mut cmd, command.folder)
-    let limit: Option<u64> = if command.timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
-    let out = run_watched(cmd, "", limit, stopped, heard) catch {
-        std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },
+    cmd
+}
+
+fn prepared_command(ws: Workspace, command: Command) -> Prepared needs { std.sys.Fs } fails { ToolError } {
+    let .Some(gate) = ws.sandbox else {
+        return Prepared { cmd: plain_command(ws, command), program: ws.bash.clone(), sandboxed: false }
+    }
+    if command.unsandboxed {
+        return Prepared { cmd: plain_command(ws, command), program: ws.bash.clone(), sandboxed: false }
+    }
+    let .Some(backend) = gate.availability.backend else {
+        fail ToolError { message: "The command sandbox is enabled but not available on this system: ${gate.availability.reason}. The command was not run. If it must run outside the sandbox, call bash again with unsandboxed: true and a reason." }
+    }
+    let policy = gambit.sandbox.policy_for(gate.settings, ws.root, gate.temp_dirs)
+    if backend is .Bwrap {
+        if gambit.sandbox.ensure_protected(policy) is .Some(why) {
+            fail ToolError { message: "The command sandbox cannot start: ${why}." }
+        }
+    }
+    let call = gambit.sandbox.invocation(backend, policy, ws.bash, command.text, command.folder)
+    let cmd = std.sys.command(call.program)
+    for arg in call.args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, command.folder)
+    Prepared { cmd, program: call.program, sandboxed: true }
+}
+
+/// Runs a command to its end. The answer is what the model reads, and the exit code: a command
+/// that ran is a result whatever its code. `heard` gets the output while it comes.
+pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: |[u8]| -> ()) -> (str, i64) needs {
+    std.sys.Process,
+    std.sys.Fs,
+} fails { ToolError } {
+    let timeout_ms = command.timeout_ms
+    let limit: Option<u64> = if timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
+    let prepared = prepared_command(ws, command)?
+    let out = run_watched(prepared.cmd, "", limit, stopped, heard) catch {
+        std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${prepared.program}: ${std.text.show(kind)}" },
         _ => ?
     }
     if out.timed_out {
-        out.stdout.push_str("\n(command timed out after ${command.timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
+        out.stdout.push_str("\n(command timed out after ${timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
     }
-    ("exit_code: ${out.code}\n\n${section("stdout", out.stdout)}\n\n${section("stderr", out.stderr)}", out.code)
+    let note = if prepared.sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}" } else { "" }
+    ("exit_code: ${out.code}\n\n${section("stdout", out.stdout)}\n\n${section("stderr", out.stderr)}${note}", out.code)
 }
 
 fn run_bash(ws: Workspace, args: BashArgs, stopped: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
@@ -190,12 +236,14 @@ pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: 
 }
 
 /// Runs a command in the workspace and keeps apart what it printed where.
-pub fn run_quietly(ws: Workspace, command: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process } fails { ToolError } {
-    let cmd = std.sys.command(ws.bash)
-    std.sys.arg(mut cmd, "-lc")
-    std.sys.arg(mut cmd, command)
-    std.sys.in_dir(mut cmd, ws.root)
-    run_with_input(cmd, "", limit_ns, stopped)?
+pub fn run_quietly(ws: Workspace, command: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    let prepared = prepared_command(ws, Command { text: command.clone(), folder: ws.root.clone(), timeout_ms: .None })?
+    let printed = run_with_input(prepared.cmd, "", limit_ns, stopped)?
+    if prepared.sandboxed && printed.code != 0 && !printed.timed_out {
+        Printed { stderr: "${printed.stderr}\n\n${SANDBOX_NOTE}", ..printed }
+    } else {
+        printed
+    }
 }
 
 /// Starts a program and does not wait for it.
