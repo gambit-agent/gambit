@@ -426,7 +426,7 @@ fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Se
     let records = session.records() ?? []
     let messages = gambit.session.to_messages(records)
     let used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
-    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used })
+    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used, title: gambit.session.title_of(records) })
     // An ended turn that has nothing to add. Reports wait until the user goes on.
     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
     messages
@@ -578,6 +578,23 @@ pub fn work(
                 source = ""
             }
             .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),
+            .Recap => match try gambit.launch.recap_messages(session) {
+                .Ok(.Some(history)) => {
+                    let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), Screen(desk, ready, session) } {
+                        gambit.agent.recap_now(ready.agent, .Some(board), history)
+                    }
+                    if !is_stopping(controls) && !done.text.is_empty() {
+                        tell(line, Msg.Page { text: done.text.clone(), chart: .None })
+                    }
+                    let error: Option<str> = if is_stopping(controls) { .None } else { done.error.clone() }
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: is_stopping(controls) })
+                }
+                .Ok(.None) => {
+                    tell(line, Msg.Note { text: gambit.launch.RECAP_EMPTY.clone() })
+                    tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+                }
+                .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
+            },
             .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
@@ -642,7 +659,7 @@ pub fn work(
                     .Ok((opened, records)) => {
                         leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
+                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage(), title: gambit.session.title_of(records) })
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
@@ -656,7 +673,7 @@ pub fn work(
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
                         leave(line, controls, ready, session, "clear")
-                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
+                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
                         messages = []
                         session = started.clone()
                         source = "clear"
