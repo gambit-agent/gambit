@@ -138,6 +138,8 @@ pub struct Command {
     pub timeout_ms: Option<u64>,
     /// Run outside the OS sandbox although it is on.
     pub unsandboxed: bool = false,
+    /// Run in a pseudo terminal, so it can ask for input and use a terminal.
+    pub tty: bool = false,
 }
 
 pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs } fails { ToolError } {
@@ -148,12 +150,26 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
     let folder = gambit.paths.clean(args.workdir ?? "")
     let timeout: Option<u64> = if args.timeoutMs == .Some(0) { .None } else { args.timeoutMs }
     let is_background = args.background ?? false
+    let is_tty = args.tty ?? false
+    if is_tty && !is_background {
+        fail ToolError { message: "tty: true needs background: true. Start the command in the background and talk to it with writeStdin." }
+    }
     Command {
         text,
         folder: if folder.is_empty() { ws.root.clone() } else { writable(ws, folder)?.path },
         timeout_ms: if timeout.is_none() && !is_background { .Some(DEFAULT_TIMEOUT_MS) } else { timeout },
         unsandboxed: args.unsandboxed ?? false,
+        tty: is_tty,
     }
+}
+
+/// The command line of a shell command, in one place for every way it is started.
+pub fn shell_command(ws: Workspace, command: Command) -> std.sys.Command {
+    let cmd = std.sys.command(ws.bash)
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command.text)
+    std.sys.in_dir(mut cmd, command.folder)
+    cmd
 }
 
 /// Milliseconds as nanoseconds. Models give any number, and one that is too large must not end the
@@ -204,7 +220,7 @@ fn prepared_command(ws: Workspace, command: Command) -> (Prepared, Option<std.sy
             read_only.push(gate.resolv_file.clone())
         }
     }
-    let base = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), resolv_file: gate.resolv_file.clone(), resolv_target: gate.resolv_target.clone(), read_only, bwrap: gate.programs.bwrap.clone(), own_users: gate.own_users, ..base }
+    let base = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), resolv_file: gate.resolv_file.clone(), resolv_target: gate.resolv_target.clone(), read_only, bwrap: gate.programs.bwrap.clone(), own_users: gate.own_users, terminal: command.tty, ..base }
     let ready = gambit.sandbox.prepare(base) catch {
         gambit.sandbox.SandboxError { message } => fail ToolError { message: "The command sandbox cannot start: ${message}." },
     }

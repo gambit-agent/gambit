@@ -1,0 +1,504 @@
+namespace gambit.tools
+
+priv fn workspace(root: str) -> Workspace needs { std.sys.Env, std.sys.Fs } {
+    Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+}
+
+/// Sleeps without spinning the CPU. Only checks wait here, never exact times.
+priv fn pause_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    text.len()
+}
+
+/// Whether a heartbeat file that was growing stopped growing: the child that wrote it is gone.
+priv fn beat_stopped(path: str, window_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let first = file_len(path)
+    if first == 0 {
+        return false
+    }
+    pause_ms(window_ms)
+    file_len(path) == first
+}
+
+/// Reads the question once it is there, and answers it. The second one ends with the program.
+priv fn next_input(asked: view std.sync.Mutex<bool>, step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
+    if !(asked.with { known => known }) {
+        return .None
+    }
+    step.with { mut n =>
+        if n == 0 {
+            n = 1
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 50 })
+        } else if n == 1 {
+            n = 2
+            .Some(StdinRequest { id: 2, text: "Ada\n", wait_ms: 20_000 })
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn next_quiet_request(step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
+    step.with { mut n =>
+        if n == 0 {
+            n = 1
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 5_000 })
+        } else if n == 1 {
+            n = 2
+            .Some(StdinRequest { id: 2, text: "", wait_ms: 5_000 })
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn next_once_request(step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
+    step.with { mut n =>
+        if n == 0 {
+            n = 1
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 5_000 })
+        } else {
+            .None
+        }
+    }
+}
+
+/// Sends Ctrl+C when the program is ready, and again if it still runs after that one was answered.
+priv fn next_ctrl_c(ready: view std.sync.Mutex<bool>, state: view std.sync.Mutex<(u64, u64)>) -> Option<StdinRequest> {
+    if !(ready.with { r => r }) {
+        return .None
+    }
+    state.with { mut s =>
+        if s.1 != 0 || s.0 >= 5 {
+            return .None
+        }
+        s.0 += 1
+        s.1 = 1
+        .Some(StdinRequest { id: s.0, text: "\u{3}", wait_ms: 200 })
+    }
+}
+
+priv fn keep_reply(replies: view std.sync.Mutex<Vec<StdinReply>>, id: u64, reply: StdinReply) {
+    replies.with { mut all => all.push(reply.clone()) }
+}
+
+priv fn keep_reply_and_free(replies: view std.sync.Mutex<Vec<StdinReply>>, state: view std.sync.Mutex<(u64, u64)>, id: u64, reply: StdinReply) {
+    keep_reply(replies, id, reply)
+    state.with { mut s => s.1 = 0 }
+}
+
+test "a command in a terminal prints plain text and ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let command = Command { text: "printf '\\033[31mred\\033[0m\\n'; printf '10%%\\r20%%\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let out = run_tty_command(ws, command, { => false }, { _ => () }, { => .None }, { _, _ => () })?
+        assert out.1 == 0
+        assert out.0.starts_with("exit_code: 0\n\noutput:\n")
+        assert out.0.contains("red\n20%")
+        assert !out.0.contains("\x1b")
+    }
+}
+
+test "typed keys are spelled out for people" {
+    assert shown_keys("rm x\r\n") == "rm x⏎" && shown_keys("a\rb\x03\x7f\x1b[A") == "a⏎b^C^?^[[A"
+}
+
+test "line feeds are sent as Enter, and other control characters stay" {
+    assert for_terminal("Ada\n") == "Ada\r"
+    assert for_terminal("a\r\nb\n") == "a\rb\r"
+    assert for_terminal("x\u{3}y\u{4}") == "x\u{3}y\u{4}"
+}
+
+test "an escape sequence and a redraw cut across reads are folded" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-split")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let command = Command { text: "printf '\\033[3'; sleep 0.2; printf '1mred\\033[0m\\n'; printf 'a\\r'; sleep 0.2; printf 'b\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let out = run_tty_command(ws, command, { => false }, { _ => () }, { => .None }, { _, _ => () })?
+        assert out.1 == 0
+        assert out.0.contains("red\nb") && !out.0.contains("\x1b") && !out.0.contains("a\nb")
+    }
+}
+
+test "a repeated prompt appears again exactly once" {
+    let p = Plain.new()
+    p.feed(std.bytes.of_str("Name:"))
+    assert p.take_new() == "Name:"
+    p.feed(std.bytes.of_str(" Ada\r\nHello Ada\r\nName:"))
+    assert p.take_new() == "Name: Ada\nHello Ada\nName:"
+    assert p.take_new().is_empty()
+}
+
+test "a prompt that begins with a carriage return appears once" {
+    let p = Plain.new()
+    p.feed(std.bytes.of_str("\rName:"))
+    assert p.take_new() == "Name:"
+    assert p.take_new().is_empty()
+    let q = Plain.new()
+    q.feed(std.bytes.of_str("\x1b[32m\rName:"))
+    assert q.take_new() == "Name:"
+    assert q.take_new().is_empty()
+}
+
+test "a prompt that takes the place of a progress bar is told" {
+    let p = Plain.new()
+    p.feed(std.bytes.of_str("loading 90%"))
+    assert p.take_new() == "loading 90%"
+    p.feed(std.bytes.of_str("\r\x1b[KName: "))
+    assert p.take_new().trim() == "Name:"
+    assert p.take_new().is_empty()
+}
+
+test "lines keep coming after the scrollback is full" {
+    let p = Plain.new()
+    let lines: Vec<str> = []
+    for i in 0..2500u64 {
+        lines.push("line ${i}")
+    }
+    p.feed(std.bytes.of_str("${std.text.join(lines, "\r\n")}\r\n"))
+    let first = p.take_new()
+    assert !first.is_empty() && first.contains("line 2499")
+    p.feed(std.bytes.of_str("after\r\n"))
+    assert p.take_new().contains("after")
+    p.feed(std.bytes.of_str("one\r\ntwo\r\n"))
+    let more = p.take_new()
+    assert more.contains("one") && more.contains("two")
+}
+
+test "a program in a terminal asks for input and gets it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-input")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let step = std.sync.Mutex.new(0u64)
+        let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
+        let asked = std.sync.Mutex.new(false)
+        let command = Command { text: "read -p 'Name: ' name; echo \"Hello $$name\"", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { text => if text.contains("Name:") { asked.with { mut known => known = true } } },
+            { => next_input(asked, step) },
+            { id, reply => keep_reply(replies, id, reply) },
+        )
+        let _ = std.sync.Mutex.into_inner(move step)
+        let _ = std.sync.Mutex.into_inner(move asked)
+        let got = std.sync.Mutex.into_inner(move replies)
+        let out = result?
+        assert out.1 == 0
+        assert out.0.contains("Hello Ada")
+        assert got.len() == 2 && got[0].output.contains("Name:") && got[1].output.contains("Hello Ada")
+    }
+}
+
+test "writeStdin returns after a burst and waits when silent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-burst")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let step = std.sync.Mutex.new(0u64)
+        let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
+        let command = Command { text: "printf 'one\\n'; sleep 0.5; printf 'two\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { _ => () },
+            { => next_quiet_request(step) },
+            { id, reply => keep_reply(replies, id, reply) },
+        )
+        let _ = std.sync.Mutex.into_inner(move step)
+        let got = std.sync.Mutex.into_inner(move replies)
+        let out = result?
+        assert out.1 == 0
+        assert got.len() == 2
+        assert got[0].output.contains("one") && !got[0].output.contains("two")
+        assert got[1].output.contains("two")
+    }
+}
+
+test "writeStdin keeps waiting while there is no output" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-silent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let step = std.sync.Mutex.new(0u64)
+        let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
+        let command = Command { text: "sleep 0.3; printf 'late\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { _ => () },
+            { => next_once_request(step) },
+            { id, reply => keep_reply(replies, id, reply) },
+        )
+        let _ = std.sync.Mutex.into_inner(move step)
+        let got = std.sync.Mutex.into_inner(move replies)
+        let out = result?
+        assert got.len() == 1 && got[0].output.contains("late")
+        assert out.1 == 0
+    }
+}
+
+test "the board gets the last output" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-last")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let last = std.sync.Mutex.new("")
+        let command = Command { text: "seq 1 200 | sed 's/^/line /'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(ws, command, { => false }, { text => last.with { mut l => l = text.clone() } }, { => .None }, { _, _ => () })
+        let final = std.sync.Mutex.into_inner(move last)
+        let out = result?
+        assert final.contains("line 200") && out.0.contains("line 200")
+    }
+}
+
+test "a dead terminal does not take another request" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-dead")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let step = std.sync.Mutex.new(0u64)
+        let answered = std.sync.Mutex.new(0u64)
+        let command = Command { text: "echo bye", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { _ => () },
+            { => step.with { mut n => if n < 2 { let id = n + 1; n += 1; .Some(StdinRequest { id, text: "", wait_ms: 5_000 }) } else { .None } } },
+            { _, _ => answered.with { mut c => c += 1 } },
+        )
+        let _ = std.sync.Mutex.into_inner(move step)
+        let count = std.sync.Mutex.into_inner(move answered)
+        let out = result?
+        assert out.1 == 0 && count == 1
+    }
+}
+
+test "a terminal command ends when told to, and its children with it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready > ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(ws, command, { => std.sys.Fs.exists("${root}/ready") ?? false }, { _ => () }, { => .None }, { _, _ => () })
+        let error = match result {
+            .Ok(_) => "",
+            .Err(failed) => failed.message.clone(),
+        }
+        assert error == "[command stopped by the user]"
+        assert beat_stopped("${root}/beat", 800)
+    }
+}
+
+test "Ctrl+C ends a program in a terminal" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-int")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let ready = std.sync.Mutex.new(false)
+        let state = std.sync.Mutex.new((0u64, 0u64))
+        let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+        let result = try run_tty_command(
+            ws,
+            command,
+            { => false },
+            { text => if text.contains("ready") { ready.with { mut r => r = true } } },
+            { => next_ctrl_c(ready, state) },
+            { id, reply => keep_reply_and_free(replies, state, id, reply) },
+        )
+        let _ = std.sync.Mutex.into_inner(move ready)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let got = std.sync.Mutex.into_inner(move replies)
+        let out = result?
+        assert out.1 != 0 && !got.is_empty()
+        assert beat_stopped("${root}/beat", 800)
+    }
+}
+
+test "a background child that ignores SIGHUP ends with the main command" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-hup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; exit 0", folder: root.clone(), timeout_ms: .Some(3_000), tty: true }
+        let out = run_tty_command(ws, command, { => false }, { _ => () }, { => .None }, { _, _ => () })?
+        assert out.1 == 0
+        assert beat_stopped("${root}/beat", 800)
+    }
+}
+
+test "wrapped lines keep coming after the scrollback is full" {
+    let p = Plain.new()
+    let pad = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"
+    let lines: Vec<str> = []
+    for i in 0..2500u64 {
+        lines.push("line ${i} ${pad}")
+    }
+    p.feed(std.bytes.of_str("${std.text.join(lines, "\r\n")}\r\n"))
+    let first = p.take_new()
+    assert !first.is_empty() && first.contains("line 2499")
+    p.feed(std.bytes.of_str("after\r\n"))
+    let next = p.take_new()
+    assert next == "after"
+}
+
+priv fn told(mut p: Plain, text: str) -> str {
+    let _ = p.feed(std.bytes.of_str(text))
+    p.take_new()
+}
+
+test "a screen that is cleared or redrawn is told again, once" {
+    let p = Plain.new()
+    assert told(mut p, "run 0\r\nFound 3 errors\r\nWatching\r\n") == "run 0\nFound 3 errors\nWatching"
+    assert told(mut p, "\x1b[2J\x1b[3J\x1b[Hrun 1\r\nFound 1 errors\r\nWatching\r\n") == "${REDRAWN}\nrun 1\nFound 1 errors\nWatching"
+    assert p.take_new().is_empty()
+    // The same again is a new run all the same.
+    assert told(mut p, "\x1b[2J\x1b[Hrun 1\r\nFound 1 errors\r\nWatching\r\n").starts_with(REDRAWN)
+    // More lines than before, and none.
+    assert told(mut p, "\x1b[H\x1b[2J\x1b[3J1\r\n2\r\n3\r\n4\r\n5\r\n") == "${REDRAWN}\n1\n2\n3\n4\n5"
+    assert told(mut p, "\x1bc") == "${REDRAWN}\n(nothing)"
+    // Clearing what nobody was told is nothing to tell.
+    let q = Plain.new()
+    assert told(mut q, "\x1b[2J\x1b[Hhello\r\n") == "hello"
+}
+
+test "a menu drawn over itself is told as it stands, and a progress bar in one state" {
+    let p = Plain.new()
+    assert told(mut p, "Pick:\r\n> a\r\n  b\r\n") == "Pick:\n> a\n  b"
+    assert told(mut p, "\x1b[2A\x1b[J  a\r\n> b\r\n") == "${REDRAWN}\nPick:\n  a\n> b"
+    let q = Plain.new()
+    assert told(mut q, "loading 1%\rloading 2%\rloading 3%") == "loading 3%"
+    assert told(mut q, "\rloading 4%\rloading 5%").trim() == "loading 5%"
+    assert told(mut q, "\rloading 100%\r\ndone\r\n").trim() == "loading 100%\ndone"
+}
+
+test "lines that are left out are counted" {
+    let p = Plain.new()
+    let lines: Vec<str> = []
+    for i in 1..3001u64 {
+        lines.push("${i}")
+    }
+    let text = told(mut p, "${std.text.join(lines, "\r\n")}\r\n")
+    let first = text.lines()[1].clone()
+    let count = std.num.parse_u64(first) ?? 0
+    assert count > 1 && text.starts_with("[${count - 1} earlier lines left out]\n${count}\n") && text.ends_with("\n2999\n3000")
+    assert p.full().starts_with("[${count - 1} earlier lines left out]\n") && told(mut p, "more\r\n") == "more"
+    assert p.history.len() <= KEPT_LINES
+}
+
+test "wrapped lines are neither doubled nor cut, wherever the reads and the screen end" {
+    let whole = ""
+    for i in 0..400u64 {
+        whole.push("${i}:${"0123456789".repeat(i % 23)}\r\n")
+    }
+    let bytes = std.bytes.of_str(whole)
+    for step in [7u64, 80, 81, 997, 5_000, 1_000_000] {
+        let p = Plain.new()
+        let got = ""
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + step, bytes.len())
+            let _ = p.feed(bytes[at..end])
+            at = end
+        }
+        got = p.full()
+        assert got == whole.replace("\r\n", "\n").trim_end()
+        // And when they are told bit by bit.
+        let q = Plain.new()
+        for line in whole.split("\r\n") {
+            if line.is_empty() {
+                continue
+            }
+            assert told(mut q, "${line}\r\n") == line.trim_end()
+        }
+    }
+}
+
+test "wide characters and a line that fills the row stay whole" {
+    let p = Plain.new()
+    let wide = "日本語".repeat(40)
+    let full = "x".repeat(80)
+    for _ in 0..30 {
+        assert told(mut p, "${wide}\r\n") == wide && told(mut p, "${full}\r\n") == full
+    }
+    assert told(mut p, "é\r\n") == "é"
+}
+
+test "a full-screen program shows its screen, and then the lines go on where they were" {
+    let p = Plain.new()
+    for i in 0..60u64 {
+        assert told(mut p, "line ${i}\r\n") == "line ${i}"
+    }
+    assert told(mut p, "\x1b[?1049h\x1b[2J\x1b[Hpage 1") == "${FULL_SCREEN}\npage 1"
+    assert p.take_new().is_empty()
+    assert told(mut p, "\x1b[2J\x1b[Hpage 2") == "${FULL_SCREEN}\npage 2"
+    assert told(mut p, "\x1b[?1049l").is_empty()
+    assert told(mut p, "back\r\n") == "back"
+}
+
+test "very long output without a line end stays within its bounds" {
+    let p = Plain.new()
+    for _ in 0..60 {
+        let _ = p.feed(std.bytes.of_str("0123456789".repeat(10_000)))
+    }
+    assert p.history_bytes <= KEPT_BYTES && p.left_out > 0 && p.history[0].len() < 2 * LONG_LINE
+}
+
+test "typing into a program that does not read comes back, and so does the program" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-stuck")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = workspace(root)
+        let step = std.sync.Mutex.new(0u64)
+        let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
+        let long = "0123456789 abcdefghijklmnopqrstuvwxyz\n".repeat(8_000)
+        // The first asks nothing of its input. The second gives back what it gets.
+        for text in ["sleep 30", "cat > got.txt"] {
+            step.with { mut n => n = 0 }
+            let started = std.perf.now_ns()
+            let result = try run_tty_command(
+                ws,
+                Command { text: text.clone(), folder: root.clone(), timeout_ms: .Some(5_000), tty: true },
+                { => false },
+                { _ => () },
+                { => step.with { mut n => if n == 0 { n = 1; .Some(StdinRequest { id: 1, text: long.clone(), wait_ms: 300 }) } else { .None } } },
+                { id, reply => keep_reply(replies, id, reply) },
+            )
+            let code: i64 = if result is .Ok(done) { done.1 } else { -1 }
+            assert code == 124 && std.perf.now_ns() - started < 9_000_000_000
+        }
+        let _ = std.sync.Mutex.into_inner(move step)
+        let got = std.sync.Mutex.into_inner(move replies)
+        assert got.len() == 2
+        if std.os.target() is .Windows {
+            assert got[0].error.contains("Nothing was typed") && got[0].typed == .Some("") && file_len("${root}/got.txt") == 0
+        } else {
+            assert got[0].error.contains("does not read its input") && (got[0].typed ?? "").len() < long.len()
+            assert got[1].error.is_empty() && got[1].typed.is_none() && file_len("${root}/got.txt") == long.len()
+        }
+    }
+}

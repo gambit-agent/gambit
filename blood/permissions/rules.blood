@@ -79,6 +79,7 @@ fn rule_tools(name: str) -> Vec<str> {
         "glob" | "globfiles" => ["glob"],
         "grep" | "search" | "grepfiles" | "searchfiles" => ["grep"],
         "bash" | "shell" | "exec" | "executeshell" => ["bash"],
+        "writestdin" | "stdin" => ["writeStdin"],
         "webfetch" => ["webFetch"],
         "websearch" => ["webSearch"],
         "agent" | "task" | "spawnagent" | "runagents" | "runforeach" => ["spawnAgent", "runAgents", "runForEach", "startTeam"],
@@ -103,8 +104,8 @@ pub fn explain_invalid(text: str) -> Option<str> {
         return if limit is .Some(site) && gambit.web.is_site_pattern(site) { .None } else { .Some("needs the name of a site in parentheses, such as docs.python.org or *.python.org") }
     }
     for tool in rule_tools(name) {
-        if !one_of(tool, ["bash", "read", "viewImage", "grep", "glob", "lsp", "edit", "write", "patchFile", "spawnAgent", "runAgents", "runForEach", "startTeam"]) {
-            return .Some("has a limit in parentheses, which only commands, files, agents and WebFetch support")
+        if !one_of(tool, ["bash", "writeStdin", "read", "viewImage", "grep", "glob", "lsp", "edit", "write", "patchFile", "spawnAgent", "runAgents", "runForEach", "startTeam"]) {
+            return .Some("has a limit in parentheses, which only commands, files, agents, WebFetch and writeStdin support")
         }
     }
     .None
@@ -239,11 +240,19 @@ fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool 
 /// The same with the names of `call.paths`.
 fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Names>) -> bool {
     let (name, limit) = split_rule(rule.text)
-    if !names_tool(name, call.tool) && (call.also.is_empty() || !names_tool(name, call.also)) {
+    if !names_call(name, call) && (call.also.is_empty() || !names_tool(name, call.also)) {
         return false
     }
     let .Some(argument) = limit else { return true }
     let stops = rule.action != Action.Allow
+    if call.tool == "writeStdin" {
+        let texts = typed_texts(call)
+        if stops {
+            return texts.any { text => may_run(argument, typed_line(text, "")) || may_run(argument, typed_line(text, "\n")) }
+        }
+        // What is not plain could make something else of what is allowed.
+        return !texts.any { text => !is_plain_text(text.trim()) || text.trim().contains("\n") || text.trim().contains("\r") || !is_covered(argument, text.trim()) }
+    }
     if call.tool == "bash" {
         return if stops { may_run(argument, call.command) } else { is_covered(argument, call.command) }
     }
@@ -265,11 +274,21 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
 
 /// What the rules say about a call, or `.None` when they say nothing.
 pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) -> Option<Ruling> needs { std.sys.Fs } {
+    if call.only_listens() {
+        // Only a rule against the tool itself speaks about reading.
+        for rule in rules {
+            if rule.action == Action.Deny && split_rule(rule.text).1.is_none() && names_tool(split_rule(rule.text).0, call.tool) {
+                return .Some(Ruling { action: .Deny, rule: rule.text.clone() })
+            }
+        }
+        return .None
+    }
     let changes = is_file_change(call.tool)
     if !changes && rules.is_empty() {
         return .None
     }
     let files = call.paths.map { path => names_of(place, path) }
+    let keys_ask = call.tool == "writeStdin" && !gambit.tools.is_interrupt(call.command) && typed_texts(call).any({ text => !is_plain_text(text) }) && concerns_typed(rules)
     for action in ACTIONS {
         if action == Action.Ask && changes {
             for names in files {
@@ -283,6 +302,9 @@ pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) ->
                 return .Some(Ruling { action, rule: rule.text.clone() })
             }
         }
+        if action == Action.Ask && keys_ask {
+            return .Some(Ruling { action, rule: "text has keys or characters that rules cannot follow" })
+        }
     }
     .None
 }
@@ -290,6 +312,56 @@ pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) ->
 /// Whether a tool's name in a rule or a hook means `tool`.
 pub fn names_tool(name: str, tool: str) -> bool {
     one_of(tool, rule_tools(name)) || (gambit.files.is_added_tool(name) && tool.starts_with("${name}__"))
+}
+
+/// Whether text is what a shell sees as it is: printable ASCII, and Enter. Keys such as Backspace mean
+/// something else in each program, and where the language is not set, a shell takes the bytes of other
+/// letters for keys, too.
+fn is_plain_text(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c < 32 && c != '\n' && c != '\r') || c >= 127 {
+            return false
+        }
+    }
+    true
+}
+
+fn typed_texts(call: gambit.tools.CallFacts) -> Vec<str> { if call.typed.is_empty() { [call.command.clone()] } else { call.typed.clone() } }
+
+/// Whether a deny or ask rule may say something about text typed into a shell.
+fn concerns_typed(rules: Vec<Rule>) -> bool {
+    for rule in rules {
+        if rule.action == Action.Allow {
+            continue
+        }
+        let (name, _) = split_rule(rule.text)
+        if names_tool(name, "bash") || names_tool(name, "writeStdin") {
+            return true
+        }
+    }
+    false
+}
+
+/// Typed text as a script, with `gap` for each key that is no text. Such text asks in any case; this
+/// finds what is forbidden outright.
+fn typed_line(text: str, gap: str) -> str {
+    let out = ""
+    for c in gambit.tools.for_terminal(text).chars() {
+        if c == '\r' {
+            out.push("\n")
+        } else if c < 32 || c == 127 {
+            out.push(gap)
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Whether a rule's name is about this call. `Bash` rules also cover text written to a shell.
+pub fn names_call(name: str, call: gambit.tools.CallFacts) -> bool {
+    names_tool(name, call.tool) || (call.tool == "writeStdin" && names_tool(name, "bash"))
 }
 
 /// Which files a tool may show. Made once for a search, however many files it visits.
@@ -347,6 +419,17 @@ pub fn suggest(call: gambit.tools.CallFacts) -> Option<str> {
     if call.tool == "bash" {
         return match suggest_command(call.command) {
             .Some(command) => .Some("Bash(${command})"),
+            .None => .None,
+        }
+    }
+    if call.tool == "writeStdin" {
+        let whole = call.typed_text()
+        let text = whole.trim()
+        if call.typed.len() > 1 || !is_plain_text(text) || text.contains("\n") || text.contains("\r") {
+            return .None
+        }
+        return match suggest_command(text) {
+            .Some(command) => .Some("WriteStdin(${command})"),
             .None => .None,
         }
     }

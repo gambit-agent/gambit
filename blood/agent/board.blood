@@ -236,6 +236,8 @@ pub struct BoardState {
     errands: Vec<Errand> = [],
     /// Gambit is about to end.
     closing: bool = false,
+    /// Running terminal commands that `writeStdin` can talk to.
+    stdin: Vec<StdinSlot> = [],
 }
 
 pub fn BoardState.new() -> BoardState { BoardState {} }
@@ -351,8 +353,12 @@ pub fn Board.add(board: Board, task: Task, work: Work) {
     let number = board.state.with { mut state =>
         let number = state.next
         state.next += 1
+        let (is_tty, outside) = if work is .Command { command, .. } { (command.tty, command.unsandboxed) } else { (false, false) }
         let kept = stow(mut state, work.clone())
         state.entries.push(Entry { number, task: task.clone(), work: kept, reads: task.kind == TaskKind.Agent })
+        if is_tty {
+            open_stdin(mut state, number, task.id.clone(), outside)
+        }
         number
     }
     let _ = board.queue.try_send(number)
@@ -601,7 +607,12 @@ fn Board.detach(board: Board, id: str) -> bool {
 }
 
 /// Takes a finished command off the board. Those someone waited for would only pile up.
-fn Board.forget(board: Board, id: str) { board.state.with { mut state => state.entries.retain { entry => entry.task.id != id } } }
+fn Board.forget(board: Board, id: str) {
+    board.state.with { mut state =>
+        state.entries.retain { entry => entry.task.id != id }
+        state.stdin.retain { slot => slot.task_id != id }
+    }
+}
 
 /// Waits a moment, or until something on the board changes.
 pub fn Board.pause(board: Board) { board.changed.wait(LOOK_AGAIN_NS) }
@@ -710,6 +721,7 @@ fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, erro
         let .Some(i) = find_number(state, number) else { return .None }
         let batch = if state.entries[i].work is .Agent(work) { work.batch.clone() } else { "" }
         end_entry(mut state, i, status, output, error, now)
+        close_stdin_state(mut state, number)
         next_in_line(state, batch)
     }
     if next is .Some(waiting) {
@@ -1004,6 +1016,19 @@ fn Board.note_usage(board: Board, number: u64, usage: gambit.providers.Usage) {
     board.state.with { mut state =>
         if find_number(state, number) is .Some(i) {
             state.entries[i].task.usage = gambit.providers.usage_add(state.entries[i].task.usage, usage)
+        }
+    }
+}
+
+/// Replaces the live output of a command that prints plain text, such as one in a terminal.
+fn Board.set_output(board: Board, number: u64, text: str) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            state.entries[i].output = text.clone()
+            let size = state.entries[i].output.len()
+            if size > MAX_LIVE_OUTPUT {
+                state.entries[i].output = state.entries[i].output[state.entries[i].output.floor_char_boundary(size - MAX_LIVE_OUTPUT / 2)..].clone()
+            }
         }
     }
 }

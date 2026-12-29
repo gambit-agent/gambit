@@ -118,6 +118,9 @@ pub struct Policy {
     pub resolv_file: str = "",
     pub resolv_target: str = "",
     pub network: bool,
+    /// The command has a terminal of its own, which only Gambit holds. It keeps the session of that
+    /// terminal, or Ctrl+C and job control would not work.
+    pub terminal: bool = false,
     /// Full path of bubblewrap.
     pub bwrap: str = BWRAP,
     /// Whether bubblewrap is asked for a user namespace. Without one it still drops every capability.
@@ -558,12 +561,12 @@ fn resolve_with(policy: Policy, git_is_placeholder: bool) -> Policy needs { std.
     if !git_is_placeholder && is_dir(git) {
         // An existing repository: git keeps working inside `.git`, but it cannot be renamed, and the
         // files that run code later stay read-only.
-        return Policy { workspace: root, writable, protected: inner, read_only, anchors: [git], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network, bwrap: policy.bwrap.clone(), own_users: policy.own_users }
+        return Policy { workspace: root, writable, protected: inner, read_only, anchors: [git], ..policy.clone() }
     }
     // No repository, or a worktree's `.git` file: `.git` itself stays read-only, so `git init` and
     // edits of the pointer fail.
     let protected: Vec<str> = [git, gambit.paths.join(root, ".gambit")]
-    Policy { workspace: root, writable, protected, read_only, anchors: [], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network, bwrap: policy.bwrap.clone(), own_users: policy.own_users }
+    Policy { workspace: root, writable, protected, read_only, anchors: [], ..policy.clone() }
 }
 
 fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
@@ -1006,8 +1009,11 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
         args.push("--unshare-user")
     }
     // Root would otherwise keep its capabilities, and could mount the read-only folders writable.
-    for arg in ["--cap-drop", "ALL", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"] {
+    for arg in ["--cap-drop", "ALL", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"] {
         args.push(arg.clone())
+    }
+    if !policy.terminal {
+        args.push("--new-session")
     }
     for name in UNSET_ENV {
         args.push("--unsetenv")

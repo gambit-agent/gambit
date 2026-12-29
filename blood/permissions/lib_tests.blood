@@ -4,6 +4,12 @@ priv fn here() -> Place { Place { root: "/w", home: .Some("/home/u") } }
 
 priv fn bash(command: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "bash", command: command.clone() } }
 
+priv fn stdin(text: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "writeStdin", command: text.clone(), target: "t" } }
+
+priv fn stdin_typed(command: str, typed: str) -> gambit.tools.CallFacts {
+    gambit.tools.CallFacts { tool: "writeStdin", command: command.clone(), typed: [typed.clone()], target: "t" }
+}
+
 priv fn on_file(tool: str, path: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: tool.clone(), paths: [path.clone()] } }
 
 /// What `rules`, given as `deny Bash(x)`, say about a call.
@@ -151,6 +157,76 @@ test "modes decide what no rule speaks about" {
     assert Mode.AcceptEdits.decide(agent) == .Allow && Mode.Plan.decide(agent) == .Allow && Mode.Normal.decide(agent) == .Ask
     assert Mode.AutoAccept.next().next().next() == Mode.AutoAccept
     assert Mode.parse("acceptEdits") == .Some(.AcceptEdits) && Mode.parse("yolo").is_none()
+}
+
+test "text written to a shell is treated like a command" {
+    provide { std.sys.MemFs } {
+        // Modes treat writeStdin like bash.
+        assert Mode.AutoAccept.decide(stdin("ls\n")) == .Allow
+        assert Mode.Normal.decide(stdin("ls\n")) == .Ask
+        assert Mode.AcceptEdits.decide(stdin("ls\n")) == .Ask
+        assert Mode.Plan.decide(stdin("ls\n")) == .Deny
+        // Bash rules cover what is typed into an open shell.
+        assert ruled(["deny Bash(rm:*)"], stdin("rm -rf /tmp/x\n")) == .Some(.Deny)
+        assert ruled(["deny Bash(git push:*)"], stdin("git status\ngit push\n")) == .Some(.Deny)
+        assert ruled(["deny Bash(rm:*)"], stdin("ls\n")).is_none()
+        assert ruled(["allow Bash(git:*)"], stdin("git status\n")) == .Some(.Allow)
+        assert ruled(["allow Bash(git:*)"], stdin("rm -rf /tmp/x\n")).is_none()
+        assert ruled(["deny Bash"], stdin("ls\n")) == .Some(.Deny)
+        // Enter is also sent as a carriage return, and what is taken back does not hide a command.
+        for text in ["true\rrm x\r", "r\\\r\nm x\n", "echo\x17rm x\n", "echo a\x03rm x\n", "r\x1b[Dm x\nrm x\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin(text)) == .Some(.Deny)
+        }
+        // What Backspace takes back is another thing in each program, so nobody guesses.
+        for text in ["rx\x7fm x\n", "rm x #\x08\x08\x08\x08\x08\x08\n", "echo a\x15rm x\n", "Xe\u{301}\x7f\x7frm x\n", "z\u{c8}rm x\n", "echo \u{e9}\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin(text)) is .Some(.Deny | .Ask) && ruled(["deny Bash(git:*)"], stdin(text)) == .Some(.Ask)
+            assert ruled(["allow Bash"], stdin(text)) == .Some(.Allow) && ruled(["allow Bash(echo:*)", "allow Bash(rm:*)"], stdin(text)).is_none()
+        }
+        // Ctrl+C and Ctrl+D alone pass. What follows is looked at with and without what was there.
+        for key in ["\u{3}", "\u{4}"] {
+            assert ruled(["deny Bash(rm:*)"], stdin_typed(key, "echo a${key}")).is_none()
+        }
+        for (whole, rest) in [("rm x\n", "m x\n"), ("echo rm x\n", "rm x\n")] {
+            let call = gambit.tools.CallFacts { tool: "writeStdin", command: "x\n", typed: [whole.clone(), rest.clone()], target: "t" }
+            assert ruled(["deny Bash(rm:*)"], call) == .Some(.Deny) && ruled(["allow Bash(echo:*)"], call).is_none() && suggest(call).is_none()
+        }
+        assert ruled(["allow Bash(echo:*)"], stdin("echo a\n")) == .Some(.Allow)
+        for text in ["echo a\rrm x\r", "echo a\nrm x\n", "echo a\x15rm x\n", "echo a\x17\x17rm x\n", "echo \x1b[A\n"] {
+            assert ruled(["allow Bash(echo:*)"], stdin(text)) != .Some(.Allow)
+        }
+        // writeStdin rules work too.
+        assert ruled(["deny WriteStdin(rm:*)"], stdin("rm -rf /tmp/x\n")) == .Some(.Deny)
+        assert ruled(["allow WriteStdin(ls)"], stdin("ls\n")) == .Some(.Allow)
+        assert ruled(["allow WriteStdin(ls)"], stdin("ls -la\n")).is_none()
+        assert explain_invalid("WriteStdin(ls)").is_none()
+        assert suggest(stdin("ls\n")) == .Some("WriteStdin(ls)") && suggest(stdin("\u{3}")).is_none()
+        // A command sent in pieces is checked as one line, with or without a line end.
+        let piece = gambit.tools.CallFacts { tool: "writeStdin", command: "m -rf /tmp/x\n", typed: ["rm -rf /tmp/x\n"], target: "t" }
+        assert ruled(["deny Bash(rm:*)"], piece) == .Some(.Deny)
+        assert suggest(piece) == .Some("WriteStdin(rm -rf /tmp/x)")
+        let no_end = gambit.tools.CallFacts { tool: "writeStdin", command: "rm -rf /tmp/x", typed: ["rm -rf /tmp/x"], target: "t" }
+        assert ruled(["deny Bash(rm:*)"], no_end) == .Some(.Deny)
+        // Control keys the shell keeps in the line do not hide the command.
+        for typed in ["r\u{4}m keep.txt\n", "r\u{5}m keep.txt\n", "r\u{0}m keep.txt\n", "r\u{c}m keep.txt\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin_typed("m keep.txt\n", typed)) == .Some(.Deny)
+        }
+        // Other keys are not guessed: with a rule about Bash they ask, or are refused where nobody can ask.
+        for typed in ["\u{5}", "\u{1b}[A", "\u{9}", "echo \u{5}hi\n"] {
+            assert ruled(["deny Bash(rm:*)"], stdin_typed(typed, typed)) == .Some(.Ask)
+            assert ruled(["ask Bash(rm:*)"], stdin_typed(typed, typed)) == .Some(.Ask)
+        }
+        assert ruled(["ask Bash(rm:*)"], stdin_typed("m keep.txt\n", "r\u{5}m keep.txt\n")) == .Some(.Ask)
+        assert ruled(["deny Bash(rm:*)"], stdin_typed("echo hi\n", "echo hi\n")).is_none()
+        // Reading never asks. Only a rule against the tool itself forbids it.
+        let read = gambit.tools.call_facts("writeStdin", "{\"taskId\":\"t\",\"text\":\"\"}")
+        assert ruled(["ask WriteStdin", "ask Bash", "deny Bash", "deny Bash(rm:*)"], read).is_none() && ruled(["deny WriteStdin"], read) == .Some(.Deny)
+        for mode in [Mode.Plan, Mode.Normal, Mode.AcceptEdits] {
+            assert mode.decide(read) == .Allow
+        }
+        // Without such rules nothing changes.
+        assert ruled([], stdin_typed("\u{5}", "\u{5}")).is_none()
+        assert ruled(["allow Bash(ls)"], stdin_typed("\u{5}", "\u{5}")).is_none()
+    }
 }
 
 test "rules and modes together" {

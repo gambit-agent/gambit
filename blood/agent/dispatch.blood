@@ -223,6 +223,9 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     run_work(board, number)
     board.state.with { mut state => state.ended.push(id) }
@@ -239,6 +242,9 @@ fn run_work(board: Board, number: u64) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     if board.send_request(number) {
         return
@@ -329,6 +335,9 @@ fn carry_out(board: Board, number: u64) needs {
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     let .Some((task, work)) = board.work_of(number) else { return }
     match work {
@@ -339,7 +348,19 @@ fn carry_out(board: Board, number: u64) needs {
             if is_counted {
                 board.take_core({ => board.is_stopped(number) })
             }
-            match try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) }) {
+            let outcome = if command.tty {
+                try gambit.tools.run_tty_command(
+                    workspace,
+                    command,
+                    { => board.is_stopped(number) },
+                    { text => board.set_output(number, text) },
+                    { => board.take_stdin_request(number) },
+                    { id, reply => board.answer_stdin(number, id, reply) },
+                )
+            } else {
+                try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) })
+            }
+            match outcome {
                 .Ok((text, code)) => {
                     let error = if code == 0 { "" } else { "it exited with code ${code}" }
                     board.finish(number, if code == 0 { .Completed } else { .Failed }, text, error, std.sys.Clock.now())
@@ -411,6 +432,9 @@ pub fn dispatch(
     http.HostLookup,
     std.sys.Fs,
     std.sys.Process,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     scope {
         // An agent takes a thread for itself, one for its request and one for a command. Were they all
