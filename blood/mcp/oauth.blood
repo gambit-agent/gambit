@@ -95,6 +95,16 @@ pub struct Login {
     resource: str,
     listener: std.os.Fd,
     pending: Pending,
+    /// What the saved login looked like before this sign-in began.
+    previous: str = "",
+}
+
+/// What one look at a sign-in that is underway found.
+@derive(std.Eq, std.Show)
+pub enum LoginPoll {
+    Waiting,
+    SignedIn { text: str },
+    Failed { message: str },
 }
 
 /// What one request of the authorization server answered. The body is never shown to anyone:
@@ -761,6 +771,7 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     }
     let redirect_uri = "http://127.0.0.1:${port}/callback"
     let saved = get_oauth_entry(dir, resource)
+    let previous = token_fingerprint(saved)
     let client = choose_client(dir, server, meta, resource, redirect_uri, allow_loopback)?
     let verifier = make_verifier()?
     let state = make_state()?
@@ -791,37 +802,161 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
         resource: resource.clone(),
         listener,
         pending,
+        previous: previous.clone(),
     }
 }
 
 fn sign_in_text(name: str) -> str { "Signed in to ${name}." }
 
-/// Reads one HTTP request of the browser and answers it. Returns what it asked for.
-fn answer_browser(move client: std.os.Fd) -> str needs { std.sys.Net } {
+/// Changes whenever a sign-in or renewal writes a new token.
+fn token_fingerprint(entry: Option<TokenEntry>) -> str {
+    match entry {
+        .Some(found) => if found.access_token.is_empty() && found.refresh_token.is_empty() {
+            ""
+        } else {
+            "${found.access_token}|${found.refresh_token}|${found.expires_at}"
+        },
+        .None => "",
+    }
+}
+
+fn tick_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Forgets a sign-in that is still waiting, but only if it is this one.
+fn abandon_pending(dir: str, resource: str, state: str) needs { std.sys.Fs } {
+    if get_pending(dir, resource) is .Some(current) && current.state == state {
+        let _ = remove_pending_quiet(dir, resource)
+    }
+}
+
+/// Escapes text for the small pages the browser shows.
+fn html_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            '&' => out.push("&amp;"),
+            '<' => out.push("&lt;"),
+            '>' => out.push("&gt;"),
+            '"' => out.push("&quot;"),
+            _ => std.text.push_char(mut out, c),
+        }
+    }
+    out.clone()
+}
+
+fn page_reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "OK",
+    }
+}
+
+/// Answers the browser's request and closes its connection.
+fn answer_page(move client: std.os.Fd, status: u16, message: str) needs { std.sys.Net } {
+    match try std.sys.Net.set_nonblocking(client, false) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let page = "<!doctype html><meta charset=\"utf-8\"><title>Gambit</title><p>${html_escape(message)}</p>"
+    let response = "HTTP/1.1 ${status} ${page_reason(status)}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n${page}"
+    let _ = std.sys.Net.send(client, std.bytes.of_str(response)) ?? ()
+    std.sys.Net.close_quiet(move client)
+}
+
+/// Reads the request line of the browser, giving it a short time. Idle connections are closed by
+/// the caller. Returns the target, or `.None` when nothing useful came.
+fn read_browser_request(client: std.os.Fd, wait_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
     let asked = std.bytes.Bytes.new()
-    loop {
+    let deadline = tick_ms() + wait_ms
+    while tick_ms() < deadline {
         let text = std.text.from_utf8_lossy(asked)
         if text.contains("\r\n\r\n") || asked.len() > 65_536 {
             break
         }
-        let got = std.sys.Net.recv(client, mut asked) ?? 0
-        if got == 0 {
-            break
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(client, mut asked)? }
+        match got {
+            .Ok(0) => break,
+            .Ok(_) => (),
+            .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }),
         }
     }
     let text = std.text.from_utf8_lossy(asked)
+    if text.is_empty() {
+        return .None
+    }
     let line_end = text.find("\r\n") ?? text.len()
     let first = text[0..line_end].clone()
-    let target = ""
     let parts = first.split(" ")
     if parts.len() >= 2 {
-        target = parts[1].clone()
+        return .Some(parts[1].clone())
     }
-    let page = "<!doctype html><meta charset=\"utf-8\"><title>Gambit</title><p>Sign-in received. You can close this window.</p>"
-    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n${page}"
-    let _ = std.sys.Net.send(client, std.bytes.of_str(response)) ?? ()
-    std.sys.Net.close_quiet(move client)
-    target
+    .None
+}
+
+/// How long one browser connection may take to say what it wants.
+const BROWSER_WAIT_MS: u64 = 750
+
+/// Looks once at a sign-in that is underway. It answers browser requests that are not its callback
+/// and keeps waiting for the one with the right state. It does not close the listener.
+pub fn Login.poll(login: Login, dir: str) -> LoginPoll needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let pending = get_pending(dir, login.resource)
+    let .Some(current) = pending else {
+        let now = token_fingerprint(get_oauth_entry(dir, login.resource))
+        if !now.is_empty() && now != login.previous {
+            return .SignedIn { text: sign_in_text(login.name) }
+        }
+        return .Failed { message: "The sign-in to ${login.name} was stopped." }
+    }
+    if current.state != login.pending.state {
+        return .Failed { message: "The sign-in to ${login.name} was replaced by a newer one." }
+    }
+    let accepted: Option<std.os.Fd> = match try { std.sys.Net.accept_nonblocking(login.listener)? } {
+        .Ok(fd) => .Some(fd),
+        .Err(_) => .None,
+    }
+    let .Some(client) = accepted else { return .Waiting }
+    match try std.sys.Net.set_nonblocking(client, true) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let target = match read_browser_request(client, BROWSER_WAIT_MS) {
+        .Some(found) => found,
+        .None => {
+            std.sys.Net.close_quiet(move client)
+            return .Waiting
+        }
+    }
+    let q = target.find("?") ?? target.len()
+    let path = target[0..q].clone()
+    if path != "/callback" {
+        answer_page(move client, 404, "Not found. Sign in with Gambit and wait for the redirect.")
+        return .Waiting
+    }
+    let params = query_params(target)
+    let state = param_of(params, "state") ?? ""
+    if state != login.pending.state {
+        answer_page(move client, 400, "Sign-in failed: this response does not match the request (wrong state).")
+        return .Waiting
+    }
+    match complete_from(dir, login.resource, login.pending, target) {
+        .Ok(text) => {
+            answer_page(move client, 200, "${text} You can close this window.")
+            .SignedIn { text }
+        }
+        .Err(McpError { message }) => {
+            answer_page(move client, 400, "Sign-in failed: ${message}")
+            .Failed { message }
+        }
+    }
 }
 
 /// Waits for the loopback redirect, or for a pasted address in another process to finish the
@@ -834,40 +969,28 @@ pub fn Login.wait(move login: Login, dir: str, limit_ms: u64, stopped: || -> boo
     http.HostLookup,
     std.sys.Fs,
 } {
-    let Login { name, url, redirect_uri, resource, listener, pending } = move login
-    let _ = url
-    let _ = redirect_uri
-    let deadline = oauth_wall_ms() + limit_ms
+    let name = login.name.clone()
+    let resource = login.resource.clone()
+    let state = login.pending.state.clone()
+    let deadline = tick_ms() + limit_ms
     loop {
-        if has_login(dir, resource) {
-            std.sys.Net.close_quiet(move listener)
-            let _ = remove_pending_quiet(dir, resource)
-            return .Ok(sign_in_text(name))
-        }
-        if get_pending(dir, resource).is_none() {
-            std.sys.Net.close_quiet(move listener)
-            return .Err(failed("The sign-in to ${name} was stopped."))
-        }
-        let accepted: Option<std.os.Fd> = match try { std.sys.Net.accept_nonblocking(listener)? } {
-            .Ok(fd) => .Some(fd),
-            .Err(_) => .None,
-        }
-        match move accepted {
-            .Some(client) => {
-                match try std.sys.Net.set_nonblocking(client, false) {
-                    .Ok(_) => (),
-                    .Err(_) => (),
+        match login.poll(dir) {
+            .Waiting => {
+                if stopped() || tick_ms() >= deadline {
+                    abandon_pending(dir, resource, state)
+                    login.close()
+                    return .Err(failed(if stopped() { "The sign-in was stopped." } else { "The sign-in to ${name} did not finish in time. Run /mcp login ${name} again." }))
                 }
-                let target = answer_browser(move client)
-                std.sys.Net.close_quiet(move listener)
-                return complete_from(dir, resource, pending, target)
             }
-            .None => (),
-        }
-        if stopped() || oauth_wall_ms() >= deadline {
-            std.sys.Net.close_quiet(move listener)
-            let _ = remove_pending_quiet(dir, resource)
-            return .Err(failed(if stopped() { "The sign-in was stopped." } else { "The sign-in to ${name} did not finish in time. Run /mcp login ${name} again." }))
+            .SignedIn { text } => {
+                login.close()
+                return .Ok(text)
+            }
+            .Failed { message } => {
+                abandon_pending(dir, resource, state)
+                login.close()
+                return .Err(failed(message))
+            }
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
     }

@@ -219,6 +219,36 @@ fn serve_fake(listener: std.os.Fd, cfg: Fake, stop_path: str) -> Vec<Ask> needs 
     asks
 }
 
+/// Sends one browser request to the loopback listener and answers with what it sent back.
+fn browser_call(port: u16, target: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let client = match try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) {
+        .Ok(fd) => fd,
+        .Err(_) => return "",
+    }
+    let request = "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let _ = std.sys.Net.send(client, std.bytes.of_str(request)) ?? ()
+    match try std.sys.Net.set_nonblocking(client, true) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let buf = std.bytes.Bytes.new()
+    let idle: u64 = 0
+    while idle < 400 {
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(client, mut buf)? }
+        match got {
+            .Ok(0) => break,
+            .Ok(_) => idle = 0,
+            .Err(_) => {
+                idle += 1
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+            }
+        }
+    }
+    let text = std.text.from_utf8_lossy(buf).clone()
+    std.sys.Net.close_quiet(move client)
+    text
+}
+
 test "signing in discovers, registers, uses PKCE and keeps the token" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
@@ -308,34 +338,113 @@ test "a pasted redirect address finishes a sign-in that began elsewhere" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
         let port = std.sys.Net.local_port(listener)?
         let base = "http://127.0.0.1:${port}"
-        let cfg = Fake { port, resource: "${base}/mcp", issuer: base.clone(), required_token: .Some("secret-access"), access_token: "secret-access" }
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("secret-access"), access_token: "secret-access" }
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        // An older login is there already. It must not make the new sign-in look finished.
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-old",
+            access_token: "old-access",
+            refresh_token: "old-refresh",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
         let asks = scope {
             let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
             errdefer {
                 std.sys.write_text(stop_path, "1") ?? ()
                 let _ = std.tasks.Task.join_ok(move server)
             }
-            let server_def = Server { name: "remote", type: "streamable-http", url: .Some("${base}/mcp") }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
             let login = begin_login(dir.path().clone(), server_def)?
+            let before = login.poll(dir.path().clone())
+            assert before == .Waiting
             let params = query_params(login.url)
             let state = param_of(params, "state") ?? ""
             let address = "${login.redirect_uri}?code=code-1&state=${state}&iss=${base}"
             assert !address.contains("secret")
-            login.close()
-            let said = finish_login(dir.path().clone(), "${base}/mcp", address)?
+            let finished = finish_login(dir.path().clone(), resource, address)
+            let said = match finished {
+                .Ok(text) => text.clone(),
+                .Err(McpError { message }) => {
+                    login.close()
+                    fail McpError { message }
+                }
+            }
             assert said == "Signed in to remote."
-            assert get_pending(dir.path().clone(), "${base}/mcp").is_none()
-            assert (get_oauth_entry(dir.path().clone(), "${base}/mcp") ?? TokenEntry {}).access_token == "secret-access"
+            let after = login.poll(dir.path().clone())
+            assert after == .SignedIn { text: "Signed in to remote." }
+            login.close()
+            assert get_pending(dir.path().clone(), resource).is_none()
+            assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "secret-access"
             std.sys.write_text(stop_path, "1") ?? ()
             std.tasks.Task.join_ok(move server)
         }
         assert asks.len() == 5 && asks[4].target == "/token"
+    }
+}
+
+test "loopback waits past idle and unrelated requests and a wrong state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("secret-access"), access_token: "secret-access" }
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let login = begin_login(dir.path().clone(), server_def)?
+            let params = query_params(login.url)
+            let state = param_of(params, "state") ?? ""
+            let after_port = login.redirect_uri[17..].clone()
+            let slash = after_port.find("/") ?? after_port.len()
+            let callback_port = std.num.parse_u16(after_port[0..slash].clone()) ?? 0
+            // A browser may open a connection and say nothing at all.
+            let idle_client = match try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, callback_port), .None) {
+                .Ok(fd) => fd,
+                .Err(_) => {
+                    login.close()
+                    fail McpError { message: "could not connect to the loopback redirect" }
+                }
+            }
+            let browsers = fork {
+                let favicon = browser_call(callback_port, "/favicon.ico")
+                let bad = browser_call(callback_port, "/callback?code=code-1&state=wrong&iss=${base}")
+                let good = browser_call(callback_port, "/callback?code=code-1&state=${state}&iss=${base}")
+                (favicon, bad, good)
+            }
+            let result = login.wait(dir.path().clone(), 8_000, { => false })
+            std.sys.Net.close_quiet(move idle_client)
+            let answered = std.tasks.Task.join_ok(move browsers)
+            let said = match result {
+                .Ok(text) => text.clone(),
+                .Err(McpError { message }) => "!${message}".clone(),
+            }
+            assert said == "Signed in to remote."
+            assert answered.0.contains("404 Not Found") && answered.0.contains("Not found")
+            assert answered.1.contains("400 Bad Request") && answered.1.contains("wrong state")
+            assert answered.2.contains("200 OK") && answered.2.contains("Signed in to remote.")
+            assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "secret-access"
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
     }
 }
 
@@ -453,13 +562,14 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
         let port = std.sys.Net.local_port(listener)?
         let base = "http://127.0.0.1:${port}"
-        let cfg = Fake { port, resource: "${base}/mcp", issuer: base.clone(), required_token: .Some("secret-access"), access_token: "secret-access" }
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("secret-access"), access_token: "secret-access" }
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
         let (errors, asks) = scope {
             let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
             errdefer {
@@ -467,29 +577,18 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
                 let _ = std.tasks.Task.join_ok(move server)
             }
             let errors: Vec<str> = []
-            let server_def = Server { name: "remote", type: "streamable-http", url: .Some("${base}/mcp") }
-            // Wrong state on the loopback redirect.
-            let login = begin_login(dir.path().clone(), server_def)?
-            let params = query_params(login.url)
-            let _ = param_of(params, "state")
-            let after_port = login.redirect_uri[17..].clone()
-            let slash = after_port.find("/") ?? after_port.len()
-            let callback_port = std.num.parse_u16(after_port[0..slash].clone()) ?? 0
-            let target = "${after_port[slash..].clone()}?code=code-1&state=bad&iss=${base}"
-            let client = match try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, callback_port), .None) {
-                .Ok(fd) => fd,
-                .Err(_) => {
-                    login.close()
-                    fail McpError { message: "could not connect to the loopback redirect" }
-                }
-            }
-            let request = "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-            let _ = std.sys.Net.send(client, std.bytes.of_str(request)) ?? ()
-            std.sys.Net.close_quiet(move client)
-            match login.wait(dir.path().clone(), 5_000, { => false }) {
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            // Wrong state.
+            let first = begin_login(dir.path().clone(), server_def)?
+            let params = query_params(first.url)
+            let state = param_of(params, "state") ?? ""
+            let redirect = first.redirect_uri.clone()
+            first.close()
+            match finish_login(dir.path().clone(), resource, "${redirect}?code=code-1&state=bad&iss=${base}") {
                 .Ok(_) => errors.push("the wrong state was accepted"),
                 .Err(McpError { message }) => errors.push(message.clone()),
             }
+            let _ = state
             // A wrong issuer, a missing issuer, an error with a wrong issuer, and an error from ours.
             let tails: Vec<str> = [
                 "code=code-1&state=STATE&iss=http://127.0.0.1:1",
@@ -504,7 +603,7 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
                 let redirect = next.redirect_uri.clone()
                 next.close()
                 let query = tail.replace("STATE", state)
-                match finish_login(dir.path().clone(), "${base}/mcp", "${redirect}?${query}") {
+                match finish_login(dir.path().clone(), resource, "${redirect}?${query}") {
                     .Ok(_) => errors.push("unexpectedly signed in"),
                     .Err(McpError { message }) => errors.push(message.clone()),
                 }
@@ -521,7 +620,7 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
         assert errors[4].contains("refused") && errors[4].contains("access_denied")
         assert !errors.any { error => error.contains("secret-access") }
         assert !asks.any { ask => ask.target == "/token" }
-        let saved = get_oauth_entry(dir.path().clone(), "${base}/mcp") ?? TokenEntry {}
+        let saved = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
         assert saved.access_token.is_empty() && saved.refresh_token.is_empty()
     }
 }
