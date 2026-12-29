@@ -18,6 +18,35 @@ test "servers are read from the file, and changing one keeps what others wrote" 
     }
 }
 
+test "servers that were given come first and are not in the file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.write_text(FILE, "{\"servers\":{\"a\":{\"command\":\"old\",\"enabled\":false},\"b\":{\"command\":\"y\"}}}")?
+        let state = std.sync.Mutex.new(HubState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let hub = Hub { state, queue, changed }
+        let mine = given_program("a", "x", ["-v"], "/w", [("KEY", "secret")])
+        hub.give([mine.clone(), given_address("net", "https://n/mcp", [("Authorization", "Bearer t")])])
+        let all = hub.servers(FILE) ?? []
+        assert all.map({ one => one.name.clone() }) == ["a", "net", "b"] && all[0].describe() == "stdio · x -v" && all[1].headers() == [("Authorization", "Bearer t")]
+        assert texts_in(all[0].env) == [("KEY", "secret")] && (hub.enabled_server(FILE, "a") ?? Server {}) == mine && (hub.enabled_server(FILE, "b") ?? Server {}).name == "b"
+        assert (try hub.toggle(FILE, "a", true)) == .Err(failed("MCP server 'a' comes from the editor and can only be changed there.")) && (try hub.toggle(FILE, "b", false)).is_ok()
+        assert (try save_new(hub, FILE, AddArgs { name: "a", type: .stdio, command: .Some("z") })).is_err() && !(std.sys.Fs.read_text(FILE) ?? "secret").contains("secret")
+        // New keys make a new connection, and a server that is gone loses its own.
+        let first = hub.link_to(mine, false)
+        assert hub.link_to(mine, false) == first
+        hub.give([given_program("a", "x", ["-v"], "/w", [("KEY", "other")])])
+        assert hub.link_to(hub.enabled_server(FILE, "a") ?? Server {}, false) != first
+        let own = hub.link_to(hub.enabled_server(FILE, "b") ?? Server {}, false)
+        hub.give([])
+        assert !hub.is_stopped(own) && hub.state.with({ mut state => state.links.len() }) == 1 && (try hub.enabled_server(FILE, "a")).is_err()
+        std.sync.Channel.close(queue)
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+    }
+}
+
 test "messages are read, and requests of servers get an answer" {
     assert read_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"a\":[1]}}") == Heard.Answer { id: 4, reply: Result<str, McpError>.Ok("{\"a\":[1]}") }
     assert read_message("{\"id\":4,\"error\":{\"code\":-5,\"message\":\"no\"}}") == Heard.Answer { id: 4, reply: Result<str, McpError>.Err(failed("no (-5)")) }

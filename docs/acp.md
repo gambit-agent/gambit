@@ -39,6 +39,24 @@ working on Gambit, build it with `blood build gambit.app.main -o out/gambit.exe`
 Start the agent again and open a new thread after changing the server. In Zed, `dev: open acp logs`
 shows the messages.
 
+## Configure T3 Code
+
+In **Settings → Providers → Add provider**, choose **Local ACP command**. Enter the absolute path to
+`gambit` or `gambit.exe` as the executable, and `acp` as its only argument.
+
+T3 Code answers questions for permission by the mode of the thread, and brings its own tools along as an
+MCP server.
+
+## MCP servers
+
+Gambit connects to the MCP servers the editor names when it opens or resumes a session, next to those in
+`~/.gambit/mcp-servers.json`. They count for that session only and are never saved, because they can
+hold keys. One of the editor comes before one of the same name in the file. `/mcp` lists them all, and
+only the editor can change its own.
+
+Programs and streamable HTTP work. A server that is only reached over SSE is not connected, and Gambit
+says so once.
+
 ## Settings of a session
 
 - **Model** (`model`): the models of all connected providers. Known ones are there at once, the current
@@ -77,7 +95,6 @@ A prompt may hold text, links to files, text files and images.
 
 ## Limits
 
-- MCP servers of the editor are not connected, and Gambit says so once. Servers set up in Gambit work.
 - Additional folders, audio and binary files are refused.
 - The model cannot ask questions with choices; it asks in its answer instead.
 - Gambit reads and writes files and runs commands itself, not through the editor.

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `gambit acp` connects to the MCP servers of the editor, so that Gambit can use the tools of T3 Code, for example. They count for that session only and are never saved. See [docs/acp.md](docs/acp.md#mcp-servers).
+
 ### Fixed
 - Editors that set the model right after opening a session, such as T3 Code, no longer get "Unknown model": `gambit acp` offers the models it knows from last time at once.
 

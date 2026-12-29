@@ -52,6 +52,8 @@ struct Link {
 pub struct HubState {
     /// A link that is taken out of here ends.
     links: Vec<Link> = [],
+    /// Servers of this conversation that are in no file. They can hold keys.
+    given: Vec<Server> = [],
     next: u64 = 1,
     /// Programs that run.
     programs: u64 = 0,
@@ -113,6 +115,37 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 {
 fn Hub.drop_link(hub: Hub, name: str) {
     hub.state.with { mut state => state.links.retain { link => link.server.name != name } }
     hub.changed.ring()
+}
+
+/// Sets the servers that whoever opened the conversation brings along. They are only known here and
+/// come before those of the same name in the file. One that is reached in another way than before
+/// gets a new connection when it is used next.
+pub fn Hub.give(hub: Hub, servers: Vec<Server>) {
+    hub.state.with { mut state =>
+        let old = std.mem.replace(mut state.given, servers.clone())
+        state.links.retain { link => !old.any({ one => one.name == link.server.name }) || servers.any({ one => one.name == link.server.name }) }
+    }
+    hub.changed.ring()
+}
+
+fn Hub.given(hub: Hub) -> Vec<Server> { hub.state.with { mut state => state.given.clone() } }
+
+/// All servers: those that were given, and those of the file.
+pub fn Hub.servers(hub: Hub, file: str) -> Vec<Server> needs { std.sys.Fs } fails { McpError } {
+    let out = hub.given()
+    for server in read_servers(file)? {
+        if !out.any({ one => one.name == server.name }) {
+            out.push(server.clone())
+        }
+    }
+    out
+}
+
+/// Fails for a server that is not in the file, so that nobody changes it there in vain.
+fn Hub.check_own(hub: Hub, name: str) fails { McpError } {
+    if hub.given().any({ one => one.name == name }) {
+        fail failed("MCP server '${name}' comes from the editor and can only be changed there.")
+    }
 }
 
 /// Ends all of them, when Gambit does.
@@ -361,7 +394,7 @@ fn Hub.follow_task(hub: Hub, server: Server, id: str, pause_ms: u64, limit_ms: u
 /// server that takes longer has its tools in a later turn.
 pub fn Hub.tools(hub: Hub, file: str, stopped: || -> bool) -> Vec<RemoteTool> needs { std.sys.Fs } {
     // What is wrong with the file is told where servers are managed.
-    let servers = read_servers(file) ?? return []
+    let servers = hub.servers(file) ?? hub.given()
     let numbers: Vec<u64> = []
     for server in servers {
         if server.is_enabled() {

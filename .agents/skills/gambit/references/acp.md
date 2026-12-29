@@ -14,6 +14,14 @@ Open Agent Settings, External Agents, Add Agent, Add Custom Agent, or put this i
 
 If Zed does not find it, use the absolute path to `gambit` or `gambit.exe`. `dev: open acp logs` in Zed shows the messages.
 
+## T3 Code
+
+Settings, Providers, Add provider, Local ACP command: the absolute path to `gambit` or `gambit.exe`, with the argument `acp`.
+
+## MCP servers
+
+Those the editor names are connected for its session, next to those in `~/.gambit/mcp-servers.json`, and are never saved. Programs and streamable HTTP work, SSE does not. `/mcp` lists them. Only the editor can change its own.
+
 ## Settings of a session
 
 | Selector | Values |
@@ -36,7 +44,6 @@ Text and thinking as they are written, tool calls with their output, edits as di
 
 ## Limits
 
-- MCP servers set up in the editor are not connected. Those set up in Gambit are used.
 - Additional folders, audio and binary files are refused.
 - `askUserQuestion` is not available: ask in the answer instead.
 - Gambit reads and writes files and runs commands itself, not through the editor.
