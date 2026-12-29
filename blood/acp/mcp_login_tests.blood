@@ -86,6 +86,11 @@ priv fn ready_at(root: str) -> gambit.launch.Ready needs { std.sys.Fs, std.sys.E
     }
 }
 
+/// Says what opens the page in a test: no browser, only a note of each address in `path`.
+layer PageOpener.Recording(move path: str): gambit.launch.PageOpener needs { std.sys.Fs } {
+    fn open(url: str) { std.sys.write_text(path, "${std.sys.Fs.read_text(path) ?? ""}${url}\n") ?? () }
+}
+
 test "an editor conversation shows the sign-in address before waiting and stops when cancelled" {
     provide {
         std.sys.SystemFs,
@@ -127,6 +132,8 @@ test "an editor conversation shows the sign-in address before waiting and stops 
         let desk = Desk { state: desk_state, changed: desk_changed, out }
         let ready = ready_at(dir.path().clone())
         ready.agent.mcp_file = file.clone()
+        let pages = gambit.paths.join(dir.path(), "pages.txt")
+        provide { PageOpener.Recording(move pages.clone()) } {
         scope {
             let server = fork { serve_stub(listener, base, stop_path.clone()) }
             errdefer {
@@ -155,9 +162,13 @@ test "an editor conversation shows the sign-in address before waiting and stops 
             std.sys.write_text(stop_path, "1") ?? ()
             let _ = std.tasks.Task.join_ok(move server)
         }
+        }
+        // The page was asked for from the recorder of the test, not from a browser.
+        let opened = std.sys.Fs.read_text(pages) ?? ""
         let _ = std.sync.Mutex.into_inner(move hub_state)
         std.sync.Channel.release(move queue)
         let _ = std.sync.Mutex.into_inner(move desk_state)
         let _ = std.sync.Mutex.into_inner(move out)
+        assert std.text.lines(opened).len() == 1 && opened.starts_with("${base}/authorize?")
     }
 }
