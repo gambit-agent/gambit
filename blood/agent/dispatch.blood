@@ -1,6 +1,10 @@
 /// Running what is on the board, each piece of work in a task of its own.
 namespace gambit.agent
 
+const THREADS_EACH: u64 = 3
+/// For the conversation, its servers and other work.
+const SPARE_THREADS: u64 = 30
+
 /// Where an agent is kept, or nothing.
 struct Home {
     folder: str,
@@ -194,6 +198,23 @@ fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
     }
 }
 
+/// Does a job, and notes that it can be cleared away.
+fn run_job(board: Board, number: u64) needs {
+    http.Client,
+    Archive,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    run_work(board, number)
+    board.state.with { mut state => state.ended.push(number) }
+}
+
 fn run_work(board: Board, number: u64) needs {
     http.Client,
     Archive,
@@ -224,6 +245,65 @@ fn run_work(board: Board, number: u64) needs {
         board.finish(number, .Cancelled, "", "", std.sys.Clock.now())
     }
     board.save(number)
+    board.let_go()
+    // Its end can be the beginning for others.
+    board.recruit()
+}
+
+/// How many of a team's many agents stay on the board when they are done, for whoever looks at it.
+const KEPT_PASSING: u64 = 100
+
+/// Lets go of the agents of a kind that are done, except for the last ones. A swarm can have tens of
+/// thousands, and everyone who looks for something on the board would have to pass all of them.
+fn Board.let_go(board: Board) {
+    board.state.with { mut state =>
+        let done: Vec<u64> = []
+        for entry in state.entries {
+            if entry.task.status.is_over() && entry.work is .Agent(work) && work.passing && !home_of(work, entry.task).is_empty() {
+                done.push(entry.number)
+            }
+        }
+        if done.len() <= KEPT_PASSING * 2 {
+            return
+        }
+        let last = done[done.len() - KEPT_PASSING]
+        for entry in state.entries {
+            if entry.number < last && done.contains(entry.number) {
+                let at = state.gone.find_index({ one => one.0 == entry.task.session }) ?? {
+                    state.gone.push((entry.task.session.clone(), 0.0))
+                    state.gone.len() - 1
+                }
+                state.gone[at].1 += entry.task.usage.cost
+            }
+        }
+        state.entries.retain { entry => entry.number >= last || !done.contains(entry.number) }
+    }
+}
+
+/// What agents of a conversation have cost that are no longer on the board.
+pub fn Board.gone_cost(board: Board, session: str) -> f64 { board.state.with { mut state => if state.gone.find_index({ one => one.0 == session }) is .Some(at) { state.gone[at].1 } else { 0.0 } } }
+
+/// Waits until one more command of an agent may run. Hundreds of builds and test runs at once would
+/// bring the computer to a halt, and none of them would be faster.
+fn Board.take_core(board: Board, number: u64) {
+    while !board.is_stopped(number) {
+        if board.state.with({ mut state =>
+            let is_free = state.commands < state.cores
+            if is_free {
+                state.commands += 1
+            }
+            is_free
+        }) {
+            return
+        }
+        board.pause()
+    }
+    board.state.with { mut state => state.commands += 1 }
+}
+
+fn Board.give_back_core(board: Board) {
+    board.state.with { mut state => state.commands -= 1 }
+    board.changed.ring()
 }
 
 fn carry_out(board: Board, number: u64) needs {
@@ -241,12 +321,20 @@ fn carry_out(board: Board, number: u64) needs {
     match work {
         .Agent(assigned) => run_locked(board, number, task, assigned),
         .Command { workspace, command, .. } => {
+            // A server in the background would keep its place for ever.
+            let is_counted = !task.background && !task.started_by.is_empty()
+            if is_counted {
+                board.take_core(number)
+            }
             match try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) }) {
                 .Ok((text, code)) => {
                     let error = if code == 0 { "" } else { "it exited with code ${code}" }
                     board.finish(number, if code == 0 { .Completed } else { .Failed }, text, error, std.sys.Clock.now())
                 }
                 .Err(error) => board.finish(number, .Failed, error.message, error.message, std.sys.Clock.now()),
+            }
+            if is_counted {
+                board.give_back_core()
             }
         }
         .Loop { .. } => (),
@@ -259,6 +347,31 @@ fn carry_out(board: Board, number: u64) needs {
 linear struct Job {
     number: u64,
     task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+/// Ended jobs are cleared away when there are so many. What they leave would otherwise add up over the
+/// days a swarm can take.
+const CLEAR_AT: u64 = 200
+
+fn clear_ended(state: std.sync.Mutex<BoardState>, mut running: Vec<Job>) needs { std.tasks.Tasks } {
+    let ended = state.with { mut now => std.mem.take(mut now.ended) }
+    let left: Vec<Job> = Vec.new_linear()
+    loop {
+        let job = running.pop_linear() catch { std.NotFound { .. } => break }
+        if job.number > 0 && ended.contains(job.number) {
+            let Job { task, .. } = move job
+            std.tasks.Task.join_ok(move task)
+        } else {
+            left.push_linear(move job)
+        }
+    }
+    loop {
+        running.push_linear(left.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    std.Vec.drain_with(move left, { move job =>
+        let Job { task, .. } = move job
+        std.tasks.Task.join_ok(move task)
+    })
 }
 
 /// Runs work until the queue is closed, then waits for what still runs.
@@ -285,13 +398,22 @@ pub fn dispatch(
     std.sys.Process,
 } {
     scope {
+        // An agent takes a thread for itself, one for its request and one for a command. Were they all
+        // taken by agents, no request could be sent, and everyone would wait for ever.
+        state.with { mut now =>
+            now.room = std.num.max((std.tasks.Tasks.carrier_limit() - std.num.min(std.tasks.Tasks.carrier_limit(), SPARE_THREADS)) / THREADS_EACH, 4)
+            now.cores = std.num.max(std.tasks.Tasks.width(), 2)
+        }
         let running: Vec<Job> = Vec.new_linear()
         running.push_linear(Job { number: 0, task: fork { keep_time(Board { state, queue, changed, trees, tally, news, asks, outer }) } })
         loop {
+            if state.with({ mut now => now.ended.len() >= CLEAR_AT }) {
+                clear_ended(state, mut running)
+            }
             let number = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
             let board = Board { state, queue, changed, trees, tally, news, asks, outer }
             match board.take_place(number) {
-                .Begin(begun) => running.push_linear(Job { number: begun, task: fork { run_work(Board { state, queue, changed, trees, tally, news, asks, outer }, begun) } }),
+                .Begin(begun) => running.push_linear(Job { number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun) } }),
                 .Write => running.push_linear(Job { number: 0, task: fork { write_waiting(Board { state, queue, changed, trees, tally, news, asks, outer }) } }),
                 .Wait => (),
             }

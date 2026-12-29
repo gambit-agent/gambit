@@ -3,12 +3,18 @@
 /// halfway through a change.
 namespace gambit.agent
 
-const MAX_NEW_TASKS: u64 = 40
+/// A team is written down again after this long, so that it can go on when Gambit was closed.
+const SAVE_NS: u64 = 5_000_000_000
 
 /// A team at work, and the conversation it works for.
 struct TeamAtWork {
     session: str,
     team: gambit.teams.Team,
+    /// What new members are started with.
+    config: AgentConfig,
+    limits: Vec<gambit.tools.Active>,
+    saved_at: u64 = 0,
+    is_saved: bool = false,
 }
 
 @derive(std.Json, std.JsonSchema)
@@ -21,17 +27,23 @@ pub struct MemberArgs {
     pub prompt: str,
     /// Give the member its own git worktree, created from the last commit.
     pub isolation: Option<Isolation> = .None,
+    /// True: this is a kind of agent. Gambit starts a fresh one for every task that is ready, as many at the same time as the computer can run, and thousands in all if there are thousands of tasks. Use it whenever there is more work of a kind than one agent should do.
+    pub many: Option<bool> = .None,
 }
 
 @derive(std.Json, std.JsonSchema)
 pub struct NewTaskArgs {
-    /// What has to be done, in one line.
+    /// What has to be done, in one line. With items or files, {item} stands for the item.
     pub title: str,
     /// Everything someone needs to do it who has not seen the conversation: files, limits, when it is done.
     pub description: Option<str> = .None,
-    /// Member that has to do it. Leave out for whoever is free.
+    /// One task for each of these, with {item} in title and description replaced.
+    pub items: Option<Vec<str>> = .None,
+    /// Instead of items: a glob pattern, for one task per file.
+    pub files: Option<str> = .None,
+    /// Member that has to do it, or a kind. Leave out for whoever is free.
     pub assignee: Option<str> = .None,
-    /// Numbers of tasks that have to be completed first. Tasks count from 1 in the order they are listed; only earlier ones.
+    /// What has to be completed first: the places of entries in this list, counted from 1; only earlier ones. An entry with items or files stands for all its tasks. When you add to a list that has tasks already, numbers up to its length are those tasks, and the entries you add count on from there.
     pub dependsOn: Option<Vec<u64>> = .None,
 }
 
@@ -41,9 +53,9 @@ pub struct StartTeamArgs {
     pub name: str,
     /// What the team is to achieve together, with the facts and decisions everyone needs. Put in it what you have already found out, so members do not look for it again: they do not see the conversation and start cold.
     pub goal: str,
-    /// 2 to 8 members. Three to five are usually best. Each costs as much as an agent of its own.
+    /// Specialists, one for each part that can go on at the same time, and kinds of agents (many: true) for work that comes in many pieces. There is no limit: as many as the work needs.
     pub members: Vec<MemberArgs>,
-    /// Pieces of work with a clear end, 40 at most. Whoever is free gets the next one. Leave out when the members are to discuss something.
+    /// Pieces of work with a clear end, as many as there are. Members can add more. Whoever is free gets the next one. Leave out when the members are to discuss something.
     pub tasks: Option<Vec<NewTaskArgs>> = .None,
 }
 
@@ -54,13 +66,15 @@ pub enum LeadAction {
     complete,
     release,
     stop,
+    results,
+    resume,
 }
 
 @derive(std.Json, std.JsonSchema)
 pub struct LeadTasksArgs {
-    /// release takes a task back from its member. stop ends the team.
+    /// release takes a task back from its member. stop ends the team. results gives the full results of tasks. resume goes on with a team that was cut off or stopped early.
     pub action: LeadAction,
-    /// Number of the task, for complete and release.
+    /// Number of the task, for complete and release. For results a number or a range such as "1-40".
     pub id: Option<str> = .None,
     /// For complete: what others need to know. For release: why.
     pub result: Option<str> = .None,
@@ -75,13 +89,14 @@ pub enum MemberAction {
     release,
     claim,
     add,
+    results,
 }
 
 @derive(std.Json, std.JsonSchema)
 pub struct MemberTasksArgs {
-    /// complete also gives you your next task. release gives a task back.
+    /// complete also gives you your next task. release gives a task back. results gives the full results of tasks.
     pub action: MemberAction,
-    /// Number of the task, for claim, complete and release.
+    /// Number of the task, for claim, complete and release. For results a number or a range such as "1-40".
     pub id: Option<str> = .None,
     /// For complete: what others need to know. For release: why you cannot do it.
     pub result: Option<str> = .None,
@@ -91,7 +106,7 @@ pub struct MemberTasksArgs {
 
 @derive(std.Json, std.JsonSchema)
 pub struct MessageTeamArgs {
-    /// Name of the member.
+    /// Name of the member, or "all" for something that concerns everyone, such as a changed interface.
     pub to: str,
     pub message: str,
 }
@@ -103,7 +118,7 @@ fn lead_defs(catalog: str) -> Vec<gambit.providers.ToolDef> {
     [
         def<StartTeamArgs>("startTeam", "${START_TEAM}${catalog}"),
         def<LeadTasksArgs>("teamTasks", "See and change the tasks of the team you started, or stop it. Completing is up to the members; do it yourself only for one that got stuck."),
-        def<MessageTeamArgs>("messageTeam", "Write to a member of the team you started, by name. It reads the message before its next step."),
+        def<MessageTeamArgs>("messageTeam", "Write to a member of the team you started, by name, or to \"all\". It reads the message before its next step."),
     ]
 }
 
@@ -111,21 +126,56 @@ fn lead_defs(catalog: str) -> Vec<gambit.providers.ToolDef> {
 fn member_defs() -> Vec<gambit.providers.ToolDef> {
     [
         def<MemberTasksArgs>("teamTasks", "See and change the tasks of your team."),
-        def<MessageTeamArgs>("messageTeam", "Write to a member of your team, or to \"lead\". They read it between steps."),
+        def<MessageTeamArgs>("messageTeam", "Write to a member of your team, to \"lead\" or to \"all\". They read it between steps."),
     ]
 }
 
 fn is_team_tool(name: str) -> bool { name == "startTeam" || name == "teamTasks" || name == "messageTeam" }
 
-fn new_tasks(args: Option<Vec<NewTaskArgs>>) -> Vec<gambit.teams.NewTask> {
+/// The tasks a model lists, with one for each item or file where it wants that. `before` is how many
+/// there are already.
+fn new_tasks(cfg: AgentConfig, args: Option<Vec<NewTaskArgs>>, before: u64) -> Vec<gambit.teams.NewTask> needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
     let out: Vec<gambit.teams.NewTask> = []
+    // The tasks each entry has become.
+    let groups: Vec<(u64, u64)> = []
     for task in args ?? [] {
-        out.push(gambit.teams.NewTask {
-            title: task.title.clone(),
-            description: (task.description ?? "").clone(),
-            assignee: (task.assignee ?? "").clone(),
-            depends_on: (task.dependsOn ?? []).clone(),
-        })
+        let needs: Vec<u64> = []
+        for number in task.dependsOn ?? [] {
+            if number <= before {
+                needs.push(number)
+            } else if number - before <= groups.len() {
+                let (from, to) = groups[number - before - 1]
+                for id in from..to {
+                    needs.push(id)
+                }
+            } else {
+                fail gambit.tools.ToolError { message: "\"${task.title}\" depends on ${number}, which is not an earlier entry of the list." }
+            }
+        }
+        let pattern = (task.files ?? "").trim().clone()
+        let items = (task.items ?? []).clone()
+        if !pattern.is_empty() {
+            let guard = Frontend.read_guard()
+            items.append_move(gambit.tools.matching_files(cfg.workspace, pattern, { name, real => guard.allows(name, real) })?)
+            if items.is_empty() {
+                fail gambit.tools.ToolError { message: "No files match ${pattern}." }
+            }
+        }
+        let start = before + out.len() + 1
+        let one = gambit.teams.NewTask { title: task.title.clone(), description: (task.description ?? "").clone(), assignee: (task.assignee ?? "").clone(), depends_on: needs }
+        if items.is_empty() {
+            out.push(one)
+        } else {
+            for item in items {
+                let is_named = one.title.contains(ITEM)
+                out.push(gambit.teams.NewTask {
+                    title: if is_named { one.title.replace(ITEM, item) } else { "${one.title}: ${item}" },
+                    description: one.description.replace(ITEM, item),
+                    ..one.clone()
+                })
+            }
+        }
+        groups.push((start, before + out.len() + 1))
     }
     out
 }
@@ -150,50 +200,18 @@ fn team_with(state: BoardState, agent: str) -> Option<(u64, str)> {
     .None
 }
 
-/// The team at work for a conversation, for whoever shows it.
+/// What a sidebar shows of it.
+pub fn Board.team_glance(board: Board, session: str) -> Option<gambit.teams.Glance> { board.state.with { mut state => if find_team(state, session) is .Some(i) { .Some(state.teams[i].team.glance()) } else { .None } } }
+
+/// The team at work for a conversation. A copy, and large for a large team.
 pub fn Board.team(board: Board, session: str) -> Option<gambit.teams.Team> {
     board.state.with { mut state => if find_team(state, session) is .Some(i) { .Some(state.teams[i].team.clone()) } else { .None } }
 }
 
-/// The team an agent is in or, for the conversation, the one it started, and its name there.
-fn Board.own_team(board: Board, cfg: AgentConfig) -> Option<(gambit.teams.Team, str)> {
-    board.state.with { mut state =>
-        if cfg.me.is_empty() {
-            return if find_team(state, cfg.session) is .Some(i) { .Some((state.teams[i].team.clone(), gambit.teams.LEAD.clone())) } else { .None }
-        }
-        if team_with(state, cfg.me) is .Some((i, member)) { .Some((state.teams[i].team.clone(), member.clone())) } else { .None }
-    }
-}
+/// The team an agent is in or, for the conversation, the one it started, by its place, and its name there.
+fn own_place(state: BoardState, cfg: AgentConfig) -> Option<(u64, str)> { if cfg.me.is_empty() { if find_team(state, cfg.session) is .Some(i) { .Some((i, gambit.teams.LEAD.clone())) } else { .None } } else { team_with(state, cfg.me) } }
 
-/// Puts a changed team in the place of `before`. False when somebody else has changed it since.
-fn Board.replace_team(board: Board, before: gambit.teams.Team, after: gambit.teams.Team) -> bool {
-    let done = board.state.with { mut state =>
-        for i in 0..state.teams.len() {
-            if state.teams[i].team == before {
-                state.teams[i].team = after.clone()
-                return true
-            }
-        }
-        false
-    }
-    board.changed.ring()
-    done
-}
-
-/// Changes that team. `edit` gets the name the agent has in it, and runs again when somebody else
-/// was faster.
-fn Board.change_team<T>(board: Board, cfg: AgentConfig, edit: |mut gambit.teams.Team, str| -> Result<T, gambit.teams.TeamError>) -> Result<T, gambit.teams.TeamError> {
-    loop {
-        let .Some((before, name)) = board.own_team(cfg) else {
-            return .Err(gambit.teams.TeamError { message: if cfg.me.is_empty() { "There is no team at work. Start one with startTeam." } else { "Your team has ended." } })
-        }
-        let team = before.clone()
-        let result = edit(mut team, name)
-        if result.is_err() || team == before || board.replace_team(before, team) {
-            return result
-        }
-    }
-}
+fn no_team(cfg: AgentConfig) -> gambit.teams.TeamError { gambit.teams.TeamError { message: if cfg.me.is_empty() { "There is no team at work. Start one with startTeam." } else { "Your team has ended." } } }
 
 fn settled<T>(move result: Result<T, gambit.teams.TeamError>) -> T fails { gambit.teams.TeamError } {
     match move result {
@@ -202,7 +220,14 @@ fn settled<T>(move result: Result<T, gambit.teams.TeamError>) -> T fails { gambi
     }
 }
 
+fn prepare_member(cfg: AgentConfig, limits: Vec<gambit.tools.Active>, team: str, member: gambit.teams.Member) -> (Task, AgentWork) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    let args = AgentArgs { role: .Some(member.role.clone()), prompt: member.part.clone(), description: .Some("${team}: ${member.name}"), isolation: if member.isolated { .Some(.worktree) } else { .None } }
+    let (task, work) = prepare_agent(cfg, limits, args, true, "", 0)?
+    (task, AgentWork { config: AgentConfig { team: team.clone(), ..work.config.clone() }, ..work })
+}
+
 fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: StartTeamArgs) -> str needs {
+    Frontend,
     std.sys.Fs,
     std.sys.Random,
 } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
@@ -212,34 +237,49 @@ fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
     if board.team(cfg.session) is .Some(running) {
         fail gambit.tools.ToolError { message: "The team \"${running.name}\" is still at work. Give it more tasks with teamTasks, or stop it first." }
     }
-    if args.members.len() < 2 || args.members.len() > 8 {
-        fail gambit.tools.ToolError { message: "A team has 2 to 8 members." }
+    let tasks = new_tasks(cfg, args.tasks, 0)?
+    let members: Vec<gambit.teams.Member> = []
+    let kinds: Vec<gambit.teams.Kind> = []
+    for member in args.members {
+        let one = gambit.teams.Member { name: member.name.trim().clone(), role: member.role.clone(), part: member.prompt.clone(), agent: "", isolated: member.isolation.is_some() }
+        if member.many ?? false {
+            // Only to see that there is such a role.
+            let _ = prepare_member(cfg, limits, args.name, one)?
+            kinds.push(gambit.teams.Kind { name: one.name, role: one.role, part: one.part, isolated: one.isolated })
+        } else {
+            members.push(one)
+        }
     }
-    let tasks = new_tasks(args.tasks)
-    if tasks.len() > MAX_NEW_TASKS {
-        fail gambit.tools.ToolError { message: "Give ${MAX_NEW_TASKS} tasks at most." }
+    if members.len() < 2 && kinds.is_empty() {
+        fail gambit.tools.ToolError { message: "A team needs at least 2 members, or one with many: true." }
     }
-    let name = args.name.trim().clone()
+    if members.is_empty() && tasks.is_empty() {
+        fail gambit.tools.ToolError { message: "Agents with many: true are started for tasks, so give some." }
+    }
+    launch_team(cfg, board, limits, gambit.teams.Team.new(args.name.trim(), args.goal, members, tasks, kinds, board.room())?)?
+}
+
+/// Starts the named members of a team, and as many others as there is work and room for.
+fn launch_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, move team: gambit.teams.Team) -> str needs {
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.tools.ToolError, gambit.teams.TeamError } {
     // Everything is checked before anyone starts: half a team is worse than an error.
     let ready: Vec<(Task, AgentWork)> = []
-    let members: Vec<gambit.teams.Member> = []
-    for member in args.members {
-        let (task, work) = prepare_agent(cfg, limits, AgentArgs {
-            role: .Some(member.role.clone()),
-            prompt: member.prompt.clone(),
-            description: .Some("${name}: ${member.name.trim()}"),
-            isolation: member.isolation,
-        }, true, "", 0)?
-        members.push(gambit.teams.Member { name: member.name.trim().clone(), role: task.role.clone(), part: member.prompt.clone(), agent: task.id.clone() })
-        ready.push((task, AgentWork { config: AgentConfig { team: name.clone(), ..work.config.clone() }, ..work }))
+    for i in 0..team.members.len() {
+        let member = team.members[i].clone()
+        let (task, work) = prepare_member(cfg, limits, team.name, member)?
+        team.members[i].agent = task.id.clone()
+        team.members[i].role = task.role.clone()
+        ready.push((task, work))
     }
-    let team = gambit.teams.Team.new(name, args.goal, members, tasks)?
     // Those with a task of their own first, so that nobody takes what is free and leaves theirs.
+    let names: Vec<str> = team.members.map { member => member.name.clone() }
     let first: Vec<(str, Option<u64>)> = []
     for own in [true, false] {
-        for member in members {
-            if team.tasks.any({ task => task.assignee == member.name }) == own {
-                first.push((member.name.clone(), team.claim_next(member.name)))
+        for name in names {
+            if team.tasks.any({ task => task.assignee == name }) == own {
+                first.push((name.clone(), team.claim_next(name)))
             }
         }
     }
@@ -249,7 +289,7 @@ fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
         }
         // Earlier ones that have ended are of no use any more.
         state.teams.retain { other => other.session != cfg.session || other.team.members.any({ member => !member.state.is_gone() }) }
-        state.teams.push(TeamAtWork { session: cfg.session.clone(), team: team.clone() })
+        state.teams.push(TeamAtWork { session: cfg.session.clone(), team: team.clone(), config: cfg.clone(), limits: limits.clone() })
         false
     }
     if is_taken {
@@ -259,14 +299,123 @@ fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
         let (task, work) = ready[i].clone()
         let start: Option<u64> = .None
         for (who, id) in first {
-            if who == members[i].name {
+            if who == names[i] {
                 start = id
             }
         }
-        let prompt = team.briefing(members[i].name, start)?
+        let prompt = team.briefing(names[i], start)?
         board.add(task, Work.Agent(AgentWork { prompt: prompt.clone(), first: prompt, ..work }))
     }
-    "Started. You get one report when they are done, and messages of the members in between.\n\n${team.describe()}"
+    board.recruit()
+    let now = board.team(cfg.session) ?? team
+    "Started. You get one report when they are done, and messages of the members in between.\n\n${now.describe()}"
+}
+
+/// How many agents can work at the same time.
+fn Board.room(board: Board) -> u64 { board.state.with { mut state => state.room } }
+
+/// Who has to be started for a team, and what for.
+struct Vacancies {
+    config: AgentConfig,
+    limits: Vec<gambit.tools.Active>,
+    team: str,
+    /// Places of the kinds with the kinds, and the tasks.
+    list: Vec<(u64, gambit.teams.Kind, u64)>,
+}
+
+fn Board.vacancies(board: Board) -> Option<Vacancies> {
+    board.state.with { mut state =>
+        if state.closing {
+            return .None
+        }
+        for one in state.teams {
+            let list: Vec<(u64, gambit.teams.Kind, u64)> = one.team.recruits().map { next => (next.0, one.team.kinds[next.0].clone(), next.1) }
+            if !list.is_empty() {
+                return .Some(Vacancies { config: one.config.clone(), limits: one.limits.clone(), team: one.team.name.clone(), list })
+            }
+        }
+        .None
+    }
+}
+
+/// Starts agents for the tasks of all teams that are ready and nobody has, and writes the teams down.
+fn Board.recruit(board: Board) needs { std.sys.Fs, std.sys.Random } {
+    loop {
+        let .Some(open) = board.vacancies() else { break }
+        let hired: u64 = 0
+        for (at, kind, id) in open.list {
+            // Its role was there when the team started.
+            let (task, work) = prepare_member(open.config, open.limits, open.team, gambit.teams.Member { name: kind.name.clone(), role: kind.role.clone(), part: kind.part.clone(), agent: "", isolated: kind.isolated }) catch { gambit.tools.ToolError { .. } => break }
+            // Somebody else may have taken the task meanwhile.
+            let found: Option<(str, str)> = board.state.with { mut state =>
+                let .Some(i) = find_team(state, open.config.session) else { return .None }
+                let name = state.teams[i].team.recruit(at, id, task.id) ?? return .None
+                if (try state.teams[i].team.briefing(name, .Some(id))) is .Ok(prompt) { .Some((name.clone(), prompt.clone())) } else { .None }
+            }
+            if found is .Some((name, prompt)) {
+                board.add(Task { title: "${open.team}: ${name}", ..task }, Work.Agent(AgentWork { prompt: prompt.clone(), first: prompt.clone(), passing: true, ..work }))
+                hired += 1
+            }
+        }
+        if hired == 0 {
+            break
+        }
+    }
+    board.save_teams()
+}
+
+fn team_file(data_dir: str, session: str) -> str { gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "team.json") }
+
+fn Board.save_teams(board: Board) needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    let due: Vec<(str, gambit.teams.Team)> = board.state.with { mut state =>
+        let out: Vec<(str, gambit.teams.Team)> = []
+        for i in 0..state.teams.len() {
+            let one = state.teams[i]
+            if one.is_saved || one.config.data_dir.is_empty() || (!one.team.is_over && one.saved_at > 0 && now - one.saved_at < SAVE_NS) {
+                continue
+            }
+            out.push((team_file(one.config.data_dir, one.session), one.team.clone()))
+            state.teams[i].saved_at = now
+            state.teams[i].is_saved = state.teams[i].team.is_over
+        }
+        out
+    }
+    for (path, team) in due {
+        gambit.files.save(path, std.json.encode(team)) ?? ()
+    }
+}
+
+/// The last team of a conversation.
+fn saved_team(data_dir: str, session: str) -> Option<gambit.teams.Team> needs { std.sys.Fs } {
+    if data_dir.is_empty() || session.is_empty() {
+        return .None
+    }
+    let text = gambit.files.read(team_file(data_dir, session)) ?? return .None
+    .Some(std.json.decode<gambit.teams.Team>(text) catch { std.json.Bad { .. } => return .None })
+}
+
+/// The same, when it was cut off or stopped before its work was done.
+fn unfinished_team(data_dir: str, session: str) -> Option<gambit.teams.Team> needs { std.sys.Fs } {
+    let team = (saved_team(data_dir, session) ?? return .None).clone()
+    if team.count_completed() < team.tasks.len() { .Some(team) } else { .None }
+}
+
+fn resume_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>) -> str needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
+    if board.team(cfg.session).is_some() {
+        fail gambit.tools.ToolError { message: "The team is at work." }
+    }
+    let .Some(team) = unfinished_team(cfg.data_dir, cfg.session) else { fail gambit.tools.ToolError { message: "There is no team with open tasks to go on with." } }
+    team.revive(board.room())
+    launch_team(cfg, board, limits, team)?
+}
+
+/// Reads "7" or "1-40".
+fn read_range(text: str) -> (u64, u64) {
+    let clean = text.replace("#", "").replace(" ", "")
+    let at = clean.find("-") ?? clean.len()
+    let from = std.text.parse_u64(clean[0..at]) ?? 1
+    (from, if at < clean.len() { std.text.parse_u64(clean[at + 1..]) ?? from } else { from })
 }
 
 fn needed(value: Option<str>, name: str, action: str) -> str fails { gambit.tools.ToolError } {
@@ -277,19 +426,34 @@ fn needed(value: Option<str>, name: str, action: str) -> str fails { gambit.tool
     text
 }
 
-fn add_team_tasks(cfg: AgentConfig, board: Board, args: Option<Vec<NewTaskArgs>>) -> str fails { gambit.tools.ToolError, gambit.teams.TeamError } {
-    let tasks = new_tasks(args)
-    if tasks.is_empty() {
-        fail gambit.tools.ToolError { message: "\"add\" needs \"tasks\"." }
+fn add_team_tasks(cfg: AgentConfig, board: Board, args: Option<Vec<NewTaskArgs>>) -> str needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
+    loop {
+        let before = board.state.with { mut state => if own_place(state, cfg) is .Some((i, _)) { state.teams[i].team.tasks.len() } else { 0 } }
+        let tasks = new_tasks(cfg, args, before)?
+        if tasks.is_empty() {
+            fail gambit.tools.ToolError { message: "\"add\" needs \"tasks\"." }
+        }
+        let answer: Result<str, gambit.teams.TeamError> = board.state.with { mut state =>
+            let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+            // Somebody else was faster, so the new ones get other numbers.
+            if state.teams[at].team.tasks.len() != before {
+                return .Ok("")
+            }
+            try state.teams[at].team.answer_add(tasks)
+        }
+        let text = settled<str>(answer)?
+        if !text.is_empty() {
+            return text
+        }
     }
-    settled(board.change_team<str>(cfg, { mut team, _ => try team.answer_add(tasks) }))?
 }
 
 /// Completes a task unless a hook of the user says that it is not done.
 fn complete_team_task(cfg: AgentConfig, board: Board, id: str, result: str) -> str needs { Frontend, std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
-    let found = settled(board.change_team<(gambit.teams.TeamTask, str, str)>(cfg, { mut team, me =>
-        match try team.begin_completion_of(id, me) {
-            .Ok(task) => .Ok((task, me.clone(), team.name.clone())),
+    let found = settled<(gambit.teams.TeamTask, str, str)>(board.state.with({ mut state =>
+        let .Some((at, me)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+        match try state.teams[at].team.begin_completion_of(id, me) {
+            .Ok(task) => .Ok((task, me.clone(), state.teams[at].team.name.clone())),
             .Err(error) => .Err(error),
         }
     }))?
@@ -302,36 +466,68 @@ fn complete_team_task(cfg: AgentConfig, board: Board, id: str, result: str) -> s
     if checked.blocked is .Some(why) {
         fail gambit.tools.ToolError { message: "A hook of the user says that task #${task.id} is not finished: ${why}" }
     }
-    settled(board.change_team<str>(cfg, { mut team, by => try team.answer_complete(id, by, result) }))?
+    settled<str>(board.state.with({ mut state =>
+        let .Some((at, by)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+        try state.teams[at].team.answer_complete(id, by, result)
+    }))?
 }
 
 fn member_tasks(cfg: AgentConfig, board: Board, args: MemberTasksArgs) -> str needs { Frontend, std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
     match args.action {
-        .list => settled(board.change_team<str>(cfg, { mut team, _ => .Ok(team.describe()) }))?,
+        .list => settled<str>(board.state.with({ mut state =>
+            let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+            .Ok(state.teams[at].team.describe())
+        }))?,
+        .results => {
+            let (from, to) = read_range(needed(args.id, "id", "results")?)
+            settled<str>(board.state.with({ mut state =>
+                let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+                .Ok(state.teams[at].team.results(from, to))
+            }))?
+        },
         .add => add_team_tasks(cfg, board, args.tasks)?,
         .complete => complete_team_task(cfg, board, needed(args.id, "id", "complete")?, args.result ?? "")?,
         .claim => {
             let id = needed(args.id, "id", "claim")?
-            settled(board.change_team<str>(cfg, { mut team, me => try team.answer_claim(id, me) }))?
+            settled<str>(board.state.with({ mut state =>
+                let .Some((at, me)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+                try state.teams[at].team.answer_claim(id, me)
+            }))?
         },
         .release => {
             let id = needed(args.id, "id", "release")?
             let why = needed(args.result, "result", "release")?
-            settled(board.change_team<str>(cfg, { mut team, me => try team.answer_release(id, me, why) }))?
+            settled<str>(board.state.with({ mut state =>
+                let .Some((at, me)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+                try state.teams[at].team.answer_release(id, me, why)
+            }))?
         }
     }
 }
 
-fn lead_tasks(cfg: AgentConfig, board: Board, args: LeadTasksArgs) -> str needs { Frontend, std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
+fn lead_tasks(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: LeadTasksArgs) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Random } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
     match args.action {
         .list => if board.team(cfg.session) is .Some(team) { team.describe() } else { "There is no team at work." },
+        .resume => resume_team(cfg, board, limits)?,
+        .results => {
+            let (from, to) = read_range(needed(args.id, "id", "results")?)
+            // Also when it is over: that is when they are needed most.
+            let last: Option<gambit.teams.Team> = board.state.with { mut state => if state.teams.find_index({ one => one.session == cfg.session }) is .Some(i) { .Some(state.teams[i].team.clone()) } else { .None } }
+            if last is .Some(team) { team.results(from, to) } else if saved_team(cfg.data_dir, cfg.session) is .Some(team) { team.results(from, to) } else { "There was no team in this conversation." }
+        },
         .add => add_team_tasks(cfg, board, args.tasks)?,
         .complete => complete_team_task(cfg, board, needed(args.id, "id", "complete")?, args.result ?? "")?,
         .release => {
             let id = needed(args.id, "id", "release")?
             let why = needed(args.result, "result", "release")?
-            let task = settled(board.change_team<gambit.teams.TeamTask>(cfg, { mut team, _ => try team.task(id) }))?
-            let answer = settled(board.change_team<str>(cfg, { mut team, me => try team.answer_release(id, me, why) }))?
+            let task = settled<gambit.teams.TeamTask>(board.state.with({ mut state =>
+                let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+                try state.teams[at].team.task(id)
+            }))?
+            let answer = settled<str>(board.state.with({ mut state =>
+                let .Some((at, me)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+                try state.teams[at].team.answer_release(id, me, why)
+            }))?
             if !task.owner.is_empty() {
                 // Whoever has just left need not hear it.
                 board.tell_member(cfg, task.owner, "[The lead has taken task #${task.id}, \"${task.title}\", back from you. Stop working on it.]\n\n${why}") ?? ()
@@ -340,11 +536,12 @@ fn lead_tasks(cfg: AgentConfig, board: Board, args: LeadTasksArgs) -> str needs 
         },
         .stop => {
             let agents: Vec<str> = []
-            let answer = settled(board.change_team<str>(cfg, { mut team, _ =>
-                let text = "Stopped. This is how far it was:\n\n${team.describe()}"
-                team.is_over = true
-                team.is_stopped = true
-                agents = team.members.map { member => member.agent.clone() }
+            let answer = settled<str>(board.state.with({ mut state =>
+                let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+                let text = "Stopped. This is how far it was:\n\n${state.teams[at].team.describe()}"
+                state.teams[at].team.is_over = true
+                state.teams[at].team.is_stopped = true
+                agents = state.teams[at].team.members.map { member => member.agent.clone() }
                 .Ok(text)
             }))?
             for id in agents {
@@ -355,14 +552,32 @@ fn lead_tasks(cfg: AgentConfig, board: Board, args: LeadTasksArgs) -> str needs 
     }
 }
 
+/// Leaves a letter for every other member of the sender's team that is still there. Answers with how
+/// many there are.
+fn Board.tell_all(board: Board, cfg: AgentConfig, from: str, text: str) -> u64 fails { gambit.teams.TeamError } {
+    let agents = settled<Vec<str>>(board.state.with({ mut state =>
+        let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+        let agents: Vec<str> = []
+        for member in state.teams[at].team.members.clone() {
+            if member.name != from && !member.state.is_gone() {
+                state.teams[at].team.wake(member.name)
+                agents.push(member.agent.clone())
+            }
+        }
+        .Ok(agents)
+    }))?
+    agents.filter({ agent => board.post(agent, Letter.Mate { text: text.clone() }) }).len()
+}
+
 /// Leaves a letter for a member of the sender's team.
 fn Board.tell_member(board: Board, cfg: AgentConfig, to: str, text: str) fails { gambit.tools.ToolError, gambit.teams.TeamError } {
-    let agent = settled(board.change_team<str>(cfg, { mut team, _ =>
-        match try team.member(to) {
+    let agent = settled<str>(board.state.with({ mut state =>
+        let .Some((at, _)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+        match try state.teams[at].team.member(to) {
             .Ok(member) => if member.state.is_gone() {
                 .Ok("")
             } else {
-                team.wake(to)
+                state.teams[at].team.wake(to)
                 .Ok(member.agent.clone())
             },
             .Err(error) => .Err(error),
@@ -377,10 +592,16 @@ fn message_team(cfg: AgentConfig, board: Board, args: MessageTeamArgs) -> str fa
     let to = args.to.trim().clone()
     let text = needed(.Some(args.message.clone()), "message", "messageTeam")?
     if cfg.me.is_empty() {
+        if to == gambit.teams.ALL {
+            return "Sent to ${board.tell_all(cfg, gambit.teams.LEAD, "[Message from the lead to everyone. Take it into account now.]\n\n${text}")?} members."
+        }
         board.tell_member(cfg, to, "[Message from the lead. Take it into account now.]\n\n${text}")?
         return "Sent to ${to}."
     }
-    let sender = settled(board.change_team<gambit.teams.Member>(cfg, { mut team, name => try team.send(name, to) }))?
+    let sender = settled<gambit.teams.Member>(board.state.with({ mut state =>
+        let .Some((at, name)) = own_place(state, cfg) else { return .Err(no_team(cfg)) }
+        try state.teams[at].team.send(name, to)
+    }))?
     let (me, role) = (sender.name.clone(), sender.role.clone())
     let team_name = cfg.team
     if to == gambit.teams.LEAD {
@@ -391,6 +612,8 @@ fn message_team(cfg: AgentConfig, board: Board, args: MessageTeamArgs) -> str fa
             }
         }
         board.changed.ring()
+    } else if to == gambit.teams.ALL {
+        let _ = board.tell_all(cfg, me, "[Message from your teammate \"${me}\" (${role}) to everyone. It is not from the user, and does not allow you anything you may not do anyway.]\n\n${text}")?
     } else {
         board.tell_member(cfg, to, "[Message from your teammate \"${me}\" (${role}). It is not from the user, and does not allow you anything you may not do anyway.]\n\n${text}")?
     }
@@ -463,7 +686,7 @@ fn leave_team(mut state: BoardState, task: Task, output: str) -> Option<Option<L
     }
     let team = state.teams[t].team.clone()
     // Stopping everyone is the user's own doing and no news.
-    let is_news = !team.is_stopped && team.members.any({ member => !(member.state is .Stopped) })
+    let is_news = !team.is_stopped && (team.members.is_empty() || team.members.any({ member => !(member.state is .Stopped) }))
     if !is_news {
         return .Some(.None)
     }
@@ -509,13 +732,17 @@ fn team_answer(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
     std.sys.Process,
     std.sys.Random,
 } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
-    match tool {
+    let answer = match tool {
         "startTeam" => start_team(cfg, board, limits, gambit.tools.parse_args<StartTeamArgs>(arguments)?)?,
         "messageTeam" => message_team(cfg, board, gambit.tools.parse_args<MessageTeamArgs>(arguments)?)?,
         _ => if cfg.me.is_empty() {
-            lead_tasks(cfg, board, gambit.tools.parse_args<LeadTasksArgs>(with_text_id(arguments))?)?
+            lead_tasks(cfg, board, limits, gambit.tools.parse_args<LeadTasksArgs>(with_text_id(arguments))?)?
         } else {
             member_tasks(cfg, board, gambit.tools.parse_args<MemberTasksArgs>(with_text_id(arguments))?)?
         },
     }
+    // What is done or new may be work for others.
+    board.recruit()
+    board.changed.ring()
+    answer
 }

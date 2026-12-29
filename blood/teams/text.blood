@@ -2,7 +2,8 @@
 namespace gambit.teams
 
 /// One task in a list.
-fn TeamTask.line(task: TeamTask, with_result: bool) -> str {
+/// `most` bytes of its result, or 0 for none.
+fn TeamTask.line(task: TeamTask, most: u64) -> str {
     let mark = match task.state {
         .Completed => "[x]",
         .InProgress => "[~]",
@@ -19,8 +20,8 @@ fn TeamTask.line(task: TeamTask, with_result: bool) -> str {
         about.push("after ${std.text.join(names, ", ")}")
     }
     let lines: Vec<str> = ["${mark} #${task.id} ${task.title}${if about.is_empty() { "" } else { " (${std.text.join(about, ", ")})" }}"]
-    if with_result && !task.result.is_empty() {
-        lines.push("  Result: ${clip(task.result, MAX_RESULT).replace("\n", "\n  ")}")
+    if most > 0 && !task.result.is_empty() {
+        lines.push("  Result: ${clip(task.result, most).replace("\n", "\n  ")}")
     }
     if !(task.state is .Completed) {
         for note in task.notes {
@@ -42,12 +43,52 @@ fn state_word(state: MemberState) -> str {
 
 /// How far the team is.
 pub fn Team.describe(team: Team) -> str {
-    let members: Vec<str> = team.members.map { member => "${member.name} (${member.role}, ${state_word(member.state)})" }
+    let members: Vec<str> = team.members.filter({ member => member.kind.is_empty() }).map { member => "${member.name} (${member.role}, ${state_word(member.state)})" }
+    for kind in team.kinds {
+        let mine = team.members.filter { member => member.kind == kind.name }
+        members.push("${kind.name} (${kind.role}, ${mine.filter({ member => !member.state.is_gone() }).len()} at work, ${kind.started} started)")
+    }
     let lines: Vec<str> = ["Team \"${team.name}\": ${team.count_completed()} of ${team.tasks.len()} tasks completed.", "Members: ${std.text.join(members, ", ")}"]
+    let is_long = team.tasks.len() > LONG_LIST
+    let left_out: u64 = 0
     for task in team.tasks {
-        lines.push(task.line(false))
+        if is_long && (task.state is .Completed || lines.len() > MAX_LINES) {
+            if !(task.state is .Completed) {
+                left_out += 1
+            }
+        } else {
+            lines.push(task.line(0))
+        }
+    }
+    if left_out > 0 {
+        lines.push("... and ${left_out} more that are open")
     }
     std.text.join(lines, "\n")
+}
+
+/// A team as it fits into a corner of the screen.
+@derive(std.Eq, std.Show)
+pub struct Glance {
+    pub name: str,
+    pub done: u64,
+    pub total: u64,
+    /// All tasks, or the next open ones of a long list.
+    pub tasks: Vec<TeamTask>,
+}
+
+pub fn Team.glance(team: Team) -> Glance {
+    let tasks: Vec<TeamTask> = []
+    let is_long = team.tasks.len() > LONG_LIST
+    for i in if is_long { team.done_before } else { 0 }..team.tasks.len() {
+        if tasks.len() >= LONG_LIST {
+            break
+        }
+        if !is_long || !(team.tasks[i].state is .Completed) {
+            // Neither what it is about nor what came out of it is shown.
+            tasks.push(TeamTask { description: "", result: "", depends_on: [], ..team.tasks[i].clone() })
+        }
+    }
+    Glance { name: team.name.clone(), done: team.count_completed(), total: team.tasks.len(), tasks }
 }
 
 /// Everything a member needs to start on a task, including what it builds on.
@@ -60,10 +101,18 @@ pub fn Team.assignment(team: Team, id: u64) -> str {
     for note in task.notes {
         parts.push("Given back earlier by ${note}")
     }
+    let most = std.num.min(std.num.max(MAX_REPORT / std.num.max(task.depends_on.len(), 1), MIN_RESULT), MAX_RESULT)
+    let size: u64 = 0
     for other in task.depends_on {
         let earlier = team.tasks[other - 1]
         if !earlier.result.is_empty() {
-            parts.push("Result of task #${other}, \"${earlier.title}\":\n${clip(earlier.result, MAX_RESULT)}")
+            if size > MAX_REPORT {
+                parts.push("... and the results of more tasks. Read all of them with teamTasks and its action results.")
+                break
+            }
+            let text = "Result of task #${other}, \"${earlier.title}\":\n${clip(earlier.result, most)}"
+            size += text.len()
+            parts.push(text)
         }
     }
     std.text.join(parts, "\n\n")
@@ -84,7 +133,10 @@ pub fn Team.go_on(mut team: Team, name: str, done: str) -> str {
 /// How a member starts. `first` is its first task, if there is one.
 pub fn Team.briefing(team: Team, name: str, first: Option<u64>) -> str fails { TeamError } {
     let me = team.member(name)?
-    let members: Vec<str> = team.members.map { member => "- ${member.name} (${member.role}): ${clip(member.part.trim().lines()[0], 200)}" }
+    let members: Vec<str> = team.members.filter({ member => member.kind.is_empty() }).map { member => "- ${member.name} (${member.role}): ${clip(member.part.trim().lines()[0], 200)}" }
+    for kind in team.kinds {
+        members.push("- ${kind.name} (${kind.role}), as many as there are tasks for them, called ${kind.name}-1 and so on: ${clip(kind.part.trim().lines()[0], 200)}")
+    }
     let parts: Vec<str> = [
         "You are \"${name}\" in the team \"${team.name}\". Everyone works at the same time towards one goal:",
         team.goal.trim().clone(),
@@ -102,30 +154,83 @@ const HOW_TO: str = """
 How you work together:
 - You get your tasks one after the other. When one is done, complete it with teamTasks and say in the result what others need to know: what you found or changed, and where. That also gives you the next one.
 - Give a task back with teamTasks if you cannot do it, and say why. Add tasks you discover instead of doing work that nobody knows about.
-- Write to a member with messageTeam when something concerns them: a question, an interface you agree on, a finding that contradicts theirs. They read it between steps. Keep it short, and do not send thanks or confirmations.
+- Write to a member with messageTeam when something concerns them: a question, an interface you agree on, a finding that contradicts theirs. They read it between steps. Write to "all" when it concerns everyone, such as an interface that changes. Keep it short, and do not send thanks or confirmations.
 - Write to lead only for what the user has to decide or should know now. At the end it gets all results anyway.
 - You share the files unless you were given your own checkout. Only change files that belong to your task, and agree with the other member first if you need theirs.
+- Check your own part. Leave tests and builds of the whole project to whoever is there for that: many at once slow down the computer, and the work of the others is not done yet.
 - When you have nothing to do or wait for an answer, end your turn. You are woken when there is something.
 """
+
+/// Full results of the tasks from `from` to `to`, as many as fit.
+pub fn Team.results(team: Team, from: u64, to: u64) -> str {
+    let parts: Vec<str> = []
+    let size: u64 = 0
+    for id in std.num.max(from, 1)..=std.num.min(to, team.tasks.len()) {
+        let task = team.tasks[id - 1]
+        if task.result.is_empty() {
+            continue
+        }
+        let text = "#${id} ${task.title} (${task.owner})\n${task.result}"
+        size += text.len()
+        if size > MAX_REPORT && !parts.is_empty() {
+            parts.push("[There is more. Go on from task ${id}.]")
+            break
+        }
+        parts.push(text)
+    }
+    if parts.is_empty() { "None of these tasks has a result yet." } else { std.text.join(parts, "\n\n") }
+}
+
+/// How many agents have been in it so far.
+pub fn Team.count_started(team: Team) -> u64 {
+    let count = team.members.filter({ member => member.kind.is_empty() }).len()
+    for kind in team.kinds {
+        count += kind.started
+    }
+    count
+}
 
 /// The one report at the end.
 pub fn Team.report(team: Team) -> str {
     let total = team.tasks.len()
+    let most = std.num.min(std.num.max(MAX_REPORT / (total + team.members.len()), MIN_RESULT), MAX_RESULT)
     let done = team.count_completed()
     let counted = if total > 0 { ": ${done} of ${total} tasks completed" } else { "" }
     let parts: Vec<str> = ["The team \"${team.name}\" has finished${counted}.${if done < total { " The others were left open." } else { "" }}"]
-    if total > 0 {
-        let lines: Vec<str> = team.tasks.map { task => task.line(true) }
-        parts.push(std.text.join(lines, "\n"))
+    if !team.kinds.is_empty() {
+        parts.push("${team.count_started()} agents took part.")
     }
-    parts.push("Last words of the members:")
-    for member in team.members {
+    if team.failed_in_row >= MAX_FAILURES {
+        parts.push("It stopped early, because ${team.failed_in_row} agents in a row failed. The last one: ${team.last_failure}\nWhen that is solved, go on with teamTasks and its action resume.")
+    }
+    if total > 0 {
+        let lines: Vec<str> = []
+        let size: u64 = 0
+        for task in team.tasks {
+            let line = task.line(most)
+            size += line.len()
+            if size > MAX_REPORT * 2 {
+                lines.push("... and the rest up to task #${total}.")
+                break
+            }
+            lines.push(line)
+        }
+        parts.push(std.text.join(lines, "\n"))
+        if total * MAX_RESULT > MAX_REPORT {
+            parts.push("Results are shortened here. teamTasks has them in full, with its action results and an id such as \"1-40\". For hundreds of them, have agents sum up parts of the list first.")
+        }
+    }
+    let named = team.members.filter { member => member.kind.is_empty() }
+    if !named.is_empty() {
+        parts.push("Last words of the members:")
+    }
+    for member in named {
         let how = match member.state {
             .Failed => " failed: ${member.error}",
             .Stopped => " was stopped",
             _ => "",
         }
-        let words = if member.last_words.len() > MAX_LAST_WORDS { "${member.last_words[0..member.last_words.floor_char_boundary(MAX_LAST_WORDS)]}… [shortened; readTaskOutput has all of it]" } else { member.last_words.clone() }
+        let words = if member.last_words.len() > most { "${member.last_words[0..member.last_words.floor_char_boundary(most)]}… [shortened; readTaskOutput has all of it]" } else { member.last_words.clone() }
         parts.push("${member.name} (agent task ${member.agent})${how}${if words.is_empty() { "" } else { "\n${words}" }}")
     }
     parts.push("Check the results together before you rely on them: do the parts fit, and do the tests pass?")
@@ -134,7 +239,11 @@ pub fn Team.report(team: Team) -> str {
 
 /// Puts tasks on the list, and says so.
 pub fn Team.answer_add(mut team: Team, tasks: Vec<NewTask>) -> str fails { TeamError } {
-    let names: Vec<str> = team.add(tasks)?.map { task => "#${task.id} \"${task.title}\"" }
+    let added = team.add(tasks)?
+    if added.len() > SHORT_LIST {
+        return "Added ${added.len()} tasks, #${added[0].id} to #${added[added.len() - 1].id}."
+    }
+    let names: Vec<str> = added.map { task => "#${task.id} \"${task.title}\"" }
     "Added ${std.text.join(names, ", ")}."
 }
 
@@ -163,9 +272,10 @@ pub fn Team.send(mut team: Team, from: str, to: str) -> Member fails { TeamError
     if to == from {
         fail TeamError { message: "That is you." }
     }
-    if member.messages_sent >= MAX_MESSAGES {
+    let count = if to == ALL { ALL_COUNTS } else { 1 }
+    if member.messages_sent + count > MAX_MESSAGES {
         fail TeamError { message: "You have sent ${MAX_MESSAGES} messages, which is the limit. Put the rest into the results of your tasks." }
     }
-    team.members[team.member_at(from)?].messages_sent += 1
+    team.members[team.member_at(from)?].messages_sent += count
     member
 }
