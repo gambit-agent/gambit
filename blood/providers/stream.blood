@@ -31,6 +31,7 @@ enum Form {
     Responses,
     Messages,
     Ollama,
+    Bedrock,
 }
 
 fn form_of(provider: Provider) -> Form {
@@ -39,6 +40,7 @@ fn form_of(provider: Provider) -> Form {
         .Anthropic => .Messages,
         .OpenRouter | .LMStudio | .ZAI => .Chat,
         .Ollama => .Ollama,
+        .Bedrock => .Bedrock,
     }
 }
 
@@ -49,6 +51,7 @@ struct Reader {
     responses: ResponsesReader = ResponsesReader {},
     messages: MessagesReader = MessagesReader {},
     ollama: OllamaReader = OllamaReader {},
+    bedrock: BedrockReader = BedrockReader {},
 }
 
 fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
@@ -57,6 +60,7 @@ fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event
         .Responses => reader.responses.take(mut draft, data, on_event)?,
         .Messages => reader.messages.take(mut draft, data, on_event)?,
         .Ollama => reader.ollama.take(mut draft, data, on_event)?,
+        .Bedrock => reader.bedrock.take(mut draft, data, on_event)?,
     }
 }
 
@@ -67,6 +71,7 @@ fn Reader.finish(reader: Reader, mut draft: Draft, model: ModelName) {
         .Responses => (),
         .Messages => reader.messages.finish(mut draft),
         .Ollama => (),
+        .Bedrock => reader.bedrock.finish(mut draft),
     }
 }
 
@@ -114,12 +119,13 @@ pub fn client_config() -> http.ClientReactorConfig {
     }
 }
 
-fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest fails { ChatError } {
+fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock } fails { ChatError } {
     let (path, body) = match form_of(model.provider) {
         .Responses => ("responses", responses_body(request, model)),
         .Messages => ("messages", messages_body(request, model)),
         .Chat => ("chat/completions", chat_body(request, model)),
         .Ollama => ("api/chat", ollama_body(request, model)),
+        .Bedrock => return bedrock_request(access, request, model)?,
     }
     let out = with_access(http.ClientRequest.post("${access.base_url}/${path}"), model.provider, access)?
     out = with_header(out, "Accept", if form_of(model.provider) == .Ollama { "application/x-ndjson" } else { "text/event-stream" })?
@@ -157,7 +163,7 @@ fn read_error(body: str) -> (str, Option<str>) {
     if (place.opt_field("metadata") ?? .None) is .Some(metadata) {
         raw = metadata.opt_str("raw") ?? .None
     }
-    let said = (place.opt_str("message") ?? .None) ?? (doc.opt_str("detail") ?? .None) ?? body.trim()
+    let said = (place.opt_str("message") ?? .None) ?? (doc.opt_str("message") ?? .None) ?? (doc.opt_str("detail") ?? .None) ?? body.trim()
     let text = if raw is .Some(more) && !more.is_empty() { "${said} (${more.trim()})" } else { said }
     if text.len() > MAX_ERROR {
         text = "${text[0..text.floor_char_boundary(MAX_ERROR)]}..."
@@ -236,10 +242,49 @@ fn read_ollama_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Dr
     .None
 }
 
+/// Reads Bedrock's event stream: framed messages with checksums, and failure frames among them.
+fn read_bedrock_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    let reader = Reader { form: .Bedrock }
+    let stream = EventStream.new()
+    while !stopped() {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return .Some(.Http(error.describe())) }
+        stream.push_bytes(chunk.data)
+        loop {
+            let stepped = match try stream.next() {
+                .Ok(found) => found,
+                .Err(error) => return .Some(.BadStream(error.detail.clone())),
+            }
+            let .Some(frame) = stepped else { break }
+            let kind = EventFrame.header(frame, ":message-type") ?? ""
+            if kind == "exception" || kind == "error" {
+                draft.failure = .Some(exception_frame(frame))
+                return .None
+            }
+            let payload = std.text.from_utf8_lossy(frame.payload)
+            let going = reader.take(mut draft, payload, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+            if !going {
+                reader.finish(mut draft, model)
+                return .None
+            }
+        }
+        if chunk.done {
+            if !stream.is_empty() {
+                return .Some(.BadStream("the answer ended in the middle of an event"))
+            }
+            break
+        }
+    }
+    reader.finish(mut draft, model)
+    .None
+}
+
 /// Reads the answer while it comes. Answers with what went wrong.
 fn read_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
     if form_of(model.provider) == .Ollama {
         return read_ollama_answer(mut body, model, mut draft, on_event, stopped)
+    }
+    if form_of(model.provider) == .Bedrock {
+        return read_bedrock_answer(mut body, model, mut draft, on_event, stopped)
     }
     let reader = Reader { form: form_of(model.provider) }
     let parser = http.SseParser.new()
@@ -272,7 +317,7 @@ fn attempt(
     mut draft: Draft,
     on_event: |Event| -> bool,
     stopped: || -> bool,
-) -> Turn needs { http.Client } fails { ChatError } {
+ ) -> Turn needs { http.Client, std.sys.Clock } fails { ChatError } {
     if !is_own_server(model.provider, access.base_url) && !access.base_url.starts_with("https://") {
         fail ChatError.Http { detail: "${access.base_url} is not encrypted" }
     }
@@ -327,7 +372,7 @@ fn is_unconnected(error: http.ClientError) -> bool { error is .Request { kind: .
 fn is_passing(error: ChatError) -> bool {
     match error {
         .Http(_) | .BadStream(_) => true,
-        .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
+        .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 424 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
         .InvalidHeader(_) | .Refused(_) => false,
     }
 }

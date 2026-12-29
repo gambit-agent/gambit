@@ -1,0 +1,281 @@
+/// Amazon Bedrock credentials: an API key, access keys in the environment, or a profile in
+/// `~/.aws/credentials` and `~/.aws/config`.
+///
+/// SSO, assumed roles, credential processes and instance roles are not supported. A profile that
+/// needs one of them says so, and no error ever holds a secret.
+namespace gambit.accounts
+
+/// What a Bedrock run needs to sign a request.
+@derive(std.Eq, std.Show)
+struct AwsSettings {
+    bearer: str = "",
+    access_key: str = "",
+    secret_key: str = "",
+    session_token: str = "",
+    aws_region: str = "",
+    runtime_url: str = "",
+    control_url: str = "",
+}
+
+@derive(std.Eq, std.Show)
+struct BedrockProblem {
+    message: str,
+}
+
+fn index_of(text: str, needle: str) -> Option<u64> { try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None } }
+
+@derive(std.Eq, std.Show)
+struct IniSection {
+    name: str,
+    values: Vec<(str, str)>,
+}
+
+fn parse_ini(text: str) -> Vec<IniSection> {
+    let out: Vec<IniSection> = []
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            out.push(IniSection { name: line[1..line.len() - 1].trim().clone(), values: [] })
+            continue
+        }
+        let eq = index_of(line, "=") ?? continue
+        if out.is_empty() {
+            continue
+        }
+        let key = line[0..eq].trim().lower()
+        let value = line[eq + 1..].trim().clone()
+        out[out.len() - 1].values.push((key, value))
+    }
+    out
+}
+
+fn ini_has(sections: Vec<IniSection>, name: str) -> bool {
+    for section in sections {
+        if section.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn ini_value(sections: Vec<IniSection>, section_name: str, key: str) -> Option<str> {
+    for section in sections {
+        if section.name == section_name {
+            for (known, value) in section.values {
+                if known == key && !value.is_empty() {
+                    return .Some(value.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn first_some(options: Vec<Option<str>>) -> Option<str> {
+    for option in options {
+        if option is .Some(value) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+fn Keys.aws_ini(keys: Keys) -> (Vec<IniSection>, Vec<IniSection>) needs { std.sys.Fs } {
+    let shared = keys.variable("AWS_SHARED_CREDENTIALS_FILE") ?? gambit.paths.join(gambit.paths.join(keys.home, ".aws"), "credentials")
+    let config = keys.variable("AWS_CONFIG_FILE") ?? gambit.paths.join(gambit.paths.join(keys.home, ".aws"), "config")
+    let credentials = parse_ini(std.sys.Fs.read_text(shared) ?? "")
+    let settings = parse_ini(std.sys.Fs.read_text(config) ?? "")
+    (credentials, settings)
+}
+
+fn section_of(profile: str, is_config: bool) -> str {
+    if is_config && profile != "default" { "profile ${profile}" } else { profile.clone() }
+}
+
+/// The region a Bedrock request goes to: `AWS_REGION`, `AWS_DEFAULT_REGION`, or the profile.
+fn Keys.bedrock_region(keys: Keys) -> Option<str> needs { std.sys.Fs } {
+    if keys.variable("AWS_REGION") is .Some(found_region) {
+        return .Some(found_region)
+    }
+    if keys.variable("AWS_DEFAULT_REGION") is .Some(found_region) {
+        return .Some(found_region)
+    }
+    let profile = keys.variable("AWS_PROFILE") ?? "default"
+    let (credentials, settings) = keys.aws_ini()
+    first_some([
+        ini_value(settings, section_of(profile, true), "region"),
+        ini_value(credentials, section_of(profile, false), "region"),
+    ])
+}
+
+fn Keys.bedrock_runtime_url(keys: Keys) -> str needs { std.sys.Fs } {
+    let zone = keys.bedrock_region() ?? ""
+    let general = keys.variable("AWS_ENDPOINT_URL") ?? ""
+    if keys.variable("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") is .Some(url) {
+        return url
+    }
+    if !general.is_empty() {
+        return general
+    }
+    if zone.is_empty() {
+        return gambit.providers.definition(.Bedrock).base_url.clone()
+    }
+    "https://bedrock-runtime.${zone}.amazonaws.com".clone()
+}
+
+fn Keys.bedrock_control_url(keys: Keys) -> str needs { std.sys.Fs } {
+    let zone = keys.bedrock_region() ?? ""
+    let general = keys.variable("AWS_ENDPOINT_URL") ?? ""
+    if keys.variable("AWS_ENDPOINT_URL_BEDROCK") is .Some(url) {
+        return url
+    }
+    if !general.is_empty() {
+        return general
+    }
+    if zone.is_empty() {
+        return ""
+    }
+    "https://bedrock.${zone}.amazonaws.com".clone()
+}
+
+fn section_has_any(settings: Vec<IniSection>, credentials: Vec<IniSection>, config_name: str, credential_name: str, fields: [str]) -> bool {
+    for field in fields {
+        if ini_value(settings, config_name, field).is_some() || ini_value(credentials, credential_name, field).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+fn profile_feature(credentials: Vec<IniSection>, settings: Vec<IniSection>, profile: str) -> Option<str> {
+    let config_name = section_of(profile, true)
+    let credential_name = section_of(profile, false)
+    if section_has_any(settings, credentials, config_name, credential_name, ["sso_start_url", "sso_session", "sso_account_id", "sso_role_name"]) {
+        return .Some("AWS SSO")
+    }
+    if section_has_any(settings, credentials, config_name, credential_name, ["role_arn", "source_profile"]) {
+        return .Some("an assumed role")
+    }
+    if section_has_any(settings, credentials, config_name, credential_name, ["credential_process"]) {
+        return .Some("a credential process")
+    }
+    if section_has_any(settings, credentials, config_name, credential_name, ["web_identity_token_file"]) {
+        return .Some("web identity credentials")
+    }
+    if section_has_any(settings, credentials, config_name, credential_name, ["credential_source"]) {
+        return .Some("instance or container credentials")
+    }
+    .None
+}
+
+fn Keys.bedrock_settings(keys: Keys) -> AwsSettings needs { std.sys.Fs } fails { BedrockProblem } {
+    let saved = keys.saved(.Bedrock)
+    let bearer = filled(saved.apiKey) ?? keys.variable("AWS_BEARER_TOKEN_BEDROCK") ?? ""
+    let (credentials, settings) = keys.aws_ini()
+    let profile = keys.variable("AWS_PROFILE") ?? "default"
+    let credential_name = section_of(profile, false)
+    let config_name = section_of(profile, true)
+    let access_key = ""
+    let secret_key = ""
+    let session_token = ""
+    if bearer.is_empty() {
+        let env_key = keys.variable("AWS_ACCESS_KEY_ID") ?? ""
+        let env_secret = keys.variable("AWS_SECRET_ACCESS_KEY") ?? ""
+        if !env_key.is_empty() && !env_secret.is_empty() {
+            access_key = env_key
+            secret_key = env_secret
+            session_token = keys.variable("AWS_SESSION_TOKEN") ?? ""
+        } else {
+            if keys.variable("AWS_PROFILE") is .Some(_) && !ini_has(credentials, credential_name) && !ini_has(settings, config_name) {
+                fail BedrockProblem { message: "Bedrock profile \"${profile}\" was not found in ~/.aws/credentials or ~/.aws/config." }
+            }
+            if profile_feature(credentials, settings, profile) is .Some(feature) {
+                fail BedrockProblem { message: "Bedrock profile \"${profile}\" uses ${feature}, which Gambit does not support. Use AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY." }
+            }
+            let key = first_some([
+                ini_value(credentials, credential_name, "aws_access_key_id"),
+                ini_value(settings, config_name, "aws_access_key_id"),
+            ])
+            let secret = first_some([
+                ini_value(credentials, credential_name, "aws_secret_access_key"),
+                ini_value(settings, config_name, "aws_secret_access_key"),
+            ])
+            if key is .Some(found_key) && secret is .Some(found_secret) {
+                access_key = found_key.clone()
+                secret_key = found_secret.clone()
+                session_token = first_some([
+                    ini_value(credentials, credential_name, "aws_session_token"),
+                    ini_value(settings, config_name, "aws_session_token"),
+                ]) ?? ""
+            } else {
+                if keys.variable("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some() || keys.variable("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some() || keys.variable("AWS_WEB_IDENTITY_TOKEN_FILE").is_some() {
+                    fail BedrockProblem { message: "Bedrock credentials from an instance role are not supported. Set AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY." }
+                }
+                fail BedrockProblem { message: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
+            }
+        }
+    }
+    let zone = keys.bedrock_region() ?? ""
+    if zone.is_empty() {
+        fail BedrockProblem { message: "Bedrock needs a region. Set AWS_REGION, AWS_DEFAULT_REGION or add region to the AWS profile." }
+    }
+    let general = keys.variable("AWS_ENDPOINT_URL") ?? ""
+    let runtime_url = filled(saved.baseURL) ?? first_some([
+        keys.variable("AWS_ENDPOINT_URL_BEDROCK_RUNTIME"),
+        if general.is_empty() { .None } else { .Some(general.clone()) },
+    ]) ?? "https://bedrock-runtime.${zone}.amazonaws.com"
+    let control_url = first_some([
+        keys.variable("AWS_ENDPOINT_URL_BEDROCK"),
+        if general.is_empty() { .None } else { .Some(general.clone()) },
+    ]) ?? "https://bedrock.${zone}.amazonaws.com"
+    AwsSettings {
+        bearer,
+        access_key,
+        secret_key,
+        session_token,
+        aws_region: zone,
+        runtime_url: without_slash(runtime_url),
+        control_url: without_slash(control_url),
+    }
+}
+
+fn Keys.typed_access(keys: Keys, provider: gambit.providers.Provider, text: str) -> gambit.providers.Access needs { std.sys.Fs } {
+    if provider != gambit.providers.Provider.Bedrock {
+        return access_with(provider, typed_credential(provider, text))
+    }
+    let credential = typed_credential(provider, text)
+    gambit.providers.Access {
+        base_url: without_slash(keys.bedrock_runtime_url()),
+        key: filled(credential.apiKey) ?? "",
+        aws_region: keys.bedrock_region() ?? "",
+        control_url: keys.bedrock_control_url(),
+    }
+}
+
+fn Keys.bedrock_access(keys: Keys) -> gambit.providers.Access needs { std.sys.Fs } fails { gambit.providers.ChatError } {
+    let settings = match try keys.bedrock_settings() {
+        .Ok(found) => found,
+        .Err(gambit.accounts.BedrockProblem { message }) => fail gambit.providers.ChatError.Refused { detail: message.clone() },
+    }
+    gambit.providers.Access {
+        base_url: settings.runtime_url.clone(),
+        key: settings.bearer.clone(),
+        aws_region: settings.aws_region.clone(),
+        access_key: settings.access_key.clone(),
+        secret_key: settings.secret_key.clone(),
+        session_token: settings.session_token.clone(),
+        control_url: settings.control_url.clone(),
+    }
+}
+
+fn Keys.bedrock_ok(keys: Keys) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = keys.bedrock_settings()?
+        true
+    } catch {
+        BedrockProblem { .. } => false,
+    }
+}

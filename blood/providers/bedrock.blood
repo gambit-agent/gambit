@@ -1,0 +1,628 @@
+/// Amazon Bedrock over the ConverseStream API, with SigV4 or a Bedrock API key.
+namespace gambit.providers
+
+const BEDROCK_SERVICE: str = "bedrock"
+
+fn trim_slash(url: str) -> str {
+    if url.ends_with("/") {
+        return url[0..url.len() - 1].clone()
+    }
+    url.clone()
+}
+
+fn parse_object(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .Some(value) && value.is_object() {
+        return value
+    }
+    std.json.object().finish()
+}
+
+fn json_array(items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(items)) ?? .Null
+}
+
+fn text_block(text: str) -> std.json.Value {
+    let block = std.json.object()
+    block.push("text", .Str(text.clone()))
+    block.finish()
+}
+
+fn cache_point() -> std.json.Value {
+    let point = std.json.object()
+    point.push("type", .Str("default"))
+    let block = std.json.object()
+    block.push("cachePoint", point.finish())
+    block.finish()
+}
+
+fn message_json(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+    let message = std.json.object()
+    message.push("role", .Str(role.clone()))
+    message.push("content", json_array(content))
+    message.finish()
+}
+
+fn image_format(mime: str) -> str {
+    match mime.trim().lower().clone() {
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+fn image_block(picture: Picture) -> std.json.Value {
+    let source = std.json.object()
+    source.push("bytes", .Str(picture.data.clone()))
+    let image = std.json.object()
+    image.push("format", .Str(image_format(picture.mime)))
+    image.push("source", source.finish())
+    let block = std.json.object()
+    block.push("image", image.finish())
+    block.finish()
+}
+
+/// Blocks of an earlier answer, as they must go back for its signature to hold.
+fn replay_blocks(message: Message, model: ModelName) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for text in original_items(message, model) {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(block) {
+            out.push(block)
+        }
+    }
+    out
+}
+
+/// Which parts of a request a model takes cache checkpoints in.
+@derive(Copy)
+struct BedrockCaching {
+    system: bool = false,
+    messages: bool = false,
+    tools: bool = false,
+}
+
+fn bedrock_caching(name: str) -> BedrockCaching {
+    let id = name.lower()
+    if id.contains("anthropic.claude") {
+        if claude_version(name) is .Some(version) {
+            if version.major >= 4 || (version.major == 3 && version.minor >= 5 && version.family == "sonnet") {
+                return BedrockCaching { system: true, messages: true, tools: true }
+            }
+        }
+        return BedrockCaching { system: true, messages: true, tools: true }
+    }
+    if id.contains("amazon.nova-2-lite") || id.contains("amazon.nova-pro") || id.contains("amazon.nova-lite") || id.contains("amazon.nova-micro") {
+        return BedrockCaching { system: true, messages: true, tools: false }
+    }
+    if id.contains("amazon.ergo") {
+        return BedrockCaching { system: true, messages: false, tools: true }
+    }
+    BedrockCaching {}
+}
+
+fn is_output_effort(level: str) -> bool {
+    match level {
+        "low" | "medium" | "high" | "xhigh" | "max" => true,
+        _ => false,
+    }
+}
+
+fn bedrock_adaptive(model: ModelName) -> bool {
+    if claude_version(model.name) is .Some(version) { version.is_adaptive() } else { false }
+}
+
+/// What ConverseStream takes for one turn.
+fn bedrock_body(request: ChatRequest, model: ModelName) -> str {
+    let caching = bedrock_caching(model.name)
+    let points = cache_points(request.messages)
+    let is_claude = model.name.lower().contains("anthropic.claude")
+    // System prompt: the request's own, then any system messages of the conversation.
+    let system_blocks: Vec<std.json.Value> = []
+    if !request.system.is_empty() {
+        system_blocks.push(text_block(request.system))
+    }
+    for message in request.messages {
+        if message.role == "system" && !(message.content ?? "").trim().is_empty() {
+            system_blocks.push(text_block((message.content ?? "").clone()))
+        }
+    }
+    if caching.system && !system_blocks.is_empty() {
+        system_blocks.push(cache_point())
+    }
+    let out_messages: Vec<std.json.Value> = []
+    let blocks: Vec<std.json.Value> = []
+    let role = ""
+    let at_point = false
+    for i in 0..request.messages.len() {
+        let message = request.messages[i]
+        if message.role == "system" {
+            continue
+        }
+        if message.role == "assistant" {
+            if !blocks.is_empty() {
+                if at_point && caching.messages {
+                    blocks.push(cache_point())
+                }
+                let sent = std.mem.take(mut blocks)
+                out_messages.push(message_json(role, move sent))
+                role = ""
+                at_point = false
+            }
+            let content = replay_blocks(message, model)
+            if content.is_empty() {
+                let text = (message.content ?? "").clone()
+                if !text.trim().is_empty() {
+                    content.push(text_block(text))
+                }
+                for call in message.tool_calls {
+                    let input = parse_object(call.function.arguments)
+                    let tool = std.json.object()
+                    tool.push("toolUseId", .Str(call.id.clone()))
+                    tool.push("name", .Str(call.function.name.clone()))
+                    tool.push("input", input)
+                    let block = std.json.object()
+                    block.push("toolUse", tool.finish())
+                    content.push(block.finish())
+                }
+            }
+            if !content.is_empty() {
+                out_messages.push(message_json("assistant", move content))
+            }
+            continue
+        }
+        if role != "user" {
+            role = "user"
+            at_point = false
+        }
+        if points.contains(i) {
+            at_point = true
+        }
+        if message.role == "tool" {
+            let text = (message.content ?? "").clone()
+            let result_content = std.json.object()
+            result_content.push("text", .Str(text))
+            let result = std.json.object()
+            result.push("toolUseId", .Str((message.tool_call_id ?? "").clone()))
+            result.push("content", json_array([result_content.finish()]))
+            let block = std.json.object()
+            block.push("toolResult", result.finish())
+            blocks.push(block.finish())
+            continue
+        }
+        let text = (message.content ?? "").clone()
+        if message.pictures.is_empty() && text.trim().is_empty() {
+            continue
+        }
+        for picture in message.pictures {
+            blocks.push(image_block(picture))
+        }
+        if !text.is_empty() {
+            blocks.push(text_block(text))
+        }
+    }
+    if !blocks.is_empty() {
+        if at_point && caching.messages {
+            blocks.push(cache_point())
+        }
+        let sent = std.mem.take(mut blocks)
+        out_messages.push(message_json(role, move sent))
+    }
+    let body = std.json.object()
+    body.push("messages", json_array(out_messages))
+    if !system_blocks.is_empty() {
+        body.push("system", json_array(system_blocks))
+    }
+    if !request.tools.is_empty() {
+        let tools: Vec<std.json.Value> = []
+        for tool in request.tools {
+            let schema = std.json.object()
+            schema.push("json", parse_object(tool.function.parameters))
+            let spec = std.json.object()
+            spec.push("name", .Str(tool.function.name.clone()))
+            spec.push("description", .Str(tool.function.description.clone()))
+            spec.push("inputSchema", schema.finish())
+            let entry = std.json.object()
+            entry.push("toolSpec", spec.finish())
+            tools.push(entry.finish())
+        }
+        if caching.tools {
+            tools.push(cache_point())
+        }
+        let config = std.json.object()
+        config.push("tools", json_array(tools))
+        body.push("toolConfig", config.finish())
+    }
+    let efforts = efforts_of(model)
+    let chosen = efforts.nearest(request.effort)
+    let max_tokens: Option<u64> = if is_claude {
+        let room = claude_room(model.name)
+        .Some(std.num.min(request.max_tokens ?? room, room))
+    } else {
+        request.max_tokens
+    }
+    if max_tokens is .Some(most) {
+        let config = std.json.object()
+        config.push("maxTokens", std.json.Value.from_u64(most))
+        body.push("inferenceConfig", config.finish())
+    }
+    let extra = std.json.object()
+    let extra_count: u64 = 0
+    if is_claude {
+        if bedrock_adaptive(model) {
+            let thinking = std.json.object()
+            thinking.push("type", .Str("adaptive"))
+            extra.push("thinking", thinking.finish())
+            extra_count += 1
+            if chosen is .Some(level) {
+                let effort = std.json.object()
+                effort.push("effort", .Str(level.clone()))
+                extra.push("output_config", effort.finish())
+                extra_count += 1
+            }
+        } else if max_tokens is .Some(most) && most > 1_024 && !lacks_thinking(request.messages, model) {
+            let share: u64 = match request.effort ?? "none" {
+                "low" => 10,
+                "medium" => 30,
+                "high" => 60,
+                _ => 0,
+            }
+            if share > 0 {
+                let budget = std.num.min(std.num.max(most * share / 100, 1_024), most - 1)
+                let thinking = std.json.object()
+                thinking.push("type", .Str("enabled"))
+                thinking.push("budget_tokens", std.json.Value.from_u64(budget))
+                extra.push("thinking", thinking.finish())
+                extra_count += 1
+            }
+        }
+    } else if chosen is .Some(level) && is_output_effort(level) {
+        let output = std.json.object()
+        output.push("effort", .Str(level.clone()))
+        body.push("outputConfig", output.finish())
+    }
+    if extra_count > 0 {
+        body.push("additionalModelRequestFields", extra.finish())
+    }
+    body.finish().encode()
+}
+
+/// A request to ConverseStream, signed with the API key or SigV4.
+fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock } fails { ChatError } {
+    let encoded = encode_aws(model.name, false, false)
+    let url = "${trim_slash(access.base_url)}/model/${encoded}/converse-stream"
+    let body = bedrock_body(request, model)
+    let request_out = with_header(http.ClientRequest.post(url), "User-Agent", "gambit")?
+    let request_out = with_header(request_out, "Accept", "application/vnd.amazon.eventstream")?
+    let request_out = if !access.key.is_empty() {
+        with_header(request_out, "Authorization", "Bearer ${access.key}")?
+    } else {
+        if access.access_key.is_empty() || access.secret_key.is_empty() {
+            fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
+        }
+        if access.aws_region.is_empty() {
+            fail ChatError.Refused { detail: "Bedrock needs a region. Set AWS_REGION, AWS_DEFAULT_REGION or region in the AWS profile." }
+        }
+        let date = amz_date(std.sys.Clock.wall())
+        let signed = request_out
+        for (name, value) in sigv4_headers("POST", url, body, access, BEDROCK_SERVICE, date) {
+            signed = with_header(signed, name, value)?
+        }
+        signed
+    }
+    request_out.timeout = http.ClientTimeout { idle_ms: 300_000, ..http.ClientTimeout.streaming() }
+    request_out.body = .Json { data: body }
+    request_out
+}
+
+/// A block of an answer being written.
+@derive(std.Eq, std.Show)
+enum BedrockPart {
+    Empty,
+    Text { text: str },
+    Thinking { text: str, signature: str, redacted: str },
+    Call { at: u64 },
+}
+
+struct BedrockReader {
+    parts: Vec<BedrockPart> = [],
+}
+
+fn BedrockReader.ensure(mut reader: BedrockReader, index: u64) {
+    let need = index + 1
+    if reader.parts.len() < need {
+        reader.parts.reserve(need - reader.parts.len())
+        while reader.parts.len() < need {
+            reader.parts.push(.Empty)
+        }
+    }
+}
+
+/// Takes one ConverseStream event as JSON. False when no more is wanted.
+fn BedrockReader.take(mut reader: BedrockReader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
+    if data.trim().is_empty() {
+        return true
+    }
+    let event = std.json.Cursor.new(data)
+    if event.opt_field("contentBlockStart")? is .Some(start_object) {
+        let block_index = start_object.u64_or("contentBlockIndex", 0)?
+        if block_index > 10_000 {
+            return true
+        }
+        reader.ensure(block_index)
+        let inside = start_object.opt_field("start")? ?? std.json.Cursor.new("{}")
+        if inside.opt_field("toolUse")? is .Some(tool) {
+            let id = tool.str_or("toolUseId", "")?
+            let name = tool.str_or("name", "")?
+            let at = draft.calls.len()
+            draft.calls.push(PartialCall { id: id.clone(), name: name.clone() })
+            reader.parts[block_index] = .Call { at }
+        } else {
+            reader.parts[block_index] = .Empty
+        }
+        return true
+    }
+    if event.opt_field("contentBlockDelta")? is .Some(change) {
+        let block_index = change.u64_or("contentBlockIndex", 0)?
+        if block_index > 10_000 {
+            return true
+        }
+        reader.ensure(block_index)
+        let .Some(delta) = change.opt_field("delta")? else { return true }
+        if delta.opt_str("text")? is .Some(more) {
+            let had = if reader.parts[block_index].clone() is .Text(text) { text.clone() } else { "" }
+            reader.parts[block_index] = .Text { text: "${had}${more}" }
+            return draft.say(more, on_event)
+        }
+        if delta.opt_field("toolUse")? is .Some(tool) {
+            if tool.opt_str("input")? is .Some(more) && reader.parts[block_index].clone() is .Call(at) {
+                draft.calls[at].arguments.push(more)
+            }
+            return true
+        }
+        if delta.opt_field("reasoningContent")? is .Some(thought) {
+            let current = reader.parts[block_index].clone()
+            let (had, signature, redacted) = match current {
+                .Thinking { text, signature, redacted } => (text.clone(), signature.clone(), redacted.clone()),
+                _ => ("", "", ""),
+            }
+            if thought.opt_str("text")? is .Some(more) {
+                reader.parts[block_index] = .Thinking { text: "${had}${more}", signature: signature.clone(), redacted: redacted.clone() }
+                return draft.think(more, on_event)
+            }
+            if thought.opt_str("signature")? is .Some(signed) {
+                reader.parts[block_index] = .Thinking { text: had.clone(), signature: signed.clone(), redacted: redacted.clone() }
+            } else if thought.opt_str("redactedContent")? is .Some(secret) {
+                reader.parts[block_index] = .Thinking { text: had.clone(), signature: signature.clone(), redacted: secret.clone() }
+            }
+        }
+        return true
+    }
+    if event.opt_field("messageStop")? is .Some(stop) {
+        if stop.opt_str("stopReason")? is .Some(reason) {
+            draft.finish_reason = .Some(reason.clone())
+        }
+        return true
+    }
+    if event.opt_field("metadata")? is .Some(meta) {
+        if meta.opt_field("usage")? is .Some(usage) {
+            let fresh = usage.opt_u64("inputTokens")? ?? 0
+            let made = usage.opt_u64("outputTokens")? ?? 0
+            let read = usage.opt_u64("cacheReadInputTokens")? ?? 0
+            let written = usage.opt_u64("cacheWriteInputTokens")? ?? 0
+            let prompt = fresh + read + written
+            draft.usage = Usage {
+                prompt_tokens: prompt,
+                completion_tokens: made,
+                total_tokens: prompt + made,
+                cost: 0.0,
+                cache_read: read,
+                cache_write: written,
+            }
+        }
+    }
+    true
+}
+
+/// Keeps the blocks as they came, so reasoning goes back with its signature.
+fn BedrockReader.finish(reader: BedrockReader, mut draft: Draft) {
+    for part in reader.parts {
+        match part {
+            .Empty => (),
+            .Text(text) => if !text.is_empty() {
+                draft.items.push(text_block(text).encode())
+            },
+            .Thinking { text, signature, redacted } => {
+                if !redacted.is_empty() {
+                    let inside = std.json.object()
+                    inside.push("redactedContent", .Str(redacted.clone()))
+                    let block = std.json.object()
+                    block.push("reasoningContent", inside.finish())
+                    draft.items.push(block.finish().encode())
+                } else if !text.is_empty() || !signature.is_empty() {
+                    let reasoning = std.json.object()
+                    reasoning.push("text", .Str(text.clone()))
+                    reasoning.push("signature", .Str(signature.clone()))
+                    let inside = std.json.object()
+                    inside.push("reasoningText", reasoning.finish())
+                    let block = std.json.object()
+                    block.push("reasoningContent", inside.finish())
+                    draft.items.push(block.finish().encode())
+                }
+            },
+            .Call(at) => {
+                let call = draft.calls[at].clone()
+                let input = parse_object(call.arguments)
+                let tool = std.json.object()
+                tool.push("toolUseId", .Str(call.id.clone()))
+                tool.push("name", .Str(call.name.clone()))
+                tool.push("input", input)
+                let block = std.json.object()
+                block.push("toolUse", tool.finish())
+                draft.items.push(block.finish().encode())
+            },
+        }
+    }
+}
+
+/// A failure a stream frame carries.
+fn bedrock_exception(kind: str, message: str) -> ChatError {
+    let detail = if message.trim().is_empty() { "the provider reported an error" } else { message.trim().clone() }
+    match kind {
+        "throttlingException" | "modelNotReadyException" => .Status { status: 429, detail, wait_ms: .None },
+        "serviceUnavailableException" => .Status { status: 503, detail, wait_ms: .None },
+        "internalServerException" => .Status { status: 500, detail, wait_ms: .None },
+        "modelStreamErrorException" => .Status { status: 424, detail, wait_ms: .None },
+        "validationException" => .Status { status: 400, detail, wait_ms: .None },
+        "accessDeniedException" => .Status { status: 403, detail, wait_ms: .None },
+        _ => .BadStream(detail),
+    }
+}
+
+fn exception_frame(frame: EventFrame) -> ChatError {
+    let kind = EventFrame.header(frame, ":exception-type") ?? ""
+    let raw = std.text.from_utf8_lossy(frame.payload)
+    let doc = std.json.Cursor.new(raw)
+    let said: Option<str> = try { doc.opt_str("message")? } catch { std.json.Bad { .. } => .None }
+    let message = if said is .Some(why) && !why.is_empty() { why.clone() } else { raw.trim().clone() }
+    bedrock_exception(kind, message)
+}
+
+@derive(std.Json)
+struct BedrockLifecycle {
+    status: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct BedrockSummary {
+    @std.Json(rename: "modelId")
+    model_id: str = "",
+    @std.Json(rename: "modelName")
+    model_name: str = "",
+    @std.Json(rename: "responseStreamingSupported")
+    streaming: Option<bool> = .None,
+    @std.Json(rename: "inputModalities")
+    inputs: Vec<str> = [],
+    @std.Json(rename: "outputModalities")
+    outputs: Vec<str> = [],
+    @std.Json(rename: "modelLifecycle")
+    lifecycle: Option<BedrockLifecycle> = .None,
+}
+
+@derive(std.Json)
+struct BedrockSummaryList {
+    @std.Json(rename: "modelSummaries")
+    summaries: Vec<BedrockSummary> = [],
+}
+
+@derive(std.Json)
+struct BedrockProfile {
+    @std.Json(rename: "inferenceProfileId")
+    id: str = "",
+    @std.Json(rename: "inferenceProfileName")
+    name: str = "",
+    @std.Json(rename: "status")
+    status: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct BedrockProfileList {
+    @std.Json(rename: "inferenceProfileSummaries")
+    summaries: Vec<BedrockProfile> = [],
+    @std.Json(rename: "nextToken")
+    next_token: Option<str> = .None,
+}
+
+fn bedrock_get(url: str, access: Access, date: str) -> (u16, str) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let request = with_header(http.ClientRequest.get(url), "User-Agent", "gambit")?
+    let request = with_header(request, "Accept", "application/json")?
+    let request = if !access.key.is_empty() {
+        with_header(request, "Authorization", "Bearer ${access.key}")?
+    } else {
+        if access.access_key.is_empty() || access.secret_key.is_empty() {
+            fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
+        }
+        let signed = request
+        for (name, value) in sigv4_headers("GET", url, "", access, BEDROCK_SERVICE, date) {
+            signed = with_header(signed, name, value)?
+        }
+        signed
+    }
+    request.timeout = http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 30_000 }
+    let stream = http.HttpStream.open(request, transport(.Bedrock, url)) catch { error => fail ChatError.Http { detail: error.describe() } }
+    let status = stream.status()
+    let body = try stream.read_all_text()
+    http.HttpStream.close(move stream)
+    match body {
+        .Err(error) => fail ChatError.Http { detail: error.describe() },
+        .Ok(text) => (status, text.clone()),
+    }
+}
+
+/// Models the account may use: foundation models that stream text, and inference profiles.
+fn bedrock_list_models(access: Access) -> Vec<ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    if access.aws_region.is_empty() {
+        fail ChatError.Refused { detail: "Bedrock needs a region. Set AWS_REGION, AWS_DEFAULT_REGION or region in the AWS profile." }
+    }
+    if access.key.is_empty() && (access.access_key.is_empty() || access.secret_key.is_empty()) {
+        fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
+    }
+    let base = if access.control_url.is_empty() {
+        "https://bedrock.${access.aws_region}.amazonaws.com".clone()
+    } else {
+        trim_slash(access.control_url)
+    }
+    let date = amz_date(std.sys.Clock.wall())
+    let (status, text) = bedrock_get("${base}/foundation-models?byOutputModality=TEXT", access, date)?
+    if status < 200 || status >= 300 {
+        fail ChatError.Status { status, detail: read_error(text).0, wait_ms: .None }
+    }
+    let out: Vec<ModelInfo> = []
+    let listed = std.json.decode<BedrockSummaryList>(text) ?? BedrockSummaryList {}
+    for summary in listed.summaries {
+        if summary.model_id.is_empty() || !(summary.streaming ?? false) {
+            continue
+        }
+        if summary.outputs.is_empty() || !summary.outputs.contains("TEXT") {
+            continue
+        }
+        if !summary.inputs.is_empty() && !summary.inputs.contains("TEXT") {
+            continue
+        }
+        if summary.lifecycle is .Some(cycle) && cycle.status is .Some(state) && state == "END_OF_LIFE" {
+            continue
+        }
+        let name = if summary.model_name.is_empty() { summary.model_id.clone() } else { summary.model_name.clone() }
+        out.push(ModelInfo { id: "bedrock:${summary.model_id}", name, context_length: 0 })
+    }
+    // Inference profiles are what most models need to be called. A failure here leaves the
+    // foundation models.
+    let profiles = (try bedrock_get("${base}/inference-profiles?maxResults=1000", access, date)).ok() ?? (0u16, "")
+    if profiles.0 >= 200 && profiles.0 < 300 {
+        let page = std.json.decode<BedrockProfileList>(profiles.1) ?? BedrockProfileList {}
+        for profile in page.summaries {
+            let id = profile.id.clone()
+            let low = id.lower()
+            if id.is_empty() || low.contains("embed") || low.contains("image") || out.any({ known => known.id == "bedrock:${id}" }) {
+                continue
+            }
+            let name = if profile.name.is_empty() { id.clone() } else { profile.name.clone() }
+            out.push(ModelInfo { id: "bedrock:${id}", name, context_length: 0 })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}

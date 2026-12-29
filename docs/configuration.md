@@ -4,7 +4,7 @@
 
 ![The list of providers, with OpenRouter connected](images/connect.png)
 
-Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), **Z.AI Coding Plan**, or **Ollama** (local, no API key required). API-key providers ask for a key, LM Studio and Ollama accept a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, `LMSTUDIO_BASE_URL`, or `OLLAMA_HOST`.
+Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), **Z.AI Coding Plan**, **Ollama** (local, no API key required), or **Amazon Bedrock**. API-key providers ask for a key, LM Studio and Ollama accept a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. Bedrock takes a Bedrock API key, or uses AWS credentials from the environment or a profile in `~/.aws/credentials` and `~/.aws/config` (SSO, assumed roles and instance roles are not supported, and a profile that needs one says so). OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, `LMSTUDIO_BASE_URL`, or `OLLAMA_HOST`.
 
 ## Settings
 
@@ -39,6 +39,9 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
 | `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST` | Address of OpenRouter, LM Studio (`http://localhost:1234/v1`) and Ollama (`localhost:11434`, `http://host:11434` and so on) |
+| `AWS_BEARER_TOKEN_BEDROCK` | Bedrock API key. Without one, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) sign requests |
+| `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` | AWS profile and region for Bedrock (an explicit region variable wins over the profile's) |
+| `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL` | Other locations of the AWS files, and endpoints for Bedrock's runtime and control plane |
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 
