@@ -1,0 +1,108 @@
+/// The title of a conversation. A hidden record holds one the user gave with `/rename`; without it
+/// the first words of the user stand for the conversation, as before.
+namespace gambit.session
+
+const TITLE_HEADER: str = "Conversation title:\n"
+
+/// Longest title kept, in bytes.
+pub const MAX_TITLE: u64 = 80
+
+/// A title with line breaks and control characters gone, gaps closed and its length limited.
+pub fn clean_title(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        let is_space = std.text.is_whitespace(c) || c < 32 || c == 127 || (c >= 128 && c < 160)
+        if is_space {
+            if !out.is_empty() {
+                gap = true
+            }
+            continue
+        }
+        if gap {
+            out.push(" ")
+            gap = false
+        }
+        out.push_char(c)
+    }
+    if out.len() <= MAX_TITLE {
+        return out
+    }
+    "${out[0..out.floor_char_boundary(MAX_TITLE - 1)].trim_end()}…"
+}
+
+fn is_title(record: Record) -> bool {
+    record.role == "system" && (record.hidden ?? false) && record.content.starts_with(TITLE_HEADER)
+}
+
+/// The title the user gave, when there is one.
+pub fn title_in(records: Vec<Record>) -> Option<str> {
+    for i in 0..records.len() {
+        let record = records[records.len() - 1 - i]
+        if is_title(record) {
+            return .Some(record.content[TITLE_HEADER.len()..].trim().clone())
+        }
+    }
+    .None
+}
+
+/// The title shown for a conversation: the one the user gave, or the first words of the user.
+pub fn title_of(records: Vec<Record>) -> str {
+    if title_in(records) is .Some(title) {
+        return title.clone()
+    }
+    for record in records {
+        if record.content.trim().is_empty() || (record.hidden ?? false) {
+            continue
+        }
+        if record.role == "user" {
+            return snippet(record.content, MAX_TITLE)
+        }
+    }
+    ""
+}
+
+pub fn describe_title(title: str) -> str {
+    if title.is_empty() { "This conversation has no title yet. Use /rename <title>." } else { "Title: ${title}" }
+}
+
+/// A title for a fork of a conversation with this title.
+pub fn forked_title(title: str) -> str {
+    let base = title.trim().clone()
+    let number: u64 = 1
+    if base.ends_with(" (fork)") {
+        base = base[0..base.len() - 7].clone()
+        number = 2
+    } else if base.ends_with(")") {
+        let at = base.rfind(" (fork ") catch { std.NotFound { .. } => base.len() }
+        if at + 7 < base.len() {
+            let digits = base[at + 7..base.len() - 1].clone()
+            let previous = std.num.parse_u64(digits) ?? 0
+            if previous > 0 {
+                base = base[0..at].clone()
+                number = previous + 1
+            }
+        }
+    }
+    clean_title("${base}${if number == 1 { " (fork)" } else { " (fork ${number})" }}")
+}
+
+/// Gives the conversation a title of the user's own. An empty one after cleaning changes nothing.
+pub fn Session.set_title(mut session: Session, text: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { SessionError } {
+    let wanted = clean_title(text)
+    if wanted.is_empty() {
+        fail SessionError { message: "A title needs some letters." }
+    }
+    if wanted == session.title {
+        return
+    }
+    let record = new_record("system", "${TITLE_HEADER}${wanted}", .None) catch {
+        errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+    }
+    append(session, Record { hidden: .Some(true), ..record })?
+    session.title = wanted
+}

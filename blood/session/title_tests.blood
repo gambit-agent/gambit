@@ -1,0 +1,51 @@
+namespace gambit.session
+
+test "a renamed conversation keeps its title, and the model never reads it" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        session.add_user("fix the parser")?
+        session.add_event(.Said { text: "done" })?
+        assert clean_title("  New\n\ttitle\x07 ") == "New title"
+        let long = clean_title("x".repeat(200))
+        assert long.len() <= MAX_TITLE + 3 && long.ends_with("…")
+        let before = session.records()?.len()
+        session.set_title("  Fix\n parser\x01 ")?
+        assert session.title == "Fix parser" && session.records()?.len() == before + 1
+        let (again, records) = open("/data", "/repo", session.id)?
+        assert again.title == "Fix parser" && title_of(records) == "Fix parser"
+        assert title_in(records) == .Some("Fix parser")
+        let messages = to_messages(records)
+        assert messages.len() == 2 && !messages.any({ message => (message.content ?? "").contains("Conversation title") })
+        assert list("/data", "/repo", false)[0].title == "Fix parser"
+        assert tree("/data", "/repo").contains("Fix parser (2 msgs)")
+        // The last title counts, and the same words save nothing.
+        again.set_title("Fixed it")?
+        let count = again.records()?.len()
+        again.set_title("Fixed it")?
+        assert again.records()?.len() == count && title_in(again.records()?) == .Some("Fixed it")
+        assert (try again.set_title("\n\x07")).is_err()
+    }
+}
+
+test "a fork gets a title of its own, and the original keeps its name" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        session.add_user("fix the parser")?
+        session.add_event(.Said { text: "done" })?
+        session.set_title("Parser")?
+        let (copy, _) = session.fork()?
+        assert copy.title == "Parser (fork)" && open("/data", "/repo", copy.id)?.0.title == "Parser (fork)"
+        let (other, _) = copy.fork()?
+        assert other.title == "Parser (fork 2)"
+        let shown = tree("/data", "/repo")
+        assert shown.contains("Parser (2 msgs)") && shown.contains("Parser (fork) (2 msgs)") && shown.contains("Parser (fork 2) (2 msgs)")
+        // Without a title of its own, the first words still stand for both.
+        let plain = start("/data", "/repo")?
+        plain.add_user("plain talk")?
+        plain.add_event(.Said { text: "ok" })?
+        let (forked, _) = plain.fork()?
+        assert forked.title.is_empty() && title_of(forked.records()?) == "plain talk"
+    }
+}
