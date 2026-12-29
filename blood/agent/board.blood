@@ -187,6 +187,7 @@ pub struct BoardState {
     /// Answers to calls that nobody has taken yet.
     answers: Vec<(u64, Response)> = [],
     teams: Vec<TeamAtWork> = [],
+    next_team: u64 = 1,
     /// Notes about loops for the model, with their conversation.
     told: Vec<(str, str)> = [],
     /// Mode of the conversation.
@@ -199,6 +200,9 @@ pub struct BoardState {
     wires: Vec<Wire> = [],
     /// Requests nobody waits for any more, but which have not ended.
     abandoned: Vec<u64> = [],
+    is_saving_teams: bool = false,
+    /// How the teams were when Gambit ended while someone still wrote an older copy.
+    kept_teams: Vec<(str, gambit.teams.Team)> = [],
     /// Jobs of the dispatcher that are about to end.
     ended: Vec<u64> = [],
     /// How many agents can work at the same time in teams, and how many commands of agents; see `dispatch`.
@@ -362,8 +366,8 @@ pub fn Board.stop(board: Board, id: str) {
             for i in 0..state.entries.len() {
                 if state.entries[i].task.id == ids[at] {
                     state.entries[i].stop = true
-                    // Nobody else would end it.
-                    if state.entries[i].task.status is .Waiting && !state.entries[i].has_room && state.entries[i].work is .Agent(_) {
+                    // Nobody else would end one that waits for a place. Any other has been called already.
+                    if state.entries[i].task.status is .Waiting && !state.entries[i].has_room && state.entries[i].work is .Agent(work) && !work.batch.is_empty() {
                         waiting.push(state.entries[i].number)
                     }
                 } else if state.entries[i].task.started_by == ids[at] {
@@ -463,21 +467,22 @@ fn Board.leave(board: Board, id: str) -> bool {
     }
 }
 
-/// How many of these are over, without copying them.
-fn Board.count_over(board: Board, ids: std.Set<str>) -> u64 {
+/// Which of these are over, and how many are not. What is not on the board any more is over as well,
+/// but not named.
+fn Board.look_for_ends(board: Board, ids: std.Set<str>) -> (Vec<str>, u64) {
     board.state.with { mut state =>
-        let known: u64 = 0
-        let over: u64 = 0
+        let over: Vec<str> = []
+        let open: u64 = 0
         for entry in state.entries {
             if ids.contains(entry.task.id) {
-                known += 1
                 if entry.task.status.is_over() {
-                    over += 1
+                    over.push(entry.task.id.clone())
+                } else {
+                    open += 1
                 }
             }
         }
-        // What is not on the board any more is over as well.
-        over + ids.len() - known
+        (over, open)
     }
 }
 
@@ -544,6 +549,21 @@ fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
     let _ = board.queue.try_send(found)
     board.changed.ring()
     true
+}
+
+/// Whether an agent has started a task, itself or through its agents.
+fn Board.is_below(board: Board, id: str, agent: str) -> bool {
+    board.state.with { mut state =>
+        let at = find_entry(state, id) ?? return false
+        // Each was started by one that was there before, so this ends.
+        loop {
+            let starter = state.entries[at].task.started_by.clone()
+            if starter == agent {
+                return true
+            }
+            at = find_entry(state, starter) ?? return false
+        }
+    }
 }
 
 /// Writes to an agent as the user. One that is finished goes on.
@@ -663,12 +683,16 @@ fn end_entry(mut state: BoardState, i: u64, status: TaskStatus, output: str, err
 fn Board.take_place(board: Board, number: u64) -> Turnout {
     board.state.with { mut state =>
         let .Some(i) = find_number(state, number) else { return .Begin(number) }
-        let (batch, width): (str, u64) = if state.entries[i].work is .Agent(work) { (work.batch.clone(), work.width) } else { ("", 0) }
+        let .Agent(work) = state.entries[i].work else { return .Begin(number) }
+        let (batch, width) = (work.batch.clone(), work.width)
+        // One is called when it is added, stopped or written down and when a place is free, so by now it
+        // may be at work or done. The place is for the next then: nobody runs twice.
+        let is_late = state.entries[i].has_room || state.entries[i].task.status.is_over()
+        let at = if is_late { find_number(state, next_in_line(state, batch) ?? return .Wait) ?? return .Wait } else { i }
         if batch.is_empty() {
+            state.entries[at].has_room = true
             return .Begin(number)
         }
-        // Two that finish at the same moment call for the same one.
-        let at = if state.entries[i].has_room { find_number(state, next_in_line(state, batch) ?? return .Wait) ?? return .Wait } else { i }
         if state.entries[at].paper == Paper.Writing {
             return .Wait
         }
@@ -698,7 +722,7 @@ fn Board.take_place(board: Board, number: u64) -> Turnout {
 fn Board.is_cost_old(board: Board, number: u64, now: u64) -> bool {
     board.state.with { mut state =>
         let .Some(i) = find_number(state, number) else { return false }
-        let is_old = now - state.entries[i].cost_saved > COST_NS
+        let is_old = now > state.entries[i].cost_saved + COST_NS
         if is_old {
             state.entries[i].cost_saved = now
         }

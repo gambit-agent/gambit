@@ -233,9 +233,13 @@ fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: 
     }
     loop {
         let seen = board.changed.count()
-        let over = board.count_over(wanted)
-        if over == wanted.len() || (any && over > 0) {
+        let (over, open) = board.look_for_ends(wanted)
+        if open == 0 || (any && open < wanted.len()) {
             break
+        }
+        // Someone may write to one that has ended, and it would run again. That is not waited for.
+        for id in over {
+            let _ = wanted.remove(id)
         }
         if Frontend.stopped() {
             result = .Stopped
@@ -361,6 +365,7 @@ fn spawn_agent(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
     std.sys.Random,
 } fails { gambit.tools.ToolError } {
     let background = args.background ?? false
+    let _ = board.places_for(cfg, 1)?
     let id = start_agent(cfg, board, limits, AgentArgs { role: args.role.clone(), prompt: args.prompt.clone(), description: args.description.clone(), isolation: args.isolation }, background, "", 0)?
     if background {
         return "Started the agent as task ${id}. Its result will be reported to you when it finishes."
@@ -555,10 +560,18 @@ fn fill_in(template: str, item: str, given: str) -> Option<str> {
 fn joint_answer(board: Board, ids: Vec<str>, items: Vec<str>, template: str) -> Option<(str, str)> {
     let texts: Vec<str> = []
     let missing: Vec<str> = []
+    // Where the changes of agents with a checkout of their own are.
+    let trees: Vec<str> = []
     let size: u64 = 0
     for i in 0..ids.len() {
         let task = board.task(ids[i]) ?? return .None
-        let filled: Option<str> = if task.status is .Completed && task.error.is_empty() { fill_in(template, items[i], board.output(ids[i])) } else { .None }
+        let filled: Option<str> = if task.status is .Completed && task.error.is_empty() { 
+            let (answer, about_tree) = split_answer(board.output(ids[i]))
+            if !about_tree.is_empty() {
+                trees.push("${items[i]}: ${about_tree}")
+            }
+            fill_in(template, items[i], answer)
+        } else { .None }
         let text = if filled is .Some(done) { done.clone() } else { "${items[i]}: no result" }
         if filled.is_none() {
             missing.push("- ${items[i]} (task ${ids[i]}, ${task.status.word()}): ${if task.error.is_empty() { "it gave no answer in the form" } else { task.error.clone() }}")
@@ -570,6 +583,9 @@ fn joint_answer(board: Board, ids: Vec<str>, items: Vec<str>, template: str) -> 
         return .None
     }
     let note = if missing.is_empty() { "" } else { "\n\nThere is no result for:\n${std.text.join(missing, "\n")}" }
+    if !trees.is_empty() {
+        note = "${note}\n\n${std.text.join(trees, "\n\n")}"
+    }
     .Some((std.text.join(texts, if texts.any({ text => text.contains("\n") }) { "\n\n" } else { "\n" }), "${ANSWERED}${note}"))
 }
 
@@ -579,7 +595,7 @@ fn start_batch(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
     std.sys.Random,
 } fails { gambit.tools.ToolError } {
     let usual = if agents.any({ agent => agent.role != .Some("explorer") }) { DEFAULT_WIDTH } else { READING_WIDTH }
-    let width = std.num.min(std.num.max(concurrency ?? usual, 1), MAX_WIDTH)
+    let width = board.places_for(cfg, std.num.min(std.num.max(concurrency ?? usual, 1), MAX_WIDTH))?
     let batch = new_id()?
     let roles = gambit.roles.custom(cfg.roles)
     let ids: Vec<str> = []
@@ -719,15 +735,28 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
         fail gambit.tools.ToolError { message: "Name at least one task." }
     }
     let ids: Vec<str> = []
+    // What has ended is not waited for, also when it starts again meanwhile.
+    let open: Vec<str> = []
     for id in args.taskIds {
         let task = known_task(cfg, board, id)?
         if task.kind is .Loop {
             fail gambit.tools.ToolError { message: "${id} is a loop, which wakes you by itself. There is nothing to wait for." }
         }
+        // Others may be waiting for this agent, or stay until it is done.
+        if !cfg.me.is_empty() && task.kind.has_agents() && !task.status.is_over() && !board.is_below(task.id, cfg.me) {
+            fail gambit.tools.ToolError { message: "You did not start ${id}, so waiting for it could take for ever.${if cfg.team.is_empty() { "" } else { " Write to your teammates with messageTeam, and end your turn: an answer or a new task comes to you by itself." }}" }
+        }
         ids.push(task.id.clone())
+        if !task.status.is_over() {
+            open.push(task.id.clone())
+        }
     }
-    let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(ms * 1_000_000) } else { .None }
-    let note = match wait_for(cfg, board, ids, args.mode == .Some(WaitMode.any), limit) {
+    let is_any = args.mode == .Some(WaitMode.any)
+    if is_any && open.len() < ids.len() {
+        open = []
+    }
+    let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(gambit.tools.nanos(ms)) } else { .None }
+    let note = match wait_for(cfg, board, open, is_any, limit) {
         .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
         .Interrupted => "${interrupt_note(cfg)} What is still running is reported to you when it finishes.\n\n",
         .TimedOut => "The time is up; not everything has finished.\n\n",

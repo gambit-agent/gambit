@@ -167,10 +167,10 @@ test "what always fails does not go on for ever" {
 
 test "named members that wait do not keep others from starting" {
     let kinds: Vec<Kind> = [Kind { name: "probe", role: "explorer", part: "looks" }]
-    // They fill the room, but none of them works.
-    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "probe")], kinds, 2)?
-    assert team.recruits().is_empty()
+    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "probe"), task("y", [], "probe")], kinds, 3)?
+    assert team.recruits() == [(0, 1)]
     assert team.next_for("a", "") == Next.Wait && team.next_for("b", "") == Next.Wait
+    // Their places stay theirs, so that there are never more agents than there is room for.
     assert team.recruits() == [(0, 1)] && team.settle().is_none() && !team.is_over
     // One holds a task and waits for an answer, the other has given this one back.
     let mixed = Team.new("t", "g", [member("a"), member("b")], [task("own", [], "a"), task("free")], kinds, 9)?
@@ -223,4 +223,124 @@ test "a team that is resumed tries again what was given up" {
     assert team.recruits() == [(0, 2)]
     team.revive(2)
     assert team.recruits() == [(0, 1), (0, 2)]
+}
+
+test "a team that rests ends when its work is done all the same" {
+    let tasks: Vec<NewTask> = []
+    for i in 0..12u64 {
+        tasks.push(task("t${i}", [], "probe"))
+    }
+    let team = probes(tasks, 12)?
+    let names = hire(mut team)
+    for i in 0..MAX_FAILURES {
+        assert !team.end_member(names[i], .Failed, "", "provider answered 503: down")
+    }
+    assert team.resting
+    // Of the two that are left one still gets through. So the provider is there again.
+    team.complete(11, "probe-11", "")?
+    assert !team.end_member("probe-11", .Finished, "", "") && !team.resting && team.recruits().len() == MAX_FAILURES
+
+    // The lead does what is left while everyone rests.
+    let alone = probes([task("a", [], "probe")], 1)?
+    while !alone.resting {
+        let _ = alone.end_member(hire(mut alone)[0], .Failed, "", "request failed: no route")
+    }
+    assert !alone.end_if_spent() && alone.resting && !alone.is_over
+    alone.complete(1, LEAD, "done by hand")?
+    assert alone.end_if_spent() && alone.is_over && !alone.end_if_spent()
+    assert !can_pass("request failed: http://x is not encrypted") && !can_pass("spending limit of $5 reached") && can_pass("ChatGPT usage limit reached.")
+}
+
+test "a task that always meets trouble is left when others get through" {
+    let team = probes([task("bad", [], "probe"), task("good", [], "probe")], 1)?
+    let tries: u64 = 0
+    while team.recruits().any({ next => next.1 == 1 }) {
+        let name = hire(mut team)[0].clone()
+        assert !team.end_member(name, .Failed, "", "provider answered 429: no quota")
+        // Something else works in between, so there is no outage.
+        team.failed_in_row = 0
+        team.completions += 1
+        tries += 1
+    }
+    assert tries == MAX_STUMBLES + MAX_REFUSALS && team.recruits() == [(0, 2)]
+
+    // And an outage that never ends does end the team.
+    let gone = probes([task("a", [], "probe")], 1)?
+    gone.rests = MAX_RESTS - 1
+    let count: u64 = 0
+    while !gone.is_over {
+        if gone.resting {
+            let _ = gone.begin_rest()
+            gone.end_rest()
+            if gone.end_if_spent() {
+                break
+            }
+        }
+        let _ = gone.end_member(hire(mut gone)[0], .Failed, "", "request failed: no route")
+        count += 1
+    }
+    assert count == MAX_FAILURES && gone.is_over && gone.report().contains("no route")
+}
+
+test "the only task that is ready outlives a long outage" {
+    let team = probes([task("last", [], "probe"), task("after", [1], "probe")], 5)?
+    for _ in 0..60u64 {
+        let name = hire(mut team)[0].clone()
+        assert !team.end_member(name, .Failed, "", "ChatGPT usage limit reached. It resets in 5 h.")
+        if team.resting {
+            let _ = team.begin_rest()
+            team.end_rest()
+        }
+    }
+    assert team.recruits() == [(0, 1)] && !team.is_over && team.tasks[0].refused_by.is_empty()
+}
+
+test "nothing waits for a member that has left" {
+    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "a"), task("y", [1], "a")])?
+    assert team.claim_next("a") == .Some(1u64)
+    // It has reached its limit of steps, which is no failure.
+    assert !team.end_member("a", .Finished, "", "") && team.claim_next("b") == .Some(1u64) && team.tasks[0].notes[0].contains("before this was done")
+    team.complete(1, "b", "")?
+    let _ = team.add([task("z", [], "a")])?
+    assert team.claim_next("b") == .Some(2u64) && team.tasks[2].assignee.is_empty()
+    // After its end a team gives nobody anything new, but takes what is still finished.
+    assert !team.give_up("the role is gone") && team.claim_next("b").is_none()
+    team.complete(2, "b", "late")?
+    assert team.count_completed() == 2 && team.end_member("b", .Finished, "", "") && team.report().contains("the role is gone")
+}
+
+test "what was meant for one of a kind is done by another" {
+    let kinds: Vec<Kind> = [Kind { name: "writer", role: "worker", part: "w" }, Kind { name: "probe", role: "explorer", part: "p" }]
+    let team = Team.new("t", "g", [], [NewTask { title: "a", assignee: "probe" }], kinds, 4)?
+    assert team.recruit(1, 1, "x") == .Some("probe-1")
+    let _ = team.add([NewTask { title: "b", assignee: "probe-1" }, NewTask { title: "c", assignee: "probe-1" }])?
+    // Gambit is closed here, and in the other case the agent fails.
+    let cut_off = team.clone()
+    cut_off.revive(4)
+    assert cut_off.tasks.map({ task => task.assignee.clone() }) == ["probe", "probe", "probe"]
+    assert cut_off.recruits() == [(1, 1), (1, 2), (1, 3)]
+    team.claim(2, "probe-1")?
+    team.release(2, "probe-1", "too hard")?
+    assert team.tasks[1].assignee == "probe"
+    let _ = team.end_member("probe-1", .Failed, "", "broken")
+    assert team.recruits() == [(1, 1), (1, 2), (1, 3)]
+    // A file of an earlier version can name one that nobody knows any more.
+    team.tasks[2].assignee = "probe-1"
+    team.revive(4)
+    assert team.tasks[2].assignee.is_empty()
+}
+
+test "tasks for one of a kind outlive the end of the whole team, and kinds keep their names" {
+    let kinds: Vec<Kind> = [Kind { name: "writer", role: "worker", part: "w" }, Kind { name: "probe", role: "explorer", part: "p" }, Kind { name: "probe-1", role: "explorer", part: "q" }]
+    let team = Team.new("t", "g", [], [NewTask { title: "a", assignee: "probe" }, NewTask { title: "b", assignee: "probe-1", depends_on: [1] }], kinds, 4)?
+    // The other kind has that name already.
+    assert team.recruit(1, 1, "x") == .Some("probe-2")
+    let _ = team.add([NewTask { title: "c", assignee: "probe-2" }])?
+    team.claim(3, "probe-2")?
+    let _ = team.add([NewTask { title: "d", assignee: "probe-2" }])?
+    team.is_over = true
+    team.is_stopped = true
+    assert team.end_member("probe-2", .Stopped, "", "")
+    team.revive(4)
+    assert team.tasks.map({ task => task.assignee.clone() }) == ["probe", "probe-1", "probe", "probe"]
 }

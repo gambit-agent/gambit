@@ -17,6 +17,38 @@ fn apply_prompt_options(options: Options, mut briefing: gambit.prompt.Briefing) 
     }
 }
 
+/// How often the lead of a swarm tries again when its provider is gone, and the longest pause between.
+const LEAD_TRIES: u64 = 100
+const LONGEST_PAUSE_MIN: u64 = 30
+
+/// Minutes to wait before try `tries`, counted from 0. Twice as long each time.
+fn pause_before(tries: u64) -> u64 {
+    let minutes: u64 = 1
+    for _ in 0..tries {
+        minutes = std.num.min(minutes * 2, LONGEST_PAUSE_MIN)
+    }
+    minutes
+}
+
+/// Goes on with what has arrived, and adds up what both turns came to.
+fn go_on(ready: gambit.launch.Ready, board: gambit.agent.Board, outcome: gambit.agent.RunOutcome) -> gambit.agent.RunOutcome needs {
+    gambit.agent.Frontend,
+    gambit.agent.Model,
+    gambit.agent.Outside,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let next = gambit.agent.run_turn(ready.agent, board, outcome.messages.clone(), "", .None)
+    gambit.agent.RunOutcome {
+        text: std.text.join([outcome.text.clone(), next.text.clone()], "\n\n").trim().clone(),
+        usage: gambit.providers.usage_add(outcome.usage, next.usage),
+        steps: outcome.steps + next.steps,
+        ..next
+    }
+}
+
 /// Runs turns until neither the model nor its agents have anything left to do.
 fn run_turns(
     ready: gambit.launch.Ready,
@@ -46,15 +78,29 @@ fn run_turns(
         }
         let outcome = gambit.agent.run_turn(ready.agent, board, history, prompt.clone(), review)
         let told = false
-        while outcome.error.is_none() {
-            if board.has_mail("") {
-                let next = gambit.agent.run_turn(ready.agent, board, outcome.messages.clone(), "", .None)
-                outcome = gambit.agent.RunOutcome {
-                    text: std.text.join([outcome.text.clone(), next.text.clone()], "\n\n").trim().clone(),
-                    usage: gambit.providers.usage_add(outcome.usage, next.usage),
-                    steps: outcome.steps + next.steps,
-                    ..next
+        let tries: u64 = 0
+        loop {
+            if outcome.error is .Some(why) {
+                // A swarm must not end, or its report be lost, because its lead had bad luck. It can
+                // also have been started and done within a single turn.
+                let had_team = board.had_team(session.id)
+                if outcome.cut_off && had_team && (board.owes_report(session.id) || board.has_mail("")) {
+                    // It has done enough for one turn. A report wakes it.
+                    outcome.error = .None
+                } else if had_team && !outcome.interrupted && gambit.teams.can_pass(why) && tries < LEAD_TRIES {
+                    let minutes = pause_before(tries)
+                    tries += 1
+                    std.sys.Stdio.eprintln("\n[${why}\nTrying again in ${minutes} ${if minutes == 1 { "minute" } else { "minutes" }}]")
+                    std.sys.Clock.sleep(std.time.Duration { ns: (minutes * 60_000_000_000).to_i64() })
+                    outcome = go_on(ready, board, outcome)
+                    continue
+                } else {
+                    break
                 }
+            }
+            tries = 0
+            if board.has_mail("") {
+                outcome = go_on(ready, board, outcome)
                 told = false
                 continue
             }

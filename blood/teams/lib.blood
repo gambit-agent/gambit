@@ -22,10 +22,14 @@ const TASKS_EACH: u64 = 5
 const MAX_REFUSALS: u64 = 4
 /// After so many agents in a row have failed, something is wrong with the provider, the key or the
 /// budget. If it can pass, the team rests and then tries with one agent. Otherwise it ends.
-const MAX_FAILURES: u64 = 10
+pub const MAX_FAILURES: u64 = 10
 /// The first rest, which doubles up to the longest.
 const FIRST_REST_NS: u64 = 60_000_000_000
 const LONGEST_REST_NS: u64 = 1_800_000_000_000
+/// After so many rests in a row, about two days, the team ends.
+const MAX_RESTS: u64 = 100
+/// How often a task may meet trouble with the provider while others get through. Then it is the task.
+const MAX_STUMBLES: u64 = 10
 const MIN_RESULT: u64 = 200
 /// Lists with more tasks leave out the completed ones.
 const LONG_LIST: u64 = 60
@@ -63,6 +67,10 @@ pub struct TeamTask {
     /// Why members gave it back, and who did: they do not get it again.
     pub notes: Vec<str> = [],
     refused_by: Vec<str> = [],
+    /// How often it met trouble with the provider although others got through since the last time, and
+    /// how many tasks were done by then, plus one.
+    stumbles: u64 = 0,
+    stumbled_at: u64 = 0,
 }
 
 /// A task that is not on the list yet.
@@ -128,11 +136,15 @@ pub struct Team {
     pub kinds: Vec<Kind> = [],
     /// So many tasks at the start of the list are completed. Nobody has to look at them again.
     done_before: u64 = 0,
+    /// How many tasks have been completed.
+    completions: u64 = 0,
     /// How many can work at the same time.
     pub room: u64 = 0,
     /// Agents that failed since the last one that did not, and why the last one did.
     failed_in_row: u64 = 0,
     last_failure: str = "",
+    /// Why it was given up.
+    trouble: str = "",
     /// Nobody starts for now.
     resting: bool = false,
     rests: u64 = 0,
@@ -232,7 +244,9 @@ pub fn Team.add(mut team: Team, tasks: Vec<NewTask>) -> Vec<TeamTask> fails { Te
                 fail TeamError { message: "\"${task.title}\" is task ${id} and cannot depend on task ${other}. List a task after those it needs." }
             }
         }
-        added.push(TeamTask { id, title: task.title.trim().clone(), description: task.description.trim().clone(), assignee: task.assignee.clone(), depends_on: task.depends_on.clone() })
+        // One that has left cannot do it any more.
+        let assignee = if team.members.any({ member => member.name == task.assignee && member.state.is_gone() }) { "" } else { task.assignee.clone() }
+        added.push(TeamTask { id, title: task.title.trim().clone(), description: task.description.trim().clone(), assignee, depends_on: task.depends_on.clone() })
     }
     for task in added {
         team.tasks.push(task.clone())
@@ -256,8 +270,12 @@ fn Team.can_do(team: Team, id: u64, member: str, kind: str) -> bool {
 }
 
 /// Whether what made an agent fail may be over in a while, such as an outage or a usage limit.
-fn can_pass(failure: str) -> bool {
+pub fn can_pass(failure: str) -> bool {
     let text = failure.lower()
+    // It says so itself: this is how Gambit refuses an address.
+    if text.contains("is not encrypted") {
+        return false
+    }
     for sign in ["request failed", "bad stream", "answered 408", "answered 409", "answered 429", "answered 5", "usage limit"] {
         if text.contains(sign) {
             return true
@@ -285,21 +303,25 @@ pub fn Team.end_rest(mut team: Team) { team.resting = false }
 pub fn Team.recruits(team: Team) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let is_troubled = team.failed_in_row >= MAX_FAILURES
-    if team.is_over || team.kinds.is_empty() || team.resting || (is_troubled && !can_pass(team.last_failure)) {
+    if team.is_over || team.kinds.is_empty() || team.resting || (is_troubled && (!can_pass(team.last_failure) || team.rests >= MAX_RESTS)) {
         return out
     }
-    let active: u64 = 0
+    let (there, working): (u64, u64) = (0, 0)
     // Named members that wait for work. One that holds a task waits for an answer.
     let idle: Vec<str> = []
     for member in team.members {
-        if member.state is .Working || (member.state is .Waiting && !member.kind.is_empty()) {
-            active += 1
-        } else if member.state is .Waiting && team.held(member.name).is_empty() {
+        if !member.state.is_gone() {
+            there += 1
+        }
+        if member.state is .Working {
+            working += 1
+        } else if member.state is .Waiting && member.kind.is_empty() && team.held(member.name).is_empty() {
             idle.push(member.name.clone())
         }
     }
-    // After a rest one agent finds out whether it goes on.
-    let room = if is_troubled { 1 } else { team.room }
+    // One that waits keeps its place, for it can be woken at any time. After a rest a single agent
+    // finds out whether it goes on.
+    let (active, room): (u64, u64) = if is_troubled { (working, 1) } else { (there, team.room) }
     for i in team.done_before..team.tasks.len() {
         let task = team.tasks[i]
         if active + out.len() >= room {
@@ -323,13 +345,19 @@ pub fn Team.recruits(team: Team) -> Vec<(u64, u64)> {
     out
 }
 
+fn Team.has_name(team: Team, name: str) -> bool { team.members.any({ member => member.name == name }) || team.kinds.any({ kind => kind.name == name }) }
+
 /// Takes in one more of a kind, which starts with that task. Answers with its name, or `.None` when
 /// somebody has the task.
 pub fn Team.recruit(mut team: Team, at: u64, task: u64, agent: str) -> Option<str> {
-    if team.is_over || !(team.tasks[task - 1].state is .Pending) {
+    if team.is_over || at >= team.kinds.len() || task > team.tasks.len() || !(team.tasks[task - 1].state is .Pending) {
         return .None
     }
     team.kinds[at].started += 1
+    // A named member or another kind can be called the same.
+    while team.has_name("${team.kinds[at].name}-${team.kinds[at].started}") {
+        team.kinds[at].started += 1
+    }
     let kind = team.kinds[at].clone()
     let name = "${kind.name}-${kind.started}"
     team.members.push(Member { name: name.clone(), role: kind.role.clone(), part: kind.part.clone(), agent: agent.clone(), kind: kind.name.clone() })
@@ -370,6 +398,10 @@ fn Team.give(mut team: Team, id: u64, member: str) {
 }
 
 pub fn Team.claim_next(mut team: Team, member: str) -> Option<u64> {
+    // Whoever is still at work in a team that has ended finishes what it has.
+    if team.is_over {
+        return .None
+    }
     let .Some(id) = team.find_next(member) else { return .None }
     team.give(id, member)
     .Some(id)
@@ -436,6 +468,7 @@ pub fn Team.complete(mut team: Team, id: u64, by: str, result: str) fails { Team
     if (try team.member_at(by)) is .Ok(at) {
         team.members[at].completed += 1
     }
+    team.completions += 1
     while team.done_before < team.tasks.len() && team.tasks[team.done_before].state is .Completed {
         team.done_before += 1
     }
@@ -462,7 +495,7 @@ pub fn Team.release(mut team: Team, id: u64, by: str, reason: str) fails { TeamE
     team.tasks[id - 1].owner = ""
     // Kept for the one who gave it back, nobody could ever do it.
     if !team.kinds.any({ kind => kind.name == task.assignee }) {
-        team.tasks[id - 1].assignee = ""
+        team.tasks[id - 1].assignee = team.kind_of(task.assignee)
     }
 }
 
@@ -545,7 +578,7 @@ pub fn Team.settle(mut team: Team) -> Option<(str, str)> {
             return .Some((member.name.clone(), "Everyone else is waiting as well, so no answer will come. Finish ${team.named(open)} with what you know, or give it back."))
         }
     }
-    if team.resting || !team.recruits().is_empty() {
+    if team.has_future() {
         return .None
     }
     team.is_over = true
@@ -561,31 +594,87 @@ pub fn Team.end_member(mut team: Team, name: str, state: MemberState, said: str,
         team.members[at].last_words = said.trim().clone()
     }
     if !team.is_over {
-        let reason = if state is .Failed { "it failed: ${error}" } else { "it was stopped" }
+        let reason = match state {
+            .Failed => "it failed: ${error}",
+            .Finished => "it ended before this was done",
+            _ => "it was stopped",
+        }
         for id in team.held(name) {
             team.release(id, name, reason) ?? ()
             // The task cannot help that the provider was gone.
-            if state is .Failed && can_pass(error) {
+            if state is .Failed && can_pass(error) && !team.is_to_blame(id) {
                 team.tasks[id - 1].refused_by.truncate(team.tasks[id - 1].refused_by.len() - 1)
                 team.tasks[id - 1].notes.truncate(team.tasks[id - 1].notes.len() - 1)
+            }
+        }
+    }
+    // What only it was to do is for others of its kind or whoever is free now. In a team that is
+    // stopped it stays with a named member, who comes back when the team goes on.
+    let kind = team.members[at].kind.clone()
+    if !team.is_over || !kind.is_empty() {
+        for i in team.done_before..team.tasks.len() {
+            if !(team.tasks[i].state is .Completed) && team.tasks[i].assignee == name {
+                team.tasks[i].assignee = kind.clone()
             }
         }
     }
     if state is .Failed {
         team.failed_in_row += 1
         team.last_failure = error.clone()
-        team.resting = !team.kinds.is_empty() && team.failed_in_row >= MAX_FAILURES && can_pass(error)
+        team.resting = !team.kinds.is_empty() && team.failed_in_row >= MAX_FAILURES && can_pass(error) && team.rests < MAX_RESTS
     } else if state is .Finished {
+        // It works again, so nobody has to wait any longer.
         team.failed_in_row = 0
         team.rests = 0
+        team.resting = false
     }
     // Of thousands only those at work are of interest. What they did is with the tasks.
     if !team.members[at].kind.is_empty() {
         team.members.retain { member => member.name != name }
     }
-    let is_last = !team.members.any({ member => !member.state.is_gone() }) && !team.resting && team.recruits().is_empty()
-    team.is_over = team.is_over || is_last
-    is_last
+    if team.is_over { !team.members.any({ member => !member.state.is_gone() }) } else { team.end_if_spent() }
+}
+
+/// Ends the team because it cannot go on. True when nobody is in it, so that this was the end.
+pub fn Team.give_up(mut team: Team, why: str) -> bool {
+    if team.is_over {
+        return false
+    }
+    team.is_over = true
+    team.trouble = why.clone()
+    !team.members.any({ member => !member.state.is_gone() })
+}
+
+/// Ends the team when nobody is in it any more and nobody will come, also not after a rest. True when
+/// this was the end.
+pub fn Team.end_if_spent(mut team: Team) -> bool {
+    if team.is_over || team.members.any({ member => !member.state.is_gone() }) {
+        return false
+    }
+    if team.has_future() {
+        return false
+    }
+    team.is_over = true
+    true
+}
+
+/// Whether someone will still come, now or after a rest.
+fn Team.has_future(mut team: Team) -> bool {
+    let was_resting = std.mem.replace(mut team.resting, false)
+    let is_needed = !team.recruits().is_empty()
+    team.resting = was_resting
+    is_needed
+}
+
+/// Whether trouble with the provider is about this task: it comes again and again while others get
+/// through. In an outage nobody does, so then no task is to blame.
+fn Team.is_to_blame(mut team: Team, id: u64) -> bool {
+    let now = team.completions + 1
+    let before = std.mem.replace(mut team.tasks[id - 1].stumbled_at, now)
+    if before > 0 && now > before {
+        team.tasks[id - 1].stumbles += 1
+    }
+    team.tasks[id - 1].stumbles >= MAX_STUMBLES && team.failed_in_row < MAX_FAILURES
 }
 
 /// Makes a team that was cut off ready to go on: what was being done is free again, and nobody is there.
@@ -598,6 +687,16 @@ pub fn Team.revive(mut team: Team, room: u64) {
         }
         // Whoever goes on wants another try.
         team.tasks[i].refused_by = []
+        team.tasks[i].stumbles = 0
+        team.tasks[i].stumbled_at = 0
+    }
+    for i in 0..team.tasks.len() {
+        let name = team.tasks[i].assignee.clone()
+        // Those of a kind do not come back, but others of it do.
+        if !name.is_empty() && !team.kinds.any({ kind => kind.name == name }) {
+            let is_named = team.members.any({ member => member.name == name && member.kind.is_empty() })
+            team.tasks[i].assignee = if is_named { name } else { team.kind_of(name) }
+        }
     }
     // Those that were named come back under their names.
     team.members.retain { member => member.kind.is_empty() }
@@ -609,6 +708,7 @@ pub fn Team.revive(mut team: Team, room: u64) {
     team.failed_in_row = 0
     team.resting = false
     team.rests = 0
+    team.trouble = ""
     team.is_over = false
     team.is_stopped = false
 }

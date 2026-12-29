@@ -147,3 +147,74 @@ test "what is missing is said, and a list with little in it goes to the model" {
     })
     assert ran
 }
+
+test "a list is right when the agents had a checkout of their own" {
+    let ran = with_board({ board =>
+        for id in ["a", "b"] {
+            board.add(task(id, "", false), work("x", 2))
+        }
+        board.finish(1, .Completed, "{\"n\":\"1\"}\n\n[The agent worked in an isolated git worktree.]\nWorktree: /t/a", "", 2)
+        board.finish(2, .Completed, "{\"n\":\"2\"}", "", 2)
+        let .Some((list, note)) = joint_answer(board, ["a", "b"], ["a", "b"], "{item}={n}") else { assert false; return }
+        assert list == "a=1\nb=2" && note.contains("a: [The agent worked") && note.contains("/t/a") && !note.contains("no result")
+    })
+    assert ran
+}
+
+priv fn wait_as(board: Board, me: str, id: str, ms: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    use_tool(AgentConfig { me: me.clone(), depth: 1, ..lead() }, board, "waitForTasks", "{\"taskIds\":[\"${id}\"],\"timeoutMs\":${ms}}")
+}
+
+test "an agent waits only for what it has started" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            for (id, starter) in [("a", ""), ("b", "a"), ("c", "b"), ("d", "")] {
+                board.add(task(id, starter, true), work("", 0))
+            }
+            // Itself, the one that started it, and one that may be waiting for it.
+            for id in ["b", "a", "d"] {
+                assert wait_as(board, "b", id, 1).contains("You did not start ${id}")
+            }
+            assert wait_as(board, "b", "c", 1).starts_with("The time is up") && wait_as(board, "a", "c", 1).starts_with("The time is up")
+            // The conversation can be woken at any time.
+            assert wait_as(board, "", "a", 1).starts_with("The time is up")
+            board.finish(4, .Completed, "", "", 1)
+            assert wait_as(board, "b", "d", 1).starts_with("[{")
+            board.finish(3, .Completed, "", "", 1)
+            assert wait_as(board, "b", "c", 18_446_744_073_709_551_615).starts_with("[{")
+        })
+        assert ran
+    }
+}
+
+/// Someone who writes to an agent as soon as others look at the board.
+priv layer Frontend.Meddling(board: view Board): Frontend {
+    fn show(event: Event) { let _ = event }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: false } }
+    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool {
+        if !seen(board, "c").status.is_over() {
+            // The first has ended and runs again, and the second ends after that.
+            let _ = board.reopen("a", "more", true)
+            board.finish(3, .Completed, "", "", 2)
+        }
+        false
+    }
+}
+
+test "what has ended once is not waited for again" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let ran = with_board({ board =>
+            for (id, starter) in [("a", ""), ("b", ""), ("c", "b")] {
+                board.add(task(id, starter, true), work("", 0))
+            }
+            board.finish(1, .Completed, "", "", 1)
+            provide { Frontend.Meddling(board) } {
+                let answer = use_tool(AgentConfig { me: "b", depth: 1, ..lead() }, board, "waitForTasks", "{\"taskIds\":[\"a\",\"c\"],\"timeoutMs\":5000}")
+                assert answer.starts_with("[{") && seen(board, "a").status == TaskStatus.Waiting
+            }
+        })
+        assert ran
+    }
+}
