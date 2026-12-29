@@ -3,10 +3,11 @@ namespace gambit.bring
 
 
 
-priv fn server_detail(command: str, args: Vec<str>, env_names: Vec<str>) -> str {
+priv fn server_detail(command: str, args: Vec<str>, env_names: Vec<str>, folder: str) -> str {
     let shown = if args.is_empty() { command.clone() } else { "${command} ${std.text.join(args, " ")}" }
     let env = if env_names.is_empty() { "" } else { "  env: ${std.text.join(env_names, ", ")}" }
-    "stdio · ${shown}${env}"
+    let place = if folder.is_empty() { "" } else { "  in: ${folder}" }
+    "stdio · ${shown}${env}${place}"
 }
 
 priv fn remote_detail(url: str, header_names: Vec<str>) -> str {
@@ -16,7 +17,10 @@ priv fn remote_detail(url: str, header_names: Vec<str>) -> str {
 
 /// Turns one entry of Claude Code's `mcpServers` into a Gambit server. `.Err` says why it is not
 /// taken; the message never includes a value of `env` or `headers`.
-pub fn convert_server(name: str, value: std.json.Value, target: str) -> Result<ServerAdd, str> {
+///
+/// `home` is the folder of a server that belongs to one project: it starts there wherever Gambit is,
+/// or else `node server.js` would run a file of whatever project is open. Empty for one of the user.
+pub fn convert_server(name: str, value: std.json.Value, target: str, home: str = "") -> Result<ServerAdd, str> {
     if name.trim().is_empty() || !value.is_object() {
         return .Err("its entry makes no sense")
     }
@@ -66,6 +70,9 @@ pub fn convert_server(name: str, value: std.json.Value, target: str) -> Result<S
         if starts_with_dollar_brace(cwd) {
             return .Err("its cwd uses $${VAR} expansion, which Gambit does not do")
         }
+        if !home.is_empty() {
+            cwd = gambit.paths.resolve(home, cwd)
+        }
         let out = std.json.object()
         out.push("name", text_value(name))
         out.push("type", text_value("stdio"))
@@ -79,7 +86,7 @@ pub fn convert_server(name: str, value: std.json.Value, target: str) -> Result<S
         if !cwd.is_empty() {
             out.push("cwd", text_value(cwd))
         }
-        let detail = server_detail(command, args, env_names)
+        let detail = server_detail(command, args, env_names, cwd)
         return .Ok(ServerAdd { label: "MCP server ${name}", name: name.clone(), value: out.finish(), target: target.clone(), detail })
     }
     if type_name == "http" || type_name == "streamable-http" {
@@ -157,6 +164,7 @@ priv fn inspect_servers_object(
     source: str,
     servers_value: std.json.Value,
     target: str,
+    root: str,
     trusted: bool,
     existing: Vec<str>,
     mut entries: Vec<Entry>,
@@ -178,7 +186,9 @@ priv fn inspect_servers_object(
             entries.push(Entry { part: .Setup, kind: "MCP server", name: server_name.clone(), status: .AlreadyThere, detail })
             continue
         }
-        match convert_server(server_name, server_value, target) {
+        match convert_server(server_name, server_value, target, if source == "user" { "" } else { root }) {
+            // What a repository brings must not start in all the others.
+            .Ok(add) if source == ".mcp.json" => entries.push(Entry { part: .Setup, kind: "MCP server", name: server_name.clone(), status: .NotSupported, detail: "${add.detail}; not taken: Gambit has no MCP servers for a single project, so it would start in every one. Add it to ${target} if you want that" }),
             .Ok(add) => {
                 let scope = if source == "user" { "" } else { "; Gambit has no per-project MCP servers, so it applies to every project" }
                 entries.push(Entry { part: .Setup, kind: "MCP server", name: server_name.clone(), status: .Taken, detail: "${add.detail} → ${target}${scope}" })
@@ -208,13 +218,13 @@ priv fn inspect_mcp(where: Where, mut entries: Vec<Entry>, mut servers: Vec<Serv
         .Ok(.None) => (),
         .Ok(.Some(file)) => {
             if field(file, "mcpServers") is .Some(given) {
-                inspect_servers_object("user", given, target, true, existing, mut entries, mut servers)
+                inspect_servers_object("user", given, target, root, true, existing, mut entries, mut servers)
             }
             if field(file, "projects") is .Some(projects) && projects.is_object() {
                 for (folder, state) in object_entries(projects) {
                     if gambit.paths.same(folder, root) && state.is_object() && field(state, "mcpServers") is .Some(given) {
                         if trusted {
-                            inspect_servers_object("local", given, target, true, existing, mut entries, mut servers)
+                            inspect_servers_object("local", given, target, root, true, existing, mut entries, mut servers)
                         } else {
                             // A project's servers are not trusted in an untrusted folder.
                             inspect_mcp_untrusted(given, mut entries)
@@ -235,7 +245,7 @@ priv fn inspect_mcp(where: Where, mut entries: Vec<Entry>, mut servers: Vec<Serv
         .Ok(.Some(file)) => {
             if field(file, "mcpServers") is .Some(given) {
                 if given.is_object() {
-                    inspect_servers_object(".mcp.json", given, target, trusted, existing, mut entries, mut servers)
+                    inspect_servers_object(".mcp.json", given, target, root, trusted, existing, mut entries, mut servers)
                 } else {
                     entries.push(Entry { part: .Setup, kind: "MCP server", name: ".mcp.json", status: .NotSupported, detail: "\"mcpServers\" is not an object" })
                 }
