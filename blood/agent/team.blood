@@ -5,9 +5,13 @@ namespace gambit.agent
 
 /// A team is written down again after this long, so that it can go on when Gambit was closed.
 const SAVE_NS: u64 = 5_000_000_000
+/// A team in which everyone waits does so for a command of its own, but not longer than this.
+const LONGEST_COMMAND_NS: u64 = 1_800_000_000_000
 
 /// A team at work, and the conversation it works for.
 struct TeamAtWork {
+    /// No other team ever has it.
+    number: u64,
     session: str,
     team: gambit.teams.Team,
     /// What new members are started with.
@@ -245,8 +249,6 @@ fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
     for member in args.members {
         let one = gambit.teams.Member { name: member.name.trim().clone(), role: member.role.clone(), part: member.prompt.clone(), agent: "", isolated: member.isolation.is_some() }
         if member.many ?? false {
-            // Only to see that there is such a role.
-            let _ = prepare_member(cfg, limits, args.name, one)?
             kinds.push(gambit.teams.Kind { name: one.name, role: one.role, part: one.part, isolated: one.isolated })
         } else {
             members.push(one)
@@ -271,6 +273,9 @@ fn launch_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
     std.sys.Random,
 } fails { gambit.tools.ToolError, gambit.teams.TeamError } {
     // Everything is checked before anyone starts: half a team is worse than an error.
+    for kind in team.kinds {
+        let _ = prepare_member(cfg, limits, team.name, gambit.teams.Member { name: kind.name.clone(), role: kind.role.clone(), part: kind.part.clone(), agent: "" })?
+    }
     let ready: Vec<(Task, AgentWork)> = []
     for i in 0..team.members.len() {
         let member = team.members[i].clone()
@@ -295,7 +300,9 @@ fn launch_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
         }
         // Earlier ones that have ended are of no use any more.
         state.teams.retain { other => other.session != cfg.session || other.team.members.any({ member => !member.state.is_gone() }) }
-        state.teams.push(TeamAtWork { session: cfg.session.clone(), team: team.clone(), config: cfg.clone(), limits: limits.clone() })
+        let number = state.next_team
+        state.next_team += 1
+        state.teams.push(TeamAtWork { number, session: cfg.session.clone(), team: team.clone(), config: cfg.clone(), limits: limits.clone() })
         false
     }
     if is_taken {
@@ -317,16 +324,55 @@ fn launch_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
     "Started. You get one report when they are done, and messages of the members in between.\n\n${now.describe()}"
 }
 
+/// How many more agents could start now without taking the threads that those at work need.
+fn free_places(state: BoardState) -> u64 {
+    let taken: u64 = 0
+    for entry in state.entries {
+        // One that waits for its turn in a batch has none yet.
+        let has_begun = if entry.work is .Agent(work) && !work.batch.is_empty() { entry.has_room } else { true }
+        if entry.task.kind.has_agents() && !entry.task.status.is_over() && has_begun {
+            taken += 1
+        }
+    }
+    state.room - std.num.min(taken, state.room)
+}
+
+/// How many of `wanted` agents an agent may have at work at the same time. Agents that wait for their
+/// own agents keep their threads: if those got none, nobody could ever go on. So they are refused, and
+/// do not wait.
+fn Board.places_for(board: Board, cfg: AgentConfig, wanted: u64) -> u64 fails { gambit.tools.ToolError } {
+    if cfg.me.is_empty() {
+        return wanted
+    }
+    let free = board.state.with { mut state => free_places(state) }
+    if free == 0 {
+        fail gambit.tools.ToolError { message: "As many agents are at work as this computer can run. Do it yourself${if cfg.team.is_empty() { "" } else { ", or add tasks to the list of your team" }}." }
+    }
+    std.num.min(wanted, free)
+}
+
 /// How many agents can work at the same time.
 fn Board.room(board: Board) -> u64 { board.state.with { mut state => state.room } }
 
 /// Who has to be started for a team, and what for.
 struct Vacancies {
+    number: u64,
     config: AgentConfig,
     limits: Vec<gambit.tools.Active>,
     team: str,
     /// Places of the kinds with the kinds, and the tasks.
     list: Vec<(u64, gambit.teams.Kind, u64)>,
+}
+
+/// Ends a team that cannot go on. Whoever is at work still finishes its turn.
+fn Board.give_up_team(board: Board, number: u64, why: str) {
+    board.state.with { mut state =>
+        let i = state.teams.find_index({ one => one.number == number }) ?? return
+        if state.teams[i].team.give_up(why) && state.teams[i].session == state.session {
+            state.mail.push(team_report(state.teams[i].team))
+        }
+    }
+    board.changed.ring()
 }
 
 fn Board.vacancies(board: Board) -> Option<Vacancies> {
@@ -336,8 +382,10 @@ fn Board.vacancies(board: Board) -> Option<Vacancies> {
         }
         for one in state.teams {
             let list: Vec<(u64, gambit.teams.Kind, u64)> = one.team.recruits().map { next => (next.0, one.team.kinds[next.0].clone(), next.1) }
+            // Agents that do not belong to the team need threads as well.
+            list.truncate(std.num.min(list.len(), free_places(state)))
             if !list.is_empty() {
-                return .Some(Vacancies { config: one.config.clone(), limits: one.limits.clone(), team: one.team.name.clone(), list })
+                return .Some(Vacancies { number: one.number, config: one.config.clone(), limits: one.limits.clone(), team: one.team.name.clone(), list })
             }
         }
         .None
@@ -350,11 +398,17 @@ fn Board.recruit(board: Board) needs { std.sys.Fs, std.sys.Random } {
         let .Some(open) = board.vacancies() else { break }
         let hired: u64 = 0
         for (at, kind, id) in open.list {
-            // Its role was there when the team started.
-            let (task, work) = prepare_member(open.config, open.limits, open.team, gambit.teams.Member { name: kind.name.clone(), role: kind.role.clone(), part: kind.part.clone(), agent: "", isolated: kind.isolated }) catch { gambit.tools.ToolError { .. } => break }
+            let (task, work) = prepare_member(open.config, open.limits, open.team, gambit.teams.Member { name: kind.name.clone(), role: kind.role.clone(), part: kind.part.clone(), agent: "", isolated: kind.isolated }) catch {
+                gambit.tools.ToolError { message } => {
+                    // It was there when the team started. Without it nobody could ever be hired.
+                    board.give_up_team(open.number, message)
+                    break
+                }
+            }
             // Somebody else may have taken the task meanwhile.
             let found: Option<(str, str)> = board.state.with { mut state =>
-                let .Some(i) = find_team(state, open.config.session) else { return .None }
+                // Or the team, and there is another one by now.
+                let .Some(i) = state.teams.find_index({ one => one.number == open.number }) else { return .None }
                 let name = state.teams[i].team.recruit(at, id, task.id) ?? return .None
                 if (try state.teams[i].team.briefing(name, .Some(id))) is .Ok(prompt) { .Some((name.clone(), prompt.clone())) } else { .None }
             }
@@ -398,7 +452,8 @@ fn Board.look_at_teams(board: Board) needs { std.sys.Fs, std.sys.Random } {
         }
         has_news
     }
-    if has_news {
+    // Mostly the end of an agent leads to the next one. This is for everything else.
+    if has_news || board.vacancies().is_some() {
         board.recruit()
         board.changed.ring()
     }
@@ -411,6 +466,13 @@ pub fn Board.has_team(board: Board, session: str) -> bool { board.state.with { m
 
 /// Writes down how far the teams are. Call it when Gambit ends, before their agents are stopped.
 pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
+    // Someone may be writing an older copy right now.
+    for _ in 0..100u64 {
+        if !board.state.with({ mut state => state.is_saving_teams }) {
+            break
+        }
+        board.pause()
+    }
     let due: Vec<(str, gambit.teams.Team)> = board.state.with { mut state =>
         let out: Vec<(str, gambit.teams.Team)> = []
         for one in state.teams {
@@ -427,27 +489,41 @@ pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
 
 fn team_file(data_dir: str, session: str) -> str { gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "team.json") }
 
-fn Board.save_teams(board: Board) needs { std.sys.Fs } {
+/// Teams that have to be written down. While they are, nobody else does it: an older copy could
+/// otherwise end up over a newer one.
+fn Board.teams_to_save(board: Board) -> Vec<(str, gambit.teams.Team)> {
     let now = std.perf.now_ns()
-    let due: Vec<(str, gambit.teams.Team)> = board.state.with { mut state =>
+    board.state.with { mut state =>
         let out: Vec<(str, gambit.teams.Team)> = []
         // What the end of Gambit does to a team is not to be kept.
-        if state.closing {
+        if state.closing || state.is_saving_teams {
             return out
         }
         for i in 0..state.teams.len() {
             let one = state.teams[i]
-            if one.is_saved || one.config.data_dir.is_empty() || (!one.team.is_over && one.saved_at > 0 && now - one.saved_at < SAVE_NS) {
+            if one.is_saved || one.config.data_dir.is_empty() || (!one.team.is_over && one.saved_at > 0 && now < one.saved_at + SAVE_NS) {
                 continue
             }
             out.push((team_file(one.config.data_dir, one.session), one.team.clone()))
             state.teams[i].saved_at = now
             state.teams[i].is_saved = state.teams[i].team.is_over
         }
+        state.is_saving_teams = !out.is_empty()
         out
     }
-    for (path, team) in due {
-        gambit.files.save(path, std.json.encode(team)) ?? ()
+}
+
+fn Board.save_teams(board: Board) needs { std.sys.Fs } {
+    loop {
+        // Again, because whoever came meanwhile left it to this one.
+        let due = board.teams_to_save()
+        if due.is_empty() {
+            return
+        }
+        for (path, team) in due {
+            gambit.files.save(path, std.json.encode(team)) ?? ()
+        }
+        board.state.with { mut state => state.is_saving_teams = false }
     }
 }
 
@@ -721,7 +797,11 @@ fn decide_next(mut state: BoardState, me: str, said: str) -> Option<MemberNext> 
     for entry in state.entries {
         let starts_with_team = state.teams[t].team.members.any({ member => member.agent == entry.task.started_by })
         if starts_with_team && !entry.task.status.is_over() {
-            return .None
+            // A server does not end, and nobody works any more who would need it.
+            let is_server = entry.task.kind is .Command && entry.task.started > 0 && std.perf.now_ns() > entry.task.started + LONGEST_COMMAND_NS
+            if !is_server {
+                return .None
+            }
         }
         if state.teams[t].team.members.any({ member => member.agent == entry.task.id }) && !entry.mail.is_empty() {
             return .None
@@ -764,7 +844,7 @@ fn leave_team(mut state: BoardState, task: Task, output: str) -> Option<Option<L
     }
     let team = state.teams[t].team.clone()
     // Stopping everyone is the user's own doing and no news.
-    let is_news = !team.is_stopped && (team.members.is_empty() || team.members.any({ member => !(member.state is .Stopped) }))
+    let is_news = !team.is_stopped && (!team.kinds.is_empty() || team.members.any({ member => !(member.state is .Stopped) }))
     if !is_news {
         return .Some(.None)
     }

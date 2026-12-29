@@ -199,7 +199,7 @@ fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
 }
 
 /// Does a job, and notes that it can be cleared away.
-fn run_job(board: Board, number: u64) needs {
+fn run_job(board: Board, number: u64, id: u64) needs {
     http.Client,
     Archive,
     http.Tls,
@@ -212,7 +212,7 @@ fn run_job(board: Board, number: u64) needs {
     std.sys.Process,
 } {
     run_work(board, number)
-    board.state.with { mut state => state.ended.push(number) }
+    board.state.with { mut state => state.ended.push(id) }
 }
 
 fn run_work(board: Board, number: u64) needs {
@@ -285,8 +285,8 @@ pub fn Board.gone_cost(board: Board, session: str) -> f64 { board.state.with { m
 
 /// Waits until one more command of an agent may run. Hundreds of builds and test runs at once would
 /// bring the computer to a halt, and none of them would be faster.
-fn Board.take_core(board: Board, number: u64) {
-    while !board.is_stopped(number) {
+fn Board.take_core(board: Board, stopped: || -> bool) {
+    while !stopped() {
         if board.state.with({ mut state =>
             let is_free = state.commands < state.cores
             if is_free {
@@ -324,7 +324,7 @@ fn carry_out(board: Board, number: u64) needs {
             // A server in the background would keep its place for ever.
             let is_counted = !task.background && !task.started_by.is_empty()
             if is_counted {
-                board.take_core(number)
+                board.take_core({ => board.is_stopped(number) })
             }
             match try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) }) {
                 .Ok((text, code)) => {
@@ -345,6 +345,8 @@ fn carry_out(board: Board, number: u64) needs {
 
 /// Work that has begun, and its number, or 0.
 linear struct Job {
+    /// Its own. The number of an agent comes again when it is written to after its end.
+    id: u64,
     number: u64,
     task: std.tasks.Task<(), std.tasks.NoError>,
 }
@@ -358,7 +360,7 @@ fn clear_ended(state: std.sync.Mutex<BoardState>, mut running: Vec<Job>) needs {
     let left: Vec<Job> = Vec.new_linear()
     loop {
         let job = running.pop_linear() catch { std.NotFound { .. } => break }
-        if job.number > 0 && ended.contains(job.number) {
+        if ended.contains(job.id) {
             let Job { task, .. } = move job
             std.tasks.Task.join_ok(move task)
         } else {
@@ -405,16 +407,18 @@ pub fn dispatch(
             now.cores = std.num.max(std.tasks.Tasks.width(), 2)
         }
         let running: Vec<Job> = Vec.new_linear()
-        running.push_linear(Job { number: 0, task: fork { keep_time(Board { state, queue, changed, trees, tally, news, asks, outer }) } })
+        let jobs: u64 = 0
+        running.push_linear(Job { id: 0, number: 0, task: fork { keep_time(Board { state, queue, changed, trees, tally, news, asks, outer }) } })
         loop {
             if state.with({ mut now => now.ended.len() >= CLEAR_AT }) {
                 clear_ended(state, mut running)
             }
             let number = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
             let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+            jobs += 1
             match board.take_place(number) {
-                .Begin(begun) => running.push_linear(Job { number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun) } }),
-                .Write => running.push_linear(Job { number: 0, task: fork { write_waiting(Board { state, queue, changed, trees, tally, news, asks, outer }) } }),
+                .Begin(begun) => running.push_linear(Job { id: jobs, number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun, jobs) } }),
+                .Write => running.push_linear(Job { id: 0, number: 0, task: fork { write_waiting(Board { state, queue, changed, trees, tally, news, asks, outer }) } }),
                 .Wait => (),
             }
         }

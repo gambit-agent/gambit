@@ -196,10 +196,10 @@ test "only so many commands of agents run at once" {
             for id in ["a", "b", "c"] {
                 board.add(task(id, "x", false), work_command())
             }
-            board.take_core(1)
-            board.take_core(2)
+            board.take_core({ => board.is_stopped(1) })
+            board.take_core({ => board.is_stopped(2) })
             scope {
-                let third = fork { board.take_core(3) }
+                let third = fork { board.take_core({ => board.is_stopped(3) }) }
                 assert board.state.with { mut state => state.commands } == 2
                 board.give_back_core()
                 std.tasks.Task.join_ok(move third)
@@ -207,7 +207,7 @@ test "only so many commands of agents run at once" {
             assert board.state.with { mut state => state.commands } == 2
             // One that is stopped does not wait for its turn.
             board.stop("c")
-            board.take_core(3)
+            board.take_core({ => board.is_stopped(3) })
             for _ in 0..3u64 {
                 board.give_back_core()
             }
@@ -244,6 +244,130 @@ test "the board lets a team rest, wakes it, and reports when nobody is left" {
             assert !board.has_team("s") && mail.len() == 1 && letter_text(mail[0]).contains("1 of 1 tasks completed")
             board.look_at_teams()
             assert !board.has_mail("")
+        })
+        assert ran
+    }
+}
+
+/// A team of one kind and, when it is not empty, a named member before it.
+priv fn a_team(named: str, tasks: str) -> str {
+    let first = if named.is_empty() { "" } else { "{\"name\":\"${named}\",\"role\":\"worker\",\"prompt\":\"x\"}," }
+    "{\"name\":\"t\",\"goal\":\"g\",\"members\":[${first}{\"name\":\"p\",\"role\":\"explorer\",\"prompt\":\"y\",\"many\":true}],\"tasks\":[${tasks}]}"
+}
+
+const ONE_TASK: str = "{\"title\":\"a\",\"assignee\":\"p\"}"
+
+priv fn complete(id: u64) -> str { "{\"action\":\"complete\",\"id\":${id},\"result\":\"important\"}" }
+
+test "a team whose role is gone says so instead of waiting for ever" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let old = gambit.teams.Team.new("t", "g", [], [gambit.teams.NewTask { title: "a", assignee: "p" }], [gambit.teams.Kind { name: "p", role: "retired", part: "x" }], 3)?
+        gambit.files.save(team_file("/data", "s"), std.json.encode(old))?
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 1 }
+            let _ = use_tool(lead(), board, "startTeam", a_team("", "${ONE_TASK},${ONE_TASK}"))
+            board.state.with { mut state => state.teams[0].team.kinds[0].role = "retired" }
+            board.finish(1, .Failed, "", "broken", 1)
+            board.recruit()
+            let mail = board.take("")
+            assert !board.has_team("s") && mail.len() == 1 && letter_text(mail[0]).contains("It could not go on") && letter_text(mail[0]).contains("retired")
+            assert use_tool(AgentConfig { data_dir: "/data", ..lead() }, board, "teamTasks", "{\"action\":\"resume\"}").starts_with("ERROR ")
+        })
+        assert ran
+    }
+}
+
+test "members never share a name, and what one leaves behind is done by others" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let _ = use_tool(lead(), board, "startTeam", a_team("p-1", ONE_TASK))
+            let names = (board.team("s") ?? { assert false; return }).members.map { member => member.name.clone() }
+            assert names == ["p-1", "p-2"]
+        })
+        let after = with_board({ board =>
+            let _ = use_tool(lead(), board, "startTeam", a_team("a", "${ONE_TASK},{\"title\":\"b\",\"assignee\":\"a\",\"dependsOn\":[1]}"))
+            board.stop(member_config(board, "a").me)
+            board.finish(1, .Cancelled, "", "", 1)
+            // It was meant for the one that is gone.
+            assert use_tool(member_config(board, "p-1"), board, "teamTasks", complete(1)).contains("Task #2: b")
+            let _ = use_tool(member_config(board, "p-1"), board, "teamTasks", complete(2))
+            board.finish(2, .Completed, "done", "", 1)
+            let mail = board.take("")
+            assert !board.has_team("s") && mail.len() == 1 && letter_text(mail[0]).contains("2 of 2 tasks completed")
+        })
+        assert ran && after
+    }
+}
+
+test "someone comes when a place becomes free without an end" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 4 }
+            let _ = use_tool(lead(), board, "startTeam", a_team("a", ONE_TASK))
+            board.finish(2, .Failed, "", "provider answered 500: down", 1)
+            board.state.with { mut state =>
+                state.teams[0].team.failed_in_row = gambit.teams.MAX_FAILURES
+                state.teams[0].team.resting = false
+            }
+            // After a rest one agent tries, but the named member is still at work.
+            board.look_at_teams()
+            assert board.tasks("s").len() == 2
+            let a = member_config(board, "a")
+            assert next_step(board, a, "waiting") == "wait"
+            board.look_at_teams()
+            assert board.tasks("s").len() == 3 && board.has_team("s")
+        })
+        assert ran
+    }
+}
+
+test "agents of agents take only the places that are left" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 3 }
+            let nested = AgentConfig { me: "x", depth: 1, ..lead() }
+            for id in ["a", "b"] {
+                board.add(task(id, "", false), work("", 0))
+            }
+            assert (board.places_for(nested, 16) ?? 99) == 1 && (board.places_for(lead(), 16) ?? 99) == 16
+            // Those of a batch that wait for their turn have none yet.
+            board.add(task("c", "", false), work("batch", 1))
+            assert (board.places_for(nested, 16) ?? 99) == 1
+            board.add(task("d", "", false), work("", 0))
+            assert use_tool(nested, board, "spawnAgent", "{\"prompt\":\"x\"}").contains("As many agents are at work")
+            // A team does not take them either.
+            let _ = use_tool(lead(), board, "startTeam", a_team("", ONE_TASK))
+            assert board.tasks("s").len() == 4 && board.has_team("s")
+            board.finish(1, .Completed, "", "", 1)
+            board.look_at_teams()
+            assert board.tasks("s").len() == 5
+        })
+        assert ran
+    }
+}
+
+test "what two threads do at the same moment does no harm" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let ran = with_board({ board =>
+            let _ = use_tool(cfg, board, "startTeam", a_team("", "${ONE_TASK},${ONE_TASK}"))
+            // Another thread has looked at the clock later and saved first.
+            board.state.with { mut state => state.teams[0].saved_at = std.perf.now_ns() + 500_000_000 }
+            board.save_teams()
+            // While someone writes, nobody else does.
+            board.state.with { mut state =>
+                state.teams[0].saved_at = 0
+                state.is_saving_teams = true
+            }
+            assert board.teams_to_save().is_empty()
+            board.state.with { mut state => state.is_saving_teams = false }
+            assert board.teams_to_save().len() == 1
+            board.state.with { mut state => state.is_saving_teams = false }
+            // Who is needed was found out for a team that is gone when they are hired.
+            board.state.with { mut state => state.teams[0].team.room = 9 }
+            let _ = use_tool(cfg, board, "teamTasks", "{\"action\":\"add\",\"tasks\":[${ONE_TASK}]}")
+            let team = board.team("s") ?? { assert false; return }
+            assert team.recruit(7, 1, "late").is_none() && team.recruit(0, 99, "late").is_none()
         })
         assert ran
     }

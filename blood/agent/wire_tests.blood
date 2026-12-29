@@ -101,3 +101,33 @@ test "a request that is stuck is sent again, and the first to answer counts" {
         }
     }
 }
+
+test "two copies of a request that fail together end it" {
+    provide { std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.state.with { mut state =>
+                for _ in 0..ENOUGH_WAITS {
+                    note_wait(mut state, "x", 1_000)
+                }
+            }
+            let done = scope {
+                let sender = fork {
+                    let first = board.queue.recv() ?? 0
+                    let _ = board.queue.recv() ?? 0
+                    board.state.with { mut state =>
+                        for i in 0..state.wires.len() {
+                            state.wires[i].result = .Some(.Err(gambit.providers.ChatError.Http { detail: "gone" }))
+                            state.wires[i].has_ended = true
+                        }
+                    }
+                    board.changed.ring_one(first)
+                }
+                let done = try board.ask_model(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, gambit.providers.ChatRequest { crowd: "x", ..a_request() }, { _ => () }, { => false })
+                std.tasks.Task.join_ok(move sender)
+                done
+            }
+            assert done == .Err(gambit.providers.ChatError.Http { detail: "gone" }) && board.state.with { mut state => state.wires.is_empty() && state.abandoned.is_empty() }
+        })
+        assert ran
+    }
+}
