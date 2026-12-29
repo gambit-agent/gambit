@@ -118,6 +118,18 @@ pub struct CliConfig {
     pub image_protocol: Option<str> = .None,
     /// Variables of `.env` that were left out, because a folder must not set them.
     pub left_out: Vec<str> = [],
+    /// The OS sandbox for commands the model runs; off unless `sandbox` in `config.json` turns it on.
+    pub sandbox: SandboxConfig = SandboxConfig {},
+}
+
+/// `sandbox` in `config.json`: true, false, or `{ "enabled": true, "network": false, "writable": [...] }`.
+@derive(std.Eq, std.Show)
+pub struct SandboxConfig {
+    pub enabled: bool = false,
+    /// Whether sandboxed commands may reach the network. Off by default.
+    pub network: bool = false,
+    /// More folders commands may write, absolute or from the workspace root.
+    pub writable: Vec<str> = [],
 }
 
 /// `~/.gambit/config.json`, limited to the fields the CLI uses.
@@ -240,6 +252,34 @@ fn env_value(env: config.Snapshot, key: str) -> Option<str> {
     clean(value)
 }
 
+/// Reads the `sandbox` entry of `config.json`, leniently: anything unexpected leaves the sandbox
+/// off. A true value, or an object with `"enabled": true`, turns it on.
+pub fn parse_sandbox(text: Option<str>) -> SandboxConfig {
+    let .Some(raw) = text else { return SandboxConfig {} }
+    let whole = std.json.Value.parse(raw) ?? return SandboxConfig {}
+    let .Some(found) = whole.get_view("sandbox") else { return SandboxConfig {} }
+    if found.as_bool() is .Some(on) {
+        return SandboxConfig { enabled: on }
+    }
+    if !found.is_object() {
+        return SandboxConfig {}
+    }
+    let enabled = if found.get_view("enabled") is .Some(on) { on.as_bool() ?? false } else { false }
+    let network = if found.get_view("network") is .Some(on) { on.as_bool() ?? false } else { false }
+    let writable: Vec<str> = []
+    if found.get_view("writable") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) && item.as_str() is .Some(path) {
+                let trimmed = path.trim()
+                if !trimmed.is_empty() {
+                    writable.push(trimmed.clone())
+                }
+            }
+        }
+    }
+    SandboxConfig { enabled, network, writable }
+}
+
 /// Parses `config.json` text leniently: bad JSON keeps the defaults.
 pub fn parse_user_config(text: Option<str>) -> UserConfigFile {
     let raw = match text {
@@ -291,6 +331,7 @@ pub fn assemble_config(
     verbose: bool,
 ) -> CliConfig needs { std.sys.Fs, std.sys.Env } {
     let workspace_root = gambit.paths.resolve(cwd, env_value(env, "WORKSPACE_ROOT") ?? ".")
+    // Not from `.env`: a folder must not say where the user's rules, hooks and the sandbox setting are.
     let gambit_dir = match env_value(env, "GAMBIT_DATA_HOME") {
         .Some(dir) => gambit.paths.resolve(cwd, dir),
         .None => gambit.paths.resolve(gambit.paths.home_dir() ?? cwd.clone(), ".gambit"),
@@ -404,5 +445,6 @@ pub fn merge_config(
             .None => clean(user.imageProtocol),
         },
         left_out: NOT_FROM_DOTENV.to_vec().filter { key => is_left_out(env, key) },
+        sandbox: parse_sandbox(user_text),
     }
 }

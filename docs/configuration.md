@@ -18,6 +18,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
 | `imageProtocol` | `"blocks"` | How images are drawn. `auto` draws them sharply where the terminal says it can, `kitty` and `sixel` force a way. New, so it has to be asked for |
+| `sandbox` | `false` | Confine commands the model starts with `bash`: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge risky calls before you are asked; see [Auto-review](permissions.md#auto-review) |

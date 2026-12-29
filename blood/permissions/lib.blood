@@ -15,6 +15,36 @@ pub enum Outcome {
     Ask { always: Option<str>, because: Option<str> },
 }
 
+/// Whether a rule names one command or command prefix, rather than every bash command. A broad
+/// `Bash`, `Bash(*)`, `Bash(*:*)`, `Bash(:*)` or `Bash(**)` allow is not a decision about running
+/// outside the sandbox.
+fn names_command(rule: str) -> bool {
+    let at = rule.find("(") ?? return false
+    if !rule.ends_with(")") {
+        return false
+    }
+    let limit = rule[at + 1..rule.len() - 1].trim()
+    if limit.is_empty() {
+        return false
+    }
+    let first = limit[0..(limit.find(" ") ?? limit.len())]
+    for c in first.chars() {
+        if c != '*' && c != ':' {
+            return true
+        }
+    }
+    false
+}
+
+/// Why a command asks to run outside the sandbox, for the user.
+fn unsandboxed_why(call: gambit.tools.CallFacts) -> str {
+    let why = if call.why.trim().is_empty() { "(no reason given)" } else { call.why.trim().clone() }
+    match call.sandbox {
+        .Unavailable { reason } => "Running outside the sandbox: ${why}. The sandbox is not available: ${reason}",
+        _ => "Running outside the sandbox: ${why}",
+    }
+}
+
 pub fn decide(mode: Mode, ruling: Option<Ruling>, call: gambit.tools.CallFacts) -> Outcome {
     if ruling is .Some(said) && said.action == Action.Deny {
         return .Deny("Permission denied for ${call.tool} by the rule \"${said.rule}\". The user set it on purpose: do not reach the same result another way.")
@@ -23,6 +53,22 @@ pub fn decide(mode: Mode, ruling: Option<Ruling>, call: gambit.tools.CallFacts) 
     if by_mode == Decision.Deny {
         let why = if mode is .Plan { " Plan mode only allows looking around; present the plan instead." } else { "" }
         return .Deny("Permission denied for ${call.tool}.${why}")
+    }
+    if call.tool == "bash" && !(call.sandbox is .Off) {
+        if call.sandbox is .Unavailable { reason } && !call.unsandboxed {
+            return .Deny("The command sandbox is enabled but not available on this system: ${reason}. The command was not run. If it must run outside the sandbox, call bash again with unsandboxed: true and a reason, which asks the user.")
+        }
+        if call.unsandboxed {
+            // Only a rule of the user or the project that names this command lets it run without
+            // asking. A broad `Bash` or `Bash(*)`, a hook's yes and the mode are not enough.
+            let allowed = match ruling {
+                .Some(said) => said.action == Action.Allow && !said.from_hook && names_command(said.rule),
+                .None => false,
+            }
+            if !allowed {
+                return .Ask { always: .None, because: .Some(unsandboxed_why(call)) }
+            }
+        }
     }
     match ruling {
         .Some(said) => if said.action == Action.Allow { .Allow } else { .Ask { always: .None, because: .Some(said.rule.clone()) } },
@@ -49,7 +95,7 @@ pub fn heed(ruling: Option<Ruling>, advice: Advice) -> Option<Ruling> {
     if advice.asks {
         return .Some(Ruling { action: .Ask, rule: name })
     }
-    if advice.allows && ruling.is_none() { .Some(Ruling { action: .Allow, rule: name }) } else { ruling.clone() }
+    if advice.allows && ruling.is_none() { .Some(Ruling { action: .Allow, rule: name, from_hook: true }) } else { ruling.clone() }
 }
 
 /// Everything needed to judge the calls of one workspace.

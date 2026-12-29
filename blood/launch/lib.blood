@@ -22,6 +22,10 @@ pub struct Ready {
     pub image_protocol: Option<str> = .None,
     /// How the last turn left the repository, with the conversation it was in.
     pub left: Option<(str, gambit.review.Standing)> = .None,
+    /// What this machine can enforce for the command sandbox, found when Gambit started.
+    pub sandbox_availability: Option<gambit.sandbox.Availability> = .None,
+    /// The `PATH` searched for sandbox programs, kept for `/sandbox` when the sandbox is off.
+    pub sandbox_path: str = "",
 }
 
 /// Why Gambit cannot start; `message` tells the user what to do.
@@ -31,10 +35,10 @@ pub struct LaunchError {
 }
 
 /// Reads the configuration and finds the workspace, its rules and the shell.
-pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } { prepare_in("", model, show_reasoning)? }
+pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { LaunchError } { prepare_in("", model, show_reasoning)? }
 
 /// The same for a workspace somebody names, such as an editor.
-pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { LaunchError } {
     let settings = gambit.config.load_config(if folder.is_empty() { gambit.paths.working_dir() } else { folder.clone() }, model, show_reasoning) catch {
         error => fail LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
     }
@@ -50,18 +54,65 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         }
     }
     let documents = gambit.prompt.DocLimits { max_bytes: settings.doc_bytes ?? 64_000, other_names: settings.doc_names.clone() }
+    let limits = gambit.sandbox.Settings { network: settings.sandbox.network, extra_writable: settings.sandbox.writable.clone() }
+    let temp_dirs = if settings.sandbox.enabled { gambit.sandbox.temp_dirs() } else { [] }
+    let found = if settings.sandbox.enabled {
+        gambit.sandbox.detect_at(settings.gambit_dir, std.sys.Env.var("PATH") ?? "", gambit.sandbox.writable_folders(limits, root, temp_dirs))
+    } else {
+        gambit.sandbox.Found { availability: gambit.sandbox.Availability { backend: .None, reason: "the sandbox is off" } }
+    }
+    let availability = found.availability.clone()
+    if availability.backend is .Some(_) && gambit.sandbox.folder_problem(root) is .Some(why) {
+        availability = gambit.sandbox.Availability { backend: .None, reason: "no sandbox for this folder: ${why}" }
+    }
+    let seccomp_file = ""
+    if settings.sandbox.enabled && availability.backend is .Some(.Bwrap) {
+        match gambit.sandbox.write_seccomp(settings.gambit_dir) {
+            .Some(path) => seccomp_file = path,
+            .None => availability = gambit.sandbox.Availability { backend: .None, reason: "no sandbox on this system: the seccomp filter could not be written" },
+        }
+    }
+    let resolv_file = ""
+    let resolv_target = ""
+    if settings.sandbox.enabled && settings.sandbox.network && availability.backend is .Some(.Bwrap) {
+        match gambit.sandbox.stage_resolv(settings.gambit_dir) {
+            .Some((file, target)) => {
+                resolv_file = file
+                resolv_target = target
+            }
+            .None => (),
+        }
+    }
+    let sandbox: Option<gambit.sandbox.Gate> = if settings.sandbox.enabled {
+        .Some(gambit.sandbox.Gate {
+            settings: limits,
+            availability: availability.clone(),
+            temp_dirs,
+            seccomp_file,
+            resolv_file,
+            resolv_target,
+            data_dir: settings.gambit_dir.clone(),
+            programs: found.programs.clone(),
+            own_users: found.own_users,
+        })
+    } else {
+        .None
+    }
     let workspace = gambit.tools.Workspace {
         root: root.clone(),
-        bash: gambit.paths.bash_program(),
+        bash: if found.programs.bash == "bash" { gambit.paths.bash_program() } else { found.programs.bash.clone() },
         readable,
         memory: .Some(memory.clone()),
         shelves,
         commands: gambit.commands.shelves(root, settings.gambit_dir),
+        sandbox,
     }
     let judge = gambit.permissions.Judge.new(settings.gambit_dir, root)
     let hooks = gambit.hooks.load(settings.gambit_dir, root, workspace.bash, judge.store.trusted)
+    let git = gambit.sandbox.Git { program: found.programs.git.clone(), variables: std.sys.Env.vars() }
     let briefing = gambit.prompt.Briefing.new(root, VERSION, memory, documents)
     briefing.next_steps = settings.next_steps
+    briefing.git = git.clone()
     Ready {
         agent: gambit.agent.AgentConfig {
             workspace,
@@ -79,6 +130,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
             data_dir: settings.gambit_dir.clone(),
             judge: .Some(judge.clone()),
             hooks,
+            git,
         },
         judge,
         briefing,
@@ -88,6 +140,8 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         left_out: settings.left_out.clone(),
         lsp: settings.lsp,
         image_protocol: settings.image_protocol.clone(),
+        sandbox_availability: if settings.sandbox.enabled { .Some(availability) } else { .None },
+        sandbox_path: std.sys.Env.var("PATH") ?? "",
     }
 }
 
@@ -97,6 +151,19 @@ pub fn Ready.env_note(ready: Ready) -> Option<str> {
         return .None
     }
     .Some("${std.text.join(ready.left_out, ", ")} in this folder's .env ${if ready.left_out.len() == 1 { "is" } else { "are" }} ignored: a folder must not say where your keys go or where your settings are. Set ${if ready.left_out.len() == 1 { "it" } else { "them" }} in your environment instead.")
+}
+
+/// Answers `/sandbox`: the state, the folders it allows, the network, and why it is not available.
+pub fn describe_sandbox(ready: Ready) -> str needs { std.sys.Fs, std.sys.Process } {
+    let availability = match ready.agent.workspace.sandbox {
+        .Some(gate) => gate.availability.clone(),
+        .None => gambit.sandbox.detect_at(ready.data_dir, ready.sandbox_path, [ready.agent.workspace.root.clone()]).availability,
+    }
+    let temps = match ready.agent.workspace.sandbox {
+        .Some(gate) => gate.temp_dirs.clone(),
+        .None => [],
+    }
+    gambit.sandbox.describe(ready.agent.workspace.sandbox, availability, ready.agent.workspace.root, temps)
 }
 
 /// Why no model can be asked yet, or `.None`.

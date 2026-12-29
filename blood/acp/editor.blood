@@ -23,6 +23,7 @@ fn assess(
     let judge: view gambit.permissions.Judge = ready.judge.unless(away)
     let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
     facts.plan_only = gambit.tools.changes_plan(ready.agent.workspace, facts)
+    facts.sandbox = gambit.sandbox.state_of(ready.agent.workspace.sandbox)
     if judge.outside_bounds(limits, facts) is .Some(reason) {
         return (.Deny(reason.clone()), facts.tool.clone())
     }
@@ -50,6 +51,7 @@ fn ask_permission(
     call: gambit.providers.ToolCall,
     tool: str,
     always: Option<str>,
+    because: Option<str>,
     voice: Voice,
 ) -> gambit.agent.Verdict needs { std.sys.Stdio, std.sys.Fs } {
     let options: Vec<PermissionChoice> = [PermissionChoice { optionId: "allow-once", name: "Allow once", kind: "allow_once" }]
@@ -57,7 +59,11 @@ fn ask_permission(
         options.push(PermissionChoice { optionId: "allow-always", name: "Always allow ${rule} here", kind: "allow_always" })
     }
     options.push(PermissionChoice { optionId: "reject-once", name: "Reject once", kind: "reject_once" })
-    let chosen = ask_user(desk, origin.session, voice, begun(origin.root, call, origin.who), options)
+    let about = begun(origin.root, call, origin.who)
+    if because is .Some(why) {
+        about.title = "${about.title} - ${why}"
+    }
+    let chosen = ask_user(desk, origin.session, voice, about, options)
     if chosen == "allow-always" && always is .Some(rule) {
         ready.judge.store.add(.Allow, rule, false) catch {
             error => std.sys.Stdio.eprintln("Could not save the rule: ${error.message}")
@@ -91,7 +97,7 @@ fn judge_call(
     match outcome {
         .Allow => .Allow,
         .Deny(reason) => .Deny(reason.clone()),
-        .Ask { always, .. } => ask_permission(desk, ready, origin, call, tool, always, .Turn),
+        .Ask { always, because } => ask_permission(desk, ready, origin, call, tool, always, because, .Turn),
     }
 }
 
@@ -134,7 +140,7 @@ fn ask_for_agent(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Boa
     if ask.is_question {
         return .Consulted { result: consult_user(desk, ready, ask.origin.session, voice, ask.call) }
     }
-    .Judged { verdict: ask_permission(desk, ready, ask.origin, ask.call, pending.tool, pending.always, voice) }
+    .Judged { verdict: ask_permission(desk, ready, ask.origin, ask.call, pending.tool, pending.always, pending.because, voice) }
 }
 
 /// Lets the user choose. Answers with the id of the choice, or nothing when they chose none.

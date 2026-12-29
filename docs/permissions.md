@@ -15,7 +15,7 @@ In Plan mode you read the plan before anything happens:
 
 ![A plan in four steps, to approve or reject](images/plan.png)
 
-Rules, below, come before the mode. Nothing here is a sandbox: a command that runs can do what you can do.
+Rules, below, come before the mode. Rules and modes decide whether a call may run; they do not confine the program. To limit where commands the model starts with `bash` may write and whether they use the network, turn on the optional [command sandbox](sandbox.md).
 
 ## Auto-review
 
@@ -66,7 +66,8 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
-- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, or use a separate account.
+- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, the [command sandbox](sandbox.md) for confinement, or use a separate account.
+- **Commands outside the sandbox always ask.** A model's `bash` call with `unsandboxed: true` asks in every mode, including Auto, unless a rule names that command and allows it, such as `Bash(npm install:*)`; a broad `Bash`, `Bash(*)`, `Bash(*:*)`, `Bash(:*)` or `Bash(**)` is not enough. With `-p` it is refused.
 - Allow rules do not apply in Plan mode where it forbids something.
 - For an agent in a worktree, deny and ask rules hold for its folder and for the project. Allow rules cover what they cover in the project.
 
