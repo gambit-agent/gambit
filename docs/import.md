@@ -15,10 +15,10 @@ In `gambit -p` and editors the list is shown, and you are told to run `/import` 
 
 | Claude Code | Gambit | Notes |
 |---|---|---|
-| MCP servers in `~/.claude.json` and project `.mcp.json` | `~/.gambit/mcp-servers.json` | Your own servers, and those you added to this project alone. Gambit has no servers for a single project, so the latter start in every project too, but always in the folder they belong to. Servers of a repository's `.mcp.json` are listed and not taken, because they would start in every other project. Full commands are shown; values of `env` and `headers` are never shown, only their names. Streamable HTTP and stdio are taken; SSE, WebSocket, SDK servers, `headersHelper`, OAuth and `${VAR}` expansion are not. |
+| MCP servers in `~/.claude.json` and project `.mcp.json` | `~/.gambit/mcp-servers.json` | Your own servers, and those you added to this project alone. Gambit has no servers for a single project, so the latter start in every project too, but always in the folder they belong to. Servers of a repository's `.mcp.json` are listed and not taken, because they would start in every other project. Full commands are shown; values of `env` and `headers` are never shown, only their names. User, password and query values in URLs, and values of arguments that look like keys, are shown as `[hidden]`. Streamable HTTP and stdio are taken; SSE, WebSocket, SDK servers, `headersHelper`, OAuth and `${VAR}` expansion are not. |
 | `.claude/commands/**/*.md` | `~/.gambit/commands/` and `.gambit/commands/` | Keep description, argument hint, allowed tools and `disable-model-invocation`. Fields Gambit does not use are named in the list. |
 | `.claude/skills/<name>/` | `~/.gambit/skills/` and `.gambit/skills/` | The whole folder is copied. Links are not followed. A skill without a description is not taken. Folders over 2 MB or 200 files are not taken. |
-| Hooks in `.claude/settings.json`, `.claude/settings.local.json` and `~/.claude/settings.json` | `~/.gambit/hooks.json` and `.gambit/hooks.json` | Full commands are shown before the question. Only `command` hooks for events Gambit has are taken. `disableAllHooks` is respected. Hooks in skills are not supported. |
+| Hooks in `.claude/settings.json`, `.claude/settings.local.json` and `~/.claude/settings.json` | `~/.gambit/hooks.json` and `.gambit/hooks.json` | Full commands are shown before the question, with values that look like keys shown as `[hidden]`. Only `command` hooks for events Gambit has are taken. `disableAllHooks` is respected. Hooks in skills are not supported. |
 | `permissions.deny`, `permissions.ask` | User or project rules | Taken when the rule means the same in Gambit. |
 | `permissions.allow` | User or project rules | Listed, and taken only after a separate yes. |
 | `permissions.defaultMode`, including `bypassPermissions` | Nothing | Modes are never taken. |
@@ -33,11 +33,11 @@ Anything a project's `.claude/` or `.mcp.json` says is untrusted: it is listed, 
 
 The project's `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md` and `.claude/rules/**/*.md` become `project` memories in `~/.gambit/memory/`. Claude Code's auto memory topic files under `~/.claude/projects/<project>/memory/` are taken too. A path-scoped rule (`paths:` in its header) has no equivalent and is not taken. A file over 100 KB is cut and marked as truncated.
 
-A memory with the same content already saved is shown as already there. A name already used gets a suffix instead of replacing the memory.
+A memory with the same content already saved is shown as already there. A name already used gets a suffix, and a free file name is taken, so no existing memory file is ever replaced.
 
 ## Chats
 
-The last 20 conversations of this project under `~/.claude/projects/<project>/*.jsonl` become Gambit conversations under `~/.gambit/conversations/`. `/resume` shows each with its Claude Code title when it has one (or its first prompt), and marks it as imported.
+The last 20 conversations of this project under `~/.claude/projects/<project>/*.jsonl` become Gambit conversations under `~/.gambit/conversations/`. Each is written in a folder of its own first and put in place without replacing another. `/resume` shows each with its Claude Code title when it has one (or its first prompt), and marks it as imported.
 
 The model gets a valid history: texts, and tool calls only together with their results. Thinking blocks and their signatures, unknown record types and sidechain or meta records are dropped. A tool call without a result is dropped. Broken lines are skipped and counted, and the count is shown. Files larger than 8 MB are not taken, and links are not followed.
 
