@@ -369,13 +369,33 @@ fn guard_for(tool: str) -> gambit.permissions.ReadGuard needs { Frontend } {
     if gambit.tools.is_search(tool) || gambit.tools.canonical_id(tool) == "viewImage" { Frontend.read_guard() } else { gambit.permissions.ReadGuard.shut() }
 }
 
-/// Whether the catalogue says the model of this run cannot see images. A run without a data
-/// directory has no catalogue, so it counts as one that cannot see them.
-pub fn sees_images(cfg: AgentConfig) -> bool needs { std.sys.Fs } {
-    if cfg.keys.data_dir.is_empty() {
+/// Whether the catalogue says `model` cannot see images. Without a data directory there is no
+/// catalogue, so it counts as one that cannot see them.
+pub fn sees_images_for(keys: gambit.accounts.Keys, model: str) -> bool needs { std.sys.Fs } {
+    if keys.data_dir.is_empty() {
         return false
     }
-    !(gambit.accounts.Keys.sees_images(cfg.keys, cfg.model) is .Some(false))
+    !(gambit.accounts.Keys.sees_images(keys, model) is .Some(false))
+}
+
+/// Whether the model of this run can see images.
+pub fn sees_images(cfg: AgentConfig) -> bool needs { std.sys.Fs } { sees_images_for(cfg.keys, cfg.model) }
+
+/// Takes the pictures of tool results out of a request, keeping where they belong.
+fn hold_tool_pictures(mut messages: Vec<gambit.providers.Message>) -> Vec<(u64, Vec<gambit.providers.Picture>)> {
+    let held: Vec<(u64, Vec<gambit.providers.Picture>)> = []
+    for i in 0..messages.len() {
+        if messages[i].role == "tool" && !messages[i].pictures.is_empty() {
+            held.push((i, std.mem.take(mut messages[i].pictures)))
+        }
+    }
+    held
+}
+
+fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held: Vec<(u64, Vec<gambit.providers.Picture>)>) {
+    for (at, pictures) in move held {
+        messages[at].pictures = pictures
+    }
 }
 
 fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
@@ -525,7 +545,6 @@ pub fn run_prompt(
     let sent_back: u64 = 0
     let late_looks: u64 = 0
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
-    let can_see_images = sees_images(cfg)
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
     }
@@ -574,12 +593,19 @@ pub fn run_prompt(
         if Frontend.stopped() {
             break
         }
+        // The provider may refuse pictures it cannot see, so a model that sees none gets the text only.
+        let blind = !sees_images_for(cfg.keys, plan.model)
+        let held = if blind { hold_tool_pictures(mut messages) } else { [] }
+        let step_tools = tools.clone()
+        if blind {
+            step_tools.retain { tool => tool.function.name != "viewImage" }
+        }
         // Lent to the request instead of copied: a long conversation takes many megabytes.
         let request = gambit.providers.ChatRequest {
             model: plan.model.clone(),
             system: cfg.system_prompt.clone(),
             messages: std.mem.take(mut messages),
-            tools: tools.clone(),
+            tools: step_tools,
             effort: plan.effort.clone(),
             host: plan.host.clone(),
             conversation: if cfg.me.is_empty() { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
@@ -588,6 +614,7 @@ pub fn run_prompt(
         let asked = std.perf.now_ns()
         let answer = try Model.step(request, delivered.is_none())
         messages = std.mem.take(mut request.messages)
+        restore_tool_pictures(mut messages, move held)
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
         let turn = match answer {
             .Ok(turn) => turn,
@@ -674,9 +701,10 @@ pub fn run_prompt(
                 usage = gambit.providers.usage_add(usage, extra)
                 spend(cfg, board, .Search, real.function.name, extra, context_tokens)
             }
-            let pictures = if can_see_images { result.pictures.clone() } else { [] }
-            messages.push(gambit.providers.Message { pictures: pictures.clone(), ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures })
+            let pictures = std.mem.take(mut result.pictures)
+            let shown = pictures.clone()
+            messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
