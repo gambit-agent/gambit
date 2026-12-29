@@ -275,6 +275,8 @@ pub struct Setup {
     /// The agent it runs as, or empty.
     pub runs_as: str = "",
     pub piece: ChessPiece = .Pawn,
+    /// Whether pictures are kept for sharp drawing.
+    pub sharp: bool = false,
 }
 
 /// Everything `draw` needs. Owned by `tui.run`.
@@ -382,6 +384,15 @@ pub struct AppState {
     pub image_count: u64 = 0,
     /// Looking at images and long pastes in full.
     pub peek: Option<Peek> = .None,
+    /// Whether pictures are kept for sharp drawing.
+    pub sharp: bool = false,
+    /// How images are drawn sharply, and the size of a cell in pixels.
+    pub image_mode: ImageMode = .Blocks,
+    pub cell_w: u32 = 8,
+    pub cell_h: u32 = 16,
+    /// What the last draw saw, for the screen to draw images.
+    pub image_bands: Vec<ImageBand> = [],
+    pub peek_canvas: Option<PeekCanvas> = .None,
     /// The message that the last answer offered for the next step.
     pub offer: str = "",
 
@@ -478,6 +489,7 @@ pub fn new_state(move setup: Setup) -> AppState {
         session: setup.session.clone(),
         goal: setup.goal.clone(),
         place: setup.place.clone(),
+        sharp: setup.sharp,
         runs_as: setup.runs_as.clone(),
         piece: setup.piece,
     }
@@ -684,8 +696,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.counting_changes = false
             count_changes(mut s)
             s.used = used
-            s.blocks = blocks.clone()
             s.todos = todos_of(blocks)
+            s.blocks = blocks
             s.laid = []
             s.selection = .None
             s.context = s.overhead + tokens
@@ -748,8 +760,11 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
     }
 }
 
-/// A saved conversation as it is shown.
-pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
+/// A saved conversation as it is shown, without pictures kept for sharp drawing.
+pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> { blocks_for(records, false) }
+
+/// A saved conversation as it is shown, keeping one copy of each picture when `sharp`.
+pub fn blocks_for(records: Vec<gambit.session.Record>, sharp: bool) -> Vec<Block> {
     let out: Vec<Block> = []
     for record in records {
         let data = record.metadata ?? gambit.session.Metadata {}
@@ -792,7 +807,17 @@ pub fn blocks_of(records: Vec<gambit.session.Record>) -> Vec<Block> {
         }
         if record.role == "user" {
             let sent = gambit.mentions.split_attached(text)
-            let images: Vec<Shown> = gambit.session.pictures_of(data).map { picture => shown_of(picture, gambit.pictures.preview(picture)) }
+            let images: Vec<Shown> = []
+            for ai in 0..data.attachments.len() {
+                let one = data.attachments[ai]
+                let small = gambit.pictures.preview_data(one.data)
+                if sharp {
+                    let picture = gambit.providers.Picture { name: one.name.clone(), mime: one.mediaType.clone(), data: one.data.clone() }
+                    images.push(sharp_shown_of(move picture, move small))
+                } else {
+                    images.push(Shown { name: one.name.clone(), bytes: one.data.len() / 4 * 3, small })
+                }
+            }
             out.push(Block { kind: .User, text: sent.content, files: sent.files, images })
             continue
         }

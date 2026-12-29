@@ -1,0 +1,334 @@
+/// The host loop of the terminal UI. It is `tui.run` with room to write the bytes of sharp images
+/// between the cells of a frame.
+namespace gambit.tui
+
+const MAX_MESSAGES: u64 = 256
+const SETTLE_RETRY_NS: u64 = 16_000_000
+
+fn after_none(_d: tui.engine.Decl, _l: tui.engine.Laid, mut _g: terminal.Grid) {}
+
+fn is_ctrl_c(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE {
+            return false
+        }
+        let m = mods & terminal.MOD_CTRL
+        if m == terminal.MOD_CTRL {
+            if code == 99 || code == 67 || code == 3 {
+                return true
+            }
+            if key != 0 && (key == 99 || key == 67) {
+                return true
+            }
+            let non_ascii = key > 127 || (key == 0 && code > 127)
+            let us_is_c = match us_key {
+                .Some(u) => u == 99 || u == 67,
+                .None => false,
+            }
+            if non_ascii && us_is_c {
+                return true
+            }
+        }
+        return code == 3 && m == 0
+    }
+    false
+}
+
+fn add_ns(now: u64, delta_ms: u64) -> u64 {
+    if delta_ms == 0 {
+        return 0
+    }
+    if delta_ms > 18_446_744_073_709 {
+        return 0xffff_ffff_ffff_ffff
+    }
+    let add = delta_ms * 1_000_000
+    if now > 0xffff_ffff_ffff_ffff - add {
+        0xffff_ffff_ffff_ffff
+    } else {
+        now + add
+    }
+}
+
+fn min_deadline(a: u64, b: u64) -> u64 {
+    if a == 0 {
+        b
+    } else if b == 0 {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Applies replies that carry parameters (`Caps.apply_decoded` needs each event's own span).
+fn apply_caps_replies(mut caps: terminal.Caps, events: [terminal.Event], input: [u8], now: u64) {
+    let d = terminal.decoder()
+    for i in 0..events.len() {
+        let ev = terminal.next_event_at(input, mut d, false, now)
+        if ev is .None {
+            break
+        }
+        if ev is .Unknown || ev is .DeviceAttrs {
+            let _ = terminal.Caps.apply_decoded(mut caps, d, ev, input)
+        }
+    }
+}
+
+fn update_cell_size(mut state: AppState, cols: u32, rows: u32, width: u32, height: u32) -> bool {
+    if cols == 0 || rows == 0 || width == 0 || height == 0 || width < cols || height < rows {
+        return false
+    }
+    let cw = std.num.max(1u32, width / cols)
+    let ch = std.num.max(1u32, height / rows)
+    if cw != state.cell_w || ch != state.cell_h {
+        state.cell_w = cw
+        state.cell_h = ch
+        return true
+    }
+    false
+}
+
+fn refresh_images<Msg: std.Portable + std.Clone + std.Storable>(
+    mut state: AppState,
+    mut rt: tui.Runtime<Msg>,
+    mut graphics: Graphics,
+) -> bool {
+    let changed = false
+    if graphics.mux != rt.caps.mux {
+        graphics.mux = rt.caps.mux
+    }
+    let mode = choose_mode(rt.caps)
+    if mode != graphics.mode {
+        graphics.set_mode(mode)
+        state.image_mode = mode
+        changed = true
+    }
+    let style = ImageStyle { mode: graphics.mode, cell_w: state.cell_w, cell_h: state.cell_h, bg: hex_of(state.look, .Background) }
+    if graphics.sync_style(style) {
+        graphics.invalidate()
+        changed = true
+    }
+    changed
+}
+
+/// Passes events on, and draws again before the next one when an event changed something. True when
+/// the program should end.
+fn pass_events<Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: tui.Runtime<Msg>,
+    mut state: AppState,
+    mut graphics: Graphics,
+    events: [terminal.Event],
+    now: u64,
+    draw: |mut AppState, mut tui.View<Msg>| -> (),
+    on: |mut AppState, move Msg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> bool {
+    // Drawing in between is not shown yet, so the screen still waits for a frame.
+    let is_owed = false
+    for i in 0..events.len() {
+        let ev = events[i]
+        if rt.layout_dirty {
+            is_owed = is_owed || rt.is_dirty()
+            rt.paint_with_canvas(now, { mut v => draw(mut state, mut v) }, after_none)
+        }
+        let routed = rt.route_event(ev)
+        let act = match routed {
+            .Some(ix) => match rt.msg_at(ix) {
+                .Some(m) => on(mut state, move m),
+                .None => tui.Action.None,
+            },
+            .None => on_event(mut state, ev, rt.rx.view_of()),
+        }
+        let stop = match act {
+            .Quit => true,
+            .Redraw => {
+                rt.mark_dirty()
+                false
+            },
+            .None => routed is .None && is_ctrl_c(ev),
+        }
+        if stop {
+            return true
+        }
+        if ev is .Resize { cols, rows, width, height, .. } {
+            let _ = update_cell_size(mut state, cols, rows, width, height)
+            graphics.invalidate()
+            rt.mark_dirty()
+        }
+        // After these, Blood may write every cell again, and that wipes Sixel images.
+        if ev is .TermVersion | .Mode | .Truecolor | .KittyFlags | .DeviceAttrs {
+            graphics.invalidate()
+            rt.mark_dirty()
+        }
+    }
+    if is_owed {
+        rt.mark_dirty()
+    }
+    false
+}
+
+/// Whether the user asked for sharp images. Until they have been seen in enough terminals, Blood's own
+/// loop runs for everybody else.
+pub fn wants_sharp(choice: Option<str>) -> bool {
+    match (choice ?? "").trim().lower() {
+        "auto" | "kitty" | "sixel" => true,
+        _ => false,
+    }
+}
+
+/// Runs the terminal UI until quit. With `sharp`, images are drawn the way the terminal can.
+pub fn run_screen<Msg: std.Portable + std.Clone + std.Storable>(
+    sharp: bool,
+    mut rt: tui.Runtime<Msg>,
+    mut state: AppState,
+    config: tui.RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut AppState, mut tui.View<Msg>| -> (),
+    on: |mut AppState, move Msg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> i32 needs {
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.sys.Env,
+} {
+    if !sharp {
+        return tui.run(mut rt, mut state, config, wch, rx_ch, draw, on, on_event)
+    }
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        return terminal.Host.close(move h)
+    }
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+        let _ = update_cell_size(mut state, ws.ws_col.to_u32(), ws.ws_row.to_u32(), ws.ws_xpixel.to_u32(), ws.ws_ypixel.to_u32())
+    }
+    let graphics = Graphics.new(state.image_mode)
+    graphics.mux = rt.caps.mux
+    graphics.ask_graphics(rt.caps)
+    let _ = refresh_images(mut state, mut rt, mut graphics)
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let empty: [u8] = []
+    let quit = false
+    let status = 0i32
+    let next_tick = if config.tick_ms > 0 { add_ns(h.now(), config.tick_ms) } else { 0u64 }
+    while !quit && h.is_tty() {
+        // Messages from the agent and its helpers.
+        let rx_quit = false
+        let rx_dirty = false
+        let drained = 0u64
+        while drained < MAX_MESSAGES {
+            let got = rx_ch.try_recv()
+            match move got {
+                .Ok(msg) => {
+                    match on(mut state, move msg) {
+                        .Quit => {
+                            rx_quit = true
+                            break
+                        },
+                        .Redraw => rx_dirty = true,
+                        .None => (),
+                    }
+                    drained += 1
+                },
+                .Err(_) => break,
+            }
+        }
+        if rx_dirty {
+            rt.mark_dirty()
+        }
+        if rx_quit {
+            break
+        }
+        let more_rx = drained == MAX_MESSAGES
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+        let retry_dl = 0u64
+        if rt.is_dirty() {
+            let now = h.now()
+            rt.paint_with_canvas(now, { mut v => draw(mut state, mut v) }, after_none)
+            let plan = graphics.plan(state, rt.view.decl, rt.laid)
+            if plan.redraw {
+                terminal.invalidate(mut rt.grid)
+            }
+            let _ = rt.commit()
+            if plan.before.len() > 0 {
+                if !h.write(plan.before.view_of()) {
+                    status = 1
+                    break
+                }
+                terminal.encoder_forget(mut rt.enc)
+            }
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+            if plan.after.len() > 0 {
+                return_cursor_into(mut plan.after, rt.grid.cursor_col, rt.grid.cursor_row)
+                if !h.write(plan.after.view_of()) {
+                    status = 1
+                    break
+                }
+                terminal.encoder_forget(mut rt.enc)
+            }
+            if rt.is_dirty() {
+                retry_dl = add_ns(h.now(), 16)
+            }
+        }
+        let wait_base = min_deadline(next_tick, retry_dl)
+        let deadline = rt.keys.wait_deadline(wait_base)
+        rt.compact_rx()
+        let poll_dl = if more_rx { 1u64 } else { deadline }
+        let ready = rt.poll_host(mut h, wch, poll_dl, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        if (ready & terminal.WAIT_RESIZE) != 0 {
+            let ws2 = h.size()
+            let _ = update_cell_size(mut state, ws2.ws_col.to_u32(), ws2.ws_row.to_u32(), ws2.ws_xpixel.to_u32(), ws2.ws_ypixel.to_u32())
+            graphics.invalidate()
+            rt.mark_dirty()
+        }
+        let ev_now = h.now()
+        events.clear()
+        rt.step_bytes(empty, ev_now, mut events)
+        if events.len() > 0 {
+            let caps = rt.caps.clone()
+            apply_caps_replies(mut caps, events.view_of(), rt.rx.view_of(), ev_now)
+            rt.caps = caps
+            if pass_events(mut rt, mut state, mut graphics, events.view_of(), ev_now, draw, on, on_event) {
+                quit = true
+            }
+            rt.compact_rx()
+        }
+        let now_after = h.now()
+        if refresh_images(mut state, mut rt, mut graphics) {
+            rt.mark_dirty()
+        }
+        if config.tick_ms > 0 && now_after >= next_tick {
+            next_tick = add_ns(now_after, config.tick_ms)
+            rt.mark_dirty()
+        }
+    }
+    let cleanup = graphics.finish()
+    if cleanup.len() > 0 && h.is_tty() {
+        let _ = h.write(cleanup.view_of())
+    }
+    let hc = terminal.Host.close(move h)
+    if hc != 0 {
+        hc
+    } else {
+        status
+    }
+}

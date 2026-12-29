@@ -17,6 +17,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
+| `imageProtocol` | `"blocks"` | How images are drawn. `auto` draws them sharply where the terminal says it can, `kitty` and `sixel` force a way. New, so it has to be asked for |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `providers` | `{}` | Keys and logins, see below |
@@ -33,6 +34,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `WORKSPACE_ROOT` | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
+| `GAMBIT_IMAGE_PROTOCOL` | The same as `imageProtocol`, and comes before it |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window sent as `num_ctx` to Ollama (by default the `num_ctx` of its Modelfile, or else up to 32,768 tokens; more needs more memory). No model gets more than it can take |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |

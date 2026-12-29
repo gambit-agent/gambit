@@ -51,6 +51,26 @@ fn moved(index: u64, count: u64, down: bool) -> u64 {
 
 fn is_ctrl(ev: tui.KeyEvent, code: u32) -> bool { ev.code == code && (ev.mods & terminal.MOD_CTRL) != 0 }
 
+/// Handles one terminal event, as the screen loop passes it on.
+pub fn handle_event(mut s: AppState, ev: terminal.Event, bytes: [u8], now: u64) -> tui.Action {
+    // What was drawn last may be long ago, and some keys count only right after another.
+    s.now = now
+    match ev {
+        .Key { code, mods, kind, .. } => handle_key(mut s, tui.KeyEvent { code, mods, kind }),
+        .Paste(span) => {
+            let off = span.off.to_u64()
+            paste(mut s, std.text.from_utf8_lossy(bytes[off..off + span.len.to_u64()]))
+            tui.Action.Redraw
+        }
+        .Mouse { kind, button, col, row, .. } => handle_mouse(mut s, kind, button, col.to_u64(), row.to_u64()),
+        .Focus(gained) => {
+            s.focused = gained
+            tui.Action.Redraw
+        }
+        _ => tui.Action.None,
+    }
+}
+
 fn stop_turn(mut s: AppState) {
     s.stopping = true
     // Whoever stops the turn does not want its pending call either. An agent's is another matter.
@@ -366,11 +386,11 @@ pub fn submit(mut s: AppState) -> tui.Action {
         notice(mut s, "A turn is still running. Press Esc to stop it.")
         return .Redraw
     }
-    let images = images_in(s, text)
-    if s.busy && !images.is_empty() {
+    if s.busy && has_images_in(s, text) {
         notice(mut s, "Images go along once the turn has ended. Press Esc to stop it.")
         return .Redraw
     }
+    let images = take_images_in(mut s, text)
     clear_draft(mut s)
     if s.busy {
         // The model reads it before its next step.
@@ -401,8 +421,21 @@ pub fn submit(mut s: AppState) -> tui.Action {
     if images.is_empty() {
         begin_turn(mut s, .Run(text))
     } else {
-        s.blocks[s.blocks.len() - 1].images = images.map { image => image.shown.clone() }
-        begin_turn(mut s, .RunWith { prompt: text, pictures: images.map { image => image.picture.clone() } })
+        let block_images: Vec<Shown> = []
+        let job_pictures: Vec<gambit.providers.Picture> = []
+        let sharp = s.sharp
+        std.Vec.drain_with(move images, |move image: Attached| {
+            let picture = image.picture
+            let shown = image.shown
+            if sharp {
+                block_images.push(Shown { name: shown.name, bytes: shown.bytes, small: shown.small, id: shown.id, picture: .Some(picture.clone()) })
+            } else {
+                block_images.push(shown)
+            }
+            job_pictures.push(picture)
+        })
+        s.blocks[s.blocks.len() - 1].images = block_images
+        begin_turn(mut s, .RunWith { prompt: text, pictures: job_pictures })
     }
     .Redraw
 }

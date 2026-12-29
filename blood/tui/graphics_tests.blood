@@ -1,0 +1,675 @@
+namespace gambit.tui
+
+/// 16x64 left red, right blue.
+const IMG_A: str = "iVBORw0KGgoAAAANSUhEUgAAABAAAABACAYAAAATffeWAAAAMElEQVR4nO3MsQ0AAAgCQfZfGjfQ2uQKqieXJt125J4PAAAAAAAAAAAAAAAAAN+BAd9i+GrWLv4dAAAAAElFTkSuQmCC"
+/// 400x200 top red, bottom blue.
+const IMG_B: str = "iVBORw0KGgoAAAANSUhEUgAAAZAAAADICAYAAADGFbfiAAADNElEQVR4nO3VoQ3AABADsd9/6XaGhqSRDMyP3T13DwB8de0AADYZCAARAwEgYiAARAwEgIiBABAxEAAiBgJAxEAAiBgIABEDASBiIABEDASAiIEAEDEQACIGAkDEQACIGAgAEQMBIGIgAEQMBICIgQAQMRAAIgYCQMRAAIgYCAARAwEgYiAARAwEgIiBABAxEAAiBgJAxEAAiBgIABEDASBiIABEDASAiIEAEDEQACIGAkDEQACIGAgAEQMBIGIgAEQMBICIgQAQMRAAIgYCQMRAAIgYCAARAwEgYiAARAwEgIiBABAxEAAiBgJAxEAAiBgIABEDASBiIABEDASAiIEAEDEQACIGAkDEQACIGAgAEQMBIGIgAEQMBICIgQAQMRAAIgYCQMRAAIgYCAARAwEgYiAARAwEgIiBABAxEAAiBgJAxEAAiBgIABEDASBiIABEDASAiIEAEDEQACIGAkDEQACIGAgAEQMBIGIgAEQMBICIgQAQMRAAIgYCQMRAAIgYCAARAwEgcj9oAGBSPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwDYVA8AYFM9AIBN9QAANtUDANhUDwBgUz0AgE31AAA21QMA2FQPAGBTPQCATfUAADbVAwBY9AKk6rNz0f4E4QAAAABJRU5ErkJggg=="
+
+fn base_state() -> AppState { new_state(Setup { model: "m", session: "s" }) }
+
+fn picture(data: str, name: str) -> gambit.providers.Picture {
+    gambit.providers.Picture { name: name.clone(), mime: "image/png", data: data.clone() }
+}
+
+fn state_with(data: str, mode: ImageMode) -> AppState {
+    let s = base_state()
+    let pic = picture(data, "a.png")
+    let small = gambit.pictures.preview(pic)
+    let shown = sharp_shown_of(pic, small)
+    s.blocks.push(Block { kind: .User, text: "look", images: [shown] })
+    s.sharp = true
+    s.image_mode = mode
+    s.cell_w = 8
+    s.cell_h = 16
+    s
+}
+
+fn frame(mut s: AppState, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app
+}
+
+fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+test "the way images are drawn is asked of the terminal" {
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    assert choose_mode(caps) is .Blocks
+    caps.kitty_graphics = true
+    assert choose_mode(caps) is .Blocks
+    caps.kitty_graphics_queried = true
+    // Kitty graphics goes straight to direct placements once the terminal answered.
+    assert choose_mode(caps) is .KittyDirect
+    caps.mux = .Tmux
+    assert choose_mode(caps) is .Blocks
+    caps.mux = .Screen
+    assert choose_mode(caps) is .Blocks
+    caps.mux = .Zellij
+    assert choose_mode(caps) is .Blocks
+    caps.mux = .None
+    caps.kitty_graphics_queried = false
+    assert choose_mode(caps) is .Blocks
+    // Sixel needs its own answer too.
+    let six = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    six.sixel = true
+    assert choose_mode(six) is .Blocks
+    six.sixel_queried = true
+    assert choose_mode(six) is .Sixel
+    // Forced ways trust the user, within what the multiplexer allows.
+    six.image_protocol = .Sixel
+    six.mux = .Tmux
+    assert choose_mode(six) is .Sixel
+    six.mux = .None
+    caps.image_protocol = .Kitty
+    caps.mux = .Tmux
+    assert choose_mode(caps) is .Blocks
+    caps.mux = .None
+    assert choose_mode(caps) is .KittyDirect
+    caps.image_protocol = .Blocks
+    assert choose_mode(caps) is .Blocks
+}
+
+@overflow(wrap)
+fn next_noise(state: u32) -> u32 { state * 1103515245u32 + 12345u32 }
+
+test "config and environment choose the image protocol" {
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    assert apply_choice(caps.clone(), .Some("sixel")).image_protocol is .Sixel
+    assert apply_choice(caps.clone(), .Some("KITTY")).image_protocol is .Kitty
+    assert apply_choice(caps.clone(), .Some("blocks")).image_protocol is .Blocks
+    assert apply_choice(caps.clone(), .Some("auto")).image_protocol is .Auto
+    let odd = apply_choice(caps.clone(), .Some("no-such-way"))
+    assert odd.image_protocol == caps.image_protocol
+    assert apply_choice(caps.clone(), .None).image_protocol == caps.image_protocol
+}
+
+test "cells an image fits" {
+    // A cell of 8x16 pixels: an image of 400x200 pixels fits 44x11, and 40x10 with 10x20 cells.
+    assert fit_cells(400, 200, 44, 11, 8, 16) == (44, 11)
+    assert fit_cells(400, 200, 44, 11, 10, 20) == (40, 10)
+    assert fit_cells(16, 64, 44, 11, 8, 16) == (2, 4)
+    assert fit_cells(4, 2, 44, 11, 8, 16) == (1, 1)
+    assert fit_cells(0, 2, 44, 11, 8, 16) == (0, 0)
+    assert fit_cells(10000, 10000, 1000, 1000, 8, 16) == (1000, 500)
+}
+
+test "Kitty bytes: upload, place, delete" {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    kitty_upload_into(mut out, 7, b"abc")
+    assert text_of(out.view_of()) == "\u{1b}_Ga=t,f=100,i=7,q=2,m=0;YWJj\u{1b}\\"
+    // Large data is chunked in 4096-byte base64 pieces.
+    let big = Vec.filled<u8>(5000u64, 0xabu8)
+    let chunks = std.bytes.Bytes.with_capacity(1024u64)
+    kitty_upload_into(mut chunks, 8, big.view_of())
+    let s = text_of(chunks.view_of())
+    assert s.contains("a=t,f=100,i=8,q=2,m=1;")
+    assert s.contains(",m=0;")
+    let count = s.split("\u{1b}_G").len() - 1
+    assert count == 2
+    let p = std.bytes.Bytes.with_capacity(64u64)
+    kitty_place_into(mut p, 7, 2, 2, 3, 4, 2, 1, 2, 8, 16)
+    assert text_of(p.view_of()) == "\u{1b}[4;3H\u{1b}_Ga=p,i=7,p=2,x=1,y=2,w=8,h=16,c=4,r=2,C=1,q=2\u{1b}\\"
+    let d = std.bytes.Bytes.with_capacity(64u64)
+    kitty_delete_into(mut d, 7)
+    assert text_of(d.view_of()) == "\u{1b}_Ga=d,d=I,i=7,q=2\u{1b}\\"
+    let r = std.bytes.Bytes.with_capacity(64u64)
+    kitty_remove_placements_into(mut r, 7)
+    assert text_of(r.view_of()) == "\u{1b}_Ga=d,d=i,i=7,q=2\u{1b}\\"
+}
+
+fn rgba4(list: [(u8, u8, u8, u8)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in list {
+        out.push(p.0)
+        out.push(p.1)
+        out.push(p.2)
+        out.push(p.3)
+    }
+    out
+}
+
+test "Sixel bytes: colors, transparency and runs" {
+    let one = gambit.pictures.Raster { w: 1, h: 1, rgba: rgba4([(255, 0, 0, 255)]) }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into(mut out, one, 0)
+    assert text_of(out.view_of()) == "\u{1b}Pq\"1;1;1;1#0;2;100;0;0#0@\u{1b}\\"
+    // Half-transparent red over black is darker.
+    let half = gambit.pictures.Raster { w: 1, h: 1, rgba: rgba4([(255, 0, 0, 128)]) }
+    let out2 = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into(mut out2, half, 0x000000)
+    let s = text_of(out2.view_of())
+    assert s.contains("#0;2;50;0;0")
+    // Two equal pixels in a row use a repeat, and the lower pixel is in the next band.
+    let two = gambit.pictures.Raster { w: 2, h: 7, rgba: rgba4([(255, 0, 0, 255), (255, 0, 0, 255), (0, 255, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255)]) }
+    let out3 = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into(mut out3, two, 0)
+    let s3 = text_of(out3.view_of())
+    assert s3.starts_with("\u{1b}Pq\"1;1;2;7")
+    assert s3.contains("!2@")
+    assert s3.ends_with("!2@\u{1b}\\")
+}
+
+test "half blocks stay the same without sharp support" {
+    let s = state_with(IMG_A, .Blocks)
+    let app = frame(mut s, 80, 24)
+    let text = app.text()
+    assert text.contains("▀▀")
+    assert s.image_bands.is_empty()
+    let g = Graphics.new(.Blocks)
+    let plan = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert plan.before.len() == 0 && plan.after.len() == 0 && !plan.redraw
+    assert g.finish().len() == 0
+}
+
+test "Kitty placements are placed at cells and removed when gone" {
+    let s = state_with(IMG_A, .KittyDirect)
+    let app = frame(mut s, 80, 24)
+    assert s.image_bands.len() == 4
+    assert s.image_bands[0].x == 4 && s.image_bands[0].y == 7 && s.image_bands[0].row == 0 && s.image_bands[0].rows == 4
+    let id = s.image_bands[0].id
+    let y = s.image_bands[0].y
+    let g = Graphics.new(.KittyDirect)
+    let first = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert first.redraw
+    let before = text_of(first.before.view_of())
+    let after = text_of(first.after.view_of())
+    assert before.contains("a=t,f=100,i=${id},q=2")
+    assert after.contains("\u{1b}[${y + 1};5H\u{1b}_Ga=p,i=${id},p=1,x=0,y=0,w=16,h=64,c=2,r=4,C=1,q=2")
+    let second = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert !second.redraw && second.before.len() == 0 && second.after.len() == 0
+    // Scrolling the image out of view deletes the placement and repaints the cells.
+    let s2 = s.clone()
+    for i in 0..30 {
+        s2.blocks.push(Block { kind: .Assistant, text: "line ${i}" })
+    }
+    s2.follow = true
+    let small = frame(mut s2, 40, 12)
+    assert s2.image_bands.is_empty()
+    let gone = g.plan(s2, small.rt.view.decl, small.rt.laid)
+    assert gone.redraw
+    assert text_of(gone.before.view_of()).contains("a=d,d=i,i=${id},q=2")
+    assert gone.after.len() == 0
+    // A theme change removes and redraws the image.
+    let s3 = state_with(IMG_A, .KittyDirect)
+    let app3 = frame(mut s3, 80, 24)
+    let g3 = Graphics.new(.KittyDirect)
+    let _ = g3.plan(s3, app3.rt.view.decl, app3.rt.laid)
+    g3.invalidate()
+    let _ = frame(mut s3, 80, 24)
+    let app4 = frame(mut s3, 80, 24)
+    let again = g3.plan(s3, app4.rt.view.decl, app4.rt.laid)
+    assert again.redraw
+    let done = g3.finish()
+    assert text_of(done.view_of()).contains("a=d,d=I,i=${id},q=2")
+}
+
+test "Sixel images are sent once, cropped at the edge and cleared" {
+    let s = state_with(IMG_A, .Sixel)
+    let app = frame(mut s, 80, 24)
+    let id = s.image_bands[0].id
+    let y = s.image_bands[0].y
+    let g = Graphics.new(.Sixel)
+    let first = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert first.redraw && first.before.len() == 0
+    let after = text_of(first.after.view_of())
+    assert after.contains("\u{1b}[${y + 1};5H\u{1b}Pq\"1;1;16;64")
+    let second = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert !second.redraw && second.after.len() == 0
+    // Partly visible at the bottom of a short screen: only the visible rows are sent.
+    let s2 = state_with(IMG_A, .Sixel)
+    let short = frame(mut s2, 80, 11)
+    assert s2.image_bands.len() > 0 && s2.image_bands.len() < 4
+    let g2 = Graphics.new(.Sixel)
+    let clipped = g2.plan(s2, short.rt.view.decl, short.rt.laid)
+    assert clipped.redraw && clipped.after.len() > 0
+    let after2 = text_of(clipped.after.view_of())
+    assert after2.contains("\u{1b}Pq\"1;1;16;32")
+    assert g2.finish().len() == 0
+    assert g.finish().len() == 0
+    let _ = id
+}
+
+test "the peek is sharp and hides the image behind it" {
+    let s = state_with(IMG_B, .Sixel)
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'y', mods: terminal.MOD_CTRL })
+    assert s.peek.is_some()
+    let app = frame(mut s, 100, 30)
+    assert s.peek_canvas is .Some(canvas) && canvas.cols > 44 && canvas.rows > 11
+    assert tui.canvas_area_by_tag(app.rt.view.decl, app.rt.laid, PEEK_CANVAS_TAG) is .Some(area) && !area.is_empty()
+    let g = Graphics.new(.Sixel)
+    let plan = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert plan.redraw
+    let after = text_of(plan.after.view_of())
+    let count = after.split("\u{1b}Pq").len() - 1
+    assert count == 1
+    // Without peek, another overlay hides the image as well.
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert s.peek.is_none()
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'b', mods: terminal.MOD_CTRL })
+    assert s.drawer.is_some()
+    let covered = frame(mut s, 100, 30)
+    let hidden = g.plan(s, covered.rt.view.decl, covered.rt.laid)
+    assert hidden.redraw && hidden.after.len() == 0
+}
+
+test "large images are scaled down before they are sent" {
+    // A noisy 400x400 raster cannot fit the 256 KiB limit as it is.
+    let noise = Vec.with_capacity<u8>(400u64 * 400u64 * 4u64)
+    let state = 123456789u32
+    for i in 0..(400u64 * 400u64) {
+        state = next_noise(state)
+        noise.push((state >> 16).to_u8())
+        noise.push((state >> 8).to_u8())
+        noise.push(state.to_u8())
+        noise.push(255u8)
+    }
+    let raster = gambit.pictures.Raster { w: 400, h: 400, rgba: noise }
+    let png = gambit.pictures.png_bytes(raster) ?? []
+    assert png.len() > 256 * 1024
+    let pic = picture(std.enc.base64_str(png.view_of(), .Standard), "noise.png")
+    let s = base_state()
+    let small = gambit.pictures.preview(pic)
+    let shown = sharp_shown_of(pic, small)
+    s.blocks.push(Block { kind: .User, text: "look", images: [shown] })
+    s.sharp = true
+    s.image_mode = .KittyDirect
+    s.cell_w = 8
+    s.cell_h = 16
+    let app = frame(mut s, 200, 80)
+    let g = Graphics.new(.KittyDirect)
+    let plan = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert plan.before.len() > 0
+    // The whole upload, base64 and framing included, stays within the limit.
+    assert plan.before.len() <= MAX_SHARP_BYTES
+    let second = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert second.before.len() == 0
+}
+
+test "terminal answers for Kitty graphics and Sixel reach the capabilities" {
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let bytes = std.bytes.of_str("\u{1b}[?2;0;800;600S\u{1b}_Gi=31337;OK\u{1b}\\u{1b}[?62;4;1;2c")
+    let events = app.feed_bytes(bytes.view_of())
+    let caps = app.rt.caps.clone()
+    apply_caps_replies(mut caps, events.view_of(), app.rt.rx.view_of(), 1)
+    assert caps.sixel && caps.sixel_queried
+    assert caps.kitty_graphics && caps.kitty_graphics_queried
+}
+
+test "a new theme or cell size removes old placements" {
+    let s = state_with(IMG_A, .KittyDirect)
+    let app = frame(mut s, 80, 24)
+    let g = Graphics.new(.KittyDirect)
+    let first = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert first.redraw && first.after.len() > 0
+    set_theme(mut s, 1)
+    app.rt.caps.image_protocol = .Kitty
+    let changed = refresh_images(mut s, mut app.rt, mut g)
+    assert changed && !s.laid.is_empty()
+    let app2 = frame(mut s, 80, 24)
+    let plan = g.plan(s, app2.rt.view.decl, app2.rt.laid)
+    assert plan.redraw && plan.after.len() > 0
+    // A cell size that is now known changes how many cells the image takes.
+    assert update_cell_size(mut s, 80, 24, 1600, 960)
+    assert s.cell_w == 20 && s.cell_h == 40
+    app2.rt.caps.image_protocol = .Kitty
+    let changed2 = refresh_images(mut s, mut app2.rt, mut g)
+    assert changed2 && !s.laid.is_empty()
+    let app3 = frame(mut s, 80, 24)
+    let plan2 = g.plan(s, app3.rt.view.decl, app3.rt.laid)
+    assert plan2.redraw
+}
+
+test "leaving Kitty deletes stored images" {
+    let s = state_with(IMG_A, .KittyDirect)
+    let app = frame(mut s, 80, 24)
+    let g = Graphics.new(.KittyDirect)
+    let _ = g.plan(s, app.rt.view.decl, app.rt.laid)
+    g.set_mode(.Blocks)
+    let next = g.plan(s, app.rt.view.decl, app.rt.laid)
+    let before = text_of(next.before.view_of())
+    assert before.contains("a=d,d=I,i=")
+    assert g.finish().len() == 0
+}
+
+test "large Sixel images also stay within the byte limit" {
+    let noise = Vec.with_capacity<u8>(400u64 * 400u64 * 4u64)
+    let state = 123456789u32
+    for i in 0..(400u64 * 400u64) {
+        state = next_noise(state)
+        noise.push((state >> 16).to_u8())
+        noise.push((state >> 8).to_u8())
+        noise.push(state.to_u8())
+        noise.push(255u8)
+    }
+    let raster = gambit.pictures.Raster { w: 400, h: 400, rgba: noise }
+    let png = gambit.pictures.png_bytes(raster) ?? []
+    let pic = picture(std.enc.base64_str(png.view_of(), .Standard), "noise.png")
+    let s = base_state()
+    let small = gambit.pictures.preview(pic)
+    let shown = sharp_shown_of(pic, small)
+    s.blocks.push(Block { kind: .User, text: "look", images: [shown] })
+    s.sharp = true
+    s.image_mode = .Sixel
+    s.cell_w = 8
+    s.cell_h = 16
+    let app = frame(mut s, 200, 80)
+    let g = Graphics.new(.Sixel)
+    let plan = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert plan.redraw && plan.after.len() > 0
+    assert plan.after.len() <= MAX_SHARP_BYTES + 64
+}
+
+test "terminal replies never become typed text" {
+    let s = base_state()
+    s.input.set_text("seed")
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let parts: [str; 3] = [
+        "\u{1b}[?2;0;800;600S\u{1b}_Gi=31337;EINV",
+        "AL:bad\u{1b}\\\u{1b}[?62;4",
+        ";1;2c",
+    ]
+    let typed = false
+    for part in parts {
+        let bytes = std.bytes.of_str(part)
+        let events = app.feed_bytes(bytes.view_of())
+        for ev in events {
+            if ev is .Key {
+                typed = true
+            }
+            let _ = handle_event(mut s, ev, app.rt.rx.view_of(), 7)
+        }
+    }
+    assert !typed
+    assert s.input.text() == "seed"
+    assert s.now == 7
+}
+
+test "sharp images have to be asked for" {
+    assert wants_sharp(.Some("auto")) && wants_sharp(.Some(" Kitty ")) && wants_sharp(.Some("sixel"))
+    assert !wants_sharp(.None) && !wants_sharp(.Some("blocks")) && !wants_sharp(.Some("what"))
+}
+
+fn pct(v: u32) -> u32 { (v * 100 + 127) / 255 }
+fn unpct(p: u32) -> u32 { p * 255 / 100 }
+fn sixel_roundtrip(c: u32) -> (u32, u32, u32) {
+    (unpct(pct((c >> 16) & 255)), unpct(pct((c >> 8) & 255)), unpct(pct(c & 255)))
+}
+fn abs_diff(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+fn nearest_color(colors: Vec<u32>, rgb: u32) -> u32 {
+    let best = colors[0]
+    let best_d = 1_000_000_000i64
+    let r = ((rgb >> 16) & 255).to_i64()
+    let g = ((rgb >> 8) & 255).to_i64()
+    let b = (rgb & 255).to_i64()
+    for c in colors {
+        let dr = ((c >> 16) & 255).to_i64() - r
+        let dg = ((c >> 8) & 255).to_i64() - g
+        let db = (c & 255).to_i64() - b
+        let d = dr * dr + dg * dg + db * db
+        if d < best_d { best_d = d; best = c }
+    }
+    best
+}
+
+test "Sixel keeps dark reds and greens red and green" {
+    let dark_red = 0x3d1421u32
+    let dark_green = 0x1f2d1au32
+    let few = gambit.pictures.Raster { w: 2, h: 2, rgba: rgba4([(61, 20, 33, 255), (31, 45, 26, 255), (61, 20, 33, 255), (31, 45, 26, 255)]) }
+    let pal = sixel_palette(few, 0)
+    assert pal.colors.len() == 2 && pal.colors[0] == dark_red && pal.colors[1] == dark_green
+    let dr = sixel_roundtrip(dark_red)
+    let dg = sixel_roundtrip(dark_green)
+    assert dr.0 > dr.1 && dr.0 > dr.2 && dg.1 > dg.0 && dg.1 > dg.2
+    assert abs_diff(dr.0, 61) <= 7 && abs_diff(dr.1, 20) <= 7 && abs_diff(dr.2, 33) <= 7
+    assert abs_diff(dg.0, 31) <= 7 && abs_diff(dg.1, 45) <= 7 && abs_diff(dg.2, 26) <= 7
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    sixel_into(mut out, few, 0)
+    let text = text_of(out.view_of())
+    assert text.contains("#0;2;24;8;13") && text.contains("#1;2;12;18;10")
+    // Many colours: the dark colours stay red and green, and at most 256 colours are used.
+    let pixels = Vec.with_capacity<u8>(40u64 * 40u64 * 4u64)
+    for i in 0..40u64 * 40u64 {
+        let (r, g, b): (u8, u8, u8) = if i < 200 {
+            (61, 20, 33)
+        } else if i < 400 {
+            (31, 45, 26)
+        } else {
+            let k = i - 400
+            ((100 + (k * 37) % 151).to_u8(), (100 + (k * 59) % 157).to_u8(), (100 + (k * 83) % 149).to_u8())
+        }
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255)
+    }
+    let many = gambit.pictures.Raster { w: 40, h: 40, rgba: pixels }
+    let pal2 = sixel_palette(many, 0)
+    assert pal2.colors.len() > 1 && pal2.colors.len() <= 256
+    let red = sixel_roundtrip(nearest_color(pal2.colors, dark_red))
+    let green = sixel_roundtrip(nearest_color(pal2.colors, dark_green))
+    assert red.0 > red.1 && red.0 > red.2
+    assert green.1 > green.0 && green.1 > green.2
+    let out2 = std.bytes.Bytes.with_capacity(1024u64)
+    sixel_into(mut out2, many, 0)
+    let text2 = text_of(out2.view_of())
+    assert text2.split(";2;").len() - 1 <= 256
+    // The same input always gives the same bytes.
+    let out3 = std.bytes.Bytes.with_capacity(1024u64)
+    sixel_into(mut out3, many, 0)
+    assert std.bytes.eq(out2.view_of(), out3.view_of())
+}
+
+test "Sixel keeps 256 colours exactly and takes a crop's palette from the whole picture" {
+    let pixels = Vec.with_capacity<u8>(1024u64 * 4u64)
+    for i in 0..256u32 {
+        for _ in 0..4 {
+            pixels.push(i.to_u8())
+            pixels.push(((i * 3) % 256).to_u8())
+            pixels.push(((i * 7) % 256).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    let exact = gambit.pictures.Raster { w: 32, h: 32, rgba: pixels }
+    let pal = sixel_palette(exact, 0)
+    assert pal.colors.len() == 256
+    for i in 0..256u32 {
+        assert pal.colors[i.to_u64()] == i << 16 | ((i * 3) % 256) << 8 | ((i * 7) % 256)
+    }
+    // 512 exact colours all in the 5-bit bin of #3d1421: only 256 are used.
+    let full_px = Vec.with_capacity<u8>(512u64 * 4u64)
+    for i in 0..512u64 {
+        full_px.push((56 + i % 8).to_u8())
+        full_px.push((16 + (i / 8) % 8).to_u8())
+        full_px.push((32 + (i / 64) % 8).to_u8())
+        full_px.push(255u8)
+    }
+    let full = gambit.pictures.Raster { w: 32, h: 16, rgba: full_px }
+    let crop = gambit.pictures.Raster { w: 1, h: 1, rgba: rgba4([(61, 20, 33, 255)]) }
+    let full_pal = sixel_palette(full, 0)
+    let crop_pal = sixel_palette(crop, 0)
+    assert full_pal.colors.len() == 1 && crop_pal.colors.len() == 1
+    assert crop_pal.colors[0] == 0x3d1421u32 && full_pal.colors[0] != 0x3d1421u32
+    let with_full = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into_palette(mut with_full, crop, 0, full_pal)
+    let own = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into(mut own, crop, 0)
+    assert !std.bytes.eq(with_full.view_of(), own.view_of())
+    let c = full_pal.colors[0]
+    let expected = "#0;2;${pct((c >> 16) & 255)};${pct((c >> 8) & 255)};${pct(c & 255)}"
+    assert text_of(with_full.view_of()).contains(expected)
+}
+
+test "the cursor goes back in the same write after graphics" {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    kitty_place_into(mut out, 7, 1, 2, 3, 2, 1, 0, 0, 1, 1)
+    return_cursor_into(mut out, 5, 2)
+    assert text_of(out.view_of()).ends_with("\u{1b}[3;6H")
+    let none = std.bytes.Bytes.with_capacity(8u64)
+    return_cursor_into(mut none, 5, 2)
+    assert none.len() == 0
+}
+
+test "Sixel leaves no empty runs at the end of a colour and no line feed after the last band" {
+    let row = gambit.pictures.Raster { w: 4, h: 1, rgba: rgba4([(255, 0, 0, 255), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)]) }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into(mut out, row, 0)
+    let s = text_of(out.view_of())
+    assert s == "\u{1b}Pq\"1;1;4;1#0;2;100;0;0#1;2;0;0;0#0@$#1?!3@\u{1b}\\"
+}
+
+test "pictures are kept only when sharp images are on" {
+    let pic = picture(IMG_A, "a.png")
+    let small = gambit.pictures.preview(pic)
+    let plain = shown_of(pic, small)
+    assert plain.picture is .None && plain.id == 0
+    let records: Vec<gambit.session.Record> = []
+    records.push(gambit.session.Record {
+        id: "r", role: "user", content: "look",
+        metadata: .Some(gambit.session.Metadata { attachments: [gambit.session.Attachment { id: "a", name: "a.png", mediaType: "image/png", data: IMG_A }] }),
+    })
+    let off = blocks_for(records, false)
+    assert off[0].images[0].picture is .None && off[0].images[0].id == 0
+    let on = blocks_for(records, true)
+    assert on[0].images[0].picture is .Some(_) && on[0].images[0].id != 0
+    let s = base_state()
+    s.sharp = true
+    let pic2 = picture(IMG_A, "a.png")
+    let small2 = gambit.pictures.preview(pic2)
+    apply_msg(mut s, .Attach { picture: pic2, small: small2 })
+    assert s.images.len() == 1 && s.images[0].shown.picture is .None && s.images[0].shown.id != 0
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'y', mods: terminal.MOD_CTRL })
+    let .Some(peek) = s.peek else { assert false; return }
+    match peek.sights[0] {
+        .Image { shown, .. } => assert shown.picture is .None && shown.id != 0,
+        .Text { .. } => assert false,
+    }
+}
+
+test "a theme change does not change the cells of images" {
+    let dark = ImageStyle { mode: .KittyDirect, cell_w: 8, cell_h: 16, bg: 0x101010 }
+    let light = ImageStyle { mode: .KittyDirect, cell_w: 8, cell_h: 16, bg: 0xf0f0f0 }
+    assert image_key(dark) == image_key(light)
+    assert image_key(ImageStyle { mode: .Blocks, cell_w: 8, cell_h: 16, bg: 0 }) == 0
+    assert image_key(ImageStyle { mode: .KittyDirect, cell_w: 10, cell_h: 20, bg: 0 }) != image_key(dark)
+}
+
+test "the image cache keeps shown images, drops the rest and clears on a new conversation" {
+    let sa = state_with(IMG_A, .KittyDirect)
+    let appa = frame(mut sa, 80, 24)
+    let g = Graphics.new(.KittyDirect)
+    g.limit = 1
+    let first = g.plan(sa, appa.rt.view.decl, appa.rt.laid)
+    assert first.before.len() > 0 && g.asset_count() == 1
+    let ida = sa.image_bands[0].id
+    let sb = state_with(IMG_B, .KittyDirect)
+    let appb = frame(mut sb, 80, 24)
+    let second = g.plan(sb, appb.rt.view.decl, appb.rt.laid)
+    let idb = sb.image_bands[0].id
+    let before2 = text_of(second.before.view_of())
+    assert before2.contains("a=d,d=I,i=${ida},") && before2.contains("a=t,f=100,i=${idb},")
+    assert g.asset_count() == 1
+    let sc = state_with(IMG_A, .KittyDirect)
+    sc.session = "other"
+    let appc = frame(mut sc, 80, 24)
+    let third = g.plan(sc, appc.rt.view.decl, appc.rt.laid)
+    let before3 = text_of(third.before.view_of())
+    assert before3.contains("a=d,d=I,i=${idb},") && before3.contains("a=t,f=100,i=${ida},")
+    assert g.asset_count() == 1
+    let done = g.finish()
+    let done_text = text_of(done.view_of())
+    assert done_text.contains("a=d,d=I,i=${ida},") && !done_text.contains("a=d,d=I,i=${idb},")
+}
+
+test "an image on screen is never thrown out of the cache" {
+    let s = state_with(IMG_A, .KittyDirect)
+    let pic_b = picture(IMG_B, "b.png")
+    let small_b = gambit.pictures.preview(pic_b)
+    s.blocks[0].images.push(sharp_shown_of(pic_b, small_b))
+    let app = frame(mut s, 80, 24)
+    let g = Graphics.new(.KittyDirect)
+    g.limit = 1
+    let _ = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert g.asset_count() == 2
+    let done = text_of(g.finish().view_of())
+    let ids: Vec<u32> = []
+    for band in s.image_bands { if !ids.contains(band.id) { ids.push(band.id) } }
+    assert ids.len() == 2
+    for id in ids { assert done.contains("a=d,d=I,i=${id},") }
+}
+
+/// Passes what a terminal sends on as the screen loop does.
+priv fn type_in(mut app: tui.TestApp<Msg>, mut s: AppState, mut g: Graphics, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let events: Vec<terminal.Event> = []
+    app.rt.step_bytes(bytes.view_of(), 1, mut events)
+    let _ = pass_events(mut app.rt, mut s, mut g, events.view_of(), 1, { mut s, mut v => draw(mut s, mut v) }, { mut _s, move _msg => tui.Action.None }, { mut s, ev, bytes => handle_event(mut s, ev, bytes, 1) })
+}
+
+test "a key is drawn at once, whatever comes right after it" {
+    let s = base_state()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let g = Graphics.new(.Blocks)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert !app.rt.is_dirty()
+    // An answer nobody waits for, in the same read.
+    type_in(mut app, mut s, mut g, "z\u{1b}[?997;7n")
+    assert s.input.text() == "z" && app.rt.is_dirty()
+    // Nothing to draw stays nothing to draw.
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    type_in(mut app, mut s, mut g, "\u{1b}[?997;7n\u{1b}[?997;7n")
+    assert !app.rt.is_dirty()
+}
+
+test "an image stays when text across it is marked" {
+    let s = state_with(IMG_B, .Sixel)
+    let _ = frame(mut s, 100, 30)
+    let before = s.image_bands.clone()
+    assert before.len() > 3
+    s.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 6, col: 20 } })
+    let _ = frame(mut s, 100, 30)
+    assert s.image_bands == before
+}
+
+test "a terminal that answers late does not lose its Sixel images" {
+    let s = state_with(IMG_B, .Sixel)
+    let app = frame(mut s, 100, 30)
+    let g = Graphics.new(.Sixel)
+    assert g.plan(s, app.rt.view.decl, app.rt.laid).after.len() > 0
+    assert g.plan(s, app.rt.view.decl, app.rt.laid).after.len() == 0
+    // Blood writes every cell again when it learns what the terminal is.
+    type_in(mut app, mut s, mut g, "\u{1b}P>|foot(1.20.0)\u{1b}\\")
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    let plan = g.plan(s, app.rt.view.decl, app.rt.laid)
+    assert plan.redraw && plan.after.len() > 0
+}
+
+/// The size of the last Sixel image in some output.
+priv fn sixel_size(out: str) -> (u64, u64) {
+    let at = out.rfind("\u{1b}Pq\"1;1;") ?? return (0, 0)
+    let rest = out[at + 8..std.num.min(out.len(), at + 30)].clone()
+    let parts: Vec<str> = rest.split("#")[0].split(";").map { part => part.clone() }
+    (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+}
+
+test "the preview of a photo fills its frame on a screen with small pixels" {
+    // 1200x900 with soft colours: 60 by 23 cells of 20x40 pixels.
+    let rgba = Vec.with_capacity<u8>(1200u64 * 900 * 4)
+    for y in 0..900u64 {
+        for x in 0..1200u64 {
+            rgba.push((x / 5).to_u8())
+            rgba.push((y / 4).to_u8())
+            rgba.push(((x + y) / 9).to_u8())
+            rgba.push(255u8)
+        }
+    }
+    let png = gambit.pictures.png_bytes(gambit.pictures.Raster { w: 1200, h: 900, rgba }) ?? []
+    let s = state_with(std.enc.base64_str(png.view_of(), .Standard), .Sixel)
+    s.cell_w = 20
+    s.cell_h = 40
+    open_peek(mut s)
+    let app = frame(mut s, 150, 50)
+    let g = Graphics.new(.Sixel)
+    let plan = g.plan(s, app.rt.view.decl, app.rt.laid)
+    let (w, h) = sixel_size(text_of(plan.after.view_of()))
+    assert w > 1_000 && h > 750
+}
