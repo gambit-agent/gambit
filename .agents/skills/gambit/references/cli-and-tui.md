@@ -16,7 +16,7 @@ gambit --help | --version
 | `-c`, `--continue` | Go on with the latest conversation of this project |
 | `-r`, `--resume [ID]` | Go on with a saved conversation; without an id, choose one (terminal UI) |
 | `--agent NAME` | Run the whole conversation as an agent; see below |
-| `--model ID` | Model for this run instead of the saved choice |
+| `-m`, `--model ID` | Model for this run instead of the saved choice |
 | `--permission-mode MODE` | `Normal`, `Plan`, `Auto-accept` or `acceptEdits` |
 
 Opening a folder for the first time asks whether to trust it; see `permissions-and-hooks.md`.
@@ -46,7 +46,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The run waits for background agents and goes on with their results.
 - `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose`, `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`.
 - The exit code is 0 when it worked, otherwise not 0.
-- `/agents`, `/compact`, `/context`, `/cost`, `/goal`, `/hooks`, `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/review`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
+- `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only lists), `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 
 ## Installing and updating
 
@@ -68,6 +68,8 @@ Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) a
 | `chatgpt` (Plus or Pro, signs in with a code) | `chatgpt:<model>` | none |
 | `zai` (Coding Plan) | `zai:<model>` | `ZAI_API_KEY` |
 | `lmstudio` (local, no key) | `lmstudio:<model>` | `LMSTUDIO_BASE_URL` |
+| `ollama` (local, no key) | `ollama:<model>` | `OLLAMA_HOST` |
+| `bedrock` (Amazon) | `bedrock:<model or profile id>` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys, or a profile |
 
 `codex/<model>` uses the login of the `codex` program. A provider connected with `/connect` comes before the environment.
 
@@ -91,6 +93,11 @@ Type `/` for the list. Commands written as files are in it too.
 | `/diff` | Look through what has changed (`Ctrl+G`) |
 | `/redo` | Bring back what `Esc Esc` just undid, files included |
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
+| `/rename [title]` | Give the conversation a title; alone, show it |
+| `/recap` | Show what was asked, done and left open. One request to the model; the conversation stays as it is |
+| `/export [full] [file]` | Write the conversation as Markdown. `full` adds thinking and tool output. Check it for secrets before sharing |
+| `/import [setup\|memory\|chats]` | Bring MCP servers, hooks, rules, memories and chats from Claude Code. Shows the list and asks first |
+| `/side <question>`, `/btw <question>` | Ask beside the conversation, also while Gambit works; see below |
 | `/skill <name> [task]` | Use a skill |
 | `/memory`, `/memory forget <name>` | Show saved memories, or forget one |
 | `/goal <goal>` | Work until it is reached. `/goal set` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
@@ -98,7 +105,9 @@ Type `/` for the list. Commands written as files are in it too.
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
-| `/agents`, `/hooks`, `/plugins`, `/mcp`, `/lsp` | Show what is set up. They change nothing |
+| `/auto-review [on\|off]`, `/approve` | Have a model judge risky calls first; allow the call it denied last once. See `permissions-and-hooks.md` |
+| `/mcp login <name>`, `/mcp logout <name>` | Sign in to an MCP server in the browser, and out again |
+| `/agents`, `/hooks`, `/plugins`, `/mcp`, `/lsp`, `/sandbox` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
 
@@ -113,6 +122,8 @@ Type `/` for the list. Commands written as files are in it too.
 | `@template [args]` at the start | Use a prompt template |
 
 Images: `Ctrl+V` takes one from the clipboard, and image files can be dropped on the terminal. Long pastes are folded into `[Pasted text]`. A message sent while Gambit works is read before the model's next step; `Up` takes one back that still waits. Images have to wait until the turn has ended.
+
+Images are drawn in coloured blocks. `"imageProtocol": "auto"` in `config.json` draws them sharply in terminals that say they can (Kitty graphics or Sixel).
 
 ## Keys
 
@@ -131,6 +142,7 @@ Images: `Ctrl+V` takes one from the clipboard, and image files can be dropped on
 | `Ctrl+O` | Show or fold what tools did |
 | `Ctrl+B` | Activity: agents, commands, loops |
 | `Ctrl+G` | Changes |
+| `Ctrl+T` | In a side conversation: put its last answer into the composer |
 | `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll |
 | Drag | Copy text |
 
@@ -141,6 +153,10 @@ Images: `Ctrl+V` takes one from the clipboard, and image files can be dropped on
 
 The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
+## Side conversations
+
+`/side <question>` opens a view of its own, marked `SIDE`, that knows the conversation up to then. The main turn goes on. It can only read: files, searches, language servers and the web. More questions go to the same one. `Esc` closes it and stops only its own answer; `/side` alone opens the last one again. Nothing of it enters the main conversation, and it is not saved. It ends with the conversation it was asked in. Its cost counts there, in a line of its own.
+
 ## Undo
 
 `Esc Esc` goes back to before the last message, restores the files Gambit changed since and stops the work started since. It works after a restart, too. It does not undo what shell commands did, nor changes in worktrees. `/redo` works until the next message.
@@ -149,5 +165,5 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 - When the window is 85% full, older messages are summarized. The user's requests, active skills, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
 - `/context` shows estimates, and what the provider counted for the last request.
-- OpenRouter tells the real cost. OpenAI and Anthropic are worked out from list prices. ChatGPT, Codex, Z.AI and LM Studio count as nothing.
+- OpenRouter tells the real cost. OpenAI, Anthropic and Bedrock are worked out from list prices. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.

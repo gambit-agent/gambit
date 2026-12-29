@@ -1,0 +1,68 @@
+namespace gambit.tui
+
+/// Stops at once, so a server that would start is not waited for.
+layer Frontend.SideOutside: gambit.agent.Frontend {
+    fn show(event: gambit.agent.Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { true }
+}
+
+test "a side conversation neither starts MCP servers nor takes their warnings" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-side-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let file = gambit.paths.join(root, "mcp-servers.json")
+        std.sys.write_text(file, "{\"servers\":{\"srv\":{\"command\":\"no-such-server-for-side-test\"}}}")?
+        let hub_state = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let hub_queue = std.sync.Channel.new<u64>(4)
+        let hub_changed = gambit.bell.Bell.new()
+        let hub = gambit.mcp.Hub { state: hub_state, queue: hub_queue, changed: hub_changed }
+        hub.warn("for the main conversation")
+        let lsp_state = std.sync.Mutex.new(gambit.lsp.HubState.new(root, false, "", []))
+        let lsp_queue = std.sync.Channel.new<u64>(0)
+        let lsp_changed = gambit.bell.Bell.new()
+        let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_queue, changed: lsp_changed }
+        let outer = gambit.agent.Outer { mcp: hub, lsp }
+        let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<gambit.agent.News>(0)
+        let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
+        board.open("s")
+        let side_cfg = gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s", mcp_file: file.clone(), me: "side-1", side: true }
+        let side_reach = gambit.agent.reach_of(side_cfg.clone(), board)
+        let side_names = provide { gambit.agent.Outside.Live(side_reach), Frontend.SideOutside } {
+            gambit.agent.Outside.tools().map { tool => tool.function.name.clone() }
+        }
+        assert hub_queue.try_recv().is_err()
+        assert hub.take_warnings() == ["for the main conversation"]
+        // With nothing connected yet, the same tools as the main conversation knows.
+        let known = gambit.agent.known_tools(side_cfg, .Some(hub)).map { tool => tool.function.name.clone() }
+        assert side_names == known
+        // The main conversation still starts the server and takes the warning.
+        hub.warn("again for main")
+        let main_cfg = gambit.agent.AgentConfig { side: false, me: "", ..side_cfg.clone() }
+        let main_reach = gambit.agent.reach_of(main_cfg, board)
+        let _ = provide { gambit.agent.Outside.Live(main_reach), Frontend.SideOutside } {
+            gambit.agent.Outside.tools()
+        }
+        assert hub_queue.try_recv().is_ok()
+        assert hub.take_warnings().is_empty()
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        let _ = std.sync.Mutex.into_inner(move hub_state)
+        let _ = std.sync.Mutex.into_inner(move lsp_state)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move hub_queue)
+        std.sync.Channel.release(move lsp_queue)
+    }
+}

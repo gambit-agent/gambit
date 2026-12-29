@@ -2,7 +2,6 @@
 namespace gambit.tui
 
 /// Whoever may have to ask the user.
-@derive(Copy)
 pub struct Desk {
     pub line: Line,
     pub controls: view Controls,
@@ -11,6 +10,8 @@ pub struct Desk {
     pub asking: view std.sync.Semaphore,
     pub board: view gambit.agent.Board,
     pub review: gambit.guardian.Watch,
+    /// What side conversations start from: the main conversation as it is now.
+    pub side_base: view std.sync.Mutex<gambit.agent.AgentConfig>,
 }
 
 /// Shows a question and waits for the answer. `.None` when Gambit closes, or when `wanted` says that
@@ -254,13 +255,14 @@ fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: st
     // Twice as much can still be too little after an expensive request.
     let next = std.num.max(reached.limit * 2.0, (reached.spent * 150.0).ceil() / 100.0)
     let (raise, lift, stop) = ("Raise to ${gambit.usage.money(next)}", "No limit here", "Stop")
+    let stop_about = if args.side { "Stop this side answer. The main conversation goes on." } else { "Stop the current work, background agents included. Nothing done so far is lost." }
     let question = gambit.tools.Question {
         question: "This conversation has cost ${gambit.usage.money(reached.spent)}, and its limit is ${gambit.usage.money(reached.limit)}. Go on?",
         header: "Spending",
         options: [
             gambit.tools.Choice { label: raise.clone(), description: "Continue, and ask again at the new limit." },
             gambit.tools.Choice { label: lift.clone(), description: "Continue without a limit in this conversation." },
-            gambit.tools.Choice { label: stop.clone(), description: "Stop the current work, background agents included. Nothing done so far is lost." },
+            gambit.tools.Choice { label: stop.clone(), description: stop_about.clone() },
         ],
     }
     let answer = match desk.put(ready, "question", question.question, Msg.AskAll { who: who.clone(), questions: [question.clone()] }, wanted) {
@@ -269,7 +271,10 @@ fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: st
     }
     let limit: Option<f64> = if answer == raise { .Some(next) } else { gambit.usage.parse_amount(answer) }
     if answer != lift && (limit ?? 0.0) <= reached.spent {
-        set_halted(desk.controls, true)
+        // A side conversation ends only its own answer; the main one goes on.
+        if !args.side {
+            set_halted(desk.controls, true)
+        }
         return refused("The user stopped the work.")
     }
     if book.set_limit(limit) { said("The user raised the limit.") } else { refused("The new limit could not be saved.") }

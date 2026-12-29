@@ -44,6 +44,7 @@ Type `/` for the list.
 | `/review` | [Have a change checked](review.md) |
 | `/team`, `/workflow`, `/swarm` | [Have several agents work](agents.md) |
 | `/loop` | [Repeat a prompt](#loops) |
+| `/side <question>`, `/btw <question>` | [Ask beside the conversation](#side-conversations) in a view of its own. `/side` alone opens the last one |
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
@@ -111,6 +112,19 @@ Long commands such as test runs, builds and servers can also start in the backgr
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
 The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
+
+## Side conversations
+
+`/side <question>` (or `/btw <question>`) asks beside the main conversation, whether Gambit is working or idle. The answer comes in a view of its own, marked `SIDE`, which knows the main conversation up to then as the model saw it. The main turn goes on untouched in the background.
+
+- Write more questions in that view, also while it is still at work; they go to the same side conversation. **Esc** closes the view and stops the side conversation, never the main turn. The main conversation is as it was, with everything that happened meanwhile.
+- `/side` alone opens the last side conversation again while Gambit is open.
+- A side conversation only looks. It can use `read`, `glob`, `grep`, `lsp`, `webFetch` and `webSearch` under the usual permission rules. It cannot change files, run commands, or start agents, in any permission mode; a call of another tool is refused before hooks hear of it.
+- Hooks that guard or change what it does still run: `PreToolUse`, `PostToolUse`, `PreModel`, `PostModel`, `PreCompact`, `PostCompact`, `PreConnect` and the like. Hooks that report the end of the main work, such as `Stop`, `SubagentStop` and their failures, do not run for a side conversation.
+- Nothing of it enters the main conversation: not its messages, saved file, todos or goal. **Ctrl+T** in the side view puts its last answer into the composer, to edit and send yourself if you want.
+- Its requests start as the main conversation's do, so the provider's cache is used. What it costs counts in this conversation's usage and against its spending limit; the sidebar shows it in a line of its own.
+- A side conversation belongs to the conversation it was asked in. It ends when you open another one, start a new one or undo a message.
+- Side conversations are not saved. They disappear when Gambit is closed; reopening Gambit or switching conversation leaves none. They need the terminal UI: `gambit -p` and editors answer that `/side` needs it.
 
 ## Undo
 

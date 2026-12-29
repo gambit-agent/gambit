@@ -23,7 +23,8 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 |---|---|---|---|
 | Theme, sidebar | `~/.gambit/config.json` | After a restart | `/themes`, `/sidebar` |
 | Spending limit for all conversations | `config.json`, `spendingLimit` | At once | `/cost limit <amount> everywhere` |
-| Thinking, next steps, model for summaries | `config.json` | After a restart | |
+| Thinking, next steps, model for summaries, sandbox, images | `config.json` | After a restart | |
+| Auto-review | `config.json`, `autoReview` | At once with the command | `/auto-review on\|off` |
 | Provider keys | `config.json`, `providers` | At once | `/connect [provider]` |
 | Model, how hard it thinks, host | `~/.gambit/model-selection.json` | After a restart | `/model` |
 | Permission rules | `~/.gambit/permission-rules.json`, `.gambit/permissions.json` | With the next call | `/permissions allow\|ask\|deny <rule> [everywhere]`, `/permissions remove <rule>` |
@@ -34,6 +35,7 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 | Language servers | `~/.gambit/lsp-servers.json`: `{"servers": {"php": {"command": "intelephense", "args": ["--stdio"], "extensions": [".php"], "rootFiles": ["composer.json"]}, "rust": {"enabled": false}}}` | After a restart | `/lsp` shows them |
 | Own agents | `.gambit/agents/`, `~/.gambit/agents/` | With the next use | `/agents` shows them |
 | Slash commands, templates | `.gambit/commands/`, `.gambit/prompts/`, and the same in `~/.gambit/` | With the next use | |
+| All of this from Claude Code | | | `/import` |
 | Skills | `.agents/skills/`, `.gambit/skills/`, `~/.gambit/skills/` | With the next use | |
 | Memories | `~/.gambit/memory/` | With the next message | `# <note>`, `/memory forget <name>` |
 

@@ -154,7 +154,7 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
         out.push(def<RunForEachArgs>("runForEach", FOR_EACH.clone()))
         out.push(def<RunAgentsArgs>("runAgents", "Run independent agents with different assignments concurrently, 50 at most. For the same work on many things use runForEach. Assign disjoint files to workers. With background:true, their results are reported to you when they finish; use waitForTasks only when you cannot continue without them.${catalog}"))
         out.push(def<SpawnAgentArgs>("spawnAgent", "Spawn one delegated agent task. Use for substantial independent work; background true returns a task id and reports the result to you when the agent finishes, otherwise this waits and includes output. Continue an agent later with sendMessage. Prefer runAgents for several parallel agents.${catalog}"))
-        if cfg.me.is_empty() {
+        if cfg.me.is_empty() || cfg.side {
             out.append_move(lead_defs(catalog))
             out.push(workflow_def())
             if !cfg.ends_with_turn {
@@ -224,7 +224,7 @@ enum Waited {
 }
 
 /// Waits for tasks. `any` is content with one of them.
-fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: Option<u64>) -> Waited needs { Frontend } {
+fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: Option<u64>, offer: || -> ()) -> Waited needs { Frontend } {
     let start = std.perf.now_ns()
     for id in ids {
         board.await_task(id, true)
@@ -256,6 +256,7 @@ fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: 
             result = .TimedOut
             break
         }
+        offer()
         board.pause_since(seen)
     }
     // Work that ends from here on is reported, unless it already has been waited for.
@@ -378,7 +379,7 @@ fn spawn_agent(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
 
 /// Waits for one agent and answers with what it said.
 fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str) -> str needs { Frontend } fails { gambit.tools.ToolError } {
-    match wait_for(cfg, board, [id.clone()], false, .None) {
+    match wait_for(cfg, board, [id.clone()], false, .None, { => () }) {
         .Stopped => {
             board.stop(id)
             fail gambit.tools.ToolError { message: "[the agent was stopped by the user]" }
@@ -622,7 +623,7 @@ fn start_batch(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
 
 /// Waits for a batch. `.Some` is the answer of a wait that a message has ended.
 fn wait_for_batch(cfg: AgentConfig, board: Board, ids: Vec<str>) -> Option<str> needs { Frontend } fails { gambit.tools.ToolError } {
-    match wait_for(cfg, board, ids, false, .None) {
+    match wait_for(cfg, board, ids, false, .None, { => () }) {
         .Stopped => {
             for id in ids {
                 board.stop(id)
@@ -697,7 +698,7 @@ fn run_for_each(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
 
 /// A task of this conversation.
 fn known_task(cfg: AgentConfig, board: Board, id: str) -> Task fails { gambit.tools.ToolError } {
-    if board.task(id.trim()) is .Some(task) && task.session == cfg.session {
+    if board.task(id.trim()) is .Some(task) && task.session == cfg.session && !(task.kind is .Side) {
         return task
     }
     fail gambit.tools.ToolError { message: "Task not found: ${id}" }
@@ -759,7 +760,7 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
         open = []
     }
     let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(gambit.tools.nanos(ms)) } else { .None }
-    let note = match wait_for(cfg, board, open, is_any, limit) {
+    let note = match wait_for(cfg, board, open, is_any, limit, { => () }) {
         .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
         .Interrupted => "${interrupt_note(cfg)} What is still running is reported to you when it finishes.\n\n",
         .TimedOut => "The time is up; not everything has finished.\n\n",
@@ -805,7 +806,7 @@ fn write_stdin(cfg: AgentConfig, board: Board, args: gambit.tools.WriteStdinArgs
 }
 
 /// Runs a command on the board, so that a message can end the wait for it.
-fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs, messages: Vec<gambit.providers.Message>, upto: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
     let command = gambit.tools.command_of(cfg.workspace, args)?
     let background = args.background ?? false
     let id = new_id()?
@@ -828,7 +829,7 @@ fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> str
         }
         return "${started}${note}"
     }
-    match wait_for(cfg, board, [id.clone()], false, .None) {
+    match wait_for(cfg, board, [id.clone()], false, .None, { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }) {
         .Stopped => {
             board.stop(id)
             fail gambit.tools.ToolError { message: "[command stopped by the user]" }
@@ -852,7 +853,7 @@ fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> str
 }
 
 /// Runs a tool of the board, or `bash` on it. `.None` when it is another tool.
-fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, name: str, arguments: str) -> Option<gambit.tools.ToolResult> needs {
+fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, name: str, arguments: str, messages: Vec<gambit.providers.Message>, upto: u64) -> Option<gambit.tools.ToolResult> needs {
     Frontend,
     std.sys.Fs,
     std.sys.Process,
@@ -865,7 +866,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
     }
     try {
         let text = match tool {
-            "bash" => run_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?,
+            "bash" => run_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?, messages, upto)?,
             "startTeam" | "teamTasks" | "messageTeam" => run_team_tool(cfg, board, limits, tool, arguments)?,
             "workflow" => run_workflow(cfg, board, limits, gambit.tools.parse_args<WorkflowArgs>(arguments)?)?,
             "schedule" => schedule(cfg, board, gambit.tools.parse_args<ScheduleArgs>(arguments)?)?,
@@ -887,7 +888,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
                 if task.status.is_over() { "Task ${task.id} had already ended (${task.status.word()})." } else { "Cancelled \"${task.title}\"." }
             }
             _ => {
-                let tasks: Vec<TaskSummary> = board.tasks(cfg.session).map { task => summary_of(task, std.perf.now_ns()) }
+                let tasks: Vec<TaskSummary> = board.main_tasks(cfg.session).map { task => summary_of(task, std.perf.now_ns()) }
                 std.json.encode(tasks)
             }
         }

@@ -140,3 +140,37 @@ test "two copies of a request that fail together end it" {
         assert ran
     }
 }
+
+test "a request while the model is asked gives a side conversation its messages at once" {
+    provide { std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            let request = gambit.providers.ChatRequest { snapshot_source: true, conversation: "s", messages: [gambit.providers.user_message("one"), gambit.providers.user_message("two")], ..a_request() }
+            let wanted = request.messages.clone()
+            let turn = gambit.providers.Turn { model: .Some("m"), message: gambit.providers.assistant_message(.Some("ok"), []), usage: gambit.providers.Usage {}, reasoning: "", finish_reason: .Some("stop") }
+            let got = std.sync.Mutex.new<Vec<Vec<gambit.providers.Message>>>([])
+            let taken = std.sync.Channel.new<bool>(1)
+            let done = scope {
+                let side = fork {
+                    let snapshot = board.take_snapshot("s", 5_000_000_000, { => () }) ?? []
+                    got.with { mut all => all.push(snapshot) }
+                    let _ = taken.try_send(true)
+                }
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    let _ = taken.recv_timeout(5_000_000_000)
+                    answer_wire(board, number, .Ok(turn.clone()))
+                }
+                let done = try board.ask_model(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, request, { _ => () }, { => false })
+                std.tasks.Task.join_ok(move side)
+                std.tasks.Task.join_ok(move sender)
+                done
+            }
+            assert done is .Ok(answer) && answer.message.content == .Some("ok")
+            assert got.with { all => all.len() == 1 && all[0] == wanted }
+            std.sync.Channel.close(taken)
+            std.sync.Channel.release(move taken)
+            let _ = std.sync.Mutex.into_inner(move got)
+        })
+        assert ran
+    }
+}

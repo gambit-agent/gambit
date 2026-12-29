@@ -32,9 +32,9 @@ Those the editor names are connected for its session, next to those in `~/.gambi
 
 ## Commands
 
-- Answer with text: `/help`, `/model [id]`, `/clear`, `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`.
+- Answer with text: `/help`, `/model [id]`, `/clear`, `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`, `/lsp`, `/plugins`, `/sandbox`, `/auto-review`, `/approve`, `/export`, `/rename`, `/recap`, `/import` (only lists).
 - Start a turn: `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and commands from files.
-- Only in the terminal UI: `/connect`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`. Typed anyway, they say what to use instead.
+- Only in the terminal UI: `/connect`, `/side`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`. Typed anyway, they say what to use instead.
 
 New command files are offered after a session is opened or resumed again.
 

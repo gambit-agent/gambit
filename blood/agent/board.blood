@@ -26,6 +26,8 @@ pub enum TaskKind {
     Workflow,
     /// Waits for its next time and then wakes the conversation; it does no work itself.
     Loop,
+    /// A side conversation beside the main one. It only reads and is not kept.
+    Side,
 }
 
 /// Whether agents work in it, which may still change what comes next.
@@ -141,6 +143,7 @@ pub enum Work {
     Workflow(FlowWork),
     /// `config` is what its check runs with.
     Loop { one: gambit.loops.Loop, config: AgentConfig },
+    Side(SidePlace),
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -238,6 +241,17 @@ pub struct BoardState {
     closing: bool = false,
     /// Running terminal commands that `writeStdin` can talk to.
     stdin: Vec<StdinSlot> = [],
+    /// A requested snapshot of the main conversation, kept only until it is taken.
+    snapshot: Vec<gambit.providers.Message> = [],
+    snapshot_wanted: bool = false,
+    snapshot_claiming: bool = false,
+    snapshot_ready: bool = false,
+    /// The conversation it was asked from. No other may answer.
+    snapshot_of: str = "",
+    /// Requests can be canceled; an offer from an older one is thrown away.
+    snapshot_gen: u64 = 0,
+    snapshot_claim_gen: u64 = 0,
+    coming: Vec<Coming> = [],
 }
 
 pub fn BoardState.new() -> BoardState { BoardState {} }
@@ -355,7 +369,7 @@ pub fn Board.add(board: Board, task: Task, work: Work) {
         state.next += 1
         let (is_tty, outside) = if work is .Command { command, .. } { (command.tty, command.unsandboxed) } else { (false, false) }
         let kept = stow(mut state, work.clone())
-        state.entries.push(Entry { number, task: task.clone(), work: kept, reads: task.kind == TaskKind.Agent })
+        state.entries.push(Entry { number, task: task.clone(), work: kept, reads: task.kind is .Agent | .Side })
         if is_tty {
             open_stdin(mut state, number, task.id.clone(), outside)
         }
@@ -424,6 +438,9 @@ pub fn Board.tasks(board: Board, session: str) -> Vec<Task> {
     }
 }
 
+/// Those the main conversation knows of: all but side conversations.
+pub fn Board.main_tasks(board: Board, session: str) -> Vec<Task> { board.tasks(session).filter { task => !(task.kind is .Side) } }
+
 pub fn Board.task(board: Board, id: str) -> Option<Task> {
     board.state.with { mut state =>
         match find_entry(state, id) {
@@ -462,6 +479,11 @@ pub fn Board.stop(board: Board, id: str) {
             }
             at += 1
         }
+        for i in 0..state.coming.len() {
+            if state.coming[i].id == id {
+                state.coming[i].stop = true
+            }
+        }
     }
     for number in waiting {
         let _ = board.queue.try_send(number)
@@ -486,7 +508,15 @@ pub fn Board.post(board: Board, id: str, letter: Letter) -> bool {
             state.mail.push(letter.clone())
             return true
         }
-        let .Some(i) = find_entry(state, id) else { return false }
+        let .Some(i) = find_entry(state, id) else {
+            for k in 0..state.coming.len() {
+                if state.coming[k].id == id && !state.coming[k].stop {
+                    state.coming[k].letters.push(letter.clone())
+                    return true
+                }
+            }
+            return false
+        }
         if state.entries[i].reads {
             state.entries[i].mail.push(letter.clone())
         }
@@ -627,13 +657,28 @@ fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
         if !state.entries[i].task.status.is_over() {
             return .None
         }
-        let .Agent(old) = state.entries[i].work.clone() else { return .None }
-        let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
-        let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
-        state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+        let is_side = state.entries[i].task.kind is .Side
+        if is_side {
+            if !ask_side(mut state, i, prompt) {
+                return .None
+            }
+        } else {
+            let .Agent(old) = state.entries[i].work.clone() else { return .None }
+            let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
+            let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
+            state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+        }
         state.entries[i].reads = true
         state.entries[i].stop = false
-        state.entries[i].task = Task { status: .Waiting, background, finished: 0, error: "", progress: "Continuing after a message", ..state.entries[i].task.clone() }
+        state.entries[i].task = Task {
+            status: .Waiting,
+            // A side conversation is never reported to the main one.
+            background: if is_side { false } else { background },
+            finished: 0,
+            error: "",
+            progress: if is_side { "Answering" } else { "Continuing after a message" },
+            ..state.entries[i].task.clone()
+        }
         .Some(state.entries[i].number)
     }
     let .Some(found) = number else { return false }
@@ -677,6 +722,7 @@ fn name_of(kind: TaskKind) -> str {
         .Loop => "loop",
         .Review => "review",
         .Workflow => "workflow",
+        .Side => "side",
     }
 }
 
@@ -749,13 +795,13 @@ fn end_entry(mut state: BoardState, i: u64, status: TaskStatus, output: str, err
         }
         return
     }
-    // What was cancelled on request is no news.
-    if !task.background || state.entries[i].awaited > 0 || was_stopped {
+    // What was cancelled on request is no news. A side conversation never reports to the main one.
+    if task.kind is .Side || !task.background || state.entries[i].awaited > 0 || was_stopped {
         return
     }
     let others: Vec<Task> = []
     for entry in state.entries {
-        if entry.task.session == task.session {
+        if entry.task.session == task.session && !(entry.task.kind is .Side) {
             others.push(entry.task.clone())
         }
     }
@@ -1060,6 +1106,15 @@ fn stow(mut state: BoardState, move work: Work) -> Work {
     }
     config.system_prompt = ""
     .Agent(AgentWork { config, ..agent.clone() })
+}
+
+fn Board.work_is_loop(board: Board, number: u64) -> bool {
+    board.state.with { state =>
+        match find_number(state, number) {
+            .Some(i) => state.entries[i].work is .Loop { .. },
+            .None => false,
+        }
+    }
 }
 
 fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {

@@ -34,9 +34,9 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 
 | File | Read it for |
 |---|---|
-| `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, undo, costs, context |
+| `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, side conversations, undo, costs, context |
 | `references/tools-and-agents.md` | Tools, scripts, background work, agents, `@agent`, teams, workflows, loops, `/swarm`, `/review`, worktrees |
-| `references/permissions-and-hooks.md` | Permission modes, rules, trusted folders, hooks |
+| `references/permissions-and-hooks.md` | Permission modes, rules, auto-review, sandbox, trusted folders, hooks |
 | `references/extensibility.md` | Plugins, skills, own commands, templates, memory, MCP servers, project docs |
 | `references/acp.md` | Gambit inside editors |
 
@@ -44,6 +44,6 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 
 - Commands start with `/`. There is no `:` command.
 - These do not exist in this version: workflows in JavaScript (they are in Lua now), and plugins in JavaScript (those are in Lua now, too). Say so instead of describing them.
-- Rules are checked before the mode: `deny`, then `ask`, then `allow`. An `allow` rule never widens Plan mode. Rules are guard rails, not a sandbox.
+- Rules are checked before the mode: `deny`, then `ask`, then `allow`. An `allow` rule never widens Plan mode. Rules are guard rails, not a sandbox; the sandbox for commands is a setting of its own and off by default.
 - Hooks and `allow` rules of a repository count only in a trusted folder. `gambit -p --trust` trusts it for one run.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. Accept-edits is chosen with `/mode acceptEdits` or `--permission-mode acceptEdits`.

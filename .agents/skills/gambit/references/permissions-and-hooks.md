@@ -38,7 +38,15 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 
 Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 
-Rules are guard rails, not a sandbox: `Read(.env)` does not stop a script that reads the file. They do not limit what the user types after `!`.
+Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. They do not limit what the user types after `!`.
+
+## Auto-review
+
+Off unless turned on with `/auto-review on` (`autoReview` in `config.json`). Where a call would ask the user, a model judges it first: allow, ask or deny, with a reason. It never comes before a rule, a hook or Plan mode, and asks the user when it is unsure, fails or takes longer than 30 seconds. `/approve` allows the call it denied last once. `autoReviewModel` names another model. Its cost is shown in `/cost`.
+
+## Sandbox
+
+Off unless `"sandbox": true` is in `config.json`. Commands the model runs with `bash` then write only in the workspace and temporary folders, and have no network. It uses bubblewrap (`bwrap`) on Linux and `sandbox-exec` on macOS (not tested yet). There is none for Windows: while it is on there, each command has to be allowed to run without it. `{"enabled": true, "network": true, "writable": ["/var/build"]}` opens more. The model can ask to run a command outside of it, which the user always has to allow, also in Auto-accept. `/sandbox` shows how it stands. It does not confine what the user types after `!`, hooks, plugins or MCP servers.
 
 ## Trusted folders
 

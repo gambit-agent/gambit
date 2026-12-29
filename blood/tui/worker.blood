@@ -69,6 +69,11 @@ fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
     let _ = line.waker.wake()
 }
 
+/// Keeps the main conversation as it is now for the next side conversation to start from.
+fn publish_side(desk: Desk, ready: gambit.launch.Ready) {
+    desk.side_base.with { mut kept => kept = ready.agent.clone() }
+}
+
 /// Shows a turn in the UI, saves it, and asks the user.
 layer Screen(
     desk: view Desk,
@@ -128,6 +133,7 @@ pub fn answer_agents(
     controls: Controls,
     ready: gambit.launch.Ready,
     review: gambit.guardian.Watch,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
 ) needs {
     terminal.TermWakeSys,
     std.sys.Fs,
@@ -139,7 +145,7 @@ pub fn answer_agents(
     http.HostLookup,
     std.tasks.Tasks,
 } {
-    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, board, review }
+    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, board, review, side_base }
     board.answer_asks(gambit.agent.REVIEWS_AT_ONCE, { move ask => desk.judge_agent(ready, move ask) }, { pending => desk.ask_for_agent(ready, pending) })
 }
 
@@ -199,6 +205,7 @@ fn run_turn(
     ready.brief(session, mode)
     board.note_model(ready.agent.model, ready.agent.model_host)
     gambit.guardian.begin_turn(desk.review)
+    publish_side(desk, ready)
     let prompt = ""
     if !start.prompt.is_empty() {
         set_halted(controls, false)
@@ -238,6 +245,8 @@ fn run_turn(
         error: outcome.error.clone(),
         interrupted: outcome.interrupted,
     })
+    // Images can be large, and are in the conversation now.
+    ready.agent.given = gambit.agent.Given {}
     ready.end_turn(session.id)
     look_around(line, ready.agent.workspace.root)
     tell_known(line, ready)
@@ -477,6 +486,7 @@ pub fn work(
     earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
     review: gambit.guardian.Watch,
     title: str,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
 ) needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -489,7 +499,7 @@ pub fn work(
     std.sys.Process,
 } {
     let line = Line { inbox, waker }
-    let desk = Desk { line, controls, answers, asking, board, review }
+    let desk = Desk { line, controls, answers, asking, board, review, side_base }
     let ready = settings.clone()
     ready.agent.can_ask = true
     gambit.hooks.tidy(ready.data_dir)
@@ -500,6 +510,7 @@ pub fn work(
     let shown_title = title.clone()
     let root = ready.agent.workspace.root.clone()
     ready.brief(session, current_mode(controls))
+    publish_side(desk, ready)
     for problem in ready.agent.hooks.problems {
         tell(line, Msg.Warn { text: "hooks: ${problem}" })
     }
@@ -587,6 +598,7 @@ pub fn work(
                     source = ""
                 }
                 .Ok(.Say { text, is_error }) => {
+                    ready.brief(session, current_mode(controls))
                     tell(line, Msg.GoalSet { goal: session.goal.clone() })
                     if !is_error {
                         tell(line, Msg.Note { text: text.clone() })
@@ -638,6 +650,7 @@ pub fn work(
                 ready.agent.reasoning_effort = effort.clone()
                 ready.agent.model_host = host.clone()
                 board.note_model(id, host)
+                ready.brief(session, current_mode(controls))
                 if !gambit.config.write_model_selection(ready.data_dir, id, effort, host) {
                     tell(line, Msg.Fault { text: "Could not save the model choice." })
                 }
@@ -662,6 +675,7 @@ pub fn work(
                     let (again, found) = show_again(line, ready, session)
                     messages = again
                     shown_title = found
+                    ready.brief(session, current_mode(controls))
                 },
                 .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
@@ -673,6 +687,7 @@ pub fn work(
                     let (again, found) = show_again(line, ready, session)
                     messages = again
                     shown_title = found
+                    ready.brief(session, current_mode(controls))
                     tell(line, Msg.Note { text: said })
                 },
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
@@ -735,10 +750,14 @@ pub fn work(
                 }
                 .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
             },
+            // As after every job.
+            .OfferToSide => (),
         }
         if auto_title_to_show(shown_title, session) is .Some(auto) {
             shown_title = auto.clone()
             tell(line, Msg.TitleSet { session: session.id.clone(), title: auto })
         }
+        board.offer_snapshot(session.id, messages)
+        publish_side(desk, ready)
     }
 }

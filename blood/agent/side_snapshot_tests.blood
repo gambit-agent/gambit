@@ -1,0 +1,112 @@
+namespace gambit.agent
+
+fn side_mode(side: std.sync.Atomic<bool>) -> bool { side.load(.Relaxed) }
+
+@derive(std.Eq, std.Show)
+struct SideCaptured {
+    system: str,
+    conversation: str,
+    tools: Vec<gambit.providers.ToolDef>,
+    messages: Vec<gambit.providers.Message>,
+}
+
+/// Records every request body, and on the main conversation reads one big file first.
+layer Model.SideBodies(
+    seen: view std.sync.Mutex<Vec<SideCaptured>>,
+    mid: view std.sync.Mutex<Vec<Vec<gambit.providers.Message>>>,
+    side: view std.sync.Atomic<bool>,
+    board: view Board,
+): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(SideCaptured {
+            system: request.system.clone(), conversation: request.conversation.clone(),
+            tools: request.tools.clone(), messages: request.messages.clone(),
+        }) }
+        let is_side = side_mode(side)
+        let last = request.messages[request.messages.len() - 1]
+        if !is_side && last.role != "user" {
+            // What a model wait gives a side conversation that asks: the request's own messages.
+            let taken = board.take_snapshot("s", 1_000_000_000, { =>
+                // Another conversation has no say in it.
+                board.offer_snapshot("other", [])
+                board.offer_snapshot("s", request.messages)
+            })
+            mid.with { mut all => all.push(taken ?? []) }
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if !is_side && last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"big.txt\"}" } }]
+        } else {
+            []
+        }
+        let text = if calls.is_empty() { if is_side { "side ok" } else { "done" } } else { "" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Allows every call.
+layer Frontend.SideQuiet: Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+test "a side request body starts exactly as the main one, with long results whole" {
+    let state = std.sync.Mutex.new(BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<News>(0)
+    let asks = std.sync.Channel.new<Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = Outer { mcp, lsp }
+    let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+    board.open("s")
+    let seen = std.sync.Mutex.new<Vec<SideCaptured>>([])
+    let mid = std.sync.Mutex.new<Vec<Vec<gambit.providers.Message>>>([])
+    let is_side = std.sync.Atomic.new(false)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Model.SideBodies(seen, mid, is_side, board), Frontend.SideQuiet } {
+        std.sys.Fs.make_dir_all("/w") catch { std.sys.IoError { .. } => assert false }
+        gambit.files.save("/w/big.txt", "${"x".repeat(30)}\n".repeat(1_000)) catch { std.sys.IoError { .. } => assert false }
+        let main_cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }
+        let main = run_prompt(main_cfg.clone(), .Some(board), [], "go")
+        assert main.error.is_none()
+        // The snapshot is of a completed step: the call has its result, never a call without one.
+        let captured = mid.with { all => all.clone() }
+        assert captured.len() == 1 && captured[0].len() == 3
+        assert captured[0][1].tool_calls.len() == 1 && captured[0][2].role == "tool" && captured[0][2].tool_call_id == .Some("1")
+        let history = captured[0].clone()
+        is_side.store(true, .Release)
+        let side_config = AgentConfig { me: "side-1", side: true, ..main_cfg }
+        let side_outcome = run_prompt(side_config, .Some(board), move history, "why?")
+        assert side_outcome.error.is_none()
+        let all = seen.with { list => list.clone() }
+        assert all.len() == 3
+        let main_body = all[1]
+        let side_body = all[2]
+        let has_long = if main_body.messages[2].content is .Some(text) { text.len() > 16_384 } else { false }
+        assert has_long
+        assert side_body.system == main_body.system && side_body.conversation == main_body.conversation
+        assert side_body.tools == main_body.tools
+        assert side_body.messages.slice(0, main_body.messages.len()) == main_body.messages
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move mid)
+}
