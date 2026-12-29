@@ -188,22 +188,41 @@ fn is_loopback_host(host: str) -> bool {
     lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]"
 }
 
-fn url_is_loopback(url: str) -> bool {
-    let .Some(parts) = split_url(url) else { return false }
-    parts.scheme == "http" && is_loopback_host(host_of(parts.authority))
+/// The address as Blood's own URL parser reads it: the host the connection goes to. Nothing for
+/// what is not an address, names a user, or has a fragment.
+fn plain_url(url: str) -> Option<std.url.Url> {
+    let parsed = try { std.url.parse(url)? } catch { std.Malformed { .. } => return .None }
+    if !parsed.userinfo.is_empty() || parsed.fragment is .Some(_) {
+        return .None
+    }
+    .Some(parsed)
 }
 
-/// Whether an authorization server endpoint, metadata URL or issuer may be used. Loopback over
-/// plain HTTP is only allowed when the MCP server itself is on loopback.
+/// The whole 127.0.0.0/8 block, `localhost` and `::1`.
+fn host_is_loopback(host: str) -> bool {
+    let lower = std.text.lower(host)
+    lower == "localhost" || lower == "::1" || lower == "[::1]" || lower.starts_with("127.")
+}
+
+/// Whether the MCP server itself is on this machine.
+fn url_is_loopback(url: str) -> bool {
+    let .Some(parsed) = plain_url(url) else { return false }
+    host_is_loopback(parsed.host)
+}
+
+/// Whether an authorization server endpoint, metadata URL or issuer may be used. A server that
+/// is not on loopback may send Gambit to loopback addresses under no scheme at all.
 fn endpoint_allowed(url: str, allow_loopback: bool) -> bool {
-    let .Some(parts) = split_url(url) else { return false }
-    if !parts.fragment.is_empty() {
+    let .Some(parsed) = plain_url(url) else { return false }
+    let local = host_is_loopback(parsed.host)
+    if local && !allow_loopback {
         return false
     }
-    if parts.scheme == "https" {
+    let scheme = std.text.lower(parsed.scheme)
+    if scheme == "https" {
         return true
     }
-    allow_loopback && parts.scheme == "http" && is_loopback_host(host_of(parts.authority))
+    scheme == "http" && local
 }
 
 /// Whether a token may be asked for and sent to this server address: HTTPS, or HTTP on loopback.
