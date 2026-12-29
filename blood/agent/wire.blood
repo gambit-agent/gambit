@@ -6,9 +6,32 @@ namespace gambit.agent
 /// Look again after this long, in case a call of the bell was missed.
 const LISTEN_NS: u64 = 100_000_000
 
+/// A request without a sign of life is sent a second time after this many times the usual wait, but
+/// not before `SHORTEST_PATIENCE_NS`.
+const PATIENCE: u64 = 4
+const SHORTEST_PATIENCE_NS: u64 = 3_000_000_000
+/// What is usual is known from this many others.
+const ENOUGH_WAITS: u64 = 8
+const KEPT_WAITS: u64 = 64
+/// One in so many may be sent twice. A provider that has become slow for all must not get twice the
+/// work on top.
+const AGAIN_ONE_IN: u64 = 20
+const KEPT_CROWDS: u64 = 16
+
+/// How requests that are much alike have fared.
+struct Crowd {
+    name: str,
+    /// How long the last ones took to the first sign of an answer.
+    waits: Vec<u64> = [],
+    answered: u64 = 0,
+    sent_again: u64 = 0,
+}
+
 /// A request on its way.
 struct Wire {
     number: u64,
+    /// Whose bell to ring: that of the first request, when this one was sent because it is stuck.
+    asker: u64,
     access: gambit.providers.Access,
     /// Taken by whoever sends it, and given back afterwards.
     request: Option<gambit.providers.ChatRequest>,
@@ -16,17 +39,56 @@ struct Wire {
     events: Vec<gambit.providers.Event> = [],
     stop: bool = false,
     result: Option<Result<gambit.providers.Turn, gambit.providers.ChatError>> = .None,
+    /// It has a result, or had one that was taken.
+    has_ended: bool = false,
 }
 
 fn wire_at(state: BoardState, number: u64) -> Option<u64> { state.wires.find_index({ one => one.number == number }) }
 
+/// Notes how long a request of a crowd took to the first sign of an answer.
+fn note_wait(mut state: BoardState, name: str, waited: u64) {
+    if name.is_empty() {
+        return
+    }
+    let at = state.crowds.find_index({ one => one.name == name }) ?? {
+        if state.crowds.len() >= KEPT_CROWDS {
+            state.crowds = state.crowds[1..].to_vec()
+        }
+        state.crowds.push(Crowd { name: name.clone() })
+        state.crowds.len() - 1
+    }
+    state.crowds[at].answered += 1
+    if state.crowds[at].waits.len() >= KEPT_WAITS {
+        state.crowds[at].waits = state.crowds[at].waits[1..].to_vec()
+    }
+    state.crowds[at].waits.push(waited)
+}
+
+/// Whether a request that has waited this long is stuck and may be sent again. Counts it then.
+fn may_send_again(mut state: BoardState, name: str, waited: u64) -> bool {
+    if name.is_empty() || waited < SHORTEST_PATIENCE_NS {
+        return false
+    }
+    let at = state.crowds.find_index({ one => one.name == name }) ?? return false
+    let waits = state.crowds[at].waits.clone()
+    if waits.len() < ENOUGH_WAITS || state.crowds[at].sent_again * AGAIN_ONE_IN > state.crowds[at].answered {
+        return false
+    }
+    waits.sort()
+    if waited < waits[waits.len() / 2] * PATIENCE {
+        return false
+    }
+    state.crowds[at].sent_again += 1
+    true
+}
+
 /// Sends the request `number`, in a task of the dispatcher. False when there is none.
 fn Board.send_request(board: Board, number: u64) -> bool needs { http.Client, std.sys.Clock } {
-    let taken: Option<(gambit.providers.Access, Option<gambit.providers.ChatRequest>)> = board.state.with { mut state =>
+    let taken: Option<(gambit.providers.Access, Option<gambit.providers.ChatRequest>, u64)> = board.state.with { mut state =>
         let at = wire_at(state, number) ?? return .None
-        .Some((state.wires[at].access.clone(), std.mem.take(mut state.wires[at].request)))
+        .Some((state.wires[at].access.clone(), std.mem.take(mut state.wires[at].request), state.wires[at].asker))
     }
-    let .Some((access, asked)) = taken else { return false }
+    let .Some((access, asked, asker)) = taken else { return board.forget_abandoned(number) }
     let .Some(request) = asked else { return true }
     let result = try gambit.providers.stream_chat(access, request, { event =>
         let going = board.state.with { mut state =>
@@ -34,46 +96,125 @@ fn Board.send_request(board: Board, number: u64) -> bool needs { http.Client, st
             state.wires[at].events.push(event.clone())
             !state.wires[at].stop
         }
-        board.changed.ring_one(number)
+        board.changed.ring_one(asker)
         going
     }, { => board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].stop } else { true } } })
     board.state.with { mut state =>
         if wire_at(state, number) is .Some(at) {
             state.wires[at].result = .Some(result.clone())
+            state.wires[at].has_ended = true
         }
     }
-    board.changed.ring_one(number)
+    let _ = board.forget_abandoned(number)
+    board.changed.ring_one(asker)
     true
 }
 
-/// Asks a model and waits for the end of its answer. `heard` gets what comes meanwhile.
-fn Board.ask_model(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, heard: |gambit.providers.Event| -> (), stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+/// Whether it was abandoned. It has ended now.
+fn Board.forget_abandoned(board: Board, number: u64) -> bool {
+    board.state.with { mut state =>
+        let count = state.abandoned.len()
+        state.abandoned.retain { one => one != number }
+        state.abandoned.len() < count
+    }
+}
+
+/// Hands a request to the dispatcher. `.None` when Gambit is being closed.
+fn Board.post_request(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, asker: Option<u64>) -> Option<u64> {
     let number = board.state.with { mut state =>
         let number = state.next
         state.next += 1
-        state.wires.push(Wire { number, access: access.clone(), request: .Some(request.clone()) })
+        state.wires.push(Wire { number, asker: asker ?? number, access: access.clone(), request: .Some(request.clone()) })
         number
     }
     if board.queue.try_send(number).is_err() {
         board.state.with { mut state => state.wires.retain { one => one.number != number } }
-        fail gambit.providers.ChatError.Http { detail: "Gambit is being closed" }
+        return .None
     }
+    .Some(number)
+}
+
+/// Nobody waits for the request any more. It ends when it notices, which for one that is stuck can
+/// take long.
+fn abandon(mut state: BoardState, number: u64) {
+    let at = wire_at(state, number) ?? return
+    if !state.wires[at].has_ended {
+        state.abandoned.push(number)
+    }
+    state.wires.retain { one => one.number != number }
+}
+
+/// What has come from a request since the last look.
+struct Heard {
+    events: Vec<gambit.providers.Event> = [],
+    result: Option<Result<gambit.providers.Turn, gambit.providers.ChatError>> = .None,
+}
+
+fn Heard.is_sign(heard: Heard) -> bool { heard.events.any({ event => !(event is .Again) }) || heard.result is .Some(.Ok(_)) }
+
+fn take_heard(mut state: BoardState, number: u64, is_stopped: bool) -> Heard {
+    let at = wire_at(state, number) ?? return Heard {}
+    state.wires[at].stop = is_stopped
+    Heard { events: std.mem.take(mut state.wires[at].events), result: std.mem.take(mut state.wires[at].result) }
+}
+
+/// Asks a model and waits for the end of its answer. `heard` gets what comes meanwhile.
+///
+/// Of hundreds of requests a few get stuck at a slow host, and a batch waits for its last agent. Such
+/// a request is sent a second time, and whichever shows a sign of an answer first is listened to.
+fn Board.ask_model(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, heard: |gambit.providers.Event| -> (), stopped: || -> bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+    let first = board.post_request(access, request, .None) ?? fail gambit.providers.ChatError.Http { detail: "Gambit is being closed" }
+    // With when each was sent.
+    let asked: Vec<(u64, u64)> = [(first, std.perf.now_ns())]
+    let is_answering = false
+    let may_repeat = !request.crowd.is_empty()
     loop {
         // The end of an answer comes right after its last words, often while those are being read.
-        let seen = board.changed.count_one(number)
+        let seen = board.changed.count_one(first)
         let is_stopped = stopped()
-        let (events, result): (Vec<gambit.providers.Event>, Option<Result<gambit.providers.Turn, gambit.providers.ChatError>>) = board.state.with { mut state =>
-            let at = wire_at(state, number) ?? return (Vec.new(), .None)
-            state.wires[at].stop = is_stopped
-            (std.mem.take(mut state.wires[at].events), std.mem.take(mut state.wires[at].result))
+        let news: Vec<Heard> = board.state.with { mut state => asked.map { one => take_heard(mut state, one.0, is_stopped) } }
+        if !is_answering && news.find_index({ one => one.is_sign() }) is .Some(at) {
+            is_answering = true
+            let (number, since) = asked[at]
+            board.state.with { mut state =>
+                note_wait(mut state, request.crowd, std.perf.now_ns() - since)
+                for one in asked {
+                    if one.0 != number {
+                        abandon(mut state, one.0)
+                    }
+                }
+            }
+            asked = [(number, since)]
+            news = [news[at].clone()]
         }
-        for event in events {
-            heard(event)
+        for i in 0..news.len() {
+            for event in news[i].events {
+                // It is being looked after, and a busy provider needs no second request.
+                if event is .Again {
+                    may_repeat = false
+                }
+                heard(event)
+            }
+            if news[i].result is .Some(done) {
+                let number = asked[i].0
+                board.state.with { mut state => state.wires.retain { one => one.number != number } }
+                // While there is another one, that may still answer.
+                if done is .Err(_) && asked.len() > 1 {
+                    asked.retain { one => one.0 != number }
+                    break
+                }
+                return done.clone()?
+            }
         }
-        if result is .Some(done) {
-            board.state.with { mut state => state.wires.retain { one => one.number != number } }
-            return done.clone()?
+        if may_repeat && !is_answering && !is_stopped {
+            let waited = std.perf.now_ns() - asked[0].1
+            if board.state.with({ mut state => may_send_again(mut state, request.crowd, waited) }) {
+                may_repeat = false
+                if board.post_request(access, request, .Some(first)) is .Some(number) {
+                    asked.push((number, std.perf.now_ns()))
+                }
+            }
         }
-        board.changed.wait_one_since(number, seen, LISTEN_NS)
+        board.changed.wait_one_since(first, seen, LISTEN_NS)
     }
 }

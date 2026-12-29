@@ -200,7 +200,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `activateSkill`, `slashCommand` | Load a skill; use a command from a file |
 | `askUserQuestion` | Ask 1 to 4 questions with choices. Only in the terminal UI |
 | `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. Only in the terminal UI |
-| `spawnAgent`, `runAgents`, `sendMessage` | Start agents and write to them |
+| `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
 | `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
 | `workflow` | Run a script that has many agents work |

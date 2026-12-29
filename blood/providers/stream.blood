@@ -5,6 +5,10 @@ namespace gambit.providers
 /// Attempts after the first one, and how long to wait before the first of them.
 const RETRIES: u64 = 3
 const FIRST_WAIT_NS: u64 = 2_000_000_000
+/// How long the first tries to reach a provider may take, before one that may take as long as is usual.
+/// Of many connections made at once some hang, and a new one is there in a fraction of a second.
+/// Nothing has been sent by then, so trying again is safe.
+const QUICK_CONNECTS_MS: [u64; 2] = [2_500, 5_000]
 /// Whoever wants to be left alone for longer is not waited for.
 const LONGEST_WAIT_MS: u64 = 60_000
 /// Models may think for long without a word.
@@ -204,9 +208,7 @@ fn attempt(
         fail ChatError.Http { detail: "${access.base_url} is not encrypted" }
     }
     let ready = build_request(access, request, model)?
-    let opened = http.Client.open(ready) catch {
-        error => fail ChatError.Http { detail: error.describe() }
-    }
+    let opened = open_soon(ready, stopped)?
     let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
     if status < 200 || status >= 300 {
         let wait_ms = wait_wish(headers.get("retry-after-ms"), headers.get("retry-after"))
@@ -231,6 +233,26 @@ fn attempt(
     }
     std.mem.replace(mut draft, Draft {}).turn(request.model)
 }
+
+/// Opens a request, with a new connection when one does not come about.
+fn open_soon(ready: http.ClientRequest, stopped: || -> bool) -> http.OpenedResponse needs { http.Client } fails { ChatError } {
+    for limit in QUICK_CONNECTS_MS {
+        let quick = ready.clone()
+        quick.timeout.connect_ms = limit
+        match try http.Client.open(quick) {
+            .Ok(opened) => return opened,
+            .Err(error) => if !is_unconnected(error) || stopped() {
+                fail ChatError.Http { detail: error.describe() }
+            },
+        }
+    }
+    http.Client.open(ready) catch {
+        error => fail ChatError.Http { detail: error.describe() }
+    }
+}
+
+/// Whether the time was up before there was a connection.
+fn is_unconnected(error: http.ClientError) -> bool { error is .Request { kind: .Timeout { phase: .Connect }, .. } }
 
 /// Whether the same request may go better in a moment.
 fn is_passing(error: ChatError) -> bool {
@@ -288,7 +310,10 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         }
         let hint: Option<u64> = if error is .Status { wait_ms: .Some(wish), .. } { .Some(wish * 1_000_000) } else { .None }
         match driver.step(std.sys.Clock.now(), 0, hint) {
-            .Continue { delay_ns, .. } => wait(delay_ns, stopped),
+            .Continue { delay_ns, .. } => {
+                let _ = on_event(Event.Again)
+                wait(delay_ns, stopped)
+            }
             .Done => fail error,
         }
         if stopped() {

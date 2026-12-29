@@ -777,6 +777,6 @@ Measured on Windows with a stand-in model that answers at once, so that only Gam
 - **Prompts are kept once** on the board instead of with every agent.
 - **Rules are prepared once per search**, and one path is resolved once per call. Searches no longer read through links,
   which could lead out of the workspace.
-- **Limits:** 50 agents in one `runAgents` call (8 at a time, 64 at most), 1,000 in a workflow (16 at a time, 64 at most).
+- **Limits:** 50 agents in one `runAgents` call and 1,000 in one `runForEach` call (32 explorers or 16 others at a time, 64 at most), 1,000 in a workflow (16 at a time, 64 at most).
 
 The first run after files have changed is slower: the scanner looks at each file once.

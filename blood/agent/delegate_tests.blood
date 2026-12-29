@@ -1,0 +1,149 @@
+namespace gambit.agent
+
+priv fn items(arguments: str) -> Vec<str> needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
+    items_for(lead(), gambit.tools.parse_args<RunForEachArgs>("{\"prompt\":\"x\",\"answer\":\"{a}\",${arguments}}")?)?
+}
+
+/// A list with so many items, as JSON.
+priv fn numbers(count: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push("\"${i}\"")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn refusal(arguments: str) -> str needs { Frontend, std.sys.Fs } {
+    match try items(arguments) {
+        .Ok(_) => "",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+test "items come from a list or a pattern" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Frontend.Print } {
+        for name in ["a.txt", "src/b.blood", "src/deep/c.blood"] {
+            gambit.files.save("/w/${name}", "x")?
+        }
+        assert items("\"items\":[\"a.txt\",\"what is {item}?\"]")? == ["a.txt", "what is {item}?"]
+        assert items("\"files\":\"src/**/*.blood\"")? == ["src/b.blood", "src/deep/c.blood"]
+        for (arguments, why) in [
+            ("\"role\":\"explorer\"", "either items or files"),
+            ("\"files\":\"*\",\"items\":[\"a\"]", "either items or files"),
+            ("\"files\":\"*.rs\"", "No files match *.rs"),
+            ("\"items\":${numbers(1_001)}", "1001 agents"),
+        ] {
+            assert refusal(arguments).contains(why)
+        }
+    }
+}
+
+test "explorers work side by side in greater number, and a batch starts whole or not at all" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            assert use_tool(lead(), board, "runAgents", "{\"agents\":[{\"role\":\"explorer\",\"prompt\":\"x\"}],\"background\":true}").starts_with("Started 1 agents.")
+            let _ = use_tool(lead(), board, "runAgents", "{\"agents\":[{\"role\":\"explorer\",\"prompt\":\"x\"},{\"prompt\":\"y\"}],\"background\":true}")
+            let .Some((_, .Agent(reading))) = board.work_of(1) else { assert false; return }
+            let .Some((_, .Agent(other))) = board.work_of(2) else { assert false; return }
+            assert reading.width == READING_WIDTH && other.width == DEFAULT_WIDTH && reading.config.answer.is_none()
+            assert use_tool(lead(), board, "runAgents", "{\"agents\":[]}").contains("use runForEach")
+            assert use_tool(lead(), board, "runForEach", "{\"prompt\":\" \",\"items\":[\"a\"],\"answer\":\"{x}\"}").contains("need a prompt")
+            assert use_tool(lead(), board, "runForEach", "{\"prompt\":\"x\",\"items\":[\"a\"],\"answer\":\"{item}\"}").contains("has no field")
+            assert use_tool(lead(), board, "runForEach", "{\"prompt\":\"x\",\"items\":[\"a\"],\"answer\":\"{item}{x}\",\"role\":\"nobody\"}").starts_with("ERROR ")
+            assert board.tasks("s").len() == 3
+        })
+        assert ran
+    }
+}
+
+/// Has an agent look at two things. Then it has nothing to add, or goes on when it was asked for more.
+layer Model.Lister: Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = request.messages[request.messages.len() - 1].content ?? ""
+        let wants_more = request.messages[0].content == .Some("list and sum up")
+        let message = if request.messages.len() == 1 {
+            let arguments = "{\"prompt\":\"Look at {item}\",\"items\":[\"a\",\"b\"],\"answer\":\"{item}={n}\"}"
+            gambit.providers.assistant_message(.None, [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "runForEach", arguments } }])
+        } else if last == MORE {
+            assert !shown
+            gambit.providers.assistant_message(.Some(if wants_more { "Together 3." } else { "Done." }), [])
+        } else {
+            gambit.providers.assistant_message(.Some("lost"), [])
+        }
+        gambit.providers.Turn { message, usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Does the work of the two agents.
+priv fn do_both(board: Board) needs { std.sys.Clock } {
+    while board.tasks("s").len() < 2 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    board.finish(1, .Completed, "{\"n\":\"1\"}", "", 2)
+    board.finish(2, .Completed, "{\"n\":\"2\"}", "", 2)
+}
+
+test "the user gets the list at once, and the model only goes on when there is more to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Outside.Nothing, Frontend.Free, Model.Lister } {
+        for (prompt, wanted, count) in [("list", "a=1\nb=2", 4u64), ("list and sum up", "a=1\nb=2\n\nTogether 3.", 6)] {
+            let ran = with_board({ board =>
+                let outcome = scope {
+                    let agents = fork { do_both(board) }
+                    let outcome = run_prompt(lead(), .Some(board), [], prompt.clone())
+                    std.tasks.Task.join_ok(move agents)
+                    outcome
+                }
+                assert outcome.text == wanted && outcome.error.is_none() && outcome.steps == 2
+                assert outcome.messages.len() == count && outcome.messages[2].content == .Some(ANSWERED) && outcome.messages[3].content == .Some("a=1\nb=2")
+            })
+            assert ran
+        }
+    }
+}
+
+test "short answers leave their room to long ones" {
+    assert fair_share([10, 20, 30], 100) == 100
+    assert fair_share([10, 1_000, 10, 1_000], 1_020) == 500
+    assert fair_share([500, 500], 100) == 50 && fair_share([], 100) == 100
+}
+
+test "what agents fill in becomes the text the user gets" {
+    let template = "`{item}` - { it } {purpose} - `{function}`"
+    assert fields_of("${template} {purpose} {} {") == ["item", "purpose", "function"]
+    assert fields_of("{purpose, <=20 words} {main export} {why: short} {1} {\"a\": 2} {a\nb}") == ["purpose", "main_export", "why"]
+    assert fill_in("{item}: {purpose, <=20 words} {main export}", "a", "{\"purpose\":\"x\",\"main_export\":\"y\"}") == .Some("a: x y")
+    assert with_item("`a.txt` - {x}", ["a.txt", "b.txt"])? == "`{item}` - {x}" && with_item("{item} {x}", ["a"])? == "{item} {x}"
+    assert (try with_item("{x}", ["a.txt"])).is_err() && (try with_item("name: {x}", ["am"])).is_err()
+    assert form_for(template)?.function.parameters == "{\"type\":\"object\",\"properties\":{\"purpose\":{\"type\":\"string\"},\"function\":{\"type\":\"string\"}},\"required\":[\"purpose\",\"function\"]}"
+    let given = "{\"purpose\":\" Keeps {function} and `x`\",\"function\":\"`run`\"}"
+    assert fill_in(template, "{purpose}.txt", given) == .Some("`{purpose}.txt` - { it } Keeps {function} and `x` - `run`")
+    assert fill_in(template, "a", "{\"purpose\":\"x\"}").is_none() && fill_in(template, "a", "all fine").is_none()
+    assert fill_in("{a} { }", "x", "{\"a\":\"1\"}") == .Some("1 { }") && fill_in("{a}{", "x", "{\"a\":\"1\"}") == .Some("1{")
+    assert form_note(template).contains("with purpose, function, even")
+    match try form_for("{item} done") {
+        .Ok(_) => { assert false }
+        .Err(error) => { assert error.message.contains("has no field") }
+    }
+}
+
+test "what is missing is said, and a list with little in it goes to the model" {
+    let ran = with_board({ board =>
+        for id in ["a", "b", "c"] {
+            board.add(task(id, "", false), work("x", 3))
+        }
+        let ids: Vec<str> = ["a", "b", "c"]
+        board.finish(1, .Completed, "{\"n\":\"1\"}", "", 2)
+        board.finish(2, .Failed, "{\"n\":\"3\"}", "no money", 3)
+        assert joint_answer(board, ids, ids, "{item}={n}").is_none()
+        board.finish(3, .Completed, "{\"n\":\"2\"}", "", 2)
+        let .Some((list, note)) = joint_answer(board, ids, ids, "{item}={n}") else { assert false; return }
+        assert list == "a=1\nb: no result\nc=2" && note.starts_with(ANSWERED) && note.contains("- b (task b, failed): no money") && !note.contains("- a")
+        assert joint_answer(board, ["a", "c"], ["a", "c"], "# {item}\n{n}") == .Some(("# a\n1\n\n# c\n2", ANSWERED.clone()))
+        assert joint_answer(board, ids, ids, "{other}").is_none()
+    })
+    assert ran
+}

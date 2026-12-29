@@ -28,7 +28,7 @@ To decide yourself when it changes, put a commit in place of `main` **and** set 
 ```yaml
     uses: gambit-agent/gambit/.github/workflows/review.yml@<commit>
     with:
-      gambit-version: 0.27.1
+      gambit-version: 0.28.0
 ```
 
 Without the secret, nothing is reviewed and no check fails.

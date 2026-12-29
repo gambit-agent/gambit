@@ -47,7 +47,11 @@ A team is for work whose parts depend on each other: a feature with an API, a pa
 
 ## Batches, scripts and workflows
 
-For batches, `runAgents` takes up to 50 assignments and runs 8 of them at the same time unless told otherwise (64 at most). With `background: true` the conversation goes on, and each result is reported. `isolation: "worktree"` gives an agent its own git worktree, made from the last commit, so that parallel edits cannot collide; its result says how to review the changes and bring them over. Otherwise agents share the files, so give each its own.
+**The same work on many things.** Ask for something about every file of a folder, or every item of a list, and the model uses `runForEach`: one short call, and one agent for each item, up to 1,000. It says once what to do, and what the text for one item looks like, such as `` `{item}` - {purpose} - `{function}` ``. The agents fill in the fields, Gambit puts the texts together in the order of the items, and you get the list as soon as the last agent is done. The model does not check and retype hundreds of answers first. If you asked for more than the list, such as a fix for the worst file, it goes on from there. What has no result is named.
+
+A batch waits for its last agent, and of hundreds of requests a few get stuck at a slow host. When a request shows no sign of an answer for four times as long as others of its batch took, and for 3 seconds at least, Gambit sends it a second time and takes whichever answers first. That is one request in twenty at most, so a provider that is slow or busy does not get twice the work. The provider may charge for the abandoned request too, and that part is not in Gambit's own cost figures.
+
+**Different tasks.** `runAgents` takes up to 50 assignments. Of both tools, 32 explorers or 16 other agents work at the same time unless told otherwise (64 at most). With `background: true` the conversation goes on, and each result is reported. `isolation: "worktree"` gives an agent its own git worktree, made from the last commit, so that parallel edits cannot collide; its result says how to review the changes and bring them over. Otherwise agents share the files, so give each its own.
 
 With `runScript` the model writes a small Lua program that calls tools and returns only what matters. That saves a model turn for every call and keeps large outputs out of the conversation:
 
@@ -75,7 +79,7 @@ return pipeline(args.claims,
 
 ## Custom agents
 
-A custom agent is a markdown file: the frontmatter sets its limits and the body is its instructions. The model delegates to it by name through `spawnAgent`, `runAgents` or a workflow when a task matches its description, or when you ask for it. `/agents` lists what was found, with each agent's limits.
+A custom agent is a markdown file: the frontmatter sets its limits and the body is its instructions. The model delegates to it by name through `spawnAgent`, `runAgents`, `runForEach` or a workflow when a task matches its description, or when you ask for it. `/agents` lists what was found, with each agent's limits.
 
 Type `@` and a name anywhere in a message to choose the agent yourself, for example `have @reviewer check the parser`. The built-in `@explorer`, `@worker` and `@reviewer` work too. Gambit still writes the agent's prompt from your message, and continues an earlier run when you follow up on it. A file or prompt template with the same name takes precedence; `@agent-reviewer` always means the agent.
 

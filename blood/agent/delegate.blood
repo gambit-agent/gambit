@@ -1,11 +1,23 @@
 /// The tools that put work on the board and follow it up.
 namespace gambit.agent
 
-const DEFAULT_WIDTH: u64 = 8
+/// Agents of a batch that may run commands and change files work on the user's machine. One that only
+/// reads mostly waits for its model.
+const DEFAULT_WIDTH: u64 = 16
+const READING_WIDTH: u64 = 32
 const MAX_WIDTH: u64 = 64
+/// Most agents with an assignment of their own, and most that share one.
 const MAX_BATCH: u64 = 50
-/// Longest answer of all agents of a batch together.
+const MAX_ITEMS: u64 = 1_000
+/// Where the item goes in an assignment for many.
+const ITEM: str = "{item}"
+const MAX_FIELD: u64 = 40
+const SHORTEST_NAME: u64 = 5
+const FOR_EACH: str = "Do the same with each of many things, such as files, with one agent for each, up to 1000 at once. Example: { \"prompt\": \"Read {item}. purpose: what it does, in at most 15 words. export: the name of its main export.\", \"files\": \"src/**/*.ts\", \"answer\": \"`{item}` - {purpose} (`{export}`)\", \"role\": \"explorer\" }. The user gets the list of all results at once, in the order of the items, so do not repeat it. You get it too, and can go on with it if there is more to do."
+/// Longest answer of all agents of a batch together: this, or more for a large batch.
 const MAX_BATCH_OUTPUT: u64 = 40_000
+const OUTPUT_PER_AGENT: u64 = 400
+const MAX_LARGE_OUTPUT: u64 = 200_000
 const DEFAULT_OUTPUT: u64 = 65_536
 const MAX_OUTPUT: u64 = 262_144
 
@@ -47,7 +59,25 @@ pub struct RunAgentsArgs {
     pub agents: Vec<AgentArgs>,
     /// Return task IDs immediately. Defaults to waiting for results.
     pub background: Option<bool> = .None,
-    /// Concurrent agents in this batch. Defaults to 8, 64 at most.
+    /// Concurrent agents in this batch, 64 at most. Defaults to 32 for explorers and 16 for others.
+    pub concurrency: Option<u64> = .None,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct RunForEachArgs {
+    /// What each agent has to do. {item} stands for its item. Say what goes into each field of answer.
+    pub prompt: str,
+    /// The things, one agent for each: paths, names, questions. 1000 at most.
+    pub items: Option<Vec<str>> = .None,
+    /// Instead of items: a glob pattern, for one agent per file.
+    pub files: Option<str> = .None,
+    /// The text for one item, with {item} and the fields its agent fills in: "`{item}` - {purpose}".
+    pub answer: str,
+    /// Role of all its agents: explorer is read-only, others as in runAgents. Defaults to default.
+    pub role: Option<str> = .None,
+    /// Give each agent its own git worktree, created from the last commit, so parallel edits cannot collide.
+    pub isolation: Option<Isolation> = .None,
+    /// Concurrent agents, 64 at most. Defaults to 32 for explorers and 16 for others.
     pub concurrency: Option<u64> = .None,
 }
 
@@ -121,7 +151,8 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
     let out: Vec<gambit.providers.ToolDef> = []
     if cfg.depth < cfg.max_depth {
         let catalog = gambit.roles.catalog(gambit.roles.custom(cfg.roles))
-        out.push(def<RunAgentsArgs>("runAgents", "Run independent agents concurrently, up to the batch limit. Assign disjoint files to workers. With background:true, their results are reported to you when they finish; use waitForTasks only when you cannot continue without them.${catalog}"))
+        out.push(def<RunForEachArgs>("runForEach", FOR_EACH.clone()))
+        out.push(def<RunAgentsArgs>("runAgents", "Run independent agents with different assignments concurrently, 50 at most. For the same work on many things use runForEach. Assign disjoint files to workers. With background:true, their results are reported to you when they finish; use waitForTasks only when you cannot continue without them.${catalog}"))
         out.push(def<SpawnAgentArgs>("spawnAgent", "Spawn one delegated agent task. Use for substantial independent work; background true returns a task id and reports the result to you when the agent finishes, otherwise this waits and includes output. Continue an agent later with sendMessage. Prefer runAgents for several parallel agents.${catalog}"))
         if cfg.me.is_empty() {
             out.append_move(lead_defs(catalog))
@@ -143,7 +174,7 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
 /// Whether a tool is one of those above.
 pub fn is_delegation(name: str) -> bool {
     match name {
-        "runAgents" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" | "schedule" | "workflow" => true,
+        "runAgents" | "runForEach" | "spawnAgent" | "sendMessage" | "readTaskOutput" | "listTasks" | "getTaskStatus" | "waitForTasks" | "cancelTask" | "startTeam" | "teamTasks" | "messageTeam" | "schedule" | "workflow" => true,
         _ => false,
     }
 }
@@ -270,6 +301,7 @@ fn prepare_with(
     }
     let config = AgentConfig {
         me: id.clone(),
+        batch: batch.clone(),
         depth: cfg.depth + 1,
         window: if model == cfg.model { cfg.window } else { 0 },
         reasoning_effort: if role.effort.is_some() { role.effort.clone() } else { cfg.reasoning_effort.clone() },
@@ -357,41 +389,208 @@ fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str) -> str ne
     }
 }
 
+/// How long each text can be so that all of them fit into `room`: what short ones leave over goes to
+/// the long ones.
+fn fair_share(lengths: Vec<u64>, room: u64) -> u64 {
+    let sorted = lengths.clone()
+    sorted.sort()
+    let left = room
+    for i in 0..sorted.len() {
+        let share = left / (sorted.len() - i)
+        if sorted[i] > share {
+            return share
+        }
+        left -= sorted[i]
+    }
+    room
+}
+
 fn batch_answer(board: Board, ids: Vec<str>) -> str {
     let sections: Vec<str> = []
     let failed: u64 = 0
+    let outputs: Vec<str> = ids.map { id => board.output(id).trim().clone() }
+    let most = fair_share(outputs.map { output => output.len() }, std.num.min(std.num.max(MAX_BATCH_OUTPUT, OUTPUT_PER_AGENT * ids.len()), MAX_LARGE_OUTPUT))
     for i in 0..ids.len() {
         let .Some(task) = board.task(ids[i]) else { continue }
-        let output = board.output(ids[i]).trim().clone()
-        let most = MAX_BATCH_OUTPUT / ids.len()
+        let output = outputs[i].clone()
         let shown = if output.len() > most { "${output[0..output.floor_char_boundary(most)]}\n[shortened; readTaskOutput has all of it]" } else { output }
         if !(task.status is .Completed) {
             failed += 1
         }
         let error = if task.error.is_empty() { "" } else { "\nError: ${task.error}" }
-        sections.push("## Agent ${i + 1}: ${task.title}\nTask ID: ${task.id}\nStatus: ${task.status.word()}${error}\n\n${if shown.is_empty() { "(no output)" } else { shown }}")
+        let text = if shown.is_empty() { "(no output)" } else { shown.clone() }
+        // For hundreds of agents this would be longer than what they say.
+        let is_plain = ids.len() > MAX_BATCH && task.status is .Completed && shown.len() == output.len()
+        sections.push(if is_plain { "## ${task.title}\n${text}" } else { "## Agent ${i + 1}: ${task.title}\nTask ID: ${task.id}\nStatus: ${task.status.word()}${error}\n\n${text}" })
     }
     let trouble = if failed > 0 { "; ${failed} did not complete successfully" } else { "" }
-    "Ran ${ids.len()} delegated ${if ids.len() == 1 { "agent" } else { "agents" }} concurrently${trouble}.\n\n${std.text.join(sections, "\n\n---\n\n")}"
+    "Ran ${ids.len()} delegated ${if ids.len() == 1 { "agent" } else { "agents" }} concurrently${trouble}.\n\n${std.text.join(sections, if ids.len() > MAX_BATCH { "\n\n" } else { "\n\n---\n\n" })}"
 }
 
-fn run_agents(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: RunAgentsArgs) -> str needs {
-    Frontend,
+/// The items of a call, given one by one or by a pattern.
+fn items_for(cfg: AgentConfig, args: RunForEachArgs) -> Vec<str> needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
+    let given = args.items ?? []
+    let pattern = (args.files ?? "").trim().clone()
+    if given.is_empty() == pattern.is_empty() {
+        fail gambit.tools.ToolError { message: "Give either items or files." }
+    }
+    let items = if pattern.is_empty() {
+        given.clone()
+    } else {
+        let guard = Frontend.read_guard()
+        gambit.tools.matching_files(cfg.workspace, pattern, { name, real => guard.allows(name, real) })?
+    }
+    if items.is_empty() {
+        fail gambit.tools.ToolError { message: "No files match ${pattern}." }
+    }
+    if items.len() > MAX_ITEMS {
+        fail gambit.tools.ToolError { message: "That would be ${items.len()} agents, and ${MAX_ITEMS} is the most. Use a narrower pattern or several calls." }
+    }
+    items
+}
+
+/// The name of the field that something in braces stands for. Models also write what belongs into it,
+/// such as `{purpose, 20 words at most}`, or a name of several words.
+fn field_name(inside: str) -> Option<str> {
+    let end = inside.len()
+    for mark in [",", ":", "(", "<", "="] {
+        end = std.num.min(end, inside.find(mark) ?? inside.len())
+    }
+    let name = inside[0..end].trim().clone()
+    let is_first = true
+    for c in name.chars() {
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && (is_first || !((c >= '0' && c <= '9') || c == '_' || c == '-' || c == ' ')) {
+            return .None
+        }
+        is_first = false
+    }
+    if name.is_empty() || name.len() > MAX_FIELD || inside.starts_with(" ") { .None } else { .Some(name.replace(" ", "_").replace("-", "_")) }
+}
+
+/// The names in braces in a text, each once.
+fn fields_of(template: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in template.split("{") {
+        let end = part.find("}") ?? continue
+        if field_name(part[0..end]) is .Some(name) && !out.contains(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// `template` with a place for the item. Now and then a model writes the first item there instead, and
+/// then every text would be about that one.
+fn with_item(template: str, items: Vec<str>) -> str fails { gambit.tools.ToolError } {
+    if fields_of(template).contains("item") {
+        return template.clone()
+    }
+    // Not a short word that could be a part of another one.
+    if items[0].len() >= SHORTEST_NAME && template.contains(items[0]) {
+        return template.replace(items[0], ITEM)
+    }
+    fail gambit.tools.ToolError { message: "answer has to contain ${ITEM}, so that the user sees what each text is about, such as \"`${ITEM}` - {purpose}\"." }
+}
+
+/// The tool with which an agent fills in the fields of `template`.
+fn form_for(template: str) -> gambit.providers.ToolDef fails { gambit.tools.ToolError } {
+    let names = fields_of(template).filter { name => "{${name}}" != ITEM }
+    if names.is_empty() {
+        fail gambit.tools.ToolError { message: "answer is the finished text for one item, with a field in braces for each thing its agent finds out, such as \"`${ITEM}` - {purpose} - `{function}`\". This one has no field." }
+    }
+    // The names are letters, digits and underscores, so they need no escaping.
+    let properties = std.text.join(names.map { name => "\"${name}\":{\"type\":\"string\"}" }, ",")
+    let required = std.text.join(names.map { name => "\"${name}\"" }, ",")
+    gambit.providers.tool_def(
+        ANSWER_TOOL.clone(),
+        "Give your final answer. Call it once, when you are done. The user gets it in this form, so give each field without quotes or formatting around it: ${template}",
+        "{\"type\":\"object\",\"properties\":{${properties}},\"required\":[${required}]}",
+    )
+}
+
+/// What an agent is told about it. An assignment often describes the whole text as well, and then the
+/// agent would put all of it into one field.
+fn form_note(template: str) -> str {
+    let names = fields_of(template).filter { name => "{${name}}" != ITEM }
+    "\n\nGive your answer by calling ${ANSWER_TOOL} with ${std.text.join(names, ", ")}, even if you were told above to write it out. Each holds only its own part, without the others and without the item, and as short as its place asks: for a name just the name. They are put together for the user as: ${template}"
+}
+
+/// Without the backquotes models put around names in spite of what they are told.
+fn unquoted(text: str) -> str { if text.len() > 2 && text.starts_with("`") && text.ends_with("`") { text[1..text.len() - 1].clone() } else { text.clone() } }
+
+/// `template` with the item and the fields an agent gave. `.None` when it did not give them.
+fn fill_in(template: str, item: str, given: str) -> Option<str> {
+    let answer = std.json.Value.parse(given) ?? return .None
+    let out = ""
+    let rest = template.clone()
+    // From the front, so that braces in what an agent says stay what they are.
+    loop {
+        let start = rest.find("{") ?? break
+        let end = rest[start..].find("}") ?? break
+        let name = field_name(rest[start + 1..start + end]) ?? ""
+        let value: Option<str> = if name == "item" {
+            .Some(item.clone())
+        } else if answer.get_view(name) is .Some(field) {
+            field.as_str().map({ move text => text.trim().clone() })
+        } else {
+            .None
+        }
+        if value is .Some(text) {
+            let is_quoted = rest[0..start].ends_with("`") && rest[start + end + 1..].starts_with("`")
+            out = "${out}${rest[0..start]}${if is_quoted { unquoted(text) } else { text.clone() }}"
+            rest = rest[start + end + 1..].clone()
+        } else if name.is_empty() {
+            out = "${out}${rest[0..start + 1]}"
+            rest = rest[start + 1..].clone()
+        } else {
+            return .None
+        }
+    }
+    .Some("${out}${rest}")
+}
+
+/// The list for the user, and what the model has to know of agents that have nothing for it. `.None`
+/// when that is most of them, or the list is too long for a conversation.
+fn joint_answer(board: Board, ids: Vec<str>, items: Vec<str>, template: str) -> Option<(str, str)> {
+    let texts: Vec<str> = []
+    let missing: Vec<str> = []
+    let size: u64 = 0
+    for i in 0..ids.len() {
+        let task = board.task(ids[i]) ?? return .None
+        let filled: Option<str> = if task.status is .Completed && task.error.is_empty() { fill_in(template, items[i], board.output(ids[i])) } else { .None }
+        let text = if filled is .Some(done) { done.clone() } else { "${items[i]}: no result" }
+        if filled.is_none() {
+            missing.push("- ${items[i]} (task ${ids[i]}, ${task.status.word()}): ${if task.error.is_empty() { "it gave no answer in the form" } else { task.error.clone() }}")
+        }
+        size += text.len()
+        texts.push(text)
+    }
+    if size > MAX_LARGE_OUTPUT || missing.len() * 2 > ids.len() {
+        return .None
+    }
+    let note = if missing.is_empty() { "" } else { "\n\nThere is no result for:\n${std.text.join(missing, "\n")}" }
+    .Some((std.text.join(texts, if texts.any({ text => text.contains("\n") }) { "\n\n" } else { "\n" }), "${ANSWERED}${note}"))
+}
+
+/// Starts all agents of a batch or none, and answers with their ids.
+fn start_batch(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, agents: Vec<AgentArgs>, background: bool, concurrency: Option<u64>, form: Option<gambit.providers.ToolDef>) -> Vec<str> needs {
     std.sys.Fs,
     std.sys.Random,
 } fails { gambit.tools.ToolError } {
-    if args.agents.is_empty() || args.agents.len() > MAX_BATCH {
-        fail gambit.tools.ToolError { message: "Give 1 to ${MAX_BATCH} agents." }
-    }
-    let background = args.background ?? false
-    let width = std.num.min(std.num.max(args.concurrency ?? DEFAULT_WIDTH, 1), MAX_WIDTH)
+    let usual = if agents.any({ agent => agent.role != .Some("explorer") }) { DEFAULT_WIDTH } else { READING_WIDTH }
+    let width = std.num.min(std.num.max(concurrency ?? usual, 1), MAX_WIDTH)
     let batch = new_id()?
+    let roles = gambit.roles.custom(cfg.roles)
     let ids: Vec<str> = []
-    for agent in args.agents {
-        match try start_agent(cfg, board, limits, agent, background, batch, width) {
-            .Ok(id) => ids.push(id),
+    for agent in agents {
+        match try prepare_with(cfg, roles, limits, agent, background, batch, width) {
+            .Ok((task, work)) => {
+                ids.push(task.id.clone())
+                board.add(task, Work.Agent(AgentWork { config: AgentConfig { answer: form.clone(), ..work.config.clone() }, ..work }))
+            }
             .Err(error) => {
-                // All or none: half a batch is not what was asked for.
+                // Half a batch is not what was asked for.
                 for id in ids {
                     board.stop(id)
                 }
@@ -399,9 +598,11 @@ fn run_agents(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
             }
         }
     }
-    if background {
-        return "Started ${ids.len()} agents. Each result will be reported to you when it finishes.\n${std.text.join(ids.map { id => "- task ${id}" }, "\n")}"
-    }
+    ids
+}
+
+/// Waits for a batch. `.Some` is the answer of a wait that a message has ended.
+fn wait_for_batch(cfg: AgentConfig, board: Board, ids: Vec<str>) -> Option<str> needs { Frontend } fails { gambit.tools.ToolError } {
     match wait_for(cfg, board, ids, false, .None) {
         .Stopped => {
             for id in ids {
@@ -421,12 +622,58 @@ fn run_agents(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
             }
             let finished = if done.is_empty() { "" } else { "${batch_answer(board, done)}\n\n" }
             if !lines.is_empty() {
-                return "${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(cfg)}"
+                return .Some("${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(cfg)}")
             }
         }
         _ => (),
     }
-    batch_answer(board, ids)
+    .None
+}
+
+fn run_agents(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: RunAgentsArgs) -> str needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.tools.ToolError } {
+    if args.agents.is_empty() || args.agents.len() > MAX_BATCH {
+        fail gambit.tools.ToolError { message: "Give 1 to ${MAX_BATCH} agents. For the same work on up to ${MAX_ITEMS} things use runForEach." }
+    }
+    let background = args.background ?? false
+    let ids = start_batch(cfg, board, limits, args.agents, background, args.concurrency, .None)?
+    if background {
+        return "Started ${ids.len()} agents. Each result will be reported to you when it finishes.\n${std.text.join(ids.map { id => "- task ${id}" }, "\n")}"
+    }
+    wait_for_batch(cfg, board, ids)? ?? batch_answer(board, ids)
+}
+
+fn run_for_each(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, args: RunForEachArgs) -> gambit.tools.ToolResult needs {
+    Frontend,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { gambit.tools.ToolError } {
+    let prompt = args.prompt.trim().clone()
+    if prompt.is_empty() {
+        fail gambit.tools.ToolError { message: "The agents need a prompt." }
+    }
+    let items = items_for(cfg, args)?
+    let template = with_item(args.answer.trim(), items)?
+    let form = form_for(template)?
+    let agents = items.map { item =>
+        AgentArgs {
+            role: args.role.clone(),
+            prompt: "${if prompt.contains(ITEM) { prompt.replace(ITEM, item) } else { "${prompt}\n\n${item}" }}${form_note(template)}",
+            description: .Some(gambit.files.shorten(gambit.files.one_line(item), MAX_TITLE)),
+            isolation: args.isolation,
+        }
+    }
+    let ids = start_batch(cfg, board, limits, agents, false, args.concurrency, .Some(form))?
+    if wait_for_batch(cfg, board, ids)? is .Some(text) {
+        return plain_result(text, true)
+    }
+    if joint_answer(board, ids, items, template) is .Some((list, note)) {
+        return gambit.tools.ToolResult { text: note, ok: true, answer: .Some(list) }
+    }
+    plain_result(batch_answer(board, ids), true)
 }
 
 /// A task of this conversation.
@@ -572,6 +819,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
             "schedule" => schedule(cfg, board, gambit.tools.parse_args<ScheduleArgs>(arguments)?)?,
             "spawnAgent" => spawn_agent(cfg, board, limits, gambit.tools.parse_args<SpawnAgentArgs>(arguments)?)?,
             "runAgents" => run_agents(cfg, board, limits, gambit.tools.parse_args<RunAgentsArgs>(arguments)?)?,
+            "runForEach" => return .Some(run_for_each(cfg, board, limits, gambit.tools.parse_args<RunForEachArgs>(arguments)?)?),
             "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,
             "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?)?,
             "readTaskOutput" => read_output(cfg, board, gambit.tools.parse_args<TaskOutputArgs>(arguments)?)?,
