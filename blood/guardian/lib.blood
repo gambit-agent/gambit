@@ -9,12 +9,18 @@ pub const LIMIT_NS: u64 = 30_000_000_000
 pub const MAX_DENIALS: u64 = 3
 /// How many calls of agents are judged at the same time.
 pub const AT_ONCE: u64 = 8
+/// Calls with more arguments than this are never shown to the reviewer: the user decides.
+pub const MAX_ARGUMENTS: u64 = 32_768
 
 /// What the reviewer needs to know about the conversation it acts for.
 pub struct Context {
     pub root: str,
     pub data_dir: str,
     pub session: str,
+    /// Id of the agent that asks, or empty for the conversation.
+    pub agent: str = "",
+    /// Title of the agent that asks, or empty for the conversation.
+    pub who: str = "",
     /// The model of the conversation, used when the reviewer has none of its own.
     pub model: str,
     pub model_host: Option<str> = .None,
@@ -47,15 +53,36 @@ struct Called {
     arguments: str,
     root: str,
     agent: str,
+    who: str,
     session: str,
 }
 
-fn Called.of(call: gambit.providers.ToolCall, live: Live) -> Called {
-    Called { tool: call.function.name.clone(), arguments: call.function.arguments.clone(), root: live.root.clone(), agent: live.agent.clone(), session: live.session.clone() }
+fn Called.of(call: gambit.providers.ToolCall, context: Context) -> Called {
+    Called { tool: call.function.name.clone(), arguments: call.function.arguments.clone(), root: context.root.clone(), agent: context.agent.clone(), who: context.who.clone(), session: context.session.clone() }
 }
 
-fn Called.matches(one: Called, call: gambit.providers.ToolCall, live: Live) -> bool {
-    one.tool == call.function.name && one.arguments == call.function.arguments && one.root == live.root && one.agent == live.agent && one.session == live.session
+fn Called.matches(one: Called, call: gambit.providers.ToolCall, context: Context) -> bool {
+    one.tool == call.function.name && one.arguments == call.function.arguments && one.root == context.root && one.agent == context.agent && one.session == context.session
+}
+
+/// A short, single-line form of arguments for the user.
+fn short_args(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    let line = std.text.join(words, " ")
+    if line.len() <= 80 {
+        return line
+    }
+    "${line[0..line.floor_char_boundary(77)].trim_end()}..."
+}
+
+fn approve_text(call: Called) -> str {
+    let by = if !call.who.is_empty() { " by agent ${call.who}" } else if !call.agent.is_empty() { " by agent ${call.agent}" } else { "" }
+    "The next run of ${call.tool}${by} in ${call.root}: ${short_args(call.arguments)} will be allowed once."
 }
 
 /// Who and where a call belongs to: the agent, its folder and the conversation.
@@ -77,7 +104,7 @@ pub struct Live {
     pub mode: gambit.permissions.Mode,
     pub ruling: Option<gambit.permissions.Ruling>,
     pub session: str,
-    pub root: str,
+    pub root: str = "",
     pub agent: str = "",
 }
 
@@ -86,16 +113,20 @@ pub struct State {
     pub enabled: bool = false,
     /// Model of the reviewer, if not the one in use.
     pub model: Option<str> = .None,
-    /// The call the reviewer denied last.
-    pending: Option<Called> = .None,
+    /// The call of the conversation the reviewer denied last.
+    pending_main: Option<Called> = .None,
+    /// The call of an agent the reviewer denied last.
+    pending_agents: Option<Called> = .None,
     /// The call the user approved once with `/approve`.
     approved: Option<Called> = .None,
     /// Denials of the reviewer since the turn began.
     denials: u64 = 0,
+    /// What reviewer requests cost since the turn began.
+    review_usage: gambit.providers.Usage = gambit.providers.Usage {},
 }
 
 pub fn State.new(enabled: bool, model: Option<str>) -> State {
-    State { enabled, model: model.clone(), pending: .None, approved: .None, denials: 0 }
+    State { enabled, model: model.clone(), pending_main: .None, pending_agents: .None, approved: .None, denials: 0, review_usage: gambit.providers.Usage {} }
 }
 
 /// The reviewer state of a conversation, shared by the front ends and the agents beside it.
@@ -110,30 +141,51 @@ pub fn Watch.model(watch: Watch) -> Option<str> { watch.state.with { s => s.mode
 
 pub fn Watch.set_enabled(watch: Watch, on: bool) { watch.state.with { mut s => s.enabled = on } }
 
-/// Allows exactly the call the reviewer denied last to run once, when the user asks. Answers with
-/// what to tell the user, and whether it worked.
+/// Allows exactly the call the reviewer denied last to run once, when the user asks. The
+/// conversation's call comes before an agent's. Answers with what to tell the user, and whether it
+/// worked.
 pub fn approve(watch: Watch) -> (str, bool) {
-    watch.state.with { mut s =>
-        let .Some(call) = s.pending.clone() else {
-            return ("No call was denied by the reviewer to approve.", false)
+    let chosen = watch.state.with { mut s =>
+        let main = s.pending_main.clone()
+        if main is .Some(one) {
+            s.pending_main = .None
+            return Option.Some(one)
         }
-        s.approved = .Some(call.clone())
-        s.pending = .None
-        ("The next run of ${call.tool} with the same arguments will be allowed once.", true)
+        let agent = s.pending_agents.clone()
+        if agent is .Some(one) {
+            s.pending_agents = .None
+            return Option.Some(one)
+        }
+        Option.None
     }
+    let .Some(call) = chosen else {
+        return ("No call was denied by the reviewer to approve.", false)
+    }
+    watch.state.with { mut s => s.approved = .Some(call.clone()) }
+    (approve_text(call), true)
 }
 
 /// Forgets the calls that were denied or approved, because another conversation begins.
 pub fn forget(watch: Watch) {
     watch.state.with { mut s =>
-        s.pending = .None
+        s.pending_main = .None
+        s.pending_agents = .None
         s.approved = .None
         s.denials = 0
+        s.review_usage = gambit.providers.Usage {}
     }
 }
 
 /// Forgets how many calls the reviewer denied, so the next turn starts fresh.
-pub fn reset_turn(watch: Watch) { watch.state.with { mut s => s.denials = 0 } }
+pub fn reset_turn(watch: Watch) {
+    watch.state.with { mut s =>
+        s.denials = 0
+        s.review_usage = gambit.providers.Usage {}
+    }
+}
+
+/// What reviewer requests have cost since the turn began.
+pub fn review_usage(watch: Watch) -> gambit.providers.Usage { watch.state.with { s => s.review_usage } }
 
 /// What was decided about a call, plus what the user should know and what it cost.
 @derive(std.Eq, std.Show)
@@ -178,8 +230,8 @@ fn over_budget(context: Context) -> bool needs { std.sys.Fs } {
 ///
 /// The reviewer only sees a call that rules and mode would ask the user about. A deny never
 /// reaches it, an explicit ask rule still asks the user, and `/approve` allows exactly the denied
-/// call once. An unreadable answer, an error, the time limit or a stop by the user falls back to
-/// the question to the user.
+/// call once. Whatever the reviewer said or did not say, the state is read once more: the strictest
+/// of the live rules and the reviewer's answer wins. A stopped or no longer open work is cancelled.
 pub fn decide(
     call: gambit.providers.ToolCall,
     facts: gambit.tools.CallFacts,
@@ -188,132 +240,161 @@ pub fn decide(
     stopped: || -> bool,
     current: || -> Live,
 ) -> Judged needs { Reviewer, std.sys.Fs, std.sys.Clock } {
+    if stopped() {
+        return Judged { outcome: .Deny { reason: cancelled_reason(call) } }
+    }
     let first = current()
+    if first.session != context.session {
+        return Judged { outcome: .Deny { reason: closed_reason(call) } }
+    }
     let base = gambit.permissions.decide(first.mode, first.ruling, facts)
-    let (always, because): (Option<str>, Option<str>) = match base.clone() {
+    let (base_always, base_because): (Option<str>, Option<str>) = match base.clone() {
         .Ask { always, because } => (always, because),
         _ => return Judged { outcome: base },
     }
     // Rules, hooks and unreadable rules that explicitly ask still ask the user. So does Plan mode:
     // what it asks about, such as a tool of a server, may change something.
-    if because.is_some() || first.mode is .Plan {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
+    if base_because.is_some() || first.mode is .Plan {
+        return Judged { outcome: .Ask { always: base_always.clone(), because: base_because.clone() } }
     }
     let approved = watch.state.with { mut s =>
         let .Some(one) = s.approved.clone() else { return Option.None }
-        if !one.matches(call, first.clone()) {
+        if !one.matches(call, context) {
             return Option.None
         }
         s.approved = .None
         s.denials = 0
         Option.Some(one)
     }
-    if approved is .Some(one) {
-        let (same, live, mode_now) = now(facts, first, current)
-        if same && allow_stands(live, mode_now, watch.enabled()) {
-            return Judged { outcome: .Allow, note: note_of(call, "allowed", "you approved it") }
-        }
-        return Judged { outcome: dropped(move live) }
+    if approved is .Some(_) {
+        let said = Answer { action: .Allow, reason: "you approved it" }
+        return settle(call, facts, context, watch, stopped, current, base_always, base_because, Option.Some(said), true, Option.None, "")
     }
     let (enabled, chosen, denials) = watch.state.with { s => (s.enabled, s.model.clone(), s.denials) }
-    if !enabled || denials >= MAX_DENIALS || stopped() || over_budget(context) {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
-    }
     let model = chosen ?? context.model.clone()
-    if model.trim().is_empty() {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
-    }
-    let host: Option<str> = if chosen.is_some() { .None } else { context.model_host.clone() }
-    let deadline = if context.limit_ns == 0 { 0 } else { std.perf.now_ns() + context.limit_ns }
-    let prompt_text = user_prompt(context, call)
-    // Reading the context is part of the time the reviewer has.
-    if stopped() || (deadline != 0 && std.perf.now_ns() >= deadline) {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
-    }
-    let request = gambit.providers.ChatRequest {
-        model: model.clone(),
-        system: SYSTEM.clone(),
-        messages: [gambit.providers.user_message(prompt_text)],
-        host,
-        conversation: "auto-review-${context.session}",
-    }
-    let result: Result<gambit.providers.Turn, gambit.providers.ChatError> = try {
-        Result.Ok(Reviewer.step(request, deadline, stopped)?)
-    } catch {
-        error => Result.Err(error),
-    }
-    let .Ok(turn) = result else {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
-    }
-    let usage = turn.usage
-    let warning = record_usage(context, model.clone(), usage)
-    // A model that answers after the time limit, or after the user stopped, never allows the call.
-    if stopped() || (deadline != 0 && std.perf.now_ns() >= deadline) {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning }
-    }
-    // Only a turn that ended normally, without tool calls, may answer for the user.
-    let ended_well = match turn.finish_reason {
-        .Some(reason) => reason == "stop" || reason == "end_turn",
-        .None => false,
-    }
-    if !ended_well || !turn.message.tool_calls.is_empty() {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning }
-    }
-    let .Some(read) = parse_answer(turn.message.content ?? "") else {
-        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning }
-    }
-    // What is allowed is decided again with the mode, rules, switch and conversation as they are
-    // now. Anything stricter wins, and an answer for another conversation is dropped.
-    let (same, live, mode_now) = now(facts, first, current)
-    let enabled_now = watch.enabled()
-    if !same {
-        return Judged { outcome: dropped(move live), usage: .Some(usage), warning }
-    }
-    match read.action {
-        .Allow => {
-            if allow_stands(live, mode_now, enabled_now) {
-                Judged { outcome: .Allow, note: note_of(call, "allowed", read.reason), usage: .Some(usage), warning }
-            } else {
-                Judged { outcome: dropped(move live), usage: .Some(usage), warning }
+    let said: Option<Answer> = Option.None
+    let usage: Option<gambit.providers.Usage> = Option.None
+    let warning = ""
+    // The reviewer is asked only when a question would otherwise be asked, it is on, and the call is
+    // small enough to show whole.
+    let should_ask = enabled && denials < MAX_DENIALS && !stopped() && call.function.arguments.len() <= MAX_ARGUMENTS && !model.trim().is_empty() && !over_budget(context)
+    if should_ask {
+        let host: Option<str> = if chosen.is_some() { Option.None } else { context.model_host.clone() }
+        let deadline = if context.limit_ns == 0 { 0 } else { std.perf.now_ns() + context.limit_ns }
+        let prompt_text = user_prompt(context, call)
+        let in_time = !stopped() && (deadline == 0 || std.perf.now_ns() < deadline)
+        if in_time {
+            let request = gambit.providers.ChatRequest {
+                model: model.clone(),
+                system: SYSTEM.clone(),
+                messages: [gambit.providers.user_message(prompt_text)],
+                host,
+                conversation: "auto-review-${context.session}",
+            }
+            let result: Result<gambit.providers.Turn, gambit.providers.ChatError> = try {
+                Result.Ok(Reviewer.step(request, deadline, stopped)?)
+            } catch {
+                error => Result.Err(error),
+            }
+            if result is .Ok(turn) {
+                let spent = turn.usage
+                usage = Option.Some(spent)
+                warning = record_usage(context, model.clone(), spent)
+                watch.state.with { mut s => s.review_usage = gambit.providers.usage_add(s.review_usage, spent) }
+                let in_time_now = !stopped() && (deadline == 0 || std.perf.now_ns() < deadline)
+                let ended_well = match turn.finish_reason {
+                    .Some(reason) => reason == "stop" || reason == "end_turn",
+                    .None => false,
+                }
+                if in_time_now && ended_well && turn.message.tool_calls.is_empty() {
+                    said = parse_answer(turn.message.content ?? "")
+                }
             }
         }
-        .Ask => {
-            let outcome: gambit.permissions.Outcome = if live is .Deny { live } else { gambit.permissions.Outcome.Ask { always: always.clone(), because: because.clone() } }
-            Judged { outcome, usage: .Some(usage), warning }
-        }
-        .Deny => {
-            watch.state.with { mut s =>
-                s.denials += 1
-                s.pending = .Some(Called.of(call, first.clone()))
+    }
+    settle(call, facts, context, watch, stopped, current, base_always, base_because, said, false, usage, warning)
+}
+
+/// The one way out: reads the state once more and lets the strictest outcome win.
+fn settle(
+    call: gambit.providers.ToolCall,
+    facts: gambit.tools.CallFacts,
+    context: Context,
+    watch: Watch,
+    stopped: || -> bool,
+    current: || -> Live,
+    base_always: Option<str>,
+    base_because: Option<str>,
+    said: Option<Answer>,
+    approved: bool,
+    usage: Option<gambit.providers.Usage>,
+    warning: str,
+) -> Judged {
+    if stopped() {
+        return Judged { outcome: .Deny { reason: cancelled_reason(call) }, usage, warning: warning.clone() }
+    }
+    let now = current()
+    if now.session != context.session {
+        return Judged { outcome: .Deny { reason: closed_reason(call) }, usage, warning: warning.clone() }
+    }
+    let enabled = watch.enabled()
+    let active = approved || enabled
+    let live = gambit.permissions.decide(now.mode, now.ruling, facts)
+    let fallback: gambit.permissions.Outcome = .Ask { always: base_always.clone(), because: base_because.clone() }
+    let outcome = live.clone()
+    let note = ""
+    if active {
+        match said {
+            .None => {
+                outcome = strictest_with_ask(live, fallback)
             }
-            let reason = "Permission denied for ${call.function.name} by auto-review: ${read.reason} Do not find another way around this denial; ask the user."
-            let outcome: gambit.permissions.Outcome = if live is .Deny { live } else { gambit.permissions.Outcome.Deny { reason } }
-            Judged { outcome, note: note_of(call, "denied", read.reason), usage: .Some(usage), warning }
+            .Some(answer) => match answer.action {
+                .Allow => match live {
+                    .Deny { .. } => (),
+                    .Ask { because: .Some(_), .. } => (),
+                    .Ask { because: .None, .. } => if !(now.mode is .Plan) {
+                        outcome = .Allow
+                        note = note_of(call, "allowed", answer.reason)
+                    },
+                    .Allow => {
+                        outcome = .Allow
+                        note = note_of(call, "allowed", answer.reason)
+                    },
+                },
+                .Ask => {
+                    outcome = strictest_with_ask(live, fallback)
+                },
+                .Deny => match live {
+                    .Deny { .. } => (),
+                    other => {
+                        watch.state.with { mut s =>
+                            s.denials += 1
+                            let one = Called.of(call, context)
+                            if context.agent.is_empty() { s.pending_main = Option.Some(one) } else { s.pending_agents = Option.Some(one) }
+                        }
+                        let reason = "Permission denied for ${call.function.name} by auto-review: ${answer.reason} Do not find another way around this denial; ask the user."
+                        outcome = .Deny { reason }
+                        note = note_of(call, "denied", answer.reason)
+                    },
+                },
+            },
         }
     }
+    Judged { outcome, note, usage, warning: warning.clone() }
 }
 
-/// Reads the mode and rules as they are now, and whether the same conversation is still open.
-fn now(facts: gambit.tools.CallFacts, first: Live, current: || -> Live) -> (bool, gambit.permissions.Outcome, gambit.permissions.Mode) {
-    let again = current()
-    let same = again.session == first.session && again.root == first.root && again.agent == first.agent
-    (same, gambit.permissions.decide(again.mode, again.ruling, facts), again.mode)
-}
-
-/// Whether an allow still counts: the rules and mode still allow it, or still ask with no rule while
-/// the reviewer is on and not in Plan mode.
-fn allow_stands(live: gambit.permissions.Outcome, mode: gambit.permissions.Mode, enabled: bool) -> bool {
+fn strictest_with_ask(live: gambit.permissions.Outcome, fallback: gambit.permissions.Outcome) -> gambit.permissions.Outcome {
     match live {
-        .Allow => true,
-        .Ask { because: .None, .. } => enabled && !(mode is .Plan),
-        _ => false,
+        .Deny { reason } => .Deny { reason: reason.clone() },
+        .Ask { always, because } => .Ask { always: always.clone(), because: because.clone() },
+        .Allow => fallback.clone(),
     }
 }
 
-/// A late answer for a conversation that is no longer open is dropped: never an allow.
-fn dropped(move live: gambit.permissions.Outcome) -> gambit.permissions.Outcome {
-    match live {
-        .Allow => .Ask { always: .None, because: .None },
-        other => other,
-    }
+fn cancelled_reason(call: gambit.providers.ToolCall) -> str {
+    "Permission denied for ${call.function.name}: the work was cancelled."
+}
+
+fn closed_reason(call: gambit.providers.ToolCall) -> str {
+    "Permission denied for ${call.function.name}: its conversation is no longer open."
 }

@@ -73,6 +73,53 @@ layer Denies: Reviewer {
     }
 }
 
+
+layer FailsMarked(mark: view std.sync.Mutex<bool>): Reviewer {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        mark.with { mut seen => seen = true }
+        fail gambit.providers.ChatError.Status { status: 500, detail: "down", wait_ms: .None }
+    }
+}
+
+layer TurnsOffDenies(watch: Watch): Reviewer {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        watch.set_enabled(false)
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(DENY.clone()), []),
+            usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
+            finish_reason: .Some("stop"),
+            model: .None,
+            reasoning: "",
+        }
+    }
+}
+
+
+layer EndsMarked(mark: view std.sync.Mutex<bool>, move reply: str, move finish: Option<str>): Reviewer {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        mark.with { mut seen => seen = true }
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(reply.clone()), []),
+            usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
+            finish_reason: finish.clone(),
+            model: .None,
+            reasoning: "",
+        }
+    }
+}
+
 layer Fails: Reviewer {
     fn step(
         request: gambit.providers.ChatRequest,
@@ -311,7 +358,7 @@ test "an allow is decided again with the mode, rules, switch and conversation as
             let judged = decide(run, facts_of(run), ctx, watch, { => false }, { =>
                 Live { mode: .Normal, ruling: .None, session: if count(seen) > before { "other" } else { "s" }, root: "/w", agent: "" }
             })
-            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty()
+            assert judged.outcome is .Deny(_) && judged.note.is_empty()
         }
         // A wider mode that allows the call keeps the allow.
         provide { Fake(ALLOW.clone(), seen) } {
@@ -399,7 +446,7 @@ test "the time limit starts before the context and falls back to the question, e
     }
 }
 
-test "a stop by the user falls back to the question, before or during the request" {
+test "a stop by the user is cancelled, before or during the request" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let seen = empty_seen()
         let slot = std.sync.Mutex.new(State.new(true, .None))
@@ -407,10 +454,10 @@ test "a stop by the user falls back to the question, before or during the reques
         provide { Fake(ALLOW.clone(), seen) } {
             let run = bash("npm test")
             let judged = decide(run, facts_of(run), context(LIMIT_NS), watch, { => true }, { => live_for(.Normal, .None) })
-            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty() && count(seen) == 0
+            assert judged.outcome is .Deny(reason) && reason.contains("cancel") && judged.note.is_empty() && count(seen) == 0
             // The user stops while the reviewer is answering.
             let stopped_during = decide(run, facts_of(run), context(LIMIT_NS), watch, { => count(seen) > 0 }, { => live_for(.Normal, .None) })
-            assert stopped_during.outcome is .Ask { because: .None, .. } && stopped_during.note.is_empty()
+            assert stopped_during.outcome is .Deny(reason) && reason.contains("cancel") && stopped_during.note.is_empty()
             assert count(seen) == 1
         }
         let _ = std.sync.Mutex.into_inner(move seen)
@@ -505,9 +552,10 @@ test "an approval belongs to its folder, agent and conversation, and the reviewe
         let watch = Watch { state: slot }
         let run = bash("npm test")
         let facts = facts_of(run)
-        let ctx_a = Context { root: "/tree-a", data_dir: "", session: "s", model: "m", model_host: .None, limit_ns: LIMIT_NS }
-        let ctx_b = Context { root: "/tree-b", data_dir: "", session: "s", model: "m", model_host: .None, limit_ns: LIMIT_NS }
-        let ctx_other = Context { root: "/tree-a", data_dir: "", session: "other", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let ctx_a = Context { root: "/tree-a", data_dir: "", session: "s", agent: "a", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let ctx_a_b = Context { root: "/tree-a", data_dir: "", session: "s", agent: "b", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let ctx_b = Context { root: "/tree-b", data_dir: "", session: "s", agent: "b", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let ctx_other = Context { root: "/tree-a", data_dir: "", session: "other", agent: "a", model: "m", model_host: .None, limit_ns: LIMIT_NS }
         provide { Fake(DENY.clone(), seen) } {
             assert decide(run, facts, ctx_a, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "a" } }).outcome is .Deny(_)
             assert approve(watch).1
@@ -517,7 +565,7 @@ test "an approval belongs to its folder, agent and conversation, and the reviewe
             assert count(seen) == 2
             // Another agent in the same folder.
             reset_turn(watch)
-            assert decide(run, facts, ctx_a, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "b" } }).outcome is .Deny(_)
+            assert decide(run, facts, ctx_a_b, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "b" } }).outcome is .Deny(_)
             assert count(seen) == 3
             // Another conversation.
             reset_turn(watch)
@@ -603,7 +651,7 @@ test "ask says ask, and a configured reviewer model is used without the conversa
         let slot = std.sync.Mutex.new(State.new(true, Option.Some("anthropic:claude-review")))
         let watch = Watch { state: slot }
         provide { Fake(ASK.clone(), seen) } {
-            let ctx = Context { root: "/w", data_dir: "", session: "", model: "m", model_host: .Some("groq"), limit_ns: LIMIT_NS }
+            let ctx = Context { root: "/w", data_dir: "", session: "s", model: "m", model_host: .Some("groq"), limit_ns: LIMIT_NS }
             let run = bash("npm test")
             let judged = decide(run, facts_of(run), ctx, watch, { => false }, { => live_for(.Normal, .None) })
             assert judged.outcome is .Ask { always: .Some(_), because: .None } && judged.note.is_empty() && judged.usage is .Some(spent) && spent.cost == 0.25
@@ -612,6 +660,142 @@ test "ask says ask, and a configured reviewer model is used without the conversa
                 request.model == "anthropic:claude-review" && request.host.is_none()
             }
             assert checked
+        }
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "a changed state counts after an error, bad end or unreadable answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let run = bash("npm test")
+        let facts = facts_of(run)
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let ctx = context(LIMIT_NS)
+        let deny_now: Option<gambit.permissions.Ruling> = .Some(gambit.permissions.Ruling { action: .Deny, rule: "Bash(npm test:*)" })
+        let ask_now: Option<gambit.permissions.Ruling> = .Some(gambit.permissions.Ruling { action: .Ask, rule: "Bash(npm test:*)" })
+        let mark = std.sync.Mutex.new(false)
+        provide { FailsMarked(mark) } {
+            let denied = decide(run, facts, ctx, watch, { => false }, { =>
+                Live { mode: .Normal, ruling: if mark.with({ seen => seen }) { deny_now.clone() } else { Option.None }, session: "s", root: "/w", agent: "" }
+            })
+            assert denied.outcome is .Deny(_) && denied.note.is_empty()
+        }
+        mark.with { mut seen => seen = false }
+        provide { FailsMarked(mark) } {
+            let asked = decide(run, facts, ctx, watch, { => false }, { =>
+                Live { mode: .Normal, ruling: if mark.with({ seen => seen }) { ask_now.clone() } else { Option.None }, session: "s", root: "/w", agent: "" }
+            })
+            assert asked.outcome is .Ask { because: .Some(rule), .. } && rule == "Bash(npm test:*)"
+        }
+        mark.with { mut seen => seen = false }
+        provide { FailsMarked(mark) } {
+            let plan = decide(run, facts, ctx, watch, { => false }, { =>
+                Live { mode: if mark.with({ seen => seen }) { .Plan } else { .Normal }, ruling: .None, session: "s", root: "/w", agent: "" }
+            })
+            assert plan.outcome is .Deny(_)
+        }
+        mark.with { mut seen => seen = false }
+        provide { EndsMarked(mark, ALLOW.clone(), Option.Some("length")) } {
+            let bad = decide(run, facts, ctx, watch, { => false }, { =>
+                Live { mode: .Normal, ruling: if mark.with({ seen => seen }) { deny_now.clone() } else { Option.None }, session: "s", root: "/w", agent: "" }
+            })
+            assert bad.outcome is .Deny(_)
+        }
+        mark.with { mut seen => seen = false }
+        provide { FailsMarked(mark) } {
+            let unreadable = decide(run, facts, ctx, watch, { => false }, { =>
+                Live { mode: .Normal, ruling: if mark.with({ seen => seen }) { ask_now.clone() } else { Option.None }, session: "s", root: "/w", agent: "" }
+            })
+            assert unreadable.outcome is .Ask { because: .Some(rule), .. } && rule == "Bash(npm test:*)"
+        }
+        let _ = std.sync.Mutex.into_inner(move mark)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "a deny while auto-review is turned off counts for nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test")
+        provide { TurnsOffDenies(watch) } {
+            let judged = decide(run, facts_of(run), context(LIMIT_NS), watch, { => false }, { => live_for(.Normal, .None) })
+            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty()
+            assert !approve(watch).1
+        }
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "a stopped review is cancelled and asks nobody" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test")
+        provide { Fake(ALLOW.clone(), seen) } {
+            let before = decide(run, facts_of(run), context(LIMIT_NS), watch, { => true }, { => live_for(.Normal, .None) })
+            assert before.outcome is .Deny(reason) && reason.contains("cancel") && before.note.is_empty() && count(seen) == 0
+            let during = decide(run, facts_of(run), context(LIMIT_NS), watch, { => count(seen) > 0 }, { => live_for(.Normal, .None) })
+            assert during.outcome is .Deny(reason) && reason.contains("cancel") && during.note.is_empty()
+        }
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "a call of a conversation that is not open is denied, before and after the review" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test")
+        let ctx = Context { root: "/w", data_dir: "/d", session: "old", model: "m" }
+        provide { Fake(ALLOW.clone(), seen) } {
+            let before = decide(run, facts_of(run), ctx, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "new", root: "/w", agent: "" } })
+            assert before.outcome is .Deny(_) && count(seen) == 0
+            let after = decide(run, facts_of(run), ctx, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: if count(seen) == 0 { "old" } else { "new" }, root: "/w", agent: "" } })
+            assert after.outcome is .Deny(_) && after.note.is_empty() && count(seen) == 1
+            assert !approve(watch).1
+        }
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "a call with more than 32 KB of arguments is never reviewed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let big = bash("x".repeat(33_000))
+        provide { Fake(ALLOW.clone(), seen) } {
+            let judged = decide(big, facts_of(big), context(LIMIT_NS), watch, { => false }, { => live_for(.Normal, .None) })
+            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty() && count(seen) == 0
+        }
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "approve names the agent, folder and arguments, and an agent keeps the conversation's slot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test -- --runInBand")
+        let main = Context { root: "/main", data_dir: "", session: "s", model: "m" }
+        let agent = Context { root: "/worktrees/a", data_dir: "", session: "s", agent: "a1", who: "job a", model: "m" }
+        provide { Fake(DENY.clone(), seen) } {
+            assert decide(run, facts_of(run), main, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/main", agent: "" } }).outcome is .Deny(_)
+            assert decide(run, facts_of(run), agent, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/worktrees/a", agent: "a1" } }).outcome is .Deny(_)
+            let (first, ok) = approve(watch)
+            assert ok && first.contains("bash") && first.contains("/main") && first.contains("npm test") && first.contains("will be allowed once")
+            let (second, ok) = approve(watch)
+            assert ok && second.contains("job a") && second.contains("/worktrees/a") && second.contains("npm test")
+            assert !approve(watch).1
         }
         let _ = std.sync.Mutex.into_inner(move seen)
         let _ = std.sync.Mutex.into_inner(move slot)
