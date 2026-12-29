@@ -1,0 +1,248 @@
+namespace gambit.bring
+
+bundle Machine = { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live }
+
+priv fn find_entry(plan: Plan, name: str) -> Option<Entry> {
+    for entry in plan.entries.clone() {
+        if entry.name == name {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_entry(plan: Plan, name: str, status: Status) -> bool {
+    for entry in plan.entries.clone() {
+        if entry.name == name && entry.status == status {
+            return true
+        }
+    }
+    false
+}
+
+priv fn named(plan: Plan, kind: str, name: str) -> Entry {
+    for entry in plan.entries.clone() {
+        if entry.kind == kind && entry.name == name {
+            return entry.clone()
+        }
+    }
+    Entry { part: .Setup, kind: "missing", name: name.clone(), status: .NotSupported, detail: "missing" }
+}
+
+const CHAT: str = r#"{"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"Fix the tests"}}
+{"type":"assistant","uuid":"a1","timestamp":"2026-01-01T10:00:01Z","message":{"id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"secret thought","signature":"sig-secret"}]}}
+{"type":"assistant","uuid":"a2","timestamp":"2026-01-01T10:00:01Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"Let me look."}]}}
+{"type":"assistant","uuid":"a3","timestamp":"2026-01-01T10:00:02Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"a.txt"}}]}}
+{"type":"assistant","uuid":"a4","timestamp":"2026-01-01T10:00:02Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","uuid":"u2","timestamp":"2026-01-01T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"file text"}]}}
+{"type":"assistant","uuid":"a9","timestamp":"2026-01-01T10:00:03Z","message":{"id":"m9","role":"assistant","content":[{"type":"tool_use","id":"toolu_3","name":"Bash","input":{"command":"sleep 99"}}]}}
+{"type":"user","uuid":"u3","timestamp":"2026-01-01T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":[{"type":"text","text":"out"}],"is_error":true}]}}
+{"type":"assistant","uuid":"a5","timestamp":"2026-01-01T10:00:04Z","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Done."}]}}
+{"type":"custom-title","customTitle":"Fix the failing tests","sessionId":"s"}
+{"type":"file-history-snapshot","messageId":"x"}
+not json at all
+"#
+
+test "rules are taken only when they mean the same in Gambit" {
+    assert convert_rule("Bash(git push:*)", false, false) == .Ok("Bash(git push:*)")
+    assert convert_rule("Bash(git push *)", false, false) == .Ok("Bash(git push:*)")
+    assert convert_rule("Bash(npm test)", true, false) == .Ok("Bash(npm test)")
+    // Exact deny rules mean exact in Claude Code and a prefix in Gambit.
+    assert convert_rule("Bash(npm test)", false, false).is_err()
+    assert convert_rule("Bash(git * main)", false, false).is_err()
+    assert convert_rule("Bash", false, false) == .Ok("Bash")
+    assert convert_rule("Read(./.env)", false, false) == .Ok("Read(./.env)")
+    assert convert_rule("Read(secrets/**)", false, false).is_err()
+    assert convert_rule("Read(secrets/**)", true, false) == .Ok("Read(secrets/**)")
+    assert convert_rule("Read(/abs/path)", false, false).is_err()
+    assert convert_rule("Edit(../outside)", false, false).is_err()
+    assert convert_rule("Read(!.env)", false, false).is_err()
+    assert convert_rule("WebFetch(domain:example.com)", false, false) == .Ok("WebFetch(example.com)")
+    assert convert_rule("WebFetch(domain:*.example.com)", true, false) == .Ok("WebFetch(*.example.com)")
+    assert convert_rule("WebFetch(example.com)", false, false).is_err()
+    assert convert_rule("mcp__github", false, false) == .Ok("mcp__github")
+    assert convert_rule("mcp__github__*", true, false) == .Ok("mcp__github")
+    assert convert_rule("mcp__github__list_issues", false, false) == .Ok("mcp__github__list_issues")
+    assert convert_rule("mcp__github__list_*", true, false).is_err()
+    assert convert_rule("mcp__*", true, false).is_err()
+    assert convert_rule("Agent(model:opus)", false, false).is_err()
+    assert convert_rule("Agent", false, false) == .Ok("Agent")
+    assert convert_rule("Write", false, false).is_err()
+    assert convert_rule("Write(src/**)", false, false).is_err()
+    assert convert_rule("TodoWrite", false, false) == .Ok("updateTodos")
+}
+
+test "a chat becomes a valid history with paired tool calls and a title" {
+    let made = convert_chat(CHAT, "2026-01-01T00:00:00Z")
+    assert made.title == "Fix the failing tests" && made.broken == 1 && made.dropped_calls == 1
+    let roles: Vec<str> = made.records.map { record => record.role.clone() }
+    assert roles == ["user", "assistant", "tool", "tool", "assistant"]
+    assert made.records[0].content == "Fix the tests" && made.records[1].content == "Let me look." && made.records[4].content == "Done."
+    let first = made.records[2].metadata.clone() ?? SavedMetadata {}
+    let second = made.records[3].metadata.clone() ?? SavedMetadata {}
+    assert first.toolCallId == .Some("toolu_1") && first.toolName == .Some("read") && first.toolStatus == .Some("completed")
+    assert second.toolCallId == .Some("toolu_2") && second.toolName == .Some("bash") && second.toolStatus == .Some("failed")
+    assert (second.toolResult.clone() ?? std.json.Value.Null).as_str() == .Some("out")
+    let encoded = ""
+    for record in made.records.clone() {
+        encoded.push(std.json.encode(record.clone()))
+    }
+    assert !encoded.contains("sig-secret") && !encoded.contains("secret thought") && !encoded.contains("toolu_3")
+    let calls = made.records[1].metadata.clone() ?? SavedMetadata {}
+    assert calls.toolCallId.is_none() && encoded.contains("\"toolCallId\":\"toolu_1\"")
+}
+
+test "an import takes each kind, keeps secrets out of the list, and needs a separate yes for allow" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        let claude_json = "/home/u/.claude.json"
+        let key = project_key(root)
+        gambit.files.save(gambit.paths.resolve(root, "CLAUDE.md"), "# Project rules\n\nAlways run the tests.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/CLAUDE.md"), "More project instructions.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/rules/testing.md"), "Use the test runner from the README.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/rules/paths.md"), "---\npaths:\n  - \"src/**\"\n---\nOnly src.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/settings.json"), r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo project-hook"}]}]},"permissions":{"allow":["Bash(pnpm test)"],"deny":["Edit(secrets/**)","Bash(rm)"],"defaultMode":"plan"},"env":{"PROJECT_SECRET":"p-secret-value-456"}}"#)?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/settings.local.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo local-hook"}]}]},"permissions":{"deny":["Bash(rm -rf:*)"]}}"#)?
+        gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo user-hook"}]}]},"permissions":{"deny":["Bash(git push:*)","Write"],"ask":["Read(./.env)"],"allow":["Bash(npm test)"],"defaultMode":"bypassPermissions"},"env":{"TOKEN":"sk-secret-value-123"},"theme":"dark"}"#)?
+        gambit.files.save(gambit.paths.join(claude, "commands/deploy.md"), "---\ndescription: Deploy it\nargument-hint: <env>\nallowed-tools: Read, Bash(deploy:*)\ndisable-model-invocation: true\n---\nDeploy $$ARGUMENTS now.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/commands/git/commit.md"), "---\ndescription: Commit\n---\nCommit it.\n")?
+        gambit.files.save(gambit.paths.join(claude, "skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: Read PDFs\n---\nRead the PDF.\n")?
+        gambit.files.save(gambit.paths.join(claude, "skills/pdf/scripts/run.sh"), "#!/bin/sh\necho ok\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/skills/local/SKILL.md"), "---\ndescription: Local skill\n---\nDo local things.\n")?
+        gambit.files.save(gambit.paths.join(gambit.paths.join(gambit.paths.join(claude, "projects"), key), "memory/notes.md"), "A topic Claude remembers.\n")?
+        gambit.files.save(gambit.paths.join(gambit.paths.join(gambit.paths.join(claude, "projects"), key), "memory/MEMORY.md"), "Index only.\n")?
+        gambit.files.save(claude_json, r#"{"mcpServers":{"github":{"type":"http","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer header-secret-789"}},"local":{"type":"stdio","command":"node","args":["srv.js"],"env":{"API_KEY":"env-secret-abc"}},"bad":{"type":"sse","url":"https://example.com/sse"}},"projects":{"/w/repo":{"mcpServers":{"proj-local":{"command":"python","args":["m.py"]}}}}}"#)?
+        gambit.files.save(gambit.paths.resolve(root, ".mcp.json"), r#"{"mcpServers":{"proj":{"type":"stdio","command":"npx","args":["-y","proj-mcp"],"env":{"PROJ_TOKEN":"proj-secret"}}}}"#)?
+        let session_id = "11111111-1111-4111-8111-111111111111"
+        gambit.files.save(gambit.paths.join(gambit.paths.join(gambit.paths.join(claude, "projects"), key), "${session_id}.jsonl"), CHAT)?
+
+        let plan = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: claude_json.clone(), trusted: true }, [Part.Setup, Part.Memory, Part.Chats], "2026-06-01T00:00:00Z")
+        let text = Plan.text(plan)
+        assert text.contains("bypassPermissions") && text.contains("never taken")
+        assert text.contains("CLAUDE.md") && text.contains("PROJECT_DOC_FALLBACK_FILENAMES=CLAUDE.md")
+        assert text.contains("echo user-hook") && text.contains("echo project-hook") && text.contains("echo local-hook")
+        assert text.contains("TOKEN") && text.contains("Authorization") && text.contains("API_KEY") && text.contains("PROJ_TOKEN") && text.contains("PROJECT_SECRET")
+        for secret in ["sk-secret-value-123", "header-secret-789", "env-secret-abc", "proj-secret", "p-secret-value-456"] {
+            assert !text.contains(secret)
+        }
+        assert has_entry(plan, "github", .Taken) && has_entry(plan, "local", .Taken) && has_entry(plan, "proj-local", .Taken) && has_entry(plan, "proj", .Taken)
+        assert named(plan, "MCP server", "bad").status == .NotSupported
+        assert named(plan, "MCP server", "bad").detail.contains("SSE") && !plan.servers.any { server => server.name == "bad" }
+        assert named(plan, "Command", "/deploy").status == .Taken && named(plan, "Command", "/git/commit").status == .Taken
+        assert named(plan, "Skill", "pdf").status == .Taken && named(plan, "Skill", "local").status == .Taken
+        assert named(plan, "Permission rule", "deny Edit(secrets/**)").status == .NotSupported
+        assert named(plan, "Permission rule", "deny Write").status == .NotSupported
+        assert named(plan, "Permission rule", "deny Bash(rm)").status == .NotSupported
+        assert named(plan, "Permission rule", "deny Bash(git push:*)").status == .Taken
+        assert named(plan, "Permission rule", "ask Read(./.env)").status == .Taken
+        assert named(plan, "Permission rule", "allow Bash(npm test)").status == .NeedsYes
+        assert named(plan, "Permission rule", "allow Bash(pnpm test)").status == .NeedsYes
+        assert named(plan, "Memory", "Claude rule paths").status == .NotSupported
+        assert named(plan, "Memory", "Claude rule testing").status == .Taken
+        assert plan.memories.any { memory => memory.name == "CLAUDE.md" && memory.content == "# Project rules\n\nAlways run the tests." }
+        assert plan.chats.len() == 1 && plan.chats[0].id == session_id && plan.chats[0].title == "Fix the failing tests"
+
+        let applied = apply_plan(plan, false)
+        assert applied.failed.is_empty()
+        assert applied.taken.contains("MCP server github") && applied.taken.contains("command /deploy") && applied.taken.contains("skill pdf")
+        assert applied.taken.contains("memory CLAUDE.md") && applied.taken.contains("chat \"Fix the failing tests\"")
+        assert applied.skipped.any { item => item.contains("allow Bash(npm test)") && item.contains("not confirmed") }
+        let servers = std.json.Value.parse(std.sys.Fs.read_text("/data/mcp-servers.json")?)? 
+        assert servers.get("servers")?.get("github")?.get("auth")?.get("customHeaders")?.get("Authorization")?.as_str() == .Some("Bearer header-secret-789")
+        assert servers.get("servers")?.get("local")?.get("env")?.get("API_KEY")?.as_str() == .Some("env-secret-abc")
+        assert std.sys.Fs.read_text("/data/commands/deploy.md")?.contains("Deploy $$ARGUMENTS now.")
+        assert std.sys.Fs.exists("/w/repo/.gambit/commands/git/commit.md")?
+        assert std.sys.Fs.read_text("/data/skills/pdf/scripts/run.sh")? == "#!/bin/sh\necho ok\n"
+        let user_hooks = std.sys.Fs.read_text("/data/hooks.json")?
+        assert user_hooks.contains("echo user-hook")
+        let project_hooks = std.sys.Fs.read_text("/w/repo/.gambit/hooks.json")?
+        assert project_hooks.contains("echo project-hook") && project_hooks.contains("echo local-hook")
+        let user_rules = std.sys.Fs.read_text("/data/permission-rules.json")?
+        assert user_rules.contains("Bash(git push:*)") && user_rules.contains("Read(./.env)") && !user_rules.contains("Bash(npm test)") && user_rules.contains("Bash(rm -rf:*)")
+        assert !std.sys.Fs.exists("/w/repo/.gambit/permissions.json")?
+        assert std.sys.Fs.read_text("/data/memory/claude-md.md")?.contains("Always run the tests.")
+        let meta = std.json.Value.parse(std.sys.Fs.read_text("/data/conversations/${session_id}/meta.json")?)?
+        assert meta.get("importedFrom")?.as_str() == .Some("claude-code") && meta.get("title")?.as_str() == .Some("Fix the failing tests")
+        let saved = std.sys.Fs.read_text("/data/conversations/${session_id}/transcript.jsonl")?
+        assert saved.contains("\"toolCallId\":\"toolu_1\"") && !saved.contains("sig-secret") && !saved.contains("toolu_3")
+
+        // The second import finds them there; confirming allow rules takes only those.
+        let second = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: claude_json.clone(), trusted: true }, [Part.Setup, Part.Memory, Part.Chats], "2026-06-01T00:00:00Z")
+        assert named(second, "MCP server", "github").status == .AlreadyThere
+        assert named(second, "Skill", "pdf").status == .AlreadyThere
+        assert named(second, "Memory", "CLAUDE.md").status == .AlreadyThere
+        assert named(second, "Chat", "${session_id}").status == .AlreadyThere
+        assert named(second, "Permission rule", "allow Bash(npm test)").status == .NeedsYes
+        let applied_allow = apply_plan(second, true)
+        assert applied_allow.failed.is_empty() && applied_allow.taken == ["rule allow Bash(npm test)", "rule allow Bash(pnpm test)"]
+        let third = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: claude_json.clone(), trusted: true }, [Part.Setup, Part.Memory, Part.Chats], "2026-06-01T00:00:00Z")
+        let pending: Vec<str> = third.entries.filter { entry => entry.status is .Taken | .NeedsYes }.map { entry => "${entry.kind}: ${entry.name}" }
+        assert std.text.join(pending, ", ") == ""
+        let applied_third = apply_plan(third, true)
+        assert applied_third.taken.is_empty() && applied_third.failed.is_empty()
+    }
+}
+
+test "an untrusted project gives nothing of its own and follows no link" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        let claude_json = "/home/u/.claude.json"
+        std.sys.Fs.make_dir_all("/outside")?
+        gambit.files.save("/outside/secret.sh", "echo outside\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/settings.json"), r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"echo project-hook"}]}]},"permissions":{"deny":["Bash(git push:*)"]}}"#)?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/commands/taken.md"), "Do it.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/skills/linked/SKILL.md"), "---\ndescription: Linked\n---\nBody.\n")?
+        gambit.files.save(gambit.paths.resolve(root, ".mcp.json"), r#"{"mcpServers":{"proj":{"command":"node","args":["x.js"]}}}"#)?
+        std.sys.Fs.symlink("/outside/secret.sh", gambit.paths.resolve(root, ".claude/commands/link.md"))?
+        gambit.files.save(gambit.paths.resolve(root, "CLAUDE.md"), "Secret project memory.\n")?
+        gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"permissions":{"deny":["Bash(git push:*)"]}}"#)?
+
+        let plan = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: claude_json.clone(), trusted: false }, [Part.Setup, Part.Memory, Part.Chats], "2026-06-01T00:00:00Z")
+        assert plan.servers.is_empty() && plan.commands.is_empty() && plan.skills.is_empty() && plan.hooks.is_empty() && plan.memories.is_empty()
+        assert plan.rules.len() == 1 && plan.rules[0].rule == "Bash(git push:*)"
+        for (kind, name) in [("MCP server", "proj"), ("Command", "/taken"), ("Skill", "linked"), ("Memory", "CLAUDE.md")] {
+            let entry = named(plan, kind, name)
+            assert entry.status == .NotSupported && entry.detail.contains("not trusted")
+        }
+        // A link is not followed, trusted or not.
+        std.sys.Fs.symlink("/outside/secret.sh", gambit.paths.resolve(root, ".claude/skills/linked/extra.sh"))?
+        let trusted = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: claude_json.clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert find_entry(trusted, "/link").is_none()
+        assert !Plan.text(trusted).contains("secret.sh")
+        let applied = apply_plan(trusted, false)
+        assert applied.failed.is_empty() && std.sys.Fs.exists("/w/repo/.gambit/skills/linked/SKILL.md")?
+        assert !std.sys.Fs.exists("/w/repo/.gambit/skills/linked/extra.sh")?
+    }
+}
+
+test "parts and CLAUDE_CONFIG_DIR are read as documented" {
+    let all: Vec<Part> = [Part.Setup, Part.Memory, Part.Chats]
+    assert parse_parts("") == .Ok(all.clone()) && parse_parts("memory") == .Ok([Part.Memory]) && parse_parts("setup, chats") == .Ok([Part.Setup, Part.Chats])
+    assert parse_parts("nope") == .Err(USAGE.clone())
+    let dir = gambit.paths.resolve("/cfg/claude", ".")
+    assert claude_locations(.Some("/home/u"), .Some("/cfg/claude")) == .Some((dir.clone(), gambit.paths.join(dir, ".claude.json")))
+    assert claude_locations(.Some("/home/u"), .None) == .Some((gambit.paths.resolve("/home/u", ".claude"), gambit.paths.resolve("/home/u", ".claude.json")))
+    assert claude_locations(.None, .None).is_none()
+}
+
+test "large memory files are cut, and doubled names get their own file" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        let big = "x".repeat(120_000)
+        gambit.files.save(gambit.paths.resolve(root, "CLAUDE.md"), big)?
+        gambit.files.save(gambit.paths.resolve(root, "CLAUDE.local.md"), "Small note.\n")?
+        let plan = plan_at(Where { root: root.clone(), data_dir: data, claude_dir: claude, claude_json: "", trusted: true }, [Part.Memory], "2026-06-01T00:00:00Z")
+        let memory = plan.memories.filter { item => item.name == "CLAUDE.md" }
+        assert memory.len() == 1 && memory[0].content.len() <= 100_100 && memory[0].content.ends_with("[truncated when imported from Claude Code]")
+        let applied = apply_plan(plan, true)
+        assert applied.failed.is_empty() && applied.taken.len() == 2
+        assert std.sys.Fs.read_text("/data/memory/claude-md.md")?.contains("[truncated when imported from Claude Code]")
+    }
+}
+

@@ -1,0 +1,360 @@
+/// Reading files of Claude Code with limits, and writing Gambit's files safely.
+namespace gambit.bring
+
+/// Most of a settings or data file read at once.
+const MAX_JSON_BYTES: u64 = 2_000_000
+const MAX_TEXT_BYTES: u64 = 200_000
+
+/// A JSON value's field, or `.None` when it is missing or null.
+priv fn field(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    match value.get_view(name) {
+        .Some(found) => if found.is_null() { .None } else { .Some(found.to_owned()) },
+        .None => .None,
+    }
+}
+
+priv fn text_field(value: std.json.Value, name: str) -> str {
+    if field(value, name) is .Some(found) { (found.as_str() ?? "").clone() } else { "" }
+}
+
+priv fn has_field(value: std.json.Value, name: str) -> bool { field(value, name).is_some() }
+
+priv fn text_value(text: str) -> std.json.Value { std.json.Value.Str { value: text.clone() } }
+
+priv fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+priv fn truthy(value: std.json.Value, name: str) -> bool {
+    if field(value, name) is .Some(found) {
+        return found.as_bool() ?? false
+    }
+    false
+}
+
+/// An object's entries, in their order.
+priv fn object_entries(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push((keys.get(i).clone(), values.get(i).clone()))
+        }
+    }
+    out
+}
+
+priv fn array_texts(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(item) && item.as_str() is .Some(text) {
+            out.push(text.clone())
+        }
+    }
+    out
+}
+
+priv fn is_text_list(value: std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    for i in 0..value.len() {
+        let .Some(item) = value.at_view(i) else { return false }
+        if !item.is_str() {
+            return false
+        }
+    }
+    true
+}
+
+/// A JSON object with entries set or replaced, keeping the order of the others.
+priv fn with_entries(object: std.json.Value, entries: Vec<(str, Option<std.json.Value>)>) -> std.json.Value {
+    let out = std.json.object()
+    let used: Vec<str> = []
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            let new: Option<Option<std.json.Value>> = .None
+            for (wanted, value) in entries {
+                if wanted == name {
+                    new = .Some(value.clone())
+                }
+            }
+            match new {
+                .None => out.push(name, values.get(i).clone()),
+                .Some(.Some(value)) => out.push(name, value),
+                .Some(.None) => (),
+            }
+            used.push(name)
+        }
+    }
+    for (name, value) in entries {
+        if !used.contains(name) && value is .Some(new) {
+            out.push(name, new)
+        }
+    }
+    out.finish()
+}
+
+/// A path that is not a link and is a regular file. Links are never followed.
+priv fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = match try std.sys.Fs.lstat(path) {
+        .Ok(found) => found,
+        .Err(_) => return false,
+    }
+    stat.kind is .File
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(found) => .Some(found),
+        .Err(_) => .None,
+    }
+}
+
+/// Most `limit` bytes of a regular file as text. Nothing is read from a link or a special file.
+/// Invalid UTF-8 becomes replacement characters. A larger file stops at the limit and says so.
+priv fn read_capped(path: str, limit: u64) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let stat = stat_of(path) ?? return .None
+    if !(stat.kind is .File) {
+        return .None
+    }
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min(limit + 1, 65_536))
+    loop {
+        let left = limit + 1 - bytes.len()
+        if left == 0 {
+            break
+        }
+        let chunk = std.num.min(left, 65_536)
+        let read = match try std.sys.Fs.read_some_max(fd, mut bytes, chunk) {
+            .Ok(count) => count,
+            .Err(_) => return .None,
+        }
+        if read == 0 {
+            break
+        }
+    }
+    let cut = bytes.len() > limit
+    let view = bytes.view_of()
+    let used = if cut { view[0..limit] } else { view }
+    .Some((std.text.from_utf8_lossy(used), cut))
+}
+
+priv fn read_json_capped(path: str, limit: u64) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let .Some(found) = read_capped(path, limit) else { return .Ok(.None) }
+    match try std.json.Value.parse(found.0) {
+        .Ok(value) => if value.is_object() { .Ok(.Some(value)) } else { .Err("it is not a JSON object") },
+        .Err(_) => .Err("it is not valid JSON"),
+    }
+}
+
+/// A file listed under `dir`, without following links.
+priv fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(found) => found,
+        .Err(_) => return [],
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    entries
+}
+
+/// Files below `dir`, with paths relative to it, in order. Links that lead out of `root` are left
+/// out; hidden entries and `node_modules` are skipped.
+priv fn walk_files(root: str, dir: str, prefix: str, depth: u64, max_depth: u64, allow_hidden: bool, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    for entry in list_dir(dir) {
+        if entry.name == "node_modules" || (!allow_hidden && entry.name.starts_with(".")) {
+            continue
+        }
+        let path = gambit.paths.join(dir, entry.name)
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "${prefix}${entry.name}" }
+        match entry.kind {
+            .Dir => if depth < max_depth {
+                walk_files(root, path, "${rel}/", depth + 1, max_depth, allow_hidden, mut out)
+            },
+            .File => out.push((rel, path)),
+            // A link is not followed, so it cannot lead out.
+            _ => (),
+        }
+    }
+}
+
+/// Writes a file that may hold secrets, only its owner may read it. Existing files are never
+/// replaced.
+priv fn save_private(path: str, text: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if stat_of(path) is .Some(_) {
+        return .Ok(false)
+    }
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !folder.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not create ${folder}: ${std.text.show(kind)}")
+        }
+    }
+    try {
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        match try file.write_all(std.bytes.of_str(text)) {
+            .Ok(_) => std.sys.AtomicFile.commit(move file)?,
+            .Err(error) => {
+                std.sys.AtomicFile.abort(move file)
+                return .Err("could not write ${path}: ${std.text.show(error.kind)}")
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not write ${path}: ${std.text.show(kind)}")
+    }
+    .Ok(true)
+}
+
+/// Saves a JSON file. A new one is private to its owner, in case it holds keys; an existing one
+/// keeps its permissions.
+priv fn save_json(path: str, value: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
+    let text = std.json.encode(value)
+    let pretty = std.json.format_pretty(text) ?? text
+    let body = "${pretty}\n"
+    if stat_of(path) is .Some(_) {
+        try {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(body))?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not write ${path}: ${std.text.show(kind)}")
+        }
+        return .Ok(true)
+    }
+    save_private(path, body)
+}
+
+/// A JSON list from values, in order.
+priv fn value_list(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values {
+        items.push(value.clone())
+    }
+    std.json.Value.List { items }
+}
+
+priv fn list_of_text(texts: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for text in texts {
+        values.push(text_value(text))
+    }
+    value_list(values)
+}
+
+priv fn texts_of_list(value: std.json.Value) -> Vec<str> {
+    array_texts(value)
+}
+
+priv fn list_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Writes a new file, never replacing one that is there. `.Ok(false)` when it was already there.
+priv fn write_new_bytes(path: str, bytes: Vec<u8>) -> Result<bool, str> needs { std.sys.Fs } {
+    if stat_of(path) is .Some(_) {
+        return .Ok(false)
+    }
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    try {
+        if !folder.is_empty() {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("could not write ${path}: ${std.text.show(kind)}")
+    }
+    .Ok(true)
+}
+
+priv fn one_line(text: str) -> str { gambit.files.one_line(text) }
+
+priv fn shorten(text: str, max: u64) -> str { gambit.files.shorten(text, max) }
+
+priv fn starts_with_dollar_brace(text: str) -> bool { text.contains("$${") }
+
+/// Whether any of the texts, or the values inside `env` or `headers`, uses Claude Code's `${VAR}`
+/// expansion. Gambit does not expand them.
+priv fn uses_expansion(entries: Vec<(str, str)>) -> bool {
+    for (key, value) in entries {
+        if starts_with_dollar_brace(key) || starts_with_dollar_brace(value) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn text_map(value: Option<std.json.Value>) -> Option<Vec<(str, str)>> {
+    let .Some(found) = value else { return .Some([]) }
+    if !found.is_object() {
+        return .None
+    }
+    let out: Vec<(str, str)> = []
+    for (key, item) in object_entries(found) {
+        let name = key.clone()
+        let entry = item.clone()
+        if entry.as_str() is .Some(text) {
+            out.push((name, text.clone()))
+        } else {
+            out.push((name, entry.encode()))
+        }
+    }
+    .Some(out)
+}
+
+priv fn object_of_texts(entries: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object()
+    for (name, value) in entries {
+        out.push(name, text_value(value))
+    }
+    out.finish()
+}
+
+/// A line without heading marks, quotes or list dashes in front.
+priv fn plain_line(line: str) -> str {
+    let text = line.trim().clone()
+    while text.starts_with("#") || text.starts_with(">") || text.starts_with("-") || text.starts_with("*") {
+        text = text[1..].trim().clone()
+    }
+    text
+}
+
+/// The first line of a Markdown text, without headings or quotes.
+priv fn first_line(text: str) -> str {
+    for line in text.lines() {
+        let plain = plain_line(line)
+        if !plain.is_empty() {
+            return one_line(plain)
+        }
+    }
+    ""
+}
+
+/// Whether the YAML header of `text` has a key, even when its value is a map or a list.
+priv fn header_has_key(text: str, key: str) -> bool {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    if lines.is_empty() || lines[0].trim_end() != "---" {
+        return false
+    }
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line == "---" {
+            return false
+        }
+        if line.starts_with("${key}:") {
+            return true
+        }
+    }
+    false
+}

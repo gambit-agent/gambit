@@ -1,0 +1,248 @@
+/// Reading MCP servers of Claude Code and turning them into Gambit's entries.
+namespace gambit.bring
+
+
+
+priv fn server_detail(command: str, args: Vec<str>, env_names: Vec<str>) -> str {
+    let shown = if args.is_empty() { command.clone() } else { "${command} ${std.text.join(args, " ")}" }
+    let env = if env_names.is_empty() { "" } else { "  env: ${std.text.join(env_names, ", ")}" }
+    "stdio · ${shown}${env}"
+}
+
+priv fn remote_detail(url: str, header_names: Vec<str>) -> str {
+    let headers = if header_names.is_empty() { "" } else { "  headers: ${std.text.join(header_names, ", ")}" }
+    "http · ${url}${headers}"
+}
+
+/// Turns one entry of Claude Code's `mcpServers` into a Gambit server. `.Err` says why it is not
+/// taken; the message never includes a value of `env` or `headers`.
+pub fn convert_server(name: str, value: std.json.Value, target: str) -> Result<ServerAdd, str> {
+    if name.trim().is_empty() || !value.is_object() {
+        return .Err("its entry makes no sense")
+    }
+    let kind = text_field(value, "type")
+    let has_url = has_field(value, "url")
+    let type_name = if kind.is_empty() {
+        if has_url {
+            return .Err("it has a url but no type, which Claude Code also refuses")
+        }
+        "stdio"
+    } else {
+        std.text.lower(kind)
+    }
+    if type_name == "stdio" {
+        let command = text_field(value, "command")
+        if command.trim().is_empty() {
+            return .Err("it has no command")
+        }
+        if starts_with_dollar_brace(command) {
+            return .Err("it uses $${VAR} expansion, which Gambit does not do")
+        }
+        let args: Vec<str> = []
+        if field(value, "args") is .Some(given) {
+            if !is_text_list(given) {
+                return .Err("\"args\" is not a list of texts")
+            }
+            args = array_texts(given)
+            for arg in args {
+                if starts_with_dollar_brace(arg) {
+                    return .Err("it uses $${VAR} expansion, which Gambit does not do")
+                }
+            }
+        }
+        let env_names: Vec<str> = []
+        let env_entries: Vec<(str, str)> = []
+        if field(value, "env") is .Some(given) {
+            let .Some(found) = text_map(.Some(given)) else { return .Err("\"env\" is not an object") }
+            env_entries = found
+            for (key, text) in env_entries {
+                if starts_with_dollar_brace(key) || starts_with_dollar_brace(text) {
+                    return .Err("its env uses $${VAR} expansion, which Gambit does not do")
+                }
+                env_names.push(key.clone())
+            }
+        }
+        let cwd = text_field(value, "cwd")
+        if starts_with_dollar_brace(cwd) {
+            return .Err("its cwd uses $${VAR} expansion, which Gambit does not do")
+        }
+        let out = std.json.object()
+        out.push("name", text_value(name))
+        out.push("type", text_value("stdio"))
+        out.push("command", text_value(command))
+        if has_field(value, "args") {
+            out.push("args", list_value(args))
+        }
+        if !env_entries.is_empty() {
+            out.push("env", object_of_texts(env_entries))
+        }
+        if !cwd.is_empty() {
+            out.push("cwd", text_value(cwd))
+        }
+        let detail = server_detail(command, args, env_names)
+        return .Ok(ServerAdd { label: "MCP server ${name}", name: name.clone(), value: out.finish(), target: target.clone(), detail })
+    }
+    if type_name == "http" || type_name == "streamable-http" {
+        let url = text_field(value, "url")
+        if url.trim().is_empty() {
+            return .Err("it has no url")
+        }
+        if starts_with_dollar_brace(url) {
+            return .Err("its url uses $${VAR} expansion, which Gambit does not do")
+        }
+        if field(value, "headersHelper").is_some() {
+            return .Err("it uses headersHelper, which Gambit cannot run")
+        }
+        if field(value, "oauth").is_some() {
+            return .Err("it uses OAuth, which Gambit does not support; no login is taken")
+        }
+        let header_names: Vec<str> = []
+        let headers: Vec<(str, str)> = []
+        if field(value, "headers") is .Some(given) {
+            let .Some(found) = text_map(.Some(given)) else { return .Err("\"headers\" is not an object") }
+            headers = found
+            if uses_expansion(headers) {
+                return .Err("its headers use $${VAR} expansion, which Gambit does not do")
+            }
+            for (key, _) in headers {
+                header_names.push(key.clone())
+            }
+        }
+        let out = std.json.object()
+        out.push("name", text_value(name))
+        out.push("type", text_value("streamable-http"))
+        out.push("url", text_value(url))
+        if !headers.is_empty() {
+            let auth = std.json.object()
+            auth.push("customHeaders", object_of_texts(headers))
+            out.push("auth", auth.finish())
+        }
+        let detail = remote_detail(url, header_names)
+        return .Ok(ServerAdd { label: "MCP server ${name}", name: name.clone(), value: out.finish(), target: target.clone(), detail })
+    }
+    match type_name {
+        "sse" => .Err("HTTP+SSE is not supported in Gambit; use streamable-http when the server offers it"),
+        "ws" => .Err("WebSocket MCP servers are not supported in Gambit"),
+        "sdk" => .Err("in-process SDK servers are not supported in Gambit"),
+        other => .Err("its type \"${other}\" is not supported in Gambit".clone()),
+    }
+}
+
+priv fn list_value(texts: Vec<str>) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(texts)) ?? std.json.Value.Null
+}
+
+/// Existing server names in an `mcp-servers.json`, or why the file cannot be read.
+priv fn existing_servers(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match read_json_capped(path, MAX_JSON_BYTES) {
+        .Err(why) => return .Err(why),
+        .Ok(.None) => return .Ok(out),
+        .Ok(.Some(file)) => {
+            if field(file, "servers") is .Some(servers) && servers.is_object() {
+                for (name, _) in object_entries(servers) {
+                    out.push(name.clone())
+                }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn add_untrusted_server(name: str, mut entries: Vec<Entry>, why: str) {
+    entries.push(Entry { part: .Setup, kind: "MCP server", name: name.clone(), status: .NotSupported, detail: why.clone() })
+}
+
+priv fn inspect_servers_object(
+    source: str,
+    servers_value: std.json.Value,
+    target: str,
+    trusted: bool,
+    existing: Vec<str>,
+    mut entries: Vec<Entry>,
+    mut adds: Vec<ServerAdd>,
+) {
+    if !servers_value.is_object() {
+        entries.push(Entry { part: .Setup, kind: "MCP server", name: source.clone(), status: .NotSupported, detail: "\"mcpServers\" is not an object" })
+        return
+    }
+    for (name, value) in object_entries(servers_value) {
+        let server_name = name.clone()
+        let server_value = value.clone()
+        if !trusted {
+            add_untrusted_server(server_name, mut entries, "not taken: this folder is not trusted")
+            continue
+        }
+        if existing.contains(server_name) || adds.any({ one => one.name == server_name }) {
+            let detail = if existing.contains(server_name) { "already in ${target}" } else { "another source has a server with this name" }
+            entries.push(Entry { part: .Setup, kind: "MCP server", name: server_name.clone(), status: .AlreadyThere, detail })
+            continue
+        }
+        match convert_server(server_name, server_value, target) {
+            .Ok(add) => {
+                entries.push(Entry { part: .Setup, kind: "MCP server", name: server_name.clone(), status: .Taken, detail: "${add.detail} → ${target}" })
+                adds.push(add)
+            }
+            .Err(why) => entries.push(Entry { part: .Setup, kind: "MCP server", name: server_name.clone(), status: .NotSupported, detail: why.clone() }),
+        }
+    }
+}
+
+/// Finds MCP servers of the user and of this project.
+priv fn inspect_mcp(where: Where, mut entries: Vec<Entry>, mut servers: Vec<ServerAdd>) needs { std.sys.Fs } {
+    let root = where.root
+    let data_dir = where.data_dir
+    let claude_json = where.claude_json
+    let trusted = where.trusted
+    let target = gambit.paths.join(data_dir, "mcp-servers.json")
+    let existing = match existing_servers(target) {
+        .Ok(names) => names,
+        .Err(why) => {
+            entries.push(Entry { part: .Setup, kind: "MCP server", name: "mcp-servers.json", status: .NotSupported, detail: "${target}: ${why}" })
+            return
+        }
+    }
+    match read_json_capped(claude_json, MAX_JSON_BYTES) {
+        .Err(why) => entries.push(Entry { part: .Setup, kind: "Settings", name: "claude.json", status: .NotSupported, detail: "${claude_json}: ${why}" }),
+        .Ok(.None) => (),
+        .Ok(.Some(file)) => {
+            if field(file, "mcpServers") is .Some(given) {
+                inspect_servers_object("user", given, target, true, existing, mut entries, mut servers)
+            }
+            if field(file, "projects") is .Some(projects) && projects.is_object() {
+                for (folder, state) in object_entries(projects) {
+                    if gambit.paths.same(folder, root) && state.is_object() && field(state, "mcpServers") is .Some(given) {
+                        if trusted {
+                            inspect_servers_object("local", given, target, true, existing, mut entries, mut servers)
+                        } else {
+                            // A project's servers are not trusted in an untrusted folder.
+                            inspect_mcp_untrusted(given, mut entries)
+                        }
+                    }
+                }
+            }
+        },
+    }
+    let project_file = gambit.paths.resolve(root, ".mcp.json")
+    match read_json_capped(project_file, MAX_JSON_BYTES) {
+        .Err(why) => entries.push(Entry { part: .Setup, kind: "Settings", name: ".mcp.json", status: .NotSupported, detail: "${project_file}: ${why}" }),
+        .Ok(.None) => (),
+        .Ok(.Some(file)) => {
+            if field(file, "mcpServers") is .Some(given) {
+                if given.is_object() {
+                    inspect_servers_object(".mcp.json", given, target, trusted, existing, mut entries, mut servers)
+                } else {
+                    entries.push(Entry { part: .Setup, kind: "MCP server", name: ".mcp.json", status: .NotSupported, detail: "\"mcpServers\" is not an object" })
+                }
+            }
+        },
+    }
+}
+
+priv fn inspect_mcp_untrusted(given: std.json.Value, mut entries: Vec<Entry>) {
+    if given.is_object() {
+        for (name, _) in object_entries(given) {
+            add_untrusted_server(name, mut entries, "not taken: this folder is not trusted")
+        }
+    }
+}

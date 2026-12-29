@@ -1,0 +1,250 @@
+/// Hooks of Claude Code's settings files, taken only when Gambit runs them the same way.
+namespace gambit.bring
+
+/// The events Gambit runs. Kept in step with `gambit.hooks.EVENTS`.
+const SUPPORTED_EVENTS: [str; 19] = [
+    "SessionStart", "UserPromptSubmit", "PreModel", "PostModel", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Notification", "PreCompact",
+    "PostCompact", "Stop", "StopFailure", "SubagentStart", "SubagentStop", "SubagentStopFailure", "TaskCompleted", "PreConnect",
+    "PostConnect", "SessionEnd",
+]
+
+priv fn has_event(event: str) -> bool {
+    for known in SUPPORTED_EVENTS {
+        if known == event {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_tool_event(event: str) -> bool { event == "PreToolUse" || event == "PostToolUse" || event == "PostToolUseFailure" }
+
+/// Events where Claude Code ignores a matcher, and so does Gambit.
+priv fn ignores_matcher(event: str) -> bool { event == "UserPromptSubmit" || event == "Stop" || event == "TaskCompleted" }
+
+priv fn label_of(event: str, matcher: str, command: str, args: Vec<str>) -> str {
+    let where = if matcher.is_empty() { "" } else { " (${matcher})" }
+    let shown = if args.is_empty() { command.clone() } else { "${command} ${std.text.join(args, " ")}" }
+    "hook ${event}${where}: ${shown}"
+}
+
+priv fn handler_text(handler: std.json.Value) -> str {
+    let command = text_field(handler, "command")
+    let args: Vec<str> = []
+    if field(handler, "args") is .Some(given) && is_text_list(given) {
+        args = array_texts(given)
+    }
+    if command.is_empty() {
+        return text_field(handler, "type")
+    }
+    if args.is_empty() { command.clone() } else { "${command} ${std.text.join(args, " ")}" }
+}
+
+priv fn convert_condition(rule: str, user_settings: bool) -> Result<str, str> {
+    let (tool, _, _) = content_of(rule)
+    if tool == "Bash" {
+        return convert_rule(rule, false, user_settings)
+    }
+    convert_rule(rule, true, user_settings)
+}
+
+/// The handler as Gambit writes it in `hooks.json`, or why it is not taken.
+priv fn convert_handler(event: str, handler: std.json.Value, user_settings: bool) -> Result<std.json.Value, str> {
+    if !handler.is_object() {
+        return .Err("it is not an object")
+    }
+    let kind = text_field(handler, "type")
+    if !kind.is_empty() && kind != "command" {
+        return .Err("type \"${kind}\" is not supported in Gambit (only command hooks)".clone())
+    }
+    let command = text_field(handler, "command")
+    if command.trim().is_empty() {
+        return .Err("it has no command")
+    }
+    if command.contains("$${CLAUDE_PLUGIN_ROOT}") || command.contains("$${CLAUDE_PLUGIN_DATA}") || command.contains("$${user_config") {
+        return .Err("it uses a plugin placeholder that Gambit does not set")
+    }
+    if field(handler, "asyncRewake") is .Some(flag) && (flag.as_bool() ?? false) {
+        return .Err("asyncRewake is not supported in Gambit")
+    }
+    let out = std.json.object()
+    out.push("type", text_value("command"))
+    out.push("command", text_value(command))
+    if field(handler, "args") is .Some(given) {
+        if !is_text_list(given) {
+            return .Err("\"args\" is not a list of texts")
+        }
+        out.push("args", given)
+    }
+    if field(handler, "timeout") is .Some(given) {
+        let seconds = given.as_f64() ?? 0.0
+        if seconds <= 0.0 || seconds > 1_000_000.0 {
+            return .Err("its timeout is not a number of seconds")
+        }
+        out.push("timeout", given)
+    }
+    if field(handler, "shell") is .Some(given) {
+        let shell = given.as_str() ?? ""
+        if shell != "bash" && shell != "powershell" {
+            return .Err("its shell is neither bash nor powershell")
+        }
+        out.push("shell", text_value(shell))
+    }
+    if field(handler, "if") is .Some(given) {
+        let condition = given.as_str() ?? ""
+        if condition.trim().is_empty() {
+            return .Err("it has an if that is not a rule")
+        }
+        if !is_tool_event(event) {
+            return .Err("Claude Code does not run a hook with if on ${event}".clone())
+        }
+        match convert_condition(condition.trim().clone(), user_settings) {
+            .Ok(converted) => out.push("if", text_value(converted)),
+            .Err(why) => return .Err("its if condition ${why}".clone()),
+        }
+    }
+    if field(handler, "async") is .Some(given) {
+        let flag = given.as_bool() ?? false
+        if flag {
+            out.push("async", .Bool(true))
+        }
+    }
+    if field(handler, "onFailure") is .Some(given) {
+        let mode = given.as_str() ?? ""
+        if mode == "block" {
+            out.push("onFailure", text_value("block"))
+        } else if mode == "continue" {
+            out.push("onFailure", text_value("continue"))
+        } else if !mode.is_empty() {
+            return .Err("its onFailure is not block or continue")
+        }
+    }
+    .Ok(out.finish())
+}
+
+priv fn existing_hook_is_there(file: str, event: str, matcher: str, handler: std.json.Value) -> bool needs { std.sys.Fs } {
+    let .Ok(.Some(file_value)) = read_json_capped(file, MAX_JSON_BYTES) else { return false }
+    let .Some(hooks_value) = field(file_value, "hooks") else { return false }
+    if !hooks_value.is_object() {
+        return false
+    }
+    let .Some(groups_value) = field(hooks_value, event) else { return false }
+    if !groups_value.is_array() {
+        return false
+    }
+    for i in 0..groups_value.len() {
+        let .Some(group_view) = groups_value.at_view(i) else { continue }
+        let group = group_view.to_owned()
+        if !group.is_object() {
+            continue
+        }
+        let given = text_field(group, "matcher")
+        let existing_matcher = if given == "*" { "" } else { given }
+        if existing_matcher != matcher {
+            continue
+        }
+        let .Some(handlers_value) = field(group, "hooks") else { continue }
+        for j in 0..handlers_value.len() {
+            let .Some(existing_view) = handlers_value.at_view(j) else { continue }
+            if same_handler(existing_view.to_owned(), handler) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn push_hook(
+    event: str,
+    matcher: str,
+    handler: std.json.Value,
+    to_project: bool,
+    target: str,
+    can_take: bool,
+    disabled: bool,
+    user_settings: bool,
+    mut entries: Vec<Entry>,
+    mut hooks: Vec<HookAdd>,
+) needs { std.sys.Fs } {
+    let shown = handler_text(handler)
+    let where = if matcher.is_empty() { "" } else { " (${matcher})" }
+    let display = if shown.is_empty() { "hook ${event}${where}" } else { label_of(event, matcher, shown, []) }
+    if !can_take {
+        entries.push(Entry { part: .Setup, kind: "Hook", name: "hook ${event}${where}", status: .NotSupported, detail: "not taken: this folder is not trusted" })
+        return
+    }
+    if disabled {
+        entries.push(Entry { part: .Setup, kind: "Hook", name: display, status: .NotSupported, detail: "hooks are turned off in this file by disableAllHooks" })
+        return
+    }
+    if !has_event(event) {
+        entries.push(Entry { part: .Setup, kind: "Hook", name: display, status: .NotSupported, detail: "Gambit has no event called ${event}" })
+        return
+    }
+    match convert_handler(event, handler, user_settings) {
+        .Ok(converted) => {
+            let clean_matcher = if ignores_matcher(event) || matcher == "*" { "" } else { matcher.clone() }
+            let label = label_of(event, clean_matcher, shown, [])
+            if hooks.any({ other => other.to_project == to_project && other.event == event && other.matcher == clean_matcher && same_handler(other.handler, converted.clone()) }) {
+                entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .AlreadyThere, detail: "the same hook is in another settings file" })
+                return
+            }
+            if existing_hook_is_there(target, event, clean_matcher, converted) {
+                entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .AlreadyThere, detail: target.clone() })
+                return
+            }
+            entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .Taken, detail: "→ ${target}" })
+            hooks.push(HookAdd { label, to_project, event: event.clone(), matcher: clean_matcher, handler: converted })
+        }
+        .Err(why) => entries.push(Entry { part: .Setup, kind: "Hook", name: display, status: .NotSupported, detail: why.clone() }),
+    }
+}
+
+/// Reads the `hooks` object of one Claude Code settings file. Nothing is taken from an untrusted
+/// project; its hooks are only listed as not taken.
+priv fn inspect_hooks(
+    hooks_value: std.json.Value,
+    file: str,
+    to_project: bool,
+    target: str,
+    can_take: bool,
+    disabled: bool,
+    user_settings: bool,
+    mut entries: Vec<Entry>,
+    mut hooks: Vec<HookAdd>,
+) needs { std.sys.Fs } {
+    if !hooks_value.is_object() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "${file} hooks", status: .NotSupported, detail: "\"hooks\" is not an object" })
+        return
+    }
+    for (event, groups) in object_entries(hooks_value) {
+        let event_name = event.clone()
+        let groups_value = groups.clone()
+        if !groups_value.is_array() {
+            entries.push(Entry { part: .Setup, kind: "Hook", name: "hook ${event_name}", status: .NotSupported, detail: "\"${event_name}\" is not a list" })
+            continue
+        }
+        for g in 0..groups_value.len() {
+            let .Some(group) = groups_value.at_view(g) else { continue }
+            if !group.is_object() {
+                entries.push(Entry { part: .Setup, kind: "Hook", name: "hook ${event_name}", status: .NotSupported, detail: "an entry of \"${event_name}\" is not an object" })
+                continue
+            }
+            let group_value = group.to_owned()
+            let given_matcher = field(group_value, "matcher")
+            let matcher = text_field(group_value, "matcher")
+            if given_matcher is .Some(found) && !found.is_str() {
+                entries.push(Entry { part: .Setup, kind: "Hook", name: "hook ${event_name}", status: .NotSupported, detail: "its matcher is not a text" })
+                continue
+            }
+            if field(group_value, "hooks") is .Some(handlers) && handlers.is_array() {
+                for h in 0..handlers.len() {
+                    let .Some(handler) = handlers.at_view(h) else { continue }
+                    push_hook(event_name, matcher, handler.to_owned(), to_project, target, can_take, disabled, user_settings, mut entries, mut hooks)
+                }
+            } else {
+                entries.push(Entry { part: .Setup, kind: "Hook", name: "hook ${event_name}", status: .NotSupported, detail: "an entry of \"${event_name}\" has no list of \"hooks\"" })
+            }
+        }
+    }
+}

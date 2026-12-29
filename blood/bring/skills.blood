@@ -1,0 +1,142 @@
+/// Agent Skills of Claude Code, copied whole into Gambit's skill folders.
+namespace gambit.bring
+
+const MAX_SKILL_BYTES: u64 = 2_000_000
+const MAX_SKILL_FILES: u64 = 200
+
+const UNSET_SKILL_FIELDS: [str; 14] = [
+    "when_to_use", "argument-hint", "arguments", "disable-model-invocation", "user-invocable", "disallowed-tools", "model", "effort",
+    "context", "agent", "background", "hooks", "paths", "shell",
+]
+
+priv fn skill_notes(original: str) -> str {
+    let notes: Vec<str> = []
+    for key in UNSET_SKILL_FIELDS {
+        if header_has_key(original, key) {
+            notes.push(key.clone())
+        }
+    }
+    if notes.is_empty() { "" } else { "ignored frontmatter: ${std.text.join(notes, ", ")}" }
+}
+
+priv fn skill_taken(name: str, root: str, data_dir: str) -> bool needs { std.sys.Fs } {
+    if stat_of(gambit.paths.join(data_dir, "skills")) is .Some(_) && stat_of(gambit.paths.join(gambit.paths.join(data_dir, "skills"), name)) is .Some(_) {
+        return true
+    }
+    for base in [gambit.paths.resolve(root, ".gambit/skills"), gambit.paths.resolve(root, ".agents/skills")] {
+        if stat_of(gambit.paths.join(base, name)) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_skill_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !regular_file(path) {
+        return .None
+    }
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, MAX_SKILL_BYTES + 1) {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    if bytes.len() > MAX_SKILL_BYTES {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn inspect_skill_shelf(
+    where: Where,
+    source: str,
+    target_base: str,
+    can_take: bool,
+    mut entries: Vec<Entry>,
+    mut skills: Vec<SkillAdd>,
+) needs { std.sys.Fs } {
+    for entry in list_dir(source) {
+        let folder = entry.name.clone()
+        if folder.starts_with(".") {
+            continue
+        }
+        let dir = gambit.paths.join(source, folder)
+        if entry.kind is .Symlink {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: folder.clone(), status: .NotSupported, detail: "a link is not followed" })
+            continue
+        }
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let skill_file = gambit.paths.join(dir, "SKILL.md")
+        if !regular_file(skill_file) {
+            continue
+        }
+        if !can_take {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: folder.clone(), status: .NotSupported, detail: "not taken: this folder is not trusted" })
+            continue
+        }
+        if skill_taken(folder, where.root, where.data_dir) {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: folder.clone(), status: .AlreadyThere, detail: "already in Gambit" })
+            continue
+        }
+        let .Some((text, cut)) = read_capped(skill_file, MAX_TEXT_BYTES) else {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: folder.clone(), status: .NotSupported, detail: "SKILL.md cannot be read" })
+            continue
+        }
+        if cut {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: folder.clone(), status: .NotSupported, detail: "SKILL.md is larger than 200 KB" })
+            continue
+        }
+        let doc = gambit.files.parse(text)
+        let description = one_line(doc.get("description"))
+        if description.is_empty() {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: folder.clone(), status: .NotSupported, detail: "it has no description, so Gambit would ignore it" })
+            continue
+        }
+        let given = one_line(doc.get("name"))
+        let shown = if given.is_empty() { folder.clone() } else { given.clone() }
+        if shown != folder && skill_taken(shown, where.root, where.data_dir) {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: shown.clone(), status: .AlreadyThere, detail: "already in Gambit" })
+            continue
+        }
+        let found: Vec<(str, str)> = []
+        walk_files(dir, dir, "", 0, 4, false, mut found)
+        if found.len() > MAX_SKILL_FILES {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: shown, status: .NotSupported, detail: "its folder has more than 200 files" })
+            continue
+        }
+        let total: u64 = 0
+        for (_, path) in found {
+            if stat_of(path) is .Some(stat) {
+                total += stat.len
+            }
+        }
+        if total > MAX_SKILL_BYTES {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: shown, status: .NotSupported, detail: "its folder is larger than 2 MB" })
+            continue
+        }
+        let files: Vec<SkillFile> = []
+        let bad = false
+        for (rel, path) in found.clone() {
+            let .Some(bytes) = read_skill_file(path) else {
+                bad = true
+                continue
+            }
+            files.push(SkillFile { rel: rel.clone(), bytes })
+        }
+        if bad {
+            entries.push(Entry { part: .Setup, kind: "Skill", name: shown, status: .NotSupported, detail: "a file of the skill cannot be read or is a link" })
+            continue
+        }
+        let target = gambit.paths.join(target_base, folder)
+        let notes = skill_notes(text)
+        let detail = if notes.is_empty() { "→ ${target}" } else { "→ ${target} (${notes})" }
+        entries.push(Entry { part: .Setup, kind: "Skill", name: shown.clone(), status: .Taken, detail })
+        skills.push(SkillAdd { label: "skill ${shown}", dir: target, files })
+    }
+}
+
+/// Finds the skills of the user and of this project.
+priv fn inspect_skills(where: Where, mut entries: Vec<Entry>, mut skills: Vec<SkillAdd>) needs { std.sys.Fs } {
+    inspect_skill_shelf(where, gambit.paths.join(where.claude_dir, "skills"), gambit.paths.join(where.data_dir, "skills"), true, mut entries, mut skills)
+    inspect_skill_shelf(where, gambit.paths.resolve(where.root, ".claude/skills"), gambit.paths.resolve(where.root, ".gambit/skills"), where.trusted, mut entries, mut skills)
+}

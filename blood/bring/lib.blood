@@ -1,0 +1,64 @@
+/// `/import`: finds what Claude Code has for the user and this project, and what Gambit would do
+/// with it. Nothing is written until the plan is applied after the user confirms.
+namespace gambit.bring
+
+priv fn claude_md_note(root: str, mut entries: Vec<Entry>) needs { std.sys.Fs } {
+    for path in [gambit.paths.resolve(root, "CLAUDE.md"), gambit.paths.resolve(root, ".claude/CLAUDE.md")] {
+        if stat_of(path) is .Some(_) {
+            entries.push(Entry {
+                part: .Setup,
+                kind: "Settings",
+                name: "CLAUDE.md",
+                status: .NotSupported,
+                detail: "not copied: Gambit reads AGENTS.md. Copy it to AGENTS.md, or set PROJECT_DOC_FALLBACK_FILENAMES=CLAUDE.md in your environment",
+            })
+            return
+        }
+    }
+}
+
+/// Looks at Claude Code's user folder and this project. Nothing is written.
+pub fn plan_for(
+    root: str,
+    data_dir: str,
+    home: Option<str>,
+    config_dir: Option<str>,
+    trusted: bool,
+    parts: Vec<Part>,
+    now: str,
+) -> Plan needs { std.sys.Fs, std.sys.Random } {
+    let .Some((claude_dir, claude_json)) = claude_locations(home, config_dir) else {
+        return plan_at(Where { root: root.clone(), data_dir: data_dir.clone(), claude_dir: "", claude_json: "", trusted }, parts, now)
+    }
+    plan_at(Where { root: root.clone(), data_dir: data_dir.clone(), claude_dir, claude_json, trusted }, parts, now)
+}
+
+/// The same when the two Claude Code paths are already known. Nothing is written.
+pub fn plan_at(where: Where, parts: Vec<Part>, now: str) -> Plan needs { std.sys.Fs, std.sys.Random } {
+    let entries: Vec<Entry> = []
+    let servers: Vec<ServerAdd> = []
+    let commands: Vec<CommandAdd> = []
+    let skills: Vec<SkillAdd> = []
+    let hooks: Vec<HookAdd> = []
+    let rules: Vec<RuleAdd> = []
+    let memories: Vec<MemoryAdd> = []
+    let chats: Vec<ChatAdd> = []
+    if where.claude_dir.is_empty() && where.claude_json.is_empty() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "Claude Code", status: .NotSupported, detail: "not found: there is no home folder or CLAUDE_CONFIG_DIR" })
+        return Plan { root: where.root.clone(), data_dir: where.data_dir.clone(), claude_dir: "", claude_json: "", trusted: where.trusted, parts: parts.clone(), entries, servers, commands, skills, hooks, rules, memories, chats }
+    }
+    if parts.contains(.Setup) {
+        inspect_mcp(where, mut entries, mut servers)
+        inspect_all_settings(where.root, where.data_dir, where.claude_dir, where.trusted, mut entries, mut hooks, mut rules)
+        inspect_commands(where.root, where.data_dir, where.claude_dir, where.trusted, mut entries, mut commands)
+        inspect_skills(where, mut entries, mut skills)
+        claude_md_note(where.root, mut entries)
+    }
+    if parts.contains(.Memory) {
+        inspect_memory(where.root, where.data_dir, where.claude_dir, where.trusted, mut entries, mut memories)
+    }
+    if parts.contains(.Chats) {
+        inspect_chats(where, now, mut entries, mut chats)
+    }
+    Plan { root: where.root.clone(), data_dir: where.data_dir.clone(), claude_dir: where.claude_dir.clone(), claude_json: where.claude_json.clone(), trusted: where.trusted, parts: parts.clone(), entries, servers, commands, skills, hooks, rules, memories, chats }
+}

@@ -1,0 +1,261 @@
+/// Turning Claude Code permission rules into Gambit's, only when both mean the same.
+namespace gambit.bring
+
+priv fn content_of(rule: str) -> (str, str, bool) {
+    let text = rule.trim().clone()
+    let open = text.find("(") ?? return (text.clone(), "", true)
+    if !text.ends_with(")") {
+        return (text.clone(), "", false)
+    }
+    (text[0..open].trim().clone(), text[open + 1..text.len() - 1].trim().clone(), true)
+}
+
+priv fn has_any(text: str, chars: [u8]) -> bool {
+    for i in 0..text.len() {
+        for c in chars {
+            if text.byte(i) == c {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_space_or_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == '\n' || c == '\r' || c == '\t' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shell_unsafe(text: str) -> bool {
+    has_space_or_control(text) || has_any(text, ['|', '&', ';', '<', '>', '$', '`', '(', ')', '\\', '\'', '"'])
+}
+
+priv fn valid_plain_command(text: str) -> bool {
+    let words = text.split_whitespace()
+    !words.is_empty() && !shell_unsafe(text)
+}
+
+/// A Bash command pattern that means the same when it is open, as Gambit writes `prefix:*`.
+priv fn bash_pattern(content: str, for_allow: bool) -> Result<str, str> {
+    let text = content.trim().clone()
+    if text.is_empty() || text == "*" {
+        return .Ok("Bash")
+    }
+    let stars = text.count("*")
+    if stars == 0 {
+        if !valid_plain_command(text) {
+            return .Err("its command has shell characters that Gambit matches differently")
+        }
+        if for_allow {
+            return .Ok("Bash(${text})")
+        }
+        return .Err("Claude Code matches a command without * exactly, while Gambit's deny and ask match everything starting with it; add a trailing * or write it by hand")
+    }
+    let prefix = if text.ends_with(":*") && stars == 1 {
+        text[0..text.len() - 2].trim().clone()
+    } else if text.ends_with(" *") && stars == 1 {
+        text[0..text.len() - 2].trim().clone()
+    } else {
+        return .Err("a * in the middle of a Bash rule matches more text in Claude Code than in Gambit")
+    }
+    if !valid_plain_command(prefix) {
+        return .Err("its command has shell characters that Gambit matches differently")
+    }
+    .Ok("Bash(${prefix}:*)")
+}
+
+priv fn has_parent_part(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// A path pattern of Claude's Read and Edit rules. Claude Code anchors some patterns where the
+/// settings file lives, and matches `folder/**` at any depth for deny and ask, so only forms that
+/// mean the same are taken.
+priv fn path_pattern(content: str, for_allow: bool, user_settings: bool) -> Result<str, str> {
+    let text = content.trim().clone()
+    if text.is_empty() {
+        return .Err("it has an empty path")
+    }
+    if text.starts_with("!") {
+        return .Err("negated paths (!) are not supported in Gambit")
+    }
+    if text.starts_with("//") {
+        return .Err("absolute paths from // match differently in Gambit")
+    }
+    if text.starts_with("/") {
+        if user_settings {
+            return .Err("a path starting with / is anchored at ~/.claude in Claude Code's user settings, which Gambit cannot express")
+        }
+        return .Err("a path starting with / is anchored at the project in Claude Code, while Gambit takes it from the root of the disk")
+    }
+    if text.contains("\\") || has_space_or_control(text) {
+        return .Err("its path has characters that Gambit matches differently")
+    }
+    if has_parent_part(text) {
+        return .Err("a path through .. is not matched the same in Gambit")
+    }
+    if text.starts_with("~/") {
+        return .Ok(text)
+    }
+    let body = if text.starts_with("./") { text[2..].clone() } else { text.clone() }
+    // Claude Code makes `folder/**` in deny and ask match a folder of that name at any depth.
+    if !for_allow && body.contains("/") && !body.starts_with("**/") {
+        let words = body.split("/")
+        let is_folder = words.len() == 2 && words[1] == "**"
+        if !is_folder {
+            return .Err("a relative path with a folder matches at other depths in Claude Code than in Gambit; write **/${body} in Claude Code or add it by hand".clone())
+        }
+        return .Err("Claude Code matches a relative folder/** at any depth in deny and ask rules; write **/${body} in Claude Code or add the rule by hand".clone())
+    }
+    .Ok(text)
+}
+
+priv fn valid_domain(domain: str) -> bool {
+    let text = domain.trim().clone()
+    if text.is_empty() {
+        return false
+    }
+    let rest = if text.starts_with("*.") { text[2..].clone() } else { text.clone() }
+    if rest.is_empty() || rest.starts_with("*.") {
+        return false
+    }
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '*' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcp_tool_name(name: str, content: str) -> Result<str, str> {
+    if !content.is_empty() {
+        return .Err("MCP rules with a specifier do not work in Gambit")
+    }
+    if name.starts_with("mcp__plugin_") {
+        return .Err("tools of plugin MCP servers have another name in Gambit")
+    }
+    let rest = name[5..].clone()
+    if rest.is_empty() {
+        return .Err("the server name is missing")
+    }
+    if rest.count("__") == 0 {
+        if rest.contains("*") {
+            return .Err("wildcards in server names are not supported")
+        }
+        return .Ok(name.clone())
+    }
+    let at = rest.find("__") ?? rest.len()
+    let server = rest[0..at].clone()
+    let tool = rest[at + 2..].clone()
+    if server.is_empty() || tool.is_empty() || server.contains("*") {
+        return .Err("a wildcard in the middle of an MCP rule does not match the same in Gambit")
+    }
+    if tool == "*" {
+        if server.contains("__") || server.ends_with("_") {
+            return .Err("a server name with __ or a trailing _ matches differently when written with * in Gambit")
+        }
+        return .Ok("mcp__${server}")
+    }
+    if tool.contains("*") {
+        return .Err("a wildcard in an MCP tool name is not supported")
+    }
+    .Ok(name.clone())
+}
+
+/// Converts one rule of Claude Code's `permissions` lists or `if` condition. `.Err` says why it
+/// does not mean exactly the same in Gambit.
+priv fn convert_rule(rule: str, for_allow: bool, user_settings: bool) -> Result<str, str> {
+    let (tool, content, is_well_formed) = content_of(rule)
+    if tool.is_empty() {
+        return .Err("it has no tool name")
+    }
+    if !is_well_formed {
+        return .Err("it is not of the form Tool or Tool(limit)")
+    }
+    if tool.contains("*") && !tool.starts_with("mcp__") {
+        return .Err("wildcards in tool names are not supported in Gambit rules")
+    }
+    let has_limit = !content.is_empty() || rule.trim().contains("(")
+    match tool {
+        "Bash" => bash_pattern(content, for_allow),
+        "Read" | "Edit" => {
+            if !has_limit || content == "*" {
+                return .Ok(tool.clone())
+            }
+            let converted = path_pattern(content, for_allow, user_settings)?
+            .Ok("${tool}(${converted})")
+        }
+        "Glob" | "Grep" => {
+            if has_limit && content != "*" {
+                return .Err("Claude Code does not apply a path to ${tool}; use Read instead".clone())
+            }
+            .Ok(tool.clone())
+        }
+        "WebFetch" => {
+            if !has_limit || content == "*" {
+                return .Ok("WebFetch")
+            }
+            if !content.starts_with("domain:") {
+                return .Err("Gambit's WebFetch rules name a site without domain: ... (Claude Code's domain: prefix)")
+            }
+            let domain = content["domain:".len()..].trim().clone()
+            if domain == "*" {
+                return .Ok("WebFetch")
+            }
+            if !valid_domain(domain) {
+                return .Err("the site pattern \"${domain}\" does not match the same in Gambit".clone())
+            }
+            .Ok("WebFetch(${domain})")
+        }
+        "WebSearch" => {
+            if has_limit && content != "*" {
+                return .Err("WebSearch has no specifier")
+            }
+            .Ok("WebSearch")
+        }
+        "Agent" | "Task" => {
+            if has_limit && content != "*" {
+                return .Err("Gambit's agent roles differ from Claude Code's subagents")
+            }
+            .Ok("Agent")
+        }
+        "Skill" => {
+            if has_limit && content != "*" {
+                return .Err("Gambit does not match parameter values on Skill rules")
+            }
+            .Ok("Skill")
+        }
+        "TodoWrite" => {
+            if has_limit && content != "*" {
+                return .Err("Gambit's todo tool has no specifier")
+            }
+            .Ok("updateTodos")
+        }
+        "AskUserQuestion" => {
+            if has_limit && content != "*" {
+                return .Err("Gambit does not match parameter values on questions")
+            }
+            .Ok("askUserQuestion")
+        }
+        "Write" => .Err("Gambit's Write rule covers edit and patchFile too; use Edit or write it by hand"),
+        "MultiEdit" | "NotebookEdit" | "PowerShell" | "Monitor" | "Cd" => .Err("Gambit has no tool called ${tool}".clone()),
+        _ => {
+            if tool.starts_with("mcp__") {
+                return mcp_tool_name(tool, content)
+            }
+            .Err("Gambit has no tool called ${tool}".clone())
+        },
+    }
+}
+
