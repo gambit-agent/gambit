@@ -10,7 +10,7 @@ Developers who live in the terminal. They use Neovim, tmux, helix, lazygit, and 
 
 ## Product Purpose
 
-Gambit CLI is a terminal-first AI agent development environment that can also run as an ACP external agent inside compatible editors. It keeps the AI coding workflow — conversation, tool execution, file editing, delegation, agent teams, planning, memory — in the developer's chosen interface while sharing one Gambit runtime and permission model. It is one program written in Blood; OpenRouter is the default provider, and `/connect` adds direct OpenAI, ChatGPT Plus/Pro, Anthropic, LM Studio and Z.AI Coding Plan connections. It supports MCP for extensibility, ships Agent Skills with progressive disclosure, and exposes ACP v1 over stdio for editor integrations such as Zed.
+Gambit CLI is a terminal-first AI agent development environment that can also run as an ACP external agent inside compatible editors. It keeps the AI coding workflow — conversation, tool execution, file editing, delegation, agent teams, planning, memory — in the developer's chosen interface while sharing one Gambit runtime and permission model. It is one program written in Blood; OpenRouter is the default provider, and `/connect` adds direct OpenAI, ChatGPT Plus/Pro, Anthropic, Z.AI Coding Plan, Amazon Bedrock, LM Studio and Ollama connections. It supports MCP for extensibility, ships Agent Skills with progressive disclosure, and exposes ACP v1 over stdio for editor integrations such as Zed.
 
 ## Brand Personality
 
@@ -30,7 +30,7 @@ Gambit knows what it is and doesn't apologize for it. It has a signature pink ac
 
 2. **Warmth through signal, not decoration.** The pink accent exists to make the tool feel alive and approachable — on borders, highlights, and active states where it carries meaning. Never use color purely for decoration. Every colored element should answer "what state is this communicating?"
 
-3. **Keyboard-first, always.** Every action should be achievable without leaving the home row. Visual hierarchy should guide the eye, but the keyboard is the primary interaction layer. Never add a visual element that implies mouse interaction the terminal doesn't have.
+3. **Keyboard-first, always.** Every action should be achievable without leaving the home row. Visual hierarchy should guide the eye, but the keyboard is the primary interaction layer. The mouse works too, but nothing may need it.
 
 4. **Show state at a glance.** Status, mode, permissions, model, task state — all visible in the chrome without digging. The developer should know what's happening by glancing at the screen, not by querying the tool. Muted text is for de-emphasis, not for hiding information that matters.
 
