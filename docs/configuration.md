@@ -43,7 +43,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` ¹ | Names to try where there is no `AGENTS.md`, separated by commas |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
-| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` ¹ | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`) |
+| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` ¹ | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`). Without encryption (`http://`), OpenRouter's has to be on this computer; LM Studio's and Ollama's may also be in your network |
 | `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host` and so on. Without a port it is 11434, or the usual one with `https://` |
 | `AWS_BEARER_TOKEN_BEDROCK` ¹ | Bedrock API key. Without one, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) ¹ sign requests |
 | `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` ¹ | AWS profile and region for Bedrock (an explicit region variable wins over the profile's) |
