@@ -39,13 +39,6 @@ priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Appli
         }
         .Ok(_) => (),
     }
-    let lock = match try std.sys.Fs.lock_path(target) {
-        .Ok(found) => found,
-        .Err(error) => {
-            fail_all(labels_of_servers(servers), "${target}: could not lock it: ${std.text.show(error.kind)}", mut applied)
-            return
-        }
-    }
     let outcome: u64 = 0
     let problem = ""
     for attempt in 0..6 {
@@ -96,7 +89,6 @@ priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Appli
             }
         }
     }
-    std.sys.Fs.Lock.release(move lock)
     if outcome == 0 {
         problem = "${target} kept changing while it was updated".clone()
         outcome = 3
@@ -216,13 +208,6 @@ priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Appl
         }
         .Ok(_) => (),
     }
-    let lock = match try std.sys.Fs.lock_path(file) {
-        .Ok(found) => found,
-        .Err(error) => {
-            applied.failed.push("${add.label}: ${file}: could not lock it: ${std.text.show(error.kind)}")
-            return
-        }
-    }
     let outcome: u64 = 0
     let problem = ""
     for attempt in 0..6 {
@@ -324,7 +309,6 @@ priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Appl
             }
         }
     }
-    std.sys.Fs.Lock.release(move lock)
     if outcome == 0 {
         problem = "${file} kept changing while it was updated".clone()
         outcome = 3
@@ -458,13 +442,6 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
         }
         .Ok(_) => (),
     }
-    let lock = match try std.sys.Fs.lock_path(path) {
-        .Ok(found) => found,
-        .Err(error) => {
-            applied.failed.push("${add.label}: ${path}: could not lock it: ${std.text.show(error.kind)}")
-            return
-        }
-    }
     let outcome: u64 = 0
     let problem = ""
     for attempt in 0..6 {
@@ -504,7 +481,6 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
             }
         }
     }
-    std.sys.Fs.Lock.release(move lock)
     if outcome == 0 {
         problem = "the rules file kept changing while it was updated"
         outcome = 3
@@ -701,6 +677,17 @@ pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, 
             applied.skipped.push(entry_summary(entry))
         }
     }
+    // One import at a time, also of two Gambits. The lock is not beside the files: a project's
+    // `.gambit` may be committed.
+    let gate = gambit.paths.join(plan.data_dir, "tmp/import")
+    let locked = try {
+        std.sys.Fs.make_dir_all(gambit.paths.join(plan.data_dir, "tmp"))?
+        std.sys.Fs.lock_path(gate)?
+    }
+    let .Ok(lock) = move locked else {
+        applied.failed.push("Nothing was taken: ${gate} could not be locked")
+        return applied
+    }
     apply_servers(plan.servers, plan.data_dir, mut applied)
     apply_commands(plan.root, plan.data_dir, plan.commands, mut applied)
     apply_skills(plan.root, plan.data_dir, plan.skills, mut applied)
@@ -708,5 +695,6 @@ pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, 
     apply_rules(plan.rules, allow_rules, mut applied)
     apply_memories(plan.root, plan.data_dir, plan.memories, mut applied)
     apply_chats(plan.root, plan.data_dir, plan.chats, mut applied)
+    std.sys.Fs.Lock.release(move lock)
     applied
 }
