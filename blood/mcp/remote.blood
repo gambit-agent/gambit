@@ -95,16 +95,28 @@ fn send(server: Server, message: Posted, token: Option<str>, limit_ms: u64, stop
     let answer = if status >= 200 && status < 300 && is_stream { read_events(mut stream, stopped) } else { read_body(mut stream, stopped) }
     http.HttpStream.close(move stream)
     let said = answer?
-    if status < 200 || status >= 300 {
-        return Reply { status, session: session.clone(), answer: "", challenge: challenge.clone() }
+    if status >= 200 && status < 300 {
+        if status == 202 || said.is_empty() {
+            return Reply { status, session: session.clone(), answer: "", challenge: challenge.clone() }
+        }
+        if read_message(said) is .Answer { reply, .. } {
+            match reply {
+                .Ok(found) => return Reply { status, session: session.clone(), answer: found.clone(), challenge: challenge.clone() },
+                .Err(error) => fail error,
+            }
+        }
+        fail failed("the server answered ${status}.")
     }
-    if status == 202 || said.is_empty() {
-        return Reply { status, session: session.clone(), answer: "", challenge: challenge.clone() }
+    // JSON-RPC errors in other 4xx answers are shown, except for 401 and 403.
+    if status != 401 && status != 403 && !said.is_empty() {
+        if read_message(said) is .Answer { reply, .. } {
+            match reply {
+                .Ok(found) => return Reply { status, session: session.clone(), answer: found.clone(), challenge: challenge.clone() },
+                .Err(error) => fail error,
+            }
+        }
     }
-    if read_message(said) is .Answer { reply, .. } {
-        return Reply { status, session: session.clone(), answer: reply.clone()?, challenge: challenge.clone() }
-    }
-    fail failed("the server answered ${status}.")
+    Reply { status, session: session.clone(), answer: "", challenge: challenge.clone() }
 }
 
 fn reply_failure(status: u16) -> McpError {
@@ -121,7 +133,7 @@ fn post(server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> 
     http.HostLookup,
 } fails { McpError } {
     let reply = send(server, message, .None, limit_ms, stopped)?
-    if reply.status >= 200 && reply.status < 300 {
+    if (reply.status >= 200 && reply.status < 300) || !reply.answer.is_empty() {
         return (reply.answer.clone(), reply.session.clone())
     }
     fail reply_failure(reply.status)
@@ -163,7 +175,7 @@ fn post_authorized(hub: Hub, number: u64, server: Server, message: Posted, limit
     // Fixed headers of the user or of a PreConnect hook come first: then OAuth is not begun.
     if !server.headers().is_empty() {
         let reply = send(server, message, .None, limit_ms, stopped)?
-        if reply.status >= 200 && reply.status < 300 {
+        if (reply.status >= 200 && reply.status < 300) || !reply.answer.is_empty() {
             return .Done { answer: reply.answer.clone(), session: reply.session.clone() }
         }
         fail reply_failure(reply.status)
@@ -196,7 +208,7 @@ fn post_authorized(hub: Hub, number: u64, server: Server, message: Posted, limit
             return .NeedsSignIn { why: "more access is needed" }
         }
     }
-    if reply.status >= 200 && reply.status < 300 {
+    if (reply.status >= 200 && reply.status < 300) || !reply.answer.is_empty() {
         return .Done { answer: reply.answer.clone(), session: reply.session.clone() }
     }
     fail reply_failure(reply.status)
