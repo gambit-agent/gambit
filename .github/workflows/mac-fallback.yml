@@ -29,6 +29,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: repos/${{ github.repository }}
           RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           jobs=$(gh api --paginate "$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | [.id, .conclusion, (.steps | length)] | @tsv')
           # With a real failure the run stays red anyway, and has to be looked at first.
@@ -37,7 +40,14 @@ jobs:
             exit 0
           fi
           for id in $(awk -F '\t' '$2 == "cancelled" && $3 == 0 { print $1 }' <<< "$jobs"); do
-            if gh api "$REPO/check-runs/$id/annotations" --jq '.[].message' | grep -q 'not acquired by Runner'; then
+            why=$(gh api "$REPO/check-runs/$id/annotations" --jq '.[].message')
+            if grep -q 'not acquired by Runner' <<< "$why"; then
+              # A restart would cancel a newer run of the same branch.
+              newest=$(gh api --method GET "$REPO/actions/workflows/$WORKFLOW/runs" -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+              if [ "$newest" != "$RUN" ]; then
+                echo "Job $id got no machine, but there is a newer run: $newest."
+                exit 0
+              fi
               echo "Job $id got no machine. Restarting."
               gh api --method POST "$REPO/actions/runs/$RUN/rerun-failed-jobs" --silent
               exit 0
