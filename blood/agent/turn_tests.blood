@@ -674,6 +674,38 @@ test "a PreModel hook that switches from a blind model to a seeing one sends sav
     }
 }
 
+/// Refuses pictures of tool results the way `refusal` says, and everything when `always`.
+layer Model.Picky(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>, refusal: view (u16, str), always: view bool): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let counts = picture_counts(request.messages)
+        seen.with { mut all => all.push(counts) }
+        if counts.1 > 0 {
+            fail gambit.providers.ChatError.Status { status: refusal.0, detail: refusal.1.clone(), wait_ms: .None }
+        }
+        if always {
+            fail gambit.providers.ChatError.Status { status: 400, detail: "second", wait_ms: .None }
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("fine"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Keeps warnings and allows everything.
+layer Frontend.Warned(warnings: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) {
+        if event is .Warning(text) {
+            warnings.with { mut all => all.push(text.clone()) }
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
 /// A conversation in which the user attached a picture and tools brought `sizes.len()` more.
 priv fn with_tool_pictures(sizes: Vec<u64>) -> Vec<gambit.providers.Message> {
     let out: Vec<gambit.providers.Message> = [gambit.providers.Message { pictures: [gambit.providers.Picture { name: "mine.png", mime: "image/png", data: "QUFB" }], ..gambit.providers.user_message("look") }]
@@ -685,6 +717,56 @@ priv fn with_tool_pictures(sizes: Vec<u64>) -> Vec<gambit.providers.Message> {
         out.push(gambit.providers.Message { pictures: [gambit.providers.Picture { name: "${i}.png", mime: "image/png", data: data.to_str() ?? "" }], ..gambit.providers.tool_message("${i}", "Viewed ${i}.png") })
     }
     out
+}
+
+test "a model that refuses pictures of tools is asked again without them, and not sent them again" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        provide { Model.Picky(seen, (400, "no image input"), false), Frontend.Warned(warnings) } {
+            let first = run_prompt(cfg, .None, with_tool_pictures([4, 4]), "and now?")
+            assert first.error.is_none() && first.text == "fine"
+            // Nothing of the conversation is lost.
+            assert first.messages[2].pictures.len() == 1 && first.messages[4].pictures.len() == 1
+            let second = run_prompt(cfg.clone(), .None, first.messages, "and then?")
+            assert second.error.is_none()
+        }
+        assert std.sync.Mutex.into_inner(move seen) == [(2, 2, 1), (2, 0, 1), (2, 0, 1)]
+        assert std.sync.Mutex.into_inner(move warnings).len() == 1
+        assert !sees_images(cfg) && sees_images(AgentConfig { model: "other", ..cfg.clone() })
+    }
+}
+
+test "when a request fails without pictures too, the first error counts and nothing is remembered" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        let outcome = provide { Model.Picky(seen, (400, "first"), true), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+        assert outcome.error == .Some("provider answered 400: first") && outcome.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move seen) == [(1, 1, 1), (1, 0, 1)]
+        assert std.sync.Mutex.into_inner(move warnings).is_empty() && sees_images(cfg)
+    }
+}
+
+test "only refusals that can be about pictures are asked again without them" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        for (status, detail, times) in [
+            (400u16, "x", 2u64), (404u16, "x", 2u64), (415u16, "x", 2u64), (422u16, "x", 2u64), (401u16, "x", 1u64), (402u16, "x", 1u64), (403u16, "x", 1u64), (408u16, "x", 1u64), (413u16, "x", 1u64), (429u16, "x", 1u64), (500u16, "x", 1u64),
+            // Less text would help as well, so it says nothing about the model.
+            (400u16, "prompt is too long: 210000 tokens > 200000 maximum", 1u64), (400u16, "This model's maximum context length is 8192 tokens", 1u64),
+        ] {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+            let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+            let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let refusal = (status, detail.clone())
+            let outcome = provide { Model.Picky(seen, refusal, false), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+            assert std.sync.Mutex.into_inner(move seen).len() == times
+            assert outcome.error.is_none() == (times == 2) && sees_images(cfg) == (times == 1)
+            let _ = std.sync.Mutex.into_inner(move warnings)
+        }
+    }
 }
 
 /// Notes the names of the pictures of tool results in each request, and the text of the first result.

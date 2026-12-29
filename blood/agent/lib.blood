@@ -443,6 +443,16 @@ fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held:
     }
 }
 
+/// Whether a model may have failed because of the pictures it was sent.
+fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.ChatError>) -> bool {
+    let .Err(error) = answer else { return false }
+    let .Status { status, detail, .. } = error else { return false }
+    let text = detail.lower()
+    // A request without pictures is shorter too, which says nothing about the model.
+    let is_too_long = text.contains("too long") || text.contains("context length") || text.contains("context window") || text.contains("too many tokens")
+    (status == 400 || status == 404 || status == 415 || status == 422) && !is_too_long
+}
+
 fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, model: str) -> gambit.tools.ToolResult needs {
     Frontend,
     Outside,
@@ -688,6 +698,22 @@ pub fn run_prompt(
         let asked = std.perf.now_ns()
         let answer = try Model.step(request, delivered.is_none())
         messages = std.mem.take(mut request.messages)
+        let has_refused = false
+        if !blind && is_about_pictures(answer) && !Frontend.stopped() {
+            let rest = hold_tool_pictures(mut messages, true)
+            if !rest.is_empty() {
+                held.append_move(rest)
+                request.messages = std.mem.take(mut messages)
+                let again = try Model.step(request, delivered.is_none())
+                messages = std.mem.take(mut request.messages)
+                if again.is_ok() {
+                    answer = again
+                    blind = true
+                    has_refused = true
+                    cfg.keys.refuse_images(plan.model)
+                }
+            }
+        }
         restore_tool_pictures(mut messages, move held)
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
         let turn = match answer {
@@ -725,6 +751,9 @@ pub fn run_prompt(
         }
         if !is_over && (!said.is_empty() || !calls.is_empty()) {
             messages.push(if Frontend.stopped() { gambit.providers.assistant_message(turn.message.content.clone(), []) } else { turn.message.clone() })
+        }
+        if has_refused {
+            Frontend.show(Event.Warning { text: "${plan.model} did not take the images of tool results, so it gets their text only." })
         }
         let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
         let preamble = extract_tool_preamble(said, shows_thinking)
