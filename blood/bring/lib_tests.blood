@@ -51,8 +51,6 @@ test "rules are taken only when they mean the same in Gambit" {
     assert convert_rule("Bash(npm test)", false, false).is_err()
     assert convert_rule("Bash(git * main)", false, false).is_err()
     assert convert_rule("Bash", false, false) == .Ok("Bash")
-    assert convert_rule("Read(./.env)", false, false) == .Ok("Read(./.env)")
-    assert convert_rule("Read(secrets/**)", false, false).is_err()
     assert convert_rule("Read(secrets/**)", true, false) == .Ok("Read(secrets/**)")
     assert convert_rule("Read(/abs/path)", false, false).is_err()
     assert convert_rule("Edit(../outside)", false, false).is_err()
@@ -137,11 +135,11 @@ test "an import takes each kind, keeps secrets out of the list, and needs a sepa
         assert named(plan, "MCP server", "bad").detail.contains("SSE") && !plan.servers.any { server => server.name == "bad" }
         assert named(plan, "Command", "/deploy").status == .Taken && named(plan, "Command", "/git/commit").status == .Taken
         assert named(plan, "Skill", "pdf").status == .Taken && named(plan, "Skill", "local").status == .Taken
-        assert named(plan, "Permission rule", "deny Edit(secrets/**)").status == .NotSupported
+        assert named(plan, "Permission rule", "deny Edit(**/secrets/**)").status == .Taken
         assert named(plan, "Permission rule", "deny Write").status == .NotSupported
         assert named(plan, "Permission rule", "deny Bash(rm)").status == .NotSupported
         assert named(plan, "Permission rule", "deny Bash(git push:*)").status == .Taken
-        assert named(plan, "Permission rule", "ask Read(./.env)").status == .Taken
+        assert named(plan, "Permission rule", "ask Read(.env)").status == .Taken
         assert named(plan, "Permission rule", "allow Bash(npm test)").status == .NeedsYes
         assert named(plan, "Permission rule", "allow Bash(pnpm test)").status == .NeedsYes
         assert named(plan, "Memory", "Claude rule paths").status == .NotSupported
@@ -169,8 +167,8 @@ test "an import takes each kind, keeps secrets out of the list, and needs a sepa
             assert !entry.name.ends_with(".lock")
         }
         let user_rules = std.sys.Fs.read_text("/data/permission-rules.json")?
-        assert user_rules.contains("Bash(git push:*)") && user_rules.contains("Read(./.env)") && !user_rules.contains("Bash(npm test)") && user_rules.contains("Bash(rm -rf:*)")
-        assert !std.sys.Fs.exists("/w/repo/.gambit/permissions.json")?
+        assert user_rules.contains("Bash(git push:*)") && user_rules.contains("Read(.env)") && !user_rules.contains("Bash(npm test)") && user_rules.contains("Bash(rm -rf:*)")
+        assert std.sys.Fs.read_text("/w/repo/.gambit/permissions.json")?.contains("Edit(**/secrets/**)")
         assert std.sys.Fs.read_text("/data/memory/claude-md.md")?.contains("Always run the tests.")
         let meta = std.json.Value.parse(std.sys.Fs.read_text("/data/conversations/${session_id}/meta.json")?)?
         assert meta.get("importedFrom")?.as_str() == .Some("claude-code") && meta.get("title")?.as_str() == .Some("Fix the failing tests")
@@ -500,29 +498,23 @@ test "a refused deny or ask rule keeps its allow from being imported" {
         let claude = "/home/u/.claude"
         gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"permissions":{"deny":["Bash(npm test)","Read(secrets/**)"],"ask":["Read(private/**)"],"allow":["Bash(npm test)","Bash(npm *)","Bash(npm run build)","Read(secrets/keys.txt)","Read(private/data.txt)","Bash(pnpm test)","Read(docs/**)"]}}"#)?
         let plan = plan_at(Where { root: root.clone(), data_dir: data, claude_dir: claude.clone(), claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
-        for name in ["deny Bash(npm test)", "deny Read(secrets/**)", "ask Read(private/**)"] {
+        let exact = named(plan, "Permission rule", "deny Bash(npm test)")
+        assert exact.status == .NotSupported && exact.detail.contains("missing")
+        for name in ["allow Bash(npm test)", "allow Bash(npm:*)"] {
             let entry = named(plan, "Permission rule", name)
-            assert entry.status == .NotSupported && entry.detail.contains("missing")
+            assert entry.status == .NotSupported && entry.detail.contains("deny Bash(npm test)")
         }
-        for (name, guard) in [
-            ("allow Bash(npm test)", "deny Bash(npm test)"),
-            ("allow Bash(npm:*)", "deny Bash(npm test)"),
-            ("allow Read(secrets/keys.txt)", "deny Read(secrets/**)"),
-            ("allow Read(private/data.txt)", "ask Read(private/**)"),
-        ] {
-            let entry = named(plan, "Permission rule", name)
-            assert entry.status == .NotSupported && entry.detail.contains(guard)
+        // What Gambit denies or asks as well needs no care: that comes before an allow.
+        for name in ["deny Read(**/secrets/**)", "deny Edit(**/secrets/**)", "ask Read(**/private/**)"] {
+            assert named(plan, "Permission rule", name).status == .Taken
         }
-        // Clearly disjoint rules are still taken.
-        assert named(plan, "Permission rule", "allow Bash(npm run build)").status == .NeedsYes
-        assert named(plan, "Permission rule", "allow Bash(pnpm test)").status == .NeedsYes
-        assert named(plan, "Permission rule", "allow Read(docs/**)").status == .NeedsYes
+        for name in ["allow Bash(npm run build)", "allow Bash(pnpm test)", "allow Read(docs/**)", "allow Read(secrets/keys.txt)"] {
+            assert named(plan, "Permission rule", name).status == .NeedsYes
+        }
         let applied = apply_plan(plan, true)
-        assert applied.failed.is_empty() && applied.taken.len() == 3
+        assert applied.failed.is_empty() && applied.taken.len() == 8
         let stored = std.sys.Fs.read_text("/data/permission-rules.json")?
-        assert stored.contains("Bash(npm run build)") && stored.contains("Bash(pnpm test)") && stored.contains("Read(docs/**)")
-        assert !stored.contains("Bash(npm:*)") && !stored.contains("Read(secrets") && !stored.contains("Read(private")
-        assert !stored.contains("deny") && !stored.contains("ask")
+        assert stored.contains("Bash(npm run build)") && !stored.contains("Bash(npm:*)") && !stored.contains("Bash(npm test)")
 
         // When coverage cannot be told (an anchored deny), an allow of the same tool is refused.
         gambit.files.save("/data2/placeholder", "")?
