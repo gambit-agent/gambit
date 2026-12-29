@@ -172,8 +172,62 @@ test "a stopped wait ends at once, and keys never go out unprotected" {
     provide { std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks, http.Client.Reactor(gambit.providers.client_config()) } {
         let request = ChatRequest { model: "openai:gpt-5.6", messages: [user_message("x")] }
         let result = try stream_chat(Access { base_url: "http://example.com/v1", key: "k" }, request, |_| true, { => true })
-        let .Err(.Http(why)) = result else { assert false; return }
-        assert !why.is_empty()
+        let .Err(.Refused(why)) = result else { assert false; return }
+        assert why.contains("http://example.com/v1 is not encrypted")
+    }
+}
+
+/// Asks with `base_url`, where nobody can be reached. Answers with what went wrong and how often it
+/// was tried again.
+priv fn asked_at(base_url: str, model: str) -> (str, u64) {
+    let again: u64 = 0
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let request = ChatRequest { model: model.clone(), messages: [user_message("x")] }
+        let result = try stream_chat(Access { base_url: base_url.clone(), key: "k" }, request, { event =>
+            again += if event is .Again { 1 } else { 0 }
+            true
+        }, { => false })
+        (if result is .Err(error) { error.text() } else { "" }, again)
+    }
+}
+
+test "an address that the settings do not allow is refused at once" {
+    let bad: Vec<(str, str)> = [
+        ("http://10.0.0.10:8080/v1", "is not encrypted"),
+        ("http://localhost.example.com/v1", "is not encrypted"),
+        ("http://127.0.0.1.example.com/v1", "is not encrypted"),
+        ("http://127.0.0.1@evil.example/v1", "is not an address"),
+        ("nonsense", "is not an address"),
+        ("", "is not an address"),
+    ]
+    for (address, why) in bad {
+        let (said, again) = asked_at(address, "m")
+        assert said.contains(why) && again == 0
+    }
+    // Something may be wrong with the way to these, so they are worth another try.
+    for address in ["https://example.com/v1", "http://localhost:1/v1"] {
+        let (said, again) = asked_at(address, "m")
+        assert said.starts_with("request failed: ") && again == RETRIES
+    }
+    assert asked_at("http://10.0.0.10:1234/v1", "lmstudio:m").1 == RETRIES
+}
+
+test "whether an address is this computer is up to its host, not to how it begins" {
+    for own in [
+        "http://localhost", "http://localhost/", "http://localhost:1234/v1", "HTTP://LocalHost:1234/v1", "https://localhost/v1", "http://localhost?a=b", "http://localhost#a",
+        "http://127.0.0.1", "http://127.0.0.1:8080/v1", "http://127.1.2.3/v1", "http://127.255.255.254", "http://[::1]", "http://[::1]:8080/v1", "http://[0:0:0:0:0:0:0:1]/v1",
+        "http://127.0.0.1/@evil.example", "http://127.0.0.1?@evil.example", "http://127.0.0.1#@evil.example",
+    ] {
+        assert is_this_computer(own)
+    }
+    for other in [
+        "http://localhost.example.com/v1", "http://localhost.example.com:1234", "http://localhostile/v1", "http://127.0.0.1.example.com/v1", "http://127.0.0.10.example", "http://127.example.com",
+        "http://127.0.0.1@evil.example/v1", "http://localhost@evil.example", "http://localhost:80@evil.example/v1", "http://localhost:pw@evil.example", "http://@evil.example",
+        "http://128.0.0.1", "http://10.0.0.10", "http://192.168.1.2", "http://0.0.0.0", "http://[::2]", "http://[::]", "http://[fe80::1]", "http://[::1.evil.example]", "http://[::ffff:10.0.0.1]",
+        "http://example.com/localhost", "http://example.com/http://127.0.0.1", "http://example.com?http://localhost", "http://example.com#localhost",
+        "http://127.0.0.1\\@evil.example", "http://127.0.0.1\n.evil.example", "ftp://localhost", "localhost", "localhost:1234", "//localhost", "http://", "http://:80", "",
+    ] {
+        assert !is_this_computer(other)
     }
 }
 

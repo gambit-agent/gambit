@@ -100,9 +100,33 @@ fn with_access(move request: http.ClientRequest, provider: Provider, access: Acc
     out
 }
 
-/// Only what stays on this machine or in the user's network may go without encryption.
-fn is_own_server(provider: Provider, base_url: str) -> bool {
-    provider == Provider.LMStudio || provider == Provider.Ollama || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
+/// Whether an address leads to this computer. Read the way the HTTP client reads it, because how an
+/// address begins says nothing: `http://localhost.example.com` is somebody else's.
+pub fn is_this_computer(address: str) -> bool {
+    let url = http.parse_url(address) catch { http.BadUrl { .. } => return false }
+    is_loopback(url.host)
+}
+
+fn is_loopback(host: str) -> bool {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    match http.parse_ip(bare) {
+        .Some(.V4 { addr }) => addr >> 24 == 127,
+        .Some(.V6 { hi, lo }) => hi == 0 && lo == 1,
+        .None => host == "localhost",
+    }
+}
+
+/// Only what stays on this machine may go without encryption, and what goes to LM Studio or Ollama. Those
+/// can be in the user's network; that is not checked, but only the user can set their addresses.
+fn is_own_server(provider: Provider, base_url: str) -> bool { provider == Provider.LMStudio || provider == Provider.Ollama || is_this_computer(base_url) }
+
+/// Why nothing may be sent to `base_url`, or `.None`. The settings say so, so that trying again does not help.
+fn unfit(provider: Provider, base_url: str) -> Option<str> {
+    let url = http.parse_url(base_url) catch { http.BadUrl { .. } => return .Some("The base URL of ${definition(provider).name} is not an address that can be used. It has to look like https://example.com/v1, without a user name or password.") }
+    if url.scheme is .Https || is_own_server(provider, base_url) {
+        return .None
+    }
+    .Some("${base_url} is not encrypted. Use an address that starts with https://; only a server on this computer can do without.")
 }
 
 fn transport(provider: Provider, base_url: str) -> http.StreamConfig {
@@ -320,9 +344,9 @@ fn attempt(
     mut draft: Draft,
     on_event: |Event| -> bool,
     stopped: || -> bool,
- ) -> Turn needs { http.Client, std.sys.Clock } fails { ChatError } {
-    if !is_own_server(model.provider, access.base_url) && !access.base_url.starts_with("https://") {
-        fail ChatError.Http { detail: "${access.base_url} is not encrypted" }
+) -> Turn needs { http.Client, std.sys.Clock } fails { ChatError } {
+    if unfit(model.provider, access.base_url) is .Some(why) {
+        fail ChatError.Refused { detail: why.clone() }
     }
     let ready = build_request(access, request, model)?
     let opened = open_soon(ready, stopped)?

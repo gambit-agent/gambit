@@ -35,6 +35,8 @@ pub struct Reply {
     pub code: Option<i64> = .None,
     /// The text is JSON that the script gets as a value.
     pub is_json: bool = false,
+    /// False when the tool was not allowed to begin, so that it cannot have changed anything.
+    pub ran: bool = true,
 }
 
 /// Whoever runs the tools.
@@ -48,6 +50,8 @@ pub service Caller {
 /// What a script did so far.
 struct Progress {
     printed: str = "",
+    /// Calls it wanted, for the limit, and those that ran.
+    wanted: u64 = 0,
     calls: u64 = 0,
     stored: u64 = 0,
 }
@@ -75,19 +79,24 @@ fn stop_if_asked() needs { Caller } fails { lua.Error } {
 
 fn send(progress: std.sync.Mutex<Progress>, calls: Vec<Wanted>) -> Vec<Reply> needs { Caller } fails { lua.Error } {
     stop_if_asked()?
-    let (made, stored) = progress.with { mut now =>
+    let (wanted, stored) = progress.with { mut now =>
         for one in calls {
-            if one.name == STORE { now.stored += 1 } else { now.calls += 1 }
+            if one.name == STORE { now.stored += 1 } else { now.wanted += 1 }
         }
-        (now.calls, now.stored)
+        (now.wanted, now.stored)
     }
     if stored > MAX_STORE_CALLS {
         fail lua.Error { kind: .Limit, message: "the store can be used ${MAX_STORE_CALLS} times at most in one go" }
     }
-    if made > MAX_CALLS {
+    if wanted > MAX_CALLS {
         fail lua.Error { kind: .Limit, message: "a script can make ${MAX_CALLS} calls at most" }
     }
     let replies = Caller.run(calls)
+    progress.with { mut now =>
+        for i in 0..replies.len() {
+            now.calls += if replies[i].ran && calls[i].name != STORE { 1 } else { 0 }
+        }
+    }
     stop_if_asked()?
     replies
 }
@@ -191,6 +200,7 @@ layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Calle
 pub struct Outcome {
     pub ok: bool,
     pub text: str,
+    /// Calls that ran.
     pub calls: u64,
 }
 
@@ -231,7 +241,7 @@ fn run_with(code: str, flow: Option<str>) -> Outcome needs { Caller, Crew } {
     let printed = done.printed.trim_end().clone()
     let (ok, last) = match ended {
         .Ok(text) => (true, text.clone()),
-        .Err(error) => (false, "The script failed: ${error.message}${if done.calls > 0 { "\nIt had made ${done.calls} ${if done.calls == 1 { "call" } else { "calls" }}, and what they changed stays." } else { "" }}"),
+        .Err(error) => (false, "The script failed: ${error.message}${if done.calls > 0 { "\nIt had made ${if done.calls == 1 { "1 call, and what it" } else { "${done.calls} calls, and what they" }} changed stays." } else { "" }}"),
     }
     outcome_of(ok, last, printed, done.calls)
 }
