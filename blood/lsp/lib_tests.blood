@@ -137,3 +137,27 @@ test "results are read in all the forms servers send them" {
     assert lines == ["1-10 class A", "  2-3 method run"]
     assert read_message("{\"id\":7,\"method\":\"workspace/applyEdit\"}", "/w") is .Asked(answer) && answer.contains("\"applied\":false")
 }
+
+/// Whether there is a server for `root`, and whether all of them were looked for to find out.
+priv fn looks_for(root: str, is_trusted: bool) -> (bool, bool) needs { std.sys.Fs, std.sys.Env } {
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let state = std.sync.Mutex.new(HubState.new(root, is_trusted, gambit.paths.join(root, "lsp-servers.json"), std.sys.Env.vars()))
+    let is_useful = Hub { state, queue, changed }.is_useful(root)
+    let after = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move queue)
+    (is_useful, after.known.is_some())
+}
+
+test "servers are only looked for when the project has files for them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let _ = sample_in(root)
+        assert looks_for(root, true) == (true, false) && looks_for(root, false) == (false, false)
+        // It is installed, but nothing here is for it.
+        std.sys.Fs.remove(gambit.paths.join(root, "server.sh"))?
+        assert looks_for(root, true) == (false, false)
+    }
+}

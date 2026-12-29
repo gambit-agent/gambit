@@ -95,6 +95,8 @@ pub struct HubState {
     file: str,
     variables: Vec<(str, str)>,
     known: Option<Vec<Known>> = .None,
+    /// There is a server for this project. `.None` until someone asks.
+    is_useful: Option<bool> = .None,
     missing: Vec<Server> = [],
     problems: Vec<str> = [],
     links: Vec<Link> = [],
@@ -158,9 +160,30 @@ fn Hub.look_around(hub: Hub) needs { std.sys.Fs } {
 pub fn Hub.root(hub: Hub) -> str { hub.state.with { mut state => state.root.clone() } }
 
 /// Whether there is a server for this project, worked on from `root`.
+///
+/// Every conversation asks this before its first request, so it only looks for servers the project
+/// has files for. Finding out that a program is not installed takes a look into every folder of PATH.
+/// In WSL those of Windows are among them, which took more than half a second for all servers.
 pub fn Hub.is_useful(hub: Hub, root: str) -> bool needs { std.sys.Fs } {
-    hub.look_around()
-    hub.state.with { mut state => state.is_on && gambit.paths.same(state.root, root) && (state.known ?? []).any({ known => known.is_wanted }) }
+    let (is_here, answer, file, variables) = hub.state.with { mut state =>
+        (state.is_on && gambit.paths.same(state.root, root), state.is_useful, state.file.clone(), state.variables.clone())
+    }
+    if !is_here {
+        return false
+    }
+    if answer is .Some(known) {
+        return known
+    }
+    let problems: Vec<str> = []
+    let found = for server in read_servers(file, mut problems) {
+        if server.is_on && is_marked(server, root) && gambit.pipes.find_program(server.command, variables).is_some() {
+            break true
+        }
+    } else {
+        false
+    }
+    hub.state.with { mut state => state.is_useful = .Some(found) }
+    found
 }
 
 /// The link to the server for a file, begun when there is none. `.None` when no server is for it,

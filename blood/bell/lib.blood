@@ -3,15 +3,26 @@
 /// Blood's `WaitFlag` can be set only once: from then on nobody who waits for it sleeps any more.
 /// A bell can ring as often as there is news. Whoever is not waiting at that moment does not hear
 /// it, so look at what you wait for after every wait, and never wait without a limit.
+///
+/// News can also come between looking and waiting. Note the `count` before you look, and wait with
+/// `wait_since`: it returns at once when the bell has rung meanwhile.
 namespace gambit.bell
 
 /// Clappers for `ring_one`. Those who share one wake up for nothing now and then.
 const LANES: u64 = 64
+/// Those who wait for different rings wait in different places, as many as this.
+const PLACES: u64 = 8
+
+/// Where tasks wait for one ring. Each of them is counted in `waiting` or has a permit in `calls`.
+struct Place {
+    waiting: std.sync.Atomic<u64>,
+    calls: std.sync.Semaphore,
+}
 
 struct Clapper {
-    waiting: std.sync.Atomic<u64>,
-    /// One permit for everyone who is to wake up.
-    calls: std.sync.Semaphore,
+    /// How often it has rung.
+    rung: std.sync.Atomic<u64>,
+    places: Vec<Place>,
 }
 
 pub struct Bell {
@@ -19,7 +30,13 @@ pub struct Bell {
     own: Vec<Clapper>,
 }
 
-fn Clapper.new() -> Clapper { Clapper { waiting: std.sync.Atomic.new(0u64), calls: std.sync.Semaphore.new(0) } }
+fn Clapper.new() -> Clapper {
+    let places: Vec<Place> = []
+    for _ in 0..PLACES {
+        places.push(Place { waiting: std.sync.Atomic.new(0u64), calls: std.sync.Semaphore.new(0) })
+    }
+    Clapper { rung: std.sync.Atomic.new(0u64), places }
+}
 
 pub fn Bell.new() -> Bell {
     let own: Vec<Clapper> = []
@@ -30,37 +47,86 @@ pub fn Bell.new() -> Bell {
 }
 
 /// Wakes everyone who waits now.
-pub fn Bell.ring(bell: Bell) { strike(bell.all) }
+pub fn Bell.ring(bell: Bell) { bell.all.strike() }
 
 /// Wakes whoever waits for `number`, and nobody else. With many who wait, that is what keeps the
 /// work from growing with their square.
-pub fn Bell.ring_one(bell: Bell, number: u64) { strike(bell.own[number % LANES]) }
+pub fn Bell.ring_one(bell: Bell, number: u64) { bell.own[number % LANES].strike() }
+
+/// How often it has rung for everyone.
+pub fn Bell.count(bell: Bell) -> u64 { bell.all.count() }
+
+/// How often it has rung for `number`, or for one that shares its clapper.
+pub fn Bell.count_one(bell: Bell, number: u64) -> u64 { bell.own[number % LANES].count() }
 
 /// Sleeps until the bell rings, or for `limit_ns`.
-pub fn Bell.wait(bell: Bell, limit_ns: u64) { listen(bell.all, limit_ns) }
+pub fn Bell.wait(bell: Bell, limit_ns: u64) { bell.wait_since(bell.count(), limit_ns) }
+
+/// Sleeps until the bell rings, unless it has since `count` was `seen`, or for `limit_ns`.
+pub fn Bell.wait_since(bell: Bell, seen: u64, limit_ns: u64) { bell.all.listen(seen, limit_ns) }
 
 /// Sleeps until it rings for `number`, or for `limit_ns`.
-pub fn Bell.wait_one(bell: Bell, number: u64, limit_ns: u64) { listen(bell.own[number % LANES], limit_ns) }
+pub fn Bell.wait_one(bell: Bell, number: u64, limit_ns: u64) { bell.wait_one_since(number, bell.count_one(number), limit_ns) }
 
-fn strike(bell: Clapper) {
-    let count = bell.waiting.swap(0, .AcqRel)
+/// Sleeps until it rings for `number`, unless it has since `count_one` was `seen`, or for `limit_ns`.
+pub fn Bell.wait_one_since(bell: Bell, number: u64, seen: u64, limit_ns: u64) { bell.own[number % LANES].listen(seen, limit_ns) }
+
+fn Clapper.count(one: Clapper) -> u64 { one.rung.load(.SeqCst) }
+
+/// Counts first and looks who waits afterwards. A listener does it the other way round, so at least
+/// one of them notices the other.
+fn Clapper.strike(one: Clapper) {
+    let before = one.rung.fetch_add(1, .SeqCst)
+    one.places[before % PLACES].wake()
+}
+
+fn Place.wake(place: Place) {
+    let count = place.waiting.swap(0, .SeqCst)
     if count > 0 {
-        bell.calls.release(count)
+        place.calls.release(count)
     }
 }
 
-fn listen(bell: Clapper, limit_ns: u64) {
-    let _ = bell.waiting.fetch_add(1, .AcqRel)
-    if bell.calls.acquire_timeout(1, std.time.Duration { ns: limit_ns.to_i64() }) {
-        return
+fn Clapper.listen(one: Clapper, seen: u64, limit_ns: u64) { one.places[seen % PLACES].sleep(one, seen, limit_ns) }
+
+fn Place.sleep(place: Place, one: Clapper, seen: u64, limit_ns: u64) {
+    let end = std.perf.now_ns() + limit_ns
+    let _ = place.waiting.fetch_add(1, .SeqCst)
+    while one.count() == seen {
+        let now = std.perf.now_ns()
+        if now >= end || !place.calls.acquire_timeout(1, std.time.Duration { ns: (end - now).to_i64() }) {
+            break
+        }
+        if one.count() != seen {
+            return
+        }
+        // This call is for someone who has slept here since an earlier ring. Keeping it would leave
+        // them asleep.
+        place.calls.release(1)
     }
-    // Too late for a call, unless one is on its way. That one then wakes somebody for nothing.
-    let count = bell.waiting.load(.Acquire)
+    place.leave()
+}
+
+/// Takes back the count of someone who does not sleep any more, or the call that came for it.
+fn Place.leave(place: Place) {
+    let count = place.waiting.load(.SeqCst)
     while count > 0 {
-        let (now, is_done) = bell.waiting.compare_exchange(count, count - 1, .AcqRel, .Acquire)
+        let (now, is_done) = place.waiting.compare_exchange(count, count - 1, .SeqCst, .SeqCst)
         if is_done {
             return
         }
         count = now
     }
+    place.calls.acquire(1)
+}
+
+fn Place.count(place: Place) -> u64 { place.waiting.load(.SeqCst) }
+
+/// How many wait at this moment.
+fn Clapper.waiting(one: Clapper) -> u64 {
+    let sum: u64 = 0
+    for i in 0..one.places.len() {
+        sum += one.places[i].count()
+    }
+    sum
 }

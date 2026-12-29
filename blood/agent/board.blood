@@ -270,13 +270,19 @@ fn find_entry(state: BoardState, id: str) -> Option<u64> {
     .None
 }
 
+/// Entries are only added at the end, with a higher number each. Every step of an agent looks for its
+/// own while the others wait for the board, so with a thousand of them it must not go through all.
 fn find_number(state: BoardState, number: u64) -> Option<u64> {
-    for i in 0..state.entries.len() {
-        if state.entries[i].number == number {
-            return .Some(i)
+    let (low, high): (u64, u64) = (0, state.entries.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if state.entries[middle].number < number {
+            low = middle + 1
+        } else {
+            high = middle
         }
     }
-    .None
+    if low < state.entries.len() && state.entries[low].number == number { .Some(low) } else { .None }
 }
 
 /// Puts work on the board.
@@ -500,6 +506,9 @@ fn Board.forget(board: Board, id: str) { board.state.with { mut state => state.e
 /// Waits a moment, or until something on the board changes.
 pub fn Board.pause(board: Board) { board.changed.wait(LOOK_AGAIN_NS) }
 
+/// `pause` that returns at once when something has changed since `board.changed.count()` was `seen`.
+pub fn Board.pause_since(board: Board, seen: u64) { board.changed.wait_since(seen, LOOK_AGAIN_NS) }
+
 /// Puts a finished agent back to work with `prompt`. False when it is not finished.
 fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
     let number: Option<u64> = board.state.with { mut state =>
@@ -652,6 +661,9 @@ fn Board.take_place(board: Board, number: u64) -> Turnout {
         for entry in state.entries {
             if entry.has_room && entry.work is .Agent(other) && other.batch == batch {
                 taken += 1
+                if taken >= width {
+                    break
+                }
             }
         }
         // One that was stopped has to be ended, which takes no time.
@@ -750,7 +762,11 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
     if board.asks.try_send(move ask).is_err() {
         return .None
     }
-    while !board.is_stopped(number) {
+    loop {
+        let seen = board.changed.count()
+        if board.is_stopped(number) {
+            break
+        }
         let found: Option<Response> = board.state.with { mut state =>
             for i in 0..state.answers.len() {
                 if state.answers[i].0 == ticket {
@@ -764,7 +780,7 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
         if found is .Some(response) {
             return .Some(response.clone())
         }
-        board.pause()
+        board.pause_since(seen)
     }
     .None
 }
