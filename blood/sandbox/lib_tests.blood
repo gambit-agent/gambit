@@ -1,0 +1,213 @@
+namespace gambit.sandbox
+
+const POSIX: std.path.PathFlavor = std.path.PathFlavor.Posix
+
+priv fn settings(network: bool, extra: [str]) -> Settings {
+    let list: Vec<str> = []
+    for one in extra {
+        list.push(one.clone())
+    }
+    Settings { network, extra_writable: list }
+}
+
+priv fn sample(network: bool) -> Policy {
+    Policy {
+        workspace: "/work/repo",
+        writable: ["/work/repo", "/tmp"],
+        protected: ["/work/repo/.git/hooks", "/work/repo/.git/config", "/work/repo/.gambit"],
+        network,
+    }
+}
+
+priv fn attempt(backend: Backend, policy: Policy, root: str, script: str) -> i64 needs { std.sys.Process } {
+    let inv = invocation(backend, policy, "bash", script, root)
+    let cmd = std.sys.command(inv.program)
+    for arg in inv.args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, root)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return -2 }
+    match out.status {
+        .Code(code) => code.to_i64(),
+        _ => -1,
+    }
+}
+
+test "each system says what it can enforce, or why not" {
+    let linux = decide(.Linux, Tools { bwrap: true })
+    assert linux.backend == .Some(.Bwrap) && linux.reason.is_empty()
+    let no_bwrap = decide(.Linux, Tools {})
+    assert no_bwrap.backend.is_none() && no_bwrap.reason.contains("no sandbox on this system") && no_bwrap.reason.contains("bwrap")
+    let mac = decide(.MacOs, Tools { sandbox_exec: true })
+    assert mac.backend == .Some(.Seatbelt) && mac.reason.is_empty()
+    let no_seatbelt = decide(.MacOs, Tools {})
+    assert no_seatbelt.backend.is_none() && no_seatbelt.reason.contains("sandbox-exec")
+    // Whatever Windows has, it is not claimed as a sandbox.
+    let windows = decide(.Windows, Tools { bwrap: true, sandbox_exec: true })
+    assert windows.backend.is_none() && windows.reason.contains("no sandbox on this system") && windows.reason.contains("Windows")
+    let wasm = decide(.Wasm, Tools { bwrap: true, sandbox_exec: true })
+    assert wasm.backend.is_none() && wasm.reason.contains("no sandbox on this system")
+}
+
+test "detect on this machine tells the truth" {
+    let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Process.Test } {
+        let found = detect()
+        if found.backend is .Some(_) {
+            assert found.reason.is_empty()
+        } else {
+            assert found.reason.starts_with("no sandbox on this system")
+        }
+        if std.os.target() is .Windows {
+            assert found.backend.is_none()
+            assert found.reason.contains("no sandbox on this system")
+        }
+    }
+}
+
+test "the state of a bash call follows the gate" {
+    assert state_of(.None) is .Off
+    let active = Gate { settings: Settings {}, availability: Availability { backend: .Some(.Seatbelt), reason: "" } }
+    assert state_of(.Some(active)) is .Active
+    let missing = Gate { settings: Settings {}, availability: Availability { backend: .None, reason: "no sandbox on this system" } }
+    match state_of(.Some(missing)) {
+        .Unavailable { reason } => assert reason == "no sandbox on this system",
+        _ => assert false,
+    }
+}
+
+test "the policy lists writable folders, extras and what stays read-only" {
+    let policy = policy_for_in(POSIX, settings(false, ["/var/build", "shared", " ", "shared"]), "/work/repo", ["/tmp", "/tmp"])
+    assert policy.workspace == "/work/repo"
+    assert policy.writable == ["/work/repo", "/tmp", "/var/build", "/work/repo/shared"]
+    assert policy.protected == ["/work/repo/.git/hooks", "/work/repo/.git/config", "/work/repo/.gambit"]
+    assert !policy.network
+    let online = policy_for_in(POSIX, settings(true, []), "/work/repo", [])
+    assert online.network && online.writable == ["/work/repo"]
+}
+
+test "temporary folders follow the system, and macOS adds the real /private paths" {
+    let linux = temp_candidates(.Linux, ["/var/tmp/user"])
+    assert linux.contains("/tmp") && linux.contains("/var/tmp") && linux.contains("/var/tmp/user")
+    let mac = temp_candidates(.MacOs, ["/var/folders/ab/T"])
+    assert mac.contains("/private/tmp") && mac.contains("/private/var/tmp")
+    assert mac.contains("/var/folders/ab/T") && mac.contains("/private/var/folders/ab/T")
+    assert !mac.contains("/tmp")
+    let repeated = temp_candidates(.Linux, ["/tmp", "  ", "/tmp"])
+    assert repeated.contains("/tmp") && repeated.len() == 2
+    assert temp_candidates(.Windows, ["C:/Temp"]).is_empty()
+}
+
+test "the seatbelt profile allows reading everywhere and writing only in the policy" {
+    let off = seatbelt_profile(sample(false))
+    assert off.starts_with("(version 1)\n(deny default)")
+    assert off.contains("(allow file-read*)")
+    assert off.contains("(allow process-exec)") && off.contains("(allow file-write* (literal \"/dev/null\")")
+    assert off.contains("(require-all (subpath (param \"WRITABLE_0\")) (require-not (subpath (param \"PROTECTED_0\"))) (require-not (subpath (param \"PROTECTED_1\"))) (require-not (subpath (param \"PROTECTED_2\"))))")
+    assert off.contains("(subpath (param \"WRITABLE_1\"))")
+    assert !off.contains("network-outbound") && !off.contains("network-inbound") && !off.contains("system-socket")
+    let on = seatbelt_profile(sample(true))
+    assert on.contains("(allow network-outbound)") && on.contains("(allow network-inbound)") && on.contains("(allow system-socket)")
+
+    let call = seatbelt_invocation(sample(false), "bash", "ls")
+    assert call.program == "/usr/bin/sandbox-exec"
+    let args = call.args
+    assert args[0] == "-p" && args[1] == off
+    assert args.contains("-DWRITABLE_0=/work/repo") && args.contains("-DWRITABLE_1=/tmp")
+    assert args.contains("-DPROTECTED_0=/work/repo/.git/hooks") && args.contains("-DPROTECTED_2=/work/repo/.gambit")
+    let tail = args.len() - 4
+    assert args[tail] == "--" && args[tail + 1] == "bash" && args[tail + 2] == "-lc" && args[tail + 3] == "ls"
+}
+
+test "bubblewrap mounts a read-only root, writable folders, and protected paths on top" {
+    let args = bwrap_args(sample(false), "bash", "ls -la", "/work/repo")
+    assert args[0] == "--ro-bind" && args[1] == "/" && args[2] == "/" && args[3] == "--dev" && args[4] == "/dev" && args[5] == "--proc" && args[6] == "/proc"
+    let write = std.text.join(args, " ")
+    assert write.contains("--bind /work/repo /work/repo") && write.contains("--bind /tmp /tmp")
+    // Every protected path comes after every writable bind, so it wins.
+    let bound = write.find("--bind /tmp /tmp") ?? 999
+    let protected = write.find("--ro-bind-try /work/repo/.git/hooks") ?? 0
+    assert protected > bound
+    assert write.contains("--ro-bind-try /work/repo/.git/config /work/repo/.git/config")
+    assert args.contains("--unshare-net")
+    assert write.contains("--die-with-parent --chdir /work/repo -- bash -lc ls -la")
+    assert bwrap_invocation(sample(false), "bash", "ls", "/work/repo").program == "bwrap"
+    let online = std.text.join(bwrap_args(sample(true), "bash", "ls", "/work/repo"), " ")
+    assert !online.contains("--unshare-net")
+}
+
+test "the invocation follows the backend" {
+    assert invocation(.Bwrap, sample(false), "bash", "true", "/work/repo").program == "bwrap"
+    let mac = invocation(.Seatbelt, sample(false), "bash", "true", "/work/repo")
+    assert mac.program == "/usr/bin/sandbox-exec" && mac.args.contains("true")
+}
+
+test "ensure_protected creates what bubblewrap can bind, and leaves a plain folder without .git alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let plain = policy_for(settings(false, []), "/w", [])
+        assert ensure_protected(plain).is_none()
+        assert std.sys.Fs.exists(plain.protected[2].clone())?
+        assert !std.sys.Fs.exists(gambit.paths.join("/w", ".git"))?
+
+        std.sys.Fs.make_dir_all(gambit.paths.join("/r", ".git"))?
+        let repo = policy_for(settings(false, []), "/r", [])
+        assert ensure_protected(repo).is_none()
+        assert std.sys.Fs.exists(repo.protected[0].clone())? && std.sys.Fs.exists(repo.protected[1].clone())? && std.sys.Fs.exists(repo.protected[2].clone())?
+
+        // A worktree has .git as a file; its real hooks and config are outside the worktree.
+        std.sys.Fs.make_dir_all("/t")?
+        std.sys.write_text(gambit.paths.join("/t", ".git"), "gitdir: /main/.git/worktrees/t")?
+        let tree = policy_for(settings(false, []), "/t", [])
+        assert ensure_protected(tree).is_none()
+        assert std.sys.Fs.exists(tree.protected[2].clone())? && !std.sys.Fs.exists(tree.protected[0].clone())?
+    }
+}
+
+test "/sandbox tells the state, folders, network and why not" {
+    let none = Availability { backend: .None, reason: "no sandbox on this system: test" }
+    let off = describe_in(POSIX, .None, none, "/w", [])
+    assert off.contains("sandbox is off") && off.contains("no sandbox on this system: test")
+    let mac = Availability { backend: .Some(.Seatbelt), reason: "" }
+    let on = Gate { settings: settings(false, ["/var/build"]), availability: mac.clone() }
+    let shown = describe_in(POSIX, .Some(on), mac, "/w", ["/tmp"])
+    assert shown.contains("sandbox is on, with macOS sandbox-exec")
+    assert shown.contains("- /w") && shown.contains("- /tmp") && shown.contains("- /var/build")
+    assert shown.contains("- /w/.git/hooks") && shown.contains("- /w/.git/config") && shown.contains("- /w/.gambit")
+    assert shown.contains("Network: off.")
+    let online = Gate { settings: settings(true, []), availability: Availability { backend: .Some(.Seatbelt), reason: "" } }
+    assert describe_in(POSIX, .Some(online), Availability { backend: .Some(.Seatbelt), reason: "" }, "/w", []).contains("Network: on.")
+    let missing = Gate { settings: Settings {}, availability: none.clone() }
+    let refused = describe_in(POSIX, .Some(missing), none, "/w", [])
+    assert refused.contains("not available on this system: no sandbox on this system: test") && refused.contains("unsandboxed: true")
+}
+
+test "where a sandbox is installed, enforcement is real" {
+    let target = std.os.target()
+    assert target is .Linux || target is .MacOs || target is .Windows || target is .Wasm
+    if target is .Linux || target is .MacOs {
+        provide { std.sys.Host } {
+            let found = detect()
+            if found.backend is .Some(backend) {
+                let dir = std.r#test.TempDir.with_prefix("gambit-sandbox")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root = std.sys.Fs.resolve(dir.path())?
+                std.sys.Fs.make_dir_all(gambit.paths.join(root, ".git/hooks"))?
+                let policy = policy_for(Settings {}, root, [])
+                if backend is .Bwrap {
+                    assert ensure_protected(policy).is_none()
+                }
+                assert attempt(backend, policy, root, "touch inside.txt") == 0
+                assert std.sys.Fs.exists(gambit.paths.join(root, "inside.txt"))?
+                let blocked = attempt(backend, policy, root, "touch .gambit/evil; touch .git/hooks/pre-commit; touch .git/config")
+                assert blocked != 0
+                assert !std.sys.Fs.exists(gambit.paths.join(root, ".gambit/evil"))?
+                assert !std.sys.Fs.exists(gambit.paths.join(root, ".git/hooks/pre-commit"))?
+            } else {
+                assert found.reason.starts_with("no sandbox on this system")
+            }
+        }
+    } else {
+        assert !(target is .Linux) && !(target is .MacOs)
+    }
+}

@@ -1,0 +1,460 @@
+/// An OS sandbox for commands: which folders a command may write, and whether it reaches the
+/// network. The `.git/hooks`, `.git/config` and `.gambit` folders of the workspace stay read-only
+/// because they lead to code that runs outside the sandbox later.
+namespace gambit.sandbox
+
+/// Linux bubblewrap, from PATH.
+pub const BWRAP: str = "bwrap"
+/// macOS sandbox-exec. Only this path counts: one on PATH could be someone else's.
+pub const SEATBELT_EXEC: str = "/usr/bin/sandbox-exec"
+const PROBE_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// What confines a command.
+@derive(std.Eq, std.Show, Copy)
+pub enum Backend {
+    /// Linux bubblewrap: a read-only root with writable binds for the allowed folders.
+    Bwrap,
+    /// macOS sandbox-exec with a generated seatbelt profile.
+    Seatbelt,
+}
+
+/// Whether a sandbox can be had on this machine, and why not when it cannot.
+@derive(std.Eq, std.Show)
+pub struct Availability {
+    pub backend: Option<Backend>,
+    pub reason: str,
+}
+
+/// What the user asked for in `config.json`.
+@derive(std.Eq, std.Show)
+pub struct Settings {
+    /// Whether commands may reach the network. Off by default.
+    pub network: bool = false,
+    /// Folders besides the workspace and the temp folder that may be written, absolute or from the
+    /// workspace root.
+    pub extra_writable: Vec<str> = [],
+}
+
+/// The settings, what this machine can enforce for them, and the temporary folders commands may
+/// write. The folders are found once, where the environment is at hand.
+@derive(std.Eq, std.Show)
+pub struct Gate {
+    pub settings: Settings,
+    pub availability: Availability,
+    pub temp_dirs: Vec<str> = [],
+}
+
+/// Whether a bash call runs under the sandbox, for `gambit.permissions`.
+@derive(std.Eq, std.Show)
+pub enum State {
+    Off,
+    /// The sandbox is on and enforced.
+    Active,
+    /// The setting is on, but this machine cannot enforce it. Commands are refused unless they ask
+    /// to run outside.
+    Unavailable { reason: str },
+}
+
+/// The folders one command may write, and the places inside them it must not write.
+@derive(std.Eq, std.Show)
+pub struct Policy {
+    pub workspace: str,
+    pub writable: Vec<str>,
+    /// Subpaths of `writable` that stay read-only.
+    pub protected: Vec<str>,
+    pub network: bool,
+}
+
+/// A program and its arguments, ready to spawn.
+@derive(std.Eq, std.Show)
+pub struct Invocation {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+pub fn backend_name(backend: Backend) -> str {
+    match backend {
+        .Bwrap => "bubblewrap (bwrap)",
+        .Seatbelt => "macOS sandbox-exec",
+    }
+}
+
+/// Which sandbox programs the machine has.
+@derive(std.Eq, std.Show, Copy)
+pub struct Tools {
+    pub bwrap: bool = false,
+    pub sandbox_exec: bool = false,
+}
+
+/// What this system can enforce, from what is there. Pure, so each system is tested everywhere.
+pub fn decide(target: std.os.Os, tools: Tools) -> Availability {
+    match target {
+        .Linux => if tools.bwrap {
+            Availability { backend: .Some(.Bwrap), reason: "" }
+        } else {
+            Availability { backend: .None, reason: "no sandbox on this system: bubblewrap (bwrap) is not installed" }
+        },
+        .MacOs => if tools.sandbox_exec {
+            Availability { backend: .Some(.Seatbelt), reason: "" }
+        } else {
+            Availability { backend: .None, reason: "no sandbox on this system: /usr/bin/sandbox-exec is missing" }
+        },
+        .Windows => Availability { backend: .None, reason: "no sandbox on this system: Windows cannot confine a command's writes and network without replacing your user token and folder permissions, so Gambit does not claim to; use a container or a separate account" },
+        .Wasm => Availability { backend: .None, reason: "no sandbox on this system" },
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn path_has(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        if dir.is_empty() {
+            continue
+        }
+        if exists(std.path.join_in(std.path.PathFlavor.Posix, dir, program)) {
+            return true
+        }
+    }
+    false
+}
+
+fn probe_command(backend: Backend) -> std.sys.Command {
+    match backend {
+        .Bwrap => {
+            let cmd = std.sys.command(BWRAP)
+            for arg in ["--ro-bind", "/", "/", "--", "/usr/bin/true"] {
+                std.sys.arg(mut cmd, arg)
+            }
+            cmd
+        }
+        .Seatbelt => {
+            let cmd = std.sys.command(SEATBELT_EXEC)
+            std.sys.arg(mut cmd, "-p")
+            std.sys.arg(mut cmd, "(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read*)")
+            std.sys.arg(mut cmd, "--")
+            std.sys.arg(mut cmd, "/usr/bin/true")
+            cmd
+        }
+    }
+}
+
+/// Checks what this machine really has. A program that is installed but cannot start a sandboxed
+/// command does not count as a sandbox.
+pub fn detect() -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target = std.os.target()
+    let found = match target {
+        .Linux => decide(.Linux, Tools { bwrap: path_has(BWRAP) }),
+        .MacOs => decide(.MacOs, Tools { sandbox_exec: exists(SEATBELT_EXEC) }),
+        other => decide(other, Tools {}),
+    }
+    let .Some(backend) = found.backend else { return found }
+    let probe = probe_command(backend)
+    std.sys.timeout(mut probe, PROBE_TIMEOUT_NS)
+    let worked = try {
+        let out = std.sys.Process.run_status(probe)?
+        out.status is .Code(code) && code == 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if worked {
+        found
+    } else {
+        Availability { backend: .None, reason: "no sandbox on this system: ${backend_name(backend)} is installed but could not start a sandboxed command" }
+    }
+}
+
+/// Whether a bash call of this workspace runs under the sandbox, for `gambit.permissions`.
+pub fn state_of(gate: Option<Gate>) -> State {
+    match gate {
+        .None => .Off,
+        .Some(known) => if known.availability.backend is .Some(_) {
+            .Active
+        } else {
+            .Unavailable { reason: known.availability.reason.clone() }
+        },
+    }
+}
+
+fn add_dir(mut out: Vec<str>, path: str) {
+    let clean = std.path.normalize_in(std.path.PathFlavor.Posix, path)
+    if !clean.is_empty() && !out.contains(clean.clone()) {
+        out.push(clean)
+    }
+}
+
+/// The temporary folders to consider on `target`, from the values of TMPDIR, TEMP and TMP. Pure, so
+/// every system is tested everywhere; `temp_dirs` keeps those that exist.
+pub fn temp_candidates(target: std.os.Os, from_env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    match target {
+        .MacOs => {
+            add_dir(mut out, "/private/tmp")
+            add_dir(mut out, "/private/var/tmp")
+        }
+        .Linux => {
+            add_dir(mut out, "/tmp")
+            add_dir(mut out, "/var/tmp")
+        }
+        _ => return out,
+    }
+    for dir in from_env {
+        if dir.trim().is_empty() {
+            continue
+        }
+        let clean = std.path.normalize_in(std.path.PathFlavor.Posix, dir)
+        add_dir(mut out, clean)
+        // macOS names /var/... through the link /private/var/...
+        if target is .MacOs && clean.starts_with("/var/") {
+            add_dir(mut out, "/private${clean}")
+        }
+    }
+    out
+}
+
+/// Folders programs use for temporary files that exist on this machine.
+pub fn temp_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) {
+        return []
+    }
+    let from_env: Vec<str> = []
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        if std.sys.Env.var_non_empty(name) is .Some(dir) {
+            from_env.push(dir)
+        }
+    }
+    let out: Vec<str> = []
+    for candidate in temp_candidates(std.os.target(), from_env) {
+        if exists(candidate) {
+            out.push(candidate.clone())
+        }
+    }
+    out
+}
+
+fn resolve_writable_in(flavor: std.path.PathFlavor, workspace: str, path: str) -> str {
+    let trimmed = path.trim()
+    if std.path.is_abs_in(flavor, trimmed) {
+        std.path.normalize_in(flavor, trimmed)
+    } else {
+        gambit.paths.resolve_in(flavor, workspace, trimmed)
+    }
+}
+
+/// The policy for one workspace. `temp_dirs` are the folders programs may use for temporary files.
+/// The extra folders of the settings are taken from the workspace root, or in full when absolute.
+pub fn policy_for_in(flavor: std.path.PathFlavor, settings: Settings, workspace: str, temp_dirs: Vec<str>) -> Policy {
+    let root = std.path.normalize_in(flavor, workspace)
+    let writable: Vec<str> = [root.clone()]
+    for dir in temp_dirs {
+        let one = std.path.normalize_in(flavor, dir)
+        if !one.is_empty() && !writable.contains(one.clone()) {
+            writable.push(one)
+        }
+    }
+    for extra in settings.extra_writable {
+        if extra.trim().is_empty() {
+            continue
+        }
+        let one = resolve_writable_in(flavor, root, extra)
+        if !one.is_empty() && !writable.contains(one.clone()) {
+            writable.push(one)
+        }
+    }
+    let protected: Vec<str> = [
+        std.path.join_in(flavor, root, ".git/hooks"),
+        std.path.join_in(flavor, root, ".git/config"),
+        std.path.join_in(flavor, root, ".gambit"),
+    ]
+    Policy { workspace: root, writable, protected, network: settings.network }
+}
+
+/// The same with the host's path rules.
+pub fn policy_for(settings: Settings, workspace: str, temp_dirs: Vec<str>) -> Policy {
+    policy_for_in(std.path.host_flavor(), settings, workspace, temp_dirs)
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let is_folder = if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.kind is .Dir } else { false }
+    is_folder
+}
+
+/// Makes the protected paths that bubblewrap can bind exist, because `--ro-bind-try` skips a source
+/// that is not there. `.gambit` and `.git/hooks` are created empty when missing, and `.git/config`
+/// as an empty file; nothing under `.git` is created when there is no `.git` folder (a worktree's
+/// `.git` is a file, and its real `.git` folder is outside the writable roots anyway). Answers with
+/// what went wrong, if anything; then the command must not run.
+pub fn ensure_protected(policy: Policy) -> Option<str> needs { std.sys.Fs } {
+    let root = policy.workspace
+    let hooks = gambit.paths.join(root, ".git/hooks")
+    let config = gambit.paths.join(root, ".git/config")
+    let has_git_dir = is_dir(gambit.paths.join(root, ".git"))
+    for path in policy.protected {
+        let is_git = path == hooks || path == config
+        if is_git && !has_git_dir {
+            continue
+        }
+        if exists(path) {
+            continue
+        }
+        let made = if path == config {
+            try { std.sys.write_text(path, "")?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if !made {
+            return .Some("the sandbox could not make ${path} read-only")
+        }
+    }
+    .None
+}
+
+const SEATBELT_BASE: str = """
+(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow user-preference-read)
+(allow sysctl-read)
+(allow ipc-posix-sem)
+(allow file-read*)
+(allow file-write* (literal "/dev/null") (literal "/dev/tty"))
+"""
+
+/// The seatbelt profile for a policy. Paths are passed with `-D` parameters by `seatbelt_invocation`.
+pub fn seatbelt_profile(policy: Policy) -> str {
+    let parts: Vec<str> = [SEATBELT_BASE.clone()]
+    let clauses: Vec<str> = []
+    for i in 0..policy.writable.len() {
+        let root = policy.writable[i]
+        let excluded: Vec<str> = []
+        for j in 0..policy.protected.len() {
+            if gambit.paths.contains_in(std.path.PathFlavor.Posix, root, policy.protected[j]) {
+                excluded.push("(require-not (subpath (param \"PROTECTED_${j}\")))")
+            }
+        }
+        if excluded.is_empty() {
+            clauses.push("(subpath (param \"WRITABLE_${i}\"))")
+        } else {
+            clauses.push("(require-all (subpath (param \"WRITABLE_${i}\")) ${std.text.join(excluded, " ")})")
+        }
+    }
+    if !clauses.is_empty() {
+        parts.push("(allow file-write*\n${std.text.join(clauses, "\n")}\n)")
+    }
+    if policy.network {
+        parts.push("(allow network-outbound)\n(allow network-inbound)\n(allow system-socket)")
+    } else {
+        parts.push("; network is off: (deny default) blocks it")
+    }
+    std.text.join(parts, "\n")
+}
+
+/// How `sandbox-exec` runs `bash -lc command`.
+pub fn seatbelt_invocation(policy: Policy, bash: str, command: str) -> Invocation {
+    let args: Vec<str> = ["-p", seatbelt_profile(policy)]
+    for i in 0..policy.writable.len() {
+        args.push("-DWRITABLE_${i}=${policy.writable[i]}")
+    }
+    for j in 0..policy.protected.len() {
+        args.push("-DPROTECTED_${j}=${policy.protected[j]}")
+    }
+    args.push("--")
+    args.push(bash.clone())
+    args.push("-lc")
+    args.push(command.clone())
+    Invocation { program: SEATBELT_EXEC.clone(), args }
+}
+
+/// How `bwrap` runs `bash -lc command` in `folder`. Writable folders are mounted over the read-only
+/// root, then the protected paths are mounted read-only on top of them.
+pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<str> {
+    let args: Vec<str> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for root in policy.writable {
+        args.push("--bind")
+        args.push(root.clone())
+        args.push(root.clone())
+    }
+    for path in policy.protected {
+        args.push("--ro-bind-try")
+        args.push(path.clone())
+        args.push(path.clone())
+    }
+    // The place for per-site or proxy network rules is here, between the filesystem binds and the
+    // rest of the arguments.
+    if !policy.network {
+        args.push("--unshare-net")
+    }
+    args.push("--die-with-parent")
+    args.push("--chdir")
+    args.push(folder.clone())
+    args.push("--")
+    args.push(bash.clone())
+    args.push("-lc")
+    args.push(command.clone())
+    args
+}
+
+/// How `bwrap` runs `bash -lc command`.
+pub fn bwrap_invocation(policy: Policy, bash: str, command: str, folder: str) -> Invocation {
+    Invocation { program: BWRAP.clone(), args: bwrap_args(policy, bash, command, folder) }
+}
+
+/// How a command is started under the sandbox backend.
+pub fn invocation(backend: Backend, policy: Policy, bash: str, command: str, folder: str) -> Invocation {
+    match backend {
+        .Seatbelt => seatbelt_invocation(policy, bash, command),
+        .Bwrap => bwrap_invocation(policy, bash, command, folder),
+    }
+}
+
+/// What `/sandbox` tells the user. `availability` is what `detect` found, or what the gate holds.
+/// `flavor` decides how paths are shown, so every system's wording is tested everywhere.
+pub fn describe_in(flavor: std.path.PathFlavor, gate: Option<Gate>, availability: Availability, root: str, temps: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    match gate {
+        .None => {
+            lines.push("The command sandbox is off. Set \"sandbox\": true in config.json (or {\"enabled\": true, \"network\": false, \"writable\": [...]}) to confine the commands the model runs with bash: they may write only in the workspace, the temp folder and the folders you name, and reading stays allowed everywhere.")
+            if availability.backend is .Some(backend) {
+                lines.push("
+On this system ${backend_name(backend)} would enforce it.")
+            } else {
+                lines.push("
+Why it cannot be enforced here: ${availability.reason}")
+            }
+        }
+        .Some(known) => if known.availability.backend is .Some(backend) {
+            lines.push("The command sandbox is on, with ${backend_name(backend)}.")
+            let policy = policy_for_in(flavor, known.settings, root, temps)
+            lines.push("
+Writable folders:")
+            for folder in policy.writable {
+                lines.push("- ${gambit.paths.to_slash_in(flavor, folder)}")
+            }
+            if !policy.protected.is_empty() {
+                lines.push("
+Read-only inside them:")
+                for path in policy.protected {
+                    lines.push("- ${gambit.paths.to_slash_in(flavor, path)}")
+                }
+            }
+            lines.push("
+Reading is allowed everywhere.")
+            lines.push(if policy.network { "Network: on." } else { "Network: off." })
+            lines.push("Commands you type after ! and your hooks run outside the sandbox.")
+        } else {
+            lines.push("The command sandbox is on in config.json, but it is not available on this system: ${known.availability.reason}")
+            lines.push("Commands the model runs with bash are refused, unless it asks to run one outside the sandbox with unsandboxed: true and a reason, which asks you.")
+        },
+    }
+    std.text.join(lines, "
+")
+}
+
+/// The same with the host's path rules.
+pub fn describe(gate: Option<Gate>, availability: Availability, root: str, temps: Vec<str>) -> str {
+    describe_in(std.path.host_flavor(), gate, availability, root, temps)
+}
