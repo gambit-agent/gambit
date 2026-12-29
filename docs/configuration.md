@@ -19,6 +19,8 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `lsp` | `true` | Use [language servers](lsp.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `autoReview` | `false` | Have a model judge risky calls before you are asked; see [Auto-review](permissions.md#auto-review) |
+| `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
 | `providers` | `{}` | Keys and logins, see below |
 
 `providers` has the credentials that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
