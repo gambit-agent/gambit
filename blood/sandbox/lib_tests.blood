@@ -108,6 +108,8 @@ test "the seatbelt profile allows reading everywhere and writing only in the pol
     assert !off.contains("network-outbound") && !off.contains("network-inbound") && !off.contains("system-socket")
     let on = seatbelt_profile(sample(true))
     assert on.contains("(allow network-outbound)") && on.contains("(allow network-inbound)") && on.contains("(allow system-socket)")
+    // The folders above protected paths cannot be renamed or replaced.
+    assert on.contains("(deny file-write-unlink (literal (param \"LOCKED_0\")))") && on.contains("(deny file-write-create (literal (param \"LOCKED_1\")))")
 
     let call = seatbelt_invocation(sample(false), "bash", "ls")
     assert call.program == "/usr/bin/sandbox-exec"
@@ -115,6 +117,7 @@ test "the seatbelt profile allows reading everywhere and writing only in the pol
     assert args[0] == "-p" && args[1] == off
     assert args.contains("-DWRITABLE_0=/work/repo") && args.contains("-DWRITABLE_1=/tmp")
     assert args.contains("-DPROTECTED_0=/work/repo/.git/hooks") && args.contains("-DPROTECTED_2=/work/repo/.gambit")
+    assert args.contains("-DLOCKED_0=/work/repo/.git") && args.contains("-DLOCKED_1=/work/repo")
     let tail = args.len() - 4
     assert args[tail] == "--" && args[tail + 1] == "bash" && args[tail + 2] == "-lc" && args[tail + 3] == "ls"
 }
@@ -124,6 +127,7 @@ test "bubblewrap mounts a read-only root, writable folders, and protected paths 
     assert args[0] == "--ro-bind" && args[1] == "/" && args[2] == "/" && args[3] == "--dev" && args[4] == "/dev" && args[5] == "--proc" && args[6] == "/proc"
     let write = std.text.join(args, " ")
     assert write.contains("--bind /work/repo /work/repo") && write.contains("--bind /tmp /tmp")
+    assert write.contains("--bind-try /work/repo/.git /work/repo/.git")
     // Every protected path comes after every writable bind, so it wins.
     let bound = write.find("--bind /tmp /tmp") ?? 999
     let protected = write.find("--ro-bind-try /work/repo/.git/hooks") ?? 0
@@ -193,16 +197,44 @@ test "where a sandbox is installed, enforcement is real" {
                 defer std.r#test.TempDir.close_quiet(move dir)
                 let root = std.sys.Fs.resolve(dir.path())?
                 std.sys.Fs.make_dir_all(gambit.paths.join(root, ".git/hooks"))?
-                let policy = policy_for(Settings {}, root, [])
+                std.sys.Fs.make_dir_all(gambit.paths.join(root, ".gambit"))?
+                std.sys.Fs.make_dir_all(gambit.paths.join(root, "sub"))?
+                std.sys.write_text(gambit.paths.join(root, ".git/config"), "[core]
+	bare = false
+")?
+                std.test.make_dir_link(gambit.paths.join(root, "link-hooks"), ".git/hooks")?
+                std.test.make_dir_link(gambit.paths.join(root, "link-gambit"), ".gambit")?
+                let policy = resolved(policy_for(Settings {}, root, []))
                 if backend is .Bwrap {
                     assert ensure_protected(policy).is_none()
                 }
                 assert attempt(backend, policy, root, "touch inside.txt") == 0
                 assert std.sys.Fs.exists(gambit.paths.join(root, "inside.txt"))?
-                let blocked = attempt(backend, policy, root, "touch .gambit/evil; touch .git/hooks/pre-commit; touch .git/config")
-                assert blocked != 0
+                assert attempt(backend, policy, root, "touch .git/index") == 0
+                // Writing into the protected paths fails, whatever spelling or link is used.
+                let names = [
+                    "touch .gambit/evil",
+                    "touch .git/hooks/pre-commit",
+                    "echo bad >> .git/config",
+                    "touch ./.git/hooks/pre-commit",
+                    "touch .git/./config",
+                    "touch sub/../.git/hooks/pre-commit",
+                    "touch link-hooks/pre-commit",
+                    "touch link-gambit/evil",
+                ]
+                for script in names {
+                    assert attempt(backend, policy, root, script) != 0
+                }
                 assert !std.sys.Fs.exists(gambit.paths.join(root, ".gambit/evil"))?
                 assert !std.sys.Fs.exists(gambit.paths.join(root, ".git/hooks/pre-commit"))?
+                assert std.sys.Fs.read_text(gambit.paths.join(root, ".git/config"))? == "[core]
+	bare = false
+"
+                // The folders above the protected paths cannot be renamed away.
+                assert attempt(backend, policy, root, "mv .git moved-git") != 0
+                assert attempt(backend, policy, root, "mv .gambit moved-gambit") != 0
+                assert std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, "moved-git"))?
+                assert attempt(backend, policy, root, "touch .gambit/x") != 0
             } else {
                 assert found.reason.starts_with("no sandbox on this system")
             }

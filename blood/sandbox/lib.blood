@@ -275,6 +275,29 @@ pub fn policy_for(settings: Settings, workspace: str, temp_dirs: Vec<str>) -> Po
     policy_for_in(std.path.host_flavor(), settings, workspace, temp_dirs)
 }
 
+fn canonical(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// The policy with links resolved, so the sandbox rules match what the system sees. Protected
+/// paths are made from the resolved workspace.
+pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
+    let root = canonical(policy.workspace)
+    let writable: Vec<str> = []
+    for one in policy.writable {
+        let real = canonical(one)
+        if !real.is_empty() && !writable.contains(real.clone()) {
+            writable.push(real)
+        }
+    }
+    let protected: Vec<str> = [
+        gambit.paths.join(root, ".git/hooks"),
+        gambit.paths.join(root, ".git/config"),
+        gambit.paths.join(root, ".gambit"),
+    ]
+    Policy { workspace: root, writable, protected, network: policy.network }
+}
+
 fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     let is_folder = if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.kind is .Dir } else { false }
     is_folder
@@ -324,6 +347,19 @@ const SEATBELT_BASE: str = """
 (allow file-write* (literal "/dev/null") (literal "/dev/tty"))
 """
 
+/// The folders above protected paths, which must not be renamed or removed so a protected path
+/// cannot be replaced by a new one beside the old.
+fn locked_parents(policy: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in policy.protected {
+        let parent = std.path.parent_in(std.path.PathFlavor.Posix, path) ?? path.clone()
+        if !parent.is_empty() && !out.contains(parent.clone()) {
+            out.push(parent)
+        }
+    }
+    out
+}
+
 /// The seatbelt profile for a policy. Paths are passed with `-D` parameters by `seatbelt_invocation`.
 pub fn seatbelt_profile(policy: Policy) -> str {
     let parts: Vec<str> = [SEATBELT_BASE.clone()]
@@ -345,6 +381,11 @@ pub fn seatbelt_profile(policy: Policy) -> str {
     if !clauses.is_empty() {
         parts.push("(allow file-write*\n${std.text.join(clauses, "\n")}\n)")
     }
+    let locked = locked_parents(policy)
+    for i in 0..locked.len() {
+        parts.push("(deny file-write-unlink (literal (param \"LOCKED_${i}\")))")
+        parts.push("(deny file-write-create (literal (param \"LOCKED_${i}\")))")
+    }
     if policy.network {
         parts.push("(allow network-outbound)\n(allow network-inbound)\n(allow system-socket)")
     } else {
@@ -362,6 +403,10 @@ pub fn seatbelt_invocation(policy: Policy, bash: str, command: str) -> Invocatio
     for j in 0..policy.protected.len() {
         args.push("-DPROTECTED_${j}=${policy.protected[j]}")
     }
+    let locked = locked_parents(policy)
+    for j in 0..locked.len() {
+        args.push("-DLOCKED_${j}=${locked[j]}")
+    }
     args.push("--")
     args.push(bash.clone())
     args.push("-lc")
@@ -378,6 +423,12 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
         args.push(root.clone())
         args.push(root.clone())
     }
+    // Mounting `.git` on itself makes it a mount point, so it cannot be renamed or moved while git
+    // can still write inside it.
+    let git = std.path.join_in(std.path.PathFlavor.Posix, policy.workspace, ".git")
+    args.push("--bind-try")
+    args.push(git.clone())
+    args.push(git)
     for path in policy.protected {
         args.push("--ro-bind-try")
         args.push(path.clone())
