@@ -25,10 +25,10 @@ Where a call would otherwise ask you (the permission mode asks and no rule speak
 
 The reviewer only stands in front of a question, and it never widens anything:
 
-- Hooks, `allowed-tools`, rules and the mode keep their order. A deny rule, a deny of the mode (Plan) and an explicit `ask` rule are never sent to the reviewer; an `ask` rule still asks you, and Auto-accept is unchanged.
+- Hooks, `allowed-tools`, rules and the mode keep their order. Deny rules, explicit `ask` rules and Plan mode never reach the reviewer: what they ask about, they ask you. Auto-accept is unchanged.
 - It fails closed. An unreadable answer, an error, about 30 seconds without an answer, or stopping the turn all lead to the question to you, never to an allow. In `gambit -p`, where nobody can answer, that falls back to what `-p` does today.
 - A denied call tells the model why and not to work around it. After 3 denials by the reviewer in one turn, the user is asked instead.
-- You see one line in the transcript when the reviewer allows or denies a call, with its reason. `/approve` allows exactly the call it denied last once, when the model tries that same call again.
+- You see one line in the transcript when the reviewer allows or denies a call, with its reason. `/approve` allows exactly the call it denied last once, when the model tries that same call again. A new conversation forgets both.
 - What the reviewer costs is recorded in the conversation's usage, shows under Auto-review in `/cost`, and counts against the spending limit.
 
 ## Trusted folders
