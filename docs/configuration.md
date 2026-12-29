@@ -41,7 +41,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window sent as `num_ctx` to Ollama (by default the `num_ctx` of its Modelfile, or else up to 32,768 tokens; more needs more memory). No model gets more than it can take |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
-| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
+| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas. One that leads out of the folder is ignored |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
 | `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` ¹ | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`) |
 | `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host` and so on. Without a port it is 11434, or the usual one with `https://` |

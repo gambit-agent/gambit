@@ -61,6 +61,6 @@ Read when Gambit starts, also from a `.env` file in the folder where it starts. 
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
-| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
+| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas. One that leads out of the folder is ignored |
 | Keys of providers | See the table above |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR` | For `gambit update`: from where, and where to |
