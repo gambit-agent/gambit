@@ -135,19 +135,6 @@ fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelN
     std.json.encode(out)
 }
 
-/// The name of the tool call whose result is in a step, from the assistant message just before it.
-fn call_name(messages: Vec<Message>, start: u64, id: str) -> str {
-    if start == 0 || messages[start - 1].role != "assistant" {
-        return ""
-    }
-    for call in messages[start - 1].tool_calls {
-        if call.id == id {
-            return call.function.name.clone()
-        }
-    }
-    ""
-}
-
 fn pictures_line(name: str, id: str) -> str {
     if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
 }
@@ -167,17 +154,26 @@ fn near_end(messages: Vec<Message>, from: u64) -> bool {
                 }
                 if !(messages[end].content ?? "").is_empty() {
                     after += 1
+                    if after >= 2 {
+                        return false
+                    }
                 }
                 end += 1
             }
             if has_pictures {
                 after += 1
+                if after >= 2 {
+                    return false
+                }
             }
             i = end
             continue
         }
         if one.role == "user" && !(one.content ?? "").is_empty() {
             after += 1
+            if after >= 2 {
+                return false
+            }
         }
         i += 1
     }
@@ -201,6 +197,8 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
         if message.role == "tool" {
             let start = i
             let parts: Vec<str> = []
+            let names: Map<str, str> = Map.new()
+            let names_known = false
             let marked = false
             let mark_known = false
             let left: u64 = 0
@@ -221,8 +219,16 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                         marked = near_end(request.messages, end)
                         mark_known = true
                     }
+                    if !names_known {
+                        if start > 0 && request.messages[start - 1].role == "assistant" {
+                            for call in request.messages[start - 1].tool_calls {
+                                names.insert(call.id.clone(), call.function.name.clone())
+                            }
+                        }
+                        names_known = true
+                    }
                     let id = (one.tool_call_id ?? "").clone()
-                    let name = call_name(request.messages, start, id)
+                    let name = names.lookup_str(id) ?? ""
                     parts.push(std.json.encode(TextPart { text: pictures_line(name, id) }))
                     let k: u64 = 0
                     for picture in one.pictures {
