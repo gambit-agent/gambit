@@ -96,7 +96,7 @@ To install a specific release, run:
 gambit update 0.25.0
 ```
 
-When Homebrew, Scoop or the package manager of your system installed Gambit, `gambit update` changes nothing. It says whether there is a new release and [how to get it](#package-managers).
+When Homebrew, Scoop or the package manager of your system installed Gambit, `gambit update` changes nothing. It says whether there is a new release and [how to get it](#package-managers). Version 0.27.0 does not know this yet, so do not use `gambit update` with it there.
 
 `gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release. Without a version, a pre-release such as `0.28.0-blood.1` is updated to the next pre-release until there is a full release that is newer.
 
