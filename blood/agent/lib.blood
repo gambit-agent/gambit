@@ -493,22 +493,13 @@ pub fn AgentConfig.begin_changes(mut cfg: AgentConfig) needs { std.sys.Clock } {
     }
 }
 
-/// Keeps the main conversation's snapshot in step with its messages, without copying all of them.
-fn publish_snapshot(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) {
+/// Copies the main conversation for a side conversation that asked, only then.
+fn offer_snapshot(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) {
     let .Some(shared) = board else { return }
     if cfg.side || !cfg.me.is_empty() {
         return
     }
-    shared.sync_snapshot(messages)
-}
-
-/// The same after the messages changed as a whole, such as by compaction.
-fn reset_snapshot(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) {
-    let .Some(shared) = board else { return }
-    if cfg.side || !cfg.me.is_empty() {
-        return
-    }
-    shared.reset_snapshot(messages)
+    shared.offer_snapshot(messages)
 }
 
 /// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
@@ -570,7 +561,7 @@ pub fn run_prompt(
         steps += 1
         let _ = read_mail(cfg, board, mut messages)
         // A complete point: every call before here has its result.
-        publish_snapshot(cfg, board, messages)
+        offer_snapshot(cfg, board, messages)
         let plan = plan_request(cfg, "step", steps, usage.cost, { => std.num.max(context_tokens, room.overhead + gambit.compaction.count_tokens(messages)) })
         if plan.refused is .Some(why) {
             error = .Some(why.clone())
@@ -581,11 +572,7 @@ pub fn run_prompt(
             // It stays in the conversation: taken out again, it would cost what the provider has cached.
             messages.push(hear_hook(plan.note))
         }
-        let fitted = room.fit(cfg, board, plan.model, std.mem.take(mut messages), steps, context_tokens, mut usage)
-        messages = fitted.0
-        if fitted.1 {
-            reset_snapshot(cfg, board, messages)
-        }
+        messages = room.fit(cfg, board, plan.model, std.mem.take(mut messages), steps, context_tokens, mut usage)
         if Frontend.stopped() {
             break
         }
@@ -599,6 +586,7 @@ pub fn run_prompt(
             host: plan.host.clone(),
             conversation: if cfg.me.is_empty() || cfg.side { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
             crowd: if cfg.batch.is_empty() { "" } else { "${cfg.batch} ${plan.model} ${plan.effort ?? ""}" },
+            snapshot_source: !cfg.side && cfg.me.is_empty(),
         }
         let asked = std.perf.now_ns()
         let answer = try Model.step(request, delivered.is_none())
@@ -626,7 +614,6 @@ pub fn run_prompt(
             if is_over {
                 // The question goes, and what the user got is what was said last.
                 messages.truncate(messages.len() - 1)
-                reset_snapshot(cfg, board, messages)
                 said = list.clone()
             } else if !said.is_empty() {
                 Frontend.show(Event.Text { text: said.clone() })
@@ -772,7 +759,7 @@ pub fn run_prompt(
         tell_failure(cfg, .Interrupted, "", answers)
     }
     // The end of a step is a complete point too.
-    publish_snapshot(cfg, board, messages)
+    offer_snapshot(cfg, board, messages)
     RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
 }
 

@@ -1,107 +1,86 @@
-/// The main conversation at a point where every tool call has its result, for side conversations.
-///
-/// A step adds only the messages that are new since the step before, so it costs no copy of the
-/// whole history. The snapshot lives with the board so no caller needs another handle to it.
+/// The main conversation at a point where every tool call has its result, copied only when a side
+/// conversation asks for it and taken once. A session that never asks keeps no copy.
 namespace gambit.agent
 
-/// Tells that the main conversation is kept this way, as the terminal UI does.
-pub fn Board.track_snapshot(board: Board) {
-    board.state.with { mut state => state.snapshot_on = true }
-    board.changed.ring()
+/// Frees messages outside the lock. The return value lets a caller discard it in one expression.
+fn free_messages(move messages: Vec<gambit.providers.Message>) -> u64 {
+    messages.len()
 }
 
-/// Replaces the snapshot with a full copy, made outside the lock by the caller's clone.
-pub fn Board.reset_snapshot(board: Board, messages: Vec<gambit.providers.Message>) {
-    let copy = messages.clone()
-    board.put_snapshot(move copy)
-}
-
-/// Takes the full snapshot without copying while the board is locked.
-pub fn Board.put_snapshot(board: Board, move messages: Vec<gambit.providers.Message>) {
-    loop {
-        let taken = board.state.with { mut state =>
-            if state.snapshot_taken { true } else { state.snapshot_on = true; false }
-        }
-        if !taken {
-            break
-        }
-        board.changed.wait(LOOK_AGAIN_NS)
+/// Says that a side conversation wants a snapshot of the main conversation.
+pub fn Board.want_snapshot(board: Board) {
+    board.state.with { mut state =>
+        state.snapshot_wanted = true
+        state.snapshot_ready = false
+        state.snapshot_claiming = false
     }
-    let _old = board.state.with { mut state =>
-        let old = std.mem.replace(mut state.snapshot, messages)
-        state.snapshot_len = state.snapshot.len()
+    board.changed.ring_all()
+}
+
+/// Takes a snapshot of the main conversation, asking for one when none is ready.
+pub fn Board.take_snapshot(board: Board) -> Vec<gambit.providers.Message> {
+    let ready_now: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
+        if state.snapshot_ready {
+            state.snapshot_ready = false
+            .Some(std.mem.replace(mut state.snapshot, []))
+        } else {
+            .None
+        }
+    }
+    match ready_now {
+        .Some(messages) => return messages,
+        .None => (),
+    }
+    // Older ready copies, if any, are freed outside the lock.
+    let old = board.state.with { mut state =>
+        let old = std.mem.replace(mut state.snapshot, [])
+        state.snapshot_wanted = true
+        state.snapshot_ready = false
+        state.snapshot_claiming = false
+        old
+    }
+    let _ = free_messages(old)
+    board.changed.ring_all()
+    loop {
+        let taken: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
+            if state.snapshot_ready {
+                state.snapshot_ready = false
+                .Some(std.mem.replace(mut state.snapshot, []))
+            } else if state.closing {
+                .Some([])
+            } else {
+                .None
+            }
+        }
+        match taken {
+            .Some(messages) => return messages,
+            .None => board.changed.wait(LOOK_AGAIN_NS),
+        }
+    }
+}
+
+/// Copies the main messages for a side conversation that asked for them. Nothing is copied when
+/// nobody asked. The copy is made outside the board lock.
+pub fn Board.offer_snapshot(board: Board, messages: Vec<gambit.providers.Message>) {
+    let claimed = board.state.with { mut state =>
+        if state.snapshot_wanted && !state.snapshot_claiming {
+            state.snapshot_claiming = true
+            true
+        } else {
+            false
+        }
+    }
+    if !claimed {
+        return
+    }
+    let copy = messages.clone()
+    let old = board.state.with { mut state =>
+        let old = std.mem.replace(mut state.snapshot, copy)
+        state.snapshot_wanted = false
+        state.snapshot_claiming = false
         state.snapshot_ready = true
         old
     }
     board.changed.ring()
-    // `old` is freed here, outside the lock.
-}
-
-/// Adds the messages that are new since the last snapshot. Only those are copied, outside the lock.
-pub fn Board.sync_snapshot(board: Board, messages: Vec<gambit.providers.Message>) {
-    loop {
-        let (on, taken, len) = board.state.with { state => (state.snapshot_on, state.snapshot_taken, state.snapshot_len) }
-        if !on {
-            return
-        }
-        if taken {
-            board.changed.wait(LOOK_AGAIN_NS)
-            continue
-        }
-        if messages.len() < len {
-            // The conversation was shortened without notice; take all of it again.
-            let copy = messages.clone()
-            board.put_snapshot(move copy)
-            return
-        }
-        if messages.len() == len {
-            board.state.with { mut state => state.snapshot_ready = true }
-            return
-        }
-        let tail = messages.slice(len, messages.len())
-        let done = board.state.with { mut state =>
-            if state.snapshot_taken || state.snapshot_len != len {
-                false
-            } else {
-                state.snapshot.append_move(tail)
-                state.snapshot_len = messages.len()
-                state.snapshot_ready = true
-                true
-            }
-        }
-        if done {
-            board.changed.ring()
-            return
-        }
-    }
-}
-
-/// A copy of the main conversation as it is now. The copy itself is made outside the lock.
-pub fn Board.snapshot_history(board: Board) -> Vec<gambit.providers.Message> {
-    loop {
-        let on = board.state.with { state => state.snapshot_on }
-        if !on {
-            return []
-        }
-        let taken: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
-            if state.snapshot_taken || !state.snapshot_ready {
-                .None
-            } else {
-                state.snapshot_taken = true
-                .Some(std.mem.replace(mut state.snapshot, []))
-            }
-        }
-        match taken {
-            .None => board.changed.wait(LOOK_AGAIN_NS),
-            .Some(messages) => {
-                let copy = messages.clone()
-                board.state.with { mut state =>
-                    state.snapshot = messages
-                    state.snapshot_taken = false
-                }
-                board.changed.ring()
-                return copy
-            }
-        }
-    }
+    let _ = free_messages(old)
 }

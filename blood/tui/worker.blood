@@ -1,6 +1,9 @@
 /// The task that runs turns and everything else that waits: files, network and the user's answers.
 namespace gambit.tui
 
+/// How often the worker looks whether a side conversation asked for the main messages.
+const SIDE_LOOK_NS: u64 = 20_000_000
+
 /// What both threads look at while a turn runs.
 pub struct Controls {
     pub stop: std.sync.Atomic<bool>,
@@ -479,8 +482,6 @@ pub fn work(
     gambit.hooks.tidy(ready.data_dir)
     // What the hooks are told about the first prompt.
     let messages: Vec<gambit.providers.Message> = earlier.recv() ?? []
-    board.track_snapshot()
-    board.reset_snapshot(messages)
     let source = if messages.is_empty() { "startup" } else { "resume" }
     let session = first.clone()
     let root = ready.agent.workspace.root.clone()
@@ -495,10 +496,16 @@ pub fn work(
     ready.open_board(board, session)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     loop {
-        let job = requests.recv() catch {
-            std.sync.ChannelClosed { .. } => return
+        let job: Option<Job> = match requests.recv_timeout(SIDE_LOOK_NS) {
+            .Ok(found) => .Some(found.clone()),
+            .Err(.Closed) => return,
+            .Err(_) => .None,
         }
-        match job {
+        let .Some(found) = job else {
+            board.offer_snapshot(messages)
+            continue
+        }
+        match found {
             .Run(prompt) => {
                 messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_message(ready, prompt, board.tasks(session.id)), source).0
                 source = ""
@@ -589,10 +596,7 @@ pub fn work(
                 messages = run_loop(desk, board, mut ready, mut session, std.mem.take(mut messages), source)
                 source = ""
             }
-            .Compact(focus) => {
-                messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus)
-                board.reset_snapshot(messages)
-            },
+            .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),
             .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
@@ -632,7 +636,6 @@ pub fn work(
             .Rewind => match try gambit.launch.rewind(ready, board, mut session) {
                 .Ok(true) => {
                     messages = show_again(line, ready, session)
-                    board.reset_snapshot(messages)
                     ready.brief(session, current_mode(controls))
                 },
                 .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
@@ -643,7 +646,6 @@ pub fn work(
                     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Nothing to redo. /redo works right after Esc Esc, before the next message."), interrupted: false })
                 } else {
                     messages = show_again(line, ready, session)
-                    board.reset_snapshot(messages)
                     ready.brief(session, current_mode(controls))
                     tell(line, Msg.Note { text: said })
                 },
@@ -664,7 +666,6 @@ pub fn work(
                     .Ok((opened, records)) => {
                         leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
-                        board.reset_snapshot(messages)
                         tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
                         session = opened.clone()
                         source = "resume"
@@ -681,7 +682,6 @@ pub fn work(
                         leave(line, controls, ready, session, "clear")
                         tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
                         messages = []
-                        board.reset_snapshot(messages)
                         session = started.clone()
                         source = "clear"
                         ready.briefing.refresh()
@@ -696,7 +696,7 @@ pub fn work(
             .ListLanguageServers => tell(line, Msg.Note { text: board.outer.lsp.describe() }),
             .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
         }
-        board.sync_snapshot(messages)
+        board.offer_snapshot(messages)
         publish_side(desk, ready)
     }
 }
