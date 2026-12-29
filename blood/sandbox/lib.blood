@@ -4,7 +4,7 @@
 /// read-only because they lead to code that runs outside the sandbox later.
 namespace gambit.sandbox
 
-/// Linux bubblewrap, from PATH.
+/// Linux bubblewrap, looked up on PATH once.
 pub const BWRAP: str = "bwrap"
 /// macOS sandbox-exec. Only this path counts: one on PATH could be someone else's.
 pub const SEATBELT_EXEC: str = "/usr/bin/sandbox-exec"
@@ -20,6 +20,8 @@ const BPF_JMP_JGE_K: u16 = 0x35
 const BPF_RET_K: u16 = 0x06
 const SECCOMP_RET_ALLOW: u32 = 0x7fff0000
 const SECCOMP_RET_EPERM: u32 = 0x00050001
+const AF_UNIX: u32 = 1
+const AF_VSOCK: u32 = 40
 const AUDIT_ARCH_X86_64: u32 = 0xC000003E
 const AUDIT_ARCH_AARCH64: u32 = 0xC00000B7
 
@@ -49,6 +51,25 @@ pub struct Settings {
     pub extra_writable: Vec<str> = [],
 }
 
+/// The programs that Gambit itself starts, outside the sandbox. With the sandbox on they are full
+/// paths, found once: were they looked up for each call, a command could put its own `git` into a
+/// folder of the project that is on `PATH`, such as `.venv/bin`, and the next call would run it.
+@derive(std.Eq, std.Show)
+pub struct Programs {
+    pub bwrap: str = BWRAP,
+    pub bash: str = "bash",
+    pub git: str = "git",
+}
+
+/// What `detect_at` found.
+@derive(std.Eq, std.Show)
+pub struct Found {
+    pub availability: Availability,
+    pub programs: Programs = Programs {},
+    /// Whether bubblewrap can give commands a user namespace of their own.
+    pub own_users: bool = true,
+}
+
 /// The settings, what this machine can enforce for them, the temporary folders commands may write
 /// and the seccomp filter file bubblewrap needs. They are found once, where the environment is at
 /// hand.
@@ -64,6 +85,8 @@ pub struct Gate {
     pub resolv_target: str = "",
     /// Gambit's data folder, mounted read-only when commands may write above it.
     pub data_dir: str = "",
+    pub programs: Programs = Programs {},
+    pub own_users: bool = true,
 }
 
 /// Whether a bash call runs under the sandbox, for `gambit.permissions`.
@@ -95,6 +118,10 @@ pub struct Policy {
     pub resolv_file: str = "",
     pub resolv_target: str = "",
     pub network: bool,
+    /// Full path of bubblewrap.
+    pub bwrap: str = BWRAP,
+    /// Whether bubblewrap is asked for a user namespace. Without one it still drops every capability.
+    pub own_users: bool = true,
 }
 
 /// A program and its arguments, ready to spawn.
@@ -145,16 +172,48 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     is_folder
 }
 
-fn path_has(program: str, search_path: str) -> bool needs { std.sys.Fs } {
+/// Whether `folder` or one above it is among `writable`.
+fn is_within(writable: Vec<str>, path: str) -> bool { writable.any { one => gambit.paths.contains(one, path) } }
+
+/// The full path of `name` along `search_path`, or `.None`. Those that a command could replace,
+/// because they or what they link to are in a folder of `writable`, do not count; the first of them
+/// is the second part of the answer.
+fn find_outside(name: str, search_path: str, writable: Vec<str>) -> (Option<str>, str) needs { std.sys.Fs } {
+    let refused = ""
     for dir in std.path.split_paths(search_path) {
-        if dir.is_empty() {
+        if !gambit.paths.is_absolute(dir) {
             continue
         }
-        if exists(std.path.join_in(std.path.PathFlavor.Posix, dir, program)) {
-            return true
+        let named = gambit.paths.join(dir, name)
+        let real = canonical(named)
+        let is_program = if (try std.sys.Fs.stat(real)) is .Ok(stat) { stat.kind is .File && (stat.mode == 0 || stat.mode & 0o111 != 0) } else { false }
+        if !is_program {
+            continue
         }
+        let place = gambit.paths.join(canonical(dir), name)
+        if is_within(writable, named) || is_within(writable, place) || is_within(writable, real) {
+            refused = if refused.is_empty() { named } else { refused }
+            continue
+        }
+        // A link to a program of another name may ask what it was called as.
+        return (.Some(if real.ends_with("/${name}") { real } else { place }), refused)
     }
-    false
+    (.None, refused)
+}
+
+fn place_of(found: Option<str>, usual: str) -> str { if found is .Some(path) { path.clone() } else { usual.clone() } }
+
+/// The folders commands may write for these settings, also as they are after following links.
+pub fn writable_folders(settings: Settings, workspace: str, temp_dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for folder in policy_for(settings, workspace, temp_dirs).writable {
+        let real = canonical(folder)
+        if real != folder {
+            out.push(real)
+        }
+        out.push(folder.clone())
+    }
+    out
 }
 
 fn bpf(mut out: std.bytes.Bytes, code: u16, jt: u8, jf: u8, k: u32) {
@@ -164,8 +223,20 @@ fn bpf(mut out: std.bytes.Bytes, code: u16, jt: u8, jf: u8, k: u32) {
     out.push_u32_le(k)
 }
 
-/// The seccomp filter for `arch`: commands may not create Unix domain sockets or use io_uring,
-/// while socketpair stays allowed. Calls from any other architecture or from x32 are refused.
+/// The end of a filter: `socket`, which is call `nr`, fails for `AF_UNIX` and `AF_VSOCK`, and
+/// everything else is allowed.
+fn refuse_sockets(mut out: std.bytes.Bytes, nr: u32) {
+    bpf(mut out, BPF_JMP_JEQ_K, 0, 4, nr)
+    bpf(mut out, BPF_LD_W_ABS, 0, 0, 16)
+    bpf(mut out, BPF_JMP_JEQ_K, 1, 0, AF_UNIX)
+    bpf(mut out, BPF_JMP_JEQ_K, 0, 1, AF_VSOCK)
+    bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
+    bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW)
+}
+
+/// The seccomp filter for `arch`: commands may not create Unix domain sockets, nor vsock ones, which
+/// reach the host of a virtual machine and know no network namespace, nor use io_uring, while
+/// socketpair stays allowed. Calls from any other architecture or from x32 are refused.
 /// Pure, so both architectures are tested everywhere.
 pub fn seccomp_filter_for(arch: std.os.CpuArch) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
@@ -183,12 +254,7 @@ pub fn seccomp_filter_for(arch: std.os.CpuArch) -> Vec<u8> {
                 bpf(mut out, BPF_JMP_JEQ_K, 0, 1, nr)
                 bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
             }
-            bpf(mut out, BPF_JMP_JEQ_K, 0, 4, 41)
-            bpf(mut out, BPF_LD_W_ABS, 0, 0, 16)
-            bpf(mut out, BPF_JMP_JEQ_K, 1, 0, 1)
-            bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW)
-            bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
-            bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW)
+            refuse_sockets(mut out, 41)
         }
         .Aarch64 => {
             bpf(mut out, BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH_AARCH64)
@@ -198,12 +264,7 @@ pub fn seccomp_filter_for(arch: std.os.CpuArch) -> Vec<u8> {
                 bpf(mut out, BPF_JMP_JEQ_K, 0, 1, nr)
                 bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
             }
-            bpf(mut out, BPF_JMP_JEQ_K, 0, 4, 198)
-            bpf(mut out, BPF_LD_W_ABS, 0, 0, 16)
-            bpf(mut out, BPF_JMP_JEQ_K, 1, 0, 1)
-            bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW)
-            bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
-            bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW)
+            refuse_sockets(mut out, 198)
         }
     }
     std.bytes.Bytes.into_vec(move out)
@@ -249,29 +310,59 @@ pub fn stage_resolv(data_dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
     if ok { .Some((path, real)) } else { .None }
 }
 
-/// A trivial command built with the real policy generation and invocation, so a probe checks the
-/// exact profile and flags that commands will use, not a simpler stand-in.
-fn probe_command(backend: Backend, seccomp_file: str) -> std.sys.Command {
-    let policy = Policy { workspace: "/", writable: [], protected: ["/.gambit"], seccomp_file: seccomp_file.clone(), network: false }
-    let inv = invocation(backend, policy, "bash", "true", "/")
+/// Exit code of the probe when root cannot write the workspace in the sandbox.
+const FOREIGN_CODE: i32 = 7
+
+/// A trivial command built with the real policy generation and invocation and with the real folders,
+/// so a probe checks the exact profile and flags that commands will use, not a simpler stand-in. The
+/// first of `folders` is the workspace.
+fn probe_command(backend: Backend, programs: Programs, own_users: bool, seccomp_file: str, folders: Vec<str>, data_dir: str) -> std.sys.Command {
+    let place = if folders.is_empty() { "/" } else { folders[0].clone() }
+    let policy = Policy {
+        workspace: place.clone(), writable: folders.clone(), protected: ["/.gambit"], read_only: if data_dir.is_empty() { [] } else { [data_dir.clone()] },
+        seccomp_file: seccomp_file.clone(), network: false, bwrap: programs.bwrap.clone(), own_users,
+    }
+    // Without its capabilities, root has no power over the files of others.
+    let script = if folders.is_empty() { "true" } else { "test \"$$UID\" != 0 || test -w . || exit ${FOREIGN_CODE}" }
+    let inv = invocation(backend, policy, programs.bash, script, place)
     let cmd = std.sys.command(inv.program)
     for arg in inv.args {
         std.sys.arg(mut cmd, arg)
     }
+    if !folders.is_empty() {
+        std.sys.in_dir(mut cmd, place)
+    }
+    std.sys.timeout(mut cmd, PROBE_TIMEOUT_NS)
     cmd
 }
 
-/// Checks what this machine really has, given where Gambit keeps its data and the `PATH` to look
-/// along. A program that is installed but cannot start a sandboxed command does not count as a
-/// sandbox. The probe filter gets a unique name in the data folder, not a predictable one in /tmp.
-pub fn detect_at(data_dir: str, search_path: str) -> Availability needs { std.sys.Fs, std.sys.Process } {
+/// The exit code of a probe, or -1 when it did not start or end.
+fn probe(cmd: std.sys.Command) -> i32 needs { std.sys.Process } {
+    if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code(code) { code.to_i32() } else { -1 }
+}
+
+/// Checks what this machine really has, given where Gambit keeps its data, the `PATH` to look along
+/// and the folders commands may write, of which the first is the workspace. A program that is installed but cannot start a sandboxed
+/// command does not count as a sandbox. The probe filter gets a unique name in the data folder, not a
+/// predictable one in /tmp.
+pub fn detect_at(data_dir: str, search_path: str, writable: Vec<str>) -> Found needs { std.sys.Fs, std.sys.Process } {
     let target = std.os.target()
-    let found = match target {
-        .Linux => decide(.Linux, Tools { bwrap: path_has(BWRAP, search_path) }),
-        .MacOs => decide(.MacOs, Tools { sandbox_exec: exists(SEATBELT_EXEC) }),
-        other => decide(other, Tools {}),
+    if !(target is .Linux || target is .MacOs) {
+        return Found { availability: decide(target, Tools {}) }
     }
-    let .Some(backend) = found.backend else { return found }
+    let (bash, bad_bash) = find_outside("bash", search_path, writable)
+    let (git, bad_git) = find_outside("git", search_path, writable)
+    let nothing: (Option<str>, str) = (.None, "")
+    let (bwrap, bad_bwrap) = if target is .Linux { find_outside(BWRAP, search_path, writable) } else { nothing }
+    // Never a bare name again: what is not there today could be put there by a command.
+    let programs = Programs { bwrap: place_of(bwrap, "/usr/bin/bwrap"), bash: place_of(bash, "/bin/bash"), git: place_of(git, "/usr/bin/git") }
+    for (found, refused) in [(bwrap.is_some(), bad_bwrap), (bash.is_some(), bad_bash), (git.is_some(), bad_git)] {
+        if !found && !refused.is_empty() {
+            return Found { availability: Availability { backend: .None, reason: "no sandbox on this system: the only program for it on PATH is ${refused}, in a folder that commands may write, where a command could replace it" }, programs }
+        }
+    }
+    let availability = decide(target, Tools { bwrap: bwrap.is_some(), sandbox_exec: exists(SEATBELT_EXEC) })
+    let .Some(backend) = availability.backend else { return Found { availability, programs } }
     let seccomp_file = ""
     if backend is .Bwrap {
         let folder = if data_dir.is_empty() { "/tmp" } else { gambit.paths.join(data_dir, "tmp") }
@@ -284,31 +375,33 @@ pub fn detect_at(data_dir: str, search_path: str) -> Availability needs { std.sy
             std.sys.IoError { .. } => false,
         }
         if !written {
-            return Availability { backend: .None, reason: "no sandbox on this system: the seccomp filter could not be written" }
+            return Found { availability: Availability { backend: .None, reason: "no sandbox on this system: the seccomp filter could not be written" }, programs }
         }
         seccomp_file = path
     }
-    let probe = probe_command(backend, seccomp_file)
-    std.sys.timeout(mut probe, PROBE_TIMEOUT_NS)
-    let worked = try {
-        let out = std.sys.Process.run_status(probe)?
-        out.status is .Code(code) && code == 0
-    } catch {
-        std.sys.IoError { .. } => false,
+    let folders = writable.filter { one => is_dir(one) }
+    let answer = probe(probe_command(backend, programs, true, seccomp_file, folders, data_dir))
+    let own_users = answer == 0
+    // A bubblewrap that is installed setuid works where the system keeps user namespaces from people,
+    // and root in a namespace of its own cannot enter the private folders of others.
+    if !own_users && backend is .Bwrap {
+        answer = probe(probe_command(backend, programs, false, seccomp_file, folders, data_dir))
     }
     if !seccomp_file.is_empty() {
         let _ = try { std.sys.Fs.remove(seccomp_file)?; true } catch { std.sys.IoError { .. } => false }
     }
-    if worked {
-        found
+    if answer == 0 {
+        Found { availability, programs, own_users }
+    } else if answer == FOREIGN_CODE {
+        Found { availability: Availability { backend: .None, reason: "no sandbox for this folder: Gambit runs as root, ${folders[0]} belongs to another user, and in the sandbox root has no power over the files of others; run Gambit as that user, or give the folder to root" }, programs }
     } else {
-        Availability { backend: .None, reason: "no sandbox on this system: ${backend_name(backend)} is installed but could not start a sandboxed command" }
+        Found { availability: Availability { backend: .None, reason: "no sandbox on this system: ${backend_name(backend)} is installed but could not start a sandboxed command" }, programs }
     }
 }
 
-/// The same, reading `PATH` from the environment.
+/// The same with `PATH` of the environment, for a command that may write nothing.
 pub fn detect(data_dir: str) -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    detect_at(data_dir, std.sys.Env.var("PATH") ?? "")
+    detect_at(data_dir, std.sys.Env.var("PATH") ?? "", []).availability
 }
 
 /// Whether a bash call of this workspace runs under the sandbox, for `gambit.permissions`.
@@ -465,12 +558,12 @@ fn resolve_with(policy: Policy, git_is_placeholder: bool) -> Policy needs { std.
     if !git_is_placeholder && is_dir(git) {
         // An existing repository: git keeps working inside `.git`, but it cannot be renamed, and the
         // files that run code later stay read-only.
-        return Policy { workspace: root, writable, protected: inner, read_only, anchors: [git], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
+        return Policy { workspace: root, writable, protected: inner, read_only, anchors: [git], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network, bwrap: policy.bwrap.clone(), own_users: policy.own_users }
     }
     // No repository, or a worktree's `.git` file: `.git` itself stays read-only, so `git init` and
     // edits of the pointer fail.
     let protected: Vec<str> = [git, gambit.paths.join(root, ".gambit")]
-    Policy { workspace: root, writable, protected, read_only, anchors: [], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
+    Policy { workspace: root, writable, protected, read_only, anchors: [], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network, bwrap: policy.bwrap.clone(), own_users: policy.own_users }
 }
 
 fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
@@ -497,6 +590,41 @@ fn check_protected_links(policy: Policy) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+fn swapped_case(name: str) -> str { if name == std.text.upper(name) { std.text.lower(name) } else { std.text.upper(name) } }
+
+/// Why the folder `root` cannot be protected, or `.None`. On a disk that does not tell `.GIT` from
+/// `.git`, such as those of Windows under WSL, a read-only mount covers one spelling only. Only
+/// Linux mounts; macOS compares names itself.
+pub fn folder_problem(root: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) {
+        return .None
+    }
+    let names: Vec<str> = (std.sys.Fs.list(root) ?? []).map { entry => entry.name.clone() }
+    let is_blind = false
+    for name in names {
+        let other = swapped_case(name)
+        // One name that is found in both ways is enough, unless both are really there.
+        if other != name && !names.contains(other.clone()) {
+            is_blind = exists(gambit.paths.join(root, other))
+            break
+        }
+    }
+    for short in ["GIT~1", "GAMBIT~1"] {
+        is_blind = is_blind || (exists(gambit.paths.join(root, short)) && !names.contains(short.clone()))
+    }
+    if is_blind {
+        .Some("${root} is on a disk that finds .git also under other names, such as .GIT, and the sandbox can protect only one of them; move the project to a disk of Linux")
+    } else {
+        .None
+    }
+}
+
+/// Whether `folder` itself looks like a git repository without a working tree. Git takes it for one,
+/// with the settings in it, wherever there is no `.git`.
+pub fn is_bare_repository(folder: str) -> bool needs { std.sys.Fs } {
+    exists(gambit.paths.join(folder, "HEAD")) && (exists(gambit.paths.join(folder, "commondir")) || (exists(gambit.paths.join(folder, "objects")) && exists(gambit.paths.join(folder, "refs"))))
+}
+
 fn known_placeholders(workspace: str) -> Vec<str> {
     let git = gambit.paths.join(workspace, ".git")
     [git.clone(), gambit.paths.join(workspace, ".gambit"), gambit.paths.join(git, "hooks"), gambit.paths.join(git, "info"), gambit.paths.join(git, "config"), gambit.paths.join(git, "commondir"), gambit.paths.join(git, "config.worktree")]
@@ -510,9 +638,10 @@ fn is_placeholder_file(git: str, path: str) -> bool {
     path == gambit.paths.join(git, "config") || path == gambit.paths.join(git, "commondir") || path == gambit.paths.join(git, "config.worktree")
 }
 
-/// A missing commondir is written as the repository's own git folder, so git inside the sandbox works
-/// as usual while the file stays read-only. Others are empty.
-fn placeholder_text(git: str, path: str) -> str { if path == gambit.paths.join(git, "commondir") { "${git}\n" } else { "" } }
+/// A missing commondir names the repository's own git folder, so git inside the sandbox works as usual
+/// while the file stays read-only. The path is relative, because a command may copy the project, and
+/// the copy must not write into the original. Others are empty.
+fn placeholder_text(git: str, path: str) -> str { if path == gambit.paths.join(git, "commondir") { ".\n" } else { "" } }
 
 /// Where the lock, the list of placeholders and the filter of a workspace are: inside Gambit's data
 /// folder, which the sandbox mounts read-only when it lies in a writable root.
@@ -566,6 +695,10 @@ fn prepare_locked(policy: Policy, base: str) -> Policy needs { std.sys.Fs } fail
             fail SandboxError { message: "the sandbox could not make ${path} read-only" }
         }
     }
+    // Now, because an empty folder shows nothing before it has a placeholder.
+    if folder_problem(workspace) is .Some(why) {
+        fail SandboxError { message: why.clone() }
+    }
     solved
 }
 
@@ -606,7 +739,8 @@ pub fn prepare(policy: Policy) -> Prepared needs { std.sys.Fs } fails { SandboxE
     let outcome = try { prepare_locked(policy, base)? } catch {
         SandboxError { message } => {
             std.sys.Fs.Lock.release(move setup)
-            std.sys.Fs.Lock.release(move shared)
+            // It may have made some of the placeholders.
+            finish(resolved(policy), .Some(shared))
             fail SandboxError { message: message.clone() }
         },
     }
@@ -806,6 +940,11 @@ pub fn shell_quote(text: str) -> str {
 /// dropped.
 pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<str> {
     let args: Vec<str> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    // Root may write settings of the kernel there without any capability, and one of them names a
+    // program that the kernel starts outside.
+    for arg in ["--ro-bind", "/proc/sys", "/proc/sys"] {
+        args.push(arg.clone())
+    }
     args.push("--tmpfs")
     args.push("/run")
     // Name resolution when the network is on may need resolv.conf, whose link points into the
@@ -863,7 +1002,11 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
     if !policy.network {
         args.push("--unshare-net")
     }
-    for arg in ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"] {
+    if policy.own_users {
+        args.push("--unshare-user")
+    }
+    // Root would otherwise keep its capabilities, and could mount the read-only folders writable.
+    for arg in ["--cap-drop", "ALL", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"] {
         args.push(arg.clone())
     }
     for name in UNSET_ENV {
@@ -884,9 +1027,9 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
 pub fn bwrap_invocation(policy: Policy, bash: str, command: str, folder: str) -> Invocation {
     let args = bwrap_args(policy, bash, command, folder)
     if policy.seccomp_file.is_empty() {
-        return Invocation { program: BWRAP.clone(), args }
+        return Invocation { program: policy.bwrap.clone(), args }
     }
-    let script = "exec bwrap --seccomp 3"
+    let script = "exec ${shell_quote(policy.bwrap)} --seccomp 3"
     let out = "${script}"
     for arg in args {
         out = "${out} ${shell_quote(arg)}"

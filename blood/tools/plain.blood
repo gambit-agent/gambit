@@ -51,7 +51,7 @@ fn read_plain(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs }
 
 /// Runs a command for a script. One that ran is a result, whatever its exit code.
 pub fn run_bash_plain(ws: Workspace, arguments: str, stopped: || -> bool) -> PlainResult needs { std.sys.Fs, std.sys.Process } {
-    let (done, sandboxed) = try {
+    let (done, sandboxed, left) = try {
         let args = parse_args<BashArgs>(arguments)?
         if args.background ?? false {
             fail ToolError { message: "Commands of a script cannot run in the background. Start it with bash directly." }
@@ -59,20 +59,18 @@ pub fn run_bash_plain(ws: Workspace, arguments: str, stopped: || -> bool) -> Pla
         let command = command_of(ws, args)?
         let timeout_ms = command.timeout_ms ?? DEFAULT_TIMEOUT_MS
         let (made, held) = prepared_command(ws, command)?
-        let sandboxed = made.sandboxed
-        let policy = made.policy.clone()
         let printed = run_with_input(made.cmd, "", nanos(timeout_ms), stopped) catch {
             gambit.tools.ToolError { message } => {
-                gambit.sandbox.finish(policy, move held)
-                fail ToolError { message: message.clone() }
+                let left = leave_sandbox(made, move held)
+                fail ToolError { message: "${message}${left}" }
             },
         }
-        gambit.sandbox.finish(policy, move held)
-        (printed, sandboxed)
+        let left = leave_sandbox(made, move held)
+        (printed, made.sandboxed, left)
     } catch {
         ToolError { message } => return plain_failure(message)
     }
-    let note = if sandboxed && done.code != 0 && !done.timed_out { "\n\n${SANDBOX_NOTE}" } else { "" }
+    let note = if sandboxed && done.code != 0 && !done.timed_out { "\n\n${SANDBOX_NOTE}${left}" } else { left }
     let shown = "exit_code: ${done.code}\n\nstdout: ${if done.stdout.trim().is_empty() { "<empty>" } else { "\n${clip(done.stdout.trim_end(), 4_000)}" }}\n\nstderr: ${if done.stderr.trim().is_empty() { "<empty>" } else { "\n${clip(done.stderr.trim_end(), 4_000)}" }}${note}"
     // What went wrong is on the other stream, and a script has no other way to learn of it.
     let text = if done.code == 0 || done.stderr.trim().is_empty() { done.stdout.clone() } else { "${done.stdout}${done.stderr}" }

@@ -184,7 +184,12 @@ test "bubblewrap hides /run, isolates processes, starts a new terminal session a
     assert protected > bound
     assert write.contains("--ro-bind-try /work/repo/.git/config /work/repo/.git/config")
     assert args.contains("--unshare-net") && args.contains("--unshare-pid") && args.contains("--new-session")
-    assert write.contains("--die-with-parent")
+    assert write.contains("--die-with-parent") && write.contains("--proc /proc --ro-bind /proc/sys /proc/sys")
+    assert write.contains("--unshare-user --cap-drop ALL")
+    let setuid = std.text.join(bwrap_args(Policy { own_users: false, ..sample(false) }, "bash", "ls", "/work/repo"), " ")
+    assert !setuid.contains("--unshare-user") && setuid.contains("--cap-drop ALL")
+    let named = bwrap_invocation(Policy { bwrap: "/opt/it's/bwrap", seccomp_file: "/f", ..sample(false) }, "/bin/bash", "ls", "/work/repo")
+    assert named.args[1].starts_with("exec '/opt/it'\\''s/bwrap' --seccomp 3 ")
     for name in UNSET_ENV {
         assert write.contains("--unsetenv ${name}")
     }
@@ -212,7 +217,7 @@ test "the seccomp filter refuses Unix sockets on both architectures, and a wrapp
     let call = bwrap_invocation(with_seccomp, "bash", "echo 'hi'", "/work/repo")
     assert call.program == "bash" && call.args[0] == "-c"
     let script = call.args[1]
-    assert script.starts_with("exec bwrap --seccomp 3 '--ro-bind' '/' '/'")
+    assert script.starts_with("exec 'bwrap' --seccomp 3 '--ro-bind' '/' '/'")
     assert script.contains("'echo '\\''hi'\\'''")
     assert script.ends_with(" 3< '/outside/filter.bpf'")
 }
@@ -236,7 +241,7 @@ test "prepare makes placeholders, and finish leaves the workspace as it was" {
         let held = ready.lock
         let commondir = solved.protected[2].clone()
         assert (std.sys.Fs.exists(solved.protected[0]) ?? false) && (std.sys.Fs.exists(solved.protected[3]) ?? false)
-        assert (std.sys.Fs.read_text(commondir) ?? "") == "${solved.anchors[0]}\n"
+        assert (std.sys.Fs.read_text(commondir) ?? "") == ".\n"
         finish(solved, move held)
         assert !(std.sys.Fs.exists(commondir) ?? false) && (std.sys.Fs.exists(solved.anchors[0]) ?? false)
 
@@ -320,12 +325,13 @@ test "where a sandbox is installed, enforcement is real" {
                 std.test.make_dir_link(gambit.paths.join(root, "link-hooks"), ".git/hooks")?
                 std.test.make_dir_link(gambit.paths.join(root, "link-gambit"), ".gambit")?
                 let policy = if backend is .Bwrap { bwrap_policy(data_dir, root) } else { resolved(policy_for(Settings {}, root, [])) }
-                let pol = policy
+                // The temporary folder, as in real use. The data folder lies in it and stays closed.
+                let pol = Policy { writable: [root.clone(), "/tmp"], ..policy }
 
                 // Normal work: files, pipes, temp files, git add and commit.
                 assert attempt(backend, pol, root, "echo hi > inside.txt && cat inside.txt | tr a-z A-Z") == 0
                 assert (std.sys.Fs.exists(gambit.paths.join(root, "inside.txt")) ?? false)
-                assert attempt(backend, pol, root, "echo data > /tmp/gbx-tmp-file && cat /tmp/gbx-tmp-file | grep -q data") == 0
+                assert attempt(backend, pol, root, "f=$$(mktemp /tmp/gambit-test-XXXXXX) && echo data > $$f && grep -q data $$f && rm $$f") == 0
                 assert attempt(backend, pol, root, "cd sub && echo deep > d.txt") == 0
                 assert (std.sys.Fs.exists(gambit.paths.join(root, "sub/d.txt")) ?? false)
                 assert attempt(backend, pol, root, "git add a.txt && git -c user.name=a -c user.email=a@b commit -qm one && git log --oneline | grep -q one") == 0
@@ -355,7 +361,8 @@ test "where a sandbox is installed, enforcement is real" {
                 std.sys.Process.kill(pid, 9) ?? ()
                 assert attempt(backend, pol, root, "nohup sleep 47 >/dev/null 2>&1 & echo started") == 0
                 let check = std.sys.command("bash")
-                for arg in ["-c", "pgrep -f 'sleep 47' >/dev/null"] {
+                // Its own process may need a moment to go.
+                for arg in ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f '[s]leep 47' >/dev/null || exit 1; sleep 0.1; done"] {
                     std.sys.arg(mut check, arg)
                 }
                 let alive = if (try std.sys.Process.run_status(check)) is .Ok(out) { out.status is .Code(0) } else { false }
@@ -674,7 +681,8 @@ test "the seccomp filter refuses Unix sockets, io_uring and foreign architecture
     assert run_seccomp(x64, 0xC000003E, 257, 0) == allow
     assert run_seccomp(x64, 0xC000003E, 53, 1) == allow
     assert run_seccomp(x64, 0xC000003E, 41, 2) == allow
-    assert run_seccomp(x64, 0xC000003E, 41, 1) == deny
+    assert run_seccomp(x64, 0xC000003E, 41, 1) == deny && run_seccomp(x64, 0xC000003E, 41, 40) == deny
+    assert run_seccomp(x64, 0xC000003E, 41, 10) == allow && run_seccomp(x64, 0xC000003E, 41, 16) == allow
     for nr in [425u32, 426u32, 427u32] {
         assert run_seccomp(x64, 0xC000003E, nr, 0) == deny
     }
@@ -684,7 +692,7 @@ test "the seccomp filter refuses Unix sockets, io_uring and foreign architecture
     assert run_seccomp(arm, 0xC00000B7, 56, 0) == allow
     assert run_seccomp(arm, 0xC00000B7, 199, 1) == allow
     assert run_seccomp(arm, 0xC00000B7, 198, 2) == allow
-    assert run_seccomp(arm, 0xC00000B7, 198, 1) == deny
+    assert run_seccomp(arm, 0xC00000B7, 198, 1) == deny && run_seccomp(arm, 0xC00000B7, 198, 40) == deny
     for nr in [425u32, 426u32, 427u32] {
         assert run_seccomp(arm, 0xC00000B7, nr, 0) == deny
     }
@@ -808,4 +816,24 @@ test "only an attr-source failure asks for the git fallback" {
     assert !gambit.sandbox.attr_source_unusable(gambit.sandbox.GitRun { code: 128, stderr: "fatal: not a git repository" })
     assert !gambit.sandbox.attr_source_unusable(gambit.sandbox.GitRun { code: 0, stderr: "attr-source" })
     assert !gambit.sandbox.attr_source_unusable(gambit.sandbox.GitRun { code: 1, stderr: "attr-source", timed_out: true })
+}
+test "programs that a command could replace are not used" {
+    provide { std.sys.MemFs } {
+        for path in ["/w/.venv/bin/git", "/usr/bin/git", "/w/tools/bwrap", "/opt/multi", "/usr/bin/bash"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.write_text(path, "x")?
+        }
+        std.sys.Fs.make_dir_all("/safe")?
+        std.sys.Fs.symlink("/w/tools/bwrap", "/safe/bwrap")?
+        std.sys.Fs.symlink("/usr/bin/bash", "/safe/bash")?
+        std.sys.Fs.symlink("/opt/multi", "/safe/multi-git")?
+        if !(std.os.target() is .Windows) {
+            let path = "/w/.venv/bin:bin::/safe:/usr/bin"
+            assert find_outside("git", path, ["/w"]) == (.Some("/usr/bin/git"), "/w/.venv/bin/git")
+            assert find_outside("bwrap", path, ["/w"]) == (.None, "/safe/bwrap")
+            assert find_outside("bash", path, ["/w"]).0 == .Some("/usr/bin/bash")
+            assert find_outside("multi-git", path, ["/w"]).0 == .Some("/safe/multi-git")
+            assert find_outside("none", path, ["/w"]) == (.None, "")
+        }
+    }
 }

@@ -50,10 +50,16 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         }
     }
     let documents = gambit.prompt.DocLimits { max_bytes: settings.doc_bytes ?? 64_000, other_names: settings.doc_names.clone() }
-    let availability = if settings.sandbox.enabled {
-        gambit.sandbox.detect(settings.gambit_dir)
+    let limits = gambit.sandbox.Settings { network: settings.sandbox.network, extra_writable: settings.sandbox.writable.clone() }
+    let temp_dirs = if settings.sandbox.enabled { gambit.sandbox.temp_dirs() } else { [] }
+    let found = if settings.sandbox.enabled {
+        gambit.sandbox.detect_at(settings.gambit_dir, std.sys.Env.var("PATH") ?? "", gambit.sandbox.writable_folders(limits, root, temp_dirs))
     } else {
-        gambit.sandbox.Availability { backend: .None, reason: "the sandbox is off" }
+        gambit.sandbox.Found { availability: gambit.sandbox.Availability { backend: .None, reason: "the sandbox is off" } }
+    }
+    let availability = found.availability.clone()
+    if availability.backend is .Some(_) && gambit.sandbox.folder_problem(root) is .Some(why) {
+        availability = gambit.sandbox.Availability { backend: .None, reason: "no sandbox for this folder: ${why}" }
     }
     let seccomp_file = ""
     if settings.sandbox.enabled && availability.backend is .Some(.Bwrap) {
@@ -75,20 +81,22 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
     }
     let sandbox: Option<gambit.sandbox.Gate> = if settings.sandbox.enabled {
         .Some(gambit.sandbox.Gate {
-            settings: gambit.sandbox.Settings { network: settings.sandbox.network, extra_writable: settings.sandbox.writable.clone() },
+            settings: limits,
             availability: availability.clone(),
-            temp_dirs: gambit.sandbox.temp_dirs(),
+            temp_dirs,
             seccomp_file,
             resolv_file,
             resolv_target,
             data_dir: settings.gambit_dir.clone(),
+            programs: found.programs.clone(),
+            own_users: found.own_users,
         })
     } else {
         .None
     }
     let workspace = gambit.tools.Workspace {
         root: root.clone(),
-        bash: gambit.paths.bash_program(),
+        bash: if found.programs.bash == "bash" { gambit.paths.bash_program() } else { found.programs.bash.clone() },
         readable,
         memory: .Some(memory.clone()),
         shelves,
@@ -133,7 +141,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
 pub fn describe_sandbox(ready: Ready) -> str needs { std.sys.Fs, std.sys.Process } {
     let availability = match ready.agent.workspace.sandbox {
         .Some(gate) => gate.availability.clone(),
-        .None => gambit.sandbox.detect_at(ready.data_dir, ready.sandbox_path),
+        .None => gambit.sandbox.detect_at(ready.data_dir, ready.sandbox_path, [ready.agent.workspace.root.clone()]).availability,
     }
     let temps = match ready.agent.workspace.sandbox {
         .Some(gate) => gate.temp_dirs.clone(),

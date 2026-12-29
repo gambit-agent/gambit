@@ -20,6 +20,10 @@ const TIMEOUT_CODE: i64 = 124
 /// Told to the model when a sandboxed command fails, so it knows how to ask to run it outside.
 priv const SANDBOX_NOTE: str = "This command ran in the OS sandbox. If the sandbox blocked it, call bash again with unsandboxed: true and a reason; that asks the user to run it outside."
 
+/// Told when a sandboxed command made the workspace look like a git repository. Gambit's own git calls
+/// do not take it for one, but the user's git does.
+priv const BARE_NOTE: str = "Warning: this command left a bare git repository in the workspace folder itself (HEAD, objects, refs or commondir). A git command somebody runs there follows its config file, which can start any program outside the sandbox. Nothing was deleted. Tell the user, and remove these files unless the user wants them."
+
 /// Most that one argument of a sandboxed command may hold, under the 128 KiB system limit.
 priv const MAX_SANDBOX_ARG: u64 = 120_000
 
@@ -163,6 +167,8 @@ struct Prepared {
     sandboxed: bool,
     /// What `gambit.sandbox.finish` needs when the command has ended.
     policy: gambit.sandbox.Policy = gambit.sandbox.Policy { workspace: "", writable: [], protected: [], network: false },
+    /// The workspace looked like a bare repository before the command ran.
+    was_bare: bool = false,
 }
 
 fn plain_command(ws: Workspace, command: Command) -> std.sys.Command {
@@ -198,7 +204,7 @@ fn prepared_command(ws: Workspace, command: Command) -> (Prepared, Option<std.sy
             read_only.push(gate.resolv_file.clone())
         }
     }
-    let base = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), resolv_file: gate.resolv_file.clone(), resolv_target: gate.resolv_target.clone(), read_only, ..base }
+    let base = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), resolv_file: gate.resolv_file.clone(), resolv_target: gate.resolv_target.clone(), read_only, bwrap: gate.programs.bwrap.clone(), own_users: gate.own_users, ..base }
     let ready = gambit.sandbox.prepare(base) catch {
         gambit.sandbox.SandboxError { message } => fail ToolError { message: "The command sandbox cannot start: ${message}." },
     }
@@ -220,7 +226,14 @@ fn prepared_command(ws: Workspace, command: Command) -> (Prepared, Option<std.sy
         std.sys.arg(mut cmd, arg)
     }
     std.sys.in_dir(mut cmd, command.folder)
-    (Prepared { cmd, program: call.program, sandboxed: true, policy }, held)
+    (Prepared { cmd, program: call.program, sandboxed: true, was_bare: gambit.sandbox.is_bare_repository(policy.workspace), policy }, held)
+}
+
+/// Ends the sandbox of a command. Answers what the model and the user have to know about what it
+/// left behind, or nothing.
+fn leave_sandbox(made: Prepared, move held: Option<std.sys.Fs.Lock>) -> str needs { std.sys.Fs } {
+    gambit.sandbox.finish(made.policy, move held)
+    if made.sandboxed && !made.was_bare && gambit.sandbox.is_bare_repository(made.policy.workspace) { "\n\n${BARE_NOTE}" } else { "" }
 }
 
 /// Runs a command to its end. The answer is what the model reads, and the exit code: a command
@@ -232,24 +245,21 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
     let timeout_ms = command.timeout_ms
     let limit: Option<u64> = if timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     let (prepared, held) = prepared_command(ws, command)?
-    let program = prepared.program.clone()
-    let sandboxed = prepared.sandboxed
-    let policy = prepared.policy.clone()
     let out = run_watched(prepared.cmd, "", limit, stopped, heard) catch {
         std.sys.IoError { kind, .. } => {
-            gambit.sandbox.finish(policy, move held)
-            fail ToolError { message: "Cannot start ${program}: ${std.text.show(kind)}" }
+            let _ = leave_sandbox(prepared, move held)
+            fail ToolError { message: "Cannot start ${prepared.program}: ${std.text.show(kind)}" }
         },
         gambit.tools.ToolError { message } => {
-            gambit.sandbox.finish(policy, move held)
-            fail ToolError { message: message.clone() }
+            let left = leave_sandbox(prepared, move held)
+            fail ToolError { message: "${message}${left}" }
         },
     }
-    gambit.sandbox.finish(policy, move held)
+    let left = leave_sandbox(prepared, move held)
     if out.timed_out {
         out.stdout.push_str("\n(command timed out after ${timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
     }
-    let note = if sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}" } else { "" }
+    let note = if prepared.sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}${left}" } else { left }
     ("exit_code: ${out.code}\n\n${section("stdout", out.stdout)}\n\n${section("stderr", out.stderr)}${note}", out.code)
 }
 
@@ -278,20 +288,15 @@ pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: 
 /// Runs a command in the workspace and keeps apart what it printed where.
 pub fn run_quietly(ws: Workspace, command: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
     let (prepared, held) = prepared_command(ws, Command { text: command.clone(), folder: ws.root.clone(), timeout_ms: .None })?
-    let sandboxed = prepared.sandboxed
-    let policy = prepared.policy.clone()
     let printed = run_with_input(prepared.cmd, "", limit_ns, stopped) catch {
         gambit.tools.ToolError { message } => {
-            gambit.sandbox.finish(policy, move held)
-            fail ToolError { message: message.clone() }
+            let left = leave_sandbox(prepared, move held)
+            fail ToolError { message: "${message}${left}" }
         },
     }
-    gambit.sandbox.finish(policy, move held)
-    if sandboxed && printed.code != 0 && !printed.timed_out {
-        Printed { stderr: "${printed.stderr}\n\n${SANDBOX_NOTE}", ..printed }
-    } else {
-        printed
-    }
+    let left = leave_sandbox(prepared, move held)
+    let note = if prepared.sandboxed && printed.code != 0 && !printed.timed_out { "\n\n${SANDBOX_NOTE}${left}" } else { left }
+    if note.is_empty() { printed } else { Printed { stderr: "${printed.stderr}${note}", ..printed } }
 }
 
 /// Starts a program and does not wait for it.
