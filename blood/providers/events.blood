@@ -115,48 +115,53 @@ fn parse_headers(bytes: Vec<u8>, start: u64, end: u64) -> Vec<(str, str)> fails 
 /// Bytes of a stream that have arrived but not been read yet.
 pub struct EventStream {
     pending: Vec<u8> = [],
+    /// How much of it has been read. It goes when more arrives, once for all frames before it.
+    at: u64 = 0,
 }
 
 pub fn EventStream.new() -> EventStream { EventStream {} }
 
 fn EventStream.push_bytes(mut stream: EventStream, data: [u8]) {
-    for i in 0..data.len() {
-        stream.pending.push(data[i])
+    if stream.at > 0 {
+        stream.pending = stream.pending.slice(stream.at, stream.pending.len())
+        stream.at = 0
+    }
+    for b in data {
+        stream.pending.push(b)
     }
 }
 
-fn EventStream.is_empty(stream: EventStream) -> bool { stream.pending.is_empty() }
+fn EventStream.is_empty(stream: EventStream) -> bool { stream.at == stream.pending.len() }
 
 /// The next whole frame, or `.None` when more bytes are needed. Fails on a bad length or checksum.
 fn EventStream.next(mut stream: EventStream) -> Option<EventFrame> fails { EventStreamError } {
-    if stream.pending.len() < 12 {
+    let start = stream.at
+    let there = stream.pending.len() - start
+    if there < 12 {
         return .None
     }
-    let total = u32_at(stream.pending, 0)
-    let headers_len = u32_at(stream.pending, 4)
-    let prelude_crc = u32_at(stream.pending, 8)
+    let total = u32_at(stream.pending, start)
+    let headers_len = u32_at(stream.pending, start + 4)
     if total < 16 || total > MAX_FRAME {
         fail EventStreamError { detail: "a frame has an impossible length" }
     }
     if headers_len > total - 16 {
         fail EventStreamError { detail: "a frame's headers do not fit in it" }
     }
-    if std.hash.crc32(stream.pending.slice(0, 8)) != prelude_crc {
+    if std.hash.crc32(stream.pending.view_of()[start..start + 8]) != u32_at(stream.pending, start + 8) {
         fail EventStreamError { detail: "a frame's prelude checksum is wrong" }
     }
-    if stream.pending.len() < total.to_u64() {
+    if there < total.to_u64() {
         return .None
     }
-    let whole = stream.pending.slice(0, total.to_u64())
-    let body_end = total.to_u64() - 4
-    if std.hash.crc32(whole.slice(0, body_end)) != u32_at(whole, body_end) {
+    let end = start + total.to_u64()
+    if std.hash.crc32(stream.pending.view_of()[start..end - 4]) != u32_at(stream.pending, end - 4) {
         fail EventStreamError { detail: "a frame's message checksum is wrong" }
     }
-    let header_start: u64 = 12
-    let header_end = header_start + headers_len.to_u64()
-    let headers = parse_headers(whole, header_start, header_end)?
-    let payload = whole.slice(header_end, body_end)
-    stream.pending = stream.pending.slice(total.to_u64(), stream.pending.len())
+    let payload_start = start + 12 + headers_len.to_u64()
+    let headers = parse_headers(stream.pending, start + 12, payload_start)?
+    let payload = stream.pending.slice(payload_start, end - 4)
+    stream.at = end
     .Some(EventFrame { headers, payload })
 }
 

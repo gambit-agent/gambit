@@ -75,6 +75,23 @@ test "both checksums are checked, and a bad frame says which" {
     assert EventFrame.header(frame, ":message-type") == .Some("exception") && EventFrame.header(frame, ":exception-type") == .Some("throttlingException")
 }
 
+test "many frames in one read are not copied again for each of them" {
+    let one = event_frame([(":event-type", "contentBlockDelta")], std.bytes.of_str("{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Hi\"}}"))
+    let all: Vec<u8> = []
+    for _ in 0..1_000u64 {
+        all.append_copy(one)
+    }
+    let stream = EventStream.new()
+    stream.push_bytes(all)
+    let count: u64 = 0
+    let before = std.perf.heap_bytes()
+    while stream.next()? is .Some(frame) {
+        count += if frame.header(":event-type") == .Some("contentBlockDelta") { 1 } else { 0 }
+    }
+    let used = std.perf.heap_bytes() - before
+    assert count == 1_000 && stream.is_empty() && used < 10 * all.len()
+}
+
 test "an event without a payload is one without fields" {
     assert event_json("contentBlockStop", "") == "{\"contentBlockStop\":{}}" && event_json("messageStop", "{\"stopReason\":\"end_turn\"}") == "{\"messageStop\":{\"stopReason\":\"end_turn\"}}"
     let reader = Reader { form: .Bedrock }
