@@ -104,9 +104,9 @@ fn cache_points(messages: Vec<Message>) -> Vec<u64> {
 
 fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> str {
     let content = match message.content {
-        .Some(text) => if is_cache_point || !message.pictures.is_empty() {
+        .Some(text) => if is_cache_point || (!message.pictures.is_empty() && message.role != "tool") {
             let mark: Option<Switch> = if is_cache_point { .Some(Switch { type: "ephemeral" }) } else { .None }
-            let parts: Vec<str> = message.pictures.map { picture => std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }) }
+            let parts: Vec<str> = if message.role == "tool" { [] } else { message.pictures.map { picture => std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }) } }
             parts.push(std.json.encode(TextPart { text: text.clone(), cache_control: mark }))
             json_list(parts)
         } else {
@@ -125,19 +125,76 @@ fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> str
     std.json.encode(out)
 }
 
+/// A line that says which tool call the pictures after it belong to.
+fn pictures_line(messages: Vec<Message>, message: Message) -> str {
+    let id = (message.tool_call_id ?? "").clone()
+    let name = ""
+    for seen in messages {
+        for call in seen.tool_calls {
+            if call.id == id {
+                name = call.function.name.clone()
+            }
+        }
+    }
+    if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
+}
+
+/// The user message that carries the pictures of a step's tool results, after all of them.
+fn picture_message(messages: Vec<Message>, calls: Vec<Message>) -> str {
+    let parts: Vec<str> = []
+    for message in calls {
+        if message.pictures.is_empty() {
+            continue
+        }
+        parts.push(std.json.encode(TextPart { text: pictures_line(messages, message) }))
+        for picture in message.pictures {
+            parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }))
+        }
+    }
+    std.json.encode(ChatMessage { role: "user", content: json_list(parts) })
+}
+
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude has to be told what to keep.
     let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
     let points: Vec<u64> = if is_claude { cache_points(request.messages) } else { [] }
     let messages = "["
+    let count: u64 = 0
     if !request.system.is_empty() {
         messages.push(chat_message(system_message(request.system.clone()), model, is_claude))
+        count += 1
     }
-    for i in 0..request.messages.len() {
-        if messages.len() > 1 {
+    let i: u64 = 0
+    while i < request.messages.len() {
+        let message = request.messages[i]
+        if message.role == "tool" {
+            let calls: Vec<Message> = []
+            while i < request.messages.len() && request.messages[i].role == "tool" {
+                let one = request.messages[i]
+                if count > 0 {
+                    messages.push(",")
+                }
+                messages.push(chat_message(one, model, points.contains(i)))
+                count += 1
+                calls.push(one.clone())
+                i += 1
+            }
+            // Chat completions allows only text in a tool message, so pictures follow all results.
+            if calls.any({ one => !one.pictures.is_empty() }) {
+                if count > 0 {
+                    messages.push(",")
+                }
+                messages.push(picture_message(request.messages, calls))
+                count += 1
+            }
+            continue
+        }
+        if count > 0 {
             messages.push(",")
         }
-        messages.push(chat_message(request.messages[i], model, is_claude && request.messages[i].role == "system" || points.contains(i)))
+        messages.push(chat_message(message, model, is_claude && message.role == "system" || points.contains(i)))
+        count += 1
+        i += 1
     }
     messages.push("]")
     let body = ChatBody { model: model.name.clone(), messages, tools: request.tools.clone(), max_tokens: request.max_tokens }

@@ -72,9 +72,25 @@ struct ToolUse {
 struct ToolResultPart {
     type: str = "tool_result",
     tool_use_id: str,
+    @std.Json(raw: true)
     content: str,
     @std.Json(omit_empty)
     cache_control: Option<Switch> = .None,
+}
+
+/// A tool result as text, or as text and image blocks.
+fn tool_result_content(text: str, pictures: Vec<Picture>) -> str {
+    if pictures.is_empty() {
+        return std.json.encode(text)
+    }
+    let blocks: Vec<str> = []
+    if !text.is_empty() {
+        blocks.push(std.json.encode(TextPart { text: text.clone() }))
+    }
+    for picture in pictures {
+        blocks.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: picture.data.clone() } }))
+    }
+    if blocks.is_empty() { std.json.encode(text) } else { json_list(blocks) }
 }
 
 /// Most tokens a model may answer with, its thinking included.
@@ -134,7 +150,11 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
             continue
         }
         let part = if message.role == "tool" {
-            std.json.encode(ToolResultPart { tool_use_id: (message.tool_call_id ?? "").clone(), content: text.clone(), cache_control: mark })
+            std.json.encode(ToolResultPart {
+                tool_use_id: (message.tool_call_id ?? "").clone(),
+                content: tool_result_content(text, message.pictures),
+                cache_control: mark,
+            })
         } else if text.trim().is_empty() && message.pictures.is_empty() {
             continue
         } else {
@@ -143,8 +163,10 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
         if out.is_empty() || out[out.len() - 1].role != "user" {
             out.push(Exchange { role: "user", content: [] })
         }
-        for picture in message.pictures {
-            out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: picture.data.clone() } }))
+        if message.role != "tool" {
+            for picture in message.pictures {
+                out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: picture.data.clone() } }))
+            }
         }
         out[out.len() - 1].content.push(part)
     }

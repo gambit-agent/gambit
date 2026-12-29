@@ -184,6 +184,42 @@ test "every provider gets images in its own form" {
     assert claude.contains("\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUFB\"}},{\"type\":\"text\",\"text\":\"look\"")
 }
 
+test "catalogues say whether a model takes images" {
+    let routed = parse_models(.OpenRouter, "{\"data\":[{\"id\":\"a/eye\",\"architecture\":{\"input_modalities\":[\"text\",\"image\"]}},{\"id\":\"a/old\",\"architecture\":{\"modality\":\"text+image->text\"}},{\"id\":\"a/plain\",\"architecture\":{\"modality\":\"text->text\"}},{\"id\":\"a/text\",\"architecture\":{\"input_modalities\":[\"text\"]}},{\"id\":\"a/unknown\"}]}")
+    assert routed.map({ model => model.images }) == [.Some(true), .Some(true), .Some(false), .Some(false), .None]
+    let claude = parse_models(.Anthropic, "{\"data\":[{\"id\":\"claude-eye\",\"capabilities\":{\"image_input\":{\"supported\":true}}},{\"id\":\"claude-old\",\"capabilities\":{}},{\"id\":\"claude-plain\",\"capabilities\":{\"image_input\":{\"supported\":false}}}]}")
+    assert claude.map({ model => model.images }) == [.Some(true), .None, .Some(false)]
+}
+
+test "pictures of tool results go in the tool result of each provider" {
+    let picture = Picture { name: "a.png", mime: "image/png", data: "QUFB" }
+    let first = ToolCall { id: "c1", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let second = ToolCall { id: "c2", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }
+    let third = ToolCall { id: "c3", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let messages: Vec<Message> = [
+        user_message("look"),
+        assistant_message(.Some("looking"), [first, second, third]),
+        Message { pictures: [picture.clone()], ..tool_message("c1", "Viewed a") },
+        tool_message("c2", "text"),
+        Message { pictures: [picture.clone()], ..tool_message("c3", "Viewed c") },
+    ]
+    // Chat completions: tool results stay text, then one user message after all of them.
+    let chat = body_of(ChatRequest { model: "m", messages: messages.clone() })
+    assert at(chat, "messages.2.role") == "\"tool\"" && at(chat, "messages.3.role") == "\"tool\"" && at(chat, "messages.4.role") == "\"tool\"" && at(chat, "messages.5.role") == "\"user\""
+    assert at(chat, "messages.2.content") == "\"Viewed a\"" && !at(chat, "messages.2").contains("image_url")
+    assert at(chat, "messages.5.content.0") == "{\"type\":\"text\",\"text\":\"Images from tool call viewImage (c1):\"}"
+    assert at(chat, "messages.5.content.1.type") == "\"image_url\"" && at(chat, "messages.5.content.2.text") == "\"Images from tool call viewImage (c3):\"" && at(chat, "messages.5.content.3.type") == "\"image_url\""
+    // Responses: a function output holds text and image parts.
+    let responses = body_of(ChatRequest { model: "openai:m", messages: messages.clone() })
+    assert at(responses, "input.5.type") == "\"function_call_output\"" && at(responses, "input.5.output.0.type") == "\"input_text\"" && at(responses, "input.5.output.1.type") == "\"input_image\""
+    assert at(responses, "input.5.output.1.image_url") == "\"data:image/png;base64,QUFB\"" && at(responses, "input.6.output") == "\"text\"" && at(responses, "input.7.output.1.type") == "\"input_image\""
+    // Anthropic: image blocks sit inside the tool_result.
+    let claude = body_of(ChatRequest { model: "anthropic:claude-opus-5-6", messages })
+    assert at(claude, "messages.2.content.0.type") == "\"tool_result\"" && at(claude, "messages.2.content.1.tool_use_id") == "\"c2\"" && at(claude, "messages.2.content.2.tool_use_id") == "\"c3\""
+    assert at(claude, "messages.2.content.0.content.0.type") == "\"text\"" && at(claude, "messages.2.content.0.content.1.type") == "\"image\"" && at(claude, "messages.2.content.0.content.1.source.data") == "\"QUFB\""
+    assert at(claude, "messages.2.content.1.content") == "\"text\"" && at(claude, "messages.2.content.2.content.1.source.data") == "\"QUFB\""
+}
+
 test "a server cannot ask for a wait without end" {
     assert wait_wish(.None, .Some("7")) == .Some(7_000) && wait_wish(.Some("250"), .None) == .Some(250)
     let longest = "18446744073709551615"
