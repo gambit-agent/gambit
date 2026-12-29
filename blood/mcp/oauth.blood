@@ -1068,39 +1068,13 @@ fn redirect_port_of(uri: str) -> u16 {
     std.num.parse_u16(rest[0..slash].clone()) ?? 0
 }
 
-/// Escapes text for the small pages the browser shows.
-fn html_escape(text: str) -> str {
-    let out = ""
-    for c in text.chars() {
-        match c {
-            '&' => out.push("&amp;"),
-            '<' => out.push("&lt;"),
-            '>' => out.push("&gt;"),
-            '"' => out.push("&quot;"),
-            _ => std.text.push_char(mut out, c),
-        }
-    }
-    out.clone()
-}
-
-fn page_reason(status: u16) -> str {
-    match status {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        _ => "OK",
-    }
-}
-
 /// Answers the browser's request and closes its connection.
-fn answer_page(move client: std.os.Fd, status: u16, message: str) needs { std.sys.Net } {
+fn answer_page(move client: std.os.Fd, page: BrowserPage) needs { std.sys.Net } {
     match try std.sys.Net.set_nonblocking(client, false) {
         .Ok(_) => (),
         .Err(_) => (),
     }
-    let page = "<!doctype html><meta charset=\"utf-8\"><title>Gambit</title><p>${html_escape(message)}</p>"
-    let response = "HTTP/1.1 ${status} ${page_reason(status)}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n${page}"
-    let _ = std.sys.Net.send(client, std.bytes.of_str(response)) ?? ()
+    let _ = std.sys.Net.send(client, std.bytes.of_str(page.response())) ?? ()
     std.sys.Net.close_quiet(move client)
 }
 
@@ -1178,22 +1152,22 @@ pub fn Login.poll(login: Login, dir: str) -> LoginPoll needs {
     let q = target.find("?") ?? target.len()
     let path = target[0..q].clone()
     if path != "/callback" {
-        answer_page(move client, 404, "Not found. Sign in with Gambit and wait for the redirect.")
+        answer_page(move client, .NotHere)
         return .Waiting
     }
     let params = query_params(target)
     let state = param_of(params, "state") ?? ""
     if state != login.pending.state {
-        answer_page(move client, 400, "Sign-in failed: this response does not match the request (wrong state).")
+        answer_page(move client, .Mistaken)
         return .Waiting
     }
     match complete_from(dir, login.resource, login.pending, target) {
         .Ok(text) => {
-            answer_page(move client, 200, "${text} You can close this window.")
+            answer_page(move client, .SignedIn { server: login.name.clone() })
             .SignedIn { text }
         }
         .Err(McpError { message }) => {
-            answer_page(move client, 400, "Sign-in failed: ${message}")
+            answer_page(move client, .Refused { server: login.name.clone(), reason: message.clone() })
             .Failed { message }
         }
     }

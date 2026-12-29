@@ -54,7 +54,9 @@ Fields that Gambit does not know stay in the file. Servers run with your account
 Many servers on the network want you to sign in, in the browser. `/mcp` shows them as **needs sign-in**.
 
 1. Type `/mcp login tracker`. Gambit opens the page in your browser and shows its address, in case it does not open.
-2. Sign in there and agree. The page then says that it worked, and Gambit connects.
+2. Sign in there and agree. A page of Gambit then says that it worked, and Gambit connects.
+
+   ![The page in the browser after signing in to a server](images/mcp-login.png)
 
 You have three minutes, and can go on working meanwhile. `/mcp logout tracker` forgets the login, or stops the wait.
 
