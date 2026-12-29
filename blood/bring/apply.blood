@@ -481,8 +481,9 @@ priv fn apply_memories(root: str, data_dir: str, memories: Vec<MemoryAdd>, mut a
     }
 }
 
-priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: Applied) needs { std.sys.Fs } {
+priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: Applied) needs { std.sys.Fs, std.sys.Random } {
     let conversations = gambit.paths.join(data_dir, "conversations")
+    let staging_root = gambit.paths.join(data_dir, "tmp")
     for add in chats {
         if uuid_id(add.id) is .None {
             applied.failed.push("${add.label}: it has no valid conversation id")
@@ -493,13 +494,25 @@ priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: 
             applied.failed.push("${add.label}: a link leads out of its folder")
             continue
         }
-        if stat_of(folder) is .Some(_) {
+        if exists_follow(folder) {
             applied.already.push(add.label.clone())
             continue
         }
-        match try std.sys.Fs.make_dir_all(folder) {
+        let nonce = match try std.Uuid.v4() {
+            .Ok(uuid) => uuid.text(),
+            .Err(_) => {
+                applied.failed.push("${add.label}: could not name a staging folder")
+                continue
+            }
+        }
+        let staging = gambit.paths.join(staging_root, "import-${nonce}")
+        if !stays_in_when_written(data_dir, staging) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
+        match try std.sys.Fs.make_dir_all(staging) {
             .Err(error) => {
-                applied.failed.push("${add.label}: could not make ${folder}: ${std.text.show(error.kind)}")
+                applied.failed.push("${add.label}: could not make ${staging}: ${std.text.show(error.kind)}")
                 continue
             }
             .Ok(_) => (),
@@ -509,11 +522,10 @@ priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: 
             body.push(std.json.encode(add.records[i].clone()))
             body.push("\n")
         }
-        let transcript = gambit.paths.join(folder, "transcript.jsonl")
         let problem = ""
-        match write_new_bytes(transcript, std.bytes.of_str(body)) {
+        match write_new_bytes(gambit.paths.join(staging, "transcript.jsonl"), std.bytes.of_str(body)) {
             .Ok(true) => (),
-            .Ok(false) => problem = "transcript.jsonl appeared meanwhile",
+            .Ok(false) => problem = "the staging transcript appeared meanwhile".clone(),
             .Err(why) => problem = why.clone(),
         }
         if problem.is_empty() {
@@ -523,25 +535,74 @@ priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: 
             meta.push("title", text_value(add.title))
             meta.push("importedFrom", text_value("claude-code"))
             meta.push("claudeSession", text_value(add.source_id))
-            match save_json(gambit.paths.join(folder, "meta.json"), meta.finish()) {
+            match save_json(gambit.paths.join(staging, "meta.json"), meta.finish()) {
                 .Ok(_) => (),
                 .Err(why) => problem = why.clone(),
             }
         }
+        if !problem.is_empty() {
+            match try std.sys.Fs.remove_tree(staging) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            applied.failed.push("${add.label}: ${problem}")
+            continue
+        }
+        match try std.sys.Fs.make_dir_all(conversations) {
+            .Err(error) => {
+                match try std.sys.Fs.remove_tree(staging) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                applied.failed.push("${add.label}: could not make ${conversations}: ${std.text.show(error.kind)}")
+                continue
+            }
+            .Ok(_) => (),
+        }
+        match try std.sys.Fs.create_dir(folder) {
+            .Err(error) => {
+                match try std.sys.Fs.remove_tree(staging) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                if error.kind is .Exists || exists_follow(folder) {
+                    applied.already.push(add.label.clone())
+                } else {
+                    applied.failed.push("${add.label}: could not put the conversation in place: ${std.text.show(error.kind)}")
+                }
+                continue
+            }
+            .Ok(_) => (),
+        }
+        match try std.sys.Fs.rename(gambit.paths.join(staging, "transcript.jsonl"), gambit.paths.join(folder, "transcript.jsonl")) {
+            .Ok(_) => (),
+            .Err(error) => problem = "could not put the transcript in place: ${std.text.show(error.kind)}".clone(),
+        }
+        if problem.is_empty() {
+            match try std.sys.Fs.rename(gambit.paths.join(staging, "meta.json"), gambit.paths.join(folder, "meta.json")) {
+                .Ok(_) => (),
+                .Err(error) => problem = "could not put the conversation in place: ${std.text.show(error.kind)}".clone(),
+            }
+        }
+        match try std.sys.Fs.remove_tree(staging) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
         if problem.is_empty() {
             applied.taken.push(add.label.clone())
         } else {
-            applied.failed.push("${add.label}: ${problem}")
+            // Only the folder this call claimed is removed, never one that was already there.
             match try std.sys.Fs.remove_tree(folder) {
                 .Ok(_) => (),
                 .Err(_) => (),
             }
+            applied.failed.push("${add.label}: ${problem}")
         }
     }
 }
 
 /// Writes what a confirmed plan takes. `allow_rules` is the separate yes for allow rules.
-pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, std.sys.Clock } {
+pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let applied = Applied { taken: [], already: [], skipped: [], failed: [] }
     for entry in plan.entries.clone() {
         if entry.status is .AlreadyThere {
