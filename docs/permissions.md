@@ -40,7 +40,7 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 | Rule | Covers |
 |---|---|
 | `Bash(git push:*)` | The command with any arguments. `Bash(npm test)` allows exactly that. |
-| `WriteStdin(rm:*)` | Text sent to a running terminal command with `writeStdin`. `Bash(...)` rules also apply to that text, so `deny Bash(rm:*)` stops `rm` typed into an open shell. |
+| `WriteStdin(rm:*)` | Text sent to a running terminal command with `writeStdin`. `Bash(...)` rules also apply to that text, so `deny Bash(rm:*)` stops `rm` typed into an open shell, also when it is typed in pieces before Enter. |
 | `Edit(src/**)` | Every way to change files there, also `write` and `patchFile` |
 | `Read(.env)` | Reading, and results of `grep`, `glob` and `lsp`. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
@@ -52,7 +52,7 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, or use a separate account.
-- **Text written to a shell is checked as far as it can be.** `writeStdin` is treated like `bash` by the modes, and `Bash(...)` rules are checked against the text sent to a running terminal command. A program can still read its input in its own way, build a command from pieces, or receive a command split across several calls, so this is not a guarantee.
+- **Text written to a shell is checked as far as it can be.** `writeStdin` is treated like `bash` by the modes. `Bash(...)` rules and `WriteStdin(...)` rules are checked against the text that will be on the shell's current line, joining pieces sent before the last line end or Ctrl+C. A program can still read its input in its own way, edit the line with keys that are not modeled, or run a command from a script, so this is not a guarantee.
 - Allow rules do not apply in Plan mode where it forbids something.
 
 Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file, or the project's hooks and plugins, always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
