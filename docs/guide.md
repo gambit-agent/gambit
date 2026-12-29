@@ -88,7 +88,7 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
   ![The view of all changes, with one file open](images/changes.png)
 
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
-- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured blocks; `Ctrl+Y` enlarges them.
+- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn sharply where the terminal says it can do it: Kitty placeholders in Kitty and Ghostty, Kitty placements in other Kitty graphics terminals such as WezTerm, and Sixel in Windows Terminal 1.22 and later, foot and others. Everywhere else, inside tmux, screen and Zellij, and while support has not been answered, they are drawn in coloured half blocks as before. `Ctrl+Y` enlarges them; `imageProtocol` in `config.json` or `GAMBIT_IMAGE_PROTOCOL` forces `auto`, `kitty`, `sixel` or `blocks`. AVIF cannot be read yet: convert it to PNG, JPEG, WebP or GIF.
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
 - **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
 
