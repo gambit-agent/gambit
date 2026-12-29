@@ -62,7 +62,7 @@ fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, mov
 fn Desk.judge(
     desk: Desk,
     ready: gambit.launch.Ready,
-    who: str,
+    caller: gambit.guardian.Caller,
     call: gambit.providers.ToolCall,
     limits: Vec<Vec<gambit.tools.Active>>,
     advice: gambit.permissions.Advice,
@@ -83,23 +83,26 @@ fn Desk.judge(
     let model = if board_model.is_empty() { ready.agent.model.clone() } else { board_model }
     let model_host = if board_model.is_empty() { ready.agent.model_host.clone() } else { board_host }
     let context = gambit.guardian.Context {
-        root: ready.agent.workspace.root.clone(),
+        root: caller.root.clone(),
         data_dir: ready.data_dir.clone(),
-        session: desk.board.session(),
+        session: caller.session.clone(),
         model,
         model_host,
     }
     let seen_call = call.clone()
     let seen_advice = advice.clone()
+    let seen_root = caller.root.clone()
+    let seen_session = caller.session.clone()
+    let seen_agent = caller.agent.clone()
     let gambit.guardian.Judged { outcome, note, usage, warning } = gambit.guardian.decide(call, facts, context, desk.review, stopped, { =>
         let now_facts = gambit.tools.call_facts(seen_call.function.name, seen_call.function.arguments)
         now_facts.plan_only = gambit.tools.changes_plan(ready.agent.workspace, now_facts)
         gambit.guardian.Live {
             mode: current_mode(desk.controls),
             ruling: gambit.permissions.heed(ready.judge.ruling(now_facts), seen_advice.clone()),
-            session: desk.board.session(),
-            root: ready.agent.workspace.root.clone(),
-            agent: "",
+            session: if desk.board.session().is_empty() { seen_session.clone() } else { desk.board.session() },
+            root: seen_root.clone(),
+            agent: seen_agent.clone(),
         }
     })
     if !warning.is_empty() {
@@ -109,7 +112,7 @@ fn Desk.judge(
         tell(desk.line, Msg.Spent { usage: spent, context: 0 })
     }
     if !note.is_empty() {
-        let text = if who.is_empty() { note.clone() } else { "${note} (${who})" }
+        let text = if caller.who.is_empty() { note.clone() } else { "${note} (${caller.who})" }
         tell(desk.line, Msg.Note { text })
     }
     match outcome {
@@ -118,7 +121,7 @@ fn Desk.judge(
         .Ask { always, because } => {
             let subject = question_for(Call { name: call.function.name.clone(), arguments: call.function.arguments.clone() })
             let reply = desk.ask(ready, "permission_prompt", "Gambit needs your permission: ${subject}", Msg.Ask { question: Question {
-                who: who.clone(),
+                who: caller.who.clone(),
                 subject,
                 always: always.clone(),
                 because: because.clone(),

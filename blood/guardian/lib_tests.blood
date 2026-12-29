@@ -420,6 +420,48 @@ test "a denial tells the model why and not to go around it, and /approve allows 
     }
 }
 
+
+test "an approval belongs to its folder, agent and conversation, and the reviewer sees the agent's folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test")
+        let facts = facts_of(run)
+        let ctx_a = Context { root: "/tree-a", data_dir: "", session: "s", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let ctx_b = Context { root: "/tree-b", data_dir: "", session: "s", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let ctx_other = Context { root: "/tree-a", data_dir: "", session: "other", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        provide { Fake(DENY.clone(), seen) } {
+            assert decide(run, facts, ctx_a, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "a" } }).outcome is .Deny(_)
+            assert approve(watch).1
+            // Another worktree is another folder.
+            reset_turn(watch)
+            assert decide(run, facts, ctx_b, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-b", agent: "b" } }).outcome is .Deny(_)
+            assert count(seen) == 2
+            // Another agent in the same folder.
+            reset_turn(watch)
+            assert decide(run, facts, ctx_a, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "b" } }).outcome is .Deny(_)
+            assert count(seen) == 3
+            // Another conversation.
+            reset_turn(watch)
+            assert decide(run, facts, ctx_other, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "other", root: "/tree-a", agent: "a" } }).outcome is .Deny(_)
+            assert count(seen) == 4
+            // Exactly the call that was denied runs once.
+            reset_turn(watch)
+            let allowed = decide(run, facts, ctx_a, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "a" } })
+            assert allowed.outcome is .Allow && allowed.note == "Auto-review allowed bash: you approved it" && count(seen) == 4
+            reset_turn(watch)
+            assert decide(run, facts, ctx_a, watch, { => false }, { => Live { mode: .Normal, ruling: .None, session: "s", root: "/tree-a", agent: "a" } }).outcome is .Deny(_)
+            assert count(seen) == 5
+        }
+        // The reviewer is told the agent's folder, not the conversation's.
+        let prompt = user_prompt(ctx_b, run)
+        assert prompt.contains("<workspace>/tree-b</workspace>") && !prompt.contains("/tree-a")
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
 test "after three denials in one turn the user is asked instead, until the next turn" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let seen = empty_seen()

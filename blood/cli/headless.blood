@@ -22,7 +22,7 @@ pub struct RunSettings {
 fn judge_call(
     settings: RunSettings,
     judge: gambit.permissions.Judge,
-    session: str,
+    caller: gambit.guardian.Caller,
     call: gambit.providers.ToolCall,
     limits: Vec<Vec<gambit.tools.Active>>,
     advice: gambit.permissions.Advice,
@@ -43,15 +43,17 @@ fn judge_call(
         return .Deny(reason.clone())
     }
     let context = gambit.guardian.Context {
-        root: settings.workspace.root.clone(),
+        root: caller.root.clone(),
         data_dir: settings.data_dir.clone(),
-        session: session.clone(),
+        session: caller.session.clone(),
         model: settings.model.clone(),
         model_host: settings.model_host.clone(),
     }
     let seen_call = call.clone()
     let seen_advice = advice.clone()
-    let seen_session = session.clone()
+    let seen_session = caller.session.clone()
+    let seen_root = caller.root.clone()
+    let seen_agent = caller.agent.clone()
     let gambit.guardian.Judged { outcome, note, warning, .. } = gambit.guardian.decide(call, facts, context, review, stopped, { =>
         let now_facts = gambit.tools.call_facts(seen_call.function.name, seen_call.function.arguments)
         now_facts.plan_only = gambit.tools.changes_plan(settings.workspace, now_facts)
@@ -59,8 +61,8 @@ fn judge_call(
             mode: settings.mode,
             ruling: gambit.permissions.heed(judge.ruling(now_facts), seen_advice.clone()),
             session: seen_session.clone(),
-            root: settings.workspace.root.clone(),
-            agent: "",
+            root: seen_root.clone(),
+            agent: seen_agent.clone(),
         }
     })
     if !warning.is_empty() {
@@ -94,7 +96,7 @@ fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: 
             gambit.agent.Response.Consulted { result: nobody() }
         } else {
             gambit.agent.Response.Judged { verdict: provide { gambit.guardian.Reviewer.Live(board) } {
-                judge_call(settings, judge, board.session(), ask.call, ask.limits, ask.advice, review, { => board.is_agent_stopped(ask.agent) })
+                judge_call(settings, judge, gambit.guardian.Caller { who: ask.who.clone(), root: ask.root.clone(), session: if ask.session.is_empty() { board.session() } else { ask.session.clone() }, agent: ask.agent.clone() }, ask.call, ask.limits, ask.advice, review, { => board.is_agent_stopped(ask.agent) })
             } }
         })
     }
@@ -123,7 +125,7 @@ pub layer Headless(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        judge_call(settings, judge, session.id, call, limits, advice, review, { => false })
+        judge_call(settings, judge, gambit.guardian.Caller { root: settings.workspace.root.clone(), session: session.id.clone() }, call, limits, advice, review, { => false })
     }
 
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { nobody() }
