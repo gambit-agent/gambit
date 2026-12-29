@@ -1,0 +1,62 @@
+namespace gambit.launch
+
+priv fn undo_and_rename(ready: Ready, board: gambit.agent.Board, opened: gambit.session.Session) -> (bool, str, Vec<gambit.session.Record>, str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { gambit.session.SessionError } {
+    let session = opened.clone()
+    let rewound = rewind(ready, board, mut session)?
+    session.set_title("After")?
+    let again = redo(ready, mut session)?
+    (rewound, again, session.records()?, session.title.clone())
+}
+
+test "undo starts at the message time, keeps the title, and rename after undo does not end redo" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/w/a.txt", "old")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        session.add_prompt("first", "x")?
+        session.set_title("Mine")?
+        // A file changed after the rename and before the next message stays.
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        let log = gambit.changes.Log { folder: gambit.changes.folder_of(ready.data_dir, session.id), since: std.sys.Clock.wall().ns }
+        gambit.files.save("/w/a.txt", "new")?
+        assert log.note("/w/a.txt", .Some("old"), .Some("new"), .None)
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        session.add_prompt("second", "x")?
+        session.add_event(.Said { text: "answer" })?
+        let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<gambit.agent.News>(0)
+        let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = gambit.agent.Outer { mcp, lsp }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
+        let played = try undo_and_rename(ready, board, session)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Channel.release(move calls)
+        let .Ok((rewound, again, now, title)) = played else { assert false; return }
+        assert rewound && again == "Brought the conversation back."
+        assert gambit.files.read("/w/a.txt") == .Some("new")
+        assert title == "After" && gambit.session.title_in(now) == .Some("After")
+        assert now.any({ one => one.content == "second" }) && !now.any({ one => one.content.starts_with("Went back") })
+    }
+}

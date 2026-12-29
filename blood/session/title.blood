@@ -4,6 +4,9 @@ namespace gambit.session
 
 const TITLE_HEADER: str = "Conversation title:\n"
 
+/// Marks a title record so older versions, which do not know titles, leave it out of prompts.
+fn title_metadata() -> Metadata { Metadata { localOutput: .Some(true) } }
+
 /// Longest title kept, in bytes.
 pub const MAX_TITLE: u64 = 80
 
@@ -80,7 +83,7 @@ pub fn forked_title(title: str) -> str {
             let previous = std.num.parse_u64(digits) ?? 0
             if previous > 0 {
                 base = base[0..at].clone()
-                number = previous + 1
+                number = if previous == std.u64.MAX { previous } else { previous + 1 }
             }
         }
     }
@@ -100,9 +103,35 @@ pub fn Session.set_title(mut session: Session, text: str) needs {
     if wanted == session.title {
         return
     }
-    let record = new_record("system", "${TITLE_HEADER}${wanted}", .None) catch {
+    let record = new_record("system", "${TITLE_HEADER}${wanted}", .Some(title_metadata())) catch {
         errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
     }
     append(session, Record { hidden: .Some(true), ..record })?
     session.title = wanted
+}
+
+/// Removes the titles of a conversation, as `/clear` forgets the rest of it.
+pub fn Session.clear_title(mut session: Session) needs { std.sys.Fs } fails { SessionError } {
+    let path = session.transcript_path()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let kept = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let end = pos
+        while end < text.len() && text.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end < text.len() { end + 1 } else { end }
+        let line = text[pos..end]
+        let parsed: Option<Record> = if line.is_empty() { .None } else { try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None } }
+        if !(parsed is .Some(record) && is_title(record)) {
+            kept.push(text[pos..line_end])
+        }
+        pos = line_end
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(kept)) catch { error => fail failure("Could not save the conversation", error) }
+    session.title = ""
 }

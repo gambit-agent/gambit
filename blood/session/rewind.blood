@@ -23,25 +23,40 @@ fn starts_turn(record: Record) -> bool {
     told || record.content.starts_with("!") || record.content.starts_with("#")
 }
 
-/// Where the last message of the user begins, with what was hidden in front of it, and the message.
-pub fn last_start(records: Vec<Record>) -> Option<(u64, str)> {
+/// Where the last message of the user begins, with what was hidden in front of it, the index of the
+/// message itself, and the message. Titles are no part of what a turn starts with.
+pub fn last_start(records: Vec<Record>) -> Option<(u64, u64, str)> {
     for i in 0..records.len() {
         let at = records.len() - 1 - i
         if !starts_turn(records[at]) {
             continue
         }
         let from = at
-        while from > 0 && (records[from - 1].hidden ?? false) && !(if records[from - 1].metadata is .Some(data) { data.compactionSummary ?? false } else { false }) {
-            from -= 1
+        let scan = at
+        while scan > 0 {
+            let previous = records[scan - 1]
+            if is_title(previous) {
+                scan -= 1
+                continue
+            }
+            let hidden = previous.hidden ?? false
+            let summary = if previous.metadata is .Some(data) { data.compactionSummary ?? false } else { false }
+            if hidden && !summary {
+                from = scan - 1
+                scan -= 1
+                continue
+            }
+            break
         }
-        return .Some((from, records[at].content.clone()))
+        return .Some((from, at, records[at].content.clone()))
     }
     .None
 }
 
 fn trouble(error: std.sys.IoError) -> SessionError { failure("Could not save the conversation", error) }
 
-/// Removes the record `id` and all after it. Answers with their lines.
+/// Removes the record `id` and all after it, except titles, which are about the whole conversation.
+/// Answers with the lines that went.
 pub fn Session.cut(session: Session, id: str) -> str needs { std.sys.Fs } fails { SessionError } {
     let path = session.transcript_path()
     let text = std.sys.Fs.read_text(path) catch {
@@ -51,8 +66,29 @@ pub fn Session.cut(session: Session, id: str) -> str needs { std.sys.Fs } fails 
     let at = text.find("\"id\":\"${id}\"") catch { std.NotFound { .. } => fail SessionError { message: "The message is not in the conversation any more." } }
     let start = text[0..at].rfind("\n") ?? 0
     let from = if start == 0 { 0 } else { start + 1 }
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(text[0..from])) catch { error => fail trouble(error) }
-    text[from..].clone()
+    let before = text[0..from].clone()
+    let rest = text[from..].clone()
+    let kept = ""
+    let gone = ""
+    let pos: u64 = 0
+    while pos < rest.len() {
+        let end = pos
+        while end < rest.len() && rest.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end < rest.len() { end + 1 } else { end }
+        let line = rest[pos..end]
+        let parsed: Option<Record> = if line.is_empty() { .None } else { try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None } }
+        if parsed is .Some(record) && is_title(record) {
+            kept.push(rest[pos..line_end])
+        } else {
+            gone.push(rest[pos..line_end])
+        }
+        pos = line_end
+    }
+    let written = if kept.is_empty() { before } else { "${before}${kept}" }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(written)) catch { error => fail trouble(error) }
+    gone
 }
 
 /// Saves what Gambit tells both the user and the model. Answers with the id of the record.
@@ -77,7 +113,20 @@ pub fn Session.last_removed(session: Session) -> Option<Removed> needs { std.sys
     let text = std.sys.Fs.read_text(removed_path(session)) ?? return .None
     let removed = std.json.decode<Removed>(text) ?? return .None
     let records = session.records() ?? []
-    if records.is_empty() || records[records.len() - 1].id != removed.after { .None } else { .Some(removed) }
+    let i: u64 = 0
+    while i < records.len() {
+        let record = records[records.len() - 1 - i]
+        i += 1
+        // A title after an undo does not end the redo.
+        if is_title(record) {
+            continue
+        }
+        if record.id != removed.after {
+            return .None
+        }
+        return .Some(removed)
+    }
+    .None
 }
 
 /// Makes the transcript what it was before `removed` went.
@@ -123,7 +172,7 @@ pub fn Session.fork(session: Session) -> (Session, u64) needs { std.sys.Fs, std.
     // A fork keeps a name of its own, so it is not taken for the one it came from.
     if title_in(records) is .Some(parent) {
         let forked = forked_title(parent)
-        let record = new_record("system", "${TITLE_HEADER}${forked}", .None) catch {
+        let record = new_record("system", "${TITLE_HEADER}${forked}", .Some(title_metadata())) catch {
             errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
         }
         append(copy, Record { hidden: .Some(true), ..record })?

@@ -12,8 +12,8 @@ test "a conversation is taken back message by message, and brought forward again
         // Written into the running turn, so not a start of its own.
         session.add_event(.Heard { letter: .User { text: "also this" } })?
         let before = session.records()?
-        let .Some((from, prompt)) = last_start(before) else { assert false; return }
-        assert from == 2 && prompt == "/goal ship it" && goal_in(before.slice(0, from)).is_empty()
+        let .Some((from, at, prompt)) = last_start(before) else { assert false; return }
+        assert from == 2 && at == 4 && prompt == "/goal ship it" && goal_in(before.slice(0, from)).is_empty()
 
         let gone = session.cut(before[from].id)?
         assert session.records()?.len() == 2 && gone.lines().len() == 5
@@ -25,7 +25,7 @@ test "a conversation is taken back message by message, and brought forward again
         assert session.goal == "ship it" && session.records()?.map({ one => one.id.clone() }) == before.map({ one => one.id.clone() })
         // Once is enough.
         assert session.last_removed().is_none()
-        assert last_start(session.records()?.slice(0, from)) == .Some((0u64, "first")) && last_start([]).is_none()
+        assert last_start(session.records()?.slice(0, from)) == .Some((0u64, 0u64, "first")) && last_start([]).is_none()
     }
 }
 
@@ -57,5 +57,44 @@ test "a fork is a conversation of its own, below the one it came from" {
         let (other, _) = copy.fork()?
         assert tree("/data", "/repo") == "${session.id[0..8]} fix the parser (2 msgs)\n└── ${copy.id[0..8]} fix the parser (3 msgs)\n    └── ${other.id[0..8]} fix the parser (3 msgs)"
         assert tree("/none", "/repo") == "No conversations found."
+    }
+}
+
+test "undo cuts the message, not a title, and a title after undo keeps redo open" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo")?
+        session.add_prompt("first", "x")?
+        session.set_title("T")?
+        session.add_prompt("second", "x")?
+        session.add_event(.Said { text: "answer" })?
+        let records = session.records()?
+        let .Some((from, at, prompt)) = last_start(records) else { assert false; return }
+        assert from == 2 && at == 2 && prompt == "second"
+        let gone = session.cut(records[at].id)?
+        assert gone.contains("second") && !gone.contains("Conversation title") && title_in(session.records()?) == .Some("T")
+        let after = session.add_status("Went back.")?
+        session.keep_removed(Removed { after: after.clone(), gone, files: [] })?
+        // Renaming after an undo must not end the redo.
+        session.set_title("U")?
+        assert session.last_removed().is_some()
+        let .Some(removed) = session.last_removed() else { assert false; return }
+        session.bring_back(removed)?
+        let now = session.records()?
+        assert title_in(now) == .Some("U") && now.any({ one => one.content == "second" }) && !now.any({ one => one.id == after })
+    }
+}
+
+test "a title after the message stays when the message is cut" {
+    provide { Machine } {
+        let session = start("/data", "/repo")?
+        session.add_prompt("first", "x")?
+        session.add_prompt("second", "x")?
+        session.set_title("After")?
+        let records = session.records()?
+        let .Some((from, at, _)) = last_start(records) else { assert false; return }
+        assert from == 1 && at == 1
+        let gone = session.cut(records[from].id)?
+        assert !gone.contains("Conversation title") && title_in(session.records()?) == .Some("After")
     }
 }
