@@ -28,11 +28,11 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 
 ![The list of themes](images/themes.png)
 
-Environment variables, also from a `.env` file in the folder where Gambit starts:
+Environment variables, also from a `.env` file in the folder where Gambit starts. Those marked with ¹ count only in the environment itself.
 
 | Variable | Meaning |
 |---|---|
-| `GAMBIT_DATA_HOME` | Folder instead of `~/.gambit` |
+| `GAMBIT_DATA_HOME` ¹ | Folder instead of `~/.gambit` |
 | `WORKSPACE_ROOT` | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
@@ -42,7 +42,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
-| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`) |
+| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` ¹ | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`) |
 | `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host` and so on. Without a port it is 11434, or the usual one with `https://` |
 | `AWS_BEARER_TOKEN_BEDROCK` | Bedrock API key. Without one, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) sign requests |
 | `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` ¹ | AWS profile and region for Bedrock (an explicit region variable wins over the profile's) |
@@ -52,7 +52,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 
-Variables marked with ¹ only count in the environment itself, not in `.env`: a folder must not decide where requests and keys go, or which files are read. The AWS region, also the one of a profile, becomes part of the host's name and may hold only letters, digits and `-`.
+Variables marked with ¹ do not count in a `.env` file, and Gambit says so when it leaves one out: a folder must not decide where requests and keys go, which files are read, or where your settings are. The AWS region, also the one of a profile, becomes part of the host's name and may hold only letters, digits and `-`.
 
 ## Files
 

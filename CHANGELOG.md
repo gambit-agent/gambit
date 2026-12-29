@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- A `.env` file in a folder can no longer say where your keys are sent (`OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`) or where your settings are (`GAMBIT_DATA_HOME`). Before, starting Gambit in a folder from somebody else could send your provider key to their server, or run a program of theirs, without a question. Set these variables in your environment instead; Gambit tells you when it ignores one.
+
 ## [0.28.0] — 2026-12-29
 
 ### Added

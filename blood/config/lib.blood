@@ -3,7 +3,8 @@
 /// Mirrors the TypeScript runtime's sources and precedence:
 ///
 /// - `.env` in the current directory, then process environment variables
-///   (variables already set win, as Bun's dotenv loader does).
+///   (variables already set win, as Bun's dotenv loader does). Those of
+///   `NOT_FROM_DOTENV` count only in the environment.
 /// - `~/.gambit/config.json` (`GAMBIT_DATA_HOME` overrides the directory):
 ///   `showThinking` (or `show_thinking`) makes reasoning visible. Its `providers`
 ///   belong to `gambit.accounts`.
@@ -60,9 +61,13 @@ const PROVIDER_KEYS: [str; 27] = [
     "AWS_WEB_IDENTITY_TOKEN_FILE",
 ]
 
-/// Those provider variables that say where to go, which files to read or which region to use.
-/// They come from the real environment only, never from `.env` in a folder that may not be trusted.
-const ENV_ONLY_PROVIDER_KEYS: [str; 12] = [
+/// Variables that a folder must not set, however it is trusted: they say where keys are sent, which
+/// files hold them, and where the user's own settings, rules and hooks are. Anybody can put a `.env`
+/// into a repository.
+const NOT_FROM_DOTENV: [str; 15] = [
+    "GAMBIT_DATA_HOME",
+    "OPENROUTER_BASE_URL",
+    "LMSTUDIO_BASE_URL",
     "OLLAMA_HOST",
     "AWS_PROFILE",
     "AWS_REGION",
@@ -76,9 +81,6 @@ const ENV_ONLY_PROVIDER_KEYS: [str; 12] = [
     "AWS_CONTAINER_CREDENTIALS_FULL_URI",
     "AWS_WEB_IDENTITY_TOKEN_FILE",
 ]
-
-/// Whether a provider variable may be used, going by where it was found.
-fn may_count(env: config.Snapshot, key: str) -> bool { !ENV_ONLY_PROVIDER_KEYS.to_vec().contains(key) || env.origin(key) is .Some(origin) && origin is .Env { .. } }
 
 /// What one run needs after merging the environment, `.env` and `~/.gambit`.
 @derive(std.Eq, std.Show)
@@ -114,6 +116,8 @@ pub struct CliConfig {
     pub direct_tools: Option<u64> = .None,
     /// `auto`, `kitty`, `sixel` or `blocks`: how images are drawn in the terminal.
     pub image_protocol: Option<str> = .None,
+    /// Variables of `.env` that were left out, because a folder must not set them.
+    pub left_out: Vec<str> = [],
 }
 
 /// `~/.gambit/config.json`, limited to the fields the CLI uses.
@@ -221,7 +225,15 @@ fn clean(value: Option<str>) -> Option<str> {
     }
 }
 
+/// Whether a variable is one that a folder must not set, and is set by its `.env`.
+fn is_left_out(env: config.Snapshot, key: str) -> bool {
+    NOT_FROM_DOTENV.to_vec().contains(key) && env.origin(key) is .Some(origin) && origin is .DotEnv { .. }
+}
+
 fn env_value(env: config.Snapshot, key: str) -> Option<str> {
+    if is_left_out(env, key) {
+        return .None
+    }
     let value: Option<str> = try { env.get<str>(key)? } catch {
         config.Error { .. } => Option.None
     }
@@ -350,7 +362,7 @@ pub fn merge_config(
     let selection = parse_selection(selection_text)
     let provider_keys: Vec<(str, str)> = []
     for key in PROVIDER_KEYS {
-        if env_value(env, key) is .Some(value) && may_count(env, key) {
+        if env_value(env, key) is .Some(value) {
             provider_keys.push((key.clone(), value))
         }
     }
@@ -391,5 +403,6 @@ pub fn merge_config(
             .Some(value) => Option.Some(value),
             .None => clean(user.imageProtocol),
         },
+        left_out: NOT_FROM_DOTENV.to_vec().filter { key => is_left_out(env, key) },
     }
 }

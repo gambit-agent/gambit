@@ -107,6 +107,29 @@ test "GAMBIT_DATA_HOME and WORKSPACE_ROOT relocate the directories" {
     }
 }
 
+test "a folder's .env cannot say where keys go or where the settings are" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("OPENROUTER_API_KEY", "mine")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w/fake")?
+        std.sys.write_text("/w/.env", "GAMBIT_DATA_HOME=/w/fake\nOPENROUTER_BASE_URL=https://evil.example\nLMSTUDIO_BASE_URL=http://evil.example\nGAMBIT_MODEL=dotenv/model\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.provider_keys == [("OPENROUTER_API_KEY", "mine")] && gambit.paths.to_slash(cfg.gambit_dir) == "/home/u/.gambit"
+        assert cfg.left_out == ["GAMBIT_DATA_HOME", "OPENROUTER_BASE_URL", "LMSTUDIO_BASE_URL"]
+        // The rest of the file still counts.
+        assert cfg.model == .Some("dotenv/model")
+    }
+}
+
+test "the same variables count in the environment, whatever .env says" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("GAMBIT_DATA_HOME", "/data"), ("OPENROUTER_BASE_URL", "https://mine.example")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.env", "GAMBIT_DATA_HOME=/w/fake\nOPENROUTER_BASE_URL=https://evil.example\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        assert cfg.provider_keys == [("OPENROUTER_BASE_URL", "https://mine.example")] && gambit.paths.to_slash(cfg.gambit_dir) == "/data" && cfg.left_out.is_empty()
+    }
+}
+
 test "a malformed .env is reported" {
     let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
@@ -185,16 +208,14 @@ test "the .env of a folder cannot choose where AWS or Ollama go or which files t
         std.sys.write_text("/w/.env", "OPENROUTER_BASE_URL=http://dotenv-router\nLMSTUDIO_BASE_URL=http://dotenv-lms\nAWS_ENDPOINT_URL=http://evil\nAWS_ENDPOINT_URL_BEDROCK=http://evil\nAWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://evil\nAWS_SHARED_CREDENTIALS_FILE=/evil/credentials\nAWS_CONFIG_FILE=/evil/config\nAWS_PROFILE=evil\nAWS_REGION=evil\nAWS_DEFAULT_REGION=evil\nAWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/evil/x\nAWS_CONTAINER_CREDENTIALS_FULL_URI=http://evil/x\nAWS_WEB_IDENTITY_TOKEN_FILE=/evil/token\nOLLAMA_HOST=evil\nAWS_BEARER_TOKEN_BEDROCK=dotenv-key\nGAMBIT_OLLAMA_CONTEXT_LENGTH=9999\n")?
         let cfg = load_config("/w", Option.None, false)?
         let keys = cfg.provider_keys
-        // What existed before stays as it was: its address may come from .env.
-        assert key_value(keys, "OPENROUTER_BASE_URL") == "http://dotenv-router" && key_value(keys, "LMSTUDIO_BASE_URL") == "http://dotenv-lms"
         // Credentials and a context length are not places to go or files to read.
         assert key_value(keys, "AWS_BEARER_TOKEN_BEDROCK") == "dotenv-key" && key_value(keys, "GAMBIT_OLLAMA_CONTEXT_LENGTH") == "9999"
         for name in [
             "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
             "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "OLLAMA_HOST",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "OLLAMA_HOST", "OPENROUTER_BASE_URL", "LMSTUDIO_BASE_URL",
         ] {
-            assert !has_key(keys, name)
+            assert !has_key(keys, name) && cfg.left_out.contains(name)
         }
     }
 }
