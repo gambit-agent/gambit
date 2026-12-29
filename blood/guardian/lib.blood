@@ -1,0 +1,198 @@
+/// A model that judges calls which the permission mode would ask the user about. It only stands in
+/// front of that question: deny rules, mode denials and explicit ask rules never reach it. Anything
+/// it cannot answer clearly fails closed to the question.
+namespace gambit.guardian
+
+/// How long the reviewer may take before the user is asked instead.
+pub const LIMIT_NS: u64 = 30_000_000_000
+/// After this many denials by the reviewer in one turn, the user is asked instead.
+pub const MAX_DENIALS: u64 = 3
+
+/// What the reviewer needs to know about the conversation it acts for.
+@derive(std.Eq, std.Show)
+pub struct Context {
+    pub root: str,
+    pub data_dir: str,
+    pub session: str,
+    /// The model of the conversation, used when the reviewer has none of its own.
+    pub model: str,
+    pub model_host: Option<str> = .None,
+    /// How long the reviewer may take.
+    pub limit_ns: u64 = LIMIT_NS,
+}
+
+@derive(std.Eq, std.Show, Copy)
+enum Action {
+    Allow,
+    Ask,
+    Deny,
+}
+
+@derive(std.Eq, std.Show)
+struct Answer {
+    action: Action,
+    reason: str,
+}
+
+@derive(std.Eq, std.Show)
+struct Called {
+    tool: str,
+    arguments: str,
+}
+
+fn Called.of(call: gambit.providers.ToolCall) -> Called {
+    Called { tool: call.function.name.clone(), arguments: call.function.arguments.clone() }
+}
+
+fn Called.matches(one: Called, call: gambit.providers.ToolCall) -> bool {
+    one.tool == call.function.name && one.arguments == call.function.arguments
+}
+
+/// What one conversation remembers about the reviewer.
+pub struct State {
+    pub enabled: bool = false,
+    /// Model of the reviewer, if not the one in use.
+    pub model: Option<str> = .None,
+    /// The call the reviewer denied last.
+    pending: Option<Called> = .None,
+    /// The call the user approved once with `/approve`.
+    approved: Option<Called> = .None,
+    /// Denials of the reviewer since the turn began.
+    denials: u64 = 0,
+}
+
+pub fn State.new(enabled: bool, model: Option<str>) -> State {
+    State { enabled, model: model.clone(), pending: .None, approved: .None, denials: 0 }
+}
+
+/// The reviewer state of a conversation, shared by the front ends and the agents beside it.
+@derive(Copy)
+pub struct Watch {
+    pub state: view std.sync.Mutex<State>,
+}
+
+pub fn Watch.enabled(watch: Watch) -> bool { watch.state.with { s => s.enabled } }
+
+pub fn Watch.model(watch: Watch) -> Option<str> { watch.state.with { s => s.model.clone() } }
+
+pub fn Watch.set_enabled(watch: Watch, on: bool) { watch.state.with { mut s => s.enabled = on } }
+
+/// Allows exactly the call the reviewer denied last to run once, when the user asks. Answers with
+/// what to tell the user, and whether it worked.
+pub fn approve(watch: Watch) -> (str, bool) {
+    watch.state.with { mut s =>
+        let .Some(call) = s.pending.clone() else {
+            return ("No call was denied by the reviewer to approve.", false)
+        }
+        s.approved = .Some(call.clone())
+        s.pending = .None
+        ("The next run of ${call.tool} with the same arguments will be allowed once.", true)
+    }
+}
+
+/// Forgets how many calls the reviewer denied, so the next turn starts fresh.
+pub fn reset_turn(watch: Watch) { watch.state.with { mut s => s.denials = 0 } }
+
+/// What was decided about a call, plus what the user should know and what it cost.
+@derive(std.Eq, std.Show)
+pub struct Judged {
+    pub outcome: gambit.permissions.Outcome,
+    /// One line for the user, when the reviewer allowed or denied the call.
+    pub note: str = "",
+    /// What the reviewer's request cost.
+    pub usage: Option<gambit.providers.Usage> = .None,
+    /// Why what it cost could not be written down.
+    pub warning: str = "",
+}
+
+fn record_usage(context: Context, model: str, usage: gambit.providers.Usage) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if context.data_dir.is_empty() || context.session.is_empty() {
+        return ""
+    }
+    let book = gambit.usage.Book { data_dir: context.data_dir.clone(), session: context.session.clone() }
+    book.record(gambit.usage.entry_of(.Review, "", model, usage))
+}
+
+/// Decides about one call as the rules, the mode and the reviewer say.
+///
+/// The reviewer only sees a call that rules and mode would ask the user about. A deny never
+/// reaches it, an explicit ask rule still asks the user, and `/approve` allows exactly the denied
+/// call once. An unreadable answer, an error, the time limit or a stop by the user falls back to
+/// the question to the user.
+pub fn decide(
+    mode: gambit.permissions.Mode,
+    ruling: Option<gambit.permissions.Ruling>,
+    call: gambit.providers.ToolCall,
+    facts: gambit.tools.CallFacts,
+    context: Context,
+    watch: Watch,
+    stopped: || -> bool,
+) -> Judged needs { Reviewer, std.sys.Fs, std.sys.Clock } {
+    let base = gambit.permissions.decide(mode, ruling, facts)
+    let (always, because): (Option<str>, Option<str>) = match base.clone() {
+        .Ask { always, because } => (always, because),
+        _ => return Judged { outcome: base },
+    }
+    // Rules, hooks and unreadable rules that explicitly ask still ask the user.
+    if because.is_some() {
+        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
+    }
+    let approved = watch.state.with { mut s =>
+        let .Some(one) = s.approved.clone() else { return Option.None }
+        if !one.matches(call) {
+            return Option.None
+        }
+        s.approved = .None
+        s.denials = 0
+        Option.Some(one)
+    }
+    if approved is .Some(one) {
+        return Judged { outcome: .Allow, note: note_of(call, "allowed", "you approved it") }
+    }
+    let (enabled, chosen, denials) = watch.state.with { s => (s.enabled, s.model.clone(), s.denials) }
+    if !enabled || denials >= MAX_DENIALS || stopped() {
+        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
+    }
+    let model = chosen ?? context.model.clone()
+    if model.trim().is_empty() {
+        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
+    }
+    let host: Option<str> = if chosen.is_some() { .None } else { context.model_host.clone() }
+    let request = gambit.providers.ChatRequest {
+        model: model.clone(),
+        system: SYSTEM.clone(),
+        messages: [gambit.providers.user_message(user_prompt(context, call))],
+        host,
+        conversation: "auto-review-${context.session}",
+    }
+    let deadline = if context.limit_ns == 0 { 0 } else { std.perf.now_ns() + context.limit_ns }
+    let result: Result<gambit.providers.Turn, gambit.providers.ChatError> = try {
+        Result.Ok(Reviewer.step(request, deadline, stopped)?)
+    } catch {
+        error => Result.Err(error),
+    }
+    let .Ok(turn) = result else {
+        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
+    }
+    let usage = turn.usage
+    let warning = record_usage(context, model.clone(), usage)
+    // A model that answers after the time limit, or after the user stopped, never allows the call.
+    if stopped() || (deadline != 0 && std.perf.now_ns() >= deadline) {
+        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning }
+    }
+    let .Some(read) = parse_answer(turn.message.content ?? "") else {
+        return Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning }
+    }
+    match read.action {
+        .Allow => Judged { outcome: .Allow, note: note_of(call, "allowed", read.reason), usage: .Some(usage), warning },
+        .Ask => Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning },
+        .Deny => {
+            watch.state.with { mut s =>
+                s.denials += 1
+                s.pending = .Some(Called.of(call))
+            }
+            let reason = "Permission denied for ${call.function.name} by auto-review: ${read.reason} Do not find another way around this denial; ask the user."
+            Judged { outcome: .Deny { reason }, note: note_of(call, "denied", read.reason), usage: .Some(usage), warning }
+        }
+    }
+}
