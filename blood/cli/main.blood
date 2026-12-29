@@ -60,6 +60,7 @@ fn run_turns(
     review: Option<gambit.review.Plan>,
     focus: Option<str>,
     watching: gambit.guardian.Watch,
+    recap: bool,
 ) -> gambit.agent.RunOutcome needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -74,6 +75,14 @@ fn run_turns(
     let reach = gambit.agent.reach_of(ready.agent, board)
     gambit.guardian.begin_turn(watching)
     provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Headless(settings, ready.judge, session, watching, .Some(board)) } {
+        if recap {
+            let done = gambit.agent.recap_now(ready.agent, .Some(board), history)
+            let (text, ok): (str, bool) = match done.error {
+                .Some(error) => (error.clone(), false),
+                .None => (done.text.clone(), true),
+            }
+            return answered(settings.format, text, ok, done.usage)
+        }
         if focus is .Some(text) {
             let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
             return answered(settings.format, if done.done { "Compacted the conversation." } else { gambit.launch.not_compacted(done) }, true, done.usage)
@@ -141,6 +150,7 @@ fn run_with_agents(
     prompt: str,
     review: Option<gambit.review.Plan>,
     focus: Option<str>,
+    recap: bool,
 ) -> gambit.agent.RunOutcome needs {
     http.Client,
     gambit.agent.Archive,
@@ -189,7 +199,7 @@ fn run_with_agents(
         ready.open_board(board, session)
         // The prompt says it already.
         let _ = board.take_cut_off(session.id)
-        let outcome = run_turns(ready, settings, session, board, history, prompt, review, focus, watching)
+        let outcome = run_turns(ready, settings, session, board, history, prompt, review, focus, watching, recap)
         board.close()
         board.keep_teams()
         board.stop_all(session.id)
@@ -298,16 +308,33 @@ fn execute(options: Options) -> u8 needs {
         print_line(UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
     }
     let started = std.sys.Clock.now()
-    let input = provide { gambit.hooks.Asker.Nobody } { gambit.launch.read_typed(ready, mut session, undo_path(prompt.trim()), settings.mode, .None, .None)? }
+    let typed = undo_path(prompt.trim())
+    let input = gambit.launch.rename_nothing(typed, records) ?? provide { gambit.hooks.Asker.Nobody } { gambit.launch.read_typed(ready, mut session, typed, settings.mode, .None, .None, records)? }
     // The prompt may have been a goal.
     ready.brief(session, settings.mode)
-    if !(input is .Answered { .. }) && ready.missing() is .Some(why) {
-        fail gambit.launch.LaunchError { message: why.clone() }
-    }
     let outcome = match input {
         .Answered { text, ok } => answered(format, text, ok, gambit.providers.Usage {}),
-        .Compact(focus) => run_with_agents(ready, settings, session, gambit.session.to_messages(records), "", .None, .Some(focus)),
+        .Compact(focus) => {
+            if ready.missing() is .Some(why) {
+                fail gambit.launch.LaunchError { message: why.clone() }
+            }
+            run_with_agents(ready, settings, session, gambit.session.to_messages(records), "", .None, .Some(focus), false)
+        },
+        .Recap => {
+            let history = gambit.session.to_messages(records)
+            if history.is_empty() {
+                answered(format, gambit.launch.RECAP_EMPTY.clone(), true, gambit.providers.Usage {})
+            } else {
+                if ready.missing() is .Some(why) {
+                    fail gambit.launch.LaunchError { message: why.clone() }
+                }
+                run_with_agents(ready, settings, session, history, "", .None, .None, true)
+            }
+        },
         .Turn(asked) => {
+            if ready.missing() is .Some(why) {
+                fail gambit.launch.LaunchError { message: why.clone() }
+            }
             let start = asked.clone()
             for path in options.image {
                 start.pictures.push(gambit.pictures.load(gambit.paths.resolve(gambit.paths.working_dir(), path)) catch {
@@ -324,7 +351,7 @@ fn execute(options: Options) -> u8 needs {
             history.append_move(begun.before.clone())
             ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone() }
             ready.agent.begin_changes()
-            let outcome = run_with_agents(ready, settings, session, history, begun.prompt, start.review, .None)
+            let outcome = run_with_agents(ready, settings, session, history, begun.prompt, start.review, .None, false)
             for text in gambit.launch.end_session(ready, session, settings.mode, "other") {
                 std.sys.Stdio.eprintln("Warning: ${text}")
             }

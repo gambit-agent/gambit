@@ -44,6 +44,41 @@ pub const REVIEW_COMMANDS: [(str, str); 2] = [
     ("/approve", "Allow the call the reviewer denied once"),
 ]
 
+/// Commands added after the built-in skill was last written. They are in help, the menu and
+/// editors like the rest; fold them into `COMMANDS` when the skill text names them.
+const ADDED_COMMANDS: [(str, str); 3] = [
+    ("/export", "Write this conversation as Markdown: /export [full] [file]"),
+    ("/rename", "Give this conversation a title: /rename [title]"),
+    ("/recap", "Show where the conversation stands: what was asked, done and left open"),
+]
+
+/// All commands of the terminal UI, including those not yet in the built-in skill.
+pub fn all_commands() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, description) in COMMANDS {
+        out.push((name.clone(), description.clone()))
+    }
+    for (name, description) in ADDED_COMMANDS {
+        out.push((name.clone(), description.clone()))
+    }
+    out
+}
+
+/// Whether a built-in command already has this name, without copying the list.
+pub fn is_builtin_command(name: str) -> bool {
+    for (known, _) in COMMANDS {
+        if known == name {
+            return true
+        }
+    }
+    for (known, _) in ADDED_COMMANDS {
+        if known == name {
+            return true
+        }
+    }
+    false
+}
+
 /// What was typed.
 @derive(std.Eq, std.Show)
 pub enum Typed {
@@ -51,6 +86,8 @@ pub enum Typed {
     Turn { start: TurnStart },
     /// Summarize the conversation.
     Compact { focus: str },
+    /// Summarize where the conversation stands, for the user alone.
+    Recap,
     /// Something Gambit answered itself.
     Answered { text: str, ok: bool },
 }
@@ -105,8 +142,17 @@ fn typed_command(ready: Ready, word: str, argument: str) -> Typed needs { gambit
     }
 }
 
+/// The answer to a `/rename` when nothing has been said, for a run that ends right after it: it would
+/// leave a conversation that no list shows.
+pub fn rename_nothing(typed: str, records: Vec<gambit.session.Record>) -> Option<Typed> {
+    if !records.is_empty() || split_word(typed.trim()).0 != "/rename" {
+        return .None
+    }
+    .Some(.Answered { text: "There is no conversation to rename. Use -c for the last one, or --resume <id>.", ok: false })
+}
+
 /// Reads what someone typed where there is no terminal UI: a command, or a message for the model.
-pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str, mode: gambit.permissions.Mode, hub: Option<gambit.mcp.Hub>, tongues: Option<gambit.lsp.Hub>) -> Typed needs {
+pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str, mode: gambit.permissions.Mode, hub: Option<gambit.mcp.Hub>, tongues: Option<gambit.lsp.Hub>, records: Vec<gambit.session.Record> = []) -> Typed needs {
     std.tasks.Tasks,
     gambit.hooks.Asker,
     std.sys.Stdio,
@@ -150,6 +196,30 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
             .Answered { text, ok }
         }
         "/compact" => .Compact(argument),
+        "/export" => {
+            let (text, ok) = if records.is_empty() {
+                export_conversation(ready, session, argument)
+            } else {
+                export_records(ready, session, records, argument)
+            }
+            .Answered { text, ok }
+        },
+        "/rename" => if argument.is_empty() {
+            let shown = if !session.title.is_empty() {
+                session.title.clone()
+            } else if !records.is_empty() {
+                gambit.session.title_of(records)
+            } else {
+                gambit.session.title_of(session.records() ?? [])
+            }
+            .Answered { text: gambit.session.describe_title(shown), ok: true }
+        } else {
+            match try session.set_title(argument) {
+                .Ok(_) => .Answered { text: "Renamed the conversation to \"${session.title}\".", ok: true },
+                .Err(error) => .Answered { text: error.message.clone(), ok: false },
+            }
+        },
+        "/recap" => .Recap,
         "/agents" => .Answered { text: describe_agents(ready), ok: true },
         "/tree" => .Answered { text: gambit.session.tree(ready.data_dir, ready.agent.workspace.root), ok: true },
         "/mcp" => {
@@ -221,6 +291,6 @@ pub fn read_typed(ready: Ready, mut session: gambit.session.Session, prompt: str
         "/team" => if argument.is_empty() || argument == "help" { .Answered { text: TEAM_USAGE.clone(), ok: argument == "help" } } else { .Turn(start_team(ready, argument)) },
         _ => if has_command(ready, word) {
             typed_command(ready, word, argument)?
-        } else { .Answered { text: "Unknown command ${word}. In a run without a user interface there are /agents, /approve, /auto-review, /compact, /context, /cost, /goal, /hooks, /import, /lsp, /mcp, /memory, /permissions, /plugins, /review, /sandbox, /skill, /swarm, /team, /tree and /workflow, and those in .gambit/commands.", ok: false } },
+        } else { .Answered { text: "Unknown command ${word}. In a run without a user interface there are /agents, /approve, /auto-review, /compact, /context, /cost, /export, /goal, /hooks, /import, /lsp, /mcp, /memory, /permissions, /plugins, /recap, /rename, /review, /sandbox, /skill, /swarm, /team, /tree and /workflow, and those in .gambit/commands.", ok: false } },
     }
 }

@@ -34,6 +34,9 @@ Type `/` for the list.
 | `/diff` | Look through what has changed (`Ctrl+G`) |
 | `/redo` | Bring back what `Esc Esc` just undid, files included |
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
+| `/rename [title]` | Give the conversation a title; alone, show it. During a turn, the title changes when the turn ends |
+| `/export [full] [file]` | Write the conversation as Markdown, with tool calls and changes as diffs. `full` adds thinking and tool output |
+| `/recap` | Show where the conversation stands: what was asked, done and left open |
 | `/skill <name> [task]` | Use a skill |
 | `/memory`, `/memory forget <name>` | Show saved memories, or forget one |
 | `/import [setup\|memory\|chats]` | [Bring setup, memory and chats from Claude Code](import.md). Shows the list first |
@@ -47,6 +50,8 @@ Type `/` for the list.
 | `/agents`, `/hooks`, `/plugins`, `/mcp`, `/sandbox` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
+
+`/export` writes to the path you type, also one outside the workspace; without a file name it writes in the workspace folder. `~/` is your home folder.
 
 ### Your own commands
 

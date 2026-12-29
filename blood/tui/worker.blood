@@ -36,6 +36,11 @@ fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.
 
 fn current_window(controls: Controls) -> u64 { controls.window.load(.Acquire) }
 
+/// Gives the model the window the UI knows for it.
+fn set_window(mut ready: gambit.launch.Ready, controls: Controls) {
+    ready.agent.window = current_window(controls)
+}
+
 /// Notes the mode to go back to after Plan mode.
 fn keep_mode(controls: Controls) { controls.before_plan.store(controls.mode.load(.Acquire), .Release) }
 
@@ -220,7 +225,7 @@ fn run_turn(
     }
     ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone() }
     ready.agent.begin_changes()
-    ready.agent.window = current_window(controls)
+    set_window(mut ready, controls)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     let reach = gambit.agent.reach_of(ready.agent, board)
     let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
@@ -260,7 +265,7 @@ fn compact(
     std.sys.Process,
 } {
     let (line, controls) = (desk.line, desk.controls)
-    ready.agent.window = current_window(controls)
+    set_window(mut ready, controls)
     let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
         gambit.agent.compact_now(ready.agent, .Some(board), messages, focus)
     }
@@ -428,15 +433,25 @@ fn run_loop(
     }
 }
 
+/// The first words of a fresh conversation, once it has said something.
+fn auto_title_to_show(shown_title: str, session: gambit.session.Session) -> Option<str> needs { std.sys.Fs } {
+    if !shown_title.is_empty() || !session.title.is_empty() {
+        return .None
+    }
+    let auto = gambit.session.title_of(session.records() ?? [])
+    if auto.is_empty() { .None } else { .Some(auto) }
+}
+
 /// Shows the conversation as it is saved now. Answers with what the model sees of it.
-fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> Vec<gambit.providers.Message> needs { terminal.TermWakeSys, std.sys.Fs } {
+fn show_again(line: Line, ready: gambit.launch.Ready, session: gambit.session.Session) -> (Vec<gambit.providers.Message>, str) needs { terminal.TermWakeSys, std.sys.Fs } {
     let records = session.records() ?? []
     let messages = gambit.session.to_messages(records)
     let used = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage()
-    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used })
+    let title = gambit.session.title_of(records)
+    tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used, title: title.clone() })
     // An ended turn that has nothing to add. Reports wait until the user goes on.
     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
-    messages
+    (messages, title)
 }
 
 /// Tells the hooks that another conversation takes the place of `session`.
@@ -461,6 +476,7 @@ pub fn work(
     first: gambit.session.Session,
     earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
     review: gambit.guardian.Watch,
+    title: str,
 ) needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -481,6 +497,7 @@ pub fn work(
     let messages: Vec<gambit.providers.Message> = earlier.recv() ?? []
     let source = if messages.is_empty() { "startup" } else { "resume" }
     let session = first.clone()
+    let shown_title = title.clone()
     let root = ready.agent.workspace.root.clone()
     ready.brief(session, current_mode(controls))
     for problem in ready.agent.hooks.problems {
@@ -586,6 +603,22 @@ pub fn work(
                 source = ""
             }
             .Compact(focus) => messages = compact(desk, board, mut ready, session, std.mem.take(mut messages), focus),
+            .Recap => if messages.is_empty() {
+                tell(line, Msg.Note { text: gambit.launch.RECAP_EMPTY.clone() })
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
+            } else {
+                set_window(mut ready, controls)
+                let history = std.mem.take(mut messages)
+                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
+                    gambit.agent.recap_now(ready.agent, .Some(board), history)
+                }
+                messages = history
+                if !is_stopping(controls) && !done.text.is_empty() {
+                    tell(line, Msg.Page { text: done.text.clone(), chart: .None })
+                }
+                let error: Option<str> = if is_stopping(controls) { .None } else { done.error.clone() }
+                tell(line, Msg.TurnDone { context: 0, cost: 0.0, error, interrupted: is_stopping(controls) })
+            },
             .Shell(command) => messages.append_move(run_own_command(line, controls, ready, session, command)),
             .Remember(note) => {
                 messages.push(gambit.providers.user_message("# ${note}"))
@@ -625,7 +658,11 @@ pub fn work(
                 tell(line, Msg.Sessions { items })
             }
             .Rewind => match try gambit.launch.rewind(ready, board, mut session) {
-                .Ok(true) => messages = show_again(line, ready, session),
+                .Ok(true) => {
+                    let (again, found) = show_again(line, ready, session)
+                    messages = again
+                    shown_title = found
+                },
                 .Ok(false) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("There is no message to undo."), interrupted: false }),
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
             },
@@ -633,7 +670,9 @@ pub fn work(
                 .Ok(said) => if said.is_empty() {
                     tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some("Nothing to redo. /redo works right after Esc Esc, before the next message."), interrupted: false })
                 } else {
-                    messages = show_again(line, ready, session)
+                    let (again, found) = show_again(line, ready, session)
+                    messages = again
+                    shown_title = found
                     tell(line, Msg.Note { text: said })
                 },
                 .Err(error) => tell(line, Msg.TurnDone { context: 0, cost: 0.0, error: .Some(error.message.clone()), interrupted: false }),
@@ -653,6 +692,7 @@ pub fn work(
                     .Ok((opened, records)) => {
                         leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
+                        shown_title = gambit.session.title_of(records)
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
@@ -660,7 +700,7 @@ pub fn work(
                         // First, so that nothing of the old conversation is shown in this one.
                         ready.open_board(board, session)
                         gambit.guardian.forget(review)
-                        tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage() })
+                        tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage(), title: shown_title.clone() })
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
@@ -670,13 +710,14 @@ pub fn work(
                     .Ok(started) => {
                         leave(line, controls, ready, session, "clear")
                         messages = []
+                        shown_title = ""
                         session = started.clone()
                         source = "clear"
                         ready.briefing.refresh()
                         ready.brief(session, current_mode(controls))
                         ready.open_board(board, session)
                         gambit.guardian.forget(review)
-                        tell(line, Msg.Opened { id: session.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
+                        tell(line, Msg.Opened { id: session.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
@@ -686,6 +727,18 @@ pub fn work(
             .ListHooks => tell(line, Msg.Note { text: gambit.launch.describe_hooks(ready) }),
             .ListLanguageServers => tell(line, Msg.Note { text: board.outer.lsp.describe() }),
             .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
+            .Rename { title: wanted } => match try session.set_title(wanted) {
+                .Ok(_) => {
+                    shown_title = session.title.clone()
+                    tell(line, Msg.TitleSet { session: session.id.clone(), title: session.title.clone() })
+                    tell(line, Msg.Note { text: "Renamed the conversation to \"${session.title}\"." })
+                }
+                .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
+            },
+        }
+        if auto_title_to_show(shown_title, session) is .Some(auto) {
+            shown_title = auto.clone()
+            tell(line, Msg.TitleSet { session: session.id.clone(), title: auto })
         }
     }
 }

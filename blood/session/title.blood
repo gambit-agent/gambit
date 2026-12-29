@@ -1,0 +1,187 @@
+/// The title of a conversation. A hidden record holds one the user gave with `/rename`; without it
+/// the first words of the user stand for the conversation, as before.
+namespace gambit.session
+
+const TITLE_HEADER: str = "Conversation title:\n"
+
+/// Marks a title record so older versions, which do not know titles, leave it out of prompts.
+fn title_metadata() -> Metadata { Metadata { localOutput: .Some(true) } }
+
+/// Said when nothing is left of a title.
+pub const NO_TITLE: str = "A title needs some letters."
+
+/// Longest title kept, in bytes.
+pub const MAX_TITLE: u64 = 80
+
+/// What has no width of its own, and the marks that change the direction of a line. A title could
+/// hide something in them, or change how the rest of a line reads.
+fn is_unseen(c: u32) -> bool {
+    c == 0xad || c == 0x34f || c == 0x61c || c == 0x180e || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe007f)
+}
+
+const JOINER: u32 = 0x200d
+
+/// Whether a joiner can hold on to `c`: a picture, or what changes the one before it.
+fn is_emoji(c: u32) -> bool { (c >= 0x1f000 && c <= 0x1faff) || (c >= 0x2190 && c <= 0x2bff) || c == 0xfe0f }
+
+/// A title with line breaks and characters nobody can see gone, gaps closed and its length limited.
+pub fn clean_title(text: str) -> str {
+    let out = ""
+    let gap = false
+    let follows_emoji = false
+    let is_joined = false
+    for c in text.chars() {
+        // Several emoji can be one picture.
+        if c == JOINER && follows_emoji {
+            is_joined = true
+            continue
+        }
+        if is_unseen(c) {
+            continue
+        }
+        let is_space = std.text.is_whitespace(c) || c < 32 || c == 127 || (c >= 128 && c < 160)
+        if is_space {
+            if !out.is_empty() {
+                gap = true
+            }
+            follows_emoji = false
+            is_joined = false
+            continue
+        }
+        if gap {
+            out.push(" ")
+            gap = false
+        }
+        if is_joined && is_emoji(c) {
+            out.push("\u{200d}")
+        }
+        is_joined = false
+        follows_emoji = is_emoji(c)
+        out.push_char(c)
+    }
+    if out.len() <= MAX_TITLE {
+        return out
+    }
+    "${shortened_to(out, MAX_TITLE - 1)}…"
+}
+
+/// The start of a clean title in at most `room` bytes, without a joiner that has lost its other half.
+fn shortened_to(title: str, room: u64) -> str {
+    let kept = title[0..title.floor_char_boundary(room)].trim_end()
+    if kept.ends_with("\u{200d}") { kept[0..kept.len() - 3].clone() } else { kept.clone() }
+}
+
+fn is_title(record: Record) -> bool {
+    record.role == "system" && (record.hidden ?? false) && record.content.starts_with(TITLE_HEADER)
+}
+
+/// The title the user gave, when there is one.
+pub fn title_in(records: Vec<Record>) -> Option<str> {
+    for i in 0..records.len() {
+        let record = records[records.len() - 1 - i]
+        if is_title(record) {
+            let title = clean_title(record.content[TITLE_HEADER.len()..])
+            if !title.is_empty() {
+                return .Some(title)
+            }
+        }
+    }
+    .None
+}
+
+/// The title shown for a conversation: the one the user gave, or the first words of the user.
+pub fn title_of(records: Vec<Record>) -> str {
+    if title_in(records) is .Some(title) {
+        return title.clone()
+    }
+    for record in records {
+        if record.hidden ?? false {
+            continue
+        }
+        if record.role == "user" {
+            let title = clean_title(record.content)
+            if !title.is_empty() {
+                return title
+            }
+        }
+    }
+    ""
+}
+
+pub fn describe_title(title: str) -> str {
+    if title.is_empty() { "This conversation has no title yet. Use /rename <title>." } else { "Title: ${title}" }
+}
+
+/// A title for a fork of a conversation with this title. The suffix stays and the title gives way.
+pub fn forked_title(title: str) -> str {
+    let base = clean_title(title)
+    let number: u64 = 1
+    if base.ends_with(" (fork)") {
+        base = base[0..base.len() - 7].clone()
+        number = 2
+    } else if base.ends_with(")") {
+        let at = base.rfind(" (fork ") catch { std.NotFound { .. } => base.len() }
+        if at + 7 < base.len() {
+            let digits = base[at + 7..base.len() - 1].clone()
+            let previous = std.num.parse_u64(digits) ?? 0
+            if previous > 0 {
+                base = base[0..at].clone()
+                number = if previous == std.u64.MAX { previous } else { previous + 1 }
+            }
+        }
+    }
+    let suffix = if number == 1 { " (fork)" } else { " (fork ${number})" }
+    let room = if suffix.len() >= MAX_TITLE { 0 } else { MAX_TITLE - suffix.len() }
+    let shortened = if base.len() <= room {
+        base
+    } else {
+        shortened_to(base, room)
+    }
+    "${shortened}${suffix}"
+}
+
+/// Gives the conversation a title of the user's own. An empty one after cleaning changes nothing.
+pub fn Session.set_title(mut session: Session, text: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { SessionError } {
+    let wanted = clean_title(text)
+    if wanted.is_empty() {
+        fail SessionError { message: "${NO_TITLE}" }
+    }
+    if wanted == session.title {
+        return
+    }
+    let record = new_record("system", "${TITLE_HEADER}${wanted}", .Some(title_metadata())) catch {
+        errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
+    }
+    append(session, Record { hidden: .Some(true), ..record })?
+    session.title = wanted
+}
+
+/// Removes the titles of a conversation, as `/clear` forgets the rest of it.
+pub fn Session.clear_title(mut session: Session) needs { std.sys.Fs } fails { SessionError } {
+    let path = session.transcript_path()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let kept = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let end = pos
+        while end < text.len() && text.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end < text.len() { end + 1 } else { end }
+        let line = text[pos..end]
+        let parsed: Option<Record> = if line.is_empty() { .None } else { try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None } }
+        if !(parsed is .Some(record) && is_title(record)) {
+            kept.push(text[pos..line_end])
+        }
+        pos = line_end
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(kept)) catch { error => fail failure("Could not save the conversation", error) }
+    session.title = ""
+}
