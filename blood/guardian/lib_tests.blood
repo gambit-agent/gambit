@@ -13,7 +13,27 @@ layer Fake(
         gambit.providers.Turn {
             message: gambit.providers.assistant_message(.Some(reply.clone()), []),
             usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
-            finish_reason: .None,
+            finish_reason: .Some("stop"),
+            model: .None,
+            reasoning: "",
+        }
+    }
+}
+
+
+layer Ends(move reply: str, move finish: Option<str>, with_call: bool): Reviewer {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let calls: Vec<gambit.providers.ToolCall> = if with_call {
+            [gambit.providers.ToolCall { id: "c", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{}" } }]
+        } else { [] }
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(reply.clone()), calls),
+            usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
+            finish_reason: finish.clone(),
             model: .None,
             reasoning: "",
         }
@@ -175,6 +195,34 @@ test "text of the call cannot break out of the untrusted block" {
             assert escaped
         }
         let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+
+test "only a normal finish without tool calls may allow" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let run = bash("npm test")
+        let ctx = context(LIMIT_NS)
+        let finishes: Vec<Option<str>> = [Option.None, Option.Some("length"), Option.Some("content_filter"), Option.Some("max_tokens"), Option.Some("tool_calls")]
+        for finish in finishes {
+            provide { Ends(ALLOW.clone(), finish.clone(), false) } {
+                let judged = decide(.Normal, .None, run, facts_of(run), ctx, watch, { => false })
+                assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty()
+            }
+        }
+        provide { Ends(ALLOW.clone(), Option.Some("stop"), true) } {
+            let judged = decide(.Normal, .None, run, facts_of(run), ctx, watch, { => false })
+            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty()
+        }
+        provide { Ends(ALLOW.clone(), Option.Some("stop"), false) } {
+            assert decide(.Normal, .None, run, facts_of(run), ctx, watch, { => false }).outcome is .Allow
+        }
+        provide { Ends(ALLOW.clone(), Option.Some("end_turn"), false) } {
+            assert decide(.Normal, .None, run, facts_of(run), ctx, watch, { => false }).outcome is .Allow
+        }
         let _ = std.sync.Mutex.into_inner(move slot)
     }
 }
