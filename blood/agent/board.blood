@@ -141,7 +141,7 @@ pub enum Work {
     Workflow(FlowWork),
     /// `config` is what its check runs with.
     Loop { one: gambit.loops.Loop, config: AgentConfig },
-    Side(SideWork),
+    Side(SidePlace),
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -233,11 +233,12 @@ pub struct BoardState {
     snapshot_wanted: bool = false,
     snapshot_claiming: bool = false,
     snapshot_ready: bool = false,
+    /// The conversation it was asked from. No other may answer.
+    snapshot_of: str = "",
     /// Requests can be canceled; an offer from an older one is thrown away.
     snapshot_gen: u64 = 0,
     snapshot_claim_gen: u64 = 0,
-    /// Tasks stopped before they were put on the board, such as a side conversation closed at once.
-    pending_stops: Vec<str> = [],
+    coming: Vec<Coming> = [],
 }
 
 pub fn BoardState.new() -> BoardState { BoardState {} }
@@ -378,13 +379,9 @@ pub fn Board.stop(board: Board, id: str) {
     board.state.with { mut state =>
         let ids: Vec<str> = [id.clone()]
         let at: u64 = 0
-        let found = false
         while at < ids.len() {
             for i in 0..state.entries.len() {
                 if state.entries[i].task.id == ids[at] {
-                    if at == 0 {
-                        found = true
-                    }
                     state.entries[i].stop = true
                     // Nobody else would end one that waits for a place. Any other has been called already.
                     if state.entries[i].task.status is .Waiting && !state.entries[i].has_room && state.entries[i].work is .Agent(work) && !work.batch.is_empty() {
@@ -396,9 +393,10 @@ pub fn Board.stop(board: Board, id: str) {
             }
             at += 1
         }
-        // It may be added in a moment, such as a side conversation that is still being prepared.
-        if !found && !state.pending_stops.contains(id) {
-            state.pending_stops.push(id.clone())
+        for i in 0..state.coming.len() {
+            if state.coming[i].id == id {
+                state.coming[i].stop = true
+            }
         }
     }
     for number in waiting {
@@ -424,7 +422,15 @@ pub fn Board.post(board: Board, id: str, letter: Letter) -> bool {
             state.mail.push(letter.clone())
             return true
         }
-        let .Some(i) = find_entry(state, id) else { return false }
+        let .Some(i) = find_entry(state, id) else {
+            for k in 0..state.coming.len() {
+                if state.coming[k].id == id && !state.coming[k].stop {
+                    state.coming[k].letters.push(letter.clone())
+                    return true
+                }
+            }
+            return false
+        }
         if state.entries[i].reads {
             state.entries[i].mail.push(letter.clone())
         }
@@ -561,14 +567,15 @@ fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
             return .None
         }
         let is_side = state.entries[i].task.kind is .Side
-        match state.entries[i].work.clone() {
-            .Agent(old) => {
-                let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
-                let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
-                state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+        if is_side {
+            if !ask_side(mut state, i, prompt) {
+                return .None
             }
-            .Side(old) => state.entries[i].work = .Side(SideWork { prompt: prompt.clone(), ..old }),
-            _ => return .None,
+        } else {
+            let .Agent(old) = state.entries[i].work.clone() else { return .None }
+            let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
+            let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
+            state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
         }
         state.entries[i].reads = true
         state.entries[i].stop = false

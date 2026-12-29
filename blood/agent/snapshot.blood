@@ -7,58 +7,35 @@ fn free_messages(move messages: Vec<gambit.providers.Message>) -> u64 {
     messages.len()
 }
 
-/// Says that a side conversation wants a new snapshot of the main conversation.
-pub fn Board.want_snapshot(board: Board) {
-    let old = board.state.with { mut state =>
+/// Says that a side conversation wants a new snapshot of the main conversation `session`. Answers
+/// with the number of the request.
+fn Board.want_snapshot(board: Board, session: str) -> u64 {
+    let (old, gen) = board.state.with { mut state =>
         let old = std.mem.replace(mut state.snapshot, [])
         state.snapshot_gen += 1
+        state.snapshot_of = session.clone()
         state.snapshot_wanted = true
         state.snapshot_ready = false
         state.snapshot_claiming = false
-        old
+        (old, state.snapshot_gen)
     }
     let _ = free_messages(old)
     board.changed.ring_all()
+    gen
 }
 
-/// Takes a snapshot offered before this call.
-fn Board.pre_offered(board: Board) -> Option<Vec<gambit.providers.Message>> {
-    board.state.with { mut state =>
-        if state.snapshot_ready && !state.snapshot_wanted {
-            state.snapshot_ready = false
-            .Some(std.mem.replace(mut state.snapshot, []))
-        } else {
-            .None
-        }
-    }
-}
-
-/// Takes a snapshot of the main conversation, asking for one when none is ready.
-pub fn Board.take_snapshot(board: Board) -> Vec<gambit.providers.Message> {
-    board.take_snapshot_within(0) ?? []
-}
-
-/// Takes a snapshot, or gives up after `timeout_ns` (0 waits without end). On timeout the request
-/// is canceled, so an offer that comes later is discarded.
-pub fn Board.take_snapshot_within(board: Board, timeout_ns: u64) -> Option<Vec<gambit.providers.Message>> {
-    match board.pre_offered() {
-        .Some(messages) => return .Some(messages),
-        .None => (),
-    }
-    board.want_snapshot()
-    let gen = board.state.with { state => state.snapshot_gen }
-    let end = if timeout_ns == 0 { 0 } else { std.perf.now_ns() + timeout_ns }
+/// Takes a snapshot of the conversation `session`, or gives up after `timeout_ns`. `asked` is called
+/// once it can be offered, to wake whoever has it. After a timeout an offer is thrown away.
+pub fn Board.take_snapshot(board: Board, session: str, timeout_ns: u64, asked: || -> ()) -> Option<Vec<gambit.providers.Message>> {
+    let gen = board.want_snapshot(session)
+    asked()
+    let end = std.perf.now_ns() + timeout_ns
     loop {
-        let current = board.state.with { state => state.snapshot_gen }
-        if current != gen {
-            return .None
-        }
+        let seen = board.changed.count()
         let taken: Option<Vec<gambit.providers.Message>> = board.state.with { mut state =>
-            if state.snapshot_ready {
+            if state.snapshot_ready && state.snapshot_gen == gen {
                 state.snapshot_ready = false
                 .Some(std.mem.replace(mut state.snapshot, []))
-            } else if state.closing {
-                .Some([])
             } else {
                 .None
             }
@@ -68,12 +45,11 @@ pub fn Board.take_snapshot_within(board: Board, timeout_ns: u64) -> Option<Vec<g
             .None => (),
         }
         let now = std.perf.now_ns()
-        if end != 0 && now >= end {
+        if now >= end || board.is_closing() {
             board.cancel_snapshot(gen)
             return .None
         }
-        let wait = if end == 0 { LOOK_AGAIN_NS } else { std.num.min(LOOK_AGAIN_NS, end - now) }
-        board.changed.wait(wait)
+        board.changed.wait_since(seen, std.num.min(LOOK_AGAIN_NS, end - now))
     }
 }
 
@@ -98,16 +74,16 @@ fn Board.cancel_snapshot(board: Board, gen: u64) {
     }
 }
 
-/// Copies the main messages for a side conversation that asked for them. Nothing is copied when
-/// nobody asked. The copy is made outside the board lock.
-pub fn Board.offer_snapshot(board: Board, messages: Vec<gambit.providers.Message>) {
-    board.offer_snapshot_prefix(messages, messages.len())
+/// Copies the messages of the conversation `session` for a side conversation that asked for them.
+/// Nothing is copied when nobody asked. The copy is made outside the board lock.
+pub fn Board.offer_snapshot(board: Board, session: str, messages: Vec<gambit.providers.Message>) {
+    board.offer_snapshot_prefix(session, messages, messages.len())
 }
 
 /// The same for the first `upto` messages, such as the last request while tool calls run.
-pub fn Board.offer_snapshot_prefix(board: Board, messages: Vec<gambit.providers.Message>, upto: u64) {
+fn Board.offer_snapshot_prefix(board: Board, session: str, messages: Vec<gambit.providers.Message>, upto: u64) {
     let claimed: Option<u64> = board.state.with { mut state =>
-        if state.snapshot_wanted && !state.snapshot_claiming {
+        if state.snapshot_wanted && !state.snapshot_claiming && state.snapshot_of == session {
             state.snapshot_claiming = true
             state.snapshot_claim_gen = state.snapshot_gen
             .Some(state.snapshot_gen)

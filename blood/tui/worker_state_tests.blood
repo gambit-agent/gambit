@@ -24,6 +24,8 @@ priv fn state_wait_done(inbox: std.sync.Channel<Msg>) -> bool {
     }
 }
 
+priv fn state_wake(requests: std.sync.Channel<Job>) { let _ = requests.try_send(Job.OfferToSide) }
+
 test "the main messages side sees follow open, new and compact" {
     provide {
         std.sys.Host,
@@ -93,16 +95,18 @@ test "the main messages side sees follow open, new and compact" {
             }
             let _ = requests.try_send(Job.Compact { focus: "" })
             assert state_wait_done(inbox)
-            let compacted = board.take_snapshot()
+            let compacted = board.take_snapshot(current.id, 5_000_000_000, { => state_wake(requests) }) ?? []
             assert compacted.len() < before.len()
             assert compacted.any({ message => (message.content ?? "").starts_with("[Context compaction]") })
             let _ = requests.try_send(Job.OpenSession { id: other.id.clone() })
             assert state_wait_opened(inbox) == .Some(other.id.clone())
-            let opened = board.take_snapshot()
+            let opened = board.take_snapshot(other.id, 5_000_000_000, { => state_wake(requests) }) ?? []
             assert opened == other_messages
             let _ = requests.try_send(Job.NewSession)
-            assert state_wait_opened(inbox).is_some()
-            assert board.take_snapshot().is_empty()
+            let .Some(started) = state_wait_opened(inbox) else { assert false; return }
+            assert board.take_snapshot(started, 5_000_000_000, { => state_wake(requests) }) == .Some([])
+            // The one before is not open any more.
+            assert board.take_snapshot(other.id, 100_000_000, { => state_wake(requests) }).is_none()
             std.tasks.Task.cancel(move worker)
         }
         std.sync.Channel.close(requests)

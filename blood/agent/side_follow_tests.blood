@@ -1,0 +1,112 @@
+namespace gambit.agent
+
+priv fn side_keys() -> gambit.accounts.Keys { gambit.accounts.Keys { data_dir: "", home: "", variables: [("OPENROUTER_API_KEY", "x")] } }
+
+/// Takes what comes to the board, as the dispatcher does: work is really run, and requests to the
+/// model are noted and answered with their number.
+priv fn play_dispatcher(board: Board, runs: std.sync.Sink<u64>, seen: std.sync.Mutex<Vec<gambit.providers.ChatRequest>>) {
+    loop {
+        let number = board.queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let asked: Option<gambit.providers.ChatRequest> = board.state.with { mut state => if wire_at(state, number) is .Some(at) { std.mem.take(mut state.wires[at].request) } else { .None } }
+        let .Some(request) = asked else {
+            let _ = runs.try_send(number)
+            continue
+        }
+        let count = seen.with { mut all =>
+            all.push(request.clone())
+            all.len()
+        }
+        answer_wire(board, number, .Ok(gambit.providers.Turn { model: .None, message: gambit.providers.assistant_message(.Some("answer ${count}"), []), usage: gambit.providers.Usage { prompt_tokens: 1, cost: 0.5 }, reasoning: "", finish_reason: .None }))
+    }
+}
+
+/// Waits for the end of a side conversation. Answers with what came of it.
+priv fn how_it_ended(board: Board, id: str) -> str {
+    let started = std.perf.now_ns()
+    while std.perf.now_ns() - started < 5_000_000_000 {
+        if board.task(id) is .Some(task) && task.status.is_over() {
+            return "${task.status.word()}: ${if task.error.is_empty() { board.output(id) } else { task.error.clone() }}"
+        }
+        board.pause()
+    }
+    "it never ended"
+}
+
+/// Runs `body` with a board whose work is carried out. Answers with what `body` saw and what the
+/// model was asked: a test cannot assert in here.
+priv fn with_sides(body: |Board| -> Vec<str>) -> (Vec<str>, Vec<gambit.providers.ChatRequest>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, http.Tls, http.Client, Archive } {
+    let seen = std.sync.Mutex.new<Vec<gambit.providers.ChatRequest>>([])
+    let runs = std.sync.Channel.new<u64>(0)
+    let sink = runs.sink()
+    let told: Vec<str> = []
+    let _ = with_board({ board =>
+        board.open("s")
+        told = scope {
+            let dispatcher = fork { play_dispatcher(board, sink, seen) }
+            let runner = fork {
+                loop {
+                    let number = runs.recv() catch { std.sync.ChannelClosed { .. } => break }
+                    run_work(board, number)
+                }
+            }
+            let told = body(board)
+            std.sync.Channel.close(board.queue)
+            std.sync.Channel.close(runs)
+            std.tasks.Task.join_ok(move dispatcher)
+            std.tasks.Task.join_ok(move runner)
+            told
+        }
+    })
+    std.sync.Sink.release<u64>(move sink)
+    std.sync.Channel.release(move runs)
+    (told, std.sync.Mutex.into_inner(move seen))
+}
+
+priv fn side_config() -> AgentConfig { AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "x/m", session: "s", system_prompt: "SYS", keys: side_keys() } }
+
+test "a side conversation goes on for three questions, and leaves the main one its mail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.DnsLookup, http.TlsNone } {
+        let (told, seen) = with_sides({ board =>
+            let (task, side) = side_work(side_config(), "side-1", [gambit.providers.user_message("main")], "one")
+            board.add_side(task, move side)
+            let told: Vec<str> = [how_it_ended(board, "side-1")]
+            // The user writes to the main turn while the side goes on.
+            let _ = board.post("", Letter.User { text: "a note for the main turn" })
+            for question in ["two", "three"] {
+                told.push(if board.write_to("side-1", question) { how_it_ended(board, "side-1") } else { "refused" })
+            }
+            for letter in board.take("") {
+                told.push(letter_text(letter))
+            }
+            told
+        })
+        assert std.text.join(told, "|") == "completed: answer 1|completed: answer 2|completed: answer 3|a note for the main turn"
+        assert seen.len() == 3
+        let last: Vec<str> = seen[2].messages.map { message => (message.content ?? "").clone() }
+        assert last.len() == 6 && last[0] == "main" && last[1].contains(SIDE_NOTE) && last[1].ends_with("one")
+        assert last[2..].to_vec() == ["answer 1", "two", "answer 2", "three"]
+        for request in seen {
+            assert request.model == "x/m" && request.system == "SYS" && request.conversation == "s" && !request.snapshot_source
+        }
+    }
+}
+
+test "a side conversation never reads the mail of the main one, whatever its config says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.DnsLookup, http.TlsNone } {
+        let (told, seen) = with_sides({ board =>
+            let _ = board.post("", Letter.User { text: "for the main turn" })
+            // As the main conversation: without a name, and not marked as a side.
+            board.add_side(Task { id: "side-1", kind: .Side, title: "q", status: .Waiting, background: false, session: "s" }, SideWork { history: [], prompt: "q", config: side_config() })
+            let told: Vec<str> = [how_it_ended(board, "side-1")]
+            // Nobody has its work, so there is nothing to run in its place.
+            board.drop_side("side-1")
+            told.push(if board.write_to("side-1", "again") { "went on" } else { "refused" })
+            for letter in board.take("") {
+                told.push(letter_text(letter))
+            }
+            told
+        })
+        assert std.text.join(told, "|") == "completed: answer 1|refused|for the main turn"
+        assert seen.len() == 1 && !seen[0].messages.any({ message => (message.content ?? "").contains("for the main turn") }) && !seen[0].snapshot_source
+    }
+}

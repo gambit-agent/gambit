@@ -1,9 +1,6 @@
 /// The task that runs turns and everything else that waits: files, network and the user's answers.
 namespace gambit.tui
 
-/// How often the worker looks whether a side conversation asked for the main messages.
-const SIDE_LOOK_NS: u64 = 20_000_000
-
 /// What both threads look at while a turn runs.
 pub struct Controls {
     pub stop: std.sync.Atomic<bool>,
@@ -498,16 +495,10 @@ pub fn work(
     ready.open_board(board, session)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     loop {
-        let job: Option<Job> = match requests.recv_timeout(SIDE_LOOK_NS) {
-            .Ok(found) => .Some(found.clone()),
-            .Err(.Closed) => return,
-            .Err(_) => .None,
+        let job = requests.recv() catch {
+            std.sync.ChannelClosed { .. } => return
         }
-        let .Some(found) = job else {
-            board.offer_snapshot(messages)
-            continue
-        }
-        match found {
+        match job {
             .Run(prompt) => {
                 messages = run_turn(desk, board, mut ready, session, std.mem.take(mut messages), gambit.launch.start_message(ready, prompt, board.tasks(session.id)), source).0
                 source = ""
@@ -697,8 +688,10 @@ pub fn work(
             .ListHooks => tell(line, Msg.Note { text: gambit.launch.describe_hooks(ready) }),
             .ListLanguageServers => tell(line, Msg.Note { text: board.outer.lsp.describe() }),
             .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
+            // As after every job.
+            .OfferToSide => (),
         }
-        board.offer_snapshot(messages)
+        board.offer_snapshot(session.id, messages)
         publish_side(desk, ready)
     }
 }

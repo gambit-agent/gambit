@@ -210,13 +210,13 @@ test "opening another conversation always stops the side conversation" {
     // The task list has not seen it yet.
     assert s.tasks.is_empty()
     apply_msg(mut s, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
-    assert s.side.is_empty() && s.stops == ["side-1"]
+    assert s.side.is_empty() && s.drops == ["side-1"] && s.stops.is_empty()
     let other = side_state()
     let _ = side_enter(mut other, "/side two")
     other.side_start = .None
     other.tasks = [side_task(.Completed)]
     apply_msg(mut other, .Opened { id: "s3", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
-    assert other.side.is_empty() && other.stops == ["side-1"]
+    assert other.side.is_empty() && other.drops == ["side-1"]
 }
 
 test "side conversations have a line of their own in the cost, and are no agents" {
@@ -230,4 +230,78 @@ test "side conversations have a line of their own in the cost, and are no agents
     // Those of another conversation do not count in this one.
     apply_msg(mut s, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
     assert s.beside == gambit.usage.Totals {} && sidebar_rows(s).is_empty()
+}
+
+priv fn side_with_board(body: |gambit.agent.Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = gambit.agent.Outer { mcp, lsp }
+    body(gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer })
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+priv fn side_of(session: str) -> gambit.agent.AgentConfig { gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: session.clone() } }
+
+test "a side conversation waits for the conversation it was asked in, and never takes another" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ran = side_with_board({ board =>
+            let base = std.sync.Mutex.new(side_of("old"))
+            // The new conversation is on the screen, but the worker is not there yet.
+            board.expect_side("side-1")
+            let found = scope {
+                let worker = fork {
+                    board.pause()
+                    base.with { mut kept => kept = side_of("new") }
+                }
+                let found = base_for(board, base, SideRequest { id: "side-1", session: "new", question: "q" })
+                std.tasks.Task.join_ok(move worker)
+                found
+            }
+            assert found is .Some(config) && config.session == "new"
+            // One that was dropped on its way does not wait at all.
+            board.expect_side("side-2")
+            board.drop_side("side-2")
+            let started = std.perf.now_ns()
+            assert base_for(board, base, SideRequest { id: "side-2", session: "old", question: "q" }).is_none() && std.perf.now_ns() - started < 1_000_000_000
+            let _ = std.sync.Mutex.into_inner(move base)
+        })
+        assert ran
+    }
+}
+
+test "a side conversation that goes with its conversation says so" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side one")
+    apply_msg(mut s, .Opened { id: "s2", blocks: [Block { kind: .User, text: "other" }], tokens: 0, goal: "", used: gambit.providers.Usage {} })
+    assert s.blocks.len() == 2 && s.blocks[1].text.contains("/side was closed") && s.zoom.is_none()
+    // One that had answered, or was closed before, is not worth a word.
+    let done = side_state()
+    let _ = side_enter(mut done, "/side one")
+    done.tasks = [side_task(.Completed)]
+    apply_msg(mut done, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
+    let left = side_state()
+    let _ = side_enter(mut left, "/side one")
+    leave_side(mut left)
+    apply_msg(mut left, .Opened { id: "s2", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
+    assert done.blocks.is_empty() && left.blocks.is_empty()
 }

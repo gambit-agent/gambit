@@ -96,24 +96,52 @@ pub fn side_key(mut s: AppState, ev: tui.KeyEvent) -> bool {
 @derive(std.Eq, std.Show)
 pub struct SideRequest {
     pub id: str,
+    /// The conversation it was asked in.
+    pub session: str,
     pub question: str,
 }
 
+/// How long the worker may take to open the conversation that is on the screen already.
+const OPENING_NS: u64 = 10_000_000_000
+
+/// What a side conversation starts from, once it belongs to the conversation it was asked in. `.None`
+/// when that is not to be, or when nobody wants it any more.
+fn base_for(board: gambit.agent.Board, side_base: std.sync.Mutex<gambit.agent.AgentConfig>, request: SideRequest) -> Option<gambit.agent.AgentConfig> {
+    let end = std.perf.now_ns() + OPENING_NS
+    while board.is_expected(request.id) && !board.is_closing() && std.perf.now_ns() < end {
+        let found: Option<gambit.agent.AgentConfig> = side_base.with { agent => if agent.session == request.session { .Some(agent.clone()) } else { .None } }
+        if found.is_some() {
+            return found
+        }
+        board.pause()
+    }
+    .None
+}
+
 /// Starts side conversations in a task of its own, so the UI and the board stay free while the
-/// snapshot is copied and the work is put together.
+/// snapshot is copied and the work is put together. `jobs` wakes the worker, which has the main
+/// conversation while no turn runs.
 pub fn run_sides(
     requests: std.sync.Channel<SideRequest>,
     board: gambit.agent.Board,
     side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
+    jobs: std.sync.Sink<Job>,
     inbox: std.sync.Sink<Msg>,
     waker: terminal.Waker,
 ) needs { terminal.TermWakeSys, std.sys.Fs } {
     let line = Line { inbox, waker }
     loop {
         let request = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let base = side_base.with { agent => agent.clone() }
-        if !gambit.launch.start_side(board, base, request.id, request.question) {
-            tell(line, Msg.Fault { text: "The side conversation could not start." })
+        let is_started = if base_for(board, side_base, request) is .Some(base) {
+            gambit.launch.start_side(board, base, request.id, request.question, { =>
+                let _ = jobs.try_send(Job.OfferToSide)
+            })
+        } else {
+            false
         }
+        if !is_started && board.is_expected(request.id) {
+            tell(line, Msg.Agent { id: request.id.clone(), event: gambit.agent.Event.Warning { text: "This side conversation could not start. Ask again with /side." } })
+        }
+        board.expect_no_side(request.id)
     }
 }

@@ -28,11 +28,24 @@ fn pass_on(
     if std.mem.take(mut s.reply) is .Some(reply) {
         let _ = answers.try_send(reply)
     }
+    if std.mem.take(mut s.side_start) is .Some(question) {
+        // From here on the user can write to it and stop it.
+        board.expect_side(s.side)
+        if side_requests.try_send(SideRequest { id: s.side.clone(), session: s.session.clone(), question }).is_err() {
+            board.expect_no_side(s.side)
+            fault(mut s, "The side conversation could not start.")
+        }
+    }
     for (id, text) in std.mem.take(mut s.letters) {
         if id.is_empty() {
             let _ = board.post("", gambit.agent.Letter.User { text: text.clone() })
         } else if !board.write_to(id, text) {
-            fault(mut s, "The agent cannot be reached any more.")
+            if is_side_id(s, id) {
+                // Where it was written.
+                change(mut s, id, { mut blocks => blocks.push(Block { kind: .Failure, text: "This side conversation has ended. Ask again with /side." }) })
+            } else {
+                fault(mut s, "The agent cannot be reached any more.")
+            }
         }
     }
     if std.mem.replace(mut s.wants_back, false) && !s.waiting.is_empty() {
@@ -46,10 +59,8 @@ fn pass_on(
     for id in std.mem.take(mut s.stops) {
         board.stop(id)
     }
-    if std.mem.take(mut s.side_start) is .Some(question) {
-        if s.side.is_empty() || side_requests.try_send(SideRequest { id: s.side.clone(), question }).is_err() {
-            fault(mut s, "The side conversation could not start.")
-        }
+    for id in std.mem.take(mut s.drops) {
+        board.drop_side(id)
     }
     for text in std.mem.take(mut s.typed) {
         let _ = chores.try_send(.KeepInput(text.clone()))
@@ -238,7 +249,7 @@ fn run_tui(options: Options) -> u8 needs {
             answer_agents(gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, answers, asking, inbox_sink, waker, controls, ready, side_base)
         }
         let sides = fork {
-            run_sides(side_requests, gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, side_base, inbox_sink, waker)
+            run_sides(side_requests, gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, side_base, request_sink, inbox_sink, waker)
         }
         let loader = fork {
             assist(chores, inbox_sink, waker, ready, gambit.mcp.Hub { state: links, queue: calls, changed: linked }, clipboard)
