@@ -143,12 +143,23 @@ issued for over HTTPS (or loopback HTTP), and redirects are not followed with
 it. JSON-RPC error messages in 4xx answers are shown, except that 401 and 403
 mark the server as needing sign-in.
 
-The token is renewed before it runs out and once after a `401`. Renewals are
-coordinated with a lock file, so many calls at once, agents beside the
-conversation, and two Gambit processes make one renewal. A refused renewal
-marks the server as needing sign-in again and is not retried in a loop. A
-`403` with `insufficient_scope` also needs a new sign-in, with the wider scope
-joined to the scope granted before.
+The token is renewed before it runs out and once after a `401`. Each server's
+renewal has a lock of its own, so many calls at once, agents beside the
+conversation and two Gambit processes make one request for the same token, and a
+server that has no token or nothing to renew never waits for another server's
+authorization server. The token file itself is locked only while it is read,
+changed and written. Signing out during a renewal wins: the renewed token is not
+written back. A token's life is cut to thirty days, whatever the server says.
+
+A server is known by its address, query included: `https://host/mcp?tenant=a` and
+`https://host/mcp?tenant=b` have sign-ins of their own, and the query is sent as
+part of `resource`. Metadata may name the server without the query, or with the
+same one.
+
+When another Gambit signs in, a server that waited for sign-in is connected
+again at its next use. `list-mcp-servers` says `hasAuth: true` for a server with
+a sign-in. A server that needs sign-in has no tools for the model; a call of one
+of its tools then says which server needs `/mcp login`.
 
 ## Management tools
 
