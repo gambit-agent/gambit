@@ -240,12 +240,42 @@ priv fn path_covers(guard_body: str, allow_body: str) -> bool {
     true
 }
 
+/// Tools that one rule may be about: a rule for `Read` also covers searches, one for `Edit` every change.
+priv fn kin_of(tool: str) -> str {
+    match tool {
+        "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" => "read",
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit",
+        _ => tool.clone(),
+    }
+}
+
+/// Notes the deny and ask rules of a settings file that cannot be converted. What it allows, or
+/// another settings file does, must not get past them.
+priv fn note_guards(base: str, file: str, user_settings: bool, mut guards: Vec<(str, str)>) needs { std.sys.Fs } {
+    if !stays_in(base, file) {
+        return
+    }
+    let .Ok(.Some(value)) = read_json_capped(file, MAX_JSON_BYTES) else { return }
+    let .Some(lists) = field(value, "permissions") else { return }
+    for action in ["deny", "ask"] {
+        let .Some(given) = field(lists, action) else { continue }
+        if !given.is_array() {
+            continue
+        }
+        for original in texts_in_list(given) {
+            if !original.is_empty() && convert_rule(original, false, user_settings).is_err() {
+                guards.push((action.clone(), original.clone()))
+            }
+        }
+    }
+}
+
 /// Whether a denied or asked rule of Claude Code that was not imported could cover an allow rule.
 /// True when it certainly does or when that cannot be told.
 priv fn guard_covers(guard_rule: str, allow_rule: str) -> bool {
     let (guard_tool, guard_body, guard_ok) = content_of(guard_rule)
     let (allow_tool, allow_body, allow_ok) = content_of(allow_rule)
-    if guard_tool.is_empty() || guard_tool != allow_tool {
+    if guard_tool.is_empty() || kin_of(guard_tool) != kin_of(allow_tool) {
         return false
     }
     if !guard_ok || !allow_ok {
@@ -253,7 +283,7 @@ priv fn guard_covers(guard_rule: str, allow_rule: str) -> bool {
     }
     match guard_tool {
         "Bash" => bash_covers(guard_body, allow_body),
-        "Read" | "Edit" | "Glob" | "Grep" => path_covers(guard_body, allow_body),
+        "Read" | "Edit" | "Write" | "Glob" | "Grep" => path_covers(guard_body, allow_body),
         _ => true,
     }
 }
@@ -263,10 +293,10 @@ priv fn collect_candidates(
     place: str,
     user_settings: bool,
     can_take: bool,
+    guards: Vec<(str, str)>,
     mut entries: Vec<Entry>,
     mut candidates: Vec<Candidate>,
 ) {
-    let refused_guards: Vec<(str, str)> = []
     for action in ["deny", "ask", "allow"] {
         let .Some(given) = field(lists, action) else { continue }
         if !given.is_array() {
@@ -296,7 +326,6 @@ priv fn collect_candidates(
             match convert_rule(original, for_allow, user_settings) {
                 .Err(why) => {
                     let detail = if action == "deny" || action == "ask" {
-                        refused_guards.push((action.clone(), original.clone()))
                         "${why}; this rule is missing from Gambit".clone()
                     } else {
                         why.clone()
@@ -306,9 +335,9 @@ priv fn collect_candidates(
                 .Ok(converted) => {
                     let covered_by = ""
                     if action == "allow" {
-                        for i in 0..refused_guards.len() {
-                            if guard_covers(refused_guards[i].1, original) {
-                                covered_by = "${refused_guards[i].0} ${refused_guards[i].1}".clone()
+                        for (guard_action, guard) in guards {
+                            if guard_covers(guard, original) {
+                                covered_by = "${guard_action} ${guard}"
                                 break
                             }
                         }
@@ -358,6 +387,7 @@ priv fn inspect_all_rules(
     root: str,
     data_dir: str,
     can_take: bool,
+    guards: Vec<(str, str)>,
     mut entries: Vec<Entry>,
     mut rules: Vec<RuleAdd>,
 ) needs { std.sys.Fs } {
@@ -366,7 +396,7 @@ priv fn inspect_all_rules(
         return
     }
     let candidates: Vec<Candidate> = []
-    collect_candidates(lists, place, user_settings, can_take, mut entries, mut candidates)
+    collect_candidates(lists, place, user_settings, can_take, guards, mut entries, mut candidates)
     let target = place_file(place, root, data_dir)
     let existing_result = existing_rules(place, root, data_dir)
     let existing_problem = match existing_result {
@@ -438,6 +468,7 @@ priv fn inspect_permissions(
     root: str,
     data_dir: str,
     can_take: bool,
+    guards: Vec<(str, str)>,
     mut entries: Vec<Entry>,
     mut rules: Vec<RuleAdd>,
 ) needs { std.sys.Fs } {
@@ -447,7 +478,7 @@ priv fn inspect_permissions(
     }
     let has_lists = field(perms, "deny").is_some() || field(perms, "ask").is_some() || field(perms, "allow").is_some()
     if has_lists {
-        inspect_all_rules(perms, place, user_settings, root, data_dir, can_take, mut entries, mut rules)
+        inspect_all_rules(perms, place, user_settings, root, data_dir, can_take, guards, mut entries, mut rules)
     }
     for (key, value) in object_entries(perms) {
         let name = key.clone()
@@ -495,6 +526,7 @@ priv fn inspect_settings(
     root: str,
     data_dir: str,
     can_take: bool,
+    guards: Vec<(str, str)>,
     mut entries: Vec<Entry>,
     mut hooks: Vec<HookAdd>,
     mut rules: Vec<RuleAdd>,
@@ -516,7 +548,7 @@ priv fn inspect_settings(
         inspect_env(env, mut entries)
     }
     if field(value, "permissions") is .Some(perms) {
-        inspect_permissions(perms, place, user_settings, root, data_dir, can_take, mut entries, mut rules)
+        inspect_permissions(perms, place, user_settings, root, data_dir, can_take, guards, mut entries, mut rules)
     }
     if field(value, "hooks") is .Some(hooks_value) {
         let hooks_file = if to_project { gambit.paths.resolve(root, PROJECT_HOOKS) } else { gambit.paths.join(data_dir, "hooks.json") }
@@ -543,9 +575,17 @@ priv fn inspect_all_settings(
     mut hooks: Vec<HookAdd>,
     mut rules: Vec<RuleAdd>,
 ) needs { std.sys.Fs } {
-    inspect_settings(claude_dir, gambit.paths.join(claude_dir, "settings.json"), "user settings", false, "everywhere", true, root, data_dir, true, mut entries, mut hooks, mut rules)
+    let personal = gambit.paths.join(claude_dir, "settings.json")
     let shared = gambit.paths.resolve(root, ".claude/settings.json")
-    inspect_settings(root, shared, "project settings", true, "project", false, root, data_dir, trusted, mut entries, mut hooks, mut rules)
     let local = gambit.paths.resolve(root, ".claude/settings.local.json")
-    inspect_settings(root, local, "local settings", true, "here", false, root, data_dir, trusted, mut entries, mut hooks, mut rules)
+    // First from all files: a deny of one of them also stops what another one allows.
+    let guards: Vec<(str, str)> = []
+    note_guards(claude_dir, personal, true, mut guards)
+    if trusted {
+        note_guards(root, shared, false, mut guards)
+        note_guards(root, local, false, mut guards)
+    }
+    inspect_settings(claude_dir, personal, "user settings", false, "everywhere", true, root, data_dir, true, guards, mut entries, mut hooks, mut rules)
+    inspect_settings(root, shared, "project settings", true, "project", false, root, data_dir, trusted, guards, mut entries, mut hooks, mut rules)
+    inspect_settings(root, local, "local settings", true, "here", false, root, data_dir, trusted, guards, mut entries, mut hooks, mut rules)
 }
