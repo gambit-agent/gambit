@@ -26,13 +26,16 @@ priv fn action_rank(action: str) -> u64 {
     }
 }
 
-priv fn rule_entries(lists: std.json.Value) -> Vec<(str, str)> {
+priv fn rule_entries(lists: std.json.Value) -> Result<Vec<(str, str)>, str> {
     let out: Vec<(str, str)> = []
     if !lists.is_object() {
-        return out
+        return .Err("the rules are not an object")
     }
     for action in ["deny", "ask", "allow"] {
         if field(lists, action) is .Some(given) {
+            if !given.is_array() {
+                return .Err("\"${action}\" is not a list")
+            }
             for text in texts_in_list(given) {
                 if !text.is_empty() {
                     out.push((action.clone(), text.clone()))
@@ -40,7 +43,7 @@ priv fn rule_entries(lists: std.json.Value) -> Vec<(str, str)> {
             }
         }
     }
-    out
+    .Ok(out)
 }
 
 /// Rules already in Gambit's store for one place, with their action.
@@ -52,7 +55,7 @@ priv fn existing_rules(place: str, root: str, data_dir: str) -> Result<Vec<(str,
             match read_json_capped(path, MAX_JSON_BYTES) {
                 .Err(why) => .Err(why),
                 .Ok(.None) => .Ok(out),
-                .Ok(.Some(file)) => .Ok(rule_entries(file)),
+                .Ok(.Some(file)) => rule_entries(file),
             }
         }
         _ => {
@@ -64,7 +67,7 @@ priv fn existing_rules(place: str, root: str, data_dir: str) -> Result<Vec<(str,
                     if place == "everywhere" {
                         match field(file, "everywhere") {
                             .None => .Ok(out),
-                            .Some(given) => if given.is_object() { .Ok(rule_entries(given)) } else { .Err("\"everywhere\" is not an object") },
+                            .Some(given) => if given.is_object() { rule_entries(given) } else { .Err("\"everywhere\" is not an object") },
                         }
                     } else {
                         let .Some(projects) = field(file, "projects") else { return .Ok(out) }
@@ -73,10 +76,9 @@ priv fn existing_rules(place: str, root: str, data_dir: str) -> Result<Vec<(str,
                         }
                         for (folder, lists) in object_entries(projects) {
                             if gambit.paths.same(folder, root) {
-                                if lists.is_object() {
-                                    out.append_move(rule_entries(lists))
-                                } else {
-                                    return .Err("the rules of this project are not an object")
+                                match rule_entries(lists) {
+                                    .Ok(found) => out.append_move(found),
+                                    .Err(why) => return .Err(why),
                                 }
                             }
                         }
@@ -213,7 +215,7 @@ priv fn path_covers(guard_body: str, allow_body: str) -> bool {
         return true
     }
     let guard_parts = path_parts(guard)
-    let allow_parts = path_parts(allow.clone())
+    let allow_parts = path_parts(allow)
     if guard_parts.is_empty() || allow_parts.is_empty() {
         return true
     }
@@ -283,9 +285,9 @@ priv fn collect_candidates(
             }
             if !can_take {
                 let detail = if action == "deny" || action == "ask" {
-                    "not taken: this folder is not trusted; this rule is missing from Gambit".clone()
+                    "not taken: this folder is not trusted; this rule is missing from Gambit"
                 } else {
-                    "not taken: this folder is not trusted".clone()
+                    "not taken: this folder is not trusted"
                 }
                 entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail })
                 continue
@@ -518,7 +520,7 @@ priv fn inspect_settings(
     }
     if field(value, "hooks") is .Some(hooks_value) {
         let hooks_file = if to_project { gambit.paths.resolve(root, PROJECT_HOOKS) } else { gambit.paths.join(data_dir, "hooks.json") }
-        inspect_hooks(hooks_value, label, to_project, hooks_file, can_take, disabled, user_settings, mut entries, mut hooks)
+        inspect_hooks(hooks_value, label, file, to_project, hooks_file, can_take, disabled, user_settings, mut entries, mut hooks)
     }
     let others: Vec<str> = []
     for (key, _) in object_entries(value) {
