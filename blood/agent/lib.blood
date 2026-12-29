@@ -247,6 +247,17 @@ fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hook
     outcome
 }
 
+/// What the model reads of a call whose results went to the user.
+const ANSWERED: str = "Done. The user has the results of all agents, as they follow."
+/// Asked after that, because only the model knows whether there is more to do. Nobody sees it.
+const MORE: str = "<gambit>Delivered. Does the request ask for a further piece of work that builds on this list, such as a change to files or a conclusion? If yes, go on with it. If no, the turn is over: answer only: Done. Checking or improving the list is not part of the request.</gambit>"
+
+/// Whether that is the answer to it.
+fn is_nothing(said: str) -> bool {
+    let word = said.trim().lower()
+    word.is_empty() || word == "done." || word == "done"
+}
+
 fn plain_result(text: str, ok: bool) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: text.clone(), ok } }
 
 /// A call that may run, and what goes with it.
@@ -511,6 +522,8 @@ pub fn run_prompt(
     let changed: Option<str> = .None
     let reminders: u64 = 0
     let limits = SkillLimits {}
+    // The results the user has just got, while the model is asked whether there is more to do.
+    let delivered: Option<str> = .None
     if cfg.given.active is .Some(active) {
         limits.add(active)
     }
@@ -564,7 +577,7 @@ pub fn run_prompt(
             conversation: if cfg.me.is_empty() { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
         }
         let asked = std.perf.now_ns()
-        let answer = try Model.step(request, true)
+        let answer = try Model.step(request, delivered.is_none())
         messages = std.mem.take(mut request.messages)
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
         let turn = match answer {
@@ -581,17 +594,92 @@ pub fn run_prompt(
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
-        if !Frontend.stopped() && (!turn.reasoning.trim().is_empty() || turn.message.original.is_some()) {
+        let handed = std.mem.take(mut delivered)
+        // Not when something else came after the question.
+        let was_asked = !messages.is_empty() && messages[messages.len() - 1].content == .Some(MORE)
+        let is_over = handed.is_some() && was_asked && calls.is_empty() && is_nothing(said)
+        if handed is .Some(list) {
+            if is_over {
+                // The question goes, and what the user got is what was said last.
+                messages.truncate(messages.len() - 1)
+                said = list.clone()
+            } else if !said.is_empty() {
+                Frontend.show(Event.Text { text: said.clone() })
+            }
+        }
+        if !is_over && !Frontend.stopped() && (!turn.reasoning.trim().is_empty() || turn.message.original.is_some()) {
             Frontend.show(Event.Thought { text: turn.reasoning.trim().clone(), original: turn.message.original.clone(), calls: calls.len() })
         }
-        if !said.is_empty() {
+        if !is_over && !said.is_empty() {
             Frontend.show(Event.Said { text: said.clone() })
         }
-        if !said.is_empty() || !calls.is_empty() {
+        if !is_over && (!said.is_empty() || !calls.is_empty()) {
             messages.push(if Frontend.stopped() { gambit.providers.assistant_message(turn.message.content.clone(), []) } else { turn.message.clone() })
         }
+        let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
+        let preamble = extract_tool_preamble(said, shows_thinking)
+        for call in calls {
+            if cfg.answer is .Some(wanted) && call.function.name == ANSWER_TOOL && (try std.json.Value.parse(call.function.arguments)) is .Ok(answer) {
+                let missing = missing_fields(wanted, answer)
+                if missing.is_empty() || reminders >= 2 {
+                    given = .Some(call.function.arguments.clone())
+                } else {
+                    // Whoever reads the answer counts on them.
+                    reminders += 1
+                    messages.push(gambit.providers.tool_message(call.id.clone(), "Your answer has no ${std.text.join(missing, ", ")}. Call ${ANSWER_TOOL} again with all fields."))
+                }
+                continue
+            }
+            let real = unwrap_call(waiting, call) catch {
+                gambit.tools.ToolError { message } => {
+                    messages.push(gambit.providers.tool_message(call.id.clone(), message.clone()))
+                    Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
+                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed })
+                    preamble = .None
+                    continue
+                }
+            }
+            Frontend.show(Event.ToolStart { call: real.clone(), preamble: preamble.clone() })
+            let (result, status) = if real.function.name == FIND_TOOLS {
+                match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
+                    .Ok(args) => (plain_result(find_tools(waiting, args), true), ToolStatus.Completed),
+                    .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
+                }
+            } else {
+                run_call(cfg, board, offered, real, mut limits)
+            }
+            let output = result.text.clone()
+            if result.answer is .Some(list) {
+                if calls.len() == 1 && cfg.answer.is_none() && !Frontend.stopped() {
+                    delivered = .Some(list.clone())
+                } else {
+                    output = "${list}\n\n${output}"
+                }
+            }
+            if result.cost > 0.0 {
+                let extra = gambit.providers.Usage { cost: result.cost }
+                usage = gambit.providers.usage_add(usage, extra)
+                spend(cfg, board, .Search, real.function.name, extra, context_tokens)
+            }
+            messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status })
+            // Only the first call of a step has the step's text as its reason.
+            preamble = .None
+        }
+        if given.is_some() {
+            break
+        }
+        if delivered is .Some(list) {
+            // As if the model had said it.
+            Frontend.show(Event.Text { text: list.clone() })
+            Frontend.show(Event.Said { text: list.clone() })
+            messages.push(gambit.providers.assistant_message(.Some(list.clone()), []))
+            messages.push(gambit.providers.user_message(MORE.clone()))
+            answers.push(list.clone())
+            continue
+        }
         if calls.is_empty() {
-            if !said.is_empty() {
+            if !is_over && !said.is_empty() {
                 answers.push(said.clone())
             }
             if Frontend.stopped() {
@@ -644,52 +732,6 @@ pub fn run_prompt(
                 break
             }
             continue
-        }
-        let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
-        let preamble = extract_tool_preamble(said, shows_thinking)
-        for call in calls {
-            if cfg.answer is .Some(wanted) && call.function.name == ANSWER_TOOL && (try std.json.Value.parse(call.function.arguments)) is .Ok(answer) {
-                let missing = missing_fields(wanted, answer)
-                if missing.is_empty() || reminders >= 2 {
-                    given = .Some(call.function.arguments.clone())
-                } else {
-                    // Whoever reads the answer counts on them.
-                    reminders += 1
-                    messages.push(gambit.providers.tool_message(call.id.clone(), "Your answer has no ${std.text.join(missing, ", ")}. Call ${ANSWER_TOOL} again with all fields."))
-                }
-                continue
-            }
-            let real = unwrap_call(waiting, call) catch {
-                gambit.tools.ToolError { message } => {
-                    messages.push(gambit.providers.tool_message(call.id.clone(), message.clone()))
-                    Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed })
-                    preamble = .None
-                    continue
-                }
-            }
-            Frontend.show(Event.ToolStart { call: real.clone(), preamble: preamble.clone() })
-            let (result, status) = if real.function.name == FIND_TOOLS {
-                match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
-                    .Ok(args) => (plain_result(find_tools(waiting, args), true), ToolStatus.Completed),
-                    .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
-                }
-            } else {
-                run_call(cfg, board, offered, real, mut limits)
-            }
-            let output = result.text.clone()
-            if result.cost > 0.0 {
-                let extra = gambit.providers.Usage { cost: result.cost }
-                usage = gambit.providers.usage_add(usage, extra)
-                spend(cfg, board, .Search, real.function.name, extra, context_tokens)
-            }
-            messages.push(gambit.providers.tool_message(call.id.clone(), output.clone()))
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status })
-            // Only the first call of a step has the step's text as its reason.
-            preamble = .None
-        }
-        if given.is_some() {
-            break
         }
         if Outside.errors(false) is .Some(found) {
             messages.push(hear(Letter.Problems { text: found }))

@@ -17,7 +17,7 @@
 | `activateSkill`, `slashCommand` | Load a skill; use a command from a file |
 | `askUserQuestion` | Ask 1 to 4 questions with choices. Only in the terminal UI |
 | `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. Only in the terminal UI |
-| `spawnAgent`, `runAgents`, `sendMessage` | Start agents and write to them |
+| `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
 | `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
 | `workflow` | Run a script that has many agents work; see below |
@@ -62,7 +62,8 @@ Commands and agents can run in the background. `Ctrl+B` shows them. When an agen
 | `worker` | Limited changes and checks | Files, `bash`, the web, agents, skills and MCP servers |
 
 - An agent does not see the conversation: its prompt has to say everything. It never gets a tool its starter does not have.
-- `runAgents` starts up to 50 at once and runs 8 of them at the same time unless told otherwise (64 at most).
+- `runAgents` starts up to 50 with different assignments. `runForEach` has one agent do the same with each of up to 1,000 items or files: the agents fill in the fields of a text, and the user gets the list right away, without the model repeating it.
+- 32 explorers or 16 others of a batch work at the same time unless told otherwise (64 at most).
 - Agents can start agents, 5 levels deep. Each stops after 200 steps, or earlier when its file says so.
 - `@explorer`, `@worker`, `@reviewer` or the name of an own agent in a message has that agent do the work.
 - **Own agents** are Markdown files in `.gambit/agents/`, `.claude/agents/`, `~/.gambit/agents/` or `~/.claude/agents/`. `/agents` lists them with notes about settings that have no effect. The skill `gambit-config` has the format.
