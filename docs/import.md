@@ -7,6 +7,8 @@
 3. Read the list and press `Y` to take it, or `N` to leave everything as it is. Nothing is written before that.
 4. Rules that *allow* something come last, with a question of their own.
 
+![The list of what would be taken, before anything is written](images/import.png)
+
 | Command | Looks at |
 |---|---|
 | `/import` | All of it |

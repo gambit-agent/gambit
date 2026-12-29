@@ -80,6 +80,8 @@ In Normal and Accept edits mode, Gambit asks about many calls that are plainly h
 
 The reviewing model answers with **allow**, **ask** or **deny** and a reason. Allowed calls run, and denied ones do not. You see a line for each with the reason, and everything else asks you as before.
 
+![Auto-review allows running the tests and a commit, and denies a push](images/auto-review.png)
+
 - **It only stands in front of a question.** In Auto mode there are none, so it does nothing there. What a rule or a hook wants you to decide still comes to you, and so does everything in Plan mode. Text [typed into a program](#text-typed-into-a-program) is never judged by the reviewer either.
 - **`/approve`** allows the call it denied last, once. It runs when the model tries exactly that call again.
 - **When in doubt, you are asked:** when the answer makes no sense, the request fails or takes longer than 30 seconds, or the call is longer than 32 KB. After three denials in one turn you are asked as well. With `gambit -p`, where nobody can answer, such a call is refused.

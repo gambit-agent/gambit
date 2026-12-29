@@ -154,6 +154,8 @@ The model reads your message before its next step. In editors using ACP, a messa
 
 The answer comes in a view of its own, marked `SIDE`. It knows the conversation up to that moment, and the main work goes on.
 
+![A question and its answer in the side view, while the main work goes on](images/side.png)
+
 - **Ask more** by writing in that view. `Esc` closes it and stops an answer that is still being written, never the main work. `/side` alone opens the last one again.
 - **It only looks.** It can read and search files, ask language servers, and use the web, under your usual rules. It cannot change files, run commands or start agents, in any mode.
 - **Nothing of it enters the conversation.** `Ctrl+T` puts its last answer into the composer, if you want to use it there.
@@ -166,6 +168,9 @@ The answer comes in a view of its own, marked `SIDE`. It knows the conversation 
 
 - **`/rename Fix the login page`** gives the conversation a title, which `/resume` and the top line show. `/rename` alone shows the title. Without one, the first words you wrote stand for it. During a turn, the title changes when the turn ends.
 - **`/recap`** tells you what was asked, what is done and what is still open, for example when you come back after a break. It is one request to the model, and nothing of it is kept in the conversation.
+
+  ![A recap below the conversation: what was asked, done and left open](images/recap.png)
+
 - **`/export`** writes the conversation to a Markdown file, with the calls of tools in one line each and the changed files as diffs.
 
 | Example | Writes |
@@ -274,7 +279,9 @@ start the debugger for test/cart.test.js, stop in total() and tell me what sum i
 run npm init and answer its questions for a library called "carts"
 ```
 
-- The program runs in the background. `Ctrl+B` shows what it prints, and `x` there stops it.
+![Gambit types into a debugger: it sets a breakpoint, goes on, and looks at a variable](images/terminal.png)
+
+- The program runs in the background. `Ctrl+B` shows what it prints, and `x` there stops it. `Ctrl+O` shows what was typed and answered, as in the picture.
 - What Gambit types is checked like a command, by the permission mode and by [your rules](permissions.md#text-typed-into-a-program). The [sandbox](sandbox.md) holds for the program, too.
 - You cannot type into it yourself. For that, open another terminal.
 - The terminal has 24 rows and 80 columns, and the last 2,000 lines are kept. On Windows, Gambit types at most 4,000 bytes at once.
