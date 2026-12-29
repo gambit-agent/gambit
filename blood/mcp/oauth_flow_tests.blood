@@ -486,22 +486,23 @@ test "a server that needs sign-in is named for the model" {
     }
 }
 
+/// Every name leads to this computer.
+priv layer NamesLeadHere: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> { ["127.0.0.1"] }
+}
+
 test "a token handed to send for a plain address that is not loopback is left out" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NamesLeadHere, http.tls.Live } {
         assert token_url_allowed("http://127.0.0.1:80/mcp")
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth-plain")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
-        // The fake server listens on every interface, so that the machine's own address reaches it.
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+        // Only on loopback: for a server that others can reach, the firewall of Windows asks the user.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
         let port = std.sys.Net.local_port(listener)?
-        let lan: Vec<str> = (std.sys.Net.local_addrs()?).filter { ip => ip != std.sys.Ipv4Addr.LOCALHOST }.map { ip => ip.text() }
-        if lan.is_empty() {
-            // Nothing but loopback here: the guard itself is what was checked above.
-            return
-        }
+        let address = "http://tracker.example:${port}/mcp"
         let cfg = Fake { port, resource: "http://127.0.0.1:${port}/mcp", issuer: "http://127.0.0.1:${port}" }
         let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
         let queue = std.sync.Channel.new<u64>(0)
@@ -513,8 +514,8 @@ test "a token handed to send for a plain address that is not loopback is left ou
                 std.sys.write_text(stop_path.clone(), "1") ?? ()
                 let _ = std.tasks.Task.join_ok(move server)
             }
-            let plain = Server { name: "plain", type: "streamable-http", url: .Some("http://${lan[0]}:${port}/mcp") }
-            assert !token_url_allowed("http://${lan[0]}:${port}/mcp")
+            let plain = Server { name: "plain", type: "streamable-http", url: .Some(address.clone()) }
+            assert !token_url_allowed(address)
             let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
             let direct = try { send(plain, Posted { line, method: "server/discover", era: .Modern }, .Some("should-not-leave"), 5_000, { => false })? }
             let status = match direct { .Ok(reply) => reply.status, .Err(_) => 0 }

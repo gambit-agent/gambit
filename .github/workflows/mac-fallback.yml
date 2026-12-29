@@ -1,0 +1,56 @@
+# GitHub cancels a job when it has no machine for it, which happens with Macs. This restarts such jobs
+# once, and a restart runs them on a Mac of Blacksmith; see `runs-on` in build.yml.
+name: Mac fallback
+
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  restart:
+    # A run that a newer one took the place of is "cancelled", not "failure". A fork gets no restart.
+    if: >-
+      github.repository_owner == 'gambit-agent' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This may restart runs, so it runs nothing of the change.
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Restart what got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          jobs=$(gh api --paginate "$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | [.id, .conclusion, (.steps | length)] | @tsv')
+          # With a real failure the run stays red anyway, and has to be looked at first.
+          if grep -qE $'\t(failure|timed_out)\t' <<< "$jobs"; then
+            echo "Something else has failed. Nothing is restarted."
+            exit 0
+          fi
+          for id in $(awk -F '\t' '$2 == "cancelled" && $3 == 0 { print $1 }' <<< "$jobs"); do
+            why=$(gh api "$REPO/check-runs/$id/annotations" --jq '.[].message')
+            if grep -q 'not acquired by Runner' <<< "$why"; then
+              # A restart would cancel a newer run of the same branch.
+              newest=$(gh api --method GET "$REPO/actions/workflows/$WORKFLOW/runs" -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id')
+              if [ "$newest" != "$RUN" ]; then
+                echo "Job $id got no machine, but there is a newer run: $newest."
+                exit 0
+              fi
+              echo "Job $id got no machine. Restarting."
+              gh api --method POST "$REPO/actions/runs/$RUN/rerun-failed-jobs" --silent
+              exit 0
+            fi
+          done
+          echo "No job was without a machine."
