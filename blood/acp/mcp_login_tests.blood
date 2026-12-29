@@ -1,0 +1,163 @@
+/// Signing in to an MCP server from an editor conversation.
+namespace gambit.acp
+
+priv fn stub_read(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(buf)
+        let head_end = text.find("\r\n\r\n") ?? 0
+        if head_end > 0 {
+            let head = std.text.lower(text[0..head_end].clone())
+            let at = head.find("content-length: ") ?? head.len()
+            let size = if at < head.len() {
+                let rest = head[at + 16..].clone()
+                let line_end = rest.find("\r\n") ?? rest.len()
+                std.num.parse_u64(rest[0..line_end].clone()) ?? 0
+            } else {
+                0
+            }
+            if buf.len() >= head_end + 4 + size {
+                break
+            }
+        }
+        if (std.sys.Net.recv(fd, mut buf) ?? 0) == 0 {
+            break
+        }
+    }
+    let text = std.text.from_utf8_lossy(buf)
+    let line_end = text.find("\r\n") ?? text.len()
+    let parts = text[0..line_end].clone().split(" ")
+    if parts.len() >= 2 { parts[1].clone() } else { "" }
+}
+
+priv fn stub_reply(move fd: std.os.Fd, status: u16, headers: Vec<(str, str)>, body: str) needs { std.sys.Net } {
+    let text = "HTTP/1.1 ${status} ${if status == 200 { "OK" } else { "Error" }}\r\n"
+    for (name, value) in headers {
+        text.push("${name}: ${value}\r\n")
+    }
+    text.push("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    let _ = std.sys.Net.send(fd, std.bytes.of_str(text)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_stub(listener: std.os.Fd, base: str, stop_path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    while !(std.sys.Fs.exists(stop_path) ?? false) {
+        let accepted: Option<std.os.Fd> = match try { std.sys.Net.accept_nonblocking(listener)? } {
+            .Ok(fd) => .Some(fd),
+            .Err(_) => .None,
+        }
+        match move accepted {
+            .Some(fd) => {
+                match try std.sys.Net.set_nonblocking(fd, false) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                let target = stub_read(fd)
+                let q = target.find("?") ?? target.len()
+                let path = target[0..q].clone()
+                if path == "/mcp" {
+                    let challenge = "Bearer resource_metadata=\"${base}/.well-known/oauth-protected-resource/mcp\", scope=\"files:read\""
+                    stub_reply(move fd, 401, [("WWW-Authenticate", challenge)], "{}")
+                } else if path == "/.well-known/oauth-protected-resource/mcp" {
+                    stub_reply(move fd, 200, [], "{\"resource\":\"${base}/mcp\",\"authorization_servers\":[\"${base}\"],\"scopes_supported\":[\"files:read\"]}")
+                } else if path == "/.well-known/oauth-authorization-server" {
+                    let body = "{\"issuer\":\"${base}\",\"authorization_endpoint\":\"${base}/authorize\",\"token_endpoint\":\"${base}/token\",\"code_challenge_methods_supported\":[\"S256\"],\"authorization_response_iss_parameter_supported\":true}"
+                    stub_reply(move fd, 200, [], body)
+                } else {
+                    stub_reply(move fd, 404, [], "{}")
+                }
+            }
+            .None => std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }),
+        }
+    }
+}
+
+priv fn ready_at(root: str) -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Env } {
+    let memory = gambit.memory.Store.new(root, root)
+    let judge = gambit.permissions.Judge.new(root, root)
+    let workspace = gambit.tools.Workspace { root: root.clone(), plan: "/plans/x.md" }
+    gambit.launch.Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.load(root, root, gambit.paths.bash_program(), false) },
+        judge,
+        briefing: gambit.prompt.Briefing.new(root, "1", memory, gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: root.clone(),
+        theme: .None,
+        sidebar: true,
+    }
+}
+
+test "an editor conversation shows the sign-in address before waiting and stops when cancelled" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Signals.Live,
+        std.sys.Dns.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        std.sys.Stdio.Capture,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-acp-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let file = gambit.paths.join(dir.path().clone(), "servers.json")
+        std.sys.write_text(file, "{\"servers\":{\"remote\":{\"name\":\"remote\",\"type\":\"streamable-http\",\"url\":\"${resource}\",\"auth\":{\"clientId\":\"cid-stub\"}}}}")?
+        let servers = gambit.mcp.read_servers(file)?
+        let server_def = servers[0].clone()
+        let hub_state = std.sync.Mutex.new(gambit.mcp.HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let hub = gambit.mcp.Hub { state: hub_state, queue, changed }
+        let desk_state = std.sync.Mutex.new(DeskState { entries: [Entry { session: "s1", cwd: dir.path().clone(), setup: Setup { model: "m", mode: .Normal } }] })
+        let desk_changed = gambit.bell.Bell.new()
+        let out = std.sync.Mutex.new(0u64)
+        let desk = Desk { state: desk_state, changed: desk_changed, out }
+        let ready = ready_at(dir.path().clone())
+        ready.agent.mcp_file = file.clone()
+        scope {
+            let server = fork { serve_stub(listener, base, stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path.clone(), "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let login = fork { login_in_editor(desk, ready, hub, "s1", server_def.name.clone()) }
+            // Wait for the address to appear in the conversation.
+            let deadline = std.perf.now_ns() + 5_000_000_000
+            while std.perf.now_ns() < deadline {
+                let shown = std.sys.Stdio.Capture.stdout_text() ?? ""
+                if shown.contains("Open this address in a browser:") {
+                    break
+                }
+                let _ = std.perf.now_ns()
+            }
+            let before = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert before.contains("Open this address in a browser:") && before.contains("http://127.0.0.1:${port}/authorize?")
+            // The prompt is cancelled while the sign-in waits.
+            desk.stop("s1")
+            let finished = std.tasks.Task.join_ok(move login)
+            assert !finished
+            let after = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert after.contains("The sign-in was stopped.")
+            assert !(std.sys.Fs.exists(gambit.paths.join(dir.path(), "mcp-oauth.json")) ?? false)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        let _ = std.sync.Mutex.into_inner(move hub_state)
+        std.sync.Channel.release(move queue)
+        let _ = std.sync.Mutex.into_inner(move desk_state)
+        let _ = std.sync.Mutex.into_inner(move out)
+    }
+}
