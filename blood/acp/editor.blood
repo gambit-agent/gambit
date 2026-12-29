@@ -11,14 +11,36 @@ fn judge_call(
     call: gambit.providers.ToolCall,
     limits: Vec<Vec<gambit.tools.Active>>,
     advice: gambit.permissions.Advice,
-) -> gambit.agent.Verdict needs { std.sys.Stdio, std.sys.Fs } {
+    review: gambit.guardian.Watch,
+    stopped: || -> bool,
+) -> gambit.agent.Verdict needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    gambit.guardian.Reviewer,
+} {
     let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
     facts.plan_only = gambit.tools.changes_plan(ready.agent.workspace, facts)
     if ready.judge.outside_bounds(limits, facts) is .Some(reason) {
         return .Deny(reason.clone())
     }
-    let mode = (desk.setup(session) ?? Setup {}).mode
-    match gambit.permissions.decide(mode, gambit.permissions.heed(ready.judge.ruling(facts), advice), facts) {
+    let setup = desk.setup(session) ?? Setup {}
+    let ruling = gambit.permissions.heed(ready.judge.ruling(facts), advice)
+    let context = gambit.guardian.Context {
+        root: ready.agent.workspace.root.clone(),
+        data_dir: ready.data_dir.clone(),
+        session: session.clone(),
+        model: setup.model.clone(),
+        model_host: setup.host.clone(),
+    }
+    let gambit.guardian.Judged { outcome, note, warning, .. } = gambit.guardian.decide(setup.mode, ruling, call, facts, context, review, stopped)
+    if !warning.is_empty() {
+        std.sys.Stdio.eprintln("Warning: ${warning}")
+    }
+    if !note.is_empty() {
+        desk.say(session, "\n\n_${note}_\n\n")
+    }
+    match outcome {
         .Allow => .Allow,
         .Deny(reason) => .Deny(reason.clone()),
         .Ask { always, .. } => {
@@ -114,13 +136,23 @@ fn consult_user(desk: Desk, ready: gambit.launch.Ready, session: str, call: gamb
 }
 
 /// Answers the agents of a conversation until the channel is closed.
-fn answer_agents(desk: Desk, ready: gambit.launch.Ready, session: str, board: gambit.agent.Board) needs { std.sys.Stdio, std.sys.Fs } {
+fn answer_agents(desk: Desk, ready: gambit.launch.Ready, session: str, board: gambit.agent.Board, review: gambit.guardian.Watch) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+} {
     loop {
         let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
         board.answer(ask.ticket, if ask.is_question {
             gambit.agent.Response.Consulted { result: consult_user(desk, ready, session, ask.call) }
         } else {
-            gambit.agent.Response.Judged { verdict: judge_call(desk, ready, session, ask.who, ask.call, ask.limits, ask.advice) }
+            gambit.agent.Response.Judged { verdict: provide { gambit.guardian.Reviewer.Live(board) } {
+                judge_call(desk, ready, session, ask.who, ask.call, ask.limits, ask.advice, review, { => desk.is_stopping(session) || board.is_agent_stopped(ask.agent) })
+            } }
         })
     }
 }
@@ -130,7 +162,8 @@ layer Editor(
     desk: view Desk,
     ready: view gambit.launch.Ready,
     session: view gambit.session.Session,
-): gambit.agent.Frontend needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    review: gambit.guardian.Watch,
+): gambit.agent.Frontend needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, gambit.guardian.Reviewer } {
     fn show(event: gambit.agent.Event) {
         session.add_event(event) catch {
             error => std.sys.Stdio.eprintln("Warning: ${error.message}")
@@ -166,7 +199,7 @@ layer Editor(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        judge_call(desk, ready, session.id, "", call, limits, advice)
+        judge_call(desk, ready, session.id, "", call, limits, advice, review, { => desk.is_stopping(session.id) })
     }
 
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { consult_user(desk, ready, session.id, call) }
