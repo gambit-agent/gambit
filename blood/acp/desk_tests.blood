@@ -113,3 +113,33 @@ test "a question to the editor ends with its answer or with the user's stop" {
         let _ = std.sync.Mutex.into_inner(move out)
     }
 }
+
+test "an old question frees only its own turn, not a newer entry of the same id" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let state = std.sync.Mutex.new(DeskState { entries: [entry("a")] })
+        let changed = gambit.bell.Bell.new()
+        let out = std.sync.Mutex.new(0u64)
+        let desk = Desk { state, changed, out }
+        scope {
+            let first = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            while desk.state.with({ mut state => state.waiting.is_empty() }) {
+                let _ = std.perf.now_ns()
+            }
+            desk.close("a")
+            assert std.tasks.Task.join_ok(move first).is_none()
+            // A newer conversation with the same id takes its own turn.
+            desk.state.with { mut s => s.entries.push(entry("a")) }
+            let second = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            while desk.state.with({ mut state => state.waiting.is_empty() }) {
+                let _ = std.perf.now_ns()
+            }
+            desk.end_turn(0)
+            assert desk.state.with { mut s => s.entries[0].asking == false && s.entries[1].asking == true }
+            let id = desk.state.with { mut s => s.waiting[0].id }
+            desk.take_reply(id, .Some("{}"))
+            assert std.tasks.Task.join_ok(move second) == .Some("{}")
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move out)
+    }
+}

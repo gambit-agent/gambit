@@ -106,12 +106,18 @@ fn Desk.say(desk: Desk, session: str, text: str) needs { std.sys.Stdio } {
     }
 }
 
+/// What happened when a question asked for its turn.
+@derive(Copy)
+enum Turn {
+    Taken(u64),
+    Wait,
+    Abandon,
+}
+
 /// Asks the editor and waits. `.None` when it does not answer or the user stops the work.
 fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Option<str> needs { std.sys.Stdio } {
-    if !desk.take_turn(session) {
-        return .None
-    }
-    defer desk.end_turn(session)
+    let .Taken(place) = desk.take_turn(session) else { return .None }
+    defer desk.end_turn(place)
     let id = desk.state.with { mut state =>
         let id = state.next
         state.next += 1
@@ -129,31 +135,34 @@ fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Op
     }
 }
 
-/// Waits until no other question of the conversation is open. False when the user stops the work.
-fn Desk.take_turn(desk: Desk, session: str) -> bool {
+/// Waits until no other question of the conversation is open. Answers with the place it took, or
+/// why it gave up. The stop is checked under the same lock as the place.
+fn Desk.take_turn(desk: Desk, session: str) -> Turn {
     loop {
-        if desk.is_stopping(session) {
-            return false
-        }
-        let is_mine = desk.state.with { mut state =>
-            let at = place_of(state, session) ?? return false
-            let is_free = !state.entries[at].asking
+        let step = desk.state.with { mut state =>
+            let .Some(at) = place_of(state, session) else { return Turn.Abandon }
+            if state.entries[at].stopping {
+                return Turn.Abandon
+            }
+            if state.entries[at].asking {
+                return Turn.Wait
+            }
             state.entries[at].asking = true
-            is_free
+            Turn.Taken(at)
         }
-        if is_mine {
-            return true
+        match step {
+            .Taken(at) => return Turn.Taken(at),
+            .Abandon => return Turn.Abandon,
+            .Wait => desk.changed.wait(LOOK_AGAIN_NS),
         }
-        desk.changed.wait(LOOK_AGAIN_NS)
     }
 }
 
-fn Desk.end_turn(desk: Desk, session: str) {
+/// Frees only the turn at `place`, never a newer entry with the same session name.
+fn Desk.end_turn(desk: Desk, place: u64) {
     desk.state.with { mut state =>
-        for i in 0..state.entries.len() {
-            if state.entries[i].session == session {
-                state.entries[i].asking = false
-            }
+        if place < state.entries.len() {
+            state.entries[place].asking = false
         }
     }
     desk.changed.ring()
