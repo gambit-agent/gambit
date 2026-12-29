@@ -50,6 +50,8 @@ Type `/` for the list.
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
 
+`/export` writes to the path you type, also one outside the workspace; without a file name it writes in the workspace folder.
+
 ### Your own commands
 
 Your own commands are Markdown files in `~/.gambit/commands/` and `./.gambit/commands/`; a file in a subfolder is called `/git/commit`. Their header can have `description`, `argument-hint`, `allowed-tools`, `model` and `disable-model-invocation`.
