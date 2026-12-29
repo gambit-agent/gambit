@@ -533,35 +533,28 @@ fn BedrockReader.finish(reader: BedrockReader, mut draft: Draft) {
     }
 }
 
-/// A failure a stream frame carries.
+/// A failure a stream frame carries. Exceptions of the service and error codes of AWS spell the same
+/// thing differently: `throttlingException`, `ThrottlingException`, `Throttling`.
 fn bedrock_exception(kind: str, message: str) -> ChatError {
     let detail = if message.trim().is_empty() { "the provider reported an error" } else { message.trim().clone() }
-    match std.text.lower(kind.trim()) {
-        "throttlingexception" | "throttling" | "modelnotreadyexception" => .Status { status: 429, detail, wait_ms: .None },
-        "serviceunavailableexception" | "serviceunavailable" => .Status { status: 503, detail, wait_ms: .None },
-        "internalserverexception" | "internalfailure" | "internalerror" => .Status { status: 500, detail, wait_ms: .None },
-        "modelstreamerrorexception" => .Status { status: 424, detail, wait_ms: .None },
-        "validationexception" | "validation" => .Status { status: 400, detail, wait_ms: .None },
-        "accessdeniedexception" | "accessdenied" => .Status { status: 403, detail, wait_ms: .None },
+    let word = kind.trim().lower().replace("exception", "")
+    match word {
+        "throttling" | "modelnotready" => .Status { status: 429, detail, wait_ms: .None },
+        "serviceunavailable" => .Status { status: 503, detail, wait_ms: .None },
+        "internalserver" | "internalfailure" => .Status { status: 500, detail, wait_ms: .None },
+        "modelstreamerror" => .Status { status: 424, detail, wait_ms: .None },
+        "validation" => .Status { status: 400, detail, wait_ms: .None },
+        "accessdenied" => .Status { status: 403, detail, wait_ms: .None },
         _ => .BadStream(detail),
     }
 }
 
+/// An exception names itself in `:exception-type` and explains itself in the payload. An error has
+/// both in its headers, and often no payload.
 fn exception_frame(frame: EventFrame) -> ChatError {
-    let exception_kind = EventFrame.header(frame, ":exception-type") ?? ""
-    let kind = if !exception_kind.is_empty() { exception_kind } else { EventFrame.header(frame, ":error-code") ?? "" }
-    let header_message = EventFrame.header(frame, ":error-message") ?? ""
     let raw = std.text.from_utf8_lossy(frame.payload)
-    let doc = std.json.Cursor.new(raw)
-    let said: Option<str> = try { doc.opt_str("message")? } catch { std.json.Bad { .. } => .None }
-    let message = if !header_message.trim().is_empty() {
-        header_message.trim().clone()
-    } else if said is .Some(why) && !why.is_empty() {
-        why.clone()
-    } else {
-        raw.trim().clone()
-    }
-    bedrock_exception(kind, message)
+    let said: Option<str> = std.json.Cursor.new(raw).opt_str("message") ?? .None
+    bedrock_exception(frame.header(":exception-type") ?? frame.header(":error-code") ?? "", frame.header(":error-message") ?? said ?? raw)
 }
 
 @derive(std.Json)
