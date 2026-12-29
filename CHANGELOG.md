@@ -7,11 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **T3 Code can do with Gambit what it can do with other agents**: sign in and out, set providers, import, copy and delete conversations, plan, work in several folders, use skills with `$`, take models that are not in the list, and write titles and commit messages. See [docs/acp.md](docs/acp.md#configure-t3-code).
+- **Agents are threads of their own in T3 Code**, with their task, their work and their answer. `gambit acp` speaks version 2 of the Agent Client Protocol for this, and version 1 with editors that ask for it. Version 2 is a preview; `GAMBIT_ACP_VERSION=1` turns it off. See [docs/acp.md](docs/acp.md#agents-and-background-work).
+- In editors that speak version 2, Gambit goes on by itself when an agent or a command in the background ends, and `/loop` and scheduling work.
+- In editors that show forms, the model can ask questions with choices, plan by itself and have the plan approved. Plugins can ask everything they can ask in the terminal.
+- Editors hear of token usage, titles, notices, summaries of older messages, exit codes of commands, and whether an error is a limit of the provider.
+- `gambit acp login` connects a provider and exits.
+
 ### Changed
 - After `/mcp login`, the browser shows a page in the style of Gambit's website. It says which server you signed in to, or why it did not work and how to try again.
+- Without any provider, an editor is told that a sign-in is needed when it opens a session. Before, only the first prompt failed.
+- In editors, Plan mode has the value `plan` instead of `Plan`. The old one is still understood.
 
 ### Fixed
 - The last output of a command is no longer lost when the command was silent for a while, left something running in the background and ended right after it.
+- Stopping takes less than a second when a provider has gone silent in the middle of an answer. Before, Gambit waited for its next word, up to five minutes.
+- An editor that answers questions for permission by itself, as T3 Code does with full access, could raise a spending limit without asking you. Editors with forms now always ask.
 
 ## [0.29.0] — 2026-12-29
 

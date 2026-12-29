@@ -1,0 +1,234 @@
+/// Agents as sessions of their own, and what goes on in the background, for editors that speak
+/// version 2.
+namespace gambit.acp
+
+/// So many agents of a conversation appear as sessions. Of a swarm with thousands, the others are only
+/// in the calls that started them.
+const MAX_CHILDREN: u64 = 100
+/// How long to wait for news before looking at the board.
+const LOOK_NS: u64 = 50_000_000
+/// Most output of a command that is told at its end.
+const MAX_TERMINAL: u64 = 100_000
+
+/// Something in the background that the editor was told of.
+struct Known {
+    task: str,
+    /// The session it belongs to.
+    session: str,
+    is_command: bool,
+}
+
+/// What one look has seen, to tell the end of an agent's work from the beginning of its next.
+struct Follower {
+    known: Vec<Known> = [],
+    /// Agents that began since the board was looked at.
+    fresh: Vec<str> = [],
+}
+
+/// Tells the editor of agents and background work until the news end.
+fn follow_agents(desk: Desk, board: gambit.agent.Board, session: str, root: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let follower = Follower {}
+    loop {
+        // First, so that all news of an agent that is over here are read before its end is told.
+        let tasks = board.main_tasks(session)
+        follower.fresh = []
+        let is_over = false
+        match board.news.recv_timeout(LOOK_NS) {
+            .Ok(first) => {
+                desk.hear(board, session, root, mut follower, first)
+                loop {
+                    let next = board.news.try_recv()
+                    let .Ok(news) = next else { break }
+                    desk.hear(board, session, root, mut follower, news)
+                }
+            }
+            .Err(.Timeout) => (),
+            .Err(.Closed) => is_over = true,
+        }
+        desk.tell_ends(session, tasks, follower)
+        desk.tell_work(board, session, root, tasks, mut follower)
+        for task in desk.take_stops(session) {
+            board.stop(task)
+        }
+        desk.note_look(session)
+        if is_over {
+            return
+        }
+    }
+}
+
+fn Desk.note_look(desk: Desk, session: str) {
+    desk.state.with { mut state => if state.entries.find_index({ entry => entry.session == session && !entry.closed }) is .Some(at) { state.entries[at].looks += 1 } }
+    desk.changed.ring()
+}
+
+fn Desk.take_stops(desk: Desk, session: str) -> Vec<str> { desk.state.with { mut state => if place_of(state, session) is .Some(at) { std.mem.take(mut state.entries[at].stops) } else { [] } } }
+
+/// The session that a task belongs to: that of the agent that started it, if the editor knows it.
+fn Desk.home_of(desk: Desk, session: str, task: gambit.agent.Task) -> str { if !task.started_by.is_empty() && desk.is_child(session, task.started_by) { child_session(session, task.started_by) } else { session.clone() } }
+
+/// Makes an agent known as a session, below whoever started it. False when it stays a call.
+fn Desk.expose(desk: Desk, session: str, task: gambit.agent.Task, root: str, folder: str) -> bool needs { std.sys.Stdio } {
+    if desk.is_child(session, task.id) {
+        return true
+    }
+    // Its parent would be the wrong one.
+    if !task.started_by.is_empty() && !desk.is_child(session, task.started_by) {
+        return false
+    }
+    let update = ChildUpdate {
+        sessionId: child_session(session, task.id), title: gambit.files.shorten(gambit.files.one_line(task.title), 200), description: task.role.clone(),
+        cwd: if folder.is_empty() || gambit.paths.same(folder, root) { "" } else { folder.clone() },
+        capabilities: .Some(Stoppable {}),
+    }
+    let is_room = desk.state.with { mut state =>
+        let at = place_of(state, session) ?? return false
+        state.entries[at].children.len() < MAX_CHILDREN
+    }
+    if !is_room {
+        return false
+    }
+    desk.tell(desk.home_of(session, task), update)
+    // After it was told, because requests may name it from now on.
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].children.push(Child { task: task.id.clone() }) } }
+    true
+}
+
+/// Notes whether an agent works, and answers with what it was before.
+fn Desk.set_working(desk: Desk, session: str, task: str, is_working: bool) -> bool {
+    desk.state.with { mut state =>
+        let at = place_of(state, session) ?? return false
+        let i = state.entries[at].children.find_index({ one => one.task == task }) ?? return false
+        std.mem.replace(mut state.entries[at].children[i].is_working, is_working)
+    }
+}
+
+/// Tells how the work of an agent stands, in its session and in the one above.
+fn Desk.tell_child(desk: Desk, session: str, task: gambit.agent.Task, stands: ChildState, background: Vec<Backdrop> = []) needs { std.sys.Stdio } {
+    let child = child_session(session, task.id)
+    desk.tell(child, StateUpdate { state: stands.state.clone(), stopReason: stands.stopReason.clone(), error: stands.error.clone(), background: background.clone() })
+    desk.tell(desk.home_of(session, task), ChildUpdate { sessionId: child, state: .Some(stands.clone()) })
+}
+
+fn ending(task: gambit.agent.Task) -> ChildState {
+    match task.status {
+        .Failed => ChildState { state: "idle", stopReason: "error", error: .Some(Trouble { code: INTERNAL_ERROR, message: if task.error.is_empty() { "The agent failed." } else { task.error.clone() } }) },
+        .Cancelled => ChildState { state: "idle", stopReason: "cancelled" },
+        _ => ChildState { state: "idle", stopReason: "end_turn" },
+    }
+}
+
+/// Tells one thing that an agent did.
+fn Desk.hear(desk: Desk, board: gambit.agent.Board, session: str, root: str, mut follower: Follower, news: gambit.agent.News) needs { std.sys.Stdio, std.sys.Fs } {
+    if news.id.is_empty() {
+        // About a loop.
+        if news.event is .Notice(text) {
+            desk.note(session, "info", text)
+        }
+        return
+    }
+    let .Some(task) = board.task(news.id) else { return }
+    if !(task.kind is .Agent) || !desk.expose(session, task, root, news.root) {
+        return
+    }
+    let child = child_session(session, task.id)
+    let folder = if news.root.is_empty() { root.clone() } else { news.root.clone() }
+    match news.event {
+        .Heard(letter) => match letter {
+            .Starter(text) => {
+                // It goes on with something new before anybody saw that it had ended.
+                if desk.set_working(session, task.id, true) {
+                    desk.tell_child(session, task, ChildState { state: "idle", stopReason: "end_turn" })
+                }
+                follower.fresh.push(task.id.clone())
+                desk.end_messages(child)
+                desk.tell(child, SessionMessage { messageId: desk.new_id(), senderSessionId: desk.home_of(session, task), recipientSessionId: child.clone(), content: [TextContent { text: text.clone() }] })
+                desk.tell_child(session, task, ChildState { state: "running" })
+            }
+            // From another agent of its team, whoever that is.
+            .Mate(text) => desk.tell(child, SessionMessage { messageId: desk.new_id(), recipientSessionId: child.clone(), content: [TextContent { text: text.clone() }] }),
+            _ => (),
+        },
+        event => desk.show(child, folder, event, .None, "", ""),
+    }
+}
+
+/// Tells of agents whose work is over.
+fn Desk.tell_ends(desk: Desk, session: str, tasks: Vec<gambit.agent.Task>, follower: Follower) needs { std.sys.Stdio } {
+    for task in tasks {
+        if task.status.is_over() && !follower.fresh.contains(task.id) && desk.is_child(session, task.id) && desk.set_working(session, task.id, false) {
+            desk.end_messages(child_session(session, task.id))
+            desk.tell_child(session, task, ending(task), desk.background_of(session, tasks, task.id))
+        }
+    }
+}
+
+/// What goes on in the background for whoever started it.
+fn Desk.background_of(desk: Desk, session: str, tasks: Vec<gambit.agent.Task>, starter: str) -> Vec<Backdrop> {
+    let out: Vec<Backdrop> = []
+    for task in tasks {
+        if task.status.is_over() || !task.background || task.started_by != starter {
+            continue
+        }
+        out.push(match task.kind {
+            .Command => Backdrop { type: "terminal", terminalId: task.id.clone() },
+            .Agent => if desk.is_child(session, task.id) { Backdrop { type: "subagent", sessionId: child_session(session, task.id) } } else { Backdrop { type: "tool_call", toolCallId: task.id.clone() } },
+            _ => Backdrop { type: "tool_call", toolCallId: task.id.clone() },
+        })
+    }
+    out
+}
+
+/// Tells of commands, workflows and loops in the background: what is new, what is over, and then the
+/// list of what goes on.
+fn Desk.tell_work(desk: Desk, board: gambit.agent.Board, session: str, root: str, tasks: Vec<gambit.agent.Task>, mut follower: Follower) needs { std.sys.Stdio } {
+    for task in tasks {
+        let at = follower.known.find_index { one => one.task == task.id }
+        if at.is_none() && !task.status.is_over() && task.background {
+            // An agent that is only waiting has done nothing yet.
+            if task.kind is .Agent && desk.expose(session, task, root, "") {
+                continue
+            }
+            let home = desk.home_of(session, task)
+            let is_command = task.kind is .Command
+            if is_command {
+                desk.tell(home, TerminalUpdate { terminalId: task.id.clone(), command: task.title.clone(), cwd: root.clone(), capabilities: .Some(Stoppable {}) })
+            } else {
+                desk.tell(home, ErrandUpdate { toolCallId: task.id.clone(), title: task.title.clone(), kind: if task.kind is .Loop { "other" } else { "think" }, status: if task.kind is .Loop { "pending" } else { "in_progress" }, capabilities: .Some(Stoppable {}) })
+            }
+            follower.known.push(Known { task: task.id.clone(), session: home, is_command })
+        } else if at is .Some(i) && task.status.is_over() {
+            let known = follower.known[i].clone()
+            follower.known.retain { one => one.task != task.id }
+            if known.is_command {
+                desk.tell(known.session, TerminalUpdate { terminalId: task.id.clone(), output: .Some(TerminalBytes { data: in_base64(tail_of(board.output(task.id))) }), exitStatus: .Some(ExitStatus { exitCode: exit_code_in(board.output(task.id)) }) })
+            } else {
+                desk.tell(known.session, ErrandUpdate { toolCallId: task.id.clone(), status: match task.status {
+                    .Failed => "failed",
+                    .Cancelled => "cancelled",
+                    _ => "completed",
+                } })
+            }
+        }
+    }
+    desk.tell_background(session, desk.background_of(session, tasks, ""))
+}
+
+fn tail_of(text: str) -> str { if text.len() <= MAX_TERMINAL { text.clone() } else { text[text.floor_char_boundary(text.len() - MAX_TERMINAL)..].clone() } }
+
+/// The exit code in the result of a command.
+fn exit_code_in(output: str) -> Option<i64> {
+    if !output.starts_with("exit_code: ") {
+        return .None
+    }
+    let end = output.find("\n") ?? output.len()
+    try { .Some(std.num.parse_i64(output["exit_code: ".len()..end].trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+fn in_base64(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0u8)
+    let size = out.len()
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut out.slice_mut(0, size))
+    std.text.from_utf8(out) ?? ""
+}

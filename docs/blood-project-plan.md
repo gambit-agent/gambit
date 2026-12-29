@@ -94,7 +94,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
 - [x] `/review [fix] [deep] [all] [target]`
-- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time, with the MCP servers of the editor. Partly: the model cannot ask questions with choices there (`askUserQuestion`), only for permission
+- [x] ACP server (`gambit acp`, `jsonrpc`), several conversations and folders at a time, with the MCP servers of the editor, questions, plans, sign-in, loading, copying and deleting. All that T3 Code uses ([`acp.md`](acp.md#configure-t3-code)). Version 1, and version 2 with agents as conversations of their own, background work and turns that Gambit starts itself. Version 2 is a preview at the end of 2026: look at its changes before each release
 - [x] Trajectory export: not ported (2026-12-28). No command of the TypeScript version reaches it
 - [x] One `gambit` program, `gambit install`, `gambit update`, installers, `build.yml` and `release.yml` for all seven platforms, Homebrew and Scoop. Published since `0.27.0`. Partly: the program for Intel Macs is built, but not run before a release
 - [x] `src/` and the Bun toolchain removed

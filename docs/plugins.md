@@ -145,7 +145,7 @@ A question is a text, or a table. Up to four can be asked at once, and each give
 
 - `confirm("Sure?")` asks for yes or no, and starts on no.
 - The result is `nil` when the user presses Esc or nobody is there, as with `gambit -p`. So a guard should stop what it was not allowed: `if not confirm(…) then return { block = "…" } end`.
-- Editors only show questions with options of which one is chosen. For others the result is `nil`.
+- Editors without forms only show questions with options of which one is chosen. For others the result is `nil`.
 - `Notification`, `PostModel`, `StopFailure`, `SubagentStopFailure`, `SessionEnd`, `PreConnect` and `PostConnect` cannot ask.
 - What is typed is visible. Do not ask for passwords.
 

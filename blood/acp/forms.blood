@@ -1,0 +1,95 @@
+/// Questions as forms of the protocol, and the answers in them.
+namespace gambit.acp
+
+/// The name of a question in a form. Its field for the user's own words is called `<name>_other`,
+/// which T3 Code shows with the choices instead of as one more question.
+fn field_name(at: u64) -> str { "question${at + 1}" }
+
+fn quoted(text: str) -> str { std.json.encode(text.clone()) }
+
+/// The choices as a JSON list.
+fn choices_json(options: Vec<gambit.tools.Choice>) -> str {
+    let parts: Vec<str> = options.map { option =>
+        let about = if option.description.trim().is_empty() { "" } else { ",\"description\":${quoted(option.description)}" }
+        "{\"const\":${quoted(option.label)},\"title\":${quoted(option.label)}${about}}"
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// The form for some questions. `fields` says where the user may write something of their own.
+fn form_schema(questions: Vec<gambit.tools.Question>, fields: Vec<gambit.tools.Field>) -> std.json.Value {
+    let properties: Vec<str> = []
+    let required: Vec<str> = []
+    for i in 0..questions.len() {
+        let question = questions[i]
+        let is_open = i < fields.len() && fields[i].is_open
+        let head = "\"title\":${quoted(question.header)},\"description\":${quoted(question.question)}"
+        let name = field_name(i)
+        if question.options.is_empty() {
+            let default = if i < fields.len() && !fields[i].text.is_empty() { ",\"default\":${quoted(fields[i].text)}" } else { "" }
+            properties.push("${quoted(name)}:{\"type\":\"string\",${head}${default}}")
+            required.push(name)
+            continue
+        }
+        if question.multiSelect ?? false {
+            properties.push("${quoted(name)}:{\"type\":\"array\",${head},\"items\":{\"anyOf\":${choices_json(question.options)}}}")
+        } else {
+            properties.push("${quoted(name)}:{\"type\":\"string\",${head},\"oneOf\":${choices_json(question.options)}}")
+            if !is_open {
+                required.push(name.clone())
+            }
+        }
+        if is_open {
+            properties.push("${quoted("${name}_other")}:{\"type\":\"string\",\"title\":\"Something else\",\"description\":${quoted("Something else, or a note: ${question.question}")}}")
+        }
+    }
+    std.json.Value.parse("{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":${std.json.encode(required)}}") ?? std.json.Value.Null
+}
+
+fn text_at(content: std.json.Value, name: str) -> str {
+    let found: std.json.Value = content.get(name) ?? return ""
+    (found.as_str() ?? "").trim().clone()
+}
+
+/// The answers in a filled form, one for each question. Several choices have `between` between them.
+/// One the user skipped is empty.
+fn answers_in(questions: Vec<gambit.tools.Question>, content: std.json.Value, between: str) -> Vec<gambit.tools.Answer> {
+    let out: Vec<gambit.tools.Answer> = []
+    for i in 0..questions.len() {
+        let question = questions[i]
+        let own = text_at(content, "${field_name(i)}_other")
+        if question.multiSelect ?? false {
+            let chosen: Vec<str> = []
+            let list: std.json.Value = content.get(field_name(i)) ?? std.json.Value.Null
+            for k in 0..list.len() {
+                // Only what was offered.
+                if list.at_view(k) is .Some(one) && one.as_str() is .Some(label) && question.options.any({ option => option.label == label }) {
+                    chosen.push(label)
+                }
+            }
+            if !own.is_empty() {
+                chosen.push(own)
+            }
+            out.push(gambit.tools.Answer { value: std.text.join(chosen, between) })
+            continue
+        }
+        let value = text_at(content, field_name(i))
+        if question.options.find_index({ option => option.label.trim() == value }) is .Some(at) {
+            out.push(gambit.tools.Answer { value: question.options[at].label.clone(), notes: own, preview: (question.options[at].preview ?? "").clone() })
+        } else {
+            out.push(gambit.tools.Answer { value: if own.is_empty() && question.options.is_empty() { value } else { own } })
+        }
+    }
+    out
+}
+
+/// Puts questions to the user as one form. `.None` when they do not answer.
+fn ask_form(desk: Desk, session: str, voice: Voice, message: str, questions: Vec<gambit.tools.Question>, fields: Vec<gambit.tools.Field>, between: str = ", ") -> Option<Vec<gambit.tools.Answer>> needs { std.sys.Stdio } {
+    let reply = desk.ask(session, voice, "elicitation/create", FormAsked { sessionId: desk.speaker(session, voice), message: message.clone(), requestedSchema: form_schema(questions, fields) })
+    let .Some(text) = reply else { return .None }
+    let read = std.json.decode<FormReply>(text) ?? return .None
+    if read.action != "accept" {
+        return .None
+    }
+    .Some(answers_in(questions, read.content ?? std.json.Value.Null, between))
+}

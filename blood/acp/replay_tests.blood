@@ -1,0 +1,33 @@
+namespace gambit.acp
+
+priv fn record(id: str, role: str, content: str, metadata: str = "null", hidden: bool = false) -> str { "{\"id\":\"${id}\",\"role\":\"${role}\",\"content\":${std.json.encode(content)},\"metadata\":${metadata},\"hidden\":${hidden}}" }
+
+test "a conversation is told again as the user saw it" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let lines: Vec<str> = [
+            record("1", "user", "notes for the model", "null", true),
+            record("2", "user", "look", "{\"turnContext\":\"Time: now\"}"),
+            record("3", "assistant", "", "{\"reasoningText\":\"hm\"}"),
+            record("4", "assistant", "I look."),
+            record("5", "tool", "bash", "{\"toolCallId\":\"c\",\"toolName\":\"bash\",\"toolArgs\":{\"command\":\"ls\"},\"toolResult\":\"exit_code: 0\\n\\nstdout:\\na.txt\\n\\nstderr: <empty>\",\"toolStatus\":\"completed\"}"),
+            record("6", "user", "the summary", "{\"compactionSummary\":true}"),
+            record("7", "system", "Commands: ...", "{\"localOutput\":true}"),
+        ]
+        let records: Vec<gambit.session.Record> = []
+        for line in lines {
+            records.push(std.json.decode<gambit.session.Record>(line)?)
+        }
+        let state = std.sync.Mutex.new(DeskState { entries: [] })
+        let changed = gambit.bell.Bell.new()
+        let out = std.sync.Mutex.new(0u64)
+        replay(Desk { state, changed, out }, "s", "/w", records)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move out)
+        let told = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert told.len() == 5
+        for (i, wanted) in [(0u64, "user_message_chunk"), (1, "agent_thought_chunk"), (2, "agent_message_chunk"), (3, "\"tool_call\""), (4, "tool_call_update")] {
+            assert told[i].contains(wanted)
+        }
+        assert told[0].contains("\"messageId\":\"2\"") && told[0].contains("\"text\":\"look\"") && told[4].contains("\"exitCode\":0,\"output\":\"a.txt\"")
+    }
+}

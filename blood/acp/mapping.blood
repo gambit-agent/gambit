@@ -22,21 +22,30 @@ struct Input {
     text: str = "",
     /// Only what the user typed. Files may contain any `@name`.
     typed: str = "",
+    /// Notes of the editor to the model.
+    notes: str = "",
     pictures: Vec<gambit.providers.Picture> = [],
 }
 
 /// Why a prompt cannot be used.
 struct BadInput { message: str }
 
-fn read_prompt(blocks: Vec<PromptBlock>) -> Input fails { BadInput } {
+fn read_prompt(blocks: Vec<PromptBlock>, client: Client = Client {}) -> Input fails { BadInput } {
     let parts: Vec<str> = []
+    let notes: Vec<str> = []
     let typed: Vec<str> = []
     let pictures: Vec<gambit.providers.Picture> = []
     for block in blocks {
         match block.type {
             "text" => {
-                parts.push(block.text.clone())
-                typed.push(block.text.clone())
+                let (text, note) = if client.is_t3 { split_notes(block.text, parts.is_empty()) } else { (block.text.clone(), "") }
+                if !note.is_empty() {
+                    notes.push(note)
+                }
+                if !text.is_empty() {
+                    parts.push(text.clone())
+                    typed.push(text)
+                }
             }
             "resource_link" => parts.push("[${block.title ?? block.name}](${block.uri ?? ""})"),
             "resource" => {
@@ -54,7 +63,7 @@ fn read_prompt(blocks: Vec<PromptBlock>) -> Input fails { BadInput } {
             _ => fail BadInput { message: "ACP ${block.type} prompt content is not supported." },
         }
     }
-    Input { text: std.text.join(parts.filter { part => !part.is_empty() }, "\n\n").trim().clone(), typed: std.text.join(typed, "\n"), pictures }
+    Input { text: std.text.join(parts.filter { part => !part.is_empty() }, "\n\n").trim().clone(), typed: std.text.join(typed, "\n"), notes: std.text.join(notes, "\n\n"), pictures }
 }
 
 /// The MCP servers of the editor as Gambit reaches them, and the names of those it cannot.
@@ -92,33 +101,115 @@ fn clip(text: str) -> str { if text.len() <= MAX_OUTPUT { text.clone() } else { 
 
 fn text_part(text: str) -> ToolContent { ToolContent { content: .Some(TextContent { text: clip(text) }) } }
 
-/// What a call does to a file, as the editor shows it. Empty for other calls.
-fn change_in(root: str, call: gambit.providers.ToolCall) -> Vec<ToolContent> {
+/// The lines of a patch for one file before and after it, as far as the patch shows them.
+fn patched_sides(patch: str) -> (str, str) {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let is_inside = false
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            is_inside = true
+        } else if !is_inside || line.starts_with("\\") {
+            continue
+        } else if line.starts_with("-") {
+            before.push(line[1..].clone())
+        } else if line.starts_with("+") {
+            after.push(line[1..].clone())
+        } else {
+            let kept = if line.is_empty() { "" } else { line[1..].clone() }
+            before.push(kept.clone())
+            after.push(kept)
+        }
+    }
+    (std.text.join(before, "\n"), std.text.join(after, "\n"))
+}
+
+/// What a call does to a file, as the editor shows it. Empty for other calls. `before` is what is in
+/// the file now, where the call does not say that itself.
+fn change_in(root: str, call: gambit.providers.ToolCall, before: Option<str> = .None) -> Vec<ToolContent> {
     let tool = gambit.tools.canonical_id(call.function.name)
     if tool == "edit" && (try gambit.tools.parse_args<gambit.tools.EditArgs>(call.function.arguments)) is .Ok(args) {
         return [ToolContent { type: "diff", path: .Some(gambit.paths.resolve(root, args.path)), oldText: .Some(args.oldString.clone()), newText: .Some(args.newString.clone()) }]
     }
     if tool == "write" && (try gambit.tools.parse_args<gambit.tools.WriteArgs>(call.function.arguments)) is .Ok(args) {
-        return [ToolContent { type: "diff", path: .Some(gambit.paths.resolve(root, args.path)), newText: .Some(clip(args.content)) }]
+        return [ToolContent { type: "diff", path: .Some(gambit.paths.resolve(root, args.path)), oldText: if before is .Some(text) { .Some(clip(text)) } else { .None }, newText: .Some(clip(args.content)) }]
+    }
+    if tool == "patchFile" && (try gambit.tools.parse_args<gambit.tools.PatchArgs>(call.function.arguments)) is .Ok(args) {
+        let out: Vec<ToolContent> = []
+        for file in gambit.tools.split_patch(args.patch) {
+            let .Some(path) = (if file.new_path.is_some() { file.new_path.clone() } else { file.old_path.clone() }) else { continue }
+            let (old, new) = patched_sides(file.text)
+            out.push(ToolContent { type: "diff", path: .Some(gambit.paths.resolve(root, path)), oldText: if file.old_path.is_some() { .Some(clip(old)) } else { .None }, newText: .Some(clip(new)) })
+        }
+        return out
     }
     []
+}
+
+/// The file a call replaces as a whole, or nothing.
+fn replaced_file(root: str, call: gambit.providers.ToolCall) -> Option<str> needs { std.sys.Fs } {
+    if gambit.tools.canonical_id(call.function.name) != "write" {
+        return .None
+    }
+    let args = gambit.tools.parse_args<gambit.tools.WriteArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return .None }
+    gambit.files.read(gambit.paths.resolve(root, args.path))
+}
+
+/// A stream in the result of a command, without its name.
+fn stream_of(part: str) -> str {
+    let body = part.trim_start()
+    if body.starts_with("<empty>") { body[7..].trim().clone() } else { body.clone() }
+}
+
+/// What a command printed and how it ended, from the result the model reads. `.None` for a call that is
+/// not a command or that did not get to run.
+fn command_output(call: gambit.providers.ToolCall, result: str) -> Option<CommandOutput> {
+    let start = "exit_code: "
+    let (out_name, error_name) = ("\n\nstdout:", "\n\nstderr:")
+    if gambit.tools.canonical_id(call.function.name) != "bash" || !result.starts_with(start) {
+        return .None
+    }
+    let end = result.find("\n") ?? return .None
+    let code: i64 = try { std.num.parse_i64(result[start.len()..end].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let at = result.find(out_name) ?? return .None
+    // The command may have printed such a line itself, so the last one counts.
+    let split = result.rfind(error_name) ?? return .None
+    if split < at + out_name.len() {
+        return .None
+    }
+    let (printed, errors) = (stream_of(result[at + out_name.len()..split]), stream_of(result[split + error_name.len()..]))
+    let both: Vec<str> = [printed.trim_end().clone(), errors.trim_end().clone()]
+    both.retain { text => !text.is_empty() }
+    .Some(CommandOutput { exitCode: code, output: clip(std.text.join(both, "\n")) })
+}
+
+/// The end of a call as an editor hears of it. A change that worked is what was said when it began.
+fn ended(root: str, call: gambit.providers.ToolCall, output: str, done: bool) -> ToolDone {
+    let status = if done { "completed" } else { "failed" }
+    if done && !change_in(root, call).is_empty() {
+        return ToolDone { toolCallId: call.id.clone(), status }
+    }
+    let command = command_output(call, output)
+    let text = if command is .Some(ran) { ran.output.clone() } else { output.clone() }
+    ToolDone { toolCallId: call.id.clone(), status, content: [text_part(text)], rawOutput: command }
 }
 
 /// A call as an editor hears of it. `who` is the agent that makes it, or empty.
 fn begun(root: str, call: gambit.providers.ToolCall, who: str) -> ToolBegun { begun_with(root, call, who, "", "") }
 
 /// The same, with the program and text a `writeStdin` call writes to.
-fn begun_with(root: str, call: gambit.providers.ToolCall, who: str, target: str, text: str) -> ToolBegun {
+fn begun_with(root: str, call: gambit.providers.ToolCall, who: str, target: str, text: str, before: Option<str> = .None) -> ToolBegun {
     let title = if text.is_empty() { gambit.launch.call_name(call) } else { "${call.function.name}: ${text}" }
     let named = if target.is_empty() { title } else { "${title} (${target})" }
     let paths = gambit.tools.call_facts(call.function.name, call.function.arguments).paths
     ToolBegun {
         toolCallId: call.id.clone(),
         title: if who.is_empty() { named } else { "${who}: ${named}" },
+        name: call.function.name.clone(),
         kind: kind_of(call.function.name),
         rawInput: std.json.Value.parse(call.function.arguments) ?? std.json.object().finish(),
         locations: paths.map { path => Location { path: gambit.paths.resolve(root, path) } },
-        content: change_in(root, call),
+        content: change_in(root, call, before),
     }
 }
 
@@ -163,6 +254,13 @@ fn model_called(models: Vec<gambit.providers.ModelInfo>, wanted: str) -> Option<
     if gambit.providers.find_listed(models, lower) is .Some(model) { .Some(model.id.clone()) } else { .None }
 }
 
+/// What a mode is called in the protocol. T3 Code looks for exactly `plan` when the user switches to
+/// planning there.
+fn mode_value(mode: gambit.permissions.Mode) -> str { if mode is .Plan { "plan" } else { mode.label() } }
+
+/// The mode of a value, also of one that an older Gambit offered.
+fn mode_of(value: str) -> Option<gambit.permissions.Mode> { if value == "plan" { .Some(.Plan) } else { gambit.permissions.Mode.parse(value) } }
+
 /// What the user can set for a conversation.
 fn options_of(setup: Setup) -> Vec<ConfigOption> {
     let models: Vec<ConfigChoice> = setup.models.map { model => ConfigChoice { value: model.id.clone(), name: model.name.clone(), description: .Some(model.id.clone()) } }
@@ -172,21 +270,24 @@ fn options_of(setup: Setup) -> Vec<ConfigOption> {
         models.insert(0, ConfigChoice { value: setup.model.clone(), name: setup.model.clone(), description: .None }) ?? ()
     }
     let efforts: Vec<ConfigChoice> = [ConfigChoice { value: "default", name: "Default" }]
-    for effort in gambit.providers.efforts_of(gambit.providers.model_name(setup.model)).known {
+    // One left from another model is brought to this one, as requests are.
+    let levels = gambit.providers.efforts_of(gambit.providers.model_name(setup.model))
+    let effort_now = levels.nearest(setup.effort) ?? "default"
+    for effort in levels.known {
         efforts.push(ConfigChoice { value: effort.clone(), name: "${std.text.upper(effort[0..1])}${effort[1..]}" })
     }
     [
         ConfigOption { id: "model", name: "Model", category: "model", currentValue: if setup.model.is_empty() { NO_MODEL.clone() } else { setup.model.clone() }, options: models },
         ConfigOption {
-            id: "permission-mode", name: "Permission mode", category: "mode", currentValue: setup.mode.label(),
+            id: "permission-mode", name: "Permission mode", category: "mode", currentValue: mode_value(setup.mode),
             options: [
                 ConfigChoice { value: "Normal", name: "Normal", description: .Some("Ask before write and execution tools.") },
                 ConfigChoice { value: "Accept-edits", name: "Accept edits", description: .Some("Ask only before commands.") },
                 ConfigChoice { value: "Auto-accept", name: "Auto-accept", description: .Some("Allow all tool calls.") },
-                ConfigChoice { value: "Plan", name: "Plan", description: .Some("Restrict tools to planning-safe operations.") },
+                ConfigChoice { value: "plan", name: "Plan", description: .Some("Restrict tools to planning-safe operations.") },
             ],
         },
-        ConfigOption { id: "reasoning-effort", name: "Reasoning effort", category: "thought_level", currentValue: if setup.effort is .Some(effort) { effort.clone() } else { "default" }, options: efforts },
+        ConfigOption { id: "reasoning-effort", name: "Reasoning effort", category: "thought_level", currentValue: effort_now, options: efforts },
     ]
 }
 
@@ -197,15 +298,38 @@ fn available(name: str, description: str) -> AvailableCommand {
     AvailableCommand { name: name[1..].clone(), description: description[0..at].clone(), input: if use.is_empty() { .None } else { .Some(CommandHint { hint: use }) } }
 }
 
+/// Skills as commands that start with `$`, which T3 Code lists apart.
+fn skill_commands(skills: Vec<gambit.skills.Skill>) -> Vec<AvailableCommand> {
+    skills.map { skill => AvailableCommand { name: "$$${skill.name}", description: skill.description.clone() } }
+}
+
+/// The first skill the user names as `$name`, or nothing.
+fn named_skill(text: str, skills: Vec<gambit.skills.Skill>) -> Option<str> {
+    for word in std.text.split_whitespace(text) {
+        if !word.starts_with("$$") {
+            continue
+        }
+        let end = word.len()
+        while end > 1 && ".,;:!?)".contains(word[end - 1..end]) {
+            end -= 1
+        }
+        let name = word[1..end].clone()
+        if skills.any({ skill => skill.name == name }) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
 /// The commands that work here: Gambit's own, and those from files.
-fn commands_for(files: Vec<gambit.commands.Command>) -> Vec<AvailableCommand> {
+fn commands_for(files: Vec<gambit.commands.Command>, has_loops: bool = false) -> Vec<AvailableCommand> {
     let out: Vec<AvailableCommand> = [
         AvailableCommand { name: "help", description: "List these commands" },
         AvailableCommand { name: "model", description: "Show or change the model", input: .Some(CommandHint { hint: "[model]" }) },
         AvailableCommand { name: "clear", description: "Forget the conversation so far" },
     ]
     for (name, description) in gambit.launch.COMMANDS {
-        if !is_elsewhere(name) && !files.any({ file => "/${file.id}" == name }) {
+        if (!is_elsewhere(name) || has_loops && name == "/loop") && !files.any({ file => "/${file.id}" == name }) {
             out.push(available(name, description))
         }
     }
@@ -223,12 +347,12 @@ fn help_text(commands: Vec<AvailableCommand>) -> str {
 /// Answers for commands that belong to the terminal UI or to the editor.
 fn elsewhere(name: str) -> str {
     match name {
-        "/connect" => "Run /connect in Gambit's terminal UI. New keys are used from the next message on.",
+        "/connect" => "Sign in where the editor keeps its settings for Gambit, or run gambit acp login in a terminal. New keys are used from the next message on.",
         "/resume" => "Use the editor's history of threads.",
         "/side" | "/btw" => "Start a new thread in the editor to ask beside this one. /side needs Gambit's terminal UI.",
         "/fork" => "Start a new thread in the editor.",
         "/themes" => "The editor decides about colours.",
-        "/loop" => "Loops need Gambit's terminal UI, which starts their turns.",
+        "/loop" => "Loops need Gambit's terminal UI, or an editor that speaks version 2 of the protocol.",
         "/mode" => "Use the selector for the permission mode in the editor.",
         _ => "${name} works in Gambit's terminal UI only.",
     }

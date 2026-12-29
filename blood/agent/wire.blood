@@ -6,6 +6,9 @@ namespace gambit.agent
 /// Look again after this long, in case a call of the bell was missed.
 const LISTEN_NS: u64 = 100_000_000
 
+/// How long a request that the user stops may take to end by itself.
+const STOP_GRACE_NS: u64 = 500_000_000
+
 /// A request without a sign of life is sent a second time after this many times the usual wait, but
 /// not before `SHORTEST_PATIENCE_NS`.
 const PATIENCE: u64 = 4
@@ -180,6 +183,9 @@ pub fn Board.ask_model_until(
     // With when each was sent.
     let asked: Vec<(u64, u64)> = [(first, std.perf.now_ns())]
     let is_answering = false
+    // What has come so far, for when the user stops an answer that does not end.
+    let (text, reasoning): (str, str) = ("", "")
+    let stopped_at: Option<u64> = .None
     let may_repeat = !request.crowd.is_empty()
     loop {
         if request.snapshot_source {
@@ -210,6 +216,11 @@ pub fn Board.ask_model_until(
                 if event is .Again {
                     may_repeat = false
                 }
+                match event {
+                    .Text(more) => text.push(more),
+                    .Reasoning(more) => reasoning.push(more),
+                    .Again => (),
+                }
                 heard(event)
             }
             if news[i].result is .Some(done) {
@@ -226,6 +237,22 @@ pub fn Board.ask_model_until(
                     }
                 }
                 return done.clone()?
+            }
+        }
+        // Read once: a second look at the clock may be later, and the difference below zero.
+        let now = std.perf.now_ns()
+        stopped_at = if is_stopped { .Some(stopped_at ?? now) } else { .None }
+        // A request that is stopped ends by itself with the next piece of its answer. From a provider
+        // that has gone silent there may be none for minutes.
+        if stopped_at is .Some(since) && now - since >= STOP_GRACE_NS {
+            board.state.with { mut state =>
+                for one in asked {
+                    abandon(mut state, one.0)
+                }
+            }
+            return gambit.providers.Turn {
+                message: gambit.providers.assistant_message(if text.is_empty() { .None } else { .Some(text) }, []),
+                usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning,
             }
         }
         if give_up() {

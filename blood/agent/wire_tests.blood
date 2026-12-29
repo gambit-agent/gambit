@@ -32,6 +32,32 @@ test "an answer is heard while it comes, and a turn can be stopped" {
     }
 }
 
+test "stopping does not wait for a provider that has gone silent" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let started = std.perf.now_ns()
+            let heard = std.sync.Atomic.new(0u64)
+            let done = scope {
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    board.state.with { mut state => if wire_at(state, number) is .Some(at) {
+                        state.wires[at].events.push(gambit.providers.Event.Reasoning("hm"))
+                        state.wires[at].events.push(gambit.providers.Event.Text("half an"))
+                    } }
+                    board.changed.ring_one(number)
+                    number
+                }
+                let done = try board.ask_model(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, a_request(), { event => if event is .Text(_) { heard.store(1, .Release) } }, { => heard.load(.Acquire) == 1 })
+                assert board.state.with({ mut state => state.abandoned.clone() }) == [std.tasks.Task.join_ok(move sender)]
+                done
+            }
+            // What has come is kept, as with any stop.
+            assert done is .Ok(turn) && turn.message.content == .Some("half an") && turn.reasoning == "hm" && turn.finish_reason.is_none()
+            assert std.perf.now_ns() - started < 5_000_000_000
+        })
+    }
+}
+
 test "only a request that is far slower than its like is sent again, and few of them" {
     let ran = with_board({ board =>
         board.state.with { mut state =>
