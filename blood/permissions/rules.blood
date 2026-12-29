@@ -211,7 +211,7 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
     if call.tool == "writeStdin" {
         let text = if call.typed.is_empty() { call.command.clone() } else { call.typed.clone() }
         if stops {
-            return may_run(argument, line_after_keys(text)) || may_run(argument, keys_as_breaks(text))
+            return may_run(argument, typed_line(text, false)) || may_run(argument, typed_line(text, true))
         }
         // Keys that change the line could make something else of what is allowed.
         return !has_keys(text.trim()) && is_covered(argument, text.trim())
@@ -242,6 +242,7 @@ pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) ->
         return .None
     }
     let files = call.paths.map { path => names_of(place, path) }
+    let keys_ask = call.tool == "writeStdin" && has_unknown_keys(typed_text(call)) && concerns_typed(rules)
     for action in ACTIONS {
         if action == Action.Ask && changes {
             for names in files {
@@ -254,6 +255,9 @@ pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) ->
             if rule.action == action && rule_names(place, rule, call, files) {
                 return .Some(Ruling { action, rule: rule.text.clone() })
             }
+        }
+        if action == Action.Ask && keys_ask {
+            return .Some(Ruling { action, rule: "text has keys that rules cannot follow" })
         }
     }
     .None
@@ -273,41 +277,61 @@ fn has_keys(text: str) -> bool {
     false
 }
 
-/// Typed text with a line break for every key that is no letter.
-fn keys_as_breaks(text: str) -> str {
-    let out = ""
+/// Keys understood in typed text: Enter, Backspace, Ctrl+C and Ctrl+U.
+fn is_known_key(c: u32) -> bool { c == 3 || c == 8 || c == 10 || c == 13 || c == 21 || c == 127 }
+
+fn has_unknown_keys(text: str) -> bool {
     for c in text.chars() {
-        if (c < 32 && c != '\t') || c == 127 {
-            out.push("\n")
-        } else {
-            out.push_char(c)
+        if (c < 32 || c == 127) && !is_known_key(c) {
+            return true
         }
     }
-    out
+    false
 }
 
-/// What a shell makes of typed text: Enter ends the line, and the keys that take something back do so.
-/// Others, such as arrows and completion, are taken for line breaks.
-fn line_after_keys(text: str) -> str {
+fn typed_text(call: gambit.tools.CallFacts) -> str {
+    if call.tool == "writeStdin" {
+        if call.typed.is_empty() { call.command.clone() } else { call.typed.clone() }
+    } else {
+        ""
+    }
+}
+
+/// Whether a deny or ask rule may say something about text typed into a shell.
+fn concerns_typed(rules: Vec<Rule>) -> bool {
+    for rule in rules {
+        if rule.action == Action.Allow {
+            continue
+        }
+        let (name, _) = split_rule(rule.text)
+        if names_tool(name, "bash") || names_tool(name, "writeStdin") {
+            return true
+        }
+    }
+    false
+}
+
+/// What a shell makes of typed text: Enter ends the line, and Backspace, Ctrl+C and Ctrl+U take
+/// something back. Other keys are dropped, or stand for a line break when `break_keys` is true.
+fn typed_line(text: str, break_keys: bool) -> str {
     let line: Vec<std.text.Char> = []
+    let nl: std.text.Char = '\n'
     for c in text.chars() {
         match c {
-            8 | 127 => if !line.is_empty() && line[line.len() - 1] != '\n' {
+            8 | 127 => if !line.is_empty() && line[line.len() - 1] != nl {
                 let _ = line.pop() ?? 0
             },
-            // Ctrl+U and Ctrl+C take the line, Ctrl+W a word.
-            21 | 3 => while !line.is_empty() && line[line.len() - 1] != '\n' {
+            3 | 21 => while !line.is_empty() && line[line.len() - 1] != nl {
                 let _ = line.pop() ?? 0
             },
-            23 => {
-                while !line.is_empty() && line[line.len() - 1] == ' ' {
-                    let _ = line.pop() ?? 0
+            10 | 13 => line.push(nl),
+            _ => if c < 32 || c == 127 {
+                if break_keys {
+                    line.push(nl)
                 }
-                while !line.is_empty() && line[line.len() - 1] != ' ' && line[line.len() - 1] != '\n' {
-                    let _ = line.pop() ?? 0
-                }
-            }
-            _ => line.push(if c < 32 && c != '\t' { '\n' } else { c }),
+            } else {
+                line.push(c)
+            },
         }
     }
     let out = ""

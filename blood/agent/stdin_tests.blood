@@ -1,8 +1,36 @@
 namespace gambit.agent
 
-priv fn wait_ms(ms: u64) {
-    let until = std.perf.now_ns() + ms * 1_000_000
-    while std.perf.now_ns() < until {}
+/// Sleeps without spinning the CPU. Only checks wait here, never exact times.
+priv fn pause_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn wait_for_file(path: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.perf.now_ns() + limit_ms * 1_000_000
+    loop {
+        if (std.sys.Fs.exists(path) ?? false) {
+            return true
+        }
+        if std.perf.now_ns() >= until {
+            return false
+        }
+        pause_ms(10)
+    }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    text.len()
+}
+
+/// Whether a heartbeat file that was growing stopped growing: the child that wrote it is gone.
+priv fn beat_stopped(path: str, window_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let first = file_len(path)
+    if first == 0 {
+        return false
+    }
+    pause_ms(window_ms)
+    file_len(path) == first
 }
 
 priv fn work_command_tty() -> Work {
@@ -17,7 +45,7 @@ priv fn work_command_tty() -> Work {
 priv fn read_until(cfg: AgentConfig, board: Board, id: str, wanted: str, tries: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let out = ""
     for _ in 0..tries {
-        out = use_tool(cfg, board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: id.clone(), text: "", waitMs: .Some(1000) }))
+        out = use_tool(cfg, board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: id.clone(), text: "", waitMs: .Some(5_000) }))
         if out.contains(wanted) || out.starts_with("Task ") {
             break
         }
@@ -103,7 +131,7 @@ test "bash with tty starts a command that writeStdin can find" {
 }
 
 test "a terminal command runs on the board, takes input and is cancelled" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
         let dir = std.r#test.TempDir.with_prefix("gambit-tty-board")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.r#test.TempDir.path(dir)
@@ -128,27 +156,32 @@ test "a terminal command runs on the board, takes input and is cancelled" {
             assert first.status == TaskStatus.Completed && board.output("a").contains("Hello Ada")
 
             // Cancelling a command in a terminal ends it and its children.
-            let long = gambit.tools.Command { text: "sleep 30; echo late > late.txt", folder: root.clone(), timeout_ms: .None, tty: true }
+            let long = gambit.tools.Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready > ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
             board.add(Task { id: "b", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command: long, data_dir: "" })
             assert board.begin(2, 1)
             scope {
                 let runner = fork { carry_out(board, 2) }
-                wait_ms(300)
+                assert wait_for_file("${root}/ready", 3_000)
                 board.stop("b")
                 std.tasks.Task.join_ok(move runner)
             }
             assert (board.task("b") ?? task("missing", "", false)).status == TaskStatus.Cancelled
-            wait_ms(500)
-            assert !(std.sys.Fs.exists("${root}/late.txt") ?? true)
+            assert beat_stopped("${root}/beat", 800)
         })
         assert ran
     }
 }
 
-test "pending input follows line ends and control characters" {
+test "pending input follows known keys only" {
     assert pending_after("r", "m") == "rm"
     assert pending_after("rm", " -rf /tmp/x\n") == ""
     assert pending_after("rm", "\u{3}") == ""
+    assert pending_after("rm", "\u{15}") == ""
+    assert pending_after("rm", "\u{8}") == "r"
+    assert pending_after("r", "\u{4}") == "r\u{4}"
+    assert pending_after("r", "\u{5}m") == "r\u{5}m"
+    assert pending_after("r\u{4}", "m keep.txt\n") == ""
+    assert pending_after("r", "\u{4}m keep.txt") == "r\u{4}m keep.txt"
     assert pending_after("rm", "x") == "rmx"
 }
 
@@ -185,24 +218,23 @@ test "pieces sent to a shell are checked as one line" {
 }
 
 test "a terminal command ends when its conversation ends" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
         let dir = std.r#test.TempDir.with_prefix("gambit-tty-stop-all")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.r#test.TempDir.path(dir)
         let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
         let ran = with_board({ board =>
-            let long = gambit.tools.Command { text: "sleep 30; echo late > late.txt", folder: root.clone(), timeout_ms: .None, tty: true }
+            let long = gambit.tools.Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready > ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
             board.add(Task { id: "b", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command: long, data_dir: "" })
             assert board.begin(1, 1)
             scope {
                 let runner = fork { carry_out(board, 1) }
-                wait_ms(300)
+                assert wait_for_file("${root}/ready", 3_000)
                 board.stop_all("s")
                 std.tasks.Task.join_ok(move runner)
             }
             assert (board.task("b") ?? task("missing", "", false)).status == TaskStatus.Cancelled
-            wait_ms(500)
-            assert !(std.sys.Fs.exists("${root}/late.txt") ?? true)
+            assert beat_stopped("${root}/beat", 800)
         })
         assert ran
     }
