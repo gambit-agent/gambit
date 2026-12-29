@@ -5,6 +5,8 @@
 /// `dispatch` does.
 namespace gambit.agent
 
+/// How many model reviews may run at the same time.
+pub const REVIEWS_AT_ONCE: u64 = 8
 /// Most output of a command that is kept while it runs; older output is dropped.
 const MAX_LIVE_OUTPUT: u64 = 200_000
 /// Longest result told without being asked for.
@@ -210,6 +212,8 @@ pub struct BoardState {
     kept_teams: Vec<(str, gambit.teams.Team)> = [],
     /// Jobs of the dispatcher that are about to end.
     ended: Vec<u64> = [],
+    /// Review slots in use; see `take_reviews`.
+    reviews_running: u64 = 0,
     /// How many agents can work at the same time in teams, and how many commands of agents; see `dispatch`.
     room: u64 = 64,
     cores: u64 = 8,
@@ -282,6 +286,23 @@ pub struct Ask {
     pub root: str = "",
     /// The conversation the call belongs to.
     pub session: str = "",
+}
+
+/// A call that waits for the user's word, one at a time.
+@derive(std.Eq, std.Show)
+pub struct Pending {
+    pub ask: Ask,
+    pub always: Option<str> = .None,
+    pub because: Option<str> = .None,
+}
+
+/// What the workers did with one call of an agent.
+@derive(std.Eq, std.Show)
+pub enum Step {
+    /// No user is needed.
+    Done(Response),
+    /// The user has to be asked, one after the other.
+    User(Pending),
 }
 
 /// The answer to an `Ask`.
@@ -836,12 +857,20 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
     may_run
 }
 
-/// Answers the calls of agents until the channel is closed, from several tasks at once. Only
-/// questions to the user are answered one after the other.
+/// Decides the calls of agents until the channel is closed. Decisions run at once; only the model
+/// reviews have a limit. Calls that need the user go to one queue of its own, one after the other.
 @inline
-pub fn Board.answer_asks(board: Board, workers: u64, response: |Ask| -> Response) needs { std.tasks.Tasks } {
-    let questions = std.sync.Semaphore.new(1)
+pub fn Board.answer_asks(board: Board, workers: u64, decide: |Ask| -> Step, ask_user: |Pending| -> Response) needs { std.tasks.Tasks } {
+    let questions = std.sync.Channel.new<Pending>(0)
     scope {
+        let asker = fork {
+            loop {
+                let received: Result<Pending, std.sync.ChannelClosed> = try questions.recv()
+                let .Ok(pending) = received else { break }
+                let ticket = pending.ask.ticket
+                board.answer(ticket, ask_user(pending))
+            }
+        }
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..std.num.max(workers, 1) {
             tasks.push_linear(fork {
@@ -849,20 +878,48 @@ pub fn Board.answer_asks(board: Board, workers: u64, response: |Ask| -> Response
                     let received: Result<Ask, std.sync.ChannelClosed> = try board.asks.recv()
                     let .Ok(ask) = received else { break }
                     let ticket = ask.ticket
-                    let is_question = ask.is_question
-                    if is_question {
-                        questions.acquire(1)
+                    match decide(ask) {
+                        .Done(response) => board.answer(ticket, response),
+                        .User(pending) => { let _ = questions.try_send(pending) }
                     }
-                    let answered = response(ask)
-                    if is_question {
-                        questions.release(1)
-                    }
-                    board.answer(ticket, answered)
                 }
             })
         }
         std.Vec.drain_with(move tasks, { move one => std.tasks.Task.join_ok(move one) })
+        std.sync.Channel.close(questions)
+        std.tasks.Task.join_ok(move asker)
     }
+    std.sync.Channel.release(move questions)
+}
+
+/// Takes `permits` of the review slots, waiting for them. False when stopped or out of time first.
+pub fn Board.take_reviews(board: Board, permits: u64, deadline_ns: u64, stopped: || -> bool) -> bool {
+    let need = std.num.max(permits, 1)
+    loop {
+        if stopped() || (deadline_ns != 0 && std.perf.now_ns() >= deadline_ns) {
+            return false
+        }
+        let taken = board.state.with { mut state =>
+            if state.reviews_running + need <= REVIEWS_AT_ONCE {
+                state.reviews_running += need
+                return true
+            }
+            false
+        }
+        if taken {
+            return true
+        }
+        board.changed.wait(10_000_000)
+    }
+}
+
+/// Gives back review slots taken with `take_reviews`.
+pub fn Board.give_reviews(board: Board, permits: u64) {
+    let need = std.num.max(permits, 1)
+    board.state.with { mut state =>
+        state.reviews_running = if state.reviews_running > need { state.reviews_running - need } else { 0 }
+    }
+    board.changed.ring()
 }
 
 /// Answers an agent that asked.

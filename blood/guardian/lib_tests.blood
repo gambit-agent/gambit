@@ -120,6 +120,24 @@ layer EndsMarked(mark: view std.sync.Mutex<bool>, move reply: str, move finish: 
     }
 }
 
+
+layer SlowAllow: Reviewer needs { std.sys.Clock } {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        std.sys.Clock.sleep(std.time.millis(60))
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(ALLOW.clone()), []),
+            usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
+            finish_reason: .Some("stop"),
+            model: .None,
+            reasoning: "",
+        }
+    }
+}
+
 layer Fails: Reviewer {
     fn step(
         request: gambit.providers.ChatRequest,
@@ -801,3 +819,56 @@ test "approve names the agent, folder and arguments, and an agent keeps the conv
         let _ = std.sync.Mutex.into_inner(move slot)
     }
 }
+
+priv fn with_board(body: |gambit.agent.Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<gambit.agent.News>(0)
+    let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = gambit.agent.Outer { mcp, lsp }
+    let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
+    board.open("s")
+    body(board)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+test "reviews run one at a time while a limit is set" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            let slot = std.sync.Mutex.new(State.new(true, .None))
+            let watch = Watch { state: slot }
+            let run = bash("npm test")
+            provide { SlowAllow } {
+                let outcomes = scope {
+                    let one = fork { decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "/d", session: "s", model: "m", max_cost: .Some(0.10), board: .Some(board) }, watch, { => false }, { => live_for(.Normal, .None) }).outcome }
+                    let two = fork { decide(run.clone(), facts_of(run), Context { root: "/w", data_dir: "/d", session: "s", model: "m", max_cost: .Some(0.10), board: .Some(board) }, watch, { => false }, { => live_for(.Normal, .None) }).outcome }
+                    [std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two)]
+                }
+                let first = match outcomes[0] { .Allow => 1u64, .Ask { .. } => 2u64, .Deny { .. } => 0u64 }
+                let second = match outcomes[1] { .Allow => 1u64, .Ask { .. } => 2u64, .Deny { .. } => 0u64 }
+                assert first + second == 3
+            }
+            let _ = std.sync.Mutex.into_inner(move slot)
+        })
+        assert ran
+    }
+}
+

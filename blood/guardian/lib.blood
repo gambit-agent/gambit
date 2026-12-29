@@ -210,6 +210,21 @@ fn record_usage(context: Context, model: str, usage: gambit.providers.Usage) -> 
     }
 }
 
+/// Whether a spending limit or `--max-cost` is set, so reviews run one at a time.
+fn budget_limited(context: Context) -> bool needs { std.sys.Fs } {
+    if context.max_cost.is_some() {
+        return true
+    }
+    if context.data_dir.is_empty() || context.session.is_empty() {
+        return false
+    }
+    if context.board is .Some(board) {
+        return board.review_limited(context.data_dir, context.session, context.max_cost)
+    }
+    let book = gambit.usage.Book { data_dir: context.data_dir.clone(), session: context.session.clone() }
+    book.limit().is_some()
+}
+
 /// Whether the conversation has reached its limit, or the run its most, before a review is asked for.
 fn over_budget(context: Context) -> bool needs { std.sys.Fs } {
     if context.data_dir.is_empty() || context.session.is_empty() {
@@ -277,39 +292,56 @@ pub fn decide(
     let warning = ""
     // The reviewer is asked only when a question would otherwise be asked, it is on, and the call is
     // small enough to show whole.
-    let should_ask = enabled && denials < MAX_DENIALS && !stopped() && call.function.arguments.len() <= MAX_ARGUMENTS && !model.trim().is_empty() && !over_budget(context)
+    let should_ask = enabled && denials < MAX_DENIALS && !stopped() && call.function.arguments.len() <= MAX_ARGUMENTS && !model.trim().is_empty()
     if should_ask {
         let host: Option<str> = if chosen.is_some() { Option.None } else { context.model_host.clone() }
         let deadline = if context.limit_ns == 0 { 0 } else { std.perf.now_ns() + context.limit_ns }
-        let prompt_text = user_prompt(context, call)
-        let in_time = !stopped() && (deadline == 0 || std.perf.now_ns() < deadline)
-        if in_time {
-            let request = gambit.providers.ChatRequest {
-                model: model.clone(),
-                system: SYSTEM.clone(),
-                messages: [gambit.providers.user_message(prompt_text)],
-                host,
-                conversation: "auto-review-${context.session}",
-            }
-            let result: Result<gambit.providers.Turn, gambit.providers.ChatError> = try {
-                Result.Ok(Reviewer.step(request, deadline, stopped)?)
-            } catch {
-                error => Result.Err(error),
-            }
-            if result is .Ok(turn) {
-                let spent = turn.usage
-                usage = Option.Some(spent)
-                warning = record_usage(context, model.clone(), spent)
-                watch.state.with { mut s => s.review_usage = gambit.providers.usage_add(s.review_usage, spent) }
-                let in_time_now = !stopped() && (deadline == 0 || std.perf.now_ns() < deadline)
-                let ended_well = match turn.finish_reason {
-                    .Some(reason) => reason == "stop" || reason == "end_turn",
-                    .None => false,
+        let limited = budget_limited(context)
+        let permits = if limited { AT_ONCE } else { 1 }
+        let board_now = context.board
+        let entered = match board_now {
+            .Some(board) => board.take_reviews(permits, deadline, stopped),
+            .None => true,
+        }
+        if entered {
+            let skip = limited && over_budget(context)
+            if !skip && !stopped() && (deadline == 0 || std.perf.now_ns() < deadline) {
+                let prompt_text = user_prompt(context, call)
+                if !stopped() && (deadline == 0 || std.perf.now_ns() < deadline) {
+                    let request = gambit.providers.ChatRequest {
+                        model: model.clone(),
+                        system: SYSTEM.clone(),
+                        messages: [gambit.providers.user_message(prompt_text)],
+                        host,
+                        conversation: "auto-review-${context.session}",
+                    }
+                    let result: Result<gambit.providers.Turn, gambit.providers.ChatError> = try {
+                        Result.Ok(Reviewer.step(request, deadline, stopped)?)
+                    } catch {
+                        error => Result.Err(error),
+                    }
+                    if result is .Ok(turn) {
+                        let spent = turn.usage
+                        usage = Option.Some(spent)
+                        warning = record_usage(context, model.clone(), spent)
+                        watch.state.with { mut s => s.review_usage = gambit.providers.usage_add(s.review_usage, spent) }
+                        let in_time_now = !stopped() && (deadline == 0 || std.perf.now_ns() < deadline)
+                        let ended_well = match turn.finish_reason {
+                            .Some(reason) => reason == "stop" || reason == "end_turn",
+                            .None => false,
+                        }
+                        if in_time_now && ended_well && turn.message.tool_calls.is_empty() {
+                            said = parse_answer(turn.message.content ?? "")
+                        }
+                    }
                 }
-                if in_time_now && ended_well && turn.message.tool_calls.is_empty() {
-                    said = parse_answer(turn.message.content ?? "")
-                }
             }
+            let judged = settle(call, facts, context, watch, stopped, current, base_always, base_because, said, false, usage, warning)
+            match board_now {
+                .Some(board) => board.give_reviews(permits),
+                .None => (),
+            }
+            return judged
         }
     }
     settle(call, facts, context, watch, stopped, current, base_always, base_because, said, false, usage, warning)

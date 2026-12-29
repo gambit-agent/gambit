@@ -227,7 +227,7 @@ test "reviewer cost goes through the shared tally and stops at the limit" {
     }
 }
 
-test "asks of agents are answered together, with a limit, and questions one by one" {
+test "decisions run together, and calls that need the user wait in one queue" {
     provide { std.tasks.PoolTasks, std.sys.MemFs } {
         let ran = with_board({ board =>
             let starts = std.sync.Mutex.new(Vec.new<u64>())
@@ -235,7 +235,7 @@ test "asks of agents are answered together, with a limit, and questions one by o
             let peak = std.sync.Atomic.new(0u64)
             let questions = std.sync.Atomic.new(0u64)
             let question_peak = std.sync.Atomic.new(0u64)
-            let serialized = std.sync.Atomic.new(false)
+            let got_plain = std.sync.Atomic.new(false)
             let started = std.sync.Channel.new<u64>(0)
             let release = std.sync.Channel.new<u64>(0)
             let qstarted = std.sync.Channel.new<u64>(0)
@@ -243,6 +243,7 @@ test "asks of agents are answered together, with a limit, and questions one by o
             let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
             scope {
                 let driver = fork {
+                    // Four decisions run at once; the fifth waits for a free place.
                     for ticket in 1..=5u64 {
                         let _ = board.asks.try_send(Ask { ticket, who: "a", call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: false, agent: "a" })
                     }
@@ -254,34 +255,33 @@ test "asks of agents are answered together, with a limit, and questions one by o
                     }
                     let _: Result<u64, std.sync.ChannelClosed> = try started.recv()
                     let _ = release.try_send(1)
-                    for ticket in 6..=7u64 {
+                    while board.state.with({ mut state => state.answers.len() }) < 5 {
+                        board.changed.wait(1_000_000)
+                    }
+                    // Eight questions wait for the user in one queue; a plain call still runs.
+                    for ticket in 6..=13u64 {
                         let _ = board.asks.try_send(Ask { ticket, who: "a", call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: true, agent: "a" })
                     }
                     let _: Result<u64, std.sync.ChannelClosed> = try qstarted.recv()
-                    let early: Result<u64, std.sync.RecvTimeoutError> = qstarted.recv_timeout(50_000_000)
-                    if early is .Ok(_) {
-                        serialized.store(false, .Relaxed)
-                        let _ = qrelease.try_send(1)
-                        let _ = qrelease.try_send(1)
-                    } else {
-                        serialized.store(true, .Relaxed)
-                        let _ = qrelease.try_send(1)
-                        let _: Result<u64, std.sync.ChannelClosed> = try qstarted.recv()
+                    let _ = board.asks.try_send(Ask { ticket: 14, who: "a", call: call.clone(), limits: [], advice: gambit.permissions.Advice {}, is_question: false, agent: "a" })
+                    let until = std.perf.now_ns() + 150_000_000
+                    while std.perf.now_ns() < until && !board.state.with({ mut state => state.answers.any { one => one.0 == 14 } }) {
+                        board.changed.wait(5_000_000)
+                    }
+                    got_plain.store(board.state.with({ mut state => state.answers.any { one => one.0 == 14 } }), .Relaxed)
+                    for _ in 0..8u64 {
                         let _ = qrelease.try_send(1)
                     }
-                    while board.state.with({ mut state => state.answers.len() }) < 7 {
+                    while board.state.with({ mut state => state.answers.len() }) < 14 {
                         board.changed.wait(1_000_000)
                     }
                     std.sync.Channel.close(board.asks)
                 }
                 board.answer_asks(4, { ask =>
                     if ask.is_question {
-                        let n = questions.fetch_add(1, .Relaxed) + 1
-                        if n > question_peak.load(.Relaxed) { question_peak.store(n, .Relaxed) }
-                        let _ = qstarted.try_send(1)
-                        let _: Result<u64, std.sync.ChannelClosed> = try qrelease.recv()
-                        let _ = questions.fetch_sub(1, .Relaxed)
-                        gambit.agent.Response.Consulted { result: gambit.tools.ToolResult { text: "ok", ok: true } }
+                        gambit.agent.Step.User(gambit.agent.Pending { ask })
+                    } else if ask.ticket == 14 {
+                        gambit.agent.Step.Done(gambit.agent.Response.Judged { verdict: .Allow })
                     } else {
                         let n = active.fetch_add(1, .Relaxed) + 1
                         if n > peak.load(.Relaxed) { peak.store(n, .Relaxed) }
@@ -289,8 +289,15 @@ test "asks of agents are answered together, with a limit, and questions one by o
                         let _ = started.try_send(1)
                         let _: Result<u64, std.sync.ChannelClosed> = try release.recv()
                         let _ = active.fetch_sub(1, .Relaxed)
-                        gambit.agent.Response.Judged { verdict: .Allow }
+                        gambit.agent.Step.Done(gambit.agent.Response.Judged { verdict: .Allow })
                     }
+                }, { _pending =>
+                    let n = questions.fetch_add(1, .Relaxed) + 1
+                    if n > question_peak.load(.Relaxed) { question_peak.store(n, .Relaxed) }
+                    let _ = qstarted.try_send(1)
+                    let _: Result<u64, std.sync.ChannelClosed> = try qrelease.recv()
+                    let _ = questions.fetch_sub(1, .Relaxed)
+                    gambit.agent.Response.Consulted { result: gambit.tools.ToolResult { text: "ok", ok: true } }
                 })
                 std.tasks.Task.join_ok(move driver)
             }
@@ -298,7 +305,7 @@ test "asks of agents are answered together, with a limit, and questions one by o
             std.sync.Channel.release(move release)
             std.sync.Channel.release(move qstarted)
             std.sync.Channel.release(move qrelease)
-            assert peak.load(.Relaxed) == 4 && question_peak.load(.Relaxed) == 1 && serialized.load(.Relaxed)
+            assert peak.load(.Relaxed) == 4 && question_peak.load(.Relaxed) == 1 && got_plain.load(.Relaxed)
             let first_four = starts.with { all =>
                 let last = std.num.min(4, all.len()) - 1
                 all[last] - all[0]

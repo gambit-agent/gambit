@@ -112,33 +112,8 @@ pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.S
     }
 }
 
-/// Judges one call of an agent with the reviewer.
-fn judge_agent(
-    desk: Desk,
-    ready: gambit.launch.Ready,
-    board: gambit.agent.Board,
-    caller: gambit.guardian.Caller,
-    call: gambit.providers.ToolCall,
-    limits: Vec<Vec<gambit.tools.Active>>,
-    advice: gambit.permissions.Advice,
-    review: gambit.guardian.Watch,
-    stopped: || -> bool,
-) -> gambit.agent.Verdict needs {
-    terminal.TermWakeSys,
-    std.sys.Fs,
-    std.sys.Process,
-    std.sys.Clock,
-    http.Tls,
-    std.sys.Net,
-    std.sys.Poll,
-    http.HostLookup,
-} {
-    provide { gambit.guardian.Reviewer.Live(board) } {
-        desk.judge(ready, caller, call, limits, advice, stopped)
-    }
-}
-
-/// Answers the calls of agents, asking the user when it has to, until the channel is closed.
+/// Answers the calls of agents until the channel is closed. Calls that need the user go to one
+/// queue of their own, one after the other.
 pub fn answer_agents(
     board: gambit.agent.Board,
     answers: std.sync.Channel<Reply>,
@@ -162,11 +137,11 @@ pub fn answer_agents(
     let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, board, review }
     board.answer_asks(gambit.guardian.AT_ONCE, { ask =>
         if ask.is_question {
-            gambit.agent.Response.Consulted { result: desk.consult(ready, ask.who, ask.call) }
+            gambit.agent.Step.User(gambit.agent.Pending { ask })
         } else {
-            gambit.agent.Response.Judged { verdict: judge_agent(desk, ready, board, gambit.guardian.Caller { who: ask.who.clone(), root: ask.root.clone(), session: if ask.session.is_empty() { board.session() } else { ask.session.clone() }, agent: ask.agent.clone() }, ask.call, ask.limits, ask.advice, review, { => board.is_agent_stopped(ask.agent) }) }
+            desk.judge_step(ready, move ask)
         }
-    })
+    }, { pending => desk.answer_pending(ready, pending) })
 }
 
 /// A point in time where the user is: the date with the time, and the time alone.
