@@ -1,0 +1,64 @@
+/// The redirect port is part of a registered client.
+namespace gambit.mcp
+
+test "a sign-in reuses its registered redirect port and registers again when it is taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-redirect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone() }
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let first = begin_login(dir.path().clone(), server_def)?
+            let state = param_of(query_params(first.url), "state") ?? ""
+            let saved_redirect = first.redirect_uri.clone()
+            first.close()
+            let address = "${saved_redirect}?code=code-1&state=${state}&iss=${base}"
+            match finish_login(dir.path(), resource, address) {
+                .Ok(_) => (),
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let entry1 = get_oauth_entry(dir.path(), resource) ?? TokenEntry {}
+            assert entry1.redirect_uri == saved_redirect
+
+            // With the same port free, the saved client is used again.
+            let second = begin_login(dir.path().clone(), server_def)?
+            assert second.redirect_uri == saved_redirect
+            second.close()
+
+            // Take the port: the next sign-in must use another one and register anew.
+            let saved_port = redirect_port_of(saved_redirect)
+            assert saved_port > 0
+            let blocker = std.sys.Net.listen(std.sys.SocketAddr.localhost(saved_port), std.sys.ListenOptions {})?
+            let third_result = try { begin_login(dir.path().clone(), server_def)? }
+            std.sys.Net.close_quiet(move blocker)
+            let third = match third_result {
+                .Ok(found) => found,
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let new_redirect = third.redirect_uri.clone()
+            assert new_redirect != saved_redirect && redirect_port_of(new_redirect) != saved_port
+            let entry3 = get_oauth_entry(dir.path(), resource) ?? TokenEntry {}
+            assert entry3.redirect_uri == new_redirect
+            third.close()
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        let registers = asks.filter { ask => ask.target == "/register" }
+        assert registers.len() == 2
+        assert registers[0].body.contains("/callback") && registers[1].body.contains("/callback")
+        assert registers[0].body != registers[1].body
+        assert asks.any { ask => ask.target == "/token" }
+    }
+}

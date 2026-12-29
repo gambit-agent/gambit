@@ -638,7 +638,7 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
     if info.takes_metadata_documents && client_metadata_url(server) is .Some(url) {
         return .Ok(ClientInfo { client_id: url, client_secret: .None, registered: false })
     }
-    if get_oauth_entry(dir, resource) is .Some(saved) && saved.registered && saved.issuer == info.issuer && !saved.client_id.is_empty() {
+    if get_oauth_entry(dir, resource) is .Some(saved) && saved.registered && saved.issuer == info.issuer && !saved.client_id.is_empty() && saved.redirect_uri == redirect_uri {
         return .Ok(ClientInfo { client_id: saved.client_id.clone(), client_secret: saved.client_secret.clone(), registered: true })
     }
     let .Some(register) = info.registration_endpoint else {
@@ -678,6 +678,7 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
     merged.client_id = client_id.clone()
     merged.client_secret = decoded.client_secret.clone()
     merged.registered = true
+    merged.redirect_uri = redirect_uri.clone()
     match try put_oauth_entry(dir, resource, merged) {
         .Ok(_) => (),
         .Err(error) => return .Err(error),
@@ -759,8 +760,21 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     let challenge = probe_challenge(server)?
     let info = protected_resource(url, resource, challenge, allow_loopback)?
     let meta = server_info(info.issuer, allow_loopback)?
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
-        _ => fail failed("Gambit could not listen on a loopback port for the sign-in.")
+    let saved = get_oauth_entry(dir, resource)
+    let wanted_port = match saved {
+        .Some(found) => redirect_port_of(found.redirect_uri),
+        .None => 0,
+    }
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(wanted_port), std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(_) => if wanted_port > 0 {
+            match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+                .Ok(fd) => fd,
+                .Err(_) => fail failed("Gambit could not listen on a loopback port for the sign-in."),
+            }
+        } else {
+            fail failed("Gambit could not listen on a loopback port for the sign-in.")
+        },
     }
     errdefer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) catch {
@@ -770,7 +784,6 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
         _ => fail failed("Gambit could not wait for the sign-in's redirect.")
     }
     let redirect_uri = "http://127.0.0.1:${port}/callback"
-    let saved = get_oauth_entry(dir, resource)
     let previous = token_fingerprint(saved)
     let client = choose_client(dir, server, meta, resource, redirect_uri, allow_loopback)?
     let verifier = make_verifier()?
@@ -821,6 +834,15 @@ fn token_fingerprint(entry: Option<TokenEntry>) -> str {
 }
 
 fn tick_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+fn redirect_port_of(uri: str) -> u16 {
+    if !uri.starts_with("http://127.0.0.1:") {
+        return 0
+    }
+    let rest = uri[17..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    std.num.parse_u16(rest[0..slash].clone()) ?? 0
+}
 
 /// Forgets a sign-in that is still waiting, but only if it is this one.
 fn abandon_pending(dir: str, resource: str, state: str) needs { std.sys.Fs } {
@@ -1101,6 +1123,7 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
         scope: (token.scope ?? current.scope.clone()).clone(),
         needed_scope: "",
         registered: current.registered,
+        redirect_uri: current.redirect_uri.clone(),
     }
     match try put_oauth_entry(dir, resource, entry) {
         .Ok(_) => (),
