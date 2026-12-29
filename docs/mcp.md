@@ -278,4 +278,10 @@ some of its tools. See [hooks](hooks.md#events) and the example for
 made with the official SDK answered, for the current protocol and the older one
 (`blood/mcp/sample_tests.blood`). Signing in, metadata discovery, renewals and
 refusals are tested against a fake MCP and authorization server on loopback
-(`blood/mcp/oauth_tests.blood`, `blood/mcp/oauth_flow_tests.blood`).
+(`blood/mcp/oauth_tests.blood`, `blood/mcp/oauth_flow_tests.blood`). The whole
+flow can also be run against a server made with the official Python SDK; see
+[`scripts/sdk-oauth-check`](../scripts/sdk-oauth-check/README.md).
+
+A server that needs sign-in has no tools for the model. A call of one of its
+tools then says which server needs sign-in, so the model can ask the user to run
+`/mcp login`.
