@@ -74,6 +74,16 @@ test "Claude over OpenRouter is told what to keep in its cache" {
     let body = body_of(ask("anthropic/claude-haiku-5.5"))
     let mark = "\"cache_control\":{\"type\":\"ephemeral\"}"
     assert at(body, "messages.0.content") == "[{\"type\":\"text\",\"text\":\"sys\",${mark}}]" && at(body, "messages.3.content").contains(mark) && at(body, "messages.1.content").contains(mark)
+    let picture = Picture { name: "a.png", mime: "image/png", data: "QUFB" }
+    let call = ToolCall { id: "c1", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let shown: Vec<Message> = [
+        user_message("hi"),
+        assistant_message(.None, [call]),
+        Message { pictures: [picture], ..tool_message("c1", "Viewed a") },
+    ]
+    let with_pictures = body_of(ChatRequest { model: "anthropic/claude-haiku-5.5", messages: shown })
+    assert at(with_pictures, "messages.3.role") == "\"user\"" && at(with_pictures, "messages.3.content.1.type") == "\"image_url\""
+    assert at(with_pictures, "messages.3.content.1.cache_control") == "{\"type\":\"ephemeral\"}"
 }
 
 test "LM Studio and Z.AI take an effort in their own ways" {
@@ -186,8 +196,96 @@ test "every provider gets images in its own form" {
     assert claude.contains("\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUFB\"}},{\"type\":\"text\",\"text\":\"look\"")
 }
 
+test "catalogues say whether a model takes images" {
+    let routed = parse_models(.OpenRouter, "{\"data\":[{\"id\":\"a/eye\",\"architecture\":{\"input_modalities\":[\"text\",\"image\"]}},{\"id\":\"a/makes\",\"architecture\":{\"modality\":\"text->image\"}},{\"id\":\"a/old\",\"architecture\":{\"modality\":\"text+image->text\"}},{\"id\":\"a/plain\",\"architecture\":{\"modality\":\"text->text\"}},{\"id\":\"a/text\",\"architecture\":{\"input_modalities\":[\"text\"]}},{\"id\":\"a/unknown\"}]}")
+    assert routed.map({ model => model.images }) == [.Some(true), .Some(false), .Some(true), .Some(false), .Some(false), .None]
+    let claude = parse_models(.Anthropic, "{\"data\":[{\"id\":\"claude-eye\",\"capabilities\":{\"image_input\":{\"supported\":true}}},{\"id\":\"claude-old\",\"capabilities\":{}},{\"id\":\"claude-empty\",\"capabilities\":{\"image_input\":{}}},{\"id\":\"claude-plain\",\"capabilities\":{\"image_input\":{\"supported\":false}}}]}")
+    assert claude.map({ model => model.images }) == [.None, .Some(true), .None, .Some(false)]
+}
+
+test "pictures of tool results go in the tool result of each provider" {
+    let picture = Picture { name: "a.png", mime: "image/png", data: "QUFB" }
+    let first = ToolCall { id: "c1", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let second = ToolCall { id: "c2", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }
+    let third = ToolCall { id: "c3", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let messages: Vec<Message> = [
+        user_message("look"),
+        assistant_message(.Some("looking"), [first, second, third]),
+        Message { pictures: [picture.clone()], ..tool_message("c1", "Viewed a") },
+        tool_message("c2", "text"),
+        Message { pictures: [picture.clone()], ..tool_message("c3", "Viewed c") },
+    ]
+    // Chat completions: tool results stay text, then one user message after all of them.
+    let chat = body_of(ChatRequest { model: "m", messages: messages.clone() })
+    assert at(chat, "messages.2.role") == "\"tool\"" && at(chat, "messages.3.role") == "\"tool\"" && at(chat, "messages.4.role") == "\"tool\"" && at(chat, "messages.5.role") == "\"user\""
+    assert at(chat, "messages.2.content") == "\"Viewed a\"" && !at(chat, "messages.2").contains("image_url")
+    assert at(chat, "messages.5.content.0") == "{\"type\":\"text\",\"text\":\"Images from tool call viewImage (c1):\"}"
+    assert at(chat, "messages.5.content.1.type") == "\"image_url\"" && at(chat, "messages.5.content.2.text") == "\"Images from tool call viewImage (c3):\"" && at(chat, "messages.5.content.3.type") == "\"image_url\""
+    // Responses: a function output holds text and image parts.
+    let responses = body_of(ChatRequest { model: "openai:m", messages: messages.clone() })
+    assert at(responses, "input.5.type") == "\"function_call_output\"" && at(responses, "input.5.output.0.type") == "\"input_text\"" && at(responses, "input.5.output.1.type") == "\"input_image\""
+    assert at(responses, "input.5.output.1.image_url") == "\"data:image/png;base64,QUFB\"" && at(responses, "input.6.output") == "\"text\"" && at(responses, "input.7.output.1.type") == "\"input_image\""
+    // Anthropic: image blocks sit inside the tool_result.
+    let claude = body_of(ChatRequest { model: "anthropic:claude-opus-5-6", messages })
+    assert at(claude, "messages.2.content.0.type") == "\"tool_result\"" && at(claude, "messages.2.content.1.tool_use_id") == "\"c2\"" && at(claude, "messages.2.content.2.tool_use_id") == "\"c3\""
+    assert at(claude, "messages.2.content.0.content.0.type") == "\"text\"" && at(claude, "messages.2.content.0.content.1.type") == "\"image\"" && at(claude, "messages.2.content.0.content.1.source.data") == "\"QUFB\""
+    assert at(claude, "messages.2.content.1.content") == "\"text\"" && at(claude, "messages.2.content.2.content.1.source.data") == "\"QUFB\""
+    // The name of a call comes from the assistant message right before its result.
+    let first_call = ToolCall { id: "same", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }
+    let second_call = ToolCall { id: "same", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let turns: Vec<Message> = [
+        user_message("one"),
+        assistant_message(.None, [first_call]),
+        Message { pictures: [picture.clone()], ..tool_message("same", "first result") },
+        user_message("two"),
+        assistant_message(.None, [second_call]),
+        Message { pictures: [picture], ..tool_message("same", "second result") },
+    ]
+    let routed = body_of(ChatRequest { model: "m", messages: turns })
+    assert at(routed, "messages.2.role") == "\"tool\"" && at(routed, "messages.3.role") == "\"user\"" && at(routed, "messages.3.content.0.text") == "\"Images from tool call read (same):\""
+    assert at(routed, "messages.6.role") == "\"tool\"" && at(routed, "messages.7.content.0.text") == "\"Images from tool call viewImage (same):\""
+}
+
 test "a server cannot ask for a wait without end" {
     assert wait_wish(.None, .Some("7")) == .Some(7_000) && wait_wish(.Some("250"), .None) == .Some(250)
     let longest = "18446744073709551615"
     assert wait_wish(.None, .Some(longest.clone())) == .Some(LONGEST_WISH_MS) && wait_wish(.Some(longest), .None) == .Some(LONGEST_WISH_MS)
+}
+
+priv fn marks_in(request: ChatRequest) -> u64 {
+    let model = model_name(request.model)
+    let body = if form_of(model.provider) is .Messages { messages_body(request, model) } else { chat_body(request, model) }
+    body.split("\"cache_control\"").len() - 1
+}
+
+test "a request to Claude has four cache marks at most, and the picture's goes first" {
+    let picture = Picture { name: "a.png", mime: "image/png", data: "QUFB" }
+    let call = ToolCall { id: "c1", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let viewed: Vec<Message> = [user_message("hi"), assistant_message(.None, [call]), Message { pictures: [picture], ..tool_message("c1", "Viewed a") }]
+    for id in ["anthropic/claude-haiku-5.5", "anthropic:claude-haiku-5-5"] {
+        for notes in 0..5u64 {
+            let messages: Vec<Message> = []
+            for i in 0..notes {
+                messages.push(system_message("note ${i}"))
+            }
+            messages.append_move(viewed.clone())
+            let request = ChatRequest { model: id.clone(), system: "sys", messages }
+            assert marks_in(request) <= 4
+            // The two last messages and the prompt always keep theirs.
+            let body = body_of(request)
+            if id == "anthropic/claude-haiku-5.5" {
+                assert at(body, "messages.0.content.0.cache_control") != "null" && at(body, "messages.${notes + 1}.content.0.cache_control") != "null" && at(body, "messages.${notes + 3}.content.0.cache_control") != "null"
+                assert (at(body, "messages.${notes + 4}.content.1.cache_control") != "null") == (notes == 0)
+                // Of the notes, the latest has one.
+                assert notes == 0 || at(body, "messages.${notes}.content.0.cache_control") != "null"
+            }
+        }
+    }
+}
+
+test "LM Studio says which of its models see images" {
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    let models: Vec<ModelInfo> = names.map { name => ModelInfo { id: "lmstudio:${name}", name: name.clone() } }
+    let known = with_local(models, "{\"data\":[{\"id\":\"a\",\"type\":\"vlm\",\"loaded_context_length\":9},{\"id\":\"b\",\"type\":\"llm\"},{\"id\":\"c\",\"type\":\"embeddings\"}]}")
+    assert known.map({ model => model.images }) == [.Some(true), .Some(false), .None, .None] && known[0].context_length == 9
 }

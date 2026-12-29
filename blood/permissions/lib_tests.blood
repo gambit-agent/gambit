@@ -40,7 +40,7 @@ test "a rule about editing covers every way to edit, one about reading every way
             assert ruled(["deny Edit"], on_file(tool, "a")) == .Some(.Deny)
             assert ruled(["deny Write"], on_file(tool, "a")) == .Some(.Deny)
         }
-        for tool in ["read", "grep", "lsp", "glob"] {
+        for tool in ["read", "viewImage", "grep", "lsp", "glob"] {
             assert ruled(["deny Read(src/**)"], on_file(tool, "src/a.ts")) == .Some(.Deny)
         }
         let two = gambit.tools.CallFacts { tool: "patchFile", paths: ["ok.ts", "src/x.ts"] }
@@ -48,6 +48,35 @@ test "a rule about editing covers every way to edit, one about reading every way
         assert ruled(["allow Edit(src/**)"], two).is_none()
         assert ruled(["allow Edit(src/**)"], on_file("edit", "src/deep/x.ts")) == .Some(.Allow)
         assert ruled(["allow Edit(src/**)"], on_file("edit", "src/../a.ts")).is_none()
+    }
+}
+
+test "paths with spaces around them are seen as the tools see them" {
+    provide { std.sys.MemFs } {
+        let spaced = gambit.tools.call_facts("viewImage", "{\"path\":\" secret/hidden.png\"}")
+        assert spaced.paths == ["secret/hidden.png"] && ruled(["deny viewImage(secret/**)"], spaced) == .Some(.Deny)
+        let padded = gambit.tools.call_facts("read", "{\"path\":\" pic.png \"}")
+        assert padded.paths == ["pic.png"] && ruled(["ask Read(pic.png)"], padded) == .Some(.Ask)
+        // A file whose name really begins with a space keeps that space.
+        let real = gambit.tools.call_facts("read", "{\"path\":\" ./ secret/hidden.png \"}")
+        assert real.paths == ["./ secret/hidden.png"] && ruled(["deny Read(./ secret/**)"], real) == .Some(.Deny) && ruled(["deny Read(**/ secret/**)"], real) == .Some(.Deny)
+    }
+}
+
+test "ViewImage is known by its other spelling" {
+    provide { std.sys.MemFs } {
+        assert explain_invalid("ViewImage(secret/**)").is_none()
+        assert ruled(["deny ViewImage"], on_file("viewImage", "pic.png")) == .Some(.Deny)
+        assert ruled(["deny ViewImage(secret/**)"], on_file("viewImage", "secret/a.png")) == .Some(.Deny)
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "ViewImage(secret/**)", source: .Here }], "viewImage")
+        assert !guard.allows("secret/a.png", "/w/secret/a.png")
+        // It says nothing about searches. `Read` is about all of them.
+        for tool in ["read", "grep", "glob", "lsp"] {
+            assert ReadGuard.new(here(), [Rule { action: .Deny, text: "ViewImage(secret/**)", source: .Here }], tool).allows("secret/a.png", "/w/secret/a.png")
+        }
+        for tool in ["read", "grep", "glob", "lsp", "viewImage"] {
+            assert !ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(secret/**)", source: .Here }], tool).allows("secret/a.png", "/w/secret/a.png")
+        }
     }
 }
 
@@ -82,7 +111,7 @@ test "a link to a forbidden file is that file" {
 test "searches leave out what may not be read, by either name" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w")?
-        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }])
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }], "grep")
         assert guard.denied.len() == 2
         assert !guard.allows(".env", "/w/.env") && !guard.allows("web/.env", "/w/web/.env")
         assert !guard.allows("linked/x", "/secret/x") && !guard.allows("innocent.txt", "/w/.env")
@@ -115,6 +144,7 @@ test "modes decide what no rule speaks about" {
     assert Mode.AutoAccept.decide(run) == .Allow && Mode.AutoAccept.decide(write) == .Allow
     assert Mode.Normal.decide(on_file("read", "a")) == .Allow && Mode.Normal.decide(write) == .Ask && Mode.Normal.decide(look) == .Ask
     assert Mode.Plan.decide(look) == .Allow && Mode.Plan.decide(run) == .Deny && Mode.Plan.decide(write) == .Deny
+    assert Mode.Plan.decide(on_file("viewImage", "a.png")) == .Allow && Mode.Normal.decide(on_file("viewImage", "a.png")) == .Allow
     assert Mode.AcceptEdits.decide(write) == .Allow && Mode.AcceptEdits.decide(look) == .Allow && Mode.AcceptEdits.decide(run) == .Ask
     // What an agent does is judged by the same mode, so starting one is nothing more.
     let agent = gambit.tools.CallFacts { tool: "runAgents", roles: ["worker"] }
@@ -176,7 +206,7 @@ test "an unreadable rules file asks, hides files, and is not overwritten" {
         let judge = Judge.new("/home/u/.gambit", "/w")
         let ruling = judge.ruling(bash("ls")) ?? Ruling { action: .Allow, rule: "" }
         assert ruling.action == Action.Ask && ruling.rule.starts_with("Could not read the permission rules")
-        assert !judge.read_guard().allows("a.txt", "/w/a.txt")
+        assert !judge.read_guard("grep").allows("a.txt", "/w/a.txt")
         assert (try judge.store.add(.Allow, "Edit", false)).is_err()
         assert std.sys.Fs.read_text("/home/u/.gambit/permission-rules.json")? == broken
     }

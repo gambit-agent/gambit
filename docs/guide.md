@@ -88,7 +88,7 @@ A command's `allowed-tools` limits the turn it starts to those tools, including 
   ![The view of all changes, with one file open](images/changes.png)
 
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it, and `E` there puts the text into the message to edit it.
-- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured blocks; `Ctrl+Y` enlarges them.
+- **Images and files.** `Ctrl+V` attaches an image from the clipboard. Files dropped on the terminal are attached when they are images, and mentioned with `@` when they are in the project. Images are drawn in coloured blocks; `Ctrl+Y` enlarges them. The model can also open image files with `viewImage`, and images returned by MCP tools are shown to it too.
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
 - **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
 
@@ -188,6 +188,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | Tool | What it does |
 |---|---|
 | `read` | Read a file or folder, in pages of 2,000 lines |
+| `viewImage` | Open an image file from the workspace and see it |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
@@ -207,4 +208,4 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace. A few, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools change files only inside the workspace. `viewImage` opens an image file under the same rules as `read`, and a model whose catalogue entry says it cannot see images is not offered it. A model that turns down the images of tools is asked again without them, and gets only their text until Gambit is closed. When the images of tools in a conversation pass 20 MB, the oldest stay out of the requests, but they stay saved. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).

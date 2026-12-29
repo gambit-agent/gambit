@@ -181,7 +181,10 @@ are asked for when they are needed.
 ## Results
 
 - `structuredContent` is preferred over the same in text.
-- Images and other binary parts are named with their size, not passed on.
+- Up to 4 images of a result reach the model as pictures (each at most 5 MB, 10 MB
+  together); larger images are scaled down, and what cannot be shown stays named
+  with its size. Audio and other binary parts are named with their size, not
+  passed on. A model that cannot see images, or turns them down, gets the names only.
 - What a server says about its own tools, such as `readOnlyHint`, is shown by
   `list-mcp-tools` and never skips a permission question.
 

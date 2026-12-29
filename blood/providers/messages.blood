@@ -72,9 +72,28 @@ struct ToolUse {
 struct ToolResultPart {
     type: str = "tool_result",
     tool_use_id: str,
+    @std.Json(raw: true)
     content: str,
     @std.Json(omit_empty)
     cache_control: Option<Switch> = .None,
+}
+
+/// A tool result as text, or as text and image blocks.
+fn tool_result_content(mut deferred: Deferred, message_at: u64, text: str, pictures: Vec<Picture>) -> str {
+    if pictures.is_empty() {
+        return std.json.encode(text)
+    }
+    let blocks: Vec<str> = []
+    if !text.is_empty() {
+        blocks.push(std.json.encode(TextPart { text: text.clone() }))
+    }
+    let k: u64 = 0
+    for picture in pictures {
+        let tag = deferred.data_tag(picture, message_at, k)
+        blocks.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: tag } }))
+        k += 1
+    }
+    if blocks.is_empty() { std.json.encode(text) } else { json_list(blocks) }
 }
 
 /// Most tokens a model may answer with, its thinking included.
@@ -105,16 +124,18 @@ struct ClaudeImage {
 }
 
 /// Tool results and what the user writes next are one message to Anthropic.
-fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Exchange>) {
+fn exchanges(mut deferred: Deferred, messages: Vec<Message>, model: ModelName, has_prompt: bool) -> (Vec<TextPart>, Vec<Exchange>) {
     let system: Vec<TextPart> = []
     let out: Vec<Exchange> = []
     let points = cache_points(messages)
+    let notes = note_points(messages, points, has_prompt)
+    points.append_move(notes)
     for i in 0..messages.len() {
         let message = messages[i]
         let text = message.content ?? ""
         let mark: Option<Switch> = if points.contains(i) { .Some(Switch { type: "ephemeral" }) } else { .None }
         if message.role == "system" {
-            system.push(TextPart { text: text.clone(), cache_control: .Some(Switch { type: "ephemeral" }) })
+            system.push(TextPart { text: text.clone(), cache_control: mark })
             continue
         }
         if message.role == "assistant" {
@@ -134,7 +155,11 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
             continue
         }
         let part = if message.role == "tool" {
-            std.json.encode(ToolResultPart { tool_use_id: (message.tool_call_id ?? "").clone(), content: text.clone(), cache_control: mark })
+            std.json.encode(ToolResultPart {
+                tool_use_id: (message.tool_call_id ?? "").clone(),
+                content: tool_result_content(mut deferred, i, text, message.pictures),
+                cache_control: mark,
+            })
         } else if text.trim().is_empty() && message.pictures.is_empty() {
             continue
         } else {
@@ -143,8 +168,13 @@ fn exchanges(messages: Vec<Message>, model: ModelName) -> (Vec<TextPart>, Vec<Ex
         if out.is_empty() || out[out.len() - 1].role != "user" {
             out.push(Exchange { role: "user", content: [] })
         }
-        for picture in message.pictures {
-            out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: picture.data.clone() } }))
+        if message.role != "tool" {
+            let k: u64 = 0
+            for picture in message.pictures {
+                let tag = deferred.data_tag(picture, i, k)
+                out[out.len() - 1].content.push(std.json.encode(ClaudeImage { source: ClaudeBytes { media_type: picture.mime.clone(), data: tag } }))
+                k += 1
+            }
         }
         out[out.len() - 1].content.push(part)
     }
@@ -170,7 +200,8 @@ fn lacks_thinking(messages: Vec<Message>, has_thinking: Message -> bool) -> bool
 fn is_adaptive(model: ModelName) -> bool { if claude_version(model.name) is .Some(version) { version.is_adaptive() } else { false } }
 
 fn messages_body(request: ChatRequest, model: ModelName) -> str {
-    let (more, content) = exchanges(request.messages, model)
+    let deferred = Deferred {}
+    let (more, content) = exchanges(mut deferred, request.messages, model, !request.system.is_empty())
     let system: Vec<TextPart> = if request.system.is_empty() { [] } else { [TextPart { text: request.system.clone(), cache_control: .Some(Switch { type: "ephemeral" }) }] }
     system.append_move(more)
     let max_tokens = std.num.min(request.max_tokens ?? claude_room(model.name), claude_room(model.name))
@@ -199,7 +230,8 @@ fn messages_body(request: ChatRequest, model: ModelName) -> str {
             body.thinking = .Some(ClaudeThinking { type: "enabled", budget_tokens: .Some(std.num.max(max_tokens * share / 100, 1_024)) })
         }
     }
-    std.json.encode(body)
+    let encoded = std.json.encode(body)
+    if deferred.is_empty() { encoded } else { deferred.finish(encoded, request.messages) }
 }
 
 /// The betas a request makes use of, separated by commas.

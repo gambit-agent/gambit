@@ -41,7 +41,7 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 |---|---|
 | `Bash(git push:*)` | The command with any arguments. `Bash(npm test)` allows exactly that. |
 | `Edit(src/**)` | Every way to change files there, also `write` and `patchFile` |
-| `Read(.env)` | Reading, and results of `grep`, `glob` and `lsp`. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
+| `Read(.env)` | Reading, `viewImage`, and results of `grep`, `glob` and `lsp`. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 | `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 | `Agent`, `Agent(reviewer)` | Starting agents, or that one |

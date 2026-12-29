@@ -65,11 +65,41 @@ test "tools get names every provider takes" {
 }
 
 test "results become text" {
-    assert read_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"QUJD\"},{\"type\":\"resource_link\",\"uri\":\"f://x\",\"name\":\"X\",\"mimeType\":\"t/p\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"f://y\",\"blob\":\"QQ==\"}}]}")? == "a\n[image image/png] (4 bytes base64)\n[resource f://x] X (t/p)\n[binary resource f://y] (4 bytes base64)"
-    assert read_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"same\"}],\"structuredContent\":{\"n\":1}}")? == "{\n  \"n\": 1\n}"
+    let answer = read_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"QUJD\"},{\"type\":\"resource_link\",\"uri\":\"f://x\",\"name\":\"X\",\"mimeType\":\"t/p\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"f://y\",\"blob\":\"QQ==\"}}]}")?
+    assert answer.text == "a\n[image image/png] (4 bytes base64)\n[resource f://x] X (t/p)\n[binary resource f://y] (4 bytes base64)" && answer.pictures.is_empty()
+    assert read_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"same\"}],\"structuredContent\":{\"n\":1}}")?.text == "{\n  \"n\": 1\n}"
     assert (try read_call_result("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"bad\"}]}")) == .Err(failed("MCP tool reported an error:\nbad"))
-    assert read_prompt_result("{\"description\":\"D\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}]}") == "D\nuser: hi" && read_resource_result("{\"contents\":[{\"uri\":\"u\",\"text\":\"t\"}]}") == "t"
+    assert read_prompt_result("{\"description\":\"D\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}]}").text == "D\nuser: hi" && read_resource_result("{\"contents\":[{\"uri\":\"u\",\"text\":\"t\"}]}").text == "t"
     assert parse_uri("mcp://srv/config://app")? == ("srv", "config://app") && (try parse_uri("http://x")).is_err() && header_text("a b") == "a b" && header_text("é") == "=?base64?w6k=?="
+}
+
+test "images of MCP results reach the model, within limits" {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    let answer = read_call_result("{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${png}\"},{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"QUJD\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"%%\"}]}")?
+    assert answer.pictures.len() == 1 && answer.pictures[0].mime == "image/png" && answer.pictures[0].data.starts_with("iVBOR")
+    assert answer.text.contains("[image image/png]") && answer.text.contains("[audio audio/wav] (4 bytes base64)") && answer.text.contains("[image image/png] (2 bytes base64)")
+    let many: Vec<str> = []
+    for _ in 0..6u64 {
+        many.push("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${png}\"}")
+    }
+    let capped = read_call_result("{\"content\":[${std.text.join(many, ",")}]}")?
+    assert capped.pictures.len() == MAX_IMAGES
+    // An image that would be too large stays named only.
+    let huge = "A".repeat((MAX_IMAGE_BYTES / 3 * 4) + 8)
+    let too_big = read_call_result("{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${huge}\"}]}")?
+    assert too_big.pictures.is_empty() && too_big.text.starts_with("[image image/png]")
+    let resource = read_resource_result("{\"contents\":[{\"uri\":\"mcp://s/a.png\",\"mimeType\":\"image/png\",\"blob\":\"${png}\"}]}")
+    assert resource.pictures.len() == 1 && resource.pictures[0].name == "a.png"
+    let embedded = read_call_result("{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"mcp://s/a.png\",\"mimeType\":\"image/png\",\"blob\":\"${png}\"}}]}")?
+    assert embedded.pictures.len() == 1 && embedded.pictures[0].name == "a.png"
+    let prompt = read_prompt_result("{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${png}\"}}]}")
+    assert prompt.pictures.len() == 1 && prompt.text.starts_with("user: [image image/png]")
+    let structured = read_call_result("{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${png}\"}],\"structuredContent\":{\"ok\":true}}")?
+    assert structured.pictures.len() == 1 && structured.text.contains("[image image/png]") && structured.text.contains("\"ok\": true")
+    // The images of one result together stay within MAX_TOTAL_IMAGE_BYTES.
+    let gallery = Gallery { bytes: MAX_TOTAL_IMAGE_BYTES - 10 }
+    gallery.add(png, "a.png")
+    assert gallery.pictures.is_empty() && MAX_TOTAL_IMAGE_BYTES == 10_000_000
 }
 
 priv fn program(name: str, script: str, kind: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
@@ -100,13 +130,18 @@ test "both generations of servers are started, asked and ended" {
             for (tool, name, value) in [("echo", "text", "héllo"), ("slow-task", "label", "x"), ("mrtr-step", "value", "y"), ("fail", "a", ""), ("needs-elicitation", "a", ""), ("mutate-tools", "a", "")] {
                 let call = with_entries(empty_object(), [(name.clone(), .Some(text_value(value)))])
                 match try hub.call(file, "new", tool, call, { => false }) {
-                    .Ok(text) => said.push(text),
+                    .Ok(answer) => said.push(answer.text),
                     .Err(error) => said.push("! ${error.message}"),
                 }
             }
-            said.push(hub.call(file, "old", "legacy-echo", with_entries(empty_object(), [("text", .Some(text_value("hi")))]), { => false }) ?? "")
-            let resource: Option<str> = hub.manage(file, "read-mcp-resource", "{\"uri\":\"mcp://new/config://app\"}", { => false }) ?? .None
-            said.push(resource ?? "nothing")
+            let legacy = hub.call(file, "old", "legacy-echo", with_entries(empty_object(), [("text", .Some(text_value("hi")))]), { => false }) ?? text_answer("")
+            said.push(legacy.text)
+            let resource: Option<Answer> = hub.manage(file, "read-mcp-resource", "{\"uri\":\"mcp://new/config://app\"}", { => false }) ?? .None
+            if resource is .Some(answer) {
+                said.push(answer.text.clone())
+            } else {
+                said.push("nothing")
+            }
             said.push(hub.status("gone"))
             let is_late = false
             for _ in 0..80 {

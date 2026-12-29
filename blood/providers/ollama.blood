@@ -267,6 +267,7 @@ fn ollama_model_info(name: str, show: OllamaShow, loaded: u64) -> ModelInfo {
         usual_effort: efforts.usual.clone(),
         warning: ollama_warning(show.capabilities.is_empty() || show.capabilities.contains("tools"), window),
         largest: show.window,
+        images: if show.capabilities.is_empty() { .None } else { .Some(show.capabilities.contains("vision")) },
     }
 }
 
@@ -341,6 +342,8 @@ fn ollama_array(items: Vec<std.json.Value>) -> std.json.Value {
     std.json.Value.parse(std.json.encode(items)) ?? .Null
 }
 
+fn ollama_images(pictures: Vec<Picture>) -> std.json.Value { ollama_array(pictures.map { picture => std.json.Value.Str { value: picture.data.clone() } }) }
+
 /// What to send to `/api/chat`.
 fn ollama_body(request: ChatRequest, model: ModelName) -> str {
     let messages: Vec<std.json.Value> = []
@@ -352,7 +355,10 @@ fn ollama_body(request: ChatRequest, model: ModelName) -> str {
         sys.push("content", .Str(request.system.clone()))
         messages.push(sys.finish())
     }
-    for message in request.messages {
+    // Pictures of tool results. Only the user's messages take some, so they follow the results.
+    let shown: Vec<Picture> = []
+    for i in 0..request.messages.len() {
+        let message = request.messages[i]
         let text = (message.content ?? "").clone()
         let item = std.json.object()
         item.push("role", .Str(message.role.clone()))
@@ -379,8 +385,7 @@ fn ollama_body(request: ChatRequest, model: ModelName) -> str {
             previous_calls = []
         }
         if message.role == "user" && !message.pictures.is_empty() {
-            let images: Vec<std.json.Value> = message.pictures.map { picture => std.json.Value.Str { value: picture.data.clone() } }
-            item.push("images", ollama_array(images))
+            item.push("images", ollama_images(message.pictures))
         }
         if message.role == "tool" {
             if message.tool_call_id is .Some(id) {
@@ -397,6 +402,18 @@ fn ollama_body(request: ChatRequest, model: ModelName) -> str {
             }
         }
         messages.push(item.finish())
+        if message.role == "tool" {
+            shown.append_move(message.pictures.clone())
+            let is_last = i + 1 == request.messages.len() || request.messages[i + 1].role != "tool"
+            if is_last && !shown.is_empty() {
+                let pictures = std.json.object()
+                pictures.push("role", .Str("user"))
+                pictures.push("content", .Str("Images from the tool calls above: ${std.text.join(shown.map { picture => picture.name.clone() }, ", ")}"))
+                pictures.push("images", ollama_images(shown))
+                messages.push(pictures.finish())
+                shown = []
+            }
+        }
     }
     let body = std.json.object()
     body.push("model", .Str(model.name.clone()))

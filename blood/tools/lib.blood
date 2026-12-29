@@ -2,7 +2,7 @@
 ///
 /// Each tool's arguments are one struct in `args.blood`. Its fields parse the call, and its doc
 /// comments become the JSON Schema the model reads, so the two cannot disagree. The work is in
-/// `files.blood`, `search.blood`, `patch_tool.blood`, `shell.blood` and `knowledge.blood`.
+/// `files.blood`, `view_image.blood`, `search.blood`, `patch_tool.blood`, `shell.blood` and `knowledge.blood`.
 namespace gambit.tools
 
 /// Longest result sent to the model.
@@ -41,6 +41,8 @@ pub struct ToolResult {
     /// What the user gets of it right away, as if the model had said it. `text` is then what the model
     /// has to know besides.
     pub answer: Option<str> = .None,
+    /// Images that go with the result.
+    pub pictures: Vec<gambit.providers.Picture> = [],
 }
 
 /// Why a call did nothing; `message` tells the model what to do differently.
@@ -57,6 +59,7 @@ fn def<T: std.JsonSchema>(name: str, description: str) -> gambit.providers.ToolD
 pub fn tool_defs(ws: Workspace) -> Vec<gambit.providers.ToolDef> needs { std.sys.Fs } {
     let out: Vec<gambit.providers.ToolDef> = [
         def<ReadArgs>("read", "Read a file or directory with line-numbered, paged output using path, offset, and limit."),
+        def<ViewImageArgs>("viewImage", "Open an image file from the workspace and see it. Supports PNG, JPEG, GIF, WebP and BMP; large images are scaled down for the model."),
         def<WriteArgs>("write", "Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes."),
         def<EditArgs>("edit", "Replace exact text in an existing workspace file using oldString and newString."),
         def<BashArgs>("bash", "Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations. Use background: true for anything that takes long, such as a full test run, a build or a server."),
@@ -90,6 +93,7 @@ pub fn canonical_id(name: str) -> str {
         "writeFile" => "write",
         "editFile" => "edit",
         "executeShell" => "bash",
+        "ViewImage" => "viewImage",
         _ => name.clone(),
     }
 }
@@ -118,7 +122,7 @@ fn dispatch(ws: Workspace, name: str, arguments: str, visible: |str, str| -> boo
         "updateTodos" => answer_todos(parse_args<TodosArgs>(arguments)?),
         "writeMemory" => write_memory(ws, parse_args<WriteMemoryArgs>(arguments)?)?,
         "deleteMemory" => delete_memory(ws, parse_args<DeleteMemoryArgs>(arguments)?)?,
-        _ => fail ToolError { message: "Unknown tool \"${name}\". Available tools: read, write, edit, bash, glob, grep, patchFile." },
+        _ => fail ToolError { message: "Unknown tool \"${name}\". Available tools: read, viewImage, write, edit, bash, glob, grep, patchFile." },
     }
 }
 
@@ -151,6 +155,13 @@ pub fn execute(ws: Workspace, name: str, arguments: str, visible: |str, str| -> 
             ToolError { message } => return ToolResult { text: message.clone(), ok: false }
         }
         return ToolResult { text: done.0, ok: true, active: .Some(done.1) }
+    }
+    if canonical_id(name) == "viewImage" {
+        let args = match try parse_args<ViewImageArgs>(arguments) {
+            .Ok(args) => args,
+            .Err(error) => return ToolResult { text: error.message.clone(), ok: false },
+        }
+        return view_image(ws, args, visible)
     }
     match try dispatch(ws, name, arguments, visible, stopped) {
         .Ok(text) => ToolResult { text, ok: true },
@@ -207,10 +218,11 @@ fn role_in(agent: std.json.Value) -> str { if agent.get_view("role") is .Some(ro
 /// before it does anything.
 pub fn call_facts(name: str, arguments: str) -> CallFacts {
     let tool = canonical_id(name)
-    try {
+    let facts = try {
         match tool {
             "bash" => CallFacts { tool: tool.clone(), command: parse_args<BashArgs>(arguments)?.command },
             "read" => CallFacts { tool: tool.clone(), paths: [parse_args<ReadArgs>(arguments)?.path] },
+            "viewImage" => CallFacts { tool: tool.clone(), paths: [parse_args<ViewImageArgs>(arguments)?.path] },
             "write" => CallFacts { tool: tool.clone(), paths: [parse_args<WriteArgs>(arguments)?.path] },
             "edit" => CallFacts { tool: tool.clone(), paths: [parse_args<EditArgs>(arguments)?.path] },
             "glob" => CallFacts { tool: tool.clone(), paths: [parse_args<GlobArgs>(arguments)?.path ?? "."] },
@@ -238,4 +250,7 @@ pub fn call_facts(name: str, arguments: str) -> CallFacts {
     } catch {
         ToolError { .. } => CallFacts { tool: tool.clone() }
     }
+    let cleaned: Vec<str> = facts.paths.map { path => gambit.paths.clean(path) }
+    facts.paths = cleaned
+    facts
 }

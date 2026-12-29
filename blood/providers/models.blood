@@ -28,6 +28,9 @@ pub struct ModelInfo {
     pub warning: str = "",
     /// The most a model of Ollama could take, whatever its window is now; 0 when unknown.
     pub largest: u64 = 0,
+    /// Whether it takes images. `.None` when no list says.
+    @std.Json(omit_empty)
+    pub images: Option<bool> = .None,
 }
 
 /// What a list tells about a model, under the id that was asked for. `a/b:nitro` is in no list, but
@@ -122,6 +125,24 @@ fn prices_from(pricing: Option<std.json.Value>) -> Vec<Price> {
     out
 }
 
+/// What a model takes in, as OpenRouter's list says.
+@derive(std.Json)
+struct Architecture {
+    modality: Option<str> = .None,
+    input_modalities: Option<Vec<str>> = .None,
+}
+
+/// What a model can do, as Anthropic's list says.
+@derive(std.Json, Copy)
+struct Capability {
+    supported: Option<bool> = .None,
+}
+
+@derive(std.Json, Copy)
+struct Capabilities {
+    image_input: Option<Capability> = .None,
+}
+
 /// An entry of any provider's list.
 @derive(std.Json)
 struct ModelEntry {
@@ -138,6 +159,25 @@ struct ModelEntry {
     priority: Option<i64> = .None,
     default_reasoning_level: Option<str> = .None,
     supported_reasoning_levels: Option<Vec<Level>> = .None,
+    architecture: Option<Architecture> = .None,
+    capabilities: Option<Capabilities> = .None,
+}
+
+/// Whether the list says the model takes images.
+fn images_of(entry: ModelEntry) -> Option<bool> {
+    if entry.architecture is .Some(arch) {
+        if arch.input_modalities is .Some(modalities) {
+            return .Some(modalities.contains("image"))
+        }
+        if arch.modality is .Some(modality) {
+            let at = modality.find("->") ?? modality.len()
+            return .Some(std.text.lower(modality[0..at]).contains("image"))
+        }
+    }
+    if entry.capabilities is .Some(capabilities) && capabilities.image_input is .Some(capability) && capability.supported is .Some(supported) {
+        return .Some(supported)
+    }
+    .None
 }
 
 @derive(std.Json)
@@ -198,6 +238,7 @@ pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
             prices: prices_from(entry.pricing),
             efforts: efforts.known.clone(),
             usual_effort: efforts.usual.clone(),
+            images: images_of(entry),
         }))
     }
     let is_ranked = provider == Provider.ChatGPT || provider == Provider.Codex
@@ -313,6 +354,8 @@ pub fn check(provider: Provider, access: Access) -> Option<ChatError> needs {
 @derive(std.Json)
 struct LocalModel {
     id: str = "",
+    /// `vlm` for one that sees images, `llm` for one that does not.
+    type: str = "",
     loaded_context_length: Option<u64> = .None,
     max_context_length: Option<u64> = .None,
 }
@@ -320,7 +363,7 @@ struct LocalModel {
 @derive(std.Json)
 struct LocalModels { data: Vec<LocalModel> = [] }
 
-/// LM Studio tells elsewhere with what window a model is loaded.
+/// LM Studio tells elsewhere with what window a model is loaded, and whether it sees images.
 fn with_windows(models: Vec<ModelInfo>, access: Access) -> Vec<ModelInfo> needs {
     http.Tls,
     std.sys.Net,
@@ -329,16 +372,25 @@ fn with_windows(models: Vec<ModelInfo>, access: Access) -> Vec<ModelInfo> needs 
     http.HostLookup,
 } {
     let root = if access.base_url.ends_with("/v1") { access.base_url[0..access.base_url.len() - 3].clone() } else { "${access.base_url}/" }
-    let text = fetch("${root}api/v0/models", .LMStudio, access) ?? return models.clone()
+    with_local(models, fetch("${root}api/v0/models", .LMStudio, access) ?? return models.clone())
+}
+
+fn with_local(models: Vec<ModelInfo>, text: str) -> Vec<ModelInfo> {
     let known = std.json.decode<LocalModels>(text) ?? LocalModels {}
     models.map { model =>
         let size: u64 = model.context_length
+        let images = model.images
         for local in known.data {
             if "lmstudio:${local.id}" == model.id {
                 size = local.loaded_context_length ?? local.max_context_length ?? size
+                images = match local.type {
+                    "vlm" => .Some(true),
+                    "llm" => .Some(false),
+                    _ => .None,
+                }
             }
         }
-        ModelInfo { context_length: size, ..model.clone() }
+        ModelInfo { context_length: size, images, ..model.clone() }
     }
 }
 

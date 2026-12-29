@@ -1,0 +1,78 @@
+/// An image as a model takes it: made smaller when it is larger than they allow.
+namespace gambit.image_ready
+
+pub const MAX_BYTES: u64 = 20_000_000
+
+/// Why a file is no picture; `message` is for the user.
+@derive(std.Eq, std.Show)
+pub struct PictureError {
+    pub message: str,
+}
+
+/// Base64 image data, and the type it has.
+@derive(std.Eq, std.Show)
+pub struct Ready {
+    pub mime: str,
+    pub data: str,
+}
+
+/// Whether these bytes are an AVIF image, which the `image` package cannot read.
+pub fn is_avif(bytes: [u8]) -> bool {
+    if bytes.len < 12 || !std.bytes.eq(bytes[4..8], b"ftyp") {
+        return false
+    }
+    let end = std.num.min(bytes.len, 64u64)
+    for at in 8..end {
+        if at + 4 <= end && (std.bytes.eq(bytes[at..at + 4], b"avif") || std.bytes.eq(bytes[at..at + 4], b"avis")) {
+            return true
+        }
+    }
+    false
+}
+
+/// An image in a format providers do not take, as PNG.
+fn as_png(bytes: [u8]) -> Vec<u8> fails { PictureError } {
+    try {
+        let whole = image.decode(bytes, image.Caps {})?
+        image.png_encode(whole)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail PictureError { message: "The image is damaged." }
+    }
+}
+
+fn mime_of(format: image.Format) -> str {
+    match format {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Bmp => "image/bmp",
+        .Qoi => "image/qoi",
+        .Ppm => "image/x-portable-pixmap",
+        .Tga => "image/x-tga",
+        .Tiff => "image/tiff",
+    }
+}
+
+/// PNG, JPEG, GIF and WebP stay what they are while they are small enough. No provider takes others.
+pub fn from_bytes(bytes: [u8]) -> Ready fails { PictureError } {
+    if bytes.is_empty() {
+        fail PictureError { message: "The image is empty." }
+    }
+    if bytes.len() > MAX_BYTES {
+        fail PictureError { message: "Images must be ${MAX_BYTES / 1_000_000} MB or smaller." }
+    }
+    if is_avif(bytes) {
+        fail PictureError { message: "AVIF cannot be read yet. Convert it to PNG, JPEG, WebP or GIF." }
+    }
+    let known = image.probe(bytes, image.Caps {})
+    let .Some(header) = known else { fail PictureError { message: "Unsupported image format. Use PNG, JPEG, GIF, WebP or BMP." } }
+    match image.normalize(bytes, image.Limits.default()) {
+        .Unchanged if !(header.format is .Png | .Jpeg | .Gif | .Webp) => from_bytes(as_png(bytes)?)?,
+        .Unchanged => Ready { mime: mime_of(header.format), data: std.enc.base64_str(bytes, .Standard) },
+        .Content { bytes: smaller, mime } => Ready { mime: mime.clone(), data: std.enc.base64_str(smaller, .Standard) },
+        .SizeError { w, h, .. } => fail PictureError { message: "The image is too large (${w}×${h})." },
+        .DecodeError => fail PictureError { message: "The image is damaged." },
+        .Unsupported => fail PictureError { message: "Unsupported image format. Use PNG, JPEG, GIF, WebP or BMP." },
+    }
+}

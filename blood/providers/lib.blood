@@ -73,8 +73,49 @@ pub struct Picture {
     pub data: str,
 }
 
-/// An image as an address that has all of it.
-fn Picture.address(picture: Picture) -> str { "data:${picture.mime};base64,${picture.data}" }
+/// Picture data waits in a tag until the body is written, then goes in once.
+struct Deferred {
+    nonce: str = "",
+    bytes: u64 = 0,
+    pictures: Vec<(str, u64, u64)> = [],
+}
+
+fn Deferred.is_empty(d: Deferred) -> bool { d.pictures.is_empty() }
+
+fn Deferred.tag(mut d: Deferred, message: u64, at_picture: u64) -> str {
+    if d.nonce.is_empty() {
+        d.nonce = "${std.perf.now_ns()}"
+    }
+    let tag = "G${d.nonce}T${message}P${at_picture}G"
+    d.pictures.push((tag.clone(), message, at_picture))
+    tag
+}
+
+fn Deferred.image_url(mut d: Deferred, picture: Picture, message: u64, at_picture: u64) -> str {
+    d.bytes += picture.data.len()
+    let tag = d.tag(message, at_picture)
+    "data:${picture.mime};base64,${tag}"
+}
+
+fn Deferred.data_tag(mut d: Deferred, picture: Picture, message: u64, at_picture: u64) -> str {
+    d.bytes += picture.data.len()
+    d.tag(message, at_picture)
+}
+
+/// Replaces the tags of a body with the base64 images of `messages`, without copying them more.
+fn Deferred.finish(mut d: Deferred, template: str, messages: Vec<Message>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.reserve(template.len() + d.bytes)
+    let from: u64 = 0
+    for (tag, message, picture) in move std.mem.take(mut d.pictures) {
+        let at = template.find_from(tag, from) ?? template.len()
+        out.push_str(template[from..at])
+        out.push_str(messages[message].pictures[picture].data)
+        from = at + tag.len()
+    }
+    out.push_str(template[from..])
+    out.into_str_lossy()
+}
 
 /// One chat message in the transcript.
 @derive(std.Eq, std.Show, std.Json)
