@@ -191,7 +191,8 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once |
+| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `background: true` and `tty: true` it runs in a pseudo terminal, so programs that ask for input or use a terminal work |
+| `writeStdin` | Send text to a background command started with `bash` and `tty: true`, and read what came since the last read. Add `\n` for Enter; control characters such as Ctrl+C and Ctrl+D work. Empty text only reads |
 | `runScript` | Run a small Lua script that calls other tools |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |
