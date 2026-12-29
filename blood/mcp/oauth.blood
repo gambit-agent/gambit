@@ -198,19 +198,49 @@ fn url_is_loopback(url: str) -> bool {
     host_is_loopback(parsed.host)
 }
 
+/// Whether browsers read a host as a number: `10.1` and `0xa.1` are addresses too, though not in
+/// the form everybody knows.
+fn is_numeric_host(host: str) -> bool {
+    let name = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    let labels = name.split(".")
+    let last = std.text.lower(labels[labels.len() - 1])
+    if last.starts_with("0x") {
+        return true
+    }
+    for c in last.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    !last.is_empty()
+}
+
+/// Whether `host` may be somewhere else than on the internet: this machine, a network at home or at
+/// work. Names are only known to be when they say so.
+fn host_is_local(host: str) -> bool {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    host_is_loopback(host) || http.is_private(bare) || (is_numeric_host(bare) && http.parse_ip(bare).is_none())
+}
+
 /// Whether an authorization server endpoint, metadata URL or issuer may be used. A server that
-/// is not on loopback may send Gambit to loopback addresses under no scheme at all.
+/// is not on loopback may send Gambit and the browser only to addresses of the internet.
 fn endpoint_allowed(url: str, allow_loopback: bool) -> bool {
     let .Some(parsed) = plain_url(url) else { return false }
-    let local = host_is_loopback(parsed.host)
-    if local && !allow_loopback {
+    if !allow_loopback && host_is_local(parsed.host) {
         return false
     }
     let scheme = std.text.lower(parsed.scheme)
-    if scheme == "https" {
-        return true
+    scheme == "https" || (scheme == "http" && host_is_loopback(parsed.host))
+}
+
+/// The same for the page that the browser opens, whose name nobody else looks up: requests of
+/// Gambit itself are refused when a name leads to a local address.
+fn page_allowed(url: str, allow_loopback: bool) -> bool needs { http.HostLookup } {
+    if !endpoint_allowed(url, allow_loopback) {
+        return false
     }
-    scheme == "http" && local
+    let .Some(parsed) = plain_url(url) else { return false }
+    allow_loopback || !(http.HostLookup.resolve(parsed.host) ?? []).any { address => http.is_private(address) }
 }
 
 /// Whether a token may be asked for and sent to this server address: HTTPS, or HTTP on loopback.
@@ -675,7 +705,7 @@ fn server_info(issuer: str, allow_loopback: bool) -> Result<ServerInfo, McpError
         if token.is_empty() {
             return .Err(failed("the authorization server's metadata has no token endpoint."))
         }
-        if !endpoint_allowed(authorize, allow_loopback) || !endpoint_allowed(token, allow_loopback) {
+        if !page_allowed(authorize, allow_loopback) || !endpoint_allowed(token, allow_loopback) {
             return .Err(failed("the authorization server's endpoints are not HTTPS or allowed loopback."))
         }
         if doc.registration_endpoint is .Some(register) && !endpoint_allowed(register, allow_loopback) {
