@@ -32,36 +32,77 @@ priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Appli
         fail_all(labels_of_servers(servers), "${target}: a link leads out of its folder", mut applied)
         return
     }
-    let base = match read_json_capped(target, MAX_JSON_BYTES) {
+    match make_parent(target) {
         .Err(why) => {
-            fail_all(labels_of_servers(servers), "${target}: ${why}", mut applied)
+            fail_all(labels_of_servers(servers), why, mut applied)
             return
         }
-        .Ok(.None) => empty_object(),
-        .Ok(.Some(found)) => found,
+        .Ok(_) => (),
     }
-    let current = field(base, "servers") ?? empty_object()
-    if !current.is_object() {
-        fail_all(labels_of_servers(servers), "${target}: \"servers\" is not an object", mut applied)
-        return
-    }
-    let updated = current.clone()
-    let added: Vec<str> = []
-    for add in servers {
-        if field(updated, add.name).is_some() {
-            applied.already.push(add.label.clone())
-            continue
+    let lock = match try std.sys.Fs.lock_path(target.clone()) {
+        .Ok(found) => found,
+        .Err(error) => {
+            fail_all(labels_of_servers(servers), "${target}: could not lock it: ${std.text.show(error.kind)}", mut applied)
+            return
         }
-        updated = with_entries(updated, [(add.name.clone(), .Some(add.value.clone()))])
-        added.push(add.label.clone())
     }
-    if added.is_empty() {
-        return
+    let outcome: u64 = 0
+    let problem = ""
+    for attempt in 0..6 {
+        let (expected, base) = match read_json_text(target, MAX_JSON_BYTES) {
+            .Err(why) => {
+                problem = "${target}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok(.None) => (Option<str>.None, empty_object()),
+            .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
+        }
+        let current = field(base.clone(), "servers") ?? empty_object()
+        if !current.is_object() {
+            problem = "${target}: \"servers\" is not an object".clone()
+            outcome = 3
+            break
+        }
+        let updated = current.clone()
+        let taken_here: Vec<str> = []
+        let already_here: Vec<str> = []
+        for add in servers {
+            if field(updated.clone(), add.name).is_some() {
+                already_here.push(add.label.clone())
+            } else {
+                updated = with_entries(updated, [(add.name.clone(), .Some(add.value.clone()))])
+                taken_here.push(add.label.clone())
+            }
+        }
+        if taken_here.is_empty() {
+            applied.already.append_move(already_here)
+            outcome = 2
+            break
+        }
+        let doc = with_entries(base, [("servers", .Some(updated))])
+        match save_json_if_same(target, expected, doc) {
+            .Ok(true) => {
+                applied.already.append_move(already_here)
+                applied.taken.append_move(taken_here)
+                outcome = 1
+                break
+            }
+            .Ok(false) => continue,
+            .Err(why) => {
+                problem = why.clone()
+                outcome = 3
+                break
+            }
+        }
     }
-    let doc = with_entries(base, [("servers", .Some(updated))])
-    match save_json(target, doc) {
-        .Ok(_) => for label in added { applied.taken.push(label.clone()) },
-        .Err(why) => fail_all(added, why, mut applied),
+    std.sys.Fs.Lock.release(move lock)
+    if outcome == 0 {
+        problem = "${target} kept changing while it was updated".clone()
+        outcome = 3
+    }
+    if outcome == 3 {
+        fail_all(labels_of_servers(servers), problem, mut applied)
     }
 }
 
@@ -163,44 +204,60 @@ priv fn hooks_file_of(to_project: bool, root: str, data_dir: str) -> str {
     }
 }
 
-priv fn apply_hook_file(file: str, base_dir: str, adds: Vec<HookAdd>, mut applied: Applied) needs { std.sys.Fs } {
-    if adds.is_empty() {
-        return
-    }
+priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Applied) needs { std.sys.Fs } {
     if !stays_in_when_written(base_dir, file) {
-        let labels = adds.map { add => add.label.clone() }
-        fail_all(labels, "${file}: a link leads out of its folder", mut applied)
+        applied.failed.push("${add.label}: a link leads out of its folder")
         return
     }
-    let base = match read_json_capped(file, MAX_JSON_BYTES) {
+    match make_parent(file) {
         .Err(why) => {
-            let labels = adds.map { add => add.label.clone() }
-            fail_all(labels, "${file}: ${why}", mut applied)
+            applied.failed.push("${add.label}: ${why}")
             return
         }
-        .Ok(.None) => empty_object(),
-        .Ok(.Some(found)) => found,
+        .Ok(_) => (),
     }
-    let current = field(base, "hooks") ?? empty_object()
-    if !current.is_object() {
-        let labels = adds.map { add => add.label.clone() }
-        fail_all(labels, "${file}: \"hooks\" is not an object", mut applied)
-        return
-    }
-    let updated = current.clone()
-    let added: Vec<str> = []
-    for add in adds {
-        let groups_value = field(updated, add.event) ?? value_list([])
-        if !groups_value.is_array() {
-            applied.failed.push("${add.label}: \"${add.event}\" in ${file} is not a list")
-            continue
+    let lock = match try std.sys.Fs.lock_path(file.clone()) {
+        .Ok(found) => found,
+        .Err(error) => {
+            applied.failed.push("${add.label}: ${file}: could not lock it: ${std.text.show(error.kind)}")
+            return
         }
-        let groups = list_items(groups_value)
+    }
+    let outcome: u64 = 0
+    let problem = ""
+    for attempt in 0..6 {
+        let (expected, base) = match read_json_text(file, MAX_JSON_BYTES) {
+            .Err(why) => {
+                problem = "${file}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok(.None) => (Option<str>.None, empty_object()),
+            .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
+        }
+        let current = field(base.clone(), "hooks") ?? empty_object()
+        if !current.is_object() {
+            problem = "${file}: \"hooks\" is not an object".clone()
+            outcome = 3
+            break
+        }
+        if field(current.clone(), add.event.clone()) is .Some(groups_value) && !groups_value.is_array() {
+            problem = "${file}: \"${add.event}\" is not a list".clone()
+            outcome = 3
+            break
+        }
+        let groups = if field(current.clone(), add.event.clone()) is .Some(groups_value) {
+            list_items(groups_value)
+        } else {
+            []
+        }
         let found: Option<u64> = .None
+        let bad_group = false
         for i in 0..groups.len() {
             let group = groups[i].clone()
             if !group.is_object() {
-                continue
+                bad_group = true
+                break
             }
             let matcher = text_field(group, "matcher")
             if matcher == "*" {
@@ -211,66 +268,82 @@ priv fn apply_hook_file(file: str, base_dir: str, adds: Vec<HookAdd>, mut applie
                 break
             }
         }
-        let was_found = found is .Some(_)
-        if was_found {
-            let .Some(at) = found else { continue }
-            let group = groups[at].clone()
-            let handlers_value = field(group, "hooks") ?? value_list([])
-            if !handlers_value.is_array() {
-                applied.failed.push("${add.label}: an entry of \"${add.event}\" has no list of hooks")
-                continue
-            }
-            let handlers = list_items(handlers_value)
-            let duplicate = false
-            for handler in handlers.clone() {
-                if same_handler(handler, add.handler) {
-                    duplicate = true
+        if bad_group {
+            problem = "${file}: an entry of \"${add.event}\" is not an object".clone()
+            outcome = 3
+            break
+        }
+        let updated = current.clone()
+        let outcome_here: u64 = 1
+        match found {
+            .Some(at) => {
+                let group = groups[at].clone()
+                let handlers_value = field(group.clone(), "hooks") ?? value_list([])
+                if !handlers_value.is_array() {
+                    problem = "${file}: an entry of \"${add.event}\" has no list of hooks".clone()
+                    outcome = 3
+                    break
                 }
+                let handlers = list_items(handlers_value)
+                let duplicate = false
+                for handler in handlers.clone() {
+                    if same_handler(handler, add.handler) {
+                        duplicate = true
+                    }
+                }
+                if duplicate {
+                    outcome = 2
+                    break
+                }
+                handlers.push(add.handler.clone())
+                let new_group = with_entries(group, [("hooks", .Some(value_list(handlers)))])
+                std.mem.replace(mut groups[at], new_group)
+                updated = with_entries(current, [(add.event.clone(), .Some(value_list(groups)))])
             }
-            if duplicate {
-                applied.already.push(add.label.clone())
-                continue
+            .None => {
+                let group = std.json.object()
+                if !add.matcher.is_empty() {
+                    group.push("matcher", text_value(add.matcher))
+                }
+                group.push("hooks", value_list([add.handler.clone()]))
+                groups.push(group.finish())
+                updated = with_entries(current, [(add.event.clone(), .Some(value_list(groups)))])
             }
-            handlers.push(add.handler.clone())
-            let new_group = with_entries(group, [("hooks", .Some(value_list(handlers)))])
-            std.mem.replace(mut groups[at], new_group)
-            updated = with_entries(updated, [(add.event.clone(), .Some(value_list(groups)))])
-            added.push(add.label.clone())
-        } else {
-            let group = std.json.object()
-            if !add.matcher.is_empty() {
-                group.push("matcher", text_value(add.matcher))
+        }
+        let doc = with_entries(base, [("hooks", .Some(updated))])
+        match save_json_if_same(file, expected, doc) {
+            .Ok(true) => {
+                outcome = outcome_here
+                break
             }
-            group.push("hooks", value_list([add.handler.clone()]))
-            groups.push(group.finish())
-            updated = with_entries(updated, [(add.event.clone(), .Some(value_list(groups)))])
-            added.push(add.label.clone())
+            .Ok(false) => continue,
+            .Err(why) => {
+                problem = why.clone()
+                outcome = 3
+                break
+            }
         }
     }
-    if added.is_empty() {
-        return
+    std.sys.Fs.Lock.release(move lock)
+    if outcome == 0 {
+        problem = "${file} kept changing while it was updated".clone()
+        outcome = 3
     }
-    let doc = with_entries(base, [("hooks", .Some(updated))])
-    match save_json(file, doc) {
-        .Ok(_) => for label in added { applied.taken.push(label.clone()) },
-        .Err(why) => fail_all(added, why, mut applied),
+    if outcome == 1 {
+        applied.taken.push(add.label.clone())
+    } else if outcome == 2 {
+        applied.already.push(add.label.clone())
+    } else {
+        applied.failed.push("${add.label}: ${problem}")
     }
 }
 
 priv fn apply_hooks(root: str, data_dir: str, hooks: Vec<HookAdd>, mut applied: Applied) needs { std.sys.Fs } {
-    let user_file = hooks_file_of(false, root, data_dir)
-    let project_file = hooks_file_of(true, root, data_dir)
-    let user: Vec<HookAdd> = []
-    let project: Vec<HookAdd> = []
     for add in hooks {
-        if add.to_project {
-            project.push(add.clone())
-        } else {
-            user.push(add.clone())
-        }
+        let file = hooks_file_of(add.to_project, root, data_dir)
+        let base_dir = if add.to_project { root } else { data_dir }
+        apply_hook_add(file, base_dir, add.clone(), mut applied)
     }
-    apply_hook_file(user_file, data_dir, user, mut applied)
-    apply_hook_file(project_file, root, project, mut applied)
 }
 
 priv fn strongest_in_lists(lists: std.json.Value, rule: str) -> Option<str> {
@@ -377,9 +450,23 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
         applied.failed.push("${add.label}: a link leads out of its folder")
         return
     }
+    match make_parent(path) {
+        .Err(why) => {
+            applied.failed.push("${add.label}: ${why}")
+            return
+        }
+        .Ok(_) => (),
+    }
+    let lock = match try std.sys.Fs.lock_path(path.clone()) {
+        .Ok(found) => found,
+        .Err(error) => {
+            applied.failed.push("${add.label}: ${path}: could not lock it: ${std.text.show(error.kind)}")
+            return
+        }
+    }
     let outcome: u64 = 0
     let problem = ""
-    for attempt in 0..5 {
+    for attempt in 0..6 {
         let (expected, base) = match read_json_text(path, MAX_JSON_BYTES) {
             .Err(why) => {
                 problem = "${path}: ${why}".clone()
@@ -415,6 +502,7 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
             }
         }
     }
+    std.sys.Fs.Lock.release(move lock)
     if outcome == 0 {
         problem = "the rules file kept changing while it was updated".clone()
         outcome = 3

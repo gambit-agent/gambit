@@ -123,36 +123,41 @@ priv fn convert_handler(event: str, handler: std.json.Value, user_settings: bool
     .Ok(out.finish())
 }
 
-priv fn existing_hook_is_there(file: str, event: str, matcher: str, handler: std.json.Value) -> bool needs { std.sys.Fs } {
-    let .Ok(.Some(file_value)) = read_json_capped(file, MAX_JSON_BYTES) else { return false }
-    let .Some(hooks_value) = field(file_value, "hooks") else { return false }
-    if !hooks_value.is_object() {
-        return false
-    }
-    let .Some(groups_value) = field(hooks_value, event) else { return false }
-    if !groups_value.is_array() {
-        return false
-    }
-    for i in 0..groups_value.len() {
-        let .Some(group_view) = groups_value.at_view(i) else { continue }
-        let group = group_view.to_owned()
-        if !group.is_object() {
-            continue
-        }
-        let given = text_field(group, "matcher")
-        let existing_matcher = if given == "*" { "" } else { given }
-        if existing_matcher != matcher {
-            continue
-        }
-        let .Some(handlers_value) = field(group, "hooks") else { continue }
-        for j in 0..handlers_value.len() {
-            let .Some(existing_view) = handlers_value.at_view(j) else { continue }
-            if same_handler(existing_view.to_owned(), handler) {
-                return true
+priv fn existing_hook_is_there(file: str, event: str, matcher: str, handler: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
+    match read_json_text(file, MAX_JSON_BYTES) {
+        .Err(why) => .Err(why),
+        .Ok(.None) => .Ok(false),
+        .Ok(.Some((_, file_value))) => {
+            let .Some(hooks_value) = field(file_value, "hooks") else { return .Ok(false) }
+            if !hooks_value.is_object() {
+                return .Err("\"hooks\" is not an object")
             }
+            let .Some(groups_value) = field(hooks_value, event) else { return .Ok(false) }
+            if !groups_value.is_array() {
+                return .Err("\"${event}\" is not a list")
+            }
+            for i in 0..groups_value.len() {
+                let .Some(group_view) = groups_value.at_view(i) else { continue }
+                let group = group_view.to_owned()
+                if !group.is_object() {
+                    continue
+                }
+                let given = text_field(group.clone(), "matcher")
+                let existing_matcher = if given == "*" { "".clone() } else { given }
+                if existing_matcher != matcher {
+                    continue
+                }
+                let .Some(handlers_value) = field(group, "hooks") else { continue }
+                for j in 0..handlers_value.len() {
+                    let .Some(existing_view) = handlers_value.at_view(j) else { continue }
+                    if same_handler(existing_view.to_owned(), handler.clone()) {
+                        return .Ok(true)
+                    }
+                }
+            }
+            .Ok(false)
         }
     }
-    false
 }
 
 priv fn push_hook(
@@ -190,9 +195,16 @@ priv fn push_hook(
                 entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .AlreadyThere, detail: "the same hook is in another settings file" })
                 return
             }
-            if existing_hook_is_there(target, event, clean_matcher, converted) {
-                entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .AlreadyThere, detail: target.clone() })
-                return
+            match existing_hook_is_there(target, event, clean_matcher, converted.clone()) {
+                .Ok(true) => {
+                    entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .AlreadyThere, detail: target.clone() })
+                    return
+                }
+                .Err(why) => {
+                    entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .NotSupported, detail: "the hooks file ${target} cannot be read: ${why}" })
+                    return
+                }
+                .Ok(false) => (),
             }
             entries.push(Entry { part: .Setup, kind: "Hook", name: label.clone(), status: .Taken, detail: "→ ${target}" })
             hooks.push(HookAdd { label, to_project, event: event.clone(), matcher: clean_matcher, handler: converted })
