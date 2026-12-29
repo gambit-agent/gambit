@@ -47,7 +47,7 @@ A key or address in `providers` comes before the environment. The entries are re
 { "modelId": "anthropic:claude-sonnet-5-6", "reasoningEffort": "high", "providerSlug": null }
 ```
 
-`reasoningEffort` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, as far as the model knows it. `providerSlug` is the only host OpenRouter may use. `--model` comes before this file, and this file before `GAMBIT_MODEL` and `OPENROUTER_MODEL`.
+`reasoningEffort` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, as far as the model knows it. `providerSlug` is the only host OpenRouter may use. An OpenRouter `modelId` can end in `:nitro` for the fastest host, or `:floor` for the cheapest. `--model` comes before this file, and this file before `GAMBIT_MODEL` and `OPENROUTER_MODEL`.
 
 ## Environment
 

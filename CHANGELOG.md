@@ -8,10 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Fastest (nitro)` for models of OpenRouter, in the dialog after `/model`: the host with the most tokens per second, which can cost more.
 - Gambit can be installed with Homebrew and Scoop. See [INSTALL.md](INSTALL.md#package-managers).
 
 ### Changed
 - `gambit update` no longer replaces a program that Homebrew, Scoop or the package manager of a Linux system installed. It says whether there is a new release and how to get it there.
+
+### Fixed
+- Model ids that end in `:nitro`, `:floor`, `:exacto` or `:online` are known as the model they belong to. Conversations with them were shortened far too early, their options could not be set, and editors refused them.
 
 ## [0.27.0] — 2026-12-28
 
