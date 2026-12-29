@@ -17,6 +17,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
+| `sandbox` | `false` | Confine commands the model starts with `bash`: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `providers` | `{}` | Keys and logins, see below |

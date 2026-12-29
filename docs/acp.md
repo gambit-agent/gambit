@@ -78,7 +78,7 @@ Gambit tells the editor which commands there are when a session is opened or res
 | `/help` | Lists the commands. |
 | `/model [model-id]` | Shows or changes the model. |
 | `/clear` | Forgets the conversation so far. The session stays the same. |
-| `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp` | Answer with text. |
+| `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`, `/sandbox` | Answer with text. |
 | `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and your own commands | Start a turn. |
 | `/connect`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar` | Are not offered. Typed anyway, they say what to use instead. |
 
