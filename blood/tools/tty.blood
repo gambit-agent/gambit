@@ -7,9 +7,28 @@ pub const DEFAULT_STDIN_WAIT_MS: u64 = 1_000
 /// Longest `writeStdin` waits, however much it asks for.
 pub const MAX_STDIN_WAIT_MS: u64 = 10_000
 
-/// Lines kept in the terminal emulator. Older ones are dropped; the board and results are capped
-/// anyway.
-const SCROLLBACK_LINES: u64 = 2_000
+/// Lines kept of what a terminal command printed. Older ones are left out, and it is said how many.
+const KEPT_LINES: u64 = 2_000
+
+/// Bytes kept of them. A line longer than `LONG_LINE` is cut into several.
+const KEPT_BYTES: u64 = 2_000_000
+const LONG_LINE: u64 = 100_000
+
+/// Bytes given to the emulator at once. Its scrollback has room for the rows they can make, and is
+/// emptied after each.
+const FEED_BYTES: u64 = 4_000
+const SCROLLBACK_ROWS: u64 = 5_000
+
+/// Told before the screen when lines the model knows already were changed or cleared.
+const REDRAWN: str = "[screen redrawn; it now shows:]"
+
+/// Told before the screen of a program such as an editor or a pager.
+const FULL_SCREEN: str = "[full-screen program; the screen now shows:]"
+
+/// Bytes typed at once, and how long a program may take none of them until typing is given up.
+const TYPED_BYTES: u64 = 1_000
+const STUCK_NS: u64 = 1_000_000_000
+const TYPING_POLL_NS: u64 = 5_000_000
 
 /// Rows and columns of the pseudo terminal.
 const TTY_ROWS: u16 = 24
@@ -38,6 +57,8 @@ pub struct StdinReply {
     /// How it ended, when it did.
     pub code: Option<i64> = .None,
     pub error: str = "",
+    /// The part of the text that was typed, when the program did not take all of it.
+    pub typed: Option<str> = .None,
 }
 
 /// What `writeStdin` tells the model.
@@ -55,17 +76,28 @@ pub fn stdin_answer(reply: StdinReply) -> str {
     "status: ${status}${error}\n\noutput:\n${output}"
 }
 
-/// A terminal screen that hands out plain text, with redrawn lines folded across reads.
+/// A terminal screen that hands out plain text. Lines that leave the screen at the top cannot change
+/// any more; they are kept here, joined where the terminal wrapped them, and taken out of the
+/// emulator. A line has the same number for as long as the command runs.
 struct Plain {
     term: vt.Terminal,
-    /// Complete lines already handed to the model.
-    sent_lines: u64 = 0,
-    /// The last partial line handed to the model.
-    sent_partial: str = "",
-    /// The bottom row's id and row count at the start, to count rows dropped from scrollback.
-    first_bottom: u64 = 0,
-    first_total: u64 = 0,
-    last_dropped: u64 = 0,
+    /// Lines that left the screen. The number of the first is `gone`.
+    history: Vec<str> = [],
+    history_bytes: u64 = 0,
+    gone: u64 = 0,
+    /// How many of `gone` were left out for want of room. The others were cleared by the program.
+    left_out: u64 = 0,
+    /// The last line of `history` goes on in the first row of the screen.
+    is_open: bool = false,
+    /// What was on the screen when the model was last told, and the number of its first line.
+    told: Vec<str> = [],
+    told_from: u64 = 0,
+    /// The last of them was still being written.
+    told_partial: bool = false,
+    /// What was told of a full-screen program.
+    told_full: str = "",
+    /// The program cleared the screen since then.
+    cleared: bool = false,
     /// The current line was redrawn or the cursor moved back.
     volatile: bool = false,
     /// The current line has something on it, so a carriage return redraws it.
@@ -74,19 +106,38 @@ struct Plain {
     after_cr: bool = false,
     /// Where in an escape sequence the scanner is, to tell text from its bytes.
     esc: u8 = 0,
+    /// Parameters of the control sequence being read.
+    params: str = "",
+    /// A full-screen program has the screen, as far as the scanner has read.
+    in_full: bool = false,
+    /// The program cleared what is above the screen, too.
+    is_wiped: bool = false,
 }
 
 fn Plain.new() -> Plain {
-    let config = vt.Config { size: vt.GridSize { rows: TTY_ROWS.to_u64(), cols: TTY_COLS.to_u64() }, scrollback: .Lines(SCROLLBACK_LINES), color_scheme: .Dark }
-    let term = vt.Terminal.with_config(config)
-    let rows = term.rows()
-    let first_bottom = if rows > 0 { term.row_id(rows - 1).raw() } else { 0 }
-    let first_total = term.total_rows()
-    Plain { term, first_bottom, first_total }
+    let config = vt.Config { size: vt.GridSize { rows: TTY_ROWS.to_u64(), cols: TTY_COLS.to_u64() }, scrollback: .Lines(SCROLLBACK_ROWS), color_scheme: .Dark }
+    Plain { term: vt.Terminal.with_config(config) }
 }
 
-fn Plain.feed(mut p: Plain, bytes: [u8]) {
-    p.term.clear_dirty()
+/// Notes what a finished control sequence does to lines that were told.
+fn Plain.sequence(mut p: Plain, last: u8) {
+    if last == 'J' && !p.in_full && (p.params == "2" || p.params == "3") {
+        p.cleared = true
+        p.is_wiped = p.is_wiped || p.params == "3"
+    }
+    if (last == 'h' || last == 'l') && p.params.starts_with("?") {
+        let modes = p.params[1..].clone()
+        for mode in modes.split(";") {
+            if mode == "1049" || mode == "1047" || mode == "47" {
+                p.in_full = last == 'h'
+            }
+        }
+    }
+    p.params = ""
+}
+
+/// Follows carriage returns and escape sequences, which the emulator does not tell about.
+fn Plain.scan(mut p: Plain, bytes: [u8]) {
     for i in 0..bytes.len() {
         let b = bytes[i]
         if p.after_cr {
@@ -106,11 +157,19 @@ fn Plain.feed(mut p: Plain, bytes: [u8]) {
                 } else {
                     0
                 }
+                if b == 'c' {
+                    p.cleared = true
+                    p.is_wiped = true
+                    p.in_full = false
+                }
                 continue
             }
             2 => {
                 if b >= 0x40 && b <= 0x7E {
                     p.esc = 0
+                    p.sequence(b)
+                } else if p.params.len() < 32 && b >= 32 && b < 127 {
+                    p.params.push_char(std.text.Char(b.to_u32()))
                 }
                 continue
             }
@@ -151,101 +210,182 @@ fn Plain.feed(mut p: Plain, bytes: [u8]) {
             p.line_has_text = true
         }
     }
-    p.term.feed(bytes)
 }
 
-/// Whether the last feed changed any cell of the screen, so plain text may have come.
-fn Plain.changed(p: Plain) -> bool { p.term.has_dirty() }
-
-/// Rows that fell out of scrollback so far. The bottom row id only grows; the terminal keeps a
-/// bounded number of rows.
-fn Plain.dropped(p: Plain) -> u64 {
-    let rows = p.term.rows()
-    if rows == 0 || p.term.is_alt_screen() || p.first_bottom == 0 {
-        return p.last_dropped
+/// Takes in what the program printed. Answers whether any cell of the screen changed, so plain text
+/// may have come.
+fn Plain.feed(mut p: Plain, bytes: [u8]) -> bool {
+    let changed = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + FEED_BYTES, bytes.len())
+        p.scan(bytes[at..end])
+        p.term.clear_dirty()
+        p.term.feed(bytes[at..end])
+        changed = changed || p.term.has_dirty()
+        if std.mem.replace(mut p.is_wiped, false) {
+            p.gone += p.history.len()
+            p.history.clear()
+            p.history_bytes = 0
+            p.is_open = false
+        }
+        p.keep_scrolled()
+        at = end
     }
-    let bottom = p.term.row_id(rows - 1).raw()
-    if bottom < p.first_bottom || bottom % 2 == 0 {
-        return p.last_dropped
-    }
-    let added = (bottom - p.first_bottom) / 2
-    let ever = p.first_total + added
-    let sb = p.term.scrollback_len()
-    let shown_sb = if sb > SCROLLBACK_LINES { SCROLLBACK_LINES } else { sb }
-    let window = shown_sb + rows
-    if ever > window { ever - window } else { 0 }
+    changed
 }
 
-/// Complete lines, the current line, and whether the current line is still being written.
-fn Plain.parts(p: Plain) -> (Vec<str>, str, bool) {
-    let full = p.term.format_plain(SCROLLBACK_LINES)
-    let lines = full.split("\n")
+/// Moves lines that left the screen from the emulator to `history`.
+fn Plain.keep_scrolled(mut p: Plain) {
+    let above = p.term.scrollback_len()
+    if above == 0 {
+        return
+    }
+    let all = p.term.format_plain(above).split("\n")
+    let shown = p.term.format_plain(0).split("\n")
+    // Whether the last row above goes on in the first row of the screen.
+    p.term.scroll(.Delta(1))
+    let goes_on = p.term.row_wrapped(0)
+    p.term.scroll(.Bottom)
+    let count = all.len() - std.num.min(shown.len(), all.len())
+    for i in 0..count {
+        p.keep(all[i], false)
+    }
+    if goes_on && count < all.len() {
+        let line = all[count]
+        let part = line[0..line.len() - std.num.min(shown[0].len(), line.len())].clone()
+        p.keep(part, true)
+    }
+    p.term.clear_scrollback()
+}
+
+fn Plain.keep(mut p: Plain, text: str, goes_on: bool) {
+    if p.is_open && !p.history.is_empty() {
+        p.history[p.history.len() - 1].push(text)
+    } else {
+        p.history.push(text.clone())
+    }
+    p.history_bytes += text.len()
+    p.is_open = goes_on && p.history[p.history.len() - 1].len() < LONG_LINE
+    if p.history.len() <= KEPT_LINES && p.history_bytes <= KEPT_BYTES {
+        return
+    }
+    // A part at once, because the others have to move up.
+    let drop = std.num.max(p.history.len() / 4, 1)
+    for i in 0..drop {
+        p.history_bytes -= p.history[i].len()
+    }
+    p.history = p.history.slice(drop, p.history.len())
+    p.gone += drop
+    p.left_out += drop
+}
+
+/// The lines on the screen without the empty ones at the end, and whether the last is still being
+/// written.
+fn Plain.screen(p: Plain) -> (Vec<str>, bool) {
+    let lines = p.term.format_plain(0).split("\n")
     let last = lines.len()
     while last > 0 && lines[last - 1].is_empty() {
         last -= 1
     }
     lines.truncate(last)
-    if lines.is_empty() {
-        return ([], "", false)
-    }
-    let cursor = p.term.cursor()
-    let at = lines.len() - 1
-    let current = lines[at].clone()
-    let is_current = cursor.col > 0 || p.volatile
-    if is_current {
-        (lines.slice(0, at), current, true)
-    } else {
-        (lines, "", false)
-    }
+    let is_partial = !lines.is_empty() && (p.term.cursor().col > 0 || p.volatile)
+    (lines, is_partial)
 }
 
-/// All plain text so far, for the board.
-fn Plain.full(p: Plain) -> str {
-    let (complete, current, is_current) = p.parts()
-    let out = std.text.join(complete, "\n")
-    if is_current && !current.is_empty() {
-        out = if out.is_empty() { current.clone() } else { "${out}\n${current}" }
+/// The number of the first line on the screen. It may have begun above.
+fn Plain.screen_from(p: Plain) -> u64 { p.gone + p.history.len() - (if p.is_open { 1 } else { 0 }) }
+
+/// Lines from number `from` to the end.
+fn Plain.lines_from(p: Plain, screen: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = if from > p.gone { from - p.gone } else { 0 }
+    for i in first..p.history.len() {
+        out.push(p.history[i].clone())
+    }
+    let skipped = if from > p.screen_from() { from - p.screen_from() } else { 0 }
+    for i in skipped..screen.len() {
+        if i == 0 && p.is_open && !out.is_empty() {
+            out[out.len() - 1].push(screen[0])
+        } else {
+            out.push(screen[i].clone())
+        }
     }
     out
 }
 
-/// What came since the last call, as plain text.
+fn left_out_note(count: u64) -> str { if count == 0 { "" } else { "[${count} earlier ${if count == 1 { "line" } else { "lines" }} left out]\n" } }
+
+/// All plain text that is kept, for the board and the result.
+fn Plain.full(p: Plain) -> str {
+    let (screen, _) = p.screen()
+    if p.term.is_alt_screen() {
+        return std.text.join(screen, "\n")
+    }
+    "${left_out_note(p.left_out)}${std.text.join(p.lines_from(screen, 0), "\n")}"
+}
+
+/// What came since the last call, as plain text. Lines that were told and are as they were are not
+/// told again. When several changed, the screen is told as it stands, once for each call.
 fn Plain.take_new(mut p: Plain) -> str {
-    let dropped_now = p.dropped()
-    let since = if dropped_now >= p.last_dropped { dropped_now - p.last_dropped } else { 0 }
-    p.last_dropped = dropped_now
-    let (complete, current, is_current) = p.parts()
-    if since > 0 {
-        p.sent_lines = if p.sent_lines > since { p.sent_lines - since } else { 0 }
-    }
-    if p.sent_lines > complete.len() {
-        p.sent_lines = 0
-    }
-    let had_complete = complete.len() > p.sent_lines
-    let out: Vec<str> = []
-    let i = p.sent_lines
-    while i < complete.len() {
-        let line = complete[i].clone()
-        if !(i == p.sent_lines && !p.sent_partial.is_empty() && line == p.sent_partial) {
-            out.push(line)
+    let (screen, is_partial) = p.screen()
+    if p.term.is_alt_screen() {
+        let text = std.text.join(screen, "\n")
+        if text == p.told_full {
+            return ""
         }
-        i += 1
+        p.told_full = text.clone()
+        return "${FULL_SCREEN}\n${text}"
     }
-    p.sent_lines = complete.len()
-    let old_partial = p.sent_partial.clone()
-    p.sent_partial = ""
-    // A line being redrawn is told as it stands: it may be a prompt after a progress bar.
-    if is_current && !current.is_empty() {
-        if had_complete || old_partial.is_empty() {
-            out.push(current.clone())
-        } else if current.starts_with(old_partial) {
-            out.push(current[old_partial.len()..].clone())
-        } else if current != old_partial {
-            out.push("\n${current}")
+    p.told_full = ""
+    let screen_from = p.screen_from()
+    let told_to = p.told_from + p.told.len()
+    // The first line that is not as it was told. One that left the screen and was dropped is no
+    // change.
+    let now = p.lines_from(screen, p.told_from)
+    let now_from = std.num.max(p.told_from, p.gone)
+    let changed = told_to
+    for number in now_from..std.num.max(told_to, now_from) {
+        let is_last = number + 1 == told_to
+        let old = p.told[number - p.told_from]
+        let line: Option<str> = now.get_cloned(number - now_from)
+        let is_same = if line is .Some(text) { text == old || (is_last && p.told_partial && text.starts_with(old)) } else { false }
+        if !is_same {
+            changed = number
+            break
         }
-        p.sent_partial = current
     }
-    std.text.join(out, "\n")
+    let was_cleared = std.mem.replace(mut p.cleared, false) && !p.told.is_empty()
+    let out = if was_cleared || changed + 1 < told_to {
+        let lines = p.lines_from(screen, std.num.min(if changed < told_to { changed } else { screen_from }, screen_from))
+        "${REDRAWN}\n${if lines.is_empty() { "(nothing)" } else { std.text.join(lines, "\n") }}"
+    } else if changed < told_to {
+        // Only the last line: a progress bar, or a prompt in its place.
+        "\n${std.text.join(p.lines_from(screen, changed), "\n")}"
+    } else {
+        let missing = if p.gone > told_to { std.num.min(p.gone - told_to, p.left_out) } else { 0 }
+        let lines = p.lines_from(screen, told_to)
+        // The line that was told in part went on.
+        if p.told_partial && told_to > now_from {
+            let line = now[told_to - 1 - now_from].clone()
+            let old = p.told[p.told.len() - 1]
+            if line != old {
+                if lines.is_empty() {
+                    lines.push(line[old.len()..].clone())
+                } else {
+                    lines = p.lines_from(screen, told_to - 1)
+                }
+            }
+        }
+        "${left_out_note(missing)}${std.text.join(lines, "\n")}"
+    }
+    p.told = screen.clone()
+    p.told_from = screen_from
+    p.told_partial = is_partial
+    if p.is_open && !screen.is_empty() {
+        p.told[0] = p.lines_from(screen, screen_from)[0].clone()
+    }
+    out
 }
 
 /// Text as a terminal takes it: a line feed is Enter, as the key sends it, so `\n` works on
@@ -354,11 +494,20 @@ fn read_once(mut p: pty.Pty, mut chunk: std.bytes.Bytes, mut eof: bool) -> bool 
     }
 }
 
+/// Lets writes to a terminal answer that there is no room, instead of waiting for a program that does
+/// not read. Windows does so by itself.
+fn never_block(p: pty.Pty) needs { std.os.Libc } {
+    if pty.Pty.wait_handle(p).as_raw_fd() is .Some(fd) {
+        std.os.fcntl_nonblocking(fd, true) ?? ()
+    }
+}
+
 priv fn handle_request(
     mut p: pty.Pty,
     mut plain: Plain,
     req: StdinRequest,
     stopped: || -> bool,
+    ends_at: Option<u64>,
     show: |str| -> (),
     mut eof: bool,
     mut exit: Option<pty.ExitStatus>,
@@ -366,14 +515,11 @@ priv fn handle_request(
     mut dirty: bool,
 ) -> StdinReply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
     let error = ""
-    if !req.text.is_empty() {
-        let typed = for_terminal(req.text)
-        match try pty.Pty.write_all(mut p, std.bytes.of_str(typed).view_of()) {
-            .Ok(_) => (),
-            .Err(err) => error = "Cannot write: ${std.text.show(err.kind)}",
-        }
-    }
-    let deadline = std.perf.now_ns() + req.wait_ms * 1_000_000
+    let text = for_terminal(req.text)
+    let sent: u64 = 0
+    let started = std.perf.now_ns()
+    let last_sent = started
+    let deadline = started + req.wait_ms * 1_000_000
     let saw_output = false
     let quiet_until: u64 = 0
     loop {
@@ -381,23 +527,44 @@ priv fn handle_request(
             break
         }
         let now = std.perf.now_ns()
-        if now >= deadline {
+        if ends_at is .Some(end) && now >= end {
             break
         }
-        if saw_output && now >= quiet_until {
+        // Reading goes on between the pieces: a program that prints what it gets stops taking more
+        // when nobody reads that.
+        let is_typing = sent < text.len() && error.is_empty()
+        if is_typing {
+            let end = std.num.min(sent + TYPED_BYTES, text.len())
+            match try pty.Pty.write_some(mut p, std.bytes.of_str(text).view_of()[sent..end]) {
+                .Ok(count) => {
+                    sent += count
+                    if count > 0 {
+                        last_sent = now
+                    }
+                }
+                .Err(err) => if !(err.kind is .WouldBlock | .TimedOut) {
+                    error = "Cannot write: ${std.text.show(err.kind)}"
+                },
+            }
+            if now - last_sent >= STUCK_NS || now - started >= MAX_STDIN_WAIT_MS * 1_000_000 {
+                error = "The program took only ${sent} of ${text.len()} bytes and does not read its input now. The rest was not typed. cancelTask ends the program."
+            }
+            // The wait is for what comes after the last piece.
+            deadline = now + req.wait_ms * 1_000_000
+            saw_output = false
+        } else if now >= deadline || (saw_output && now >= quiet_until) || !error.is_empty() {
             break
         }
         let until = deadline
         if saw_output && quiet_until < until {
             until = quiet_until
         }
-        let slice = std.num.min(until - now, POLL_NS)
+        let slice = if is_typing { if last_sent == now { 0 } else { TYPING_POLL_NS } } else { std.num.min(until - now, POLL_NS) }
         let chunk = std.bytes.Bytes.new()
         let got = false
         match try pty.Pty.read_within(mut p, mut chunk, std.time.nanos(slice)) {
             .Ok(count) => if count > 0 {
-                plain.feed(chunk.view_of())
-                let visible = plain.changed()
+                let visible = plain.feed(chunk.view_of())
                 dirty = dirty || visible
                 got = true
                 if visible {
@@ -434,7 +601,8 @@ priv fn handle_request(
     } else {
         .None
     }
-    StdinReply { output, running: !ended_now, code, error }
+    let typed: Option<str> = if sent < text.len() { .Some(text[0..text.floor_char_boundary(sent)].clone()) } else { .None }
+    StdinReply { output, running: !ended_now, code, error, typed }
 }
 
 /// Runs a command in a pseudo terminal until it ends, is stopped, or runs out of time. `show` gets
@@ -453,6 +621,7 @@ pub fn run_tty_command(
         std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${ws.bash}: ${std.text.show(kind)}" },
     }
     let pgid = pty.Pty.process_id(p).raw()
+    never_block(p)
     let plain = Plain.new()
     let eof = false
     let exit: Option<pty.ExitStatus> = .None
@@ -473,7 +642,7 @@ pub fn run_tty_command(
             break
         }
         if exit.is_none() && take_request() is .Some(req) {
-            let reply = handle_request(mut p, mut plain, req, stopped, show, mut eof, mut exit, mut last_show, mut dirty)
+            let reply = handle_request(mut p, mut plain, req, stopped, if limit_ns is .Some(limit) { .Some(started + limit) } else { .None }, show, mut eof, mut exit, mut last_show, mut dirty)
             answer(req.id, reply)
             if eof || exit.is_some() {
                 break
@@ -483,8 +652,8 @@ pub fn run_tty_command(
         let chunk = std.bytes.Bytes.new()
         let got = read_once(mut p, mut chunk, mut eof)
         if got {
-            plain.feed(chunk.view_of())
-            dirty = dirty || plain.changed()
+            let visible = plain.feed(chunk.view_of())
+            dirty = dirty || visible
         }
         if eof {
             exit = ended(mut p)
