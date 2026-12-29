@@ -164,3 +164,63 @@ test "what always fails does not go on for ever" {
     broke.revive(3)
     assert hire(mut broke).len() == 3 && !broke.is_over
 }
+
+test "named members that wait do not keep others from starting" {
+    let kinds: Vec<Kind> = [Kind { name: "probe", role: "explorer", part: "looks" }]
+    // They fill the room, but none of them works.
+    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "probe")], kinds, 2)?
+    assert team.recruits().is_empty()
+    assert team.next_for("a", "") == Next.Wait && team.next_for("b", "") == Next.Wait
+    assert team.recruits() == [(0, 1)] && team.settle().is_none() && !team.is_over
+    // One holds a task and waits for an answer, the other has given this one back.
+    let mixed = Team.new("t", "g", [member("a"), member("b")], [task("own", [], "a"), task("free")], kinds, 9)?
+    assert mixed.claim_next("a") == .Some(1u64) && mixed.claim_next("b") == .Some(2u64)
+    mixed.release(2, "b", "cannot")?
+    let _ = mixed.next_for("a", "")
+    assert mixed.next_for("a", "") == Next.Wait && mixed.next_for("b", "") == Next.Wait
+    assert mixed.recruits() == [(0, 2)]
+    // Somebody who waits and can do it comes first.
+    let _ = mixed.add([task("more")])?
+    assert mixed.recruits() == [(0, 2)]
+}
+
+test "a team rests while the provider is gone, and goes on by itself" {
+    let tasks: Vec<NewTask> = []
+    for i in 0..30u64 {
+        tasks.push(task("t${i}", [], "probe"))
+    }
+    let team = probes(tasks, 5)?
+    let count: u64 = 0
+    while !team.resting {
+        for name in hire(mut team) {
+            let is_last = team.end_member(name, .Failed, "", "provider answered 503: down")
+            assert !is_last
+            count += 1
+        }
+    }
+    assert count == MAX_FAILURES && team.recruits().is_empty() && team.settle().is_none() && !team.is_over
+    assert team.describe().contains("It tries again by itself") && !team.tasks.any({ one => !one.refused_by.is_empty() || !one.notes.is_empty() })
+    assert team.begin_rest() == .Some(FIRST_REST_NS)
+    team.end_rest()
+    // One tries first, and longer rests follow while it is no use.
+    let first = hire(mut team)
+    assert first == ["probe-11"] && !team.end_member(first[0], .Failed, "", "request failed: no route") && team.resting
+    assert team.begin_rest() == .Some(FIRST_REST_NS * 2)
+    for _ in 0..9u64 {
+        assert (team.begin_rest() ?? 0) <= LONGEST_REST_NS
+    }
+    team.end_rest()
+    let next = hire(mut team)
+    team.complete(1, next[0], "")?
+    assert next.len() == 1 && !team.end_member(next[0], .Finished, "", "") && hire(mut team).len() == 5
+}
+
+test "a team that is resumed tries again what was given up" {
+    let team = probes([task("bad", [], "probe"), task("good", [], "probe")], 1)?
+    for _ in 0..MAX_REFUSALS {
+        let _ = team.end_member(hire(mut team)[0], .Failed, "", "broken")
+    }
+    assert team.recruits() == [(0, 2)]
+    team.revive(2)
+    assert team.recruits() == [(0, 1), (0, 2)]
+}
