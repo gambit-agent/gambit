@@ -112,6 +112,51 @@ fn refresh_images<Msg: std.Portable + std.Clone + std.Storable>(
     changed
 }
 
+/// Passes events on, and draws again before the next one when an event changed something. True when
+/// the program should end.
+fn pass_events<Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: tui.Runtime<Msg>,
+    mut state: AppState,
+    mut graphics: Graphics,
+    events: [terminal.Event],
+    now: u64,
+    draw: |mut AppState, mut tui.View<Msg>| -> (),
+    on: |mut AppState, move Msg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> bool {
+    for i in 0..events.len() {
+        let ev = events[i]
+        if rt.layout_dirty {
+            rt.paint_with_canvas(now, { mut v => draw(mut state, mut v) }, after_none)
+        }
+        let routed = rt.route_event(ev)
+        let act = match routed {
+            .Some(ix) => match rt.msg_at(ix) {
+                .Some(m) => on(mut state, move m),
+                .None => tui.Action.None,
+            },
+            .None => on_event(mut state, ev, rt.rx.view_of()),
+        }
+        let stop = match act {
+            .Quit => true,
+            .Redraw => {
+                rt.mark_dirty()
+                false
+            },
+            .None => routed is .None && is_ctrl_c(ev),
+        }
+        if stop {
+            return true
+        }
+        if ev is .Resize { cols, rows, width, height, .. } {
+            let _ = update_cell_size(mut state, cols, rows, width, height)
+            graphics.invalidate()
+            rt.mark_dirty()
+        }
+    }
+    false
+}
+
 /// Whether the user asked for sharp images. Until they have been seen in enough terminals, Blood's own
 /// loop runs for everybody else.
 pub fn wants_sharp(choice: Option<str>) -> bool {
@@ -251,36 +296,8 @@ pub fn run_screen<Msg: std.Portable + std.Clone + std.Storable>(
             let caps = rt.caps.clone()
             apply_caps_replies(mut caps, events.view_of(), rt.rx.view_of(), ev_now)
             rt.caps = caps
-            for i in 0..events.len() {
-                let ev = events[i]
-                if rt.layout_dirty {
-                    rt.paint_with_canvas(ev_now, { mut v => draw(mut state, mut v) }, after_none)
-                }
-                let routed = rt.route_event(ev)
-                let act = match routed {
-                    .Some(ix) => match rt.msg_at(ix) {
-                        .Some(m) => on(mut state, move m),
-                        .None => tui.Action.None,
-                    },
-                    .None => on_event(mut state, ev, rt.rx.view_of()),
-                }
-                let stop = match act {
-                    .Quit => true,
-                    .Redraw => {
-                        rt.mark_dirty()
-                        false
-                    },
-                    .None => routed is .None && is_ctrl_c(ev),
-                }
-                if stop {
-                    quit = true
-                    break
-                }
-                if ev is .Resize { cols, rows, width, height, .. } {
-                    let _ = update_cell_size(mut state, cols, rows, width, height)
-                    graphics.invalidate()
-                    rt.mark_dirty()
-                }
+            if pass_events(mut rt, mut state, mut graphics, events.view_of(), ev_now, draw, on, on_event) {
+                quit = true
             }
             rt.compact_rx()
         }
