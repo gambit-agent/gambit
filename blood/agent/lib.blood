@@ -337,7 +337,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
 
 /// Runs one call the model asked for, if it may run, between the hooks for it. `offered` are the
 /// tools there are.
-fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: gambit.providers.ToolCall, mut limits: SkillLimits) -> (gambit.tools.ToolResult, ToolStatus) needs {
+fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: gambit.providers.ToolCall, mut limits: SkillLimits, model: str) -> (gambit.tools.ToolResult, ToolStatus) needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -355,7 +355,7 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     } else if ready.call.function.name.starts_with(gambit.plugins.TOOL_PREFIX) {
         run_plugin(cfg, board, active, offered, ready.call)
     } else {
-        do_call(cfg, board, active, ready.call)
+        do_call(cfg, board, active, ready.call, model)
     }
     if result.active is .Some(skill) {
         limits.add(skill)
@@ -398,7 +398,7 @@ fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held:
     }
 }
 
-fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
+fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, model: str) -> gambit.tools.ToolResult needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -409,7 +409,7 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if gambit.tools.is_asking(call.function.name) {
         return if cfg.can_ask { Frontend.consult(call) } else { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
     }
-    if gambit.tools.canonical_id(call.function.name) == "viewImage" && !sees_images(cfg) {
+    if gambit.tools.canonical_id(call.function.name) == "viewImage" && !sees_images_for(cfg.keys, model) {
         return gambit.tools.ToolResult { text: "The current model cannot see images, so viewImage is not available.", ok: false }
     }
     if Outside.run(call) is .Some(done) {
@@ -564,6 +564,13 @@ pub fn run_prompt(
         limits.add(active)
     }
     let room = Room { window: cfg.window, overhead: overhead_of(cfg, tools) }
+    // Settled once for each model this run really asks.
+    let checked_model = ""
+    let model_checked = false
+    let blind = false
+    let tools_have_view = tools.any { tool => tool.function.name == "viewImage" }
+    let view_tool: Option<gambit.providers.ToolDef> = .None
+    let view_checked = false
     while !Frontend.stopped() {
         if steps - first_step >= cfg.max_steps {
             cut_off = true
@@ -593,12 +600,34 @@ pub fn run_prompt(
         if Frontend.stopped() {
             break
         }
+        if !model_checked || plan.model != checked_model {
+            checked_model = plan.model.clone()
+            blind = !sees_images_for(cfg.keys, plan.model)
+            model_checked = true
+        }
         // The provider may refuse pictures it cannot see, so a model that sees none gets the text only.
-        let blind = !sees_images_for(cfg.keys, plan.model)
         let held = if blind { hold_tool_pictures(mut messages) } else { [] }
         let step_tools = tools.clone()
         if blind {
             step_tools.retain { tool => tool.function.name != "viewImage" }
+        } else if !tools_have_view {
+            if !view_checked {
+                view_checked = true
+                let named = if cfg.tools is .Some(list) { gambit.roles.offers(list, "viewImage") } else { true }
+                if named {
+                    for tool in gambit.tools.tool_defs(cfg.workspace) {
+                        if tool.function.name == "viewImage" {
+                            view_tool = .Some(tool.clone())
+                        }
+                    }
+                }
+            }
+            if view_tool is .Some(shown) {
+                step_tools.push(shown.clone())
+                if !offered.contains("viewImage") {
+                    offered.push("viewImage")
+                }
+            }
         }
         // Lent to the request instead of copied: a long conversation takes many megabytes.
         let request = gambit.providers.ChatRequest {
@@ -682,7 +711,7 @@ pub fn run_prompt(
                     .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
                 }
             } else {
-                run_call(cfg, board, offered, real, mut limits)
+                run_call(cfg, board, offered, real, mut limits, plan.model.clone())
             }
             let output = result.text.clone()
             // Each piece of work may take as many steps as an agent of its own.

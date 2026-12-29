@@ -497,6 +497,37 @@ layer Model.Audience(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
     fn window(id: str) -> u64 { 0 }
 }
 
+/// Notes what each request carried and opens `pic.png` once.
+layer Model.WatchViewer(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(picture_counts(request.messages)) }
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{\"path\":\"pic.png\"}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Allows everything, and changes the catalogue once a picture was opened.
+layer Frontend.AfterPicture: Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {
+        if event is .ToolEnd { .. } {
+            let _ = try gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":false}]}")
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "blue", ok: true } }
+    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
 /// A server whose tool answers with a picture.
 layer Outside.Picture: Outside {
     fn tools() -> Vec<gambit.providers.ToolDef> { [] }
@@ -577,5 +608,68 @@ test "saved tool pictures stay in the conversation, and only a model that sees t
         let without_images = provide { Outside.Nothing, Model.Audience(blind), Frontend.Print } { run_prompt(cfg, .None, history, "and now?") }
         assert without_images.messages[2].pictures.len() == 1
         assert std.sync.Mutex.into_inner(move blind) == [(1, 0, 1)]
+    }
+}
+
+test "a model that can see keeps its settled answer when the list file changes mid-run" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.AfterPicture } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":true}]}")?
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let outcome = provide { Model.WatchViewer(seen) } { run_prompt(cfg, .None, [], "look") }
+        assert outcome.messages[2].pictures.len() == 1
+        // The list is not read again at step 2: the picture still goes out.
+        assert std.sync.Mutex.into_inner(move seen) == [(0, 0, 0), (1, 1, 0)]
+    }
+}
+
+test "a PreModel hook that switches to a blind model leaves tool pictures out" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"images\":true},{\"id\":\"blind\",\"name\":\"blind\",\"images\":false}]}")?
+        let .Ok(plugin) = gambit.plugins.read("switch", "switch.lua", "plugin.on('PreModel', function(event) if event.step == 2 then return { model = 'blind' } end end)") else { assert false; return }
+        let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..config("m") }
+        let outcome = provide { Model.WatchViewer(seen) } { run_prompt(cfg, .None, [], "look") }
+        assert outcome.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move seen) == [(0, 0, 0), (1, 0, 0)]
+    }
+}
+
+/// Notes whether a request offered `viewImage`, and what pictures it carried.
+layer Model.Probe(seen: view std.sync.Mutex<Vec<(bool, u64, u64, u64)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let (tools, pictures, users) = picture_counts(request.messages)
+        let has = request.tools.any { tool => tool.function.name == "viewImage" }
+        seen.with { mut all => all.push((has, tools, pictures, users)) }
+        let last = request.messages[request.messages.len() - 1]
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "a PreModel hook that switches from a blind model to a seeing one sends saved pictures" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"blind\",\"name\":\"blind\",\"images\":false},{\"id\":\"m\",\"name\":\"m\",\"images\":true}]}")?
+        let .Ok(plugin) = gambit.plugins.read("switch", "switch.lua", "plugin.on('PreModel', function(event) if event.step == 1 then return { model = 'm' } end end)") else { assert false; return }
+        let picture = gambit.providers.Picture { name: "saved.png", mime: "image/png", data: "QUFB" }
+        let viewing = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{}" } }
+        let history: Vec<gambit.providers.Message> = [
+            gambit.providers.Message { pictures: [picture.clone()], ..gambit.providers.user_message("look") },
+            gambit.providers.assistant_message(.None, [viewing]),
+            gambit.providers.Message { pictures: [picture.clone()], ..gambit.providers.tool_message("1", "Viewed image saved.png") },
+        ]
+        let seen: std.sync.Mutex<Vec<(bool, u64, u64, u64)>> = std.sync.Mutex.new([])
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..config("blind") }
+        let outcome = provide { Model.Probe(seen) } { run_prompt(cfg, .None, history, "and now?") }
+        assert outcome.messages[2].pictures.len() == 1
+        assert std.sync.Mutex.into_inner(move seen) == [(true, 1, 1, 1)]
     }
 }
