@@ -116,7 +116,8 @@ conversation. A dispatcher starts them, each in a task of its own.
 - **Requests** to models are made by the dispatcher over connections that stay open. A task that has
   to wait for its turn holds no thread, so 1,000 agents in a workflow need little memory. Instructions
   they share are kept once.
-- **Limits:** 50 agents in one `runAgents`, 1,000 in one `runForEach`, 1,000 in a workflow, 64 at work at the same time, 5 levels
+- **Limits:** 50 agents in one `runAgents`, 1,000 in one `runForEach`, 1,000 in a workflow, 64 of one of them at work at the same time. A team
+  has no limit; how many of it work at the same time follows from the threads there can be. 5 levels
   of agents that start agents.
 - **Tools of an agent** are those of its kind (`gambit.roles`), cut down to what its starter has.
   `explorer` never gets tools of MCP servers.

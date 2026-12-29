@@ -113,8 +113,8 @@ return checked
 `/swarm <task>` makes the conversation the lead of as many agents as a task needs. It plans the parts and their interfaces, starts a team, puts the results together, and has agents that built none of it review and test them.
 
 - There is no limit to the number of agents. How many work at once depends on the processor: about 160 with 32 threads, 70 with 16 or fewer. Agents run as many commands at once as there are threads.
-- A member with `many: true` is a kind of agent: a fresh one starts for each task that is ready. Tasks can be listed with `items` or `files`, one for each, and members can add tasks.
-- It costs as much as all its agents. The spending limit ends it. After ten failures in a row no more agents start.
+- A member with `many: true` is a kind of agent: one starts for each task that is ready, and a fresh one takes over after five tasks. Tasks can be listed with `items` or `files`, one for each, and members can add tasks.
+- It costs as much as all its agents. The spending limit ends it. After ten failures in a row it rests and tries again by itself when the provider was down or a usage limit was reached. For other reasons it stops.
 - Tasks and results are saved. When Gambit was closed, `teamTasks` with `resume` goes on with what is open.
 
 ## Review

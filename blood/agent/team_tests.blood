@@ -149,8 +149,12 @@ test "a swarm grows with its tasks, and goes on after Gambit was closed" {
             let added = use_tool(probe, board, "teamTasks", "{\"action\":\"add\",\"tasks\":[{\"title\":\"refute {item}\",\"items\":[\"x\",\"y\"],\"assignee\":\"probe\",\"dependsOn\":[1]},{\"title\":\"sum up\",\"dependsOn\":[7]}]}")
             assert added.contains("#9 \"sum up\"") && (board.team("s") ?? { assert false; return }).tasks[8].depends_on == [7, 8]
             assert use_tool(cfg, board, "teamTasks", "{\"action\":\"results\",\"id\":\"1-3\"}") == "#1 look at src/a.ts (probe-1)\neval in a.ts"
-            board.state.with { mut state => state.teams[0].saved_at = 0 }
-            board.save_teams()
+            // Gambit ends right after that, and stopping everyone is not what is kept.
+            assert board.has_team("s") && !board.has_team("x")
+            board.close()
+            board.keep_teams()
+            board.stop_all("s")
+            board.recruit()
         })
         assert ran
         assert cut_off_in("/data", "s").len() == 1 && cut_off_in("/data", "other").is_empty()
@@ -183,4 +187,32 @@ test "agents of a kind leave the board when they are done, but not what they cos
         assert board.tasks("s").len() == 201
     })
     assert ran
+}
+
+test "only so many commands of agents run at once" {
+    provide { std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.cores = 2 }
+            for id in ["a", "b", "c"] {
+                board.add(task(id, "x", false), work_command())
+            }
+            board.take_core(1)
+            board.take_core(2)
+            scope {
+                let third = fork { board.take_core(3) }
+                assert board.state.with { mut state => state.commands } == 2
+                board.give_back_core()
+                std.tasks.Task.join_ok(move third)
+            }
+            assert board.state.with { mut state => state.commands } == 2
+            // One that is stopped does not wait for its turn.
+            board.stop("c")
+            board.take_core(3)
+            for _ in 0..3u64 {
+                board.give_back_core()
+            }
+            assert board.state.with { mut state => state.commands } == 0
+        })
+        assert ran
+    }
 }
