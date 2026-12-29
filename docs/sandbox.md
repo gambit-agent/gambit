@@ -1,25 +1,33 @@
 # Sandbox
 
-Gambit's permission rules and modes decide whether a call may run. They do not confine a program
-that runs. The command sandbox does: when it is on, every command the model starts with `bash` runs
-inside the operating system's sandbox, which limits where it can write, which other processes and
-local services it can reach, and whether it reaches the network.
+[Permission modes and rules](permissions.md) decide whether a command may run. They do not limit what it does then: `npm install` can start scripts that write anywhere or send files away. The sandbox does. With it, the operating system confines every command that Gambit runs to your project and keeps it off the network.
 
-It is **off by default**. Turn it on in `~/.gambit/config.json` (or `$GAMBIT_DATA_HOME/config.json`):
+| System | |
+|---|---|
+| Linux, WSL | Works, with [bubblewrap](https://github.com/containers/bubblewrap) |
+| macOS | Hardly tested. It has run in Gambit's own tests, but nobody has worked with it yet. `/sandbox` still calls it "not yet tested" |
+| Windows | **There is none.** Leave the setting off there, or every command is refused until you allow it to run without the sandbox. Use WSL, a container or a separate account instead |
 
-```json
-{
-  "sandbox": true
-}
-```
+## Turn it on
 
-Or set the folders and the network yourself:
+It is **off by default**.
+
+1. On Linux, install bubblewrap: `sudo apt install bubblewrap`, `sudo dnf install bubblewrap`, or the same with the package manager you have. macOS brings what it needs.
+2. Put this into `~/.gambit/config.json`:
+
+   ```json
+   { "sandbox": true }
+   ```
+
+3. Start Gambit again and type `/sandbox`. It says whether the sandbox works, which folders commands may write, and if not, why.
+
+To open more, write it like this:
 
 ```json
 {
   "sandbox": {
     "enabled": true,
-    "network": false,
+    "network": true,
     "writable": ["/var/build", "../sibling-project"]
   }
 }
@@ -27,178 +35,108 @@ Or set the folders and the network yourself:
 
 | Entry | Default | Meaning |
 |---|---|---|
-| `enabled` | `false` | `sandbox: true` is the same as `"enabled": true` |
-| `network` | `false` | Whether sandboxed commands may use the network |
-| `writable` | `[]` | More folders commands may write, absolute or from the workspace root |
+| `enabled` | `false` | `"sandbox": true` is the same as `"enabled": true` |
+| `network` | `false` | Whether commands may use the network. It is all or nothing: there are no rules for single sites |
+| `writable` | `[]` | More folders that commands may write, in full or from the project folder. One that does not exist is left out |
 
 ## What a command may do
 
-- **Write** in the workspace (for an agent in a worktree, its worktree), the system's temporary
-  folders (`/tmp`, `/var/tmp`, `$TMPDIR` and the like on Linux; `/private/tmp`,
-  `/private/var/tmp`, `/var/folders/...` and `$TMPDIR` on macOS), and the folders in `writable`.
-- **Read** everywhere. Deny rules about reading are still guard rails of the tools, not of programs
-  a command starts.
-- **Never write** `.git/hooks`, `.git/config`, `.git/commondir`, `.git/config.worktree`,
-  `.git/info` or `.gambit` inside the workspace: they hold hooks, git settings, attributes and
-  project customization that run code outside the sandbox later. Links, hard links and other
-  spellings of those paths do not get around this, and the folders above them (`.git`, and the
-  workspace itself) cannot be renamed away to make a new one. In a folder without a repository,
-  `.git` itself stays read-only, so `git init` fails. The rest of an existing `.git` stays
-  writable, so `git add` and `git commit` work in the workspace.
-- **Not create Unix domain or vsock sockets** (`socket(AF_UNIX)` and `socket(AF_VSOCK)` get `EPERM`;
-  `socketpair` still works) and **not use `io_uring`** (`io_uring_setup`, `io_uring_enter` and
-  `io_uring_register` get `EPERM`). `/run` is hidden, and `DBUS_SESSION_BUS_ADDRESS`,
-  `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMUX` are dropped, so systemd, D-Bus, tmux, ssh and gpg
-  agents, docker, the host of a virtual machine and Windows programs under WSL are out of reach.
-- **No capabilities, also for root.** Commands run in a user namespace of their own where the system
-  allows one, without any capability, and `/proc/sys` is read-only. So root cannot mount the
-  read-only folders writable. Root also loses its power over files of others: in a project that
-  belongs to another user, the sandbox is not available, and Gambit says so.
-- **Not reach processes outside**, and leave nothing behind: commands get their own pid, IPC and
-  UTS namespaces, so they cannot signal other processes, and children they start (including with
-  `nohup ... &`) end with the command. A new terminal session keeps `/dev/tty` away. Time limits and
-  stopping end the whole tree.
-- **Use the network** only when `network` is true. It is off by default; when on, `/etc/resolv.conf`
-  is bound back over the hidden `/run` so name resolution works.
-- **Gambit's data folder is read-only** inside the sandbox whenever it lies in a writable folder
-  (such as `/tmp`): settings, permissions, conversations and the sandbox's own bookkeeping stay
-  out of reach. The one exception is an agent's own worktree folder when it lies inside the data
-  folder, which stays writable with its own protected paths read-only on top.
-- **One spelling only.** On a disk that finds `.git` also as `.GIT` or `GIT~1`, such as `/mnt/c` under
-  WSL, read-only mounts protect one of the names and not the others. The sandbox is not available
-  for a project there; move it to a disk of Linux. This was not tried on macOS, whose disks usually
-  ignore case too.
-- **A repository where there is none.** A folder with `HEAD`, `objects` and `refs` in it is a git
-  repository even without `.git`, and its `config` can start programs. Gambit's own git calls do not
-  take it for one, but your own `git status` in that folder would. When a command leaves one in the
-  workspace folder, its result says so; nothing is deleted. The same goes for a nested repository in
-  a subfolder, about which nothing is said: your own git runs in it what its config says.
-- **Symlinked protected paths refuse the sandbox.** If `.git`, `.git/hooks`, `.git/config`,
-  `.git/commondir`, `.git/config.worktree`, `.git/info` or `.gambit` is a symbol link, Gambit does
-  not start the command and says which path is a link. A `writable` folder that does not exist is
-  left out instead of making every command fail; the workspace itself is required.
-- **Long commands:** one argument of a sandboxed command may hold at most 120,000 bytes; a longer
-  one is refused with a clear message asking for the text to be put in a file, rather than hitting
-  the system's 128 KiB argument limit inside the wrapper.
+- **Write** in the project folder, in temporary folders such as `/tmp`, and in the folders of `writable`. An agent in a [worktree](agents.md#batches-scripts-and-workflows) writes in its worktree instead of the project.
+- **Read** everything you can read, also your home folder and keys in it. Without the network it cannot send them anywhere, but Gambit sees what a command prints, and that goes to your provider.
+- **Use the network** only with `"network": true`.
+- **Not change what runs code later:** `.gambit`, and in `.git` the hooks and settings (`hooks`, `config`, `info` and the like). `git add` and `git commit` work. `git init` does not, because a project without a repository must not get one from inside.
+- **Not reach other programs:** it cannot stop them, and what it starts itself ends with it.
 
-These rules cover everything the model starts with `bash`: foreground commands, `background: true`,
-commands of agents (including agents in worktrees), and commands a `runScript` or workflow runs.
-Commands you type after `!`, your own hooks, and Gambit's own file tools are not inside this
-sandbox; the file tools already stay within the workspace, never change what is in `.git`, and ask
-before they change hooks, plugins or rules in `.gambit`. In an agent's worktree, the worktree is
-the writable folder; its git metadata lives in the main repository, outside the writable folders, so
-`git status` and `git diff` work there while `git add` and `git commit` fail unless the main
-repository is added to `writable`.
+It holds for all commands of the model, also in the background, [in a terminal](guide.md#programs-that-ask-for-something), of agents, scripts and workflows, and for the shell commands in [your own commands](guide.md#your-own-commands).
 
-## By system
+It does **not** hold for:
 
-| System | How it is enforced | When it is not available |
-|---|---|---|
-| Linux (tested) | [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), found on `PATH`: a read-only root with writable binds for the folders above, `/run` as an empty tmpfs, `.git` mounted on itself so it cannot be renamed, the protected paths read-only on top; a user namespace without capabilities, a pid namespace, a read-only `/proc/sys`, new terminal session and unset service variables; a network namespace when `network` is off; and a seccomp filter that refuses Unix and vsock sockets, `io_uring` and foreign/x32 architectures | `bwrap` is not installed; the only `bwrap`, `bash` or `git` on `PATH` is in a folder that commands may write; the project is on a disk that ignores case; or `bwrap` is installed but cannot start a sandboxed command with the real arguments and filter (for example when unprivileged user namespaces are disabled). Install bubblewrap from your distribution |
-| macOS (**not yet tested**) | `/usr/bin/sandbox-exec` with a generated seatbelt profile. Only that path counts, not one on `PATH`. The profile denies hooks, filters, external diff, `file-link` to protected paths, renaming the folders above them, and network when off; it allows no Mach lookups, so `launchctl` and `osascript` cannot reach services | `/usr/bin/sandbox-exec` is missing or cannot start a sandboxed command |
-| Windows | Nothing. Windows cannot confine a command's writes, processes and network without replacing the user's token and folder permissions, so Gambit does not claim a sandbox there | Always |
+- Commands you type after `!`, and your hooks and plugins.
+- [MCP servers](mcp.md) and [language servers](lsp.md). They run with your account. A language server can run code of the project, such as build scripts; `"lsp": false` in `config.json` turns them off. While the sandbox is on, Gambit asks before it adds an MCP server, in every mode.
+- Gambit's own tools for files. They stay in the project anyway, never change what is in `.git`, and ask before they change hooks, plugins or rules in `.gambit`.
 
-`/sandbox` shows the state, the writable folders, the protected paths, the network setting, and why
-the sandbox is not available on this machine. Gambit probes the sandbox program with the real
-generated profile, flags and filter when it starts, and never shows a protection that is not in
-force. macOS enforcement is marked as not yet tested there.
+## Running a command outside
 
-### Programs on `PATH`
+Some commands cannot work inside, such as `npm install` without the network. Gambit is told that the sandbox may be the reason, and can ask to run that one command outside. You see the command and the reason.
 
-With the sandbox on, Gambit looks for `bwrap`, `bash` and `git` once, when it starts, and uses their
-full paths from then on. Those in the workspace, in a temporary folder or in a `writable` folder do
-not count: a project often has a folder on `PATH`, such as an active `.venv/bin`, and a command could
-put its own `git` there for Gambit to run outside. `PATH` itself stays as it is for the programs that
-Gambit starts. Language servers and filters of git are therefore still found along `PATH`.
+This asks you in every mode, also in Auto. With `gambit -p` nobody can answer, so it is refused. To allow a command for good, name it in a [rule](permissions.md#rules):
 
-### Placeholders for missing protected paths
+```text
+/permissions allow Bash(npm install:*)
+```
 
-Bubblewrap mounts read-only paths over the real ones. For a protected path that does not exist
-(`.git` in a folder without a repository, `.git/commondir` or `.git/config.worktree`, `.git/hooks`,
-`.git/info`, `.gambit`), Gambit creates a temporary placeholder for the duration of the command and
-removes it afterwards, so the workspace is left as it was. A missing `.git/commondir` placeholder
-says `.`, the repository's own `.git` folder, so git inside the sandbox behaves as usual while the
-file stays read-only, and a copy of the project made meanwhile is a repository of its own. With a `.git` file (a worktree), the file stays read-only and its real git
-folder is outside the writable roots.
+A rule for all commands, such as `Bash` or `Bash(*)`, is not enough, and neither is the yes of a hook.
 
-Commands of one workspace, including those of another Gambit process, share their placeholders. A
-short exclusive lock decides whether `.git` is a repository or a placeholder from an earlier command
-(a `.git` listed in the `.made` file is a placeholder, not a repository) and creates placeholders; a
-shared lock then keeps them until the last command ends. `finish` removes only the known placeholder
-paths of this workspace, deepest first, and only when nobody else holds the shared lock. The `.made`
-list, the locks, the seccomp filter and `resolv.conf` live in Gambit's data folder, which is mounted
-read-only, and they are never treated as placeholders to create.
+If the sandbox is on but cannot work on this computer, commands are refused in the same way. None ever runs unprotected without you knowing.
 
-### When the setting is on but there is no sandbox
+## What it is not
 
-A command is never silently run unconfined. It is refused, and the model is told why. If the model
-needs that one command without the sandbox, it calls `bash` again with `unsandboxed: true` and a
-reason, which asks you.
+- It does not hide files or keys: commands can read them.
+- It is not made for code you do not trust at all. Use a container or a separate account for that.
+- What Gambit leaves in the project can still run later, when you or your tools run it: a changed `package.json`, a test, a `Makefile`. Look at the changes before you do.
 
-## Gambit's own git calls
+## When it does not work
 
-Gambit reads git with hardened calls (`gambit.sandbox.run_git_in`), whether the sandbox is on or not.
-Nothing that the settings of a repository name is started:
+`/sandbox` names the reason. The usual ones on Linux:
+
+| Reason | What to do |
+|---|---|
+| `bwrap` is not installed | Install bubblewrap |
+| `bwrap` cannot start a command | The system may forbid user namespaces to normal users, which some distributions do. Allow them, or use a container |
+| The only `bwrap`, `bash` or `git` on `PATH` is in a folder that commands may write | A command could replace it. Install it for the whole system |
+| The disk finds `.git` also as `.GIT`, such as `/mnt/c` under WSL | Move the project to a disk of Linux |
+| Gambit runs as root, and the project belongs to somebody else | Run Gambit as that user |
+
+Two more things can go wrong with a single command:
+
+- `.git`, `.gambit` or one of the protected files in them is a symbolic link. Gambit then refuses the command and names the link.
+- The command is longer than 120,000 bytes. Put the long text into a file.
+
+In a worktree of an agent, `git status` and `git diff` work, but `git add` and `git commit` need the main repository in `writable`, because git keeps the data of a worktree there.
+
+If a command leaves files called `HEAD`, `objects` and `refs` in the project folder, the result warns you: together they look like a git repository, whose settings your own `git` would follow. Delete them unless you want them. Gambit does not notice this in subfolders.
+
+## In detail
+
+For those who want to know how it is built. The code is in `blood/sandbox/`.
+
+### Linux
+
+`bwrap` gets a read-only view of the whole disk, with the writable folders on top and the protected paths read-only on top of those.
+
+- Commands have user, process, IPC and host name spaces of their own, and without the network also one for that. They have no capabilities, also as root, and `/proc/sys` is read-only.
+- `/run` is empty, and `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMUX` are not set. A seccomp filter refuses new Unix and vsock sockets, `io_uring`, and system calls of other architectures. So systemd, D-Bus, tmux, the agents of ssh and gpg, Docker and Windows programs under WSL are out of reach, also with the network on.
+- Protected in `.git` are `hooks`, `config`, `commondir`, `config.worktree` and `info`. `.git` itself cannot be renamed. In a folder without a repository, `.git` as a whole is protected.
+- Where a protected path does not exist, Gambit puts an empty one there while the command runs and removes it afterwards. Several commands and several Gambits share these.
+- Gambit's data folder is read-only when it lies in a writable folder. Only the worktree of an agent in it can be written.
+
+### macOS
+
+`/usr/bin/sandbox-exec` gets a profile that forbids everything but reading, starting programs, and writing in the folders above. Protected paths, hard links to them and renaming the folders above them are refused, and so are the services of macOS, which `launchctl` and `osascript` need.
+
+- There is no seccomp filter and no hidden `/run`. Without the network, a command can make a Unix socket but not connect it. **With `"network": true`, expect that it also reaches services on your Mac that listen on such a socket, such as Docker or the ssh agent.**
+- Most Macs have disks that ignore capital letters. Whether another spelling of a protected path gets around the profile there has not been tried.
+
+### Programs that Gambit starts itself
+
+With the sandbox on, Gambit looks for `bwrap`, `bash` and `git` once, when it starts, and uses their full paths from then on. Those in a folder that commands may write do not count. A command could otherwise put its own `git` into a folder on `PATH`, such as `.venv/bin`, for Gambit to run outside. Language servers and filters of git are still found along `PATH`.
+
+### Gambit's own git calls
+
+Gambit runs `git` for `/review`, `/diff` and to tell the model what has changed. These calls start nothing that a repository names in its settings, with the sandbox and without it:
 
 | What | How |
 |---|---|
 | Monitor, hooks, pager | `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.pager=cat` |
-| Filters | `--attr-source` with Git's empty tree and `core.attributesFile=/dev/null` |
+| Filters | `--attr-source` with git's empty tree, and `core.attributesFile=/dev/null` |
 | External diff and textconv | `--no-ext-diff --no-textconv` on `diff` and `show` |
 | Programs that check signatures | `log.showSignature=false` |
-| Programs that connect to a remote | `GIT_ALLOW_PROTOCOL=none`: also an object that is missing is not fetched |
-| Settings of nested repositories | `--ignore-submodules=dirty` on `diff` and `status`: a new commit in a submodule is told, changed files in it are not |
+| Programs that connect to a remote | `GIT_ALLOW_PROTOCOL=none` |
+| Settings of nested repositories | `--ignore-submodules=dirty` on `diff` and `status`. A new commit in a submodule is told, changed files in it are not |
 | Files that look like a repository | `safe.bareRepository=explicit` (git 2.38) |
 
-Nothing Gambit does itself needs a remote. In a partial clone (`git clone --filter`), `/review` of
-older commits can therefore fail with `could not fetch ... from promisor remote`; look at them once
-with your own git, which fetches what is missing.
+- When git does not know `--attr-source`, the call is made again without it and with every filter turned off through `GIT_CONFIG_COUNT` (git 2.31).
+- In a partial clone (`git clone --filter`), `/review` of older commits can fail with `could not fetch ... from promisor remote`. Look at them once with your own git, which fetches what is missing.
+- Making the worktree of an agent is the exception: `git worktree add` and `git add` follow your filters, or files of Git LFS would arrive as pointers. Hooks and monitors stay off there, too.
 
-When git refuses `--attr-source` itself (older git says `unknown option`, and a SHA-256
-repository says `bad --attr-source`), the call is made once more without that option and with every
-configured filter driver stopped through `GIT_CONFIG_COUNT` (git 2.31 or newer), which keeps driver
-names with a `=` in them whole. Settings you pass that way yourself are kept.
-
-The worktree of an agent is the exception. `git worktree add` and `git add` for it follow attributes
-and filters as your own git does, or files of Git LFS would arrive as pointers and scripts with the
-wrong line ends. Neither a sandboxed command nor the file tools can change
-`.git/config`, so these filters are your own.
-Monitors and hooks stay off, also hooks that are named in the settings (git 2.54), and filters of
-repositories nested in the worktree do not run. A filter is still found along `PATH`: if a folder of
-the project is on it, give filters a full path.
-
-Your own git commands (in `bash`, `!` or hooks) are not changed and keep your hooks. The sandbox
-also makes `.git/info` read-only, so the model cannot write `.git/info/attributes`; an existing
-`.git/info/attributes` is treated as the user's local configuration.
-
-## Running one command outside the sandbox
-
-When a sandboxed command fails, its result tells the model that it ran in the sandbox and how to ask
-to run it outside. The model can call `bash` with `unsandboxed: true` and a `reason`.
-
-That always asks you, in every permission mode including **Auto**: the question shows the reason.
-It is allowed without asking only when a rule explicitly allows that command by naming it, such as
-`Bash(npm install:*)` or `Bash(npm test)`. A broad rule is not enough: `Bash`, `Bash(*)`,
-`Bash(*:*)`, `Bash(:*)` and `Bash(**)` all count as broad. A hook's allow is not enough either, and
-with no user to ask (`gambit -p`) it is refused.
-
-```text
-/permissions allow Bash(npm publish:*)    # lets that one command run without asking, sandbox too
-```
-
-## What this does not cover
-
-- **Per-site network rules or a proxy.** Network is only on or off. The place for a richer network
-  policy is where the sandbox arguments and profile are built: `gambit.sandbox.invocation`
-  (`blood/sandbox/lib.blood`).
-- **Credential masking.** A command can read files you can read, including your home folder and
-  `~/.gambit`. Reading is allowed everywhere by design; deny rules of `read` do not stop a program.
-- **Commands outside the model's `bash`.** `!` commands and hooks run with your account, outside
-  the sandbox.
-- **MCP servers and language servers.** They run with your account, outside the sandbox. While the
-  sandbox is on, the model can therefore only add an MCP server (`add-mcp-server`) after asking you,
-  in every mode. A language server can run code of the project, such as the build script of a Rust
-  crate with `rust-analyzer`; `"lsp": false` in `config.json` turns them off.
-- **macOS enforcement** has not been run on a Mac yet; only its generated profile and arguments are
-  tested on every system, and `/sandbox` says so.
-- **Code you run elsewhere.** Run untrusted code in a container or as a separate user.
+Your own git, in `!` commands, hooks and the commands of the model, is not changed.
