@@ -38,12 +38,14 @@ With `-p`, Gambit waits for background agents and lets the model act on their re
 
 1. **Plan.** The lead looks around, splits the work, and decides the interfaces between the parts before anyone builds.
 2. **Work.** It starts specialists, each with its own part, files and context. They share a list of tasks with what depends on what, and write to each other or to everyone.
-3. **Grow.** For work in many pieces it describes a kind of agent, and Gambit starts a fresh one for each task that is ready. Agents add the tasks they discover, so one that maps out a part of the system calls in others to go into depth, and findings bring in agents that try to refute them.
+3. **Grow.** For work in many pieces it describes a kind of agent, and Gambit starts one for each task that is ready. After five tasks a fresh one takes over. Agents add the tasks they discover, so one that maps out a part of the system calls in others to go into depth, and findings bring in agents that try to refute them.
 4. **Check.** The lead puts the parts together. Then agents that built none of it review them and run the tests. What they find is fixed and checked again.
 
 **There is no limit to the number of agents.** How many work at the same time depends on the computer: about 160 with 32 processor threads, and 70 with 16 or fewer. The others follow as places become free. Agents run as many commands at once as there are processor threads. With a simulated model, a swarm of 10,000 agents and 50,000 tasks took 350 MB of memory.
 
-**It costs as much as all its agents**, and a large one can run for hours or days. `--max-cost` or a [spending limit](configuration.md) ends it when enough is spent. When ten agents in a row fail, for example because the provider is down, no more start, and the lead tells you.
+**It costs as much as all its agents**, and a large one can run for hours or days. `--max-cost` or a [spending limit](configuration.md) ends it when enough is spent.
+
+**It waits when it has to.** When the provider is down or a usage limit is reached, the swarm rests, for a minute at first and up to half an hour later, tries with one agent, and goes on by itself. When ten agents in a row fail for a reason that does not pass, such as a wrong key or your spending limit, it stops and the lead tells you.
 
 **It can go on later.** Tasks and results are saved while it works. If Gambit was closed, open the conversation again and tell it to go on: what is done stays done.
 
