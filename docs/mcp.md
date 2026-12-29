@@ -99,27 +99,49 @@ authorization flow. A server that answers `401` is shown in `/mcp` as
 - `/mcp login <name>` starts a sign-in. It reads the server's protected resource
   metadata and the authorization server's metadata (OAuth 2.0 and OpenID
   discovery, with the issuer checked), registers a client, and opens the
-  authorization page only because you asked to sign in.
-- The redirect is a loopback address on `127.0.0.1` with a free port. The
-  address is also shown as text, for people over SSH: copy the address the
-  browser was sent to and run `/mcp login <name> <address>` to finish.
+  authorization page only because you asked to sign in. The browser is started
+  in the background without a shell (`rundll32 url.dll,FileProtocolHandler` on
+  Windows, `open` on macOS, `xdg-open` elsewhere), and a failure over SSH is
+  quiet.
+- The redirect is a loopback address on `127.0.0.1`. Gambit tries the port of
+  the saved registration first and registers a new client if the port is
+  taken. The address is also shown as text, for people over SSH: copy the
+  address the browser was sent to and run `/mcp login <name> <address>` to
+  finish. While it waits, idle browser connections and other requests such as
+  `/favicon.ico` are answered and ignored; only `/callback` with the right
+  `state` completes the sign-in, and the page says whether it worked. If an
+  older login already exists, starting again does not mistake it for success.
+- In the terminal UI the wait runs beside the conversation, so other work
+  continues. `/mcp logout <name>` stops the wait and a second `/mcp login`
+  replaces the first. In editors the address is written into the conversation
+  before waiting, and cancelling the prompt stops the wait.
 - `/mcp logout <name>` forgets the login and any sign-in that is underway.
 
 The sign-in uses authorization code with PKCE `S256`, a `state` value, the
 `iss` parameter when the authorization server sends it or requires it, and the
-`resource` parameter identifying the server. A client is chosen in this order:
-`auth.clientId` from the server's settings, a Client ID Metadata Document when
-the authorization server advertises one and `auth.clientMetadataUrl` is set,
-a registration saved earlier for the same issuer, then dynamic registration.
-The sign-in refuses an authorization server without PKCE `S256`, metadata for
-another resource, a metadata issuer that does not match, endpoints that are
-not HTTPS (except loopback), a wrong `state`, and a wrong or missing `iss`.
+`resource` parameter identifying the server: its canonical address, or a
+metadata resource of the same origin whose path is a prefix on a segment
+border, which is the value sent as `resource`. A client is chosen in this
+order: `auth.clientId` from the server's settings, a Client ID Metadata
+Document when the authorization server advertises one and
+`auth.clientMetadataUrl` is set, a registration saved earlier for the same
+issuer and redirect address, then dynamic registration. A sign-in is only
+offered for HTTPS server addresses (plain HTTP only on loopback), and loopback
+metadata, issuer and endpoints are only allowed when the MCP server itself is
+on loopback. The sign-in refuses an authorization server without PKCE `S256`,
+metadata for another resource, a metadata issuer that does not match,
+endpoints that are not HTTPS (loopback HTTP only for a loopback server), a
+wrong `state`, and a wrong or missing `iss`. Changing issuer starts with an
+empty token entry.
 
 Tokens and the client registration are kept in `~/.gambit/mcp-oauth.json`
 (owner-only, like provider logins in `config.json`), keyed by the server's
 canonical address. They are never written to `mcp-servers.json`, logs, errors,
-the transcript, or anything the model sees. An access token is only sent to
-the server address it was issued for, and redirects are not followed with it.
+the transcript, or anything the model sees. An access token is only asked for
+over HTTPS (or loopback HTTP), is only sent to the server address it was
+issued for over HTTPS (or loopback HTTP), and redirects are not followed with
+it. JSON-RPC error messages in 4xx answers are shown, except that 401 and 403
+mark the server as needing sign-in.
 
 The token is renewed before it runs out and once after a `401`. Renewals are
 coordinated with a lock file, so many calls at once, agents beside the
