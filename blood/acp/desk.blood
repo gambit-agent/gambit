@@ -35,6 +35,8 @@ struct Entry {
     busy: bool = false,
     /// The user wants it to stop.
     stopping: bool = false,
+    /// A question of this conversation waits on the editor: one at a time, whoever asks.
+    asking: bool = false,
     closed: bool = false,
 }
 
@@ -57,8 +59,6 @@ struct Desk {
     changed: view gambit.bell.Bell,
     /// Held while a message is written.
     out: view std.sync.Mutex<u64>,
-    /// Held while a question waits on the editor: one at a time, whoever asks.
-    asking: view std.sync.Semaphore,
 }
 
 fn place_of(state: DeskState, session: str) -> Option<u64> { state.entries.find_index { entry => entry.session == session && !entry.closed } }
@@ -100,8 +100,10 @@ fn Desk.say(desk: Desk, session: str, text: str) needs { std.sys.Stdio } {
 
 /// Asks the editor and waits. `.None` when it does not answer or the user stops the work.
 fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Option<str> needs { std.sys.Stdio } {
-    desk.asking.acquire(1)
-    defer desk.asking.release(1)
+    if !desk.take_turn(session) {
+        return .None
+    }
+    defer desk.end_turn(session)
     let id = desk.state.with { mut state =>
         let id = state.next
         state.next += 1
@@ -117,6 +119,36 @@ fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Op
         }
         desk.changed.wait(LOOK_AGAIN_NS)
     }
+}
+
+/// Waits until no other question of the conversation is open. False when the user stops the work.
+fn Desk.take_turn(desk: Desk, session: str) -> bool {
+    loop {
+        if desk.is_stopping(session) {
+            return false
+        }
+        let is_mine = desk.state.with { mut state =>
+            let at = place_of(state, session) ?? return false
+            let is_free = !state.entries[at].asking
+            state.entries[at].asking = true
+            is_free
+        }
+        if is_mine {
+            return true
+        }
+        desk.changed.wait(LOOK_AGAIN_NS)
+    }
+}
+
+fn Desk.end_turn(desk: Desk, session: str) {
+    desk.state.with { mut state =>
+        for i in 0..state.entries.len() {
+            if state.entries[i].session == session {
+                state.entries[i].asking = false
+            }
+        }
+    }
+    desk.changed.ring()
 }
 
 /// The answer to a request, once there is one or nobody waits for it any more.
