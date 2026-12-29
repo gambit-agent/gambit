@@ -45,7 +45,8 @@ Or set the folders and the network yourself:
   workspace itself) cannot be renamed away to make a new one. In a folder without a repository,
   `.git` itself stays read-only, so `git init` fails. The rest of an existing `.git` stays
   writable, so `git add` and `git commit` work in the workspace.
-- **Not create Unix domain sockets** (`socket(AF_UNIX)` gets `EPERM`; `socketpair` still works).
+- **Not create Unix domain sockets** (`socket(AF_UNIX)` gets `EPERM`; `socketpair` still works) and
+  **not use `io_uring`** (`io_uring_setup`, `io_uring_enter` and `io_uring_register` get `EPERM`).
   `/run` is hidden, and `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMUX`
   are dropped, so systemd, D-Bus, tmux, ssh and gpg agents, docker and Windows programs under WSL
   are out of reach.
@@ -55,6 +56,17 @@ Or set the folders and the network yourself:
   stopping end the whole tree.
 - **Use the network** only when `network` is true. It is off by default; when on, `/etc/resolv.conf`
   is bound back over the hidden `/run` so name resolution works.
+- **Gambit's data folder is read-only** inside the sandbox whenever it lies in a writable folder
+  (such as `/tmp`): settings, permissions, conversations and the sandbox's own bookkeeping stay
+  out of reach. The one exception is an agent's own worktree folder when it lies inside the data
+  folder, which stays writable with its own protected paths read-only on top.
+- **Symlinked protected paths refuse the sandbox.** If `.git`, `.git/hooks`, `.git/config`,
+  `.git/commondir`, `.git/config.worktree`, `.git/info` or `.gambit` is a symbol link, Gambit does
+  not start the command and says which path is a link. A `writable` folder that does not exist is
+  left out instead of making every command fail; the workspace itself is required.
+- **Long commands:** one argument of a sandboxed command may hold at most 120,000 bytes; a longer
+  one is refused with a clear message asking for the text to be put in a file, rather than hitting
+  the system's 128 KiB argument limit inside the wrapper.
 
 These rules cover everything the model starts with `bash`: foreground commands, `background: true`,
 commands of agents (including agents in worktrees), and commands a `runScript` or workflow runs.
@@ -87,6 +99,14 @@ points at the repository's own `.git` folder, so git inside the sandbox behaves 
 file stays read-only. With a `.git` file (a worktree), the file stays read-only and its real git
 folder is outside the writable roots.
 
+Commands of one workspace, including those of another Gambit process, share their placeholders. A
+short exclusive lock decides whether `.git` is a repository or a placeholder from an earlier command
+(a `.git` listed in the `.made` file is a placeholder, not a repository) and creates placeholders; a
+shared lock then keeps them until the last command ends. `finish` removes only the known placeholder
+paths of this workspace, deepest first, and only when nobody else holds the shared lock. The `.made`
+list, the locks, the seccomp filter and `resolv.conf` live in Gambit's data folder, which is mounted
+read-only, and they are never treated as placeholders to create.
+
 ### When the setting is on but there is no sandbox
 
 A command is never silently run unconfined. It is refused, and the model is told why. If the model
@@ -97,13 +117,20 @@ reason, which asks you.
 
 Gambit reads git with hardened calls (`gambit.sandbox.git_command`), whichever sandbox setting is
 on: `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`, `-c core.attributesFile=/dev/null`,
-attributes from Git's empty tree (`--attr-source=4b825dc...`), `-c core.pager=cat`, and
-`--no-ext-diff --no-textconv` on `diff` and `show`. A repository's configured monitor, hooks,
-`diff.external`, textconv and `filter.*` commands therefore do not run during Gambit's own git
-reads, and a new repository or `.git/commondir` cannot fool them. Your own git commands (in `bash`,
-`!` or hooks) are not changed and keep your hooks. The sandbox also makes `.git/info` read-only, so
-the model cannot write `.git/info/attributes`; an existing `.git/info/attributes` is treated as the
-user's local configuration.
+`-c core.pager=cat`, and `--no-ext-diff --no-textconv` on `diff` and `show` wherever their
+subcommand sits, including after `-c` settings. For commands that read worktree files or attributes
+(`status`, `diff`, `show`, `add`, `worktree` and the like), Gambit uses Git's empty tree as the
+attribute source (`--attr-source=4b825dc...`) when Git is 2.40 or newer and the repository is
+SHA-1. On older Git or in a SHA-256 repository the attribute source option is not used; instead
+Gambit stops every configured filter driver (`-c filter.<name>.clean=`, `.smudge=`, `.process=`,
+`.required=false`) for those commands. A repository's configured monitor, hooks, `diff.external`,
+textconv and `filter.*` commands therefore do not run during Gambit's own git reads, and a new
+repository or `.git/commondir` cannot fool them. What is left on older Git or SHA-256: attributes
+from `.gitattributes` still apply to Git's non-command features such as `eol`, `ident` and
+`working-tree-encoding`; they do not run programs. Your own git commands (in `bash`, `!` or hooks)
+are not changed and keep your hooks. The sandbox also makes `.git/info` read-only, so the model
+cannot write `.git/info/attributes`; an existing `.git/info/attributes` is treated as the user's
+local configuration.
 
 ## Running one command outside the sandbox
 
