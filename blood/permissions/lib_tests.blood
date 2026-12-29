@@ -61,7 +61,7 @@ test "paths match by name anywhere, or from the project" {
     ]
     provide { std.sys.MemFs } {
         for (pattern, target, expected) in cases {
-            let answer = matches_path(here(), pattern, target)
+            let answer = is_named(here(), pattern, names_of(here(), target), true)
             if answer != expected {
                 let _ = dbg("${pattern} on ${target}")
             }
@@ -75,7 +75,7 @@ test "a link to a forbidden file is that file" {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/.env", "x")?
         std.sys.Fs.symlink("/w/.env", "/w/innocent.txt")?
-        assert matches_path(here(), ".env", "innocent.txt")
+        assert is_named(here(), ".env", names_of(here(), "innocent.txt"), true)
     }
 }
 
@@ -260,6 +260,104 @@ test "a rule for one kind of agent is about every call that starts it" {
             let call = gambit.tools.call_facts(tool, arguments)
             assert evaluate(place, [Rule { action: .Deny, text: "Agent(worker)", source: .Here }], call).is_some() == any
             assert evaluate(place, [Rule { action: .Allow, text: "Agent(worker)", source: .Here }], call).is_some() == all
+        }
+    }
+}
+
+/// What the rules say about writing `target` for a call made in `folder`. Gambit was opened in `root`.
+priv fn on_write(root: str, folder: str, rule: str, target: str) -> Option<Action> needs { std.sys.Fs } {
+    let judge = Judge { store: RuleStore { data_dir: "/data", project: "/repo", trusted: true }, root: root.clone(), home: .None }
+    let at = rule.find(" ") ?? 0
+    let (action, text) = (rule[0..at].clone(), rule[at + 1..].clone())
+    let ruling = evaluate(place(judge.called_from(folder) ?? judge), [Rule { action: Action.parse(action) ?? .Deny, text, source: .Here }], on_file("write", target))
+    if ruling is .Some(said) { .Some(said.action) } else { .None }
+}
+
+test "what stops something holds in a worktree and in the project" {
+    provide { std.sys.MemFs } {
+        // Gambit was opened in a folder of the repository, and so the agent works in one as well.
+        let tree = "/data/worktrees/repo-abc"
+        std.sys.Fs.make_dir_all("${tree}/.git")?
+        std.sys.Fs.make_dir_all("${tree}/web")?
+        for folder in ["${tree}/web", "/repo/web"] {
+            for target in ["${tree}/web/lib/a.ts", "${tree}/lib/a.ts", "/repo/web/lib/a.ts", "/repo/lib/a.ts", "lib/a.ts", "../lib/a.ts"] {
+                // From the project alone, nobody knows of the worktree.
+                if folder == "/repo/web" && target.starts_with(tree) {
+                    continue
+                }
+                assert on_write("/repo/web", folder, "deny Edit(lib/**)", target) == .Some(Action.Deny)
+                assert on_write("/repo/web", folder, "ask Edit(lib/**)", target) == .Some(Action.Ask)
+            }
+            for name in ["hooks.json", "permissions.json", "plugins/x.lua"] {
+                assert on_write("/repo/web", folder, "allow Edit", "/repo/.gambit/${name}") == .Some(Action.Ask) && on_write("/repo/web", folder, "allow Edit", "../.gambit/${name}") == .Some(Action.Ask)
+            }
+        }
+        assert on_write("/repo/web", "${tree}/web", "allow Edit", "${tree}/.gambit/hooks.json") == .Some(Action.Ask) && on_write("/repo/web", "${tree}/web", "allow Edit", "${tree}/web/.gambit/hooks.json") == .Some(Action.Ask)
+    }
+}
+
+test "what is allowed does not grow with the folders that are looked at" {
+    provide { std.sys.MemFs } {
+        let tree = "/data/worktrees/repo-abc"
+        let rule = "allow Edit(src/**)"
+        assert on_write("/repo", "/repo", rule, "src/a.ts") == .Some(Action.Allow) && on_write("/repo", tree, rule, "src/a.ts") == .Some(Action.Allow)
+        assert on_write("/repo", tree, rule, "/repo/src/a.ts") == .Some(Action.Allow)
+        // Paths that the rule did not cover before there were worktrees to look at.
+        assert on_write("/repo", tree, rule, "${tree}/src/a.ts").is_none()
+        assert on_write("/repo/web", "/repo/web", rule, "/repo/src/a.ts").is_none() && on_write("/repo/web", "/repo/web", rule, "../src/a.ts").is_none()
+        // Read from the project it would be in `src`, but it is not where the agent works.
+        assert on_write("/repo/web", tree, rule, "../web/src/a.ts").is_none()
+    }
+}
+
+test "rules hold when the project is behind a link, for files that do not exist yet as well" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/disk/repo/src/secret")?
+        std.sys.Fs.make_dir_all("/disk/repo/.gambit")?
+        std.sys.write_text("/disk/repo/src/secret/old.ts", "x")?
+        std.sys.Fs.symlink("/disk/repo", "/repo")?
+        std.sys.Fs.symlink("/disk/repo/.gambit", "/disk/repo/notes")?
+        for name in ["old.ts", "new.ts"] {
+            for target in ["/disk/repo/src/secret/${name}", "/repo/src/secret/${name}", "src/secret/${name}"] {
+                for folder in ["/repo", "/data/worktrees/x"] {
+                    if folder == "/data/worktrees/x" && target.starts_with("src") {
+                        continue
+                    }
+                    assert on_write("/repo", folder, "deny Edit(src/secret/**)", target) == .Some(Action.Deny)
+                }
+            }
+        }
+        for target in ["/disk/repo/.gambit/hooks.json", "/repo/notes/hooks.json", "notes/plugins/x.lua"] {
+            assert on_write("/repo", "/repo", "allow Edit", target) == .Some(Action.Ask)
+        }
+        let judge = Judge { store: RuleStore { data_dir: "/data", project: "/repo", trusted: true }, root: "/repo", home: .None }
+        let guard = ReadGuard.new(place(judge.called_from("/data/worktrees/x") ?? judge), [Rule { action: .Deny, text: "Read(src/secret/**)", source: .Here }])
+        assert !guard.allows("src/secret/a.ts", "/data/worktrees/x/src/secret/a.ts") && !guard.allows("link/a.ts", "/disk/repo/src/secret/a.ts") && guard.allows("src/a.ts", "/data/worktrees/x/src/a.ts")
+    }
+}
+
+@target(os: "windows")
+test "on Windows neither case nor slashes hide a file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("GambitRules")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let repo = gambit.paths.join(root, "Repo")
+        let tree = gambit.paths.join(root, "Tree")
+        std.sys.Fs.make_dir_all(gambit.paths.join(repo, ".gambit"))?
+        std.sys.Fs.make_dir_all(gambit.paths.join(tree, "src"))?
+        let judge = Judge { store: RuleStore { data_dir: root.clone(), project: repo.clone(), trusted: true }, root: repo.clone(), home: .None }
+        let rules: Vec<Rule> = [Rule { action: .Deny, text: "Edit(src/Secret/**)", source: .Here }, Rule { action: .Allow, text: "Edit", source: .Here }]
+        for (target, expected) in [
+            ("${std.text.upper(repo)}\\SRC\\secret\\a.ts", Action.Deny),
+            ("${gambit.paths.to_slash(std.text.lower(tree))}/src/SECRET/a.ts", Action.Deny),
+            ("SRC\\secret/a.ts", Action.Deny),
+            ("${std.text.lower(repo)}/.GAMBIT\\Hooks.json", Action.Ask),
+            ("${std.text.upper(tree)}\\.gambit\\HOOKS.JSON", Action.Ask),
+            ("${tree}\\src\\a.ts", Action.Allow),
+        ] {
+            let ruling = evaluate(place(judge.called_from(std.text.lower(tree)) ?? judge), rules, gambit.tools.CallFacts { tool: "write", paths: [target.clone()] })
+            assert ruling is .Some(said) && said.action == expected
         }
     }
 }
