@@ -67,3 +67,28 @@ test "clearing a conversation removes its title" {
         assert !records.any({ one => one.content.starts_with("Conversation title:") })
     }
 }
+
+test "titles from a message, from disk and from a fork have no controls or bidi marks" {
+    provide { Machine } {
+        let dirty = "hi \u{1b}]0;evil\u{7} \u{85}ok\u{202e}end\u{2067}\u{200f}\u{061c}"
+        assert clean_title(dirty) == "hi ]0;evil okend"
+        assert clean_title("a\u{202a}b\u{202b}c\u{202c}d\u{202d}e\u{202e}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j\u{200e}k\u{200f}l\u{061c}m") == "abcdefghijklm"
+        assert clean_title("\u{200e}\u{202e}") == ""
+        // Old conversations on disk may hold controls in their title records.
+        let records: Vec<Record> = [
+            Record { hidden: .Some(true), role: "system", content: "Conversation title:\nOld\u{1b}Title\u{202e}" },
+            Record { role: "user", content: "question" },
+        ]
+        assert title_in(records) == .Some("Old Title") && title_of(records) == "Old Title"
+        let .Some(summary) = summarize("id", records) else { assert false; return }
+        assert summary.title == "Old Title"
+        let session = start("/data", "/repo")?
+        session.add_user(dirty)?
+        assert title_of(session.records()?) == "hi ]0;evil okend"
+        // A shortened fork title keeps " (fork)" and cuts between characters.
+        let long = forked_title("a".repeat(80))
+        assert long.len() <= MAX_TITLE && long.ends_with(" (fork)")
+        let wide = forked_title("é".repeat(40))
+        assert wide.len() <= MAX_TITLE && wide.ends_with(" (fork)") && wide.starts_with("é")
+    }
+}
