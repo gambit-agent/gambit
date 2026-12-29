@@ -64,19 +64,19 @@ priv fn existing_rules(place: str, root: str, data_dir: str) -> Result<Vec<(str,
                     if place == "everywhere" {
                         match field(file, "everywhere") {
                             .None => .Ok(out),
-                            .Some(given) => if given.is_object() { .Ok(rule_entries(given)) } else { .Err("\"everywhere\" is not an object".clone()) },
+                            .Some(given) => if given.is_object() { .Ok(rule_entries(given)) } else { .Err("\"everywhere\" is not an object") },
                         }
                     } else {
                         let .Some(projects) = field(file, "projects") else { return .Ok(out) }
                         if !projects.is_object() {
-                            return .Err("\"projects\" is not an object".clone())
+                            return .Err("\"projects\" is not an object")
                         }
                         for (folder, lists) in object_entries(projects) {
                             if gambit.paths.same(folder, root) {
                                 if lists.is_object() {
                                     out.append_move(rule_entries(lists))
                                 } else {
-                                    return .Err("the rules of this project are not an object".clone())
+                                    return .Err("the rules of this project are not an object")
                                 }
                             }
                         }
@@ -133,7 +133,7 @@ priv fn collect_candidates(
     mut candidates: Vec<Candidate>,
 ) {
     for action in ["deny", "ask", "allow"] {
-        let .Some(given) = field(lists.clone(), action) else { continue }
+        let .Some(given) = field(lists, action) else { continue }
         if !given.is_array() {
             entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "is not a list" })
             continue
@@ -172,7 +172,7 @@ priv fn collect_candidates(
                                 if !candidates[j].also.contains(old) {
                                     candidates[j].also.push(old)
                                 }
-                            } else if action != old && !candidates[j].also.contains(action.clone()) {
+                            } else if action != old && !candidates[j].also.any({ known => known == action }) {
                                 candidates[j].also.push(action.clone())
                             }
                         }
@@ -207,58 +207,43 @@ priv fn inspect_all_rules(
     let candidates: Vec<Candidate> = []
     collect_candidates(lists, place, user_settings, can_take, mut entries, mut candidates)
     let target = place_file(place, root, data_dir)
-    let existing = existing_rules(place, root, data_dir)
-    let existing_problem = match existing.clone() {
+    let existing_result = existing_rules(place, root, data_dir)
+    let existing_problem = match existing_result {
         .Ok(_) => "",
         .Err(why) => why.clone(),
     }
-    for action in ["deny", "ask", "allow"] {
-        for candidate in candidates.clone() {
-            if candidate.action != action {
-                continue
-            }
-            let heading = "${candidate.action} ${candidate.converted}"
-            if !existing_problem.is_empty() {
-                entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .NotSupported, detail: "the existing rules in ${target} cannot be read: ${existing_problem}" })
-                continue
-            }
-            let from = if candidate.converted == candidate.original {
-                ""
-            } else {
-                " (from ${candidate.original})"
-            }
-            if !candidate.also.is_empty() {
-                let also = std.text.join(candidate.also, ", ")
-                from = "${from} (also listed as ${also}; ${candidate.action} comes first)".clone()
-            }
-            let existing_action: Option<str> = match existing.clone() {
-                .Ok(found) => strongest_in_rules(found, candidate.converted.clone()),
-                .Err(_) => .None,
-            }
-            match existing_action {
-                .Some(has) => {
-                    if action_rank(has) >= action_rank(candidate.action) {
-                        let detail = if has == candidate.action {
-                            "${target}${from}".clone()
-                        } else {
-                            "conflict: ${target} already has it as ${has}, which comes first; it stays${from}".clone()
-                        }
-                        entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .AlreadyThere, detail })
+    let existing: Vec<(str, str)> = match existing_result {
+        .Ok(found) => found,
+        .Err(_) => [],
+    }
+    candidates.sort_by { a, b => action_rank(b.action).cmp(action_rank(a.action)) }
+    for candidate in candidates {
+        let heading = "${candidate.action} ${candidate.converted}"
+        if !existing_problem.is_empty() {
+            entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .NotSupported, detail: "the existing rules in ${target} cannot be read: ${existing_problem}" })
+            continue
+        }
+        let from = if candidate.converted == candidate.original {
+            ""
+        } else {
+            " (from ${candidate.original})"
+        }
+        if !candidate.also.is_empty() {
+            let also = std.text.join(candidate.also, ", ")
+            from = "${from} (also listed as ${also}; ${candidate.action} comes first)".clone()
+        }
+        let existing_action = strongest_in_rules(existing, candidate.converted)
+        match existing_action {
+            .Some(has) => {
+                if action_rank(has) >= action_rank(candidate.action) {
+                    let detail = if has == candidate.action {
+                        "${target}${from}".clone()
                     } else {
-                        entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .Taken, detail: "${place_label(place)}${from}; conflict: it replaces the existing ${has} rule → ${target}" })
-                        rules.push(RuleAdd {
-                            label: "rule ${candidate.action} ${candidate.converted}",
-                            action: candidate.action.clone(),
-                            rule: candidate.converted.clone(),
-                            place: place.clone(),
-                            project: root.clone(),
-                            data_dir: data_dir.clone(),
-                        })
+                        "conflict: ${target} already has it as ${has}, which comes first; it stays${from}".clone()
                     }
-                }
-                .None => {
-                    let status: Status = if candidate.action == "allow" { .NeedsYes } else { .Taken }
-                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status, detail: "${place_label(place)}${from} → ${target}" })
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .AlreadyThere, detail })
+                } else {
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .Taken, detail: "${place_label(place)}${from}; conflict: it replaces the existing ${has} rule → ${target}" })
                     rules.push(RuleAdd {
                         label: "rule ${candidate.action} ${candidate.converted}",
                         action: candidate.action.clone(),
@@ -268,6 +253,18 @@ priv fn inspect_all_rules(
                         data_dir: data_dir.clone(),
                     })
                 }
+            }
+            .None => {
+                let status: Status = if candidate.action == "allow" { .NeedsYes } else { .Taken }
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status, detail: "${place_label(place)}${from} → ${target}" })
+                rules.push(RuleAdd {
+                    label: "rule ${candidate.action} ${candidate.converted}",
+                    action: candidate.action.clone(),
+                    rule: candidate.converted.clone(),
+                    place: place.clone(),
+                    project: root.clone(),
+                    data_dir: data_dir.clone(),
+                })
             }
         }
     }
@@ -287,9 +284,9 @@ priv fn inspect_permissions(
         entries.push(Entry { part: .Setup, kind: "Settings", name: "permissions", status: .NotSupported, detail: "\"permissions\" is not an object" })
         return
     }
-    let has_lists = field(perms.clone(), "deny").is_some() || field(perms.clone(), "ask").is_some() || field(perms.clone(), "allow").is_some()
+    let has_lists = field(perms, "deny").is_some() || field(perms, "ask").is_some() || field(perms, "allow").is_some()
     if has_lists {
-        inspect_all_rules(perms.clone(), place, user_settings, root, data_dir, can_take, mut entries, mut rules)
+        inspect_all_rules(perms, place, user_settings, root, data_dir, can_take, mut entries, mut rules)
     }
     for (key, value) in object_entries(perms) {
         let name = key.clone()

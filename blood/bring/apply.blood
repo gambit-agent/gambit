@@ -39,7 +39,7 @@ priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Appli
         }
         .Ok(_) => (),
     }
-    let lock = match try std.sys.Fs.lock_path(target.clone()) {
+    let lock = match try std.sys.Fs.lock_path(target) {
         .Ok(found) => found,
         .Err(error) => {
             fail_all(labels_of_servers(servers), "${target}: could not lock it: ${std.text.show(error.kind)}", mut applied)
@@ -58,7 +58,7 @@ priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Appli
             .Ok(.None) => (Option<str>.None, empty_object()),
             .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
         }
-        let current = field(base.clone(), "servers") ?? empty_object()
+        let current = field(base, "servers") ?? empty_object()
         if !current.is_object() {
             problem = "${target}: \"servers\" is not an object".clone()
             outcome = 3
@@ -68,7 +68,7 @@ priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Appli
         let taken_here: Vec<str> = []
         let already_here: Vec<str> = []
         for add in servers {
-            if field(updated.clone(), add.name).is_some() {
+            if field(updated, add.name).is_some() {
                 already_here.push(add.label.clone())
             } else {
                 updated = with_entries(updated, [(add.name.clone(), .Some(add.value.clone()))])
@@ -216,7 +216,7 @@ priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Appl
         }
         .Ok(_) => (),
     }
-    let lock = match try std.sys.Fs.lock_path(file.clone()) {
+    let lock = match try std.sys.Fs.lock_path(file) {
         .Ok(found) => found,
         .Err(error) => {
             applied.failed.push("${add.label}: ${file}: could not lock it: ${std.text.show(error.kind)}")
@@ -235,18 +235,18 @@ priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Appl
             .Ok(.None) => (Option<str>.None, empty_object()),
             .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
         }
-        let current = field(base.clone(), "hooks") ?? empty_object()
+        let current = field(base, "hooks") ?? empty_object()
         if !current.is_object() {
             problem = "${file}: \"hooks\" is not an object".clone()
             outcome = 3
             break
         }
-        if field(current.clone(), add.event.clone()) is .Some(groups_value) && !groups_value.is_array() {
+        if field(current, add.event) is .Some(groups_value) && !groups_value.is_array() {
             problem = "${file}: \"${add.event}\" is not a list".clone()
             outcome = 3
             break
         }
-        let groups = if field(current.clone(), add.event.clone()) is .Some(groups_value) {
+        let groups = if field(current, add.event) is .Some(groups_value) {
             list_items(groups_value)
         } else {
             []
@@ -278,7 +278,7 @@ priv fn apply_hook_add(file: str, base_dir: str, add: HookAdd, mut applied: Appl
         match found {
             .Some(at) => {
                 let group = groups[at].clone()
-                let handlers_value = field(group.clone(), "hooks") ?? value_list([])
+                let handlers_value = field(group, "hooks") ?? value_list([])
                 if !handlers_value.is_array() {
                     problem = "${file}: an entry of \"${add.event}\" has no list of hooks".clone()
                     outcome = 3
@@ -342,14 +342,14 @@ priv fn apply_hooks(root: str, data_dir: str, hooks: Vec<HookAdd>, mut applied: 
     for add in hooks {
         let file = hooks_file_of(add.to_project, root, data_dir)
         let base_dir = if add.to_project { root } else { data_dir }
-        apply_hook_add(file, base_dir, add.clone(), mut applied)
+        apply_hook_add(file, base_dir, add, mut applied)
     }
 }
 
 priv fn strongest_in_lists(lists: std.json.Value, rule: str) -> Option<str> {
     let best: Option<str> = .None
     for action in ["deny", "ask", "allow"] {
-        if field(lists.clone(), action) is .Some(value) && texts_of_list(value).contains(rule) {
+        if field(lists, action) is .Some(value) && texts_of_list(value).contains(rule) {
             match best {
                 .None => best = .Some(action.clone()),
                 .Some(found) => if action_rank(action) > action_rank(found) { best = .Some(action.clone()) },
@@ -376,64 +376,65 @@ priv fn without_rule(value: std.json.Value, rule: str) -> std.json.Value {
 priv fn set_rule_action(lists: std.json.Value, action: str, rule: str) -> std.json.Value {
     let out = lists.clone()
     for each in ["deny", "ask", "allow"] {
-        if field(out.clone(), each) is .Some(value) && value.is_array() {
+        if field(out, each) is .Some(value) && value.is_array() {
             out = with_entries(out, [(each.clone(), .Some(without_rule(value, rule)))])
         }
     }
-    let current = field(out.clone(), action) ?? value_list([])
+    let current = field(out, action) ?? value_list([])
     let items = list_items(current)
     items.push(text_value(rule))
     with_entries(out, [(action.clone(), .Some(value_list(items)))])
 }
 
-/// The rules object as it would be after taking one rule, or why the file is not what it should
-/// be. The action is empty when a rule already exists with the same or a stricter action.
-priv fn rule_updated(
-    base: std.json.Value,
+struct RuleTarget {
     place: str,
     project: str,
     action: str,
     rule: str,
-) -> Result<(str, std.json.Value), str> {
-    if place == "project" {
-        let existing = strongest_in_lists(base.clone(), rule) ?? ""
-        if !existing.is_empty() && action_rank(existing) >= action_rank(action) {
+}
+
+/// The rules object as it would be after taking one rule, or why the file is not what it should
+/// be. The action is empty when a rule already exists with the same or a stricter action.
+priv fn rule_updated(base: std.json.Value, target: RuleTarget) -> Result<(str, std.json.Value), str> {
+    if target.place == "project" {
+        let existing = strongest_in_lists(base, target.rule) ?? ""
+        if !existing.is_empty() && action_rank(existing) >= action_rank(target.action) {
             return .Ok((existing, base.clone()))
         }
-        return .Ok(("", set_rule_action(base, action, rule)))
+        return .Ok(("", set_rule_action(base, target.action, target.rule)))
     }
-    if place == "everywhere" {
-        let lists = field(base.clone(), "everywhere") ?? empty_object()
+    if target.place == "everywhere" {
+        let lists = field(base, "everywhere") ?? empty_object()
         if !lists.is_object() {
             return .Err("\"everywhere\" is not an object")
         }
-        let existing = strongest_in_lists(lists.clone(), rule) ?? ""
-        if !existing.is_empty() && action_rank(existing) >= action_rank(action) {
+        let existing = strongest_in_lists(lists, target.rule) ?? ""
+        if !existing.is_empty() && action_rank(existing) >= action_rank(target.action) {
             return .Ok((existing, base.clone()))
         }
-        let doc = with_entries(base, [("everywhere", .Some(set_rule_action(lists, action, rule)))])
+        let doc = with_entries(base, [("everywhere", .Some(set_rule_action(lists, target.action, target.rule)))])
         return .Ok(("", doc))
     }
     // Here: the project's own lists of the user.
-    let projects = field(base.clone(), "projects") ?? empty_object()
+    let projects = field(base, "projects") ?? empty_object()
     if !projects.is_object() {
         return .Err("\"projects\" is not an object")
     }
-    let key = project.clone()
-    for (folder, _) in object_entries(projects.clone()) {
-        if gambit.paths.same(folder, project) {
+    let key = target.project.clone()
+    for (folder, _) in object_entries(projects) {
+        if gambit.paths.same(folder, target.project) {
             key = folder.clone()
         }
     }
-    let lists = field(projects.clone(), key) ?? empty_object()
+    let lists = field(projects, key) ?? empty_object()
     if !lists.is_object() {
         return .Err("the rules of this project are not an object")
     }
-    let existing = strongest_in_lists(lists.clone(), rule) ?? ""
-    if !existing.is_empty() && action_rank(existing) >= action_rank(action) {
+    let existing = strongest_in_lists(lists, target.rule) ?? ""
+    if !existing.is_empty() && action_rank(existing) >= action_rank(target.action) {
         return .Ok((existing, base.clone()))
     }
-    let new_lists = set_rule_action(lists, action, rule)
+    let new_lists = set_rule_action(lists, target.action, target.rule)
     let new_projects = with_entries(projects, [(key.clone(), .Some(new_lists))])
     let doc = with_entries(base, [("projects", .Some(new_projects))])
     .Ok(("", doc))
@@ -457,7 +458,7 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
         }
         .Ok(_) => (),
     }
-    let lock = match try std.sys.Fs.lock_path(path.clone()) {
+    let lock = match try std.sys.Fs.lock_path(path) {
         .Ok(found) => found,
         .Err(error) => {
             applied.failed.push("${add.label}: ${path}: could not lock it: ${std.text.show(error.kind)}")
@@ -476,7 +477,8 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
             .Ok(.None) => (Option<str>.None, empty_object()),
             .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
         }
-        match rule_updated(base, add.place, add.project, add.action, add.rule) {
+        let target = RuleTarget { place: add.place.clone(), project: add.project.clone(), action: add.action.clone(), rule: add.rule.clone() }
+        match rule_updated(base, target) {
             .Err(why) => {
                 problem = "${path}: ${why}".clone()
                 outcome = 3
@@ -504,7 +506,7 @@ priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } 
     }
     std.sys.Fs.Lock.release(move lock)
     if outcome == 0 {
-        problem = "the rules file kept changing while it was updated".clone()
+        problem = "the rules file kept changing while it was updated"
         outcome = 3
     }
     if outcome == 1 {
@@ -613,7 +615,7 @@ priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: 
         let problem = ""
         match write_new_bytes(gambit.paths.join(staging, "transcript.jsonl"), std.bytes.of_str(body)) {
             .Ok(true) => (),
-            .Ok(false) => problem = "the staging transcript appeared meanwhile".clone(),
+            .Ok(false) => problem = "the staging transcript appeared meanwhile",
             .Err(why) => problem = why.clone(),
         }
         if problem.is_empty() {
