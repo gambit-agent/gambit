@@ -60,6 +60,7 @@ network.
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
+| `gambit.guardian` | Auto-review: a model that judges a call before the user is asked | |
 | `gambit.compaction` | Summarizing older messages | |
 | `gambit.roles` | Kinds of agents, custom agent files, git worktrees for agents | |
 | `gambit.hooks` | Commands from `hooks.json` and plugins that hear of certain events, and what their answers mean | `regex` |

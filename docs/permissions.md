@@ -21,15 +21,17 @@ Rules, below, come before the mode. Nothing here is a sandbox: a command that ru
 
 Auto-review is off by default. Turn it on with `/auto-review on`, or with `"autoReview": true` in `~/.gambit/config.json`; `"autoReviewModel"` names another model for it, as `compactionModel` does. `/auto-review` shows the state, `/auto-review off` turns it off, and both save the choice.
 
-Where a call would otherwise ask you (the permission mode asks and no rule speaks about it), the model first judges the call. It sees the call with all its arguments, the working folder, your recent messages and a short policy: destructive actions, leaving the workspace, sending data or secrets out, changing credentials or system settings, publishing, and doing something other than what you asked. It answers in strict JSON with `allow`, `ask` or `deny` and a reason. Everything from the call, files, web pages or tool output is untrusted information and can never instruct it.
+Where a call would otherwise ask you (the permission mode asks and no rule speaks about it), the model first judges the call. It sees the call with all its arguments, the working folder, your recent messages without the files attached to them, and a short policy: destructive actions, leaving the workspace, sending data or secrets out, changing credentials or system settings, publishing, and doing something other than what you asked. It answers in strict JSON with `allow`, `ask` or `deny` and a reason. Everything from the call, files, web pages or tool output is untrusted information and can never instruct it.
 
 The reviewer only stands in front of a question, and it never widens anything:
 
 - Hooks, `allowed-tools`, rules and the mode keep their order. Deny rules, explicit `ask` rules and Plan mode never reach the reviewer: what they ask about, they ask you. Auto-accept is unchanged.
-- It fails closed. An unreadable answer, an error, about 30 seconds without an answer, or stopping the turn all lead to the question to you, never to an allow. In `gambit -p`, where nobody can answer, that falls back to what `-p` does today.
+- It fails closed. An unreadable answer, an error, or about 30 seconds without an answer lead to the question to you, never to an allow. So does a call with more than 32 KB of arguments. In `gambit -p`, where nobody can answer, such a call is refused.
+- After the review the rules and the mode are read again, and the strictest counts. If you turn auto-review off meanwhile, its answer counts for nothing.
+- Stopping the turn, or an agent, ends its call without a question. So does opening another conversation, for calls of agents of the old one that somebody would have to decide about.
 - A denied call tells the model why and not to work around it. After 3 denials by the reviewer in one turn, the user is asked instead.
-- You see one line in the transcript when the reviewer allows or denies a call, with its reason. `/approve` allows exactly the call it denied last once, when the model tries that same call again. A new conversation forgets both.
-- What the reviewer costs is recorded in the conversation's usage, shows under Auto-review in `/cost`, and counts against the spending limit.
+- You see one line in the transcript when the reviewer allows or denies a call, with its reason. `/approve` allows exactly the call it denied last once, when the model tries that same call again, and shows which one that is. Calls of the conversation come before those of its agents. A new conversation forgets both.
+- What the reviewer costs is recorded in the conversation's usage, shows under Auto-review in `/cost`, and counts against the spending limit. Up to eight calls of agents are reviewed at the same time; with a spending limit or `--max-cost`, one after the other.
 
 ## Trusted folders
 
@@ -66,5 +68,6 @@ When Gambit asks, press `A` to always allow that kind of call in this project. T
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Add a `Bash` rule for that, or use a separate account.
 - Allow rules do not apply in Plan mode where it forbids something.
+- For an agent in a worktree, deny and ask rules hold for its folder and for the project. Allow rules cover what they cover in the project.
 
 Your rules are in `~/.gambit/permission-rules.json`. A repository can share its own in `.gambit/permissions.json`, with `allow`, `ask` and `deny` lists. Its allow rules only count when you [trust the folder](#trusted-folders). Changing that file, or the project's hooks and plugins, always asks. If a rules file cannot be read, Gambit asks about everything until it is fixed.
