@@ -1,0 +1,27 @@
+namespace gambit.guardian
+
+test "recent messages are read from the end of a large transcript" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-guardian-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let path = gambit.paths.join(root, "conversations/s/transcript.jsonl")
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? "")?
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let line = "{\"role\":\"user\",\"content\":\"hello there this is a message of the user and more words here to make the line long enough for a transcript of thirty three megabytes\"}\n"
+        let block = line.repeat(64)
+        let bytes = std.bytes.of_str(block)
+        for _ in 0..((33_000_000 / bytes.len()) + 1) {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        let ctx = Context { root: root.clone(), data_dir: root.clone(), session: "s", model: "m", model_host: .None, limit_ns: LIMIT_NS }
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{}" } }
+        let before = std.perf.heap_bytes()
+        let prompt = user_prompt(ctx, call)
+        let after = std.perf.heap_bytes()
+        assert prompt.contains("hello there") && prompt.contains("Recent messages the user wrote")
+        // Reading the whole 33 MB transcript took about 480 MB. Only its end is read now.
+        assert after - before < 4_000_000
+    }
+}

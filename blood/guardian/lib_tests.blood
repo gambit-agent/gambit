@@ -341,18 +341,44 @@ test "an error falls back to the question, and records nothing" {
     }
 }
 
-test "the time limit falls back to the question, even when an answer arrives late" {
+layer Late: Reviewer needs { std.sys.Clock } {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        deadline_ns: u64,
+        stopped: || -> bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        gambit.providers.Turn {
+            message: gambit.providers.assistant_message(.Some(ALLOW.clone()), []),
+            usage: gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cost: 0.25 },
+            finish_reason: .Some("stop"),
+            model: .None,
+            reasoning: "",
+        }
+    }
+}
+
+test "the time limit starts before the context and falls back to the question, even when an answer arrives late" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let seen = empty_seen()
         let slot = std.sync.Mutex.new(State.new(true, .None))
         let watch = Watch { state: slot }
+        // The time is used up while the context is read: the reviewer is never asked.
         provide { Fake(ALLOW.clone(), seen) } {
             let run = bash("npm test")
             let judged = decide(run, facts_of(run), context(1), watch, { => false }, { => live_for(.Normal, .None) })
-            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty()
-            assert judged.usage is .Some(spent) && spent.cost == 0.25
+            assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty() && judged.usage.is_none() && count(seen) == 0
         }
         let _ = std.sync.Mutex.into_inner(move seen)
+        // An answer that arrives after the limit does not allow the call.
+        provide { std.sys.Clock.Live } {
+            provide { Late } {
+                let run = bash("npm test")
+                let judged = decide(run, facts_of(run), context(5_000_000), watch, { => false }, { => live_for(.Normal, .None) })
+                assert judged.outcome is .Ask { because: .None, .. } && judged.note.is_empty()
+                assert judged.usage is .Some(spent) && spent.cost == 0.25
+            }
+        }
         let _ = std.sync.Mutex.into_inner(move slot)
     }
 }
