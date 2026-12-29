@@ -18,6 +18,8 @@ pub struct Ready {
     pub lsp: bool = false,
     /// How the last turn left the repository, with the conversation it was in.
     pub left: Option<(str, gambit.review.Standing)> = .None,
+    /// What this machine can enforce for the command sandbox, found when Gambit started.
+    pub sandbox_availability: Option<gambit.sandbox.Availability> = .None,
 }
 
 /// Why Gambit cannot start; `message` tells the user what to do.
@@ -27,10 +29,10 @@ pub struct LaunchError {
 }
 
 /// Reads the configuration and finds the workspace, its rules and the shell.
-pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } { prepare_in("", model, show_reasoning)? }
+pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { LaunchError } { prepare_in("", model, show_reasoning)? }
 
 /// The same for a workspace somebody names, such as an editor.
-pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env } fails { LaunchError } {
+pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { LaunchError } {
     let settings = gambit.config.load_config(if folder.is_empty() { gambit.paths.working_dir() } else { folder.clone() }, model, show_reasoning) catch {
         error => fail LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
     }
@@ -46,6 +48,16 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         }
     }
     let documents = gambit.prompt.DocLimits { max_bytes: settings.doc_bytes ?? 64_000, other_names: settings.doc_names.clone() }
+    let availability = gambit.sandbox.detect()
+    let sandbox: Option<gambit.sandbox.Gate> = if settings.sandbox.enabled {
+        .Some(gambit.sandbox.Gate {
+            settings: gambit.sandbox.Settings { network: settings.sandbox.network, extra_writable: settings.sandbox.writable.clone() },
+            availability: availability.clone(),
+            temp_dirs: gambit.sandbox.temp_dirs(),
+        })
+    } else {
+        .None
+    }
     let workspace = gambit.tools.Workspace {
         root: root.clone(),
         bash: gambit.paths.bash_program(),
@@ -53,6 +65,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         memory: .Some(memory.clone()),
         shelves,
         commands: gambit.commands.shelves(root, settings.gambit_dir),
+        sandbox,
     }
     let judge = gambit.permissions.Judge.new(settings.gambit_dir, root)
     let hooks = gambit.hooks.load(settings.gambit_dir, root, workspace.bash, judge.store.trusted)
@@ -80,7 +93,21 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         theme: settings.theme.clone(),
         sidebar: settings.sidebar,
         lsp: settings.lsp,
+        sandbox_availability: .Some(availability),
     }
+}
+
+/// Answers `/sandbox`: the state, the folders it allows, the network, and why it is not available.
+pub fn describe_sandbox(ready: Ready) -> str {
+    let availability = match ready.agent.workspace.sandbox {
+        .Some(gate) => gate.availability.clone(),
+        .None => ready.sandbox_availability ?? gambit.sandbox.Availability { backend: .None, reason: "it was not checked when Gambit started" },
+    }
+    let temps = match ready.agent.workspace.sandbox {
+        .Some(gate) => gate.temp_dirs.clone(),
+        .None => [],
+    }
+    gambit.sandbox.describe(ready.agent.workspace.sandbox, availability, ready.agent.workspace.root, temps)
 }
 
 /// Why no model can be asked yet, or `.None`.
