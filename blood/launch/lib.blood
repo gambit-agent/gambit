@@ -20,6 +20,8 @@ pub struct Ready {
     pub left: Option<(str, gambit.review.Standing)> = .None,
     /// What this machine can enforce for the command sandbox, found when Gambit started.
     pub sandbox_availability: Option<gambit.sandbox.Availability> = .None,
+    /// The `PATH` searched for sandbox programs, kept for `/sandbox` when the sandbox is off.
+    pub sandbox_path: str = "",
 }
 
 /// Why Gambit cannot start; `message` tells the user what to do.
@@ -48,7 +50,11 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         }
     }
     let documents = gambit.prompt.DocLimits { max_bytes: settings.doc_bytes ?? 64_000, other_names: settings.doc_names.clone() }
-    let availability = gambit.sandbox.detect()
+    let availability = if settings.sandbox.enabled {
+        gambit.sandbox.detect(settings.gambit_dir)
+    } else {
+        gambit.sandbox.Availability { backend: .None, reason: "the sandbox is off" }
+    }
     let seccomp_file = ""
     if settings.sandbox.enabled && availability.backend is .Some(.Bwrap) {
         match gambit.sandbox.write_seccomp(settings.gambit_dir) {
@@ -75,6 +81,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
             seccomp_file,
             resolv_file,
             resolv_target,
+            data_dir: settings.gambit_dir.clone(),
         })
     } else {
         .None
@@ -114,15 +121,16 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         theme: settings.theme.clone(),
         sidebar: settings.sidebar,
         lsp: settings.lsp,
-        sandbox_availability: .Some(availability),
+        sandbox_availability: if settings.sandbox.enabled { .Some(availability) } else { .None },
+        sandbox_path: std.sys.Env.var("PATH") ?? "",
     }
 }
 
 /// Answers `/sandbox`: the state, the folders it allows, the network, and why it is not available.
-pub fn describe_sandbox(ready: Ready) -> str {
+pub fn describe_sandbox(ready: Ready) -> str needs { std.sys.Fs, std.sys.Process } {
     let availability = match ready.agent.workspace.sandbox {
         .Some(gate) => gate.availability.clone(),
-        .None => ready.sandbox_availability ?? gambit.sandbox.Availability { backend: .None, reason: "it was not checked when Gambit started" },
+        .None => gambit.sandbox.detect_at(ready.data_dir, ready.sandbox_path),
     }
     let temps = match ready.agent.workspace.sandbox {
         .Some(gate) => gate.temp_dirs.clone(),
