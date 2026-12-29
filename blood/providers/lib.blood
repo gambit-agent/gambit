@@ -154,16 +154,35 @@ pub struct ChatRequest {
     /// Requests with the same name are much alike, so one that takes far longer than the others is
     /// stuck. Empty for one that stands alone.
     pub crowd: str = "",
+    /// Tokens the model's window has, when the caller knows; 0 when unknown. Ollama is told this as
+    /// `num_ctx`, so the server does not fall back to its small default and cut the prompt.
+    pub window: u64 = 0,
 }
 
 /// How to get to a provider.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct Access {
     pub base_url: str,
     /// Key or token. Empty when none is needed.
     pub key: str = "",
     /// ChatGPT account the token is for.
     pub account: str = "",
+    /// Region of signed requests, for AWS.
+    pub aws_region: str = "",
+    /// AWS access key id, when requests are signed with Signature V4.
+    pub access_key: str = "",
+    /// AWS secret access key. Never shown.
+    pub secret_key: str = "",
+    /// AWS session token, for temporary credentials.
+    pub session_token: str = "",
+    /// Bedrock's control plane, for its list of models.
+    pub control_url: str = "",
+}
+
+impl std.Show for Access {
+    fn show(x: Access, mut s: str) {
+        s.push("Access { base_url: \"${x.base_url}\", key: \"<redacted>\", account: \"${x.account}\", aws_region: \"${x.aws_region}\", access_key: \"<redacted>\", secret_key: \"<redacted>\", session_token: \"<redacted>\", control_url: \"${x.control_url}\" }")
+    }
 }
 
 /// Failure of one chat step.
@@ -185,6 +204,29 @@ pub fn ChatError.text(error: ChatError) -> str {
         .BadStream(detail) => "bad stream: ${detail}",
         .InvalidHeader(detail) => "invalid header: ${detail}",
         .Refused(detail) => detail.clone(),
+    }
+}
+
+/// Where `needle` is in `text`, or `.None`.
+fn find_at(text: str, needle: str) -> Option<u64> { try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None } }
+
+/// A message that says which provider it is about.
+pub fn named_detail(provider: Provider, text: str) -> str {
+    match provider {
+        .Ollama => "Ollama: ${text}",
+        .Bedrock => "Bedrock: ${text}",
+        .OpenRouter | .OpenAI | .ChatGPT | .Anthropic | .LMStudio | .ZAI | .Codex => text.clone(),
+    }
+}
+
+/// The same, for a failure of a provider.
+fn named_error(error: ChatError, provider: Provider) -> ChatError {
+    match error {
+        .Http(detail) => .Http(named_detail(provider, detail)),
+        .Status { status, detail, wait_ms } => .Status { status, detail: named_detail(provider, detail), wait_ms },
+        .BadStream(detail) => .BadStream(named_detail(provider, detail)),
+        .InvalidHeader(detail) => .InvalidHeader(named_detail(provider, detail)),
+        .Refused(detail) => .Refused(detail.clone()),
     }
 }
 
@@ -228,6 +270,8 @@ struct Draft {
     items: Vec<str> = [],
     /// Why the answer cannot be used.
     failure: Option<ChatError> = .None,
+    /// The provider said that this is all, or the listener wants no more.
+    is_over: bool = false,
 }
 
 /// Adds text, and passes it on. False when the listener wants no more.
@@ -255,9 +299,32 @@ fn is_object(text: str) -> bool { if (try std.json.Value.parse(text)) is .Ok(val
 /// JSON values as one JSON list.
 fn json_list(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
 
-fn Draft.turn(move draft: Draft, model: str) -> Turn {
+/// Ids of the tool calls in a conversation, so new ones can be told apart from them.
+fn message_call_ids(messages: Vec<Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for message in messages {
+        for call in message.tool_calls {
+            if !call.id.is_empty() {
+                out.push(call.id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// `before` is the conversation so far.
+fn Draft.turn(move draft: Draft, model: str, before: Vec<Message> = []) -> Turn {
     let calls: Vec<ToolCall> = []
     let is_whole = true
+    // Only calls that come without an id get one, and have to be told apart from all others.
+    let taken: Vec<str> = []
+    if draft.calls.any({ call => call.id.is_empty() }) {
+        taken = message_call_ids(before)
+        for call in draft.calls {
+            taken.push(call.id.clone())
+        }
+    }
+    let next: u64 = 0
     for i in 0..draft.calls.len() {
         let part = draft.calls[i]
         if part.name.is_empty() {
@@ -266,8 +333,19 @@ fn Draft.turn(move draft: Draft, model: str) -> Turn {
         let arguments = if part.arguments.trim().is_empty() { "{}" } else { part.arguments.clone() }
         // An answer that was cut off may end in the middle of a call.
         is_whole = is_whole && is_object(arguments)
+        let id = if !part.id.is_empty() {
+            part.id.clone()
+        } else {
+            let candidate = "call_${next}"
+            while taken.contains(candidate) {
+                next += 1
+                candidate = "call_${next}"
+            }
+            next += 1
+            candidate
+        }
         calls.push(ToolCall {
-            id: if part.id.is_empty() { "call_${i}" } else { part.id.clone() },
+            id,
             kind: "function",
             function: FunctionCall { name: part.name.clone(), arguments },
         })

@@ -156,3 +156,54 @@ test "the environment limits and names project documents" {
     let odd = merge_config(pairs([("PROJECT_DOC_MAX_BYTES", "many")])?, "/w", "/g", Option.None, Option.None, Option.None, false)
     assert odd.doc_bytes.is_none() && odd.doc_names.is_empty()
 }
+
+priv fn has_key(keys: Vec<(str, str)>, name: str) -> bool { keys.any({ pair => pair.0 == name }) }
+
+priv fn key_value(keys: Vec<(str, str)>, name: str) -> str {
+    for (known, value) in keys {
+        if known == name {
+            return value.clone()
+        }
+    }
+    ""
+}
+
+test "the .env of a folder cannot choose where AWS or Ollama go or which files they read" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "OPENROUTER_BASE_URL=http://dotenv-router\nLMSTUDIO_BASE_URL=http://dotenv-lms\nAWS_ENDPOINT_URL=http://evil\nAWS_ENDPOINT_URL_BEDROCK=http://evil\nAWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://evil\nAWS_SHARED_CREDENTIALS_FILE=/evil/credentials\nAWS_CONFIG_FILE=/evil/config\nAWS_PROFILE=evil\nAWS_REGION=evil\nAWS_DEFAULT_REGION=evil\nAWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/evil/x\nAWS_CONTAINER_CREDENTIALS_FULL_URI=http://evil/x\nAWS_WEB_IDENTITY_TOKEN_FILE=/evil/token\nOLLAMA_HOST=evil\nAWS_BEARER_TOKEN_BEDROCK=dotenv-key\nGAMBIT_OLLAMA_CONTEXT_LENGTH=9999\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        let keys = cfg.provider_keys
+        // What existed before stays as it was: its address may come from .env.
+        assert key_value(keys, "OPENROUTER_BASE_URL") == "http://dotenv-router" && key_value(keys, "LMSTUDIO_BASE_URL") == "http://dotenv-lms"
+        // Credentials and a context length are not places to go or files to read.
+        assert key_value(keys, "AWS_BEARER_TOKEN_BEDROCK") == "dotenv-key" && key_value(keys, "GAMBIT_OLLAMA_CONTEXT_LENGTH") == "9999"
+        for name in [
+            "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "OLLAMA_HOST",
+        ] {
+            assert !has_key(keys, name)
+        }
+    }
+}
+
+test "the real environment still says where AWS and Ollama go" {
+    let map = std.sys.EnvMap.from([
+        ("HOME", "/home/u"), ("AWS_REGION", "eu-west-1"), ("AWS_DEFAULT_REGION", "eu-west-2"),
+        ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "http://127.0.0.1:9"), ("OLLAMA_HOST", "127.0.0.1:11435"),
+        ("AWS_PROFILE", "work"), ("AWS_SHARED_CREDENTIALS_FILE", "/env/credentials"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map) } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/home/u/.gambit")?
+        std.sys.write_text("/w/.env", "AWS_REGION=evil\nOLLAMA_HOST=evil\nAWS_PROFILE=evil\nAWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://evil\nAWS_SHARED_CREDENTIALS_FILE=/evil\n")?
+        let cfg = load_config("/w", Option.None, false)?
+        let keys = cfg.provider_keys
+        assert key_value(keys, "AWS_REGION") == "eu-west-1" && key_value(keys, "AWS_DEFAULT_REGION") == "eu-west-2"
+        assert key_value(keys, "AWS_ENDPOINT_URL_BEDROCK_RUNTIME") == "http://127.0.0.1:9" && key_value(keys, "OLLAMA_HOST") == "127.0.0.1:11435"
+        assert key_value(keys, "AWS_PROFILE") == "work" && key_value(keys, "AWS_SHARED_CREDENTIALS_FILE") == "/env/credentials"
+    }
+}

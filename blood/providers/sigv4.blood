@@ -1,0 +1,223 @@
+/// AWS Signature Version 4, built on `std.crypto` HMAC and SHA-256.
+///
+/// The functions here are pure: callers give the date, so the published test vectors can be checked
+/// without a clock or a network.
+namespace gambit.providers
+
+fn unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+fn push_percent(mut out: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    out.push("%")
+    out.push(std.text.from_scalar(digits.byte((b >> 4).to_u64()).to_u32()))
+    out.push(std.text.from_scalar(digits.byte((b & 15).to_u64()).to_u32()))
+}
+
+/// Percent-encodes every byte except `A-Z a-z 0-9 - . _ ~`. A path keeps `/`.
+priv fn encode_aws(text: str, keep_slash: bool) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if unreserved(b) || (keep_slash && b == '/') {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            push_percent(mut out, b)
+        }
+    }
+    out
+}
+
+/// A path as SigV4 counts it: dot segments resolved, repeated slashes gone, then encoded. What is
+/// encoded in the URL already is encoded again, as every service but S3 wants it.
+fn canonical_path(raw: str) -> str {
+    let trimmed = if raw.is_empty() { "/" } else { raw }
+    let trailing = trimmed.ends_with("/")
+    let parts: Vec<str> = []
+    for part in trimmed.split("/") {
+        match part {
+            "" | "." => (),
+            ".." => if !parts.is_empty() {
+                parts.pop() ?? ""
+            },
+            _ => parts.push(part.clone()),
+        }
+    }
+    if parts.is_empty() {
+        return "/"
+    }
+    let normalized = "/${std.text.join(parts, "/")}${if trailing { "/" } else { "" }}"
+    encode_aws(normalized, true)
+}
+
+fn percent_decode(text: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            let high = hex_digit(text.byte(i + 1))
+            let low = hex_digit(text.byte(i + 2))
+            if high is .Some(h) && low is .Some(l) {
+                bytes.push((h << 4) | l)
+                i += 3
+                continue
+            }
+        }
+        bytes.push(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Query parameters decoded, encoded again, and sorted by encoded name, then value.
+fn canonical_query(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let pairs: Vec<(str, str)> = []
+    for part in raw.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let eq = find_at(part, "=") ?? part.len()
+        let key = part[0..eq].clone()
+        let value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
+        pairs.push((encode_aws(percent_decode(key), false), encode_aws(percent_decode(value), false)))
+    }
+    pairs.sort_by { a, b => match std.text.cmp(a.0, b.0) { .Equal => std.text.cmp(a.1, b.1), other => other } }
+    std.text.join(pairs.map { pair => "${pair.0}=${pair.1}" }, "&")
+}
+
+/// Header values with runs of spaces, tabs and line breaks made one space, and ends trimmed.
+fn clean_header_value(value: str) -> str { std.text.join(std.text.split_whitespace(value), " ") }
+
+/// The canonical header block and the names in it, sorted and lowercased.
+fn canonical_headers(headers: Vec<(str, str)>) -> (str, str) {
+    let names: Vec<str> = []
+    let groups: Vec<Vec<str>> = []
+    for (name, value) in headers {
+        let lower = name.lower()
+        let cleaned = clean_header_value(value)
+        let at: Option<u64> = .None
+        for i in 0..names.len() {
+            if names[i] == lower {
+                at = .Some(i)
+            }
+        }
+        if at is .Some(found) {
+            groups[found].push(cleaned)
+        } else {
+            names.push(lower.clone())
+            groups.push([cleaned])
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..names.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => std.text.cmp(names[a], names[b]) }
+    let block = ""
+    let signed: Vec<str> = []
+    for i in order {
+        let values = groups[i]
+        block.push("${names[i]}:${std.text.join(values, ",")}\n")
+        signed.push(names[i].clone())
+    }
+    (block, std.text.join(signed, ";"))
+}
+
+fn sha256_hex(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// The canonical request SigV4 hashes.
+fn canonical_request(method: str, raw_path: str, raw_query: str, headers: Vec<(str, str)>, payload: str) -> (str, str) {
+    let (block, signed) = canonical_headers(headers)
+    ("${method}\n${canonical_path(raw_path)}\n${canonical_query(raw_query)}\n${block}\n${signed}\n${sha256_hex(payload)}", signed)
+}
+
+fn hmac_hex(key: [u8], data: str) -> str {
+    let tag = std.crypto.hmac_sha256(key, std.bytes.of_str(data))
+    std.enc.hex_str(tag)
+}
+
+/// Who signs and where, for one request.
+@derive(std.Eq, std.Show)
+struct AwsSigning {
+    access_key: str = "",
+    secret_key: str = "",
+    region_name: str = "",
+    service: str = "",
+}
+
+/// The `Authorization` header SigV4 gives a request.
+priv fn sign_v4(
+    method: str,
+    raw_path: str,
+    raw_query: str,
+    headers: Vec<(str, str)>,
+    payload: str,
+    signing: AwsSigning,
+    amz_date: str,
+) -> str {
+    let (canonical, signed) = canonical_request(method, raw_path, raw_query, headers, payload)
+    let date = if amz_date.len() >= 8 { amz_date[0..8].clone() } else { amz_date.clone() }
+    let scope = "${date}/${signing.region_name}/${signing.service}/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${sha256_hex(canonical)}"
+    let k_date = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${signing.secret_key}"), std.bytes.of_str(date))
+    let k_region = std.crypto.hmac_sha256(k_date, std.bytes.of_str(signing.region_name))
+    let k_service = std.crypto.hmac_sha256(k_region, std.bytes.of_str(signing.service))
+    let k_signing = std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
+    let signature = hmac_hex(k_signing, to_sign)
+    "AWS4-HMAC-SHA256 Credential=${signing.access_key}/${scope}, SignedHeaders=${signed}, Signature=${signature}"
+}
+
+/// The date as SigV4 writes it, such as `20150830T123600Z`.
+fn amz_date(now: std.time.Timestamp) -> str { std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ") }
+
+/// Host, path and query of a URL. The host is what goes into the signed `host` header.
+fn split_url(url: str) -> (str, str, str) {
+    let after = if find_at(url, "://") is .Some(at) { url[at + 3..].clone() } else { url.clone() }
+    let slash = find_at(after, "/") ?? after.len()
+    let host = after[0..slash].clone()
+    let rest = if slash < after.len() { after[slash..].clone() } else { "/" }
+    let mark = find_at(rest, "?") ?? rest.len()
+    let path = if mark == 0 { "/" } else { rest[0..mark].clone() }
+    let query = if mark < rest.len() { rest[mark + 1..].clone() } else { "" }
+    (host, path, query)
+}
+
+/// Headers that let a request into AWS: `X-Amz-Date`, the session token when there is one, and
+/// `Authorization`.
+fn sigv4_headers(method: str, url: str, payload: str, access: Access, service: str, date: str) -> Vec<(str, str)> {
+    let (host, path, query) = split_url(url)
+    let headers: Vec<(str, str)> = [("host", host), ("x-amz-date", date.clone())]
+    if !access.session_token.is_empty() {
+        headers.push(("x-amz-security-token", access.session_token.clone()))
+    }
+    let signing = AwsSigning {
+        access_key: access.access_key.clone(),
+        secret_key: access.secret_key.clone(),
+        region_name: access.aws_region.clone(),
+        service: service.clone(),
+    }
+    let auth = sign_v4(method, path, query, headers, payload, signing, date)
+    let out: Vec<(str, str)> = [("X-Amz-Date", date.clone())]
+    if !access.session_token.is_empty() {
+        out.push(("X-Amz-Security-Token", access.session_token.clone()))
+    }
+    out.push(("Authorization", auth))
+    out
+}

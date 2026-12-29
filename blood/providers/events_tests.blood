@@ -1,0 +1,100 @@
+namespace gambit.providers
+
+const REFERENCE_FRAME: str = "0000008700000052e38183330b3a6576656e742d7479706507000c6d65737361676553746172740d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b226d6573736167655374617274223a7b22726f6c65223a22617373697374616e74227d7d627f852d"
+
+test "CRC32 is the one AWS event streams use" {
+    assert std.hash.crc32(std.bytes.of_str("123456789")) == 3_421_780_262
+}
+
+test "an event frame matches a frame built independently, and is read a byte at a time" {
+    let headers: Vec<(str, str)> = [
+        (":event-type", "messageStart"),
+        (":content-type", "application/json"),
+        (":message-type", "event"),
+    ]
+    assert event_frame(headers, std.bytes.of_str("{\"messageStart\":{\"role\":\"assistant\"}}")) == std.enc.hex_decode_vec(REFERENCE_FRAME)?
+    let bytes = std.enc.hex_decode_vec(REFERENCE_FRAME)?
+    let stream = EventStream.new()
+    let got: Option<EventFrame> = .None
+    for i in 0..bytes.len() {
+        stream.push_bytes(bytes.slice(i, i + 1))
+        let frame = stream.next()?
+        if i + 1 < bytes.len() {
+            assert frame.is_none()
+        } else {
+            got = frame
+        }
+    }
+    let .Some(frame) = got else { assert false; return }
+    assert EventFrame.header(frame, ":event-type") == .Some("messageStart")
+    assert EventFrame.header(frame, ":message-type") == .Some("event")
+    assert std.text.from_utf8_lossy(frame.payload) == "{\"messageStart\":{\"role\":\"assistant\"}}"
+    assert stream.is_empty()
+}
+
+test "two frames in one read are separated, and a cut frame waits for the rest" {
+    let first = event_frame([(":event-type", "messageStart")], std.bytes.of_str("{\"messageStart\":{\"role\":\"assistant\"}}"))
+    let second = event_frame([(":event-type", "contentBlockDelta")], std.bytes.of_str("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Hi\"}}}"))
+    let both: Vec<u8> = []
+    for b in first {
+        both.push(b)
+    }
+    for b in second {
+        both.push(b)
+    }
+    let stream = EventStream.new()
+    let cut = both.len() - 3
+    stream.push_bytes(both.slice(0, cut))
+    let one = stream.next()? ?? return
+    assert EventFrame.header(one, ":event-type") == .Some("messageStart") && stream.next()?.is_none()
+    stream.push_bytes(both.slice(cut, both.len()))
+    let two = stream.next()? ?? return
+    assert EventFrame.header(two, ":event-type") == .Some("contentBlockDelta") && stream.is_empty() && stream.next()?.is_none()
+}
+
+test "both checksums are checked, and a bad frame says which" {
+    let good = event_frame([(":message-type", "exception"), (":exception-type", "throttlingException")], std.bytes.of_str("{\"message\":\"Too many requests\"}"))
+    // A wrong prelude checksum is caught before the frame is complete.
+    let flip: u8 = 1
+    let bad_prelude = good.clone()
+    bad_prelude[8] = bad_prelude[8] ^ flip
+    let stream = EventStream.new()
+    stream.push_bytes(bad_prelude)
+    let failed = try stream.next()
+    assert failed.is_err() && (try stream.next()).is_err()
+    // A changed payload fails the message checksum.
+    let bad_message = good.clone()
+    bad_message[good.len() - 6] = bad_message[good.len() - 6] ^ flip
+    let other = EventStream.new()
+    other.push_bytes(bad_message)
+    let message_failure = try other.next()
+    assert message_failure.is_err()
+    let okay = EventStream.new()
+    okay.push_bytes(good)
+    let frame = okay.next()? ?? return
+    assert EventFrame.header(frame, ":message-type") == .Some("exception") && EventFrame.header(frame, ":exception-type") == .Some("throttlingException")
+}
+
+test "many frames in one read are not copied again for each of them" {
+    let one = event_frame([(":event-type", "contentBlockDelta")], std.bytes.of_str("{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Hi\"}}"))
+    let all: Vec<u8> = []
+    for _ in 0..1_000u64 {
+        all.append_copy(one)
+    }
+    let stream = EventStream.new()
+    stream.push_bytes(all)
+    let count: u64 = 0
+    let before = std.perf.heap_bytes()
+    while stream.next()? is .Some(frame) {
+        count += if frame.header(":event-type") == .Some("contentBlockDelta") { 1 } else { 0 }
+    }
+    let used = std.perf.heap_bytes() - before
+    assert count == 1_000 && stream.is_empty() && used < 10 * all.len()
+}
+
+test "an event without a payload is one without fields" {
+    assert event_json("contentBlockStop", "") == "{\"contentBlockStop\":{}}" && event_json("messageStop", "{\"stopReason\":\"end_turn\"}") == "{\"messageStop\":{\"stopReason\":\"end_turn\"}}"
+    let reader = Reader { form: .Bedrock }
+    let draft = Draft {}
+    assert reader.take(mut draft, event_json("metadata", ""), { _ => true })?
+}

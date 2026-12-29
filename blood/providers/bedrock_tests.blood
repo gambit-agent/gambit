@@ -1,0 +1,497 @@
+namespace gambit.providers
+
+priv fn bedrock_field(text: str, path: str) -> str {
+    let here = std.json.Value.parse(text) ?? return ""
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        if index is .Some(at) {
+            if here.at_view(at) is .Some(found) {
+                here = found.to_owned()
+            } else {
+                return ""
+            }
+        } else if here.get_view(step) is .Some(found) {
+            here = found.to_owned()
+        } else {
+            return ""
+        }
+    }
+    here.encode()
+}
+
+priv fn bedrock_ask(model: str) -> ChatRequest {
+    ChatRequest {
+        model: model.clone(),
+        system: "sys",
+        messages: [
+            user_message("hi"),
+            assistant_message(.None, [ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a\"}" } }]),
+            tool_message("call_1", "contents"),
+        ],
+        tools: [tool_def("read", "Read a file", "{\"type\":\"object\"}")],
+        effort: .Some("high"),
+        max_tokens: .Some(16_000),
+    }
+}
+
+test "Bedrock sends ConverseStream requests with tools, tool results, images, cache points and effort" {
+    let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    let request = bedrock_ask(model.name)
+    request.messages[0] = Message { pictures: [Picture { name: "a.jpg", mime: "image/jpeg", data: "BASE64" }], ..user_message("what is this") }
+    let body = bedrock_body(request, model)
+    assert bedrock_field(body, "system.0.text") == "\"sys\"" && bedrock_field(body, "system.1.cachePoint.type") == "\"default\""
+    assert bedrock_field(body, "messages.0.content.0.image.format") == "\"jpeg\"" && bedrock_field(body, "messages.0.content.0.image.source.bytes") == "\"BASE64\""
+    assert bedrock_field(body, "messages.0.content.1.text") == "\"what is this\"" && bedrock_field(body, "messages.0.content.2.cachePoint.type") == "\"default\""
+    assert bedrock_field(body, "messages.1.content.0.toolUse.toolUseId") == "\"call_1\"" && bedrock_field(body, "messages.1.content.0.toolUse.name") == "\"read\"" && bedrock_field(body, "messages.1.content.0.toolUse.input.path") == "\"a\""
+    assert bedrock_field(body, "messages.2.content.0.toolResult.toolUseId") == "\"call_1\"" && bedrock_field(body, "messages.2.content.0.toolResult.content.0.text") == "\"contents\"" && bedrock_field(body, "messages.2.content.1.cachePoint.type") == "\"default\""
+    assert bedrock_field(body, "toolConfig.tools.0.toolSpec.name") == "\"read\"" && bedrock_field(body, "toolConfig.tools.0.toolSpec.inputSchema.json.type") == "\"object\"" && bedrock_field(body, "toolConfig.tools.1.cachePoint.type") == "\"default\""
+    assert bedrock_field(body, "inferenceConfig.maxTokens") == "16000"
+    // An answer with a tool call but no thinking does not get an enabled thinking budget.
+    assert bedrock_field(body, "additionalModelRequestFields") == ""
+    // A fresh question gets extended thinking, with its budget.
+    let fresh = ChatRequest { messages: [user_message("think")], ..bedrock_ask("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0") }
+    let with_thinking = bedrock_body(fresh, model)
+    assert bedrock_field(with_thinking, "additionalModelRequestFields.thinking.type") == "\"enabled\"" && bedrock_field(with_thinking, "additionalModelRequestFields.thinking.budget_tokens") == "9600"
+    // A wish above what the model knows is brought down to its nearest, not used as itself.
+    for wish in ["xhigh", "max"] {
+        let asked = ChatRequest { effort: .Some(wish.clone()), messages: [user_message("think")], ..bedrock_ask("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0") }
+        let body = bedrock_body(asked, model)
+        assert bedrock_field(body, "additionalModelRequestFields.thinking.type") == "\"enabled\"" && bedrock_field(body, "additionalModelRequestFields.thinking.budget_tokens") == "9600"
+    }
+    // Adaptive thinking and effort go inside additionalModelRequestFields.
+    let adaptive = ChatRequest { effort: .Some("xhigh"), messages: [user_message("think")], ..bedrock_ask("bedrock:global.anthropic.claude-opus-5-6") }
+    let adaptive_body = bedrock_body(adaptive, model_name("bedrock:global.anthropic.claude-opus-5-6"))
+    assert bedrock_field(adaptive_body, "additionalModelRequestFields.thinking.type") == "\"adaptive\"" && bedrock_field(adaptive_body, "additionalModelRequestFields.output_config.effort") == "\"xhigh\""
+    // Another family takes effort in outputConfig, and takes no cache points on tools.
+    let openai = ChatRequest { effort: .Some("high"), ..bedrock_ask("bedrock:openai.gpt-5.6-sol") }
+    let openai_body = bedrock_body(openai, model_name("bedrock:openai.gpt-5.6-sol"))
+    assert bedrock_field(openai_body, "outputConfig.effort") == "\"high\"" && bedrock_field(openai_body, "additionalModelRequestFields") == "" && bedrock_field(openai_body, "toolConfig.tools.1") == ""
+    let nova = bedrock_body(bedrock_ask("bedrock:amazon.nova-pro-v1:0"), model_name("bedrock:amazon.nova-pro-v1:0"))
+    assert bedrock_field(nova, "system.1.cachePoint.type") == "\"default\"" && bedrock_field(nova, "toolConfig.tools.1") == ""
+}
+
+priv fn bedrock_hear(model: str, events: Vec<str>) -> (Turn, str) fails { std.json.Bad } {
+    let name = model_name(model)
+    let reader = Reader { form: .Bedrock }
+    let draft = Draft {}
+    let shown = ""
+    for event in events {
+        let going = reader.take(mut draft, event, { event =>
+            match event {
+                .Text(text) => shown.push("<${text}>"),
+                .Reasoning(text) => shown.push("(${text})"),
+                .Again => (),
+            }
+            true
+        })?
+        if !going {
+            break
+        }
+    }
+    reader.finish(mut draft, name)
+    (draft.turn(model), shown)
+}
+
+test "Bedrock reasoning, text and tool calls in pieces are put together and kept for the next step" {
+    let (turn, shown) = bedrock_hear("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", [
+        "{\"messageStart\":{\"role\":\"assistant\"}}",
+        "{\"contentBlockStart\":{\"contentBlockIndex\":0,\"start\":{}}}",
+        "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"Hm\"}}}}",
+        "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG\"}}}}",
+        "{\"contentBlockStop\":{\"contentBlockIndex\":0}}",
+        "{\"contentBlockStart\":{\"contentBlockIndex\":1,\"start\":{}}}",
+        "{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"text\":\"Hel\"}}}",
+        "{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"text\":\"lo\"}}}",
+        "{\"contentBlockStop\":{\"contentBlockIndex\":1}}",
+        "{\"contentBlockStart\":{\"contentBlockIndex\":2,\"start\":{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"bash\"}}}}",
+        "{\"contentBlockDelta\":{\"contentBlockIndex\":2,\"delta\":{\"toolUse\":{\"input\":\"{\\\"command\\\":\"}}}}",
+        "{\"contentBlockDelta\":{\"contentBlockIndex\":2,\"delta\":{\"toolUse\":{\"input\":\"\\\"ls\\\"}\"}}}}",
+        "{\"contentBlockStop\":{\"contentBlockIndex\":2}}",
+        "{\"messageStop\":{\"stopReason\":\"tool_use\"}}",
+        "{\"metadata\":{\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15,\"cacheReadInputTokens\":4,\"cacheWriteInputTokens\":2}}}",
+    ])?
+    assert shown == "(Hm)<Hel><lo>" && turn.reasoning == "Hm" && turn.message.content == .Some("Hello") && turn.finish_reason == .Some("tool_use")
+    assert turn.message.tool_calls.len() == 1 && turn.message.tool_calls[0].id == "t1" && turn.message.tool_calls[0].function.arguments == "{\"command\":\"ls\"}"
+    // Bedrock's inputTokens leaves out cached input; the prompt count is all of it.
+    assert turn.usage == Usage { prompt_tokens: 16, completion_tokens: 5, total_tokens: 21, cache_read: 4, cache_write: 2 }
+    let next = ChatRequest { model: "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", messages: [user_message("x"), turn.message.clone(), tool_message("t1", "a.txt")] }
+    let body = bedrock_body(next, model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0"))
+    assert bedrock_field(body, "messages.1.content.0.reasoningContent.reasoningText.text") == "\"Hm\""
+    assert bedrock_field(body, "messages.1.content.0.reasoningContent.reasoningText.signature") == "\"SIG\""
+    assert bedrock_field(body, "messages.1.content.1.text") == "\"Hello\"" && bedrock_field(body, "messages.1.content.2.toolUse.input.command") == "\"ls\""
+    assert bedrock_field(body, "messages.2.content.0.toolResult.toolUseId") == "\"t1\""
+}
+
+test "Bedrock exceptions map to retries that schedule knows, and names it carries" {
+    assert bedrock_exception("throttlingException", "slow down") == ChatError.Status { status: 429, detail: "slow down", wait_ms: .None }
+    assert bedrock_exception("serviceUnavailableException", "later") == ChatError.Status { status: 503, detail: "later", wait_ms: .None }
+    assert bedrock_exception("internalServerException", "oops") == ChatError.Status { status: 500, detail: "oops", wait_ms: .None }
+    assert bedrock_exception("modelStreamErrorException", "cut") == ChatError.Status { status: 424, detail: "cut", wait_ms: .None }
+    assert bedrock_exception("validationException", "bad") == ChatError.Status { status: 400, detail: "bad", wait_ms: .None }
+    assert bedrock_exception("oddException", "") == ChatError.BadStream("the provider reported an error")
+    let frame = EventFrame {
+        headers: [(":message-type", "exception"), (":exception-type", "throttlingException")],
+        payload: std.bytes.of_str("{\"message\":\"Too many requests\"}"),
+    }
+    assert exception_frame(frame) == ChatError.Status { status: 429, detail: "Too many requests", wait_ms: .None }
+    assert named_error(ChatError.Status { status: 429, detail: "busy", wait_ms: .None }, .Bedrock) == ChatError.Status { status: 429, detail: "Bedrock: busy", wait_ms: .None }
+}
+
+test "Bedrock requests are signed with SigV4 or a bearer key, and model ids are one path segment" {
+    provide { std.sys.Clock.Fixed } {
+        let access = Access {
+            base_url: "http://127.0.0.1:9",
+            access_key: "AKIDBEDROCKEXAMPLE",
+            secret_key: "bedrockSecretEXAMPLEKEY1234567890",
+            aws_region: "us-east-1",
+        }
+        let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+        let request = ChatRequest { model: model.id(), messages: [user_message("hi")] }
+        let ready = bedrock_request(access, request, model)?
+        assert ready.url == "http://127.0.0.1:9/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream"
+        let body = match ready.body {
+            .Json { data } => data.clone(),
+            _ => "",
+        }
+        let auth = ready.headers.get("authorization") ?? ""
+        let signing = AwsSigning { access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", region_name: "us-east-1", service: "bedrock" }
+        let expected = sign_v4("POST", "/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream", "", [("host", "127.0.0.1:9"), ("x-amz-date", "19700101T000000Z")], body, signing, "19700101T000000Z")
+        assert auth == expected && auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDBEDROCKEXAMPLE/19700101/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-date, Signature=")
+        // A Bedrock API key goes in the Authorization header, with no signing.
+        let bearer = Access { base_url: "http://127.0.0.1:9", key: "bedrock-api-key", aws_region: "us-east-1" }
+        let sent = bedrock_request(bearer, request, model)?
+        assert sent.headers.get("authorization") == .Some("Bearer bedrock-api-key") && sent.headers.get("x-amz-date").is_none()
+        // An ARN with slashes and colons stays one segment in both the URL and the signature.
+        let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        let arn_request = bedrock_request(Access { base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", aws_region: "us-east-1" }, ChatRequest { model: "bedrock:${arn}", messages: [user_message("hi")] }, model_name("bedrock:${arn}"))?
+        assert arn_request.url.contains("/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream")
+    }
+}
+
+priv fn bedrock_read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(seen)
+        let end = text.find("\r\n\r\n") ?? 0
+        let head = text[0..end].lower()
+        let at = head.find("content-length: ") ?? head.len()
+        let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+        let size = std.num.parse_u64(rest[0..rest.find("\r\n") ?? rest.len()]) ?? 0
+        if end > 0 && seen.len() >= end + 4 + size {
+            return text
+        }
+        if (std.sys.Net.recv(fd, mut seen) ?? 0) == 0 {
+            return std.text.from_utf8_lossy(seen)
+        }
+    }
+    ""
+}
+
+priv fn bedrock_send(listener: std.os.Fd, status: str, headers: str, first: [u8], rest: [u8]) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return [] }
+    let asked: Vec<str> = [bedrock_read_request(fd)]
+    let total = first.len() + rest.len()
+    let head = "HTTP/1.1 ${status}\r\n${headers}Content-Length: ${total}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(head)) ?? ()
+    std.sys.Net.send(fd, first) ?? ()
+    if !rest.is_empty() {
+        std.sys.Clock.sleep(std.time.Duration { ns: 60_000_000 })
+        std.sys.Net.send(fd, rest) ?? ()
+    }
+    std.sys.Net.close_quiet(move fd)
+    asked
+}
+
+priv fn bedrock_frames(events: Vec<(str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (kind, wrapped) in events {
+        // AWS names the event in the header alone.
+        let payload = wrapped["{\"${kind}\":".len()..wrapped.len() - 1]
+        let frame = event_frame([(":event-type", kind.clone()), (":content-type", "application/json"), (":message-type", "event")], std.bytes.of_str(payload))
+        for b in frame {
+            out.push(b)
+        }
+    }
+    out
+}
+
+test "Bedrock streams through event frames cut across reads, with tool calls in pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream_bytes = bedrock_frames([
+            ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Answer: \"}}}"),
+            ("contentBlockStart", "{\"contentBlockStart\":{\"contentBlockIndex\":1,\"start\":{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"read\"}}}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"toolUse\":{\"input\":\"{\\\"path\\\":\"}}}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"toolUse\":{\"input\":\"\\\"a.txt\\\"}\"}}}}"),
+            ("contentBlockStop", "{\"contentBlockStop\":{\"contentBlockIndex\":1}}"),
+            ("messageStop", "{\"messageStop\":{\"stopReason\":\"tool_use\"}}"),
+            ("metadata", "{\"metadata\":{\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15,\"cacheReadInputTokens\":4}}}"),
+        ])
+        // A frame is cut in the middle, and the rest arrives in another read.
+        let cut = stream_bytes.len() / 3
+        let first = stream_bytes.slice(0, cut)
+        let rest = stream_bytes.slice(cut, stream_bytes.len())
+        let access = Access {
+            base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}".clone(),
+            access_key: "AKIDBEDROCKEXAMPLE",
+            secret_key: "bedrockSecretEXAMPLEKEY1234567890",
+            aws_region: "us-east-1",
+        }
+        let request = ChatRequest { model: "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", messages: [user_message("hi")], tools: [tool_def("read", "Read a file", "{\"type\":\"object\"}")] }
+        let (turn, asked) = scope {
+            let server = fork { bedrock_send(listener, "200 OK", "Content-Type: application/vnd.amazon.eventstream\r\n", first.clone(), rest.clone()) }
+            let turn = try stream_chat(access, request, |_| true, { => false })
+            (turn, std.tasks.Task.join_ok(move server))
+        }
+        let .Ok(turn) = turn else { assert false; return }
+        assert turn.message.content == .Some("Answer: ") && turn.message.tool_calls.len() == 1
+        assert turn.message.tool_calls[0].id == "t1" && turn.message.tool_calls[0].function.name == "read" && turn.message.tool_calls[0].function.arguments == "{\"path\":\"a.txt\"}"
+        assert turn.finish_reason == .Some("tool_use") && turn.usage == Usage { prompt_tokens: 14, completion_tokens: 5, total_tokens: 19, cache_read: 4 }
+        assert asked[0].starts_with("POST /model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream ") && asked[0].lower().contains("authorization: aws4-hmac-sha256 credential=akidbedrockexample/")
+        assert asked[0].contains("\"toolSpec\"") && asked[0].contains("\"name\":\"read\"")
+    }
+}
+
+test "a busy Bedrock answer is tried again, and an exception in the middle ends the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access {
+            base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}".clone(),
+            key: "bedrock-api-key",
+            aws_region: "us-east-1",
+        }
+        let request = ChatRequest { model: "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", messages: [user_message("hi")] }
+        let good = bedrock_frames([
+            ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Hi\"}}}"),
+            ("messageStop", "{\"messageStop\":{\"stopReason\":\"end_turn\"}}"),
+        ])
+        let asked = scope {
+            let server = fork {
+                let none: Vec<u8> = []
+                let seen: Vec<str> = bedrock_send(listener, "429 Too Many Requests", "Retry-After: 0\r\nContent-Type: application/json\r\n", std.bytes.of_str("{\"message\":\"Too many requests\"}"), none)
+                seen.append_move(bedrock_send(listener, "200 OK", "Content-Type: application/vnd.amazon.eventstream\r\n", good.clone(), none))
+                seen
+            }
+            let turn = try stream_chat(access.clone(), request.clone(), |_| true, { => false })
+            match turn {
+                .Ok(done) => assert done.message.content == .Some("Hi") && done.finish_reason == .Some("end_turn"),
+                .Err(_) => assert false,
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        assert asked.len() == 2 && asked[0].lower().contains("authorization: bearer bedrock-api-key") && !asked[0].lower().contains("x-amz-date")
+        // An exception frame after the first words stops the answer and names Bedrock.
+        // Put the last event in an exception frame, as AWS sends failures.
+        let plain = bedrock_frames([
+            ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Half\"}}}"),
+        ])
+        let exception = event_frame([(":message-type", "exception"), (":exception-type", "throttlingException"), (":content-type", "application/json")], std.bytes.of_str("{\"message\":\"slow down\"}"))
+        let body: Vec<u8> = []
+        for b in plain {
+            body.push(b)
+        }
+        for b in exception {
+            body.push(b)
+        }
+        let failed = scope {
+            let server = fork {
+                let none: Vec<u8> = []
+                bedrock_send(listener, "200 OK", "Content-Type: application/vnd.amazon.eventstream\r\n", body.clone(), none)
+            }
+            let result = try stream_chat(access, request, |_| true, { => false })
+            let _ = std.tasks.Task.join_ok(move server)
+            result
+        }
+        let .Err(.Status { status, detail, .. }) = failed else { assert false; return }
+        assert status == 429 && detail == "Bedrock: slow down"
+    }
+}
+
+test "Bedrock lists foundation models and inference profiles what the account may use" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let foundation = "{\"modelSummaries\":[{\"modelId\":\"anthropic.claude-sonnet-4-5-20250929-v1:0\",\"modelName\":\"Claude Sonnet 4.5\",\"responseStreamingSupported\":true,\"inputModalities\":[\"TEXT\",\"IMAGE\"],\"outputModalities\":[\"TEXT\"]},{\"modelId\":\"amazon.titan-embed-text-v2:0\",\"responseStreamingSupported\":false,\"outputModalities\":[\"EMBEDDING\"]},{\"modelId\":\"anthropic.claude-haiku-4-5-20251001-v1:0\",\"responseStreamingSupported\":true,\"inputModalities\":[\"TEXT\"],\"outputModalities\":[\"TEXT\"]},{\"modelId\":\"openai.gpt-5.6-sol\",\"modelName\":\"GPT-5.6 Sol\",\"responseStreamingSupported\":true,\"inputModalities\":[\"TEXT\"],\"outputModalities\":[\"TEXT\"]}]}"
+        let profiles = "{\"inferenceProfileSummaries\":[{\"inferenceProfileId\":\"us.anthropic.claude-sonnet-4-5-20250929-v1:0\",\"inferenceProfileName\":\"US Sonnet 4.5\"},{\"inferenceProfileId\":\"global.anthropic.claude-sonnet-4-5-20250929-v1:0\",\"inferenceProfileName\":\"Global Sonnet 4.5\"},{\"inferenceProfileId\":\"us.amazon.nova-embed\",\"inferenceProfileName\":\"Embed\"}]}"
+        let access = Access {
+            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+            control_url: "http://127.0.0.1:${port}".clone(),
+            access_key: "AKIDBEDROCKEXAMPLE",
+            secret_key: "bedrockSecretEXAMPLEKEY1234567890",
+            aws_region: "us-east-1",
+        }
+        let (models, asked) = scope {
+            let server = fork {
+                let none: Vec<u8> = []
+                let seen: Vec<str> = bedrock_send(listener, "200 OK", "Content-Type: application/json\r\n", std.bytes.of_str(foundation), none)
+                seen.append_move(bedrock_send(listener, "200 OK", "Content-Type: application/json\r\n", std.bytes.of_str(profiles), none))
+                seen
+            }
+            let models = bedrock_list_models(access) ?? []
+            (models, std.tasks.Task.join_ok(move server))
+        }
+        assert models.map({ model => model.id.clone() }) == [
+            "bedrock:anthropic.claude-haiku-4-5-20251001-v1:0",
+            "bedrock:anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "bedrock:global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "bedrock:openai.gpt-5.6-sol",
+            "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ]
+        assert models[1].name == "Claude Sonnet 4.5"
+        assert models[0].efforts == ["none", "low", "medium", "high"] && models[0].usual_effort == "none"
+        assert models[1].efforts == ["none", "low", "medium", "high"] && models[2].efforts == ["none", "low", "medium", "high"]
+        assert models[3].efforts == ["none", "low", "medium", "high", "xhigh", "max"] && models[3].usual_effort == "medium"
+        assert asked[0].starts_with("GET /foundation-models?byOutputModality=TEXT ") && asked[0].lower().contains("authorization: aws4-hmac-sha256 credential=akidbedrockexample/")
+        assert asked[1].starts_with("GET /inference-profiles?maxResults=1000 ")
+        // The usual list is there when the account cannot be asked.
+        let usual = usual_models(.Bedrock)
+        assert usual.len() >= 3 && usual[0].id.starts_with("bedrock:us.") && usual.any({ model => model.id.starts_with("bedrock:global.") })
+        // No credentials is a clear refusal, without any secret.
+        let missing = try bedrock_list_models(Access { base_url: "https://x", aws_region: "us-east-1" })
+        assert missing.is_err() && missing.err() is .Some(.Refused { detail, .. }) && detail.contains("Bedrock is not connected")
+        // Model ids keep their prefix, and find their OpenRouter twin for prices and windows.
+        assert model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0") == ModelName { provider: .Bedrock, name: "us.anthropic.claude-sonnet-4-5-20250929-v1:0" }
+        assert model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0").id() == "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        assert model_name("bedrock:global.anthropic.claude-sonnet-4-5-20250929-v1:0").routed_id() == .Some("anthropic/claude-sonnet-4-5-20250929")
+        assert model_name("bedrock:amazon.nova-pro-v1:0").routed_id() == .Some("amazon/nova-pro")
+    }
+}
+
+test "a Bedrock answer that ends without messageStop is an error, not a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "bedrock-api-key", aws_region: "us-east-1" }
+        let request = ChatRequest { model: "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", messages: [user_message("hi")] }
+        let body = bedrock_frames([
+            ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Half\"}}}"),
+        ])
+        let (result, _) = scope {
+            let server = fork {
+                let none: Vec<u8> = []
+                bedrock_send(listener, "200 OK", "Content-Type: application/vnd.amazon.eventstream\r\n", body.clone(), none)
+            }
+            let result = try stream_chat(access, request, |_| true, { => false })
+            (result, std.tasks.Task.join_ok(move server))
+        }
+        let .Err(.BadStream(why)) = result else { assert false; return }
+        assert why.starts_with("Bedrock:") && why.contains("complete")
+    }
+}
+
+test "Bedrock appends answer pieces to buffers instead of copying them again and again" {
+    let piece = "x".repeat(64)
+    let events: Vec<str> = []
+    for _ in 0..1024 {
+        events.push("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"${piece}\"}}}")
+    }
+    let span = std.perf.Span.begin()
+    let reader = Reader { form: .Bedrock }
+    let draft = Draft {}
+    for event in events {
+        assert reader.take(mut draft, event, |_| true) ?? false
+    }
+    let delta = span.end()
+    assert draft.text.len() == 65_536 && delta.heap_bytes < 20_000_000
+}
+
+test "Bedrock refuses a region that could change its host name" {
+    assert region_problem("us-east-1").is_none() && region_problem("EU-west-1").is_none()
+    for bad in ["", "us-east-1.evil.com", "us/east", "us east", "us-east-1#", "us-\u{00E9}ast-1"] {
+        assert region_problem(bad).is_some()
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let bad = Access { base_url: "http://127.0.0.1:1", key: "bedrock-api-key", aws_region: "bad.region", control_url: "http://127.0.0.1:1" }
+        let listed = try bedrock_list_models(bad)
+        assert listed.is_err() && listed.err() is .Some(.Refused { detail, .. }) && detail.contains("not valid")
+        let ready = try bedrock_request(bad, ChatRequest { model: "bedrock:amazon.nova-pro-v1:0", messages: [user_message("hi")] }, model_name("bedrock:amazon.nova-pro-v1:0"))
+        assert ready.is_err() && ready.err() is .Some(.Refused { detail, .. }) && detail.contains("not valid")
+    }
+}
+
+/// A tool result was the last thing, and `items` is what the answer before it is kept as.
+priv fn after_call(id: str, items: str) -> ChatRequest {
+    ChatRequest {
+        model: id.clone(),
+        messages: [
+            user_message("x"),
+            Message { original: .Some(Original { model: id.clone(), items: items.clone() }), ..assistant_message(.None, [ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a\"}" } }]) },
+            tool_message("call_1", "contents"),
+        ],
+        effort: .Some("high"),
+        max_tokens: .Some(16_000),
+    }
+}
+
+test "Bedrock keeps thinking after a tool call only when the answer has its thinking" {
+    let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    for kept in ["{\"reasoningText\":{\"text\":\"Hm\",\"signature\":\"SIG\"}}", "{\"redactedContent\":\"c2VjcmV0\"}"] {
+        let body = bedrock_body(after_call(model.id(), "[{\"reasoningContent\":${kept}},{\"toolUse\":{\"toolUseId\":\"call_1\",\"name\":\"read\",\"input\":{}}}]"), model)
+        assert bedrock_field(body, "additionalModelRequestFields.thinking.type") == "\"enabled\""
+        // Without this the next answer comes without thinking, and the one after it could have none.
+        assert bedrock_field(body, "additionalModelRequestFields.anthropic_beta.0") == "\"interleaved-thinking-2025-05-14\""
+    }
+    let words = bedrock_body(after_call(model.id(), "[{\"text\":\"My thinking: \\\"reasoningContent\\\" is a field\"}]"), model)
+    assert bedrock_field(words, "additionalModelRequestFields") == ""
+}
+
+test "what Bedrock's answers say is not counted as thinking" {
+    let model = "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    let items = "[{\"reasoningContent\":{\"reasoningText\":{\"text\":\"Hm so\",\"signature\":\"SIG\"}}},{\"reasoningContent\":{\"redactedContent\":\"c2VjcmV0\"}},{\"text\":\"a long answer\"},{\"toolUse\":{\"toolUseId\":\"t\",\"name\":\"read\",\"input\":{\"text\":\"x\"}}}]"
+    assert kept_thinking(Message { original: .Some(Original { model: model.clone(), items }), ..assistant_message(.Some("a long answer"), []) }, model) == 5
+}
+
+test "Bedrock gets no empty texts, which it refuses" {
+    let picture = Picture { name: "a.png", mime: "image/png", data: "aGk=" }
+    let request = ChatRequest {
+        model: "bedrock:amazon.titan-x",
+        messages: [Message { pictures: [picture], ..user_message(" ") }],
+        tools: [tool_def("bare", "", "{\"type\":\"object\"}"), tool_def("read", "Read", "{\"type\":\"object\"}")],
+    }
+    let body = bedrock_body(request, model_name(request.model))
+    assert bedrock_field(body, "toolConfig.tools.0.toolSpec") == "{\"name\":\"bare\",\"inputSchema\":{\"json\":{\"type\":\"object\"}}}" && bedrock_field(body, "toolConfig.tools.1.toolSpec.description") == "\"Read\""
+    assert bedrock_field(body, "messages.0.content.0.image.format") == "\"png\"" && bedrock_field(body, "messages.0.content.1") == ""
+}
+
+test "Bedrock error frames take their code and message from the headers" {
+    let throttled = EventFrame {
+        headers: [(":message-type", "error"), (":error-code", "ThrottlingException"), (":error-message", "slow down")],
+        payload: [],
+    }
+    assert exception_frame(throttled) == ChatError.Status { status: 429, detail: "slow down", wait_ms: .None }
+    let denied = EventFrame {
+        headers: [(":message-type", "error"), (":error-code", "AccessDeniedException"), (":error-message", "no key")],
+        payload: [],
+    }
+    assert exception_frame(denied) == ChatError.Status { status: 403, detail: "no key", wait_ms: .None }
+}
+
+priv fn places(model: str) -> str {
+    let caching = bedrock_caching(model)
+    "${if caching.system { "s" } else { "" }}${if caching.messages { "m" } else { "" }}${if caching.tools { "t" } else { "" }}"
+}
+
+test "Bedrock puts cache points only where AWS documents explicit prompt caching" {
+    for model in [
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-opus-4-5-20251101-v1:0", "us.anthropic.claude-sonnet-4-20250514-v1:0",
+        "global.anthropic.claude-opus-4-6-v1", "anthropic.claude-sonnet-5-6", "anthropic.claude-opus-4-1-20250805-v1:0", "anthropic.claude-fable-5",
+    ] {
+        assert places(model) == "smt"
+    }
+    for model in [
+        "anthropic.claude-3-haiku-20240307-v1:0", "anthropic.claude-3-5-sonnet-20240620-v1:0", "anthropic.claude-v2:1", "openai.gpt-5.6-sol", "amazon.nova-premier-v1:0", "meta.llama3-3-70b-instruct-v1:0",
+    ] {
+        assert places(model) == ""
+    }
+    assert places("us.amazon.nova-pro-v1:0") == "sm" && places("amazon.nova-2-lite-v1:0") == "sm" && places("amazon.ergo-1.0") == "st"
+    let old = ChatRequest { model: "bedrock:us.anthropic.claude-3-haiku-20240307-v1:0", system: "sys", messages: [user_message("hi")], tools: [tool_def("read", "Read", "{\"type\":\"object\"}")] }
+    let body = bedrock_body(old, model_name("bedrock:us.anthropic.claude-3-haiku-20240307-v1:0"))
+    assert !body.contains("cachePoint")
+}

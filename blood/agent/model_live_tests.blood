@@ -1,0 +1,90 @@
+namespace gambit.agent
+
+
+layer Frontend.Quiet: Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard() -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+priv fn with_live_board(body: |Board| -> ()) -> bool {
+    let state = std.sync.Mutex.new(BoardState.new())
+    let queue = std.sync.Channel.new<u64>(0)
+    let changed = gambit.bell.Bell.new()
+    let trees = std.sync.Mutex.new(0u64)
+    let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+    let news = std.sync.Channel.new<News>(0)
+    let asks = std.sync.Channel.new<Ask>(0)
+    let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+    let calls = std.sync.Channel.new<u64>(0)
+    let linked = gambit.bell.Bell.new()
+    let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+    let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new("/w", false, "", []))
+    let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+    let outer = Outer { mcp, lsp }
+    let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+    board.open("s")
+    body(board)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move trees)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    let _ = std.sync.Mutex.into_inner(move links)
+    let _ = std.sync.Mutex.into_inner(move tongues)
+    std.sync.Channel.release(move calls)
+    true
+}
+
+test "the live model sends the request it was given, with the window already settled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone } {
+        let ran = with_live_board({ board =>
+            let keys = gambit.accounts.Keys {
+                data_dir: "",
+                home: "",
+                variables: [("OLLAMA_HOST", "localhost:11434"), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "32768")],
+            }
+            let seen = std.sync.Mutex.new(0u64)
+            let turn = gambit.providers.Turn {
+                model: .Some("ollama:m0"),
+                message: gambit.providers.assistant_message(.Some("Hi"), []),
+                usage: gambit.providers.Usage {},
+                reasoning: "",
+                finish_reason: .Some("stop"),
+            }
+            let answer = provide { Frontend.Quiet, Model.Live(keys, board) } {
+                scope {
+                    let dispatcher = fork {
+                        let number = board.queue.recv() ?? 0
+                        let window = board.state.with { mut state =>
+                            if wire_at(state, number) is .Some(at) && state.wires[at].request is .Some(asked) { asked.window } else { 999 }
+                        }
+                        seen.with { mut value => value = window }
+                        board.state.with { mut state =>
+                            if wire_at(state, number) is .Some(at) {
+                                state.wires[at].result = .Some(.Ok(turn.clone()))
+                                state.wires[at].has_ended = true
+                            }
+                        }
+                        board.changed.ring_one(number)
+                        number
+                    }
+                    let answer = try Model.step(gambit.providers.ChatRequest { model: "ollama:m0", messages: [gambit.providers.user_message("hi")], window: 0 }, false)
+                    let number = std.tasks.Task.join_ok(move dispatcher)
+                    (number, answer)
+                }
+            }
+            let (number, answer) = answer
+            let said = match answer {
+                .Ok(turn) => (turn.message.content ?? "").clone(),
+                .Err(_) => "",
+            }
+            assert number == 1 && said == "Hi"
+            assert std.sync.Mutex.into_inner(move seen) == 0
+        })
+        assert ran
+    }
+}

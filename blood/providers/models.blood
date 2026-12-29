@@ -24,12 +24,25 @@ pub struct ModelInfo {
     /// How hard it can be told to think, and what it does by itself. Empty for one that cannot.
     pub efforts: Vec<str> = [],
     pub usual_effort: str = "",
+    /// Something a model cannot do well, such as tools or a large enough window.
+    pub warning: str = "",
+    /// The most a model of Ollama could take, whatever its window is now; 0 when unknown.
+    pub largest: u64 = 0,
 }
 
 /// What a list tells about a model, under the id that was asked for. `a/b:nitro` is in no list, but
-/// is the same model as `a/b`.
+/// is the same model as `a/b`; so are `m` and `m:latest` of Ollama.
 pub fn find_listed(models: Vec<ModelInfo>, id: str) -> Option<ModelInfo> {
-    for wanted in [id.clone(), without_routes(id)] {
+    let names = [id.clone(), without_routes(id)].to_vec()
+    let asked = model_name(id)
+    if asked.provider == Provider.Ollama {
+        let tagged = ollama_tagged(asked.name)
+        names.push("ollama:${tagged}")
+        if tagged.ends_with(LATEST) {
+            names.push("ollama:${tagged[0..tagged.len() - LATEST.len()]}")
+        }
+    }
+    for wanted in names {
         for model in models {
             if model.id == wanted {
                 return .Some(ModelInfo { id: id.clone(), ..model.clone() })
@@ -198,11 +211,13 @@ pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
 
 /// What to offer when a provider's list cannot be had.
 pub fn usual_models(provider: Provider) -> Vec<ModelInfo> {
-    definition(provider).usual_models.map { name =>
-        let model = ModelName { provider, name: name.clone() }
-        let efforts = efforts_of(model)
-        ModelInfo { id: model.id(), name: name.clone(), efforts: efforts.known, usual_effort: efforts.usual }
-    }
+    definition(provider).usual_models.map { name => plain_info(ModelName { provider, name: name.clone() }, name) }
+}
+
+/// A model of which nothing is known but its name.
+fn plain_info(model: ModelName, name: str) -> ModelInfo {
+    let efforts = efforts_of(model)
+    ModelInfo { id: model.id(), name: name.clone(), efforts: efforts.known, usual_effort: efforts.usual }
 }
 
 /// Window sizes by a part of the name, the first that fits. For models no list tells about.
@@ -249,6 +264,18 @@ fn fetch(url: str, provider: Provider, access: Access) -> str needs {
 
 /// The provider's own list. Fails when the key is no good, except with Z.AI, which has no list.
 pub fn list_models(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
+    http.Client,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    if provider == Provider.Ollama { ollama_models(access)? } else { list_models_plain(provider, access)? }
+}
+
+/// The same without `http.Client`. Models of Ollama come without what they can do.
+pub fn list_models_plain(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -257,10 +284,12 @@ pub fn list_models(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
 } fails { ChatError } {
     let url = match provider {
         .ZAI => return usual_models(provider),
+        .Ollama => return ollama_names(access)?.map { name => ModelInfo { id: "ollama:${name}", name: name.clone() } },
+        .Bedrock => return bedrock_list_models(access)?,
         // Versions of the codex program are meant; older ones get an empty list.
         .ChatGPT | .Codex => "${access.base_url}/models?client_version=1.0.0",
         .Anthropic => "${access.base_url}/models?limit=1000",
-        _ => "${access.base_url}/models",
+        .OpenRouter | .OpenAI | .LMStudio => "${access.base_url}/models",
     }
     // OpenRouter shows its list to everybody, so it says nothing about the key.
     let models = parse_models(provider, fetch(url, provider, access)?)
@@ -278,7 +307,7 @@ pub fn check(provider: Provider, access: Access) -> Option<ChatError> needs {
     if provider == Provider.OpenRouter {
         return (try fetch("${access.base_url}/key", provider, access)).err()
     }
-    (try list_models(provider, access)).err()
+    (try list_models_plain(provider, access)).err()
 }
 
 @derive(std.Json)
