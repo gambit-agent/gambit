@@ -194,6 +194,36 @@ fn pty_code(status: pty.ExitStatus) -> i64 {
     }
 }
 
+/// Typed text for people: keys that are no letters are spelled out, such as `^C`.
+pub fn shown_keys(text: str) -> str {
+    let out = ""
+    for c in text.replace("\r\n", "\n").chars() {
+        if c == '\n' || c == '\r' {
+            out.push("⏎")
+        } else if c < 32 {
+            out.push("^")
+            out.push_char(std.text.Char(c + 64))
+        } else if c == 127 {
+            out.push("^?")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// How the program ended. Its terminal closes a moment before that is known.
+fn ended(mut p: pty.Pty) -> Option<pty.ExitStatus> needs { pty.PtySys, std.sys.Clock } {
+    let until = std.perf.now_ns() + 1_000_000_000
+    loop {
+        let status = pty.Pty.try_wait(mut p)
+        if status.is_some() || std.perf.now_ns() >= until {
+            return status
+        }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    }
+}
+
 /// Reads once, waiting a moment. False when nothing came or the stream ended.
 fn read_once(mut p: pty.Pty, mut chunk: std.bytes.Bytes, mut eof: bool) -> bool needs { pty.PtySys, std.os.Libc } {
     match try pty.Pty.read_within(mut p, mut chunk, std.time.nanos(POLL_NS)) {
@@ -220,7 +250,7 @@ fn handle_request(
     show: |str| -> (),
     mut eof: bool,
     mut exit: Option<pty.ExitStatus>,
-) -> StdinReply needs { pty.PtySys, std.os.Libc } {
+) -> StdinReply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
     let error = ""
     if !req.text.is_empty() {
         let typed = for_terminal(req.text)
@@ -252,7 +282,7 @@ fn handle_request(
             },
         }
         if eof {
-            exit = pty.Pty.try_wait(mut p)
+            exit = ended(mut p)
             break
         }
     }
@@ -277,7 +307,7 @@ pub fn run_tty_command(
     show: |str| -> (),
     take_request: || -> Option<StdinRequest>,
     answer: |u64, StdinReply| -> (),
-) -> (str, i64) needs { pty.PtySys, std.os.Libc } fails { ToolError } {
+) -> (str, i64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { ToolError } {
     let cmd = shell_command(ws, command)
     let options = pty.SpawnOptions { cwd: cmd.cwd.clone(), env: .Inherit, size: pty.WinSize.new(TTY_ROWS, TTY_COLS), raw_win_args: .None }
     let p = pty.Pty.spawn(cmd.program, cmd.args.view_of(), options) catch {
@@ -310,7 +340,7 @@ pub fn run_tty_command(
             show(plain.full())
         }
         if eof {
-            exit = pty.Pty.try_wait(mut p)
+            exit = ended(mut p)
             break
         }
     }

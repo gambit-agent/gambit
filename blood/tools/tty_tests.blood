@@ -9,15 +9,18 @@ priv fn wait_ms(ms: u64) {
     while std.perf.now_ns() < until {}
 }
 
-priv fn next_input(started: u64, step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
-    let now = std.perf.now_ns()
+/// Reads the question once it is there, and answers it. The second one ends with the program.
+priv fn next_input(asked: view std.sync.Mutex<bool>, step: view std.sync.Mutex<u64>) -> Option<StdinRequest> {
+    if !(asked.with { known => known }) {
+        return .None
+    }
     step.with { mut n =>
-        if n == 0 && now - started > 200_000_000 {
+        if n == 0 {
             n = 1
-            .Some(StdinRequest { id: 1, text: "", wait_ms: 300 })
-        } else if n == 1 && now - started > 700_000_000 {
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 50 })
+        } else if n == 1 {
             n = 2
-            .Some(StdinRequest { id: 2, text: "Ada\n", wait_ms: 500 })
+            .Some(StdinRequest { id: 2, text: "Ada\n", wait_ms: 20_000 })
         } else {
             .None
         }
@@ -61,6 +64,10 @@ test "a command in a terminal prints plain text and ends" {
     }
 }
 
+test "typed keys are spelled out for people" {
+    assert shown_keys("rm x\r\n") == "rm x⏎" && shown_keys("a\rb\x03\x7f\x1b[A") == "a⏎b^C^?^[[A"
+}
+
 test "line feeds are sent as Enter, and other control characters stay" {
     assert for_terminal("Ada\n") == "Ada\r"
     assert for_terminal("a\r\nb\n") == "a\rb\r"
@@ -88,17 +95,18 @@ test "a program in a terminal asks for input and gets it" {
         let ws = workspace(root)
         let step = std.sync.Mutex.new(0u64)
         let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
-        let started = std.perf.now_ns()
+        let asked = std.sync.Mutex.new(false)
         let command = Command { text: "read -p 'Name: ' name; echo \"Hello $$name\"", folder: root.clone(), timeout_ms: .None, tty: true }
         let result = try run_tty_command(
             ws,
             command,
             { => false },
-            { _ => () },
-            { => next_input(started, step) },
+            { text => if text.contains("Name:") { asked.with { mut known => known = true } } },
+            { => next_input(asked, step) },
             { id, reply => keep_reply(replies, id, reply) },
         )
         let _ = std.sync.Mutex.into_inner(move step)
+        let _ = std.sync.Mutex.into_inner(move asked)
         let got = std.sync.Mutex.into_inner(move replies)
         let out = result?
         assert out.1 == 0
