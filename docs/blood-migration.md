@@ -686,8 +686,9 @@ Measured on Windows 11 against a stand-in for LM Studio. "TypeScript" is the rel
 - **Checked:** unit tests of the bytes for each protocol, clipping, cleanup, theme and size changes,
   and the data limit; the built program was run in a Windows ConPTY capture to check startup,
   attachment and mode choice. ConPTY removes APC and DCS sequences from its
-  output, so the sharp bytes themselves were checked only by tests, and nobody has looked at them
-  in a real terminal yet.
+  output. On Linux, a script that plays a terminal got the images, and they decode to the right
+  picture. Nobody has looked at them in a real terminal yet, so sharp images have to be asked for,
+  and Blood's own loop runs for everybody else.
 
 ### Editors and the context window (2026-12-27)
 
