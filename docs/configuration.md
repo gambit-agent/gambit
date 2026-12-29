@@ -26,11 +26,11 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 
 ![The list of themes](images/themes.png)
 
-Environment variables, also from a `.env` file in the folder where Gambit starts:
+Environment variables, also from a `.env` file in the folder where Gambit starts, except `GAMBIT_DATA_HOME`:
 
 | Variable | Meaning |
 |---|---|
-| `GAMBIT_DATA_HOME` | Folder instead of `~/.gambit` |
+| `GAMBIT_DATA_HOME` | Folder instead of `~/.gambit`. Ignored in a `.env` file: a project must not say where your rules, hooks and the `sandbox` setting are |
 | `WORKSPACE_ROOT` | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
