@@ -444,42 +444,72 @@ pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
 /// Those are empty directories for `.git`, `.git/hooks`, `.git/info` and `.gambit`, and empty files
 /// for `.git/config`, `.git/commondir` and `.git/config.worktree`, so bubblewrap can mount over
 /// them, and the host workspace is left as it was.
-pub fn ensure_protected(policy: Policy) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    let root = policy.workspace
-    let git = gambit.paths.join(root, ".git")
-    let config = gambit.paths.join(git, "config")
-    let commondir = gambit.paths.join(git, "commondir")
-    let worktree = gambit.paths.join(git, "config.worktree")
-    let remove: Vec<str> = []
+///
+/// Commands of one workspace share the placeholders, also those of another Gambit: when one is removed
+/// on the host, it is gone from every sandbox that still runs. So each command holds a shared lock, and
+/// `finish` removes them only when nobody else does.
+pub fn ensure_protected(policy: Policy) -> Result<Option<std.sys.Fs.Lock>, str> needs { std.sys.Fs } {
+    let git = gambit.paths.join(policy.workspace, ".git")
+    let base = lease_of(policy)
+    let lock = std.sys.Fs.lock_path("${base}.lock", .Shared) catch {
+        std.sys.IoError { .. } => return .Err("the sandbox could not lock ${base}.lock")
+    }
     for path in policy.protected {
         if exists(path) {
             continue
         }
-        let made = if path == commondir {
-            // A missing commondir is written as the repository's own git folder, so git inside the
-            // sandbox works as usual while the file stays read-only.
-            try { std.sys.write_text(path, "${git}
-")?; true } catch { std.sys.IoError { .. } => false }
-        } else if path == config || path == worktree {
-            try { std.sys.write_text(path, "")?; true } catch { std.sys.IoError { .. } => false }
-        } else {
-            try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
-        }
+        // Noted first, so that the next command removes it should this one never get to it.
+        let made = try {
+            let fd = std.sys.Fs.open("${base}.made", .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${path}\n"))?
+            if is_placeholder_file(git, path) {
+                std.sys.write_text(path, placeholder_text(git, path))?
+            } else {
+                std.sys.Fs.make_dir_all(path)?
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
         if !made {
-            cleanup(remove)
+            finish(policy, .Some(lock))
             return .Err("the sandbox could not make ${path} read-only")
         }
-        remove.push(path.clone())
     }
-    .Ok(remove)
+    .Ok(.Some(lock))
 }
 
-/// Removes the placeholders `ensure_protected` made, and `.git` if it was only a placeholder and is
-/// empty again. Best effort: what is gone or changed stays.
-pub fn cleanup(remove: Vec<str>) needs { std.sys.Fs } {
-    for path in remove {
-        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+/// Where the lock and the list of placeholders of a workspace are: beside the filter, which no
+/// sandboxed command may write.
+fn lease_of(policy: Policy) -> str {
+    let folder = std.path.parent_in(std.path.host_flavor(), policy.seccomp_file) ?? ""
+    gambit.paths.join(folder, "sandbox-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(policy.workspace)))[0..24]}")
+}
+
+fn is_placeholder_file(git: str, path: str) -> bool {
+    path == gambit.paths.join(git, "config") || path == gambit.paths.join(git, "commondir") || path == gambit.paths.join(git, "config.worktree")
+}
+
+/// A missing commondir is written as the repository's own git folder, so git inside the sandbox works
+/// as usual while the file stays read-only. Others are empty.
+fn placeholder_text(git: str, path: str) -> str { if path == gambit.paths.join(git, "commondir") { "${git}\n" } else { "" } }
+
+/// Ends what `ensure_protected` began. The last command of the workspace removes the placeholders; what
+/// somebody has filled meanwhile stays.
+pub fn finish(policy: Policy, move held: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    let .Some(lock) = move held else { return }
+    std.sys.Fs.Lock.release(move lock)
+    let base = lease_of(policy)
+    let alone = std.sys.Fs.try_lock_path("${base}.lock") catch { std.sys.IoError { .. } => return }
+    let .Some(last) = move alone else { return }
+    let git = gambit.paths.join(policy.workspace, ".git")
+    for path in (std.sys.Fs.read_text("${base}.made") ?? "").lines() {
+        if path.is_empty() || (is_placeholder_file(git, path) && (std.sys.Fs.read_text(path) ?? "?") != placeholder_text(git, path)) {
+            continue
+        }
+        std.sys.Fs.remove(path) ?? ()
     }
+    std.sys.Fs.remove("${base}.made") ?? ()
+    std.sys.Fs.Lock.release(move last)
 }
 
 const SEATBELT_BASE: str = """
