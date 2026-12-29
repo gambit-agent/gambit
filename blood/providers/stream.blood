@@ -24,12 +24,13 @@ const READ_BYTES: u64 = 65_536
 const MAX_CONNECTIONS: u64 = 256
 const IDLE_MS: u64 = 55_000
 
-/// The three forms of an answer.
+/// The forms of an answer.
 @derive(std.Eq, Copy)
 enum Form {
     Chat,
     Responses,
     Messages,
+    Ollama,
 }
 
 fn form_of(provider: Provider) -> Form {
@@ -37,6 +38,7 @@ fn form_of(provider: Provider) -> Form {
         .OpenAI | .ChatGPT | .Codex => .Responses,
         .Anthropic => .Messages,
         .OpenRouter | .LMStudio | .ZAI => .Chat,
+        .Ollama => .Ollama,
     }
 }
 
@@ -46,6 +48,7 @@ struct Reader {
     chat: ChatReader = ChatReader {},
     responses: ResponsesReader = ResponsesReader {},
     messages: MessagesReader = MessagesReader {},
+    ollama: OllamaReader = OllamaReader {},
 }
 
 fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
@@ -53,6 +56,7 @@ fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event
         .Chat => reader.chat.take(mut draft, data, on_event)?,
         .Responses => reader.responses.take(mut draft, data, on_event)?,
         .Messages => reader.messages.take(mut draft, data, on_event)?,
+        .Ollama => reader.ollama.take(mut draft, data, on_event)?,
     }
 }
 
@@ -62,6 +66,7 @@ fn Reader.finish(reader: Reader, mut draft: Draft, model: ModelName) {
         // Its items are complete when they arrive.
         .Responses => (),
         .Messages => reader.messages.finish(mut draft),
+        .Ollama => (),
     }
 }
 
@@ -92,7 +97,7 @@ fn with_access(move request: http.ClientRequest, provider: Provider, access: Acc
 
 /// Only what stays on this machine or in the user's network may go without encryption.
 fn is_own_server(provider: Provider, base_url: str) -> bool {
-    provider == Provider.LMStudio || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
+    provider == Provider.LMStudio || provider == Provider.Ollama || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
 }
 
 fn transport(provider: Provider, base_url: str) -> http.StreamConfig {
@@ -114,9 +119,10 @@ fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http
         .Responses => ("responses", responses_body(request, model)),
         .Messages => ("messages", messages_body(request, model)),
         .Chat => ("chat/completions", chat_body(request, model)),
+        .Ollama => ("api/chat", ollama_body(request, model)),
     }
     let out = with_access(http.ClientRequest.post("${access.base_url}/${path}"), model.provider, access)?
-    out = with_header(out, "Accept", "text/event-stream")?
+    out = with_header(out, "Accept", if form_of(model.provider) == .Ollama { "application/x-ndjson" } else { "text/event-stream" })?
     let betas = if model.provider == Provider.Anthropic { messages_betas(request, model) } else { "" }
     if !betas.is_empty() {
         out = with_header(out, "anthropic-beta", betas)?
@@ -135,6 +141,15 @@ fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http
 /// What a provider says is wrong, from the body of its answer.
 fn read_error(body: str) -> (str, Option<str>) {
     let doc = std.json.Cursor.new(body)
+    // Ollama says `{"error":"..."}` with a word, others with an object.
+    let error_word: Option<str> = try { doc.opt_str("error")? } catch { std.json.Bad { .. } => .None }
+    if error_word is .Some(why) && !why.is_empty() {
+        let text = why.clone()
+        if text.len() > MAX_ERROR {
+            return ("${text[0..text.floor_char_boundary(MAX_ERROR)]}...", .None)
+        }
+        return (text, .None)
+    }
     let place = (doc.opt_field("error") ?? .None) ?? doc
     let limit = usage_limit(place) ?? .None
     // OpenRouter passes on what the provider behind it said.
@@ -173,8 +188,59 @@ fn read_rest(mut body: http.BodyHandle) -> str needs { http.Client } {
     std.text.from_utf8_lossy(kept)
 }
 
+/// Reads Ollama's stream: one JSON object for each line, sometimes cut across reads.
+fn read_ollama_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    let reader = Reader { form: .Ollama }
+    let pending: Vec<u8> = []
+    let is_done = false
+    while !stopped() && !is_done {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return .Some(.Http(error.describe())) }
+        pending.append_move(chunk.data)
+        let from: u64 = 0
+        loop {
+            let line_end: Option<u64> = .None
+            for i in from..pending.len() {
+                if pending[i] == '\n' {
+                    line_end = .Some(i)
+                    break
+                }
+            }
+            let .Some(at) = line_end else { break }
+            let line = std.text.from_utf8_lossy(pending.slice(from, at)).trim().clone()
+            from = at + 1
+            if line.is_empty() {
+                continue
+            }
+            let going = reader.take(mut draft, line, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+            if !going {
+                reader.finish(mut draft, model)
+                return .None
+            }
+        }
+        if from > 0 {
+            pending = pending.slice(from, pending.len())
+        }
+        if chunk.done {
+            let rest = std.text.from_utf8_lossy(pending).trim().clone()
+            if !rest.is_empty() {
+                let going = reader.take(mut draft, rest, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
+                if !going {
+                    reader.finish(mut draft, model)
+                    return .None
+                }
+            }
+            break
+        }
+    }
+    reader.finish(mut draft, model)
+    .None
+}
+
 /// Reads the answer while it comes. Answers with what went wrong.
 fn read_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on_event: |Event| -> bool, stopped: || -> bool) -> Option<ChatError> needs { http.Client } {
+    if form_of(model.provider) == .Ollama {
+        return read_ollama_answer(mut body, model, mut draft, on_event, stopped)
+    }
     let reader = Reader { form: form_of(model.provider) }
     let parser = http.SseParser.new()
     while !stopped() {
@@ -298,7 +364,7 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         let draft = Draft {}
         let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
             .Ok(turn) => return turn,
-            .Err(error) => error,
+            .Err(error) => named_error(error, model.provider),
         }
         // What was said cannot be taken back.
         if draft.is_begun() || stopped() {

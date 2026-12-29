@@ -4,7 +4,7 @@
 
 ![The list of providers, with OpenRouter connected](images/connect.png)
 
-Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), or **Z.AI Coding Plan**. API-key providers ask for a key, LM Studio accepts a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, or `LMSTUDIO_BASE_URL`.
+Run `/connect` to configure **OpenRouter**, **OpenAI**, **ChatGPT Plus/Pro**, **Anthropic**, **LM Studio** (local, no API key required), **Z.AI Coding Plan**, or **Ollama** (local, no API key required). API-key providers ask for a key, LM Studio and Ollama accept a base URL, and ChatGPT Plus/Pro starts an OAuth device-code login. OpenRouter remains the default routing path for bare model IDs like `anthropic/claude-sonnet-5.6`; direct providers show up in `/model` as `<provider>:<model>` entries such as `openai:gpt-6-astra` or `anthropic:claude-opus-5-6`. Re-run `/connect <provider>` on an already-connected provider to disconnect it. API-key credentials can also be supplied via `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY`, `LMSTUDIO_BASE_URL`, or `OLLAMA_HOST`.
 
 ## Settings
 
@@ -34,10 +34,11 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
+| `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window sent as `num_ctx` to Ollama (the model's own by default) |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
-| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` | Address of OpenRouter, and of LM Studio (`http://localhost:1234/v1`) |
+| `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST` | Address of OpenRouter, LM Studio (`http://localhost:1234/v1`) and Ollama (`localhost:11434`, `http://host:11434` and so on) |
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 

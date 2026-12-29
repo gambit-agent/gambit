@@ -1,0 +1,223 @@
+namespace gambit.providers
+
+test "Ollama hosts are read in the forms it accepts" {
+    assert ollama_base("") == "http://localhost:11434"
+    assert ollama_base("localhost") == "http://localhost:11434"
+    assert ollama_base("localhost:11435") == "http://localhost:11435"
+    assert ollama_base("192.168.1.5:11434") == "http://192.168.1.5:11434"
+    assert ollama_base("http://box:1234/") == "http://box:1234"
+    assert ollama_base("https://ollama.example.com") == "https://ollama.example.com:11434"
+    assert ollama_base("http://localhost:11434/v1/") == "http://localhost:11434"
+    assert ollama_base("[::1]:11434") == "http://[::1]:11434" && ollama_base("[::1]") == "http://[::1]:11434"
+}
+
+priv fn ollama_ask(model: str) -> ChatRequest {
+    ChatRequest {
+        model: model.clone(),
+        system: "sys",
+        messages: [
+            user_message("look"),
+            assistant_message(.None, [ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a\"}" } }]),
+            tool_message("call_1", "contents"),
+        ],
+        tools: [tool_def("read", "Read a file", "{\"type\":\"object\"}")],
+        effort: .Some("high"),
+        max_tokens: .Some(64),
+        window: 16_384,
+    }
+}
+
+priv fn field(text: str, path: str) -> str {
+    let here = std.json.Value.parse(text) ?? return ""
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        if index is .Some(at) {
+            if here.at_view(at) is .Some(found) {
+                here = found.to_owned()
+            } else {
+                return ""
+            }
+        } else if here.get_view(step) is .Some(found) {
+            here = found.to_owned()
+        } else {
+            return ""
+        }
+    }
+    here.encode()
+}
+
+test "Ollama gets its own chat request, with num_ctx and everything it knows" {
+    let request = ollama_ask("ollama:llama3.2:latest")
+    request.messages[0] = Message { pictures: [Picture { name: "a.png", mime: "image/png", data: "BASE64" }], ..user_message("what is this") }
+    let body = ollama_body(request, model_name("ollama:llama3.2:latest"))
+    assert field(body, "model") == "\"llama3.2:latest\"" && field(body, "stream") == "true"
+    assert field(body, "messages.0.role") == "\"system\"" && field(body, "messages.0.content") == "\"sys\""
+    assert field(body, "messages.1.images.0") == "\"BASE64\"" && field(body, "messages.1.content") == "\"what is this\""
+    // The tool call's arguments are an object on Ollama's own API.
+    assert field(body, "messages.2.tool_calls.0.function.name") == "\"read\"" && field(body, "messages.2.tool_calls.0.function.arguments.path") == "\"a\""
+    assert field(body, "messages.3.role") == "\"tool\"" && field(body, "messages.3.tool_name") == "\"read\"" && field(body, "messages.3.tool_call_id") == "\"call_1\""
+    assert field(body, "tools.0.function.name") == "\"read\"" && field(body, "tools.0.function.parameters") == "{\"type\":\"object\"}"
+    assert field(body, "options.num_ctx") == "16384" && field(body, "options.num_predict") == "64"
+    assert field(body, "think") == "true"
+    // A window that is not known still keeps the server from cutting at 4096.
+    let bare = ChatRequest { model: "ollama:x", messages: [user_message("hi")], window: 0 }
+    assert field(ollama_body(bare, model_name("ollama:x")), "options.num_ctx") == "8192"
+    // Named levels of gpt-oss, and no think when nothing was asked.
+    let oss = ChatRequest { model: "ollama:gpt-oss:20b", messages: [user_message("hi")], effort: .Some("xhigh") }
+    assert field(ollama_body(oss, model_name("ollama:gpt-oss:20b")), "think") == "\"high\""
+    let none = ChatRequest { model: "ollama:gpt-oss:20b", messages: [user_message("hi")], effort: .Some("none") }
+    assert field(ollama_body(none, model_name("ollama:gpt-oss:20b")), "think") == "false"
+    let quiet = ChatRequest { model: "ollama:qwen3", messages: [user_message("hi")], effort: .None }
+    assert !ollama_body(quiet, model_name("ollama:qwen3")).contains("\"think\"")
+}
+
+priv fn take_lines(model: str, lines: Vec<str>) -> (Turn, str) fails { std.json.Bad } {
+    let name = model_name(model)
+    let reader = Reader { form: .Ollama }
+    let draft = Draft {}
+    let shown = ""
+    for line in lines {
+        let going = reader.take(mut draft, line, { event =>
+            match event {
+                .Text(text) => shown.push("<${text}>"),
+                .Reasoning(text) => shown.push("(${text})"),
+                .Again => (),
+            }
+            true
+        })?
+        if !going {
+            break
+        }
+    }
+    reader.finish(mut draft, name)
+    (draft.turn(model), shown)
+}
+
+test "Ollama's JSON lines are put together, with thinking, calls and usage" {
+    let (turn, shown) = take_lines("ollama:qwen3", [
+        "{\"model\":\"qwen3:latest\",\"message\":{\"role\":\"assistant\",\"thinking\":\"Hm\",\"content\":\"\"},\"done\":false}",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}}]},\"done\":false}",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":12,\"prompt_eval_cached_count\":4,\"eval_count\":5}",
+        "never read",
+    ])?
+    assert shown == "(Hm)<Hi>" && turn.model == .Some("qwen3:latest") && turn.reasoning == "Hm" && turn.message.content == .Some("Hi")
+    assert turn.message.tool_calls.len() == 1 && turn.message.tool_calls[0].id == "c1" && turn.message.tool_calls[0].function.arguments == "{\"command\":\"ls\"}"
+    assert turn.usage == Usage { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17, cache_read: 4 } && turn.finish_reason == .Some("stop")
+    // A missing model in the middle of an answer is told plainly.
+    let reader = Reader { form: .Ollama }
+    let draft = Draft {}
+    assert !reader.take(mut draft, "{\"error\":\"model 'nope' not found\"}", |_| true)?
+    assert draft.failure == .Some(ChatError.BadStream("model 'nope' not found"))
+}
+
+priv fn ollama_provider() -> Vec<Definition> { [definition(.Ollama)] }
+
+priv fn read_request(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let asked = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(asked)
+        let end = text.find("\r\n\r\n") ?? 0
+        let head = text[0..end].lower()
+        let at = head.find("content-length: ") ?? head.len()
+        let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+        let size = std.num.parse_u64(rest[0..rest.find("\r\n") ?? rest.len()]) ?? 0
+        if end > 0 && asked.len() >= end + 4 + size {
+            return .Some(text)
+        }
+        if (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+            return .Some(std.text.from_utf8_lossy(asked))
+        }
+    }
+    .None
+}
+
+priv fn answer(listener: std.os.Fd, status: str, headers: str, body: str) -> Option<str> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return .None }
+    let asked = read_request(fd) ?? ""
+    let response = "HTTP/1.1 ${status}\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(response)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    .Some(asked)
+}
+
+test "Ollama's list has the window each model really gets, and warns about what it cannot do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let tags = "{\"models\":[{\"name\":\"llama3.2:latest\"},{\"name\":\"tiny:1b\"},{\"name\":\"llama3.2:latest\"}]}"
+        let running = "{\"models\":[{\"name\":\"tiny:1b\",\"context_length\":4096}]}"
+        let big = "{\"capabilities\":[\"completion\",\"tools\",\"thinking\"],\"thinking\":{\"values\":[false,true],\"default\":true},\"model_info\":{\"llama.context_length\":131072}}"
+        let tiny = "{\"capabilities\":[\"completion\"],\"model_info\":{\"tiny.context_length\":2048}}"
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "" }
+        let (models, asked) = scope {
+            let server = fork {
+                let seen: Vec<str> = []
+                for (status, headers, body) in [("200 OK", "", tags.clone()), ("200 OK", "", running.clone()), ("200 OK", "", big.clone()), ("200 OK", "", tiny.clone())] {
+                    if answer(listener, status, headers, body) is .Some(one) {
+                        seen.push(one)
+                    }
+                }
+                seen
+            }
+            let models = ollama_models(access) ?? []
+            (models, std.tasks.Task.join_ok(move server))
+        }
+        assert models.len() == 2 && models[0].id == "ollama:llama3.2:latest" && models[1].id == "ollama:tiny:1b"
+        assert models[0].context_length == 131_072 && models[0].warning == "" && models[0].efforts == ["none", "medium"] && models[0].usual_effort == "medium"
+        assert models[1].context_length == 2_048 && models[1].warning.contains("no tools") && models[1].warning.contains("too small")
+        assert asked.len() == 4 && asked[0].starts_with("GET /api/tags ") && asked[1].starts_with("GET /api/ps ")
+        assert asked[2].starts_with("POST /api/show ") && asked[2].contains("\"model\":\"llama3.2:latest\"")
+        assert ollama_provider()[0].base_url == "http://localhost:11434" && ollama_provider()[0].address_variable == "OLLAMA_HOST"
+    }
+}
+
+priv fn serve_split_chat(listener: std.os.Fd, lines: str, first: str, rest: str) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return [] }
+    let asked: Vec<str> = [read_request(fd) ?? ""]
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: ${lines.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str("${head}${first}")) ?? ()
+    // The rest of the answer comes in a read of its own.
+    std.sys.Clock.sleep(std.time.Duration { ns: 80_000_000 })
+    std.sys.Net.send(fd, std.bytes.of_str(rest)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    asked
+}
+
+test "Ollama streams lines, reads a window it was given, and names itself when it fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "" }
+        let lines = "{\"model\":\"llama3.2:latest\",\"message\":{\"role\":\"assistant\",\"thinking\":\"Hm\",\"content\":\"\"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}}]},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":12,\"prompt_eval_cached_count\":4,\"eval_count\":5}\n"
+        let first = lines[0..lines.len() / 2].clone()
+        let rest = lines[lines.len() / 2..].clone()
+        let request = ChatRequest { messages: [user_message("hi")], ..ollama_ask("ollama:llama3.2:latest") }
+        let (turn, asked) = scope {
+            let server = fork { serve_split_chat(listener, lines, first.clone(), rest.clone()) }
+            let events: Vec<Event> = []
+            let turn = try stream_chat(access, request, { event =>
+                events.push(event.clone())
+                true
+            }, { => false })
+            (turn, std.tasks.Task.join_ok(move server))
+        }
+        let .Ok(turn) = turn else { assert false; return }
+        assert turn.message.content == .Some("Hi") && turn.reasoning == "Hm" && turn.model == .Some("llama3.2:latest")
+        assert turn.message.tool_calls.len() == 1 && turn.message.tool_calls[0].function.name == "read" && turn.message.tool_calls[0].function.arguments == "{\"path\":\"a\"}"
+        assert turn.usage == Usage { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17, cache_read: 4 }
+        assert asked[0].starts_with("POST /api/chat ") && asked[0].lower().contains("accept: application/x-ndjson")
+        assert asked[0].contains("\"num_ctx\":16384") && asked[0].contains("\"think\":true") && asked[0].contains("\"num_predict\":64")
+        // A missing model comes back with the provider's word and its name.
+        let (missing, _) = scope {
+            let server = fork { answer(listener, "404 Not Found", "", "{\"error\":\"model 'nope' not found, try pulling it first\"}") }
+            let result = try stream_chat(Access { base_url: access.base_url.clone(), key: "" }, ChatRequest { model: "ollama:nope", messages: [user_message("hi")] }, |_| true, { => false })
+            (result, std.tasks.Task.join_ok(move server))
+        }
+        let .Err(.Status { status, detail, .. }) = missing else { assert false; return }
+        assert status == 404 && detail.starts_with("Ollama: model 'nope' not found")
+        // A server that is not there is named too.
+        let down = try stream_chat(Access { base_url: "http://127.0.0.1:1", key: "" }, ChatRequest { model: "ollama:x", messages: [user_message("hi")] }, |_| true, { => true })
+        let .Err(.Http(why)) = down else { assert false; return }
+        assert why.contains("Ollama:")
+    }
+}
