@@ -155,22 +155,66 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
     tell(line, Msg.Files { files: gambit.mentions.workspace_files(ready.agent.workspace.root) })
     gambit.changes.tidy(ready.data_dir)
     let signing: Option<gambit.accounts.SignIn> = .None
+    let mcp_login: Option<gambit.mcp.Login> = .None
+    let mcp_deadline: u64 = 0
     loop {
-        let pause = if signing is .Some(sign_in) { sign_in.pause_ms * 1_000_000 } else { LONG_NS }
+        let pause = if signing is .Some(sign_in) {
+            sign_in.pause_ms * 1_000_000
+        } else if mcp_login is .Some(_) {
+            20_000_000
+        } else {
+            LONG_NS
+        }
         let chore = match chores.recv_timeout(pause) {
             .Ok(chore) => chore,
-            .Err(.Closed) => return,
+            .Err(.Closed) => {
+                gambit.mcp.stop_login(move mcp_login, ready.data_dir)
+                return
+            },
             .Err(_) => {
-                let .Some(sign_in) = signing.clone() else { continue }
-                match try sign_in.poll() {
-                    .Ok(.Some(credential)) => {
-                        signing = .None
-                        keep_connection(line, keys, gambit.providers.definition(.ChatGPT), credential)
+                if signing is .Some(sign_in) {
+                    match try sign_in.poll() {
+                        .Ok(.Some(credential)) => {
+                            signing = .None
+                            keep_connection(line, keys, gambit.providers.definition(.ChatGPT), credential)
+                        }
+                        .Ok(.None) => (),
+                        .Err(error) => {
+                            signing = .None
+                            tell(line, Msg.ConnectFailed { reason: error.text() })
+                        }
                     }
-                    .Ok(.None) => (),
-                    .Err(error) => {
-                        signing = .None
-                        tell(line, Msg.ConnectFailed { reason: error.text() })
+                }
+                if mcp_login is .Some(login) {
+                    let progress = gambit.launch.mcp_poll(ready, .Some(hub), login)
+                    match progress {
+                        .Waiting => if std.perf.now_ns() / 1_000_000 >= mcp_deadline {
+                            let old = std.mem.replace(mut mcp_login, .None)
+                            match old {
+                                .Some(expired) => {
+                                    let name = expired.name.clone()
+                                    expired.cancel(ready.data_dir)
+                                    tell(line, Msg.Fault { text: "The sign-in to ${name} did not finish in time. Run /mcp login ${name} again." })
+                                }
+                                .None => (),
+                            }
+                        },
+                        .Done { text } => {
+                            let old = std.mem.replace(mut mcp_login, .None)
+                            match old {
+                                .Some(done) => done.close(),
+                                .None => (),
+                            }
+                            tell(line, Msg.Note { text: text.clone() })
+                        }
+                        .Failed { message } => {
+                            let old = std.mem.replace(mut mcp_login, .None)
+                            match old {
+                                .Some(failed) => failed.cancel(ready.data_dir),
+                                .None => (),
+                            }
+                            tell(line, Msg.Fault { text: message.clone() })
+                        }
                     }
                 }
                 continue
@@ -232,15 +276,23 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
             }
             .ShowTree => tell(line, Msg.Note { text: "Conversations:\n\n${gambit.session.tree(ready.data_dir, ready.agent.workspace.root)}" }),
             .McpLogin { name } => {
+                // A second sign-in replaces the first.
+                let old = std.mem.replace(mut mcp_login, .None)
+                match old {
+                    .Some(previous) => previous.cancel(ready.data_dir),
+                    .None => (),
+                }
                 let wanted = name.clone()
                 match gambit.launch.mcp_begin(ready, .Some(hub), move wanted) {
                     .Ok(started) => {
-                        tell(line, Msg.Note { text: started.note.clone() })
-                        let gambit.launch.Started { name, login, .. } = move started
-                        match gambit.launch.mcp_wait(ready, .Some(hub), move name, move login) {
-                            .Ok(text) => tell(line, Msg.Note { text: text.clone() }),
-                            .Err(text) => tell(line, Msg.Fault { text: text.clone() }),
+                        tell(line, Msg.Note { text: "${started.note}\n\nStop the wait with /mcp logout ${started.name}." })
+                        let gambit.launch.Started { login, .. } = move started
+                        let replaced = std.mem.replace(mut mcp_login, .Some(login))
+                        match replaced {
+                            .Some(previous) => previous.cancel(ready.data_dir),
+                            .None => (),
                         }
+                        mcp_deadline = std.perf.now_ns() / 1_000_000 + gambit.mcp.LOGIN_WAIT_MS
                     }
                     .Err(why) => tell(line, Msg.Fault { text: why.clone() }),
                 }

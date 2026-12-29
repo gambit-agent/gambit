@@ -3,6 +3,14 @@ namespace gambit.launch
 
 pub const MCP_USAGE: str = "Usage: /mcp [login <name> [address] | logout <name>]"
 
+/// What one look at a sign-in that is underway found.
+@derive(std.Eq, std.Show)
+pub enum LoginProgress {
+    Waiting,
+    Done { text: str },
+    Failed { message: str },
+}
+
 /// A sign-in that began, with what to show the user before waiting for its redirect.
 pub struct Started {
     pub name: str,
@@ -50,6 +58,28 @@ pub fn mcp_begin(ready: Ready, hub: Option<gambit.mcp.Hub>, move name: str) -> R
     let note = "Signing in to ${name}.\n\nOpen this address in a browser:\n${login.url}\n\nIf the browser cannot reach it (for example over SSH), copy the address it shows and run:\n  /mcp login ${name} <address>"
     gambit.mcp.open_browser(login.url)
     .Ok(Started { name, note, login })
+}
+
+/// Looks once at a sign-in that is underway, without waiting. A finished sign-in drops the old
+/// connection so that the next use connects with the new token.
+pub fn mcp_poll(ready: Ready, hub: Option<gambit.mcp.Hub>, login: gambit.mcp.Login) -> LoginProgress needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    match login.poll(ready.data_dir) {
+        .Waiting => .Waiting,
+        .SignedIn { text } => {
+            if hub is .Some(known) {
+                known.drop_link(login.name)
+            }
+            .Done { text }
+        }
+        .Failed { message } => .Failed { message },
+    }
 }
 
 /// Waits for the redirect of a sign-in that began, or for its address to be pasted back.
