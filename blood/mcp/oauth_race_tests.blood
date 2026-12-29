@@ -99,12 +99,61 @@ test "a logout during a renewal wins: the renewed token is not written back" {
             token
         }
         let after = get_oauth_entry(dir.path(), resource)
-        dbg("after a logout during a renewal: saved login present ${after.is_some()}")
         assert after.is_none()
         let came_back = match renewed {
             .Ok(.Some(_)) => true,
             _ => false,
         }
         assert !came_back
+    }
+}
+
+test "a logout during a sign-in wins: the token is not written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let release = gambit.paths.join(dir.path(), "release.txt")
+        let arrived = gambit.paths.join(dir.path(), "arrived.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), token_waits_for: release.clone(), token_arrived: arrived.clone() }
+        let pending = Pending { name: "remote", issuer: base.clone(), token_endpoint: "${base}/token", client_id: "cid-1", state: "state-1", verifier: "v", redirect_uri: "http://127.0.0.1:1/callback", created_ms: oauth_wall_ms() }
+        put_pending(dir.path(), resource, pending)?
+        let root = dir.path()
+        let finished = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let signing = fork { finish_login(root, resource, "http://127.0.0.1:1/callback?code=code-1&state=state-1&iss=${base}") }
+            let arrival = std.perf.now_ns() + 6_000_000_000
+            while !(std.sys.Fs.exists(arrived) ?? false) && std.perf.now_ns() < arrival {
+                let _ = std.perf.now_ns()
+            }
+            let _ = forget_login(dir.path(), resource)
+            std.sys.write_text(release, "1") ?? ()
+            let ended = std.tasks.Task.join_ok(move signing)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            ended
+        }
+        assert std.sys.Fs.exists(arrived)? && get_oauth_entry(dir.path(), resource).is_none()
+        let .Err(McpError { message }) = finished else { assert false; return }
+        assert message.contains("stopped before it finished")
+    }
+}
+
+test "only addresses of this machine count as loopback" {
+    for host in ["localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "127.8.9.1", "[::1]"] {
+        assert host_is_loopback(host)
+    }
+    for host in ["127.evil.com", "localhost.evil.com", "128.0.0.1", "evil.com"] {
+        assert !host_is_loopback(host)
     }
 }

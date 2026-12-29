@@ -171,23 +171,6 @@ fn split_url(url: str) -> Option<UrlParts> {
     })
 }
 
-fn host_of(authority: str) -> str {
-    let at = authority.find("@") ?? 0
-    let hostport = if at > 0 { authority[at + 1..].clone() } else { authority.clone() }
-    if hostport.starts_with("[") {
-        let close = hostport.find("]") ?? hostport.len() - 1
-        hostport[0..close + 1].clone()
-    } else {
-        let colon = hostport.find(":") ?? hostport.len()
-        hostport[0..colon].clone()
-    }
-}
-
-fn is_loopback_host(host: str) -> bool {
-    let lower = std.text.lower(host)
-    lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]"
-}
-
 /// The address as Blood's own URL parser reads it: the host the connection goes to. Nothing for
 /// what is not an address, names a user, or has a fragment.
 fn plain_url(url: str) -> Option<std.url.Url> {
@@ -198,10 +181,15 @@ fn plain_url(url: str) -> Option<std.url.Url> {
     .Some(parsed)
 }
 
-/// The whole 127.0.0.0/8 block, `localhost` and `::1`.
+/// The whole 127.0.0.0/8 block, `localhost` with the names under it, and `::1`.
 fn host_is_loopback(host: str) -> bool {
     let lower = std.text.lower(host)
-    lower == "localhost" || lower == "::1" || lower == "[::1]" || lower.starts_with("127.")
+    let name = if lower.ends_with(".") { lower[0..lower.len() - 1].clone() } else { lower }
+    let is_number = true
+    for c in name.chars() {
+        is_number = is_number && ((c >= '0' && c <= '9') || c == '.')
+    }
+    name == "localhost" || name.ends_with(".localhost") || name == "::1" || name == "[::1]" || (is_number && name.starts_with("127."))
 }
 
 /// Whether the MCP server itself is on this machine.
@@ -1172,18 +1160,8 @@ pub fn finish_login(dir: str, resource: str, address: str) -> Result<str, McpErr
     complete_from(dir, resource, pending, address)
 }
 
-/// Ends a sign-in that failed, unless a login was saved meanwhile (another Gambit may have
-/// finished this sign-in). Called with the store's lock held.
-fn drop_sign_in(dir: str, resource: str) needs { std.sys.Fs } {
-    match get_oauth_entry(dir, resource) {
-        .Some(entry) if !entry.access_token.is_empty() => (),
-        _ => {
-            let _ = remove_pending_quiet(dir, resource)
-        },
-    }
-}
-
-/// The token exchange and its checks. The store's lock is held only around the writing.
+/// The token exchange and its checks. The lock of this server makes sure that one code is exchanged
+/// once; the store's lock is held only around the writing.
 fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Result<str, McpError> needs {
     http.Tls,
     std.sys.Net,
@@ -1215,6 +1193,8 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     if code.is_empty() {
         return .Err(failed("The sign-in response has no code."))
     }
+    let exchange = lock_renewal(dir, resource)
+    defer unlock_renewal(move exchange)
     let .Some(current) = get_pending(dir, resource) else {
         return .Err(failed("The sign-in is no longer waiting. Run /mcp login again."))
     }
@@ -1241,21 +1221,25 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
         .Ok(got) => got,
         .Err(error) => return .Err(error),
     }
-    // From here the store's lock is held: a code is used up, and only one Gambit may write.
     let lock = lock_store(dir)
     defer unlock_store(move lock)
+    // A logout or a new sign-in meanwhile wins.
+    let is_waiting = if get_pending(dir, resource) is .Some(now) { now.state == current.state } else { false }
+    if !is_waiting {
+        return .Err(failed("The sign-in was stopped before it finished."))
+    }
     if answer.status != 200 {
-        drop_sign_in(dir, resource)
+        let _ = remove_pending_quiet(dir, resource)
         return .Err(failed("The authorization server refused the sign-in (${answer.status})."))
     }
     let token = try { std.json.decode<TokenAnswer>(answer.text)? } catch { std.json.Bad { .. } => return .Err(failed("The authorization server's answer cannot be read.")) }
     if token.token_type is .Some(kind) && std.text.lower(kind) != "bearer" {
-        drop_sign_in(dir, resource)
+        let _ = remove_pending_quiet(dir, resource)
         return .Err(failed("The authorization server gave a token that Gambit cannot use."))
     }
     let access = (token.access_token ?? "").clone()
     if access.is_empty() {
-        drop_sign_in(dir, resource)
+        let _ = remove_pending_quiet(dir, resource)
         return .Err(failed("The authorization server gave no access token."))
     }
     let expires = std.num.min(seconds_in(token.expires_in) ?? 3_600, MAX_TOKEN_LIFE_S)
