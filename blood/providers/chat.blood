@@ -76,6 +76,8 @@ struct ImageAddress { url: str }
 struct ImagePart {
     type: str = "image_url",
     image_url: ImageAddress,
+    @std.Json(omit_empty)
+    cache_control: Option<Switch> = .None,
 }
 
 /// What Z.AI wants back of its thinking.
@@ -142,6 +144,38 @@ fn pictures_line(name: str, id: str) -> str {
     if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
 }
 
+/// Whether a picture message placed before `from` is one of the last two the provider caches up to.
+fn near_end(messages: Vec<Message>, from: u64) -> bool {
+    let after: u64 = 0
+    let i = from
+    while i < messages.len() && after < 2 {
+        let one = messages[i]
+        if one.role == "tool" {
+            let end = i
+            let has_pictures = false
+            while end < messages.len() && messages[end].role == "tool" {
+                if !messages[end].pictures.is_empty() {
+                    has_pictures = true
+                }
+                if !(messages[end].content ?? "").is_empty() {
+                    after += 1
+                }
+                end += 1
+            }
+            if has_pictures {
+                after += 1
+            }
+            i = end
+            continue
+        }
+        if one.role == "user" && !(one.content ?? "").is_empty() {
+            after += 1
+        }
+        i += 1
+    }
+    after < 2
+}
+
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude has to be told what to keep.
     let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
@@ -158,6 +192,9 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
         if message.role == "tool" {
             let start = i
             let parts: Vec<str> = []
+            let marked = false
+            let mark_known = false
+            let left: u64 = 0
             while i < request.messages.len() && request.messages[i].role == "tool" {
                 let one = request.messages[i]
                 if count > 0 {
@@ -166,11 +203,26 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                 messages.push(chat_message(one, model, points.contains(i)))
                 count += 1
                 if !one.pictures.is_empty() {
+                    if is_claude && !mark_known {
+                        let end = i
+                        while end < request.messages.len() && request.messages[end].role == "tool" {
+                            left += request.messages[end].pictures.len()
+                            end += 1
+                        }
+                        marked = near_end(request.messages, end)
+                        mark_known = true
+                    }
                     let id = (one.tool_call_id ?? "").clone()
                     let name = call_name(request.messages, start, id)
                     parts.push(std.json.encode(TextPart { text: pictures_line(name, id) }))
                     for picture in one.pictures {
-                        parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }))
+                        let mark: Option<Switch> = if is_claude {
+                            left -= 1
+                            if marked && left == 0 { .Some(Switch { type: "ephemeral" }) } else { .None }
+                        } else {
+                            .None
+                        }
+                        parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() }, cache_control: mark }))
                     }
                 }
                 i += 1
