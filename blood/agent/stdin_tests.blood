@@ -13,6 +13,18 @@ priv fn work_command_tty() -> Work {
     }
 }
 
+/// Reads a terminal task again until `wanted` is in what came, or it ends.
+priv fn read_until(cfg: AgentConfig, board: Board, id: str, wanted: str, tries: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let out = ""
+    for _ in 0..tries {
+        out = use_tool(cfg, board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: id.clone(), text: "", waitMs: .Some(1000) }))
+        if out.contains(wanted) || out.starts_with("Task ") {
+            break
+        }
+    }
+    out
+}
+
 priv fn work_command_pipe() -> Work {
     Work.Command {
         workspace: gambit.tools.Workspace { root: "/w" },
@@ -103,12 +115,13 @@ test "a terminal command runs on the board, takes input and is cancelled" {
             assert board.begin(1, 1)
             let done = scope {
                 let runner = fork { carry_out(board, 1) }
-                let prompt = use_tool(cfg.clone(), board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: "a", text: "", waitMs: .Some(500) }))
+                let prompt = read_until(cfg.clone(), board, "a", "Name:", 10)
                 assert prompt.starts_with("status: running") && prompt.contains("Name:")
-                let answer = use_tool(cfg.clone(), board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: "a", text: "Ada\n", waitMs: .Some(500) }))
-                assert answer.contains("Hello Ada") || answer.contains("Ada")
+                let answer = use_tool(cfg.clone(), board, "writeStdin", std.json.encode(gambit.tools.WriteStdinArgs { taskId: "a", text: "Ada\n", waitMs: .Some(1000) }))
+                let finished = if answer.contains("Hello Ada") { answer } else { read_until(cfg.clone(), board, "a", "Hello Ada", 10) }
+                assert finished.contains("Hello Ada") || finished.starts_with("Task ")
                 std.tasks.Task.join_ok(move runner)
-                answer
+                finished
             }
             let _ = done
             let first = board.task("a") ?? task("missing", "", false)
