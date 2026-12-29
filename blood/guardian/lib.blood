@@ -48,6 +48,16 @@ fn Called.matches(one: Called, call: gambit.providers.ToolCall) -> bool {
     one.tool == call.function.name && one.arguments == call.function.arguments
 }
 
+/// What decides about a call right now: the mode, the rules and the open conversation.
+@derive(std.Eq, std.Show)
+pub struct Live {
+    pub mode: gambit.permissions.Mode,
+    pub ruling: Option<gambit.permissions.Ruling>,
+    pub session: str,
+    pub root: str,
+    pub agent: str = "",
+}
+
 /// What one conversation remembers about the reviewer.
 pub struct State {
     pub enabled: bool = false,
@@ -129,22 +139,22 @@ fn record_usage(context: Context, model: str, usage: gambit.providers.Usage) -> 
 /// call once. An unreadable answer, an error, the time limit or a stop by the user falls back to
 /// the question to the user.
 pub fn decide(
-    mode: gambit.permissions.Mode,
-    ruling: Option<gambit.permissions.Ruling>,
     call: gambit.providers.ToolCall,
     facts: gambit.tools.CallFacts,
     context: Context,
     watch: Watch,
     stopped: || -> bool,
+    current: || -> Live,
 ) -> Judged needs { Reviewer, std.sys.Fs, std.sys.Clock } {
-    let base = gambit.permissions.decide(mode, ruling, facts)
+    let first = current()
+    let base = gambit.permissions.decide(first.mode, first.ruling, facts)
     let (always, because): (Option<str>, Option<str>) = match base.clone() {
         .Ask { always, because } => (always, because),
         _ => return Judged { outcome: base },
     }
     // Rules, hooks and unreadable rules that explicitly ask still ask the user. So does Plan mode:
     // what it asks about, such as a tool of a server, may change something.
-    if because.is_some() || mode is .Plan {
+    if because.is_some() || first.mode is .Plan {
         return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
     }
     let approved = watch.state.with { mut s =>
@@ -157,7 +167,11 @@ pub fn decide(
         Option.Some(one)
     }
     if approved is .Some(one) {
-        return Judged { outcome: .Allow, note: note_of(call, "allowed", "you approved it") }
+        let (same, live, mode_now) = now(facts, first, current)
+        if same && allow_stands(live, mode_now, watch.enabled()) {
+            return Judged { outcome: .Allow, note: note_of(call, "allowed", "you approved it") }
+        }
+        return Judged { outcome: dropped(move live) }
     }
     let (enabled, chosen, denials) = watch.state.with { s => (s.enabled, s.model.clone(), s.denials) }
     if !enabled || denials >= MAX_DENIALS || stopped() {
@@ -168,6 +182,7 @@ pub fn decide(
         return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
     }
     let host: Option<str> = if chosen.is_some() { .None } else { context.model_host.clone() }
+    let deadline = if context.limit_ns == 0 { 0 } else { std.perf.now_ns() + context.limit_ns }
     let request = gambit.providers.ChatRequest {
         model: model.clone(),
         system: SYSTEM.clone(),
@@ -175,7 +190,6 @@ pub fn decide(
         host,
         conversation: "auto-review-${context.session}",
     }
-    let deadline = if context.limit_ns == 0 { 0 } else { std.perf.now_ns() + context.limit_ns }
     let result: Result<gambit.providers.Turn, gambit.providers.ChatError> = try {
         Result.Ok(Reviewer.step(request, deadline, stopped)?)
     } catch {
@@ -201,16 +215,58 @@ pub fn decide(
     let .Some(read) = parse_answer(turn.message.content ?? "") else {
         return Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning }
     }
+    // What is allowed is decided again with the mode, rules, switch and conversation as they are
+    // now. Anything stricter wins, and an answer for another conversation is dropped.
+    let (same, live, mode_now) = now(facts, first, current)
+    let enabled_now = watch.enabled()
+    if !same {
+        return Judged { outcome: dropped(move live), usage: .Some(usage), warning }
+    }
     match read.action {
-        .Allow => Judged { outcome: .Allow, note: note_of(call, "allowed", read.reason), usage: .Some(usage), warning },
-        .Ask => Judged { outcome: .Ask { always: always.clone(), because: because.clone() }, usage: .Some(usage), warning },
+        .Allow => {
+            if allow_stands(live, mode_now, enabled_now) {
+                Judged { outcome: .Allow, note: note_of(call, "allowed", read.reason), usage: .Some(usage), warning }
+            } else {
+                Judged { outcome: dropped(move live), usage: .Some(usage), warning }
+            }
+        }
+        .Ask => {
+            let outcome: gambit.permissions.Outcome = if live is .Deny { live } else { gambit.permissions.Outcome.Ask { always: always.clone(), because: because.clone() } }
+            Judged { outcome, usage: .Some(usage), warning }
+        }
         .Deny => {
             watch.state.with { mut s =>
                 s.denials += 1
                 s.pending = .Some(Called.of(call))
             }
             let reason = "Permission denied for ${call.function.name} by auto-review: ${read.reason} Do not find another way around this denial; ask the user."
-            Judged { outcome: .Deny { reason }, note: note_of(call, "denied", read.reason), usage: .Some(usage), warning }
+            let outcome: gambit.permissions.Outcome = if live is .Deny { live } else { gambit.permissions.Outcome.Deny { reason } }
+            Judged { outcome, note: note_of(call, "denied", read.reason), usage: .Some(usage), warning }
         }
+    }
+}
+
+/// Reads the mode and rules as they are now, and whether the same conversation is still open.
+fn now(facts: gambit.tools.CallFacts, first: Live, current: || -> Live) -> (bool, gambit.permissions.Outcome, gambit.permissions.Mode) {
+    let again = current()
+    let same = again.session == first.session && again.root == first.root && again.agent == first.agent
+    (same, gambit.permissions.decide(again.mode, again.ruling, facts), again.mode)
+}
+
+/// Whether an allow still counts: the rules and mode still allow it, or still ask with no rule while
+/// the reviewer is on and not in Plan mode.
+fn allow_stands(live: gambit.permissions.Outcome, mode: gambit.permissions.Mode, enabled: bool) -> bool {
+    match live {
+        .Allow => true,
+        .Ask { because: .None, .. } => enabled && !(mode is .Plan),
+        _ => false,
+    }
+}
+
+/// A late answer for a conversation that is no longer open is dropped: never an allow.
+fn dropped(move live: gambit.permissions.Outcome) -> gambit.permissions.Outcome {
+    match live {
+        .Allow => .Ask { always: .None, because: .None },
+        other => other,
     }
 }
