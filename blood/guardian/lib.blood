@@ -143,6 +143,8 @@ pub struct Judged {
     pub usage: Option<gambit.providers.Usage> = .None,
     /// Why what it cost could not be written down.
     pub warning: str = "",
+    /// Nothing is decided yet: it needs a review, for which `decide` was not to wait.
+    pub needs_review: bool = false,
 }
 
 /// What came of asking the reviewer. Without `said` it counts as if nobody had been asked.
@@ -163,7 +165,8 @@ enum Way {
 ///
 /// `current` is read again after a review, however it ended, and the strictest of both times and the
 /// reviewer counts. `about` is only needed for a review. A call that was stopped or whose
-/// conversation is no longer open never becomes a question.
+/// conversation is no longer open never becomes a question. Without `may_wait` nobody is asked for a
+/// review; see `Judged.needs_review`.
 pub fn decide(
     call: gambit.providers.ToolCall,
     facts: gambit.tools.CallFacts,
@@ -172,6 +175,7 @@ pub fn decide(
     stopped: () -> bool,
     current: () -> Live,
     about: () -> Context,
+    may_wait: bool = true,
 ) -> Judged needs { Reviewer, std.sys.Fs, std.sys.Clock } {
     let before = current()
     let usual = gambit.permissions.decide(before.mode, before.ruling, facts)
@@ -199,6 +203,9 @@ pub fn decide(
         .User => Judged { outcome: usual },
         .Approved => Judged { outcome: .Allow, note: note_of(call, origin, "allowed", "you approved it") },
         .Review { model, era } => {
+            if !may_wait {
+                return Judged { outcome: cancelled(), needs_review: true }
+            }
             let found = review(call, origin, about(), model, watch, stopped)
             settle(call, facts, origin, usual, found, era, watch, stopped, current)
         }
@@ -258,6 +265,9 @@ fn settle(
 
 fn is_late(deadline: u64, stopped: () -> bool) -> bool { std.perf.now_ns() >= deadline || stopped() }
 
+/// How many times as long as for a review itself a call waits for its place.
+const PLACE_WAITS: u64 = 4
+
 /// Asks the reviewer once there is a place. With a limit on what may be spent, only one is at work:
 /// what it costs is known when the next one begins.
 fn review(
@@ -268,21 +278,22 @@ fn review(
     watch: Watch,
     stopped: () -> bool,
 ) -> Finding needs { Reviewer, std.sys.Fs, std.sys.Clock } {
-    let deadline = std.perf.now_ns() + context.limit_ns
     let book = gambit.usage.Book { data_dir: context.data_dir.clone(), session: origin.session.clone() }
     let .Some(board) = context.board else {
         let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
-        let found = ask_reviewer(call, origin, context, own_model, watch, book, tally, deadline, stopped)
+        let found = ask_reviewer(call, origin, context, own_model, watch, book, tally, std.perf.now_ns() + context.limit_ns, stopped)
         let _ = std.sync.Mutex.into_inner(move tally)
         return found
     }
     let is_limited = context.max_cost.is_some() || board.tally.with({ mut tally => tally.limited(book) })
     let places = if is_limited { gambit.agent.REVIEWS_AT_ONCE } else { 1 }
-    if !board.take_reviews(places, { => is_late(deadline, stopped) }) {
+    // Waiting for others is not the reviewer's fault, but has an end as well.
+    let patience = std.perf.now_ns() + context.limit_ns * PLACE_WAITS
+    if !board.take_reviews(places, { => is_late(patience, stopped) }) {
         return Finding {}
     }
     defer board.give_reviews(places)
-    ask_reviewer(call, origin, context, own_model, watch, book, board.tally, deadline, stopped)
+    ask_reviewer(call, origin, context, own_model, watch, book, board.tally, std.perf.now_ns() + context.limit_ns, stopped)
 }
 
 fn ask_reviewer(

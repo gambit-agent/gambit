@@ -26,7 +26,7 @@ Where a call would otherwise ask you (the permission mode asks and no rule speak
 The reviewer only stands in front of a question, and it never widens anything:
 
 - Hooks, `allowed-tools`, rules and the mode keep their order. Deny rules, explicit `ask` rules and Plan mode never reach the reviewer: what they ask about, they ask you. Auto-accept is unchanged.
-- It fails closed. An unreadable answer, an error, or about 30 seconds without an answer lead to the question to you, never to an allow. So does a call with more than 32 KB of arguments. In `gambit -p`, where nobody can answer, such a call is refused.
+- It fails closed. An unreadable answer, an error, or about 30 seconds without an answer, or two minutes in line behind other reviews, lead to the question to you, never to an allow. So does a call with more than 32 KB of arguments. In `gambit -p`, where nobody can answer, such a call is refused.
 - After the review the rules and the mode are read again, and the strictest counts. If you turn auto-review off meanwhile, its answer counts for nothing.
 - Stopping the turn, or an agent, ends its call without a question. So does opening another conversation, for calls of agents of the old one that somebody would have to decide about.
 - A denied call tells the model why and not to work around it. After 3 denials by the reviewer in one turn, the user is asked instead.

@@ -7,6 +7,8 @@ namespace gambit.agent
 
 /// How many reviews of calls by a model run at the same time, for all agents together.
 pub const REVIEWS_AT_ONCE: u64 = 8
+/// How many calls of agents are decided at the same time as long as they need no review.
+pub const DECIDED_AT_ONCE: u64 = 4
 /// Most output of a command that is kept while it runs; older output is dropped.
 const MAX_LIVE_OUTPUT: u64 = 200_000
 /// Longest result told without being asked for.
@@ -334,6 +336,8 @@ pub struct Pending {
 pub enum Step {
     Done(Response),
     User(Pending),
+    /// A reviewer has to look at it first, and that takes a while.
+    Review(Ask),
 }
 
 /// The answer to an `Ask`.
@@ -927,11 +931,13 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
     may_run
 }
 
-/// Decides about the calls of agents until the channel is closed, several at a time. Those that need
-/// the user wait for `ask_user` in a line of their own and hold up nobody else.
+/// Decides about the calls of agents until the channel is closed, several at a time. `decide` is told
+/// whether it may wait for a reviewer. Most calls need none, and those that do, or that need the user,
+/// wait in lines of their own and hold up nobody else.
 @inline
-pub fn Board.answer_asks(board: Board, workers: u64, decide: (move Ask) -> Step, ask_user: (Pending) -> Response) needs { std.tasks.Tasks } {
+pub fn Board.answer_asks(board: Board, workers: u64, reviewers: u64, decide: (move Ask, bool) -> Step, ask_user: (Pending) -> Response) needs { std.tasks.Tasks } {
     let questions = std.sync.Channel.new<Pending>(0)
+    let reviews = std.sync.Channel.new<Ask>(0)
     scope {
         let asker = fork {
             loop {
@@ -941,25 +947,37 @@ pub fn Board.answer_asks(board: Board, workers: u64, decide: (move Ask) -> Step,
                 board.answer(ticket, ask_user(pending))
             }
         }
+        let quick = std.num.max(workers, 1)
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..std.num.max(workers, 1) {
+        for n in 0..quick + std.num.max(reviewers, 1) {
+            // The last ones have the calls that the first ones could not decide.
+            let may_wait = n >= quick
             tasks.push_linear(fork {
                 loop {
-                    let received: Result<Ask, std.sync.ChannelClosed> = try board.asks.recv()
+                    let received: Result<Ask, std.sync.ChannelClosed> = if may_wait { try reviews.recv() } else { try board.asks.recv() }
                     let .Ok(ask) = received else { break }
                     let ticket = ask.ticket
-                    match decide(move ask) {
+                    match decide(move ask, may_wait) {
                         .Done(response) => board.answer(ticket, response),
                         .User(pending) => { let _ = questions.try_send(pending) }
+                        .Review(later) => { let _ = reviews.try_send(later) }
                     }
                 }
             })
         }
-        std.Vec.drain_with(move tasks, { move one => std.tasks.Task.join_ok(move one) })
+        let at_work = quick
+        std.Vec.drain_with(move tasks, { move one =>
+            std.tasks.Task.join_ok(move one)
+            at_work -= std.num.min(at_work, 1)
+            if at_work == 0 {
+                std.sync.Channel.close(reviews)
+            }
+        })
         std.sync.Channel.close(questions)
         std.tasks.Task.join_ok(move asker)
     }
     std.sync.Channel.release(move questions)
+    std.sync.Channel.release(move reviews)
 }
 
 /// Waits until `count` of the `REVIEWS_AT_ONCE` places for reviews are free, and takes them. All of

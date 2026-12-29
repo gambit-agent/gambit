@@ -21,7 +21,8 @@ pub struct RunSettings {
     pub spent_before: f64 = 0.0,
 }
 
-/// Decides for a user who is not there: what would be asked is denied.
+/// Decides for a user who is not there: what would be asked is denied. Nothing when it needs a review and
+/// must not wait for one.
 fn judge_call(
     settings: RunSettings,
     judge: gambit.permissions.Judge,
@@ -32,7 +33,8 @@ fn judge_call(
     advice: gambit.permissions.Advice,
     review: gambit.guardian.Watch,
     stopped: () -> bool,
-) -> gambit.agent.Verdict needs {
+    may_wait: bool = true,
+) -> Option<gambit.agent.Verdict> needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Clock,
@@ -47,10 +49,10 @@ fn judge_call(
     }
     facts.sandbox = gambit.sandbox.state_of(settings.workspace.sandbox)
     if !settings.allowed.is_empty() && !here.is_listed(settings.allowed, facts) {
-        return .Deny("${facts.tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(settings.allowed, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining.")
+        return .Some(.Deny("${facts.tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(settings.allowed, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining."))
     }
     if here.outside_bounds(limits, facts) is .Some(reason) {
-        return .Deny(reason.clone())
+        return .Some(.Deny(reason.clone()))
     }
     let judged = gambit.guardian.decide(call, facts, origin, review, stopped, { =>
         gambit.guardian.Live { mode: settings.mode, ruling: gambit.permissions.heed(here.ruling(facts), advice) }
@@ -63,7 +65,10 @@ fn judge_call(
             max_cost: settings.max_cost,
             spent_before: settings.spent_before,
         }
-    })
+    }, may_wait)
+    if judged.needs_review {
+        return .None
+    }
     if !judged.warning.is_empty() {
         std.sys.Stdio.eprintln("Warning: ${judged.warning}")
     }
@@ -71,19 +76,19 @@ fn judge_call(
         std.sys.Stdio.eprintln(judged.note)
     }
     match judged.outcome {
-        .Allow => .Allow,
-        .Deny(reason) => .Deny(reason.clone()),
+        .Allow => .Some(.Allow),
+        .Deny(reason) => .Some(.Deny(reason.clone())),
         .Ask { because, .. } => {
             let why = if because is .Some(text) { " ${text}" } else { "" }
-            .Deny("Permission denied for ${facts.tool}: it needs the user's approval, and nobody can answer in this run.${why}")
+            .Some(.Deny("Permission denied for ${facts.tool}: it needs the user's approval, and nobody can answer in this run.${why}"))
         },
     }
 }
 
 fn nobody() -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
 
-/// Answers a call of an agent of the run.
-fn answer_agent(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board, ask: gambit.agent.Ask, review: gambit.guardian.Watch) -> gambit.agent.Response needs {
+/// Answers a call of an agent of the run, unless it needs a review and must not wait for one.
+fn answer_agent(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board, move ask: gambit.agent.Ask, review: gambit.guardian.Watch, may_wait: bool) -> gambit.agent.Step needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Clock,
@@ -93,11 +98,12 @@ fn answer_agent(settings: RunSettings, judge: gambit.permissions.Judge, board: g
     http.HostLookup,
 } {
     if ask.is_question {
-        return .Consulted { result: nobody() }
+        return .Done(.Consulted { result: nobody() })
     }
-    provide { gambit.guardian.Reviewer.Live(board) } {
-        .Judged { verdict: judge_call(settings, judge, .Some(board), ask.origin, ask.call, ask.limits, ask.advice, review, { => !board.is_awaited(ask) }) }
+    let found = provide { gambit.guardian.Reviewer.Live(board) } {
+        judge_call(settings, judge, .Some(board), ask.origin, ask.call, ask.limits, ask.advice, review, { => !board.is_awaited(ask) }, may_wait)
     }
+    if found is .Some(verdict) { .Done(.Judged { verdict }) } else { .Review(ask) }
 }
 
 /// Answers the agents of the run until the channel is closed.
@@ -111,7 +117,7 @@ fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: 
     http.HostLookup,
     std.tasks.Tasks,
 } {
-    board.answer_asks(gambit.agent.REVIEWS_AT_ONCE, { move ask => .Done(answer_agent(settings, judge, board, ask, review)) }, { _ => .Consulted { result: nobody() } })
+    board.answer_asks(gambit.agent.DECIDED_AT_ONCE, gambit.agent.REVIEWS_AT_ONCE, { move ask, may_wait => answer_agent(settings, judge, board, move ask, review, may_wait) }, { _ => .Consulted { result: nobody() } })
 }
 
 /// Prints the turn, saves it, and answers for a user who is not there: what would be asked is
@@ -138,7 +144,7 @@ pub layer Headless(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        judge_call(settings, judge, board, gambit.agent.Origin { root: settings.workspace.root.clone(), session: session.id.clone() }, call, limits, advice, review, { => false })
+        judge_call(settings, judge, board, gambit.agent.Origin { root: settings.workspace.root.clone(), session: session.id.clone() }, call, limits, advice, review, { => false }) ?? .Deny(gambit.agent.CANCELLED_RESULT.clone())
     }
 
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { nobody() }

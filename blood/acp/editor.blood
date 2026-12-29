@@ -2,7 +2,8 @@
 namespace gambit.acp
 
 /// Decides about a call as hooks, rules, the mode and the reviewer say, and tells the user what the
-/// reviewer did. Also answers with the tool as rules name it.
+/// reviewer did. Also answers with the tool as rules name it, or with nothing when it needs a review
+/// and must not wait for one.
 fn assess(
     desk: Desk,
     ready: gambit.launch.Ready,
@@ -13,7 +14,8 @@ fn assess(
     advice: gambit.permissions.Advice,
     review: gambit.guardian.Watch,
     stopped: () -> bool,
-) -> (gambit.permissions.Outcome, str) needs {
+    may_wait: bool = true,
+) -> Option<(gambit.permissions.Outcome, str)> needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Clock,
@@ -26,7 +28,7 @@ fn assess(
     facts = board.typed_stdin(move facts)
     facts.sandbox = gambit.sandbox.state_of(ready.agent.workspace.sandbox)
     if judge.outside_bounds(limits, facts) is .Some(reason) {
-        return (.Deny(reason.clone()), facts.tool.clone())
+        return .Some((.Deny(reason.clone()), facts.tool.clone()))
     }
     let judged = gambit.guardian.decide(call, facts, origin, review, stopped, { =>
         let mode = desk.mode(origin.session)
@@ -34,14 +36,17 @@ fn assess(
     }, { =>
         let (model, model_host) = desk.model(origin.session)
         gambit.guardian.Context { data_dir: ready.data_dir.clone(), model, model_host, board: .Some(board) }
-    })
+    }, may_wait)
+    if judged.needs_review {
+        return .None
+    }
     if !judged.warning.is_empty() {
         std.sys.Stdio.eprintln("Warning: ${judged.warning}")
     }
     if !judged.note.is_empty() {
         desk.say(origin.session, "\n\n_${judged.note}_\n\n")
     }
-    (judged.outcome.clone(), facts.tool.clone())
+    .Some((judged.outcome.clone(), facts.tool.clone()))
 }
 
 /// Asks the user about a call, and keeps the rule when they always allow it.
@@ -95,7 +100,7 @@ fn judge_call(
     gambit.guardian.Reviewer,
 } {
     let origin = gambit.agent.Origin { root: ready.agent.workspace.root.clone(), session: session.clone() }
-    let (outcome, tool) = assess(desk, ready, board, origin, call, limits, advice, review, { => desk.is_stopping(session) })
+    let .Some((outcome, tool)) = assess(desk, ready, board, origin, call, limits, advice, review, { => desk.is_stopping(session) }) else { return .Deny(gambit.agent.CANCELLED_RESULT.clone()) }
     match outcome {
         .Allow => .Allow,
         .Deny(reason) => .Deny(reason.clone()),
@@ -110,6 +115,7 @@ fn judge_agent(
     board: gambit.agent.Board,
     review: gambit.guardian.Watch,
     move ask: gambit.agent.Ask,
+    may_wait: bool,
 ) -> gambit.agent.Step needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -122,9 +128,10 @@ fn judge_agent(
     if ask.is_question {
         return .User(gambit.agent.Pending { ask })
     }
-    let (outcome, tool) = provide { gambit.guardian.Reviewer.Live(board) } {
-        assess(desk, ready, board, ask.origin, ask.call, ask.limits, ask.advice, review, { => !board.is_awaited(ask) })
+    let assessed = provide { gambit.guardian.Reviewer.Live(board) } {
+        assess(desk, ready, board, ask.origin, ask.call, ask.limits, ask.advice, review, { => !board.is_awaited(ask) }, may_wait)
     }
+    let .Some((outcome, tool)) = assessed else { return .Review(ask) }
     match outcome {
         .Allow => .Done(.Judged { verdict: .Allow }),
         .Deny(reason) => .Done(.Judged { verdict: .Deny(reason.clone()) }),
@@ -231,7 +238,7 @@ fn answer_agents(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Boa
     http.HostLookup,
     std.tasks.Tasks,
 } {
-    board.answer_asks(gambit.agent.REVIEWS_AT_ONCE, { move ask => judge_agent(desk, ready, board, review, move ask) }, { pending => ask_for_agent(desk, ready, board, pending) })
+    board.answer_asks(gambit.agent.DECIDED_AT_ONCE, gambit.agent.REVIEWS_AT_ONCE, { move ask, may_wait => judge_agent(desk, ready, board, review, move ask, may_wait) }, { pending => ask_for_agent(desk, ready, board, pending) })
 }
 
 /// Shows a turn in the editor, saves it, and asks the user.

@@ -117,7 +117,7 @@ The model reads your message before its next step. In editors using ACP, a messa
 
 `/side <question>` (or `/btw <question>`) asks beside the main conversation, whether Gambit is working or idle. The answer comes in a view of its own, marked `SIDE`, which knows the main conversation up to then as the model saw it. The main turn goes on untouched in the background.
 
-- Write more questions in that view, also while it is still at work; they go to the same side conversation. **Esc** closes the view and stops the side conversation, never the main turn. The main conversation is as it was, with everything that happened meanwhile.
+- Write more questions in that view, also while it is still at work; they go to the same side conversation. **Esc** closes the view and stops the side conversation, never the main turn. A command such as `/cost` closes the view as well, but the side conversation goes on; `/side` opens it again. The main conversation is as it was, with everything that happened meanwhile.
 - `/side` alone opens the last side conversation again while Gambit is open.
 - A side conversation only looks. It can use `read`, `glob`, `grep`, `lsp`, `webFetch` and `webSearch` under the usual permission rules. It cannot change files, run commands, or start agents, in any permission mode; a call of another tool is refused before hooks hear of it.
 - Hooks that guard or change what it does still run: `PreToolUse`, `PostToolUse`, `PreModel`, `PostModel`, `PreCompact`, `PostCompact`, `PreConnect` and the like. Hooks that report the end of the main work, such as `Stop`, `SubagentStop` and their failures, do not run for a side conversation.

@@ -266,6 +266,44 @@ test "something is told only while its conversation is open" {
     })
 }
 
+test "calls that need no review go on, however many wait for one" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let is_reviewed = std.sync.Atomic.new(false)
+            scope {
+                let agents = fork {
+                    // More reviews than there are places, before anything else.
+                    for ticket in 1..=30u64 {
+                        let _ = board.asks.try_send(Ask { ticket, ..an_ask("a", ticket <= 20) })
+                    }
+                    let end = std.perf.now_ns() + 5_000_000_000
+                    while board.state.with({ mut state => state.answers.len() }) < 10 && std.perf.now_ns() < end {
+                        board.pause()
+                    }
+                    let quick = board.state.with { mut state => state.answers.len() == 10 && !state.answers.any({ one => one.0 <= 20 }) }
+                    is_reviewed.store(true, .Release)
+                    std.sync.Channel.close(board.asks)
+                    quick
+                }
+                // A question stands for a call that needs a review here.
+                board.answer_asks(2, 3, { move ask, may_wait =>
+                    if ask.is_question && !may_wait {
+                        Step.Review(ask)
+                    } else {
+                        while ask.is_question && !is_reviewed.load(.Acquire) {
+                            board.pause()
+                        }
+                        Step.Done(.Judged { verdict: .Allow })
+                    }
+                }, { _ => .Judged { verdict: .Allow } })
+                assert std.tasks.Task.join_ok(move agents)
+            }
+            // Nobody is forgotten when the end comes meanwhile.
+            assert board.state.with { mut state => state.answers.len() == 30 }
+        })
+    }
+}
+
 test "calls that need no user go on, however many wait for one" {
     provide { std.tasks.PoolTasks } {
         assert with_board({ board =>
@@ -289,7 +327,7 @@ test "calls that need no user go on, however many wait for one" {
                     std.sync.Channel.close(board.asks)
                     before
                 }
-                board.answer_asks(2, { move ask => if ask.is_question { Step.User(Pending { ask }) } else { Step.Done(.Judged { verdict: .Allow }) } }, { _ =>
+                board.answer_asks(2, 2, { move ask, _ => if ask.is_question { Step.User(Pending { ask }) } else { Step.Done(.Judged { verdict: .Allow }) } }, { _ =>
                     let now = asked.fetch_add(1, .SeqCst) + 1
                     most.store(std.num.max(now, most.load(.SeqCst)), .SeqCst)
                     let _: Result<u64, std.sync.ChannelClosed> = try answered.recv()

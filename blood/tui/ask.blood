@@ -70,7 +70,8 @@ fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, mov
 }
 
 /// Decides about a call as hooks, rules, the mode and the reviewer say, and tells the user what the
-/// reviewer did. Also answers with the tool as rules name it.
+/// reviewer did. Also answers with the tool as rules name it, or with nothing when it needs a review
+/// and must not wait for one.
 fn Desk.assess(
     desk: Desk,
     ready: gambit.launch.Ready,
@@ -79,7 +80,8 @@ fn Desk.assess(
     limits: Vec<Vec<gambit.tools.Active>>,
     advice: gambit.permissions.Advice,
     stopped: () -> bool,
-) -> (gambit.permissions.Outcome, str) needs {
+    may_wait: bool = true,
+) -> Option<(gambit.permissions.Outcome, str)> needs {
     terminal.TermWakeSys,
     std.sys.Fs,
     std.sys.Clock,
@@ -92,14 +94,17 @@ fn Desk.assess(
     facts = desk.board.typed_stdin(move facts)
     facts.sandbox = gambit.sandbox.state_of(ready.agent.workspace.sandbox)
     if judge.outside_bounds(limits, facts) is .Some(reason) {
-        return (.Deny(reason.clone()), facts.tool.clone())
+        return .Some((.Deny(reason.clone()), facts.tool.clone()))
     }
     let judged = gambit.guardian.decide(call, facts, origin, desk.review, stopped, { =>
         gambit.guardian.Live { mode: current_mode(desk.controls), ruling: gambit.permissions.heed(judge.ruling(facts), advice), is_open: desk.board.is_open(origin.session) }
     }, { =>
         let (model, model_host) = desk.board.model()
         gambit.guardian.Context { data_dir: ready.data_dir.clone(), model, model_host, board: .Some(desk.board) }
-    })
+    }, may_wait)
+    if judged.needs_review {
+        return .None
+    }
     // Another conversation is not told what this one has cost, or what was decided in it.
     let _ = desk.board.while_open(origin.session, { =>
         if judged.usage is .Some(spent) {
@@ -113,7 +118,7 @@ fn Desk.assess(
             tell(desk.line, if origin.asked.is_empty() { Msg.Note { text: judged.note.clone() } } else { Msg.Agent { id: origin.agent.clone(), event: gambit.agent.Event.Notice { text: judged.note.clone() } } })
         }
     })
-    (judged.outcome.clone(), facts.tool.clone())
+    .Some((judged.outcome.clone(), facts.tool.clone()))
 }
 
 /// Asks the user about a call, and keeps the rule when they always allow it.
@@ -164,7 +169,7 @@ fn Desk.judge(
     gambit.guardian.Reviewer,
 } {
     let origin = gambit.agent.Origin { root: ready.agent.workspace.root.clone(), session: session.clone() }
-    let (outcome, tool) = desk.assess(ready, origin, call, limits, advice, { => is_stopping(desk.controls) })
+    let .Some((outcome, tool)) = desk.assess(ready, origin, call, limits, advice, { => is_stopping(desk.controls) }) else { return .Deny(gambit.agent.CANCELLED_RESULT.clone()) }
     match outcome {
         .Allow => .Allow,
         .Deny(reason) => .Deny(reason.clone()),
@@ -173,7 +178,7 @@ fn Desk.judge(
 }
 
 /// Decides about a call of an agent as far as that is possible without the user.
-fn Desk.judge_agent(desk: Desk, ready: gambit.launch.Ready, move ask: gambit.agent.Ask) -> gambit.agent.Step needs {
+fn Desk.judge_agent(desk: Desk, ready: gambit.launch.Ready, move ask: gambit.agent.Ask, may_wait: bool) -> gambit.agent.Step needs {
     terminal.TermWakeSys,
     std.sys.Fs,
     std.sys.Clock,
@@ -185,9 +190,10 @@ fn Desk.judge_agent(desk: Desk, ready: gambit.launch.Ready, move ask: gambit.age
     if ask.is_question {
         return .User(gambit.agent.Pending { ask })
     }
-    let (outcome, tool) = provide { gambit.guardian.Reviewer.Live(desk.board) } {
-        desk.assess(ready, ask.origin, ask.call, ask.limits, ask.advice, { => !desk.board.is_awaited(ask) })
+    let assessed = provide { gambit.guardian.Reviewer.Live(desk.board) } {
+        desk.assess(ready, ask.origin, ask.call, ask.limits, ask.advice, { => !desk.board.is_awaited(ask) }, may_wait)
     }
+    let .Some((outcome, tool)) = assessed else { return .Review(ask) }
     match outcome {
         .Allow => .Done(.Judged { verdict: .Allow }),
         .Deny(reason) => .Done(.Judged { verdict: .Deny(reason.clone()) }),
