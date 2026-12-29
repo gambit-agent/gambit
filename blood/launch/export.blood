@@ -1,0 +1,285 @@
+/// `/export [full] [file]`: the conversation as Markdown, for people to read and keep.
+namespace gambit.launch
+
+/// Splits what follows `/export` into whether thinking and full tool output go in, and the file.
+pub fn parse_export(argument: str) -> (bool, str) {
+    let text = argument.trim().clone()
+    if text == "full" {
+        return (true, "")
+    }
+    if text.starts_with("full ") {
+        return (true, text[5..].trim().clone())
+    }
+    (false, text)
+}
+
+fn local_date() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now.ns + offset * 1_000_000_000 }), "%Y-%m-%d")
+}
+
+fn default_file(title: str, date: str) -> str {
+    let slug = if title.trim().is_empty() { "conversation" } else { gambit.memory.slug(title) }
+    "${slug}-${date}.md"
+}
+
+/// `dir/name`, or the first such name with a number that is free.
+fn free_path(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = gambit.paths.join(dir, name)
+    if !gambit.files.exists(path) {
+        return .Some(path)
+    }
+    let stem = if name.ends_with(".md") { name[0..name.len() - 3].clone() } else { name.clone() }
+    let ending = if name.ends_with(".md") { ".md" } else { "" }
+    for number in 2..10_000u64 {
+        let candidate = gambit.paths.join(dir, "${stem}-${number}${ending}")
+        if !gambit.files.exists(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+fn longest_backticks(text: str) -> u64 {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for c in text.chars() {
+        if c == '`' {
+            run += 1
+            longest = std.num.max(longest, run)
+        } else {
+            run = 0
+        }
+    }
+    longest
+}
+
+/// A fence longer than any backticks in `text`, so the content cannot close it.
+fn fenced(mut lines: Vec<str>, info: str, text: str) {
+    let fence = std.text.repeat("`", std.num.max(3, longest_backticks(text) + 1))
+    lines.push("${fence}${info}")
+    for line in text.lines() {
+        lines.push(line.clone())
+    }
+    lines.push(fence)
+}
+
+/// Prose as it is, with a fence that was left open closed, so it cannot swallow what follows.
+fn close_fences(text: str) -> str {
+    let open: u8 = 0
+    let width: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim_start()
+        let marker = if trimmed.starts_with("```") { '`' } else if trimmed.starts_with("~~~") { '~' } else { continue }
+        let run: u64 = 0
+        for c in trimmed.chars() {
+            if c == marker {
+                run += 1
+            } else {
+                break
+            }
+        }
+        if open == 0 {
+            open = if marker == '`' { 1 } else { 2 }
+            width = run
+        } else if (open == 1 && marker == '`') || (open == 2 && marker == '~') {
+            if run >= width {
+                open = 0
+                width = 0
+            }
+        }
+    }
+    if open == 0 {
+        return text.clone()
+    }
+    let marker = if open == 1 { "`" } else { "~" }
+    "${text}\n${std.text.repeat(marker, width)}"
+}
+
+fn quoted(mut lines: Vec<str>, text: str) {
+    if text.is_empty() {
+        lines.push(">")
+        return
+    }
+    for line in text.lines() {
+        lines.push("> ${line}")
+    }
+}
+
+fn status_text(status: str) -> str {
+    match status {
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        _ => "done",
+    }
+}
+
+fn pictures_text(data: gambit.session.Metadata) -> str {
+    let names: Vec<str> = []
+    for one in data.attachments {
+        if one.name.is_empty() {
+            names.push("image")
+        } else {
+            names.push(one.name.clone())
+        }
+    }
+    if names.is_empty() { "" } else { "**Images:** ${std.text.join(names, ", ")}" }
+}
+
+/// What the header of an export says.
+@derive(std.Eq, std.Show)
+pub struct ExportInfo {
+    pub title: str,
+    pub model: str,
+    pub folder: str,
+    pub date: str,
+}
+
+/// The conversation as one Markdown document. `info` fills the header; `changes` are the files the
+/// conversation changed, when they are still known.
+pub fn export_markdown(
+    records: Vec<gambit.session.Record>,
+    info: ExportInfo,
+    changes: Vec<gambit.changes.FileChange>,
+    full: bool,
+) -> str {
+    let lines: Vec<str> = []
+    let shown = if info.title.trim().is_empty() { "Conversation" } else { info.title.trim().clone() }
+    lines.push("# ${shown}")
+    lines.push("")
+    lines.push("- **Date:** ${info.date}")
+    lines.push("- **Model:** ${info.model}")
+    lines.push("- **Folder:** ${info.folder}")
+    lines.push("")
+    lines.push("> This export can contain secrets from the conversation.")
+    lines.push("")
+    for record in records {
+        let data = (record.metadata ?? gambit.session.Metadata {}).clone()
+        if data.compactionSummary ?? false {
+            lines.push("> **Compaction point.** Older messages above were summarized so the model could go on from this:")
+            quoted(mut lines, record.content.trim().clone())
+            lines.push("")
+            continue
+        }
+        if record.hidden ?? false {
+            continue
+        }
+        if data.localOutput ?? false {
+            continue
+        }
+        match record.role {
+            "user" => {
+                let text = record.content.trim().clone()
+                let pictures = pictures_text(data)
+                if text.is_empty() && pictures.is_empty() {
+                    continue
+                }
+                lines.push("## User")
+                lines.push("")
+                if !text.is_empty() {
+                    lines.push(close_fences(text))
+                    lines.push("")
+                }
+                if !pictures.is_empty() {
+                    lines.push(pictures)
+                    lines.push("")
+                }
+            }
+            "assistant" => {
+                if full {
+                    let thinking = (data.reasoningText ?? "").trim().clone()
+                    if !thinking.is_empty() {
+                        lines.push("### Thinking")
+                        lines.push("")
+                        lines.push(close_fences(thinking))
+                        lines.push("")
+                    }
+                }
+                let text = gambit.session.spoken_text(record).trim().clone()
+                if !text.is_empty() {
+                    lines.push("## Gambit")
+                    lines.push("")
+                    lines.push(close_fences(text))
+                    lines.push("")
+                }
+            }
+            "tool" => {
+                let tool = (data.toolName ?? "tool").clone()
+                let call = gambit.providers.ToolCall {
+                    id: (data.toolCallId ?? "tool").clone(),
+                    kind: "function",
+                    function: gambit.providers.FunctionCall { name: tool, arguments: gambit.session.arguments_text(data) },
+                }
+                let named = gambit.files.shorten(gambit.files.one_line(call_name(call)), 160)
+                let status = status_text(data.toolStatus ?? "completed")
+                lines.push("- ${named} — ${status}")
+                lines.push("")
+                if full {
+                    let output = gambit.session.replayed_result(data)
+                    if !output.trim().is_empty() {
+                        fenced(mut lines, "text", output)
+                        lines.push("")
+                    }
+                }
+            }
+            _ => {
+                let text = record.content.trim().clone()
+                if text.is_empty() {
+                    continue
+                }
+                lines.push("> **Gambit notice:**")
+                quoted(mut lines, text)
+                lines.push("")
+            }
+        }
+    }
+    if !changes.is_empty() {
+        lines.push("## Changes")
+        lines.push("")
+        for change in changes {
+            let patch = change.patch()
+            if patch.is_empty() {
+                continue
+            }
+            lines.push("### ${change.path}")
+            lines.push("")
+            fenced(mut lines, "diff", patch)
+            lines.push("")
+        }
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Writes the conversation as Markdown. Answers with what to tell the user and whether it worked.
+pub fn export_conversation(ready: Ready, session: gambit.session.Session, argument: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let (full, name) = parse_export(argument)
+    let records = session.records() catch {
+        error => return (error.message.clone(), false)
+    }
+    if !records.any({ record => !(record.hidden ?? false) && !record.content.trim().is_empty() }) {
+        return ("There is nothing to export yet.", false)
+    }
+    let model = if ready.agent.model.is_empty() { "not chosen" } else { ready.agent.model.clone() }
+    let root = ready.agent.workspace.root.clone()
+    let info = ExportInfo { title: gambit.session.title_of(records), model, folder: root.clone(), date: local_date() }
+    let changes = gambit.changes.list(gambit.changes.folder_of(ready.data_dir, session.id), root)
+    let text = export_markdown(records, info, changes, full)
+    let path = if name.is_empty() {
+        match free_path(root, default_file(info.title, info.date)) {
+            .Some(found) => found,
+            .None => return ("Could not find a free file name for the export.", false),
+        }
+    } else {
+        let wanted = gambit.paths.resolve(root, name)
+        if gambit.files.exists(wanted) {
+            return ("${wanted} already exists. Nothing was written; choose another file name.".clone(), false)
+        }
+        wanted
+    }
+    gambit.files.save(path, text) catch {
+        error => return ("Could not write ${path}: ${std.text.show(error.kind)}".clone(), false)
+    }
+    ("Exported the conversation to ${path}. Check it before sharing: it can contain secrets.".clone(), true)
+}

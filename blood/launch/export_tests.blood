@@ -1,0 +1,71 @@
+namespace gambit.launch
+
+priv fn export_record(role: str, content: str, metadata: Option<gambit.session.Metadata>) -> gambit.session.Record {
+    gambit.session.Record { role: role.clone(), content: content.clone(), metadata: metadata.clone() }
+}
+
+test "export writes the conversation, marks compaction, names images and closes fences" {
+    let tool = gambit.session.Metadata {
+        toolCallId: .Some("c1"),
+        toolName: .Some("read"),
+        toolArgs: .Some(std.json.Value.parse("{\"path\":\"a.ts\"}")?),
+        toolResult: .Some(std.json.Value.Str { value: "FULL OUTPUT\n```\nmore" }),
+        toolStatus: .Some("completed"),
+    }
+    let shot = gambit.session.Metadata {
+        attachments: [gambit.session.Attachment { name: "shot.png", mediaType: "image/png", data: "QUJD", size: 3 }],
+    }
+    let records: Vec<gambit.session.Record> = [
+        export_record("user", "Show me:\n```\nconst x = 1", .Some(shot)),
+        export_record("assistant", "", .Some(gambit.session.Metadata { reasoningText: .Some("THINKING") })),
+        export_record("tool", "read: done", .Some(tool)),
+        export_record("assistant", "Done.\n```js\nlet y = 2\n```", .Some(gambit.session.Metadata { reasoningText: .Some("THINKING") })),
+        export_record("user", "[Context compaction] SUMMARY_TEXT", .Some(gambit.session.Metadata { compactionSummary: .Some(true), keptMessages: .Some(1) })),
+        gambit.session.Record { role: "system", content: "Conversation title:\nMy Talk", hidden: .Some(true) },
+    ]
+    let change = gambit.changes.FileChange { path: "a.ts", before: .Some("old\n"), after: .Some("new\n```\ninside\n") }
+    let info = ExportInfo { title: "My Talk", model: "test/model", folder: "/w", date: "2026-12-29" }
+    let plain = export_markdown(records, info, [change], false)
+    assert plain.starts_with("# My Talk\n\n- **Date:** 2026-12-29\n- **Model:** test/model\n- **Folder:** /w\n")
+    assert plain.contains("> This export can contain secrets from the conversation.")
+    assert plain.contains("Show me:\n```\nconst x = 1\n```\n\n**Images:** shot.png")
+    assert plain.contains("Done.") && !plain.contains("THINKING") && !plain.contains("FULL OUTPUT")
+    assert plain.contains("**Images:** shot.png") && !plain.contains("QUJD")
+    assert plain.contains("- read: a.ts — done\n\n## Gambit")
+    assert plain.contains("**Compaction point.**") && plain.contains("> [Context compaction] SUMMARY_TEXT")
+    assert plain.contains("## Changes") && plain.contains("````diff") && plain.contains("+new")
+    assert !plain.contains("Conversation title")
+    let info = ExportInfo { title: "My Talk", model: "test/model", folder: "/w", date: "2026-12-29" }
+    let full = export_markdown(records, info, [], true)
+    assert full.contains("### Thinking") && full.contains("THINKING")
+    assert full.contains("````text\nFULL OUTPUT\n```\nmore\n````")
+}
+
+test "export picks a free name in the workspace, and never overwrites one that is taken" {
+    provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        ready.agent.model = "m"
+        let session = gambit.session.start("/data", "/w")?
+        session.add_user("Fix the parser")?
+        session.add_event(.Said { text: "Fixed." })?
+        session.set_title("Fix parser")?
+        let (text, ok) = export_conversation(ready, session, "")
+        assert ok && text.contains("fix-parser-") && text.ends_with(".md. Check it before sharing: it can contain secrets.")
+        let files = std.sys.Fs.list("/w")?
+        let made: Vec<str> = files.filter({ entry => entry.kind is .File }).map { entry => entry.name.clone() }
+        assert made.len() == 1 && made[0].starts_with("fix-parser-") && made[0].ends_with(".md")
+        let first = made[0].clone()
+        let (second, ok2) = export_conversation(ready, session, "")
+        assert ok2 && second != text && std.sys.Fs.list("/w")?.filter({ entry => entry.kind is .File }).len() == 2
+        let before = gambit.files.read("/w/${first}") ?? ""
+        let (refused, ok3) = export_conversation(ready, session, first)
+        assert !ok3 && refused.contains("already exists") && gambit.files.read(gambit.paths.join("/w", first)) == .Some(before)
+        let (made_again, ok4) = export_conversation(ready, session, "out/chat.md")
+        let made_path = gambit.paths.join("/w", "out/chat.md")
+        assert ok4 && made_again.contains("chat.md") && (gambit.files.read(made_path) ?? "").contains("# Fix parser")
+        let empty = gambit.session.start("/data2", "/w")?
+        let (none, ok5) = export_conversation(ready, empty, "")
+        assert !ok5 && none == "There is nothing to export yet."
+    }
+}
