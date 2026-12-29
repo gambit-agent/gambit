@@ -120,7 +120,7 @@ pub fn apply_choice(move caps: terminal.Caps, value: Option<str>) -> terminal.Ca
 }
 
 /// The way images are drawn. Auto needs the terminal's own answer; a forced way trusts the user.
-pub fn choose_mode(caps: terminal.Caps, placeholders: bool, feature_answered: bool) -> ImageMode {
+priv fn choose_mode(caps: terminal.Caps, placeholders: bool, feature_answered: bool) -> ImageMode {
     if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Zellij {
         return .Blocks
     }
@@ -173,8 +173,11 @@ pub fn probe_graphics_into(mut out: std.bytes.Bytes) {
     out.push_str("\u{1b}[?2;1;0S")
 }
 
-/// Queues the graphics probe with the next frame.
-pub fn Graphics.ask_graphics(mut g: Graphics) {
+/// Queues the graphics probe with the next frame, where the multiplexer lets it through.
+pub fn Graphics.ask_graphics(mut g: Graphics, caps: terminal.Caps) {
+    if caps.graphics_disabled || caps.in_screen || caps.mux is .Screen | .Tmux | .Zellij || caps.image_protocol is .Blocks {
+        return
+    }
     probe_graphics_into(mut g.pending)
 }
 
@@ -239,16 +242,16 @@ pub fn fit_cells(img_w: u32, img_h: u32, cols: u64, rows: u64, cell_w: u32, cell
     if img_w == 0 || img_h == 0 || cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 {
         return (0, 0)
     }
-    let cols = std.num.min(cols, MAX_PLACEHOLDER_CELLS)
-    let rows = std.num.min(rows, MAX_PLACEHOLDER_CELLS)
+    let lim_cols = std.num.min(cols, MAX_PLACEHOLDER_CELLS)
+    let lim_rows = std.num.min(rows, MAX_PLACEHOLDER_CELLS)
     let cw = cell_w.to_u64()
     let ch = cell_h.to_u64()
-    let share = std.f64.min(1.0, std.f64.min((cols * cw).to_f64() / img_w.to_f64(), (rows * ch).to_f64() / img_h.to_f64()))
+    let share = std.f64.min(1.0, std.f64.min((lim_cols * cw).to_f64() / img_w.to_f64(), (lim_rows * ch).to_f64() / img_h.to_f64()))
     let w_px = std.num.max(1u64, (img_w.to_f64() * share).round().to_u64())
     let h_px = std.num.max(1u64, (img_h.to_f64() * share).round().to_u64())
     let c = std.num.max(1u64, (w_px + cw - 1) / cw)
     let r = std.num.max(1u64, (h_px + ch - 1) / ch)
-    (std.num.min(c, cols).to_u32(), std.num.min(r, rows).to_u32())
+    (std.num.min(c, lim_cols).to_u32(), std.num.min(r, lim_rows).to_u32())
 }
 
 /// The 297 Kitty placeholder diacritics, from Kitty's `rowcolumn-diacritics.txt` (same table as
@@ -775,8 +778,7 @@ fn ensure_kitty(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, 
         return true
     }
     let id = g.assets[index].id
-    let picture = g.assets[index].picture.clone()
-    let raster = gambit.pictures.raster(picture.clone(), w, h) ?? return false
+    let raster = gambit.pictures.raster(g.assets[index].picture, w, h) ?? return false
     let rw = w
     let rh = h
     let current = raster
@@ -878,16 +880,16 @@ fn placements_of(s: AppState, d: tui.engine.Decl, l: tui.engine.Laid) -> Vec<Pla
             if band.layer != 0 {
                 continue
             }
-            let placed = false
-            for i in 0..out.len() {
+            let placed = for i in 0..out.len() {
                 let next = out[i]
                 if next.id == band.id && next.layer == band.layer && next.x == band.x && next.cols == band.cols
                     && next.full_rows == band.rows && next.src_row + next.rows == band.row && next.y + next.rows.to_u64() == band.y
                 {
                     out[i] = PlacedImage { rows: next.rows + 1, ..next }
-                    placed = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !placed {
                 out.push(PlacedImage {
