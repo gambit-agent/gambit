@@ -157,7 +157,7 @@ test "what a model thought goes back to it, with the whole answer or not at all"
     provide { Machine } {
         let session = start("/data", "/repo")?
         let own = gambit.providers.Original { model: "anthropic:m", items: "[1]" }
-        session.add_prompt("go", "")?
+        let _ = session.add_prompt("go", "")?
         session.add_event(.Thought { text: "hm", original: .Some(own.clone()), calls: 1 })?
         session.add_event(.ToolEnd { call: call("c1", "read", "{}"), preamble: .None, output: "x", status: .Completed })?
         // One of these two calls was never saved.
@@ -179,7 +179,7 @@ test "images are saved with their message, in the form of the TypeScript version
     provide { Machine } {
         let session = start("/data", "/repo")?
         let picture = gambit.providers.Picture { name: "a.png", mime: "image/png", data: "AAAA" }
-        session.add_prompt("look [Image #1]", "Time: x", [picture.clone()])?
+        let _ = session.add_prompt("look [Image #1]", "Time: x", [picture.clone()])?
         let messages = to_messages(session.records()?)
         assert messages[0].pictures == [picture] && (messages[0].content ?? "").starts_with("look [Image #1]\n\n<turn_context>")
         assert std.sys.Fs.read_text(session.transcript_path())?.contains("\"attachments\":[{\"id\":\"1\",\"name\":\"a.png\",\"mediaType\":\"image/png\",\"data\":\"AAAA\",\"size\":3}]")
@@ -215,5 +215,22 @@ test "calls of a script are kept for people, not for the model" {
         let messages = to_messages(records)
         assert records.len() == 2 && messages.len() == 2 && messages[0].tool_calls.len() == 1
         assert messages[0].tool_calls[0].function.name == "runScript" && messages[1].content == .Some("3")
+    }
+}
+
+test "a conversation is deleted with what is beside it, and nothing else is" {
+    provide { Machine } {
+        let (one, two) = (start("/data", "/repo")?, start("/data", "/repo")?)
+        one.add_user("a")?
+        two.add_user("b")?
+        std.sys.write_text("/data/conversations/${one.id}/usage.jsonl", "{}")?
+        remove("/data", one.id)?
+        assert !std.sys.Fs.exists("/data/conversations/${one.id}")? && two.records()?.len() == 1
+        // It is gone already.
+        remove("/data", one.id)?
+        for id in ["", ".", "..", "../conversations", two.id[0..8].clone(), "${two.id}/.."] {
+            assert (try remove("/data", id)).is_err()
+        }
+        assert two.records()?.len() == 1
     }
 }
