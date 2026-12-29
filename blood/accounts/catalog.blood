@@ -113,9 +113,26 @@ fn plain_name(id: str) -> str {
     std.text.join(parts.slice(0, if is_date { last } else if is_split_date { last - 2 } else { parts.len() }), "-")
 }
 
+/// Ollama calls a model without a tag the same as the one tagged `:latest`.
+fn ollama_tagged(name: str) -> str {
+    let at: Option<u64> = try { .Some(name.rfind("/")?) } catch { std.NotFound { .. } => .None }
+    let tail = if at is .Some(slash) { name[slash + 1..].clone() } else { name.clone() }
+    if tail.contains(":") { name.clone() } else { "${name}:latest" }
+}
+
 fn find_model(models: Vec<gambit.providers.ModelInfo>, id: str) -> Option<gambit.providers.ModelInfo> {
     if gambit.providers.find_listed(models, id) is .Some(found) {
         return .Some(found.clone())
+    }
+    let wanted = gambit.providers.model_name(id)
+    if wanted.provider == gambit.providers.Provider.Ollama {
+        let tagged = ollama_tagged(wanted.name)
+        for model in models {
+            let known = gambit.providers.model_name(model.id)
+            if known.provider == gambit.providers.Provider.Ollama && ollama_tagged(known.name) == tagged {
+                return .Some(model.clone())
+            }
+        }
     }
     let plain = plain_name(gambit.providers.without_routes(id))
     for model in models {
@@ -181,6 +198,10 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
     let own = if is_local { keys.fetch_models(model.provider) ?? [] } else { keys.known_models(model.provider) }
     if find_model(own, id) is .Some(found) && found.context_length > 0 {
         return found.context_length
+    }
+    // The same fallback the Ollama request uses when nothing is known.
+    if model.provider == gambit.providers.Provider.Ollama {
+        return gambit.providers.OLLAMA_FALLBACK_CONTEXT
     }
     keys.usual_window(model)
 }

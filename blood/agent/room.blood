@@ -180,13 +180,34 @@ fn summarize(
     Shortened { messages: .Some(compacted.messages) }
 }
 
+/// The window for one step, settled before the messages are fitted and sent. It is looked up when
+/// the model is a local one, which is told the window in every request, or once a conversation
+/// could fill a small one.
+fn Room.settle_window(mut room: Room, cfg: AgentConfig, model: str, estimated: u64) -> u64 needs { Model } {
+    let is_usual = model == cfg.model
+    let known = if is_usual { room.window } else { 0 }
+    if known > 0 {
+        return known
+    }
+    if estimated < ASK_ABOVE && gambit.providers.model_name(model).provider != gambit.providers.Provider.Ollama {
+        return 0
+    }
+    let found = window_of(model)
+    if is_usual {
+        room.window = found
+    }
+    found
+}
+
 /// The conversation to send to `model` with step `step`: as it is while it fits, or compacted.
-/// `reported` is what the provider counted for the step before, or 0.
+/// `window` is the one settled for this step, the same one the request is sent with. `reported` is
+/// what the provider counted for the step before, or 0.
 fn Room.fit(
     mut room: Room,
     cfg: AgentConfig,
     board: Option<Board>,
     model: str,
+    window: u64,
     move messages: Vec<gambit.providers.Message>,
     step: u64,
     reported: u64,
@@ -196,15 +217,9 @@ fn Room.fit(
     // Right after a compaction the provider's count still has what was removed.
     let counted = if room.last is .Some(last) && last + 1 == step { 0 } else { reported }
     let size = std.num.max(estimated, counted)
-    // A hook may send single steps to a model that takes in more or less.
-    let is_usual = model == cfg.model
-    if room.given_up || ((room.window == 0 || !is_usual) && size < ASK_ABOVE) {
+    if room.given_up || window == 0 {
         return messages
     }
-    if is_usual && room.window == 0 {
-        room.window = window_of(model)
-    }
-    let window = if is_usual { room.window } else { window_of(model) }
     let limit = window * FULL_AT / 100
     if size < limit {
         return messages

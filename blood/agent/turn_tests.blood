@@ -420,3 +420,40 @@ test "errors in changed files are told, and send a finished answer back twice at
     }
     assert std.sync.Mutex.into_inner(move seen) == ["/w/src/a.ts"]
 }
+
+/// Answers with the window it was sent and tells which window it was asked for.
+layer Model.Windowed(seen: view std.sync.Mutex<Vec<u64>>, asks: view std.sync.Atomic<u64>, at: u64): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push(request.window) }
+        let text = if shown { "done" } else { "summary" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { let _ = bump(asks); at }
+}
+
+test "one window is settled before the messages are fitted and sent" {
+    let seen: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let asks = std.sync.Atomic.new(0u64)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Windowed(seen, asks, 40_000), Frontend.Print } {
+        // Even a short conversation tells a local model its window.
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "ollama:m0", max_steps: 2 }
+        let small = run_prompt(cfg.clone(), .None, [gambit.providers.user_message("hi")], "look")
+        assert small.error.is_none() && small.steps == 1
+        let first = seen.with { all => all.clone() }
+        assert first == [40_000] && asks.load(.Relaxed) == 1
+        // When the conversation is compacted, the summary and the step after it use the same window.
+        let long: Vec<gambit.providers.Message> = [
+            gambit.providers.user_message("word ".repeat(10_000)),
+            gambit.providers.assistant_message(.Some("word ".repeat(10_000)), []),
+            gambit.providers.user_message("word ".repeat(10_000)),
+        ]
+        let compacted = run_prompt(cfg, .None, long, "go")
+        assert compacted.error.is_none() && compacted.steps == 1
+        let second = seen.with { all => all.clone() }
+        assert second.len() == 3 && second[1] == 40_000 && second[2] == 40_000 && asks.load(.Relaxed) == 2
+        assert std.sync.Mutex.into_inner(move seen).len() == 3
+    }
+}
