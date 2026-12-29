@@ -66,7 +66,7 @@ test "viewImage opens pictures under the rules of read" {
         let hidden = alone(W, "viewImage", "{\"path\":\"pic.png\"}", { _, _ => false }, { => false })
         assert !hidden.ok && hidden.text.starts_with("Access denied")
         assert refused("viewImage", "{\"path\":\" \"}") == "Parameter \"path\" must be a non-empty string."
-        std.sys.Fs.write("/w/huge.png", Vec.filled<u8>(gambit.pictures.MAX_BYTES + 1, 0))?
+        std.sys.Fs.write("/w/huge.png", Vec.filled<u8>(gambit.image_ready.MAX_BYTES + 1, 0))?
         assert refused("viewImage", "{\"path\":\"huge.png\"}").contains("20 MB or smaller")
         assert call_facts("viewImage", "{\"path\":\"pic.png\"}") == CallFacts { tool: "viewImage", paths: ["pic.png"] }
     }
@@ -92,6 +92,29 @@ test "read shows numbered lines and paging" {
         assert page.contains("2: beta") && !page.contains("1: alpha") && page.contains("Use offset=3 to continue")
         assert refused("read", "{\"path\":\"a.txt\",\"offset\":9}").contains("out of range")
         assert refused("read", "{\"path\":\"nope.txt\"}") == "File not found: nope.txt"
+    }
+}
+
+test "paths with spaces around them open the trimmed file, and real spaces stay" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.write_text("/w/a.txt", "plain")?
+        std.sys.write_text("/w/ a.txt", "spaced")?
+        std.sys.write_text("/w/sub/x.txt", "sub")?
+        std.sys.Fs.write("/w/pic.png", png_bytes())?
+        std.sys.Fs.write("/w/ pic.png", png_bytes())?
+        assert ok("read", "{\"path\":\" a.txt \"}").contains("1: plain")
+        assert ok("read", "{\"path\":\"./ a.txt\"}").contains("1: spaced")
+        assert ok("write", "{\"path\":\" new.txt \",\"content\":\"x\"}") == "Wrote 1 bytes to new file new.txt."
+        assert ok("edit", "{\"path\":\" a.txt \",\"oldString\":\"plain\",\"newString\":\"P\"}").starts_with("Edited a.txt.")
+        assert ok("patchFile", "{\"path\":\" a.txt \",\"patch\":\"@@ -1 +1 @@\\n-P\\n+Q\\n\"}") == "Updated a.txt via patch."
+        assert ok("viewImage", "{\"path\":\" pic.png \"}") == "Viewed image pic.png (image/png, 1 KB)."
+        let real = call("viewImage", "{\"path\":\"./ pic.png\"}")
+        assert real.ok && real.pictures.len() == 1 && real.pictures[0].name == " pic.png"
+        assert ok("glob", "{\"pattern\":\"*.txt\",\"path\":\" sub \"}") == "sub/x.txt"
+        assert ok("grep", "{\"pattern\":\"sub\",\"path\":\" sub \"}") == "sub/x.txt:1:sub"
+        assert call_facts("read", "{\"path\":\" a.txt \"}").paths == ["a.txt"]
     }
 }
 
