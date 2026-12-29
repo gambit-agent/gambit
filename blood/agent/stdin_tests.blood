@@ -132,6 +132,69 @@ test "a terminal command runs on the board, takes input and is cancelled" {
     }
 }
 
+test "pending input follows line ends and control characters" {
+    assert pending_after("r", "m") == "rm"
+    assert pending_after("rm", " -rf /tmp/x\n") == ""
+    assert pending_after("rm", "\u{3}") == ""
+    assert pending_after("rm", "x") == "rmx"
+}
+
+test "pieces sent to a shell are checked as one line" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            let answers = scope {
+                let receiver = fork {
+                    for _ in 0..2u64 {
+                        loop {
+                            let seen = board.changed.count()
+                            if board.take_stdin_request(1) is .Some(req) {
+                                board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "", running: true })
+                                break
+                            }
+                            board.pause_since(seen)
+                        }
+                    }
+                }
+                let first = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"r\"}")
+                assert board.stdin_pending("a") == "r"
+                let facts = board.typed_stdin(gambit.tools.call_facts("writeStdin", "{\"taskId\":\"a\",\"text\":\"m -rf /tmp/x\"}"))
+                assert facts.typed == "rm -rf /tmp/x"
+                let second = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"m -rf /tmp/x\"}")
+                assert board.stdin_pending("a") == "rm -rf /tmp/x"
+                std.tasks.Task.join_ok(move receiver)
+                (first, second)
+            }
+            assert answers.0.starts_with("status: running") && answers.1.starts_with("status: running")
+        })
+        assert ran
+    }
+}
+
+test "a terminal command ends when its conversation ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-tty-stop-all")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+        let ran = with_board({ board =>
+            let long = gambit.tools.Command { text: "sleep 30; echo late > late.txt", folder: root.clone(), timeout_ms: .None, tty: true }
+            board.add(Task { id: "b", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command: long, data_dir: "" })
+            assert board.begin(1, 1)
+            scope {
+                let runner = fork { carry_out(board, 1) }
+                wait_ms(300)
+                board.stop_all("s")
+                std.tasks.Task.join_ok(move runner)
+            }
+            assert (board.task("b") ?? task("missing", "", false)).status == TaskStatus.Cancelled
+            wait_ms(500)
+            assert !(std.sys.Fs.exists("${root}/late.txt") ?? true)
+        })
+        assert ran
+    }
+}
+
 test "a terminal command is shown as ended after a restart" {
     provide { std.sys.Host, Archive.Nothing } {
         let dir = std.r#test.TempDir.with_prefix("gambit-tty-saved")?

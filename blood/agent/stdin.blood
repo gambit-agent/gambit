@@ -9,6 +9,21 @@ struct StdinSlot {
     replies: Vec<(u64, gambit.tools.StdinReply)> = [],
     next: u64 = 1,
     open: bool = true,
+    /// Text sent since the last line end, still in the shell's input line.
+    pending: str = "",
+}
+
+/// What stays on the shell's input line after `text` is typed after `pending`.
+fn pending_after(pending: str, text: str) -> str {
+    let whole = "${pending}${text}"
+    let start: u64 = 0
+    for i in 0..whole.len() {
+        let b = whole.byte(i)
+        if b == '\n' || b == '\r' || b == 3 || b == 4 {
+            start = i + 1
+        }
+    }
+    whole[start..].clone()
 }
 
 fn open_stdin(mut state: BoardState, number: u64, task_id: str) {
@@ -19,6 +34,7 @@ fn close_stdin_state(mut state: BoardState, number: u64) {
     let .Some(i) = find_stdin_number(state, number) else { return }
     state.stdin[i].open = false
     state.stdin[i].requests = []
+    state.stdin[i].pending = ""
 }
 
 fn find_stdin_number(state: BoardState, number: u64) -> Option<u64> {
@@ -27,6 +43,27 @@ fn find_stdin_number(state: BoardState, number: u64) -> Option<u64> {
 
 fn find_stdin_task(state: BoardState, task_id: str) -> Option<u64> {
     state.stdin.find_index { slot => slot.task_id == task_id }
+}
+
+/// Text sent to the command since the last line end, still in the shell's input line.
+pub fn Board.stdin_pending(board: Board, task_id: str) -> str {
+    board.state.with { mut state =>
+        let .Some(i) = find_stdin_task(state, task_id) else { return "" }
+        state.stdin[i].pending.clone()
+    }
+}
+
+/// What a `writeStdin` call will put on the shell's current line, including pieces sent before.
+pub fn Board.typed_stdin(board: Board, move facts: gambit.tools.CallFacts) -> gambit.tools.CallFacts {
+    if facts.tool != "writeStdin" || facts.target.is_empty() {
+        return facts
+    }
+    let pending = board.stdin_pending(facts.target)
+    if pending.is_empty() {
+        return facts
+    }
+    facts.typed = "${pending}${facts.command}"
+    facts
 }
 
 /// The next request for the command with this number, or `.None`.
@@ -62,6 +99,8 @@ pub fn Board.write_stdin(board: Board, task_id: str, text: str, wait_ms: u64) ->
         }
         let id = state.stdin[i].next
         state.stdin[i].next += 1
+        let pending = state.stdin[i].pending.clone()
+        state.stdin[i].pending = pending_after(pending, text)
         state.stdin[i].requests.push(gambit.tools.StdinRequest { id, text: text.clone(), wait_ms })
         .Ok(id)
     }
