@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- After `/mcp login`, the browser shows a page in the style of Gambit's website. It says which server you signed in to, or why it did not work and how to try again.
+
 ### Fixed
 - The last output of a command is no longer lost when the command was silent for a while, left something running in the background and ended right after it.
 
