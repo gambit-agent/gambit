@@ -119,6 +119,8 @@ fn text_argument(name: str, args: [lua.Value]) -> str fails { lua.Error } {
     args[0].to_str() ?? fail lua.Error.host("${name} needs a text, not a ${args[0].type_name()}")
 }
 
+const CALL_FORM: str = "each call for call_all is a table with the name of the tool and its arguments: { \"read\", { path = \"a.txt\" } }"
+
 const FUNCTIONS: [str; 5] = ["call", "call_all", "lines", "from_json", "to_json"]
 
 layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Caller, Crew } {
@@ -145,14 +147,22 @@ layer Functions(progress: view std.sync.Mutex<Progress>): lua.Host needs { Calle
                 }
                 let .Some(listed) = items_of(entries) else { fail lua.Error.host("call_all needs a list of calls") }
                 for one in listed {
-                    let .Table(parts) = one else { fail lua.Error.host("each call for call_all is a table: { \"read\", { path = \"a.txt\" } }") }
+                    let .Table(parts) = one else { fail lua.Error.host(CALL_FORM) }
                     let (called, arguments): (Option<lua.Value>, Option<lua.Value>) = (.None, .None)
                     for part in parts {
                         match part.key.as_i64() {
                             .Some(1) => called = .Some(part.value.clone()),
                             .Some(2) => arguments = .Some(part.value.clone()),
-                            _ => (),
+                            // Models like to name the two.
+                            _ => match part.key.to_str() ?? "" {
+                                "name" | "tool" => called = .Some(part.value.clone()),
+                                "arguments" | "args" => arguments = .Some(part.value.clone()),
+                                _ => fail lua.Error.host(CALL_FORM),
+                            },
                         }
+                    }
+                    if called.is_none() {
+                        fail lua.Error.host(CALL_FORM)
                     }
                     calls.push(wanted(called, arguments)?)
                 }
