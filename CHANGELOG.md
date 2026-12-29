@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] — 2026-12-28
+
 ### Added
 - `Fastest (nitro)` for models of OpenRouter, in the dialog after `/model`: the host with the most tokens per second, which can cost more.
 - Gambit can be installed with Homebrew and Scoop. See [INSTALL.md](INSTALL.md#package-managers).
@@ -15,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit update` no longer replaces a program that Homebrew, Scoop or the package manager of a Linux system installed. It says whether there is a new release and how to get it there.
 
 ### Fixed
+- Gambit often noticed the end of an answer up to 0.1 seconds late, at every step of every agent. The same happened with commands and other work it waits for.
+- In WSL, a conversation in a trusted folder began more than half a second late, because Gambit searched all folders of Windows for language servers. It now only looks for those the project has files for.
+- A workflow with 1,000 agents has less work to do beside them. When models answer at once, it takes less than half the time.
 - Model ids that end in `:nitro`, `:floor`, `:exacto` or `:online` are known as the model they belong to. Conversations with them were shortened far too early, their options could not be set, and editors refused them.
 
 ## [0.27.0] — 2026-12-28
