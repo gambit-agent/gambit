@@ -673,3 +673,59 @@ test "a PreModel hook that switches from a blind model to a seeing one sends sav
         assert std.sync.Mutex.into_inner(move seen) == [(true, 1, 1, 1)]
     }
 }
+
+/// A conversation in which the user attached a picture and tools brought `sizes.len()` more.
+priv fn with_tool_pictures(sizes: Vec<u64>) -> Vec<gambit.providers.Message> {
+    let out: Vec<gambit.providers.Message> = [gambit.providers.Message { pictures: [gambit.providers.Picture { name: "mine.png", mime: "image/png", data: "QUFB" }], ..gambit.providers.user_message("look") }]
+    for i in 0..sizes.len() {
+        let call = gambit.providers.ToolCall { id: "${i}", kind: "function", function: gambit.providers.FunctionCall { name: "viewImage", arguments: "{}" } }
+        let data = std.bytes.Bytes.new()
+        data.resize(sizes[i], 'A')
+        out.push(gambit.providers.assistant_message(.None, [call]))
+        out.push(gambit.providers.Message { pictures: [gambit.providers.Picture { name: "${i}.png", mime: "image/png", data: data.to_str() ?? "" }], ..gambit.providers.tool_message("${i}", "Viewed ${i}.png") })
+    }
+    out
+}
+
+/// Notes the names of the pictures of tool results in each request, and the text of the first result.
+layer Model.Names(seen: view std.sync.Mutex<Vec<(str, str)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let names: Vec<str> = []
+        for message in request.messages {
+            if message.role == "tool" {
+                for picture in message.pictures {
+                    names.push(picture.name.clone())
+                }
+            }
+        }
+        let first = (request.messages[2].content ?? "").clone()
+        seen.with { mut all => all.push((std.text.join(names, " "), first)) }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("fine"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "the oldest pictures of tools stay out of a request that has too many, several at a time" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+        let sent: Vec<str> = []
+        // Each has 2 MB: 20 MB fit, and beyond that three go at once.
+        for count in [10u64, 11u64, 12u64, 13u64] {
+            let seen: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+            let sizes: Vec<u64> = Vec.filled<u64>(count, 2_000_000)
+            let outcome = provide { Model.Names(seen) } { run_prompt(cfg, .None, with_tool_pictures(sizes), "and now?") }
+            // What is saved and shown stays whole.
+            assert outcome.messages[2].pictures.len() == 1 && outcome.messages[2].content == .Some("Viewed 0.png")
+            let all = std.sync.Mutex.into_inner(move seen)
+            sent.push(all[0].0.clone())
+            assert all[0].1.contains("left out") == (count > 10) && all[0].1.starts_with("Viewed 0.png")
+        }
+        assert sent == [
+            "0.png 1.png 2.png 3.png 4.png 5.png 6.png 7.png 8.png 9.png", "3.png 4.png 5.png 6.png 7.png 8.png 9.png 10.png",
+            "3.png 4.png 5.png 6.png 7.png 8.png 9.png 10.png 11.png", "5.png 6.png 7.png 8.png 9.png 10.png 11.png 12.png",
+        ]
+    }
+}

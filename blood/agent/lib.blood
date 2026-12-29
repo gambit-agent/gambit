@@ -381,20 +381,65 @@ pub fn sees_images_for(keys: gambit.accounts.Keys, model: str) -> bool needs { s
 /// Whether the model of this run can see images.
 pub fn sees_images(cfg: AgentConfig) -> bool needs { std.sys.Fs } { sees_images_for(cfg.keys, cfg.model) }
 
-/// Takes the pictures of tool results out of a request, keeping where they belong.
-fn hold_tool_pictures(mut messages: Vec<gambit.providers.Message>) -> Vec<(u64, Vec<gambit.providers.Picture>)> {
-    let held: Vec<(u64, Vec<gambit.providers.Picture>)> = []
-    for i in 0..messages.len() {
-        if messages[i].role == "tool" && !messages[i].pictures.is_empty() {
-            held.push((i, std.mem.take(mut messages[i].pictures)))
+/// Most pictures of tool results that go into one request, as bytes of base64. Providers refuse
+/// requests that are too large.
+const MAX_SENT_PICTURES: u64 = 20_000_000
+/// Beyond that, the oldest stay out in steps of this many bytes: leaving out some changes the start
+/// of the request, and with it everything the provider has cached.
+const LEFT_OUT_AT_ONCE: u64 = 5_000_000
+const LEFT_OUT: str = "[The images of this result are left out here, because the conversation has too many. Get them again if you still need them.]"
+
+/// What a request goes without, and where it belongs.
+struct Held {
+    at: u64,
+    pictures: Vec<gambit.providers.Picture>,
+    /// The text of the message, when the request says something else.
+    content: Option<str> = .None,
+}
+
+fn picture_bytes(message: gambit.providers.Message) -> u64 {
+    let sum: u64 = 0
+    if message.role == "tool" {
+        for picture in message.pictures {
+            sum += picture.data.len()
         }
+    }
+    sum
+}
+
+/// Takes pictures of tool results out of a request: all of them, or the oldest beyond what fits.
+fn hold_tool_pictures(mut messages: Vec<gambit.providers.Message>, all: bool) -> Vec<Held> {
+    let total: u64 = 0
+    for message in messages {
+        total += picture_bytes(message)
+    }
+    let over = total - std.num.min(total, MAX_SENT_PICTURES)
+    let left_out = (over + LEFT_OUT_AT_ONCE - 1) / LEFT_OUT_AT_ONCE * LEFT_OUT_AT_ONCE
+    let held: Vec<Held> = []
+    let before: u64 = 0
+    for i in 0..messages.len() {
+        let size = picture_bytes(messages[i])
+        if size > 0 && (all || before < left_out) {
+            let pictures = std.mem.take(mut messages[i].pictures)
+            if all {
+                held.push(Held { at: i, pictures })
+            } else {
+                let text = (messages[i].content ?? "").clone()
+                held.push(Held { at: i, pictures, content: std.mem.replace(mut messages[i].content, .Some("${text}\n${LEFT_OUT}")) })
+            }
+        }
+        before += size
     }
     held
 }
 
-fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held: Vec<(u64, Vec<gambit.providers.Picture>)>) {
-    for (at, pictures) in move held {
+fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held: Vec<Held>) {
+    for one in move held {
+        let Held { at, pictures, content } = one
         messages[at].pictures = pictures
+        if content.is_some() {
+            messages[at].content = content
+        }
     }
 }
 
@@ -606,7 +651,7 @@ pub fn run_prompt(
             model_checked = true
         }
         // The provider may refuse pictures it cannot see, so a model that sees none gets the text only.
-        let held = if blind { hold_tool_pictures(mut messages) } else { [] }
+        let held = hold_tool_pictures(mut messages, blind)
         let step_tools = tools.clone()
         if blind {
             step_tools.retain { tool => tool.function.name != "viewImage" }
