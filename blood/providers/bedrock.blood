@@ -316,17 +316,34 @@ fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> ht
     request_out
 }
 
-/// A block of an answer being written.
-@derive(std.Eq, std.Show)
-enum BedrockPart {
+/// What a block of an answer is.
+@derive(std.Eq, std.Show, Copy)
+enum BedrockKind {
     Empty,
-    Text { text: str },
-    Thinking { text: str, signature: str, redacted: str },
-    Call { at: u64 },
+    Text,
+    Thinking,
+    Call,
+}
+
+/// One block of an answer being written, without its text: the text lives in a buffer of its own,
+/// so pieces are appended where they are and the answer is encoded once.
+@derive(std.Eq, std.Show, Copy)
+struct BedrockPart {
+    kind: BedrockKind = .Empty,
+    at: u64 = 0,
+    text: u64 = 0,
+    signature: u64 = 0,
+    redacted: u64 = 0,
 }
 
 struct BedrockReader {
     parts: Vec<BedrockPart> = [],
+    buffers: Vec<std.text.Builder> = [],
+}
+
+fn BedrockReader.open_buffer(mut reader: BedrockReader) -> u64 {
+    reader.buffers.push(std.text.Builder.new())
+    reader.buffers.len() - 1
 }
 
 fn BedrockReader.ensure(mut reader: BedrockReader, index: u64) {
@@ -334,7 +351,7 @@ fn BedrockReader.ensure(mut reader: BedrockReader, index: u64) {
     if reader.parts.len() < need {
         reader.parts.reserve(need - reader.parts.len())
         while reader.parts.len() < need {
-            reader.parts.push(.Empty)
+            reader.parts.push(BedrockPart {})
         }
     }
 }
@@ -357,9 +374,9 @@ fn BedrockReader.take(mut reader: BedrockReader, mut draft: Draft, data: str, on
             let name = tool.str_or("name", "")?
             let at = draft.calls.len()
             draft.calls.push(PartialCall { id: id.clone(), name: name.clone() })
-            reader.parts[block_index] = .Call { at }
+            reader.parts[block_index] = BedrockPart { kind: .Call, at }
         } else {
-            reader.parts[block_index] = .Empty
+            reader.parts[block_index] = BedrockPart {}
         }
         return true
     }
@@ -371,30 +388,43 @@ fn BedrockReader.take(mut reader: BedrockReader, mut draft: Draft, data: str, on
         reader.ensure(block_index)
         let .Some(delta) = change.opt_field("delta")? else { return true }
         if delta.opt_str("text")? is .Some(more) {
-            let had = if reader.parts[block_index].clone() is .Text(text) { text.clone() } else { "" }
-            reader.parts[block_index] = .Text { text: "${had}${more}" }
+            let part = reader.parts[block_index]
+            let buffer = if part.kind == .Text {
+                part.text
+            } else {
+                let opened = reader.open_buffer()
+                reader.parts[block_index] = BedrockPart { kind: .Text, text: opened }
+                opened
+            }
+            reader.buffers[buffer].push_str(more)
             return draft.say(more, on_event)
         }
         if delta.opt_field("toolUse")? is .Some(tool) {
-            if tool.opt_str("input")? is .Some(more) && reader.parts[block_index].clone() is .Call(at) {
-                draft.calls[at].arguments.push(more)
+            let part = reader.parts[block_index]
+            if part.kind == .Call && tool.opt_str("input")? is .Some(more) {
+                draft.calls[part.at].arguments.push(more)
             }
             return true
         }
         if delta.opt_field("reasoningContent")? is .Some(thought) {
-            let current = reader.parts[block_index].clone()
-            let (had, signature, redacted) = match current {
-                .Thinking { text, signature, redacted } => (text.clone(), signature.clone(), redacted.clone()),
-                _ => ("", "", ""),
+            let part = reader.parts[block_index]
+            let (text, signature, redacted) = if part.kind == .Thinking {
+                (part.text, part.signature, part.redacted)
+            } else {
+                let text = reader.open_buffer()
+                let signature = reader.open_buffer()
+                let redacted = reader.open_buffer()
+                reader.parts[block_index] = BedrockPart { kind: .Thinking, text, signature, redacted }
+                (text, signature, redacted)
             }
             if thought.opt_str("text")? is .Some(more) {
-                reader.parts[block_index] = .Thinking { text: "${had}${more}", signature: signature.clone(), redacted: redacted.clone() }
+                reader.buffers[text].push_str(more)
                 return draft.think(more, on_event)
             }
             if thought.opt_str("signature")? is .Some(signed) {
-                reader.parts[block_index] = .Thinking { text: had.clone(), signature: signed.clone(), redacted: redacted.clone() }
+                reader.buffers[signature].push_str(signed)
             } else if thought.opt_str("redactedContent")? is .Some(secret) {
-                reader.parts[block_index] = .Thinking { text: had.clone(), signature: signature.clone(), redacted: secret.clone() }
+                reader.buffers[redacted].push_str(secret)
             }
         }
         return true
@@ -428,24 +458,30 @@ fn BedrockReader.take(mut reader: BedrockReader, mut draft: Draft, data: str, on
 /// Keeps the blocks as they came, so reasoning goes back with its signature.
 fn BedrockReader.finish(reader: BedrockReader, mut draft: Draft) {
     for part in reader.parts {
-        match part {
+        match part.kind {
             .Empty => (),
-            .Text(text) => if !text.is_empty() {
-                draft.items.push(text_block(text).encode())
+            .Text => {
+                let text = reader.buffers[part.text].to_str()
+                if !text.is_empty() {
+                    draft.items.push(text_block(text).encode())
+                }
             },
-            .Thinking { text, signature, redacted } => {
+            .Thinking => {
+                let redacted = reader.buffers[part.redacted].to_str()
+                let text = reader.buffers[part.text].to_str()
+                let signature = reader.buffers[part.signature].to_str()
                 if !redacted.is_empty() {
                     let inside = std.json.object()
-                    inside.push("redactedContent", .Str(redacted.clone()))
+                    inside.push("redactedContent", .Str(redacted))
                     let block = std.json.object()
                     block.push("reasoningContent", inside.finish())
                     draft.items.push(block.finish().encode())
                 } else if !text.is_empty() || !signature.is_empty() {
                     let reasoning = std.json.object()
-                    reasoning.push("text", .Str(text.clone()))
+                    reasoning.push("text", .Str(text))
                     // Only some makers sign their thinking.
                     if !signature.is_empty() {
-                        reasoning.push("signature", .Str(signature.clone()))
+                        reasoning.push("signature", .Str(signature))
                     }
                     let inside = std.json.object()
                     inside.push("reasoningText", reasoning.finish())
@@ -454,8 +490,8 @@ fn BedrockReader.finish(reader: BedrockReader, mut draft: Draft) {
                     draft.items.push(block.finish().encode())
                 }
             },
-            .Call(at) => {
-                let call = draft.calls[at].clone()
+            .Call => {
+                let call = draft.calls[part.at].clone()
                 let input = parse_object(call.arguments)
                 let tool = std.json.object()
                 tool.push("toolUseId", .Str(call.id.clone()))
