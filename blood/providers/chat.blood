@@ -104,11 +104,19 @@ fn cache_points(messages: Vec<Message>) -> Vec<u64> {
     out
 }
 
-fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> str {
+fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelName, is_cache_point: bool) -> str {
     let content = match message.content {
         .Some(text) => if is_cache_point || (!message.pictures.is_empty() && message.role != "tool") {
             let mark: Option<Switch> = if is_cache_point { .Some(Switch { type: "ephemeral" }) } else { .None }
-            let parts: Vec<str> = if message.role == "tool" { [] } else { message.pictures.map { picture => std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }) } }
+            let parts: Vec<str> = []
+            if message.role != "tool" {
+                let k: u64 = 0
+                for picture in message.pictures {
+                    let url = deferred.image_url(picture, at, k)
+                    parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url } }))
+                    k += 1
+                }
+            }
             parts.push(std.json.encode(TextPart { text: text.clone(), cache_control: mark }))
             json_list(parts)
         } else {
@@ -180,10 +188,11 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude has to be told what to keep.
     let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
     let points: Vec<u64> = if is_claude { cache_points(request.messages) } else { [] }
+    let deferred = Deferred {}
     let messages = "["
     let count: u64 = 0
     if !request.system.is_empty() {
-        messages.push(chat_message(system_message(request.system.clone()), model, is_claude))
+        messages.push(chat_message(mut deferred, system_message(request.system.clone()), 0, model, is_claude))
         count += 1
     }
     let i: u64 = 0
@@ -200,7 +209,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                 if count > 0 {
                     messages.push(",")
                 }
-                messages.push(chat_message(one, model, points.contains(i)))
+                messages.push(chat_message(mut deferred, one, i, model, points.contains(i)))
                 count += 1
                 if !one.pictures.is_empty() {
                     if is_claude && !mark_known {
@@ -215,6 +224,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                     let id = (one.tool_call_id ?? "").clone()
                     let name = call_name(request.messages, start, id)
                     parts.push(std.json.encode(TextPart { text: pictures_line(name, id) }))
+                    let k: u64 = 0
                     for picture in one.pictures {
                         let mark: Option<Switch> = if is_claude {
                             left -= 1
@@ -222,7 +232,9 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                         } else {
                             .None
                         }
-                        parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() }, cache_control: mark }))
+                        let url = deferred.image_url(picture, i, k)
+                        parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url }, cache_control: mark }))
+                        k += 1
                     }
                 }
                 i += 1
@@ -240,7 +252,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
         if count > 0 {
             messages.push(",")
         }
-        messages.push(chat_message(message, model, is_claude && message.role == "system" || points.contains(i)))
+        messages.push(chat_message(mut deferred, message, i, model, is_claude && message.role == "system" || points.contains(i)))
         count += 1
         i += 1
     }
@@ -275,7 +287,8 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             body.reasoning_effort = known.nearest(request.effort)
         }
     }
-    std.json.encode(body)
+    let encoded = std.json.encode(body)
+    if deferred.is_empty() { encoded } else { deferred.finish(encoded, request.messages) }
 }
 
 /// A piece of OpenRouter's record of the thinking.

@@ -91,7 +91,7 @@ struct CallResult {
 }
 
 /// A tool result as text, or as text and image parts.
-fn call_output(text: str, pictures: Vec<Picture>) -> str {
+fn call_output(mut deferred: Deferred, message_at: u64, text: str, pictures: Vec<Picture>) -> str {
     if pictures.is_empty() {
         return std.json.encode(text)
     }
@@ -99,8 +99,10 @@ fn call_output(text: str, pictures: Vec<Picture>) -> str {
     if !text.is_empty() {
         parts.push(std.json.encode(InputText { text: text.clone() }))
     }
+    let k: u64 = 0
     for picture in pictures {
-        parts.push(std.json.encode(InputImage { image_url: picture.address() }))
+        parts.push(std.json.encode(InputImage { image_url: deferred.image_url(picture, message_at, k) }))
+        k += 1
     }
     if parts.is_empty() { std.json.encode(text) } else { json_list(parts) }
 }
@@ -155,14 +157,15 @@ fn words_in(value: std.json.Value) -> u64 {
     }
 }
 
-fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<str>) {
+fn responses_input(mut deferred: Deferred, messages: Vec<Message>, model: ModelName) -> (str, Vec<str>) {
     let instructions: Vec<str> = []
     let input: Vec<str> = []
-    for message in messages {
+    for i in 0..messages.len() {
+        let message = messages[i]
         let text = message.content ?? ""
         match message.role {
             "system" => instructions.push(text.clone()),
-            "tool" => input.push(std.json.encode(CallResult { call_id: (message.tool_call_id ?? "").clone(), output: call_output(text, message.pictures) })),
+            "tool" => input.push(std.json.encode(CallResult { call_id: (message.tool_call_id ?? "").clone(), output: call_output(mut deferred, i, text, message.pictures) })),
             "assistant" => {
                 let items = original_items(message, model)
                 if !items.is_empty() {
@@ -179,7 +182,12 @@ fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<str>) 
             _ => if message.pictures.is_empty() {
                 input.push(std.json.encode(Said { role: "user", content: text.clone() }))
             } else {
-                let parts: Vec<str> = message.pictures.map { picture => std.json.encode(InputImage { image_url: picture.address() }) }
+                let parts: Vec<str> = []
+                let k: u64 = 0
+                for picture in message.pictures {
+                    parts.push(std.json.encode(InputImage { image_url: deferred.image_url(picture, i, k) }))
+                    k += 1
+                }
                 parts.push(std.json.encode(InputText { text: text.clone() }))
                 input.push(std.json.encode(Showed { content: json_list(parts) }))
             },
@@ -189,7 +197,8 @@ fn responses_input(messages: Vec<Message>, model: ModelName) -> (str, Vec<str>) 
 }
 
 fn responses_body(request: ChatRequest, model: ModelName) -> str {
-    let (more, input) = responses_input(request.messages, model)
+    let deferred = Deferred {}
+    let (more, input) = responses_input(mut deferred, request.messages, model)
     let instructions = if request.system.is_empty() { more } else if more.is_empty() { request.system.clone() } else { "${request.system}\n\n${more}" }
     let is_plan = model.provider != Provider.OpenAI
     let efforts = efforts_of(model)
@@ -213,7 +222,8 @@ fn responses_body(request: ChatRequest, model: ModelName) -> str {
     if !request.conversation.is_empty() {
         body.prompt_cache_key = .Some(request.conversation.clone())
     }
-    std.json.encode(body)
+    let encoded = std.json.encode(body)
+    if deferred.is_empty() { encoded } else { deferred.finish(encoded, request.messages) }
 }
 
 /// A call that is being written, by the names it goes by.
