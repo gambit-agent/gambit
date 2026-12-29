@@ -1,0 +1,83 @@
+/// The side conversation: its own view beside the main one, closed with Esc.
+namespace gambit.tui
+
+/// Whether `id` is a side conversation of this session.
+pub fn is_side_id(s: AppState, id: str) -> bool {
+    if s.side == id {
+        return true
+    }
+    if task_of(s, id) is .Some(task) && task.kind is .Side {
+        return true
+    }
+    false
+}
+
+/// The side conversation on the screen, if there is one.
+pub fn side_shown(s: AppState) -> Option<str> {
+    if s.zoom is .Some(id) && is_side_id(s, id) { .Some(id.clone()) } else { .None }
+}
+
+/// Whether the view on the screen is the side conversation.
+pub fn showing_side(s: AppState) -> bool { side_shown(s).is_some() }
+
+/// Opens the side conversation `id`, with `question` as its first message when it is new.
+pub fn show_side(mut s: AppState, id: str, question: Option<str>) {
+    show_agent(mut s, .None)
+    if question is .Some(text) {
+        s.views.retain { view => view.id != id }
+        change(mut s, id, { mut blocks => blocks.push(Block { kind: .User, text: text.clone() }) })
+    }
+    let own: Vec<Block> = []
+    change(mut s, id, { mut kept => own = std.mem.take(mut kept) })
+    s.parked = std.mem.replace(mut s.blocks, own)
+    s.zoom = .Some(id.clone())
+    s.laid = []
+    s.selection = .None
+    s.follow = true
+}
+
+/// Starts a new side conversation beside the main one. Any earlier one is stopped.
+pub fn begin_side(mut s: AppState, question: str) {
+    if !s.side.is_empty() && task_of(s, s.side) is .Some(task) && !task.status.is_over() {
+        s.stops.push(s.side.clone())
+    }
+    s.side_count += 1
+    let id = "side-${s.side_count}"
+    s.side = id.clone()
+    s.side_start = .Some(question.clone())
+    show_side(mut s, id, .Some(question.clone()))
+}
+
+/// Closes the side view and stops its work. The main turn is never touched.
+pub fn leave_side(mut s: AppState) {
+    let .Some(id) = side_shown(s) else {
+        show_agent(mut s, .None)
+        return
+    }
+    if task_of(s, id) is .Some(task) && !task.status.is_over() {
+        s.stops.push(id)
+    }
+    show_agent(mut s, .None)
+}
+
+/// Puts the last answer of the side conversation into the composer.
+fn take_answer(mut s: AppState) {
+    for i in 0..s.blocks.len() {
+        let at = s.blocks.len() - 1 - i
+        let block = s.blocks[at].clone()
+        if block.kind == BlockKind.Assistant && !block.text.trim().is_empty() {
+            set_draft(mut s, block.text.trim().clone())
+            s.follow = true
+            return
+        }
+    }
+}
+
+/// A key for the side view. False when the key is none of its own.
+pub fn side_key(mut s: AppState, ev: tui.KeyEvent) -> bool {
+    if ev.code == 't' && (ev.mods & terminal.MOD_CTRL) != 0 {
+        take_answer(mut s)
+        return true
+    }
+    false
+}

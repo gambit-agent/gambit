@@ -64,6 +64,11 @@ fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
     let _ = line.waker.wake()
 }
 
+/// Keeps the main conversation as it is now for the next side conversation to start from.
+fn publish_side(desk: Desk, ready: gambit.launch.Ready) {
+    desk.side_base.with { mut kept => kept = ready.agent.clone() }
+}
+
 /// Shows a turn in the UI, saves it, and asks the user.
 layer Screen(
     desk: view Desk,
@@ -121,8 +126,9 @@ pub fn answer_agents(
     waker: terminal.Waker,
     controls: Controls,
     ready: gambit.launch.Ready,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
 ) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
-    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking }
+    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, side_base }
     loop {
         let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
         board.answer(ask.ticket, if ask.is_question {
@@ -187,6 +193,7 @@ fn run_turn(
     let history = messages
     let mode = current_mode(controls)
     ready.brief(session, mode)
+    publish_side(desk, ready)
     let prompt = ""
     if !start.prompt.is_empty() {
         set_halted(controls, false)
@@ -453,6 +460,7 @@ pub fn work(
     settings: gambit.launch.Ready,
     first: gambit.session.Session,
     earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
 ) needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -465,7 +473,7 @@ pub fn work(
     std.sys.Process,
 } {
     let line = Line { inbox, waker }
-    let desk = Desk { line, controls, answers, asking }
+    let desk = Desk { line, controls, answers, asking, side_base }
     let ready = settings.clone()
     ready.agent.can_ask = true
     gambit.hooks.tidy(ready.data_dir)
@@ -475,6 +483,7 @@ pub fn work(
     let session = first.clone()
     let root = ready.agent.workspace.root.clone()
     ready.brief(session, current_mode(controls))
+    publish_side(desk, ready)
     for problem in ready.agent.hooks.problems {
         tell(line, Msg.Warn { text: "hooks: ${problem}" })
     }
@@ -595,6 +604,7 @@ pub fn work(
                 ready.agent.model = id.clone()
                 ready.agent.reasoning_effort = effort.clone()
                 ready.agent.model_host = host.clone()
+                ready.brief(session, current_mode(controls))
                 if !gambit.config.write_model_selection(ready.data_dir, id, effort, host) {
                     tell(line, Msg.Fault { text: "Could not save the model choice." })
                 }
@@ -672,5 +682,6 @@ pub fn work(
             .ListLanguageServers => tell(line, Msg.Note { text: board.outer.lsp.describe() }),
             .ListPlugins => tell(line, Msg.Note { text: gambit.launch.describe_plugins(ready) }),
         }
+        publish_side(desk, ready)
     }
 }

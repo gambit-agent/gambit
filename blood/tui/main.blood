@@ -11,7 +11,8 @@ fn pass_on(
     chores: std.sync.Sink<Chore>,
     lookups: std.sync.Sink<Chore>,
     board: gambit.agent.Board,
-) {
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
+) needs { std.sys.Fs } {
     // Plan mode is also begun and ended by the worker, whose news may still be on its way.
     if s.mode_changed {
         if s.mode is .Plan {
@@ -43,6 +44,12 @@ fn pass_on(
     }
     for id in std.mem.take(mut s.stops) {
         board.stop(id)
+    }
+    if std.mem.take(mut s.side_start) is .Some(question) {
+        let base = side_base.with { agent => agent.clone() }
+        if s.side.is_empty() || !gambit.launch.start_side(board, base, s.side, question) {
+            fault(mut s, "The side conversation could not start.")
+        }
     }
     for text in std.mem.take(mut s.typed) {
         let _ = chores.try_send(.KeepInput(text.clone()))
@@ -131,6 +138,8 @@ fn run_tui(options: Options) -> u8 needs {
     let wanted = options.resume ?? ""
     let start: gambit.launch.Start = if options.latest { .Latest } else if wanted.is_empty() { .New } else { .Id(wanted.clone()) }
     let (session, records) = gambit.launch.open_session(ready, start)?
+    ready.brief(session, mode)
+    let side_base = std.sync.Mutex.new(ready.agent.clone())
     let pieces: [ChessPiece; 3] = [.Pawn, .Rook, .King]
     let state = new_state(Setup {
         model: ready.agent.model.clone(),
@@ -205,20 +214,20 @@ fn run_tui(options: Options) -> u8 needs {
     let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
     let outer = gambit.agent.Outer { mcp, lsp }
     let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }
-    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
+    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
     let rc: i32 = 0
     scope {
         let worker = fork {
-            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, ready, session, earlier)
+            work(requests, answers, asking, inbox_sink, waker, controls, gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, ready, session, earlier, side_base)
         }
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state_of_board, queue, changed, trees, tally, news, asks, outer) }
         let watcher = fork { watch_agents(news, inbox_sink, waker) }
         let clerk = fork {
-            answer_agents(gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, answers, asking, inbox_sink, waker, controls, ready)
+            answer_agents(gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }, answers, asking, inbox_sink, waker, controls, ready, side_base)
         }
         let loader = fork {
             assist(chores, inbox_sink, waker, ready, gambit.mcp.Hub { state: links, queue: calls, changed: linked }, clipboard)
@@ -228,7 +237,7 @@ fn run_tui(options: Options) -> u8 needs {
             { mut s, mut v => {
                 read_clock(mut s, v.now())
                 look_at_board(mut s, board)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base)
                 draw(mut s, mut v)
             } },
             { mut s, move msg => {
@@ -236,7 +245,7 @@ fn run_tui(options: Options) -> u8 needs {
                 if std.mem.take(mut s.handed_over) is .Some(text) {
                     hand_over(text, mux)
                 }
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base)
                 tui.Action.Redraw
             } },
             { mut s, ev, bytes => {
@@ -255,7 +264,7 @@ fn run_tui(options: Options) -> u8 needs {
                     }
                     _ => tui.Action.None,
                 }
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base)
                 action
             } },
         )
@@ -303,6 +312,7 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<Chore>(move lookups)
     let _ = std.sync.Channel.into_vec<u64>(move queue)
     let _ = std.sync.Mutex.into_inner(move state_of_board)
+    let _ = std.sync.Mutex.into_inner(move side_base)
     let _ = std.sync.Mutex.into_inner(move trees)
     let _ = std.sync.Mutex.into_inner(move tally)
     let _ = std.sync.Mutex.into_inner(move links)

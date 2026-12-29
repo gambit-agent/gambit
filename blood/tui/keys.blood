@@ -26,6 +26,7 @@ Ctrl+V  attach an image          Ctrl+Y  look at images and long pastes
 Shift+Tab  permission mode       Ctrl+O  show what tools did
 # note  save a memory           ! command  run it yourself
 @ path  attach a file
+/side <question>  ask beside the conversation (Esc closes, Ctrl+T takes the answer)
 """
 
 /// True while the input is a slash-command name being typed.
@@ -36,6 +37,11 @@ pub fn menu_items(text: str, own: Vec<SlashCommand>) -> Vec<SlashCommand> {
     // A file named like a built-in command only counts where it takes its place.
     let out: Vec<SlashCommand> = own.filter { command => command.name.starts_with(text) && (command.name == "/review" || !gambit.launch.COMMANDS.any({ known => known.0 == command.name })) }
     for (name, description) in gambit.launch.COMMANDS {
+        if name.starts_with(text) && !out.any({ command => command.name == name }) {
+            out.push(SlashCommand { name: name.clone(), description: description.clone() })
+        }
+    }
+    for (name, description) in gambit.launch.SIDE_COMMANDS {
         if name.starts_with(text) && !out.any({ command => command.name == name }) {
             out.push(SlashCommand { name: name.clone(), description: description.clone() })
         }
@@ -140,6 +146,9 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         drawer_key(mut s, ev)
         return .Redraw
     }
+    if showing_side(s) && side_key(mut s, ev) {
+        return .Redraw
+    }
     if is_ctrl(ev, 'g') && s.search.is_none() {
         open_viewer(mut s, 0)
         return .Redraw
@@ -182,7 +191,11 @@ pub fn handle_key(mut s: AppState, raw: tui.KeyEvent) -> tui.Action {
         return .Redraw
     }
     if ev.code == terminal.KEY_ESCAPE && s.zoom.is_some() {
-        show_agent(mut s, .None)
+        if showing_side(s) {
+            leave_side(mut s)
+        } else {
+            show_agent(mut s, .None)
+        }
         return .Redraw
     }
     if ev.code == terminal.KEY_ESCAPE {
@@ -303,7 +316,8 @@ fn composer_key(mut s: AppState, ev: tui.KeyEvent) -> tui.Action {
     let text = s.input.text().clone()
     let items: Vec<SlashCommand> = if menu_open(text) { menu_items(text, s.commands) } else { [] }
     if !items.is_empty() {
-        let picked = items[s.menu_index % items.len()].name.clone()
+        // What is typed in full runs as it is, even when a longer command starts the same way.
+        let picked = if items.any({ command => command.name == text }) { text.clone() } else { items[s.menu_index % items.len()].name.clone() }
         if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
             s.menu_index = moved(s.menu_index, items.len(), ev.code == terminal.KEY_DOWN)
             return .Redraw
@@ -487,13 +501,22 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
     let at = command.find(" ") ?? command.len()
     let name = command[0..at].clone()
     // Commands are about the conversation itself.
-    show_agent(mut s, .None)
+    if name == "/side" || name == "/btw" {
+        // Handled below, without closing the side view first.
+    } else if showing_side(s) {
+        leave_side(mut s)
+    } else {
+        show_agent(mut s, .None)
+    }
     let argument = command[at..].trim().clone()
     match name {
         "/quit" | "/exit" => return .Quit,
         "/help" => {
             let lines: Vec<str> = []
             for (known, description) in gambit.launch.COMMANDS {
+                lines.push("${known}  ${description}")
+            }
+            for (known, description) in gambit.launch.SIDE_COMMANDS {
                 lines.push("${known}  ${description}")
             }
             for own in s.commands {
@@ -548,6 +571,16 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             begin_turn(mut s, .Loop(argument))
         },
         "/memory" => manage_memories(mut s, argument),
+        "/side" | "/btw" => if argument.is_empty() {
+            if s.side.is_empty() {
+                show_agent(mut s, .None)
+                notice(mut s, gambit.launch.SIDE_USAGE)
+            } else {
+                show_side(mut s, s.side.clone(), .None)
+            }
+        } else {
+            begin_side(mut s, argument)
+        },
         "/tasks" => open_drawer(mut s),
         "/diff" => open_viewer(mut s, 0),
         "/tree" => s.chores.push(.ShowTree),
