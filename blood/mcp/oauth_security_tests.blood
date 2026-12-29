@@ -1,0 +1,107 @@
+/// Refusals that keep tokens and metadata where they belong.
+namespace gambit.mcp
+
+test "plain HTTP servers and remote loopback metadata are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert token_url_allowed("https://mcp.example.com/mcp")
+        assert token_url_allowed("http://127.0.0.1:1234/mcp")
+        assert !token_url_allowed("http://mcp.example.com/mcp")
+        assert !endpoint_allowed("http://127.0.0.1:1234/info", false)
+        assert endpoint_allowed("http://127.0.0.1:1234/info", true)
+        assert !endpoint_allowed("https://mcp.example.com/mcp#x", false)
+
+        let plain = Server { name: "plain", type: "streamable-http", url: .Some("http://mcp.example.com/mcp") }
+        let refused = try { begin_login(dir.path().clone(), plain)? }
+        let message = match refused {
+            .Ok(login) => {
+                login.close()
+                "began"
+            }
+            .Err(McpError { message }) => message.clone(),
+        }
+        assert message.contains("HTTPS") && message.contains("plain")
+
+        // A remote server cannot point Gambit at a local service.
+        let local_metadata = protected_resource("https://mcp.example.com/mcp", "https://mcp.example.com/mcp", Challenge { resource_metadata: .Some("http://127.0.0.1:9/info") }, false)
+        let metadata_error = match local_metadata {
+            .Ok(_) => "accepted",
+            .Err(McpError { message }) => message.clone(),
+        }
+        assert metadata_error.contains("not allowed")
+        let local_issuer = server_info("http://127.0.0.1:9", false)
+        let issuer_error = match local_issuer {
+            .Ok(_) => "accepted",
+            .Err(McpError { message }) => message.clone(),
+        }
+        assert issuer_error.contains("issuer is not allowed")
+    }
+}
+
+test "a token is not attached to a plain HTTP server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put_oauth_entry(dir.path().clone(), "http://mcp.example.com/mcp", TokenEntry {
+            issuer: "https://auth.example.com",
+            token_endpoint: "https://auth.example.com/token",
+            client_id: "cid",
+            access_token: "should-not-leave",
+            refresh_token: "refresh",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let hub = Hub { state, queue, changed }
+        let token = try { token_for_server(hub, "http://mcp.example.com/mcp")? }
+        let safe = try { token_for_server(hub, "https://mcp.example.com/mcp")? }
+        assert match token { .Ok(.None) => true, _ => false }
+        assert match safe { .Ok(.None) => true, _ => false }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+    }
+}
+
+test "a changed issuer begins with an empty registration entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone() }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: "http://127.0.0.1:1",
+            token_endpoint: "http://127.0.0.1:1/token",
+            client_id: "old-client",
+            access_token: "old-access",
+            refresh_token: "old-refresh",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "old:scope",
+            registered: true,
+        })?
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let login = begin_login(dir.path().clone(), server_def)?
+            let entry = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
+            assert entry.issuer == base && entry.token_endpoint == "${base}/token"
+            assert entry.client_id == "cid-1" && entry.access_token.is_empty() && entry.refresh_token.is_empty()
+            assert entry.scope.is_empty() && entry.needed_scope.is_empty()
+            login.close()
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+}

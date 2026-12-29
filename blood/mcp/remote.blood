@@ -57,7 +57,8 @@ fn send(server: Server, message: Posted, token: Option<str>, limit_ms: u64, stop
         fail failed("streamable-http transport requires 'url'.")
     }
     let headers = server.headers()
-    if token is .Some(given) && !given.is_empty() {
+    // A token only goes over HTTPS, or over HTTP on loopback.
+    if token is .Some(given) && !given.is_empty() && token_url_allowed(url) {
         headers.push(("Authorization", "Bearer ${given.clone()}"))
     }
     headers.push(("Accept", "application/json, text/event-stream"))
@@ -136,6 +137,20 @@ enum PostedAnswer {
 /// Sends a message to a server without fixed headers: with its OAuth token when there is one,
 /// renewing once before it runs out and once after a 401. A 403 `insufficient_scope` asks for a
 /// sign-in with wider scopes.
+fn token_for_server(hub: Hub, url: str) -> Result<Option<str>, McpError> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    if !token_url_allowed(url) {
+        return .Ok(.None)
+    }
+    access_token_for(hub.data_dir(), canonical_resource(url))
+}
+
 fn post_authorized(hub: Hub, number: u64, server: Server, message: Posted, limit_ms: u64, stopped: || -> bool) -> PostedAnswer needs {
     http.Tls,
     std.sys.Net,
@@ -159,7 +174,7 @@ fn post_authorized(hub: Hub, number: u64, server: Server, message: Posted, limit
     }
     let resource = canonical_resource(url)
     let dir = hub.data_dir()
-    let token = access_token_for(dir, resource)?
+    let token = token_for_server(hub, url)?
     let reply = send(server, message, token, limit_ms, stopped)?
     if reply.status == 401 {
         let .Some(stale) = token else {

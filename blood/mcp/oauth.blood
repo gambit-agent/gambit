@@ -179,8 +179,9 @@ fn url_is_loopback(url: str) -> bool {
     parts.scheme == "http" && is_loopback_host(host_of(parts.authority))
 }
 
-/// Authorization server endpoints have to be HTTPS; a loopback one may be HTTP for tests.
-fn is_secure_endpoint(url: str) -> bool {
+/// Whether an authorization server endpoint, metadata URL or issuer may be used. Loopback over
+/// plain HTTP is only allowed when the MCP server itself is on loopback.
+fn endpoint_allowed(url: str, allow_loopback: bool) -> bool {
     let .Some(parts) = split_url(url) else { return false }
     if !parts.fragment.is_empty() {
         return false
@@ -188,8 +189,11 @@ fn is_secure_endpoint(url: str) -> bool {
     if parts.scheme == "https" {
         return true
     }
-    parts.scheme == "http" && is_loopback_host(host_of(parts.authority))
+    allow_loopback && parts.scheme == "http" && is_loopback_host(host_of(parts.authority))
 }
+
+/// Whether a token may be asked for and sent to this server address: HTTPS, or HTTP on loopback.
+fn token_url_allowed(url: str) -> bool { endpoint_allowed(url, url_is_loopback(url)) }
 
 fn strip_default_port(authority: str, scheme: str) -> str {
     if scheme == "http" && authority.ends_with(":80") {
@@ -382,17 +386,17 @@ fn probe_challenge(server: Server) -> Challenge needs {
 }
 
 /// One request to the authorization server. Only a loopback address may use HTTP.
-fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option<http.ClientBody>) -> Result<WebAnswer, McpError> needs {
+priv fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option<http.ClientBody>, allow_loopback: bool) -> Result<WebAnswer, McpError> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
 } {
-    if !is_secure_endpoint(url) {
-        return .Err(failed("the authorization server's address is not HTTPS."))
+    if !endpoint_allowed(url, allow_loopback) {
+        return .Err(failed("the authorization server's address is not allowed: use HTTPS, or loopback HTTP only for a loopback server."))
     }
-    let loopback = url_is_loopback(url)
+    let loopback = allow_loopback && url_is_loopback(url)
     let request = if is_post { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
     request = request.with_header("User-Agent", "gambit") catch { _ => return .Err(failed("the authorization server request contains a header it cannot send.")) }
     request = request.with_header("Accept", "application/json") catch { _ => return .Err(failed("the authorization server request contains a header it cannot send.")) }
@@ -415,16 +419,16 @@ fn web_call(is_post: bool, url: str, headers: Vec<(str, str)>, body: Option<http
     }
 }
 
-fn get_json(url: str) -> Result<WebAnswer, McpError> needs {
+fn get_json(url: str, allow_loopback: bool) -> Result<WebAnswer, McpError> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
-} { web_call(false, url, [], .None) }
+} { web_call(false, url, [], .None, allow_loopback) }
 
 /// Protected resource metadata, from the URL in `WWW-Authenticate` or from the well-known addresses.
-fn protected_resource(server_url: str, resource: str, challenge: Challenge) -> Result<ResourceInfo, McpError> needs {
+fn protected_resource(server_url: str, resource: str, challenge: Challenge, allow_loopback: bool) -> Result<ResourceInfo, McpError> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -433,8 +437,8 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge) -> R
 } {
     let candidates: Vec<str> = []
     if challenge.resource_metadata is .Some(where) {
-        if !is_secure_endpoint(where) {
-            return .Err(failed("the server points at sign-in information that is not HTTPS."))
+        if !endpoint_allowed(where, allow_loopback) {
+            return .Err(failed("the server points at sign-in information that is not allowed."))
         }
         candidates.push(where.clone())
     } else if split_url(server_url) is .Some(parts) {
@@ -450,7 +454,7 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge) -> R
     }
     let found: Option<ResourceInfo> = .None
     for where in candidates {
-        let answer = match get_json(where) {
+        let answer = match get_json(where, allow_loopback) {
             .Ok(got) => got,
             .Err(_) => continue,
         }
@@ -475,8 +479,8 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge) -> R
                 break
             }
         }
-        if issuer.is_empty() || !is_secure_endpoint(issuer) {
-            return .Err(failed("the server names an authorization server that is not HTTPS."))
+        if issuer.is_empty() || !endpoint_allowed(issuer, allow_loopback) {
+            return .Err(failed("the server names an authorization server that is not allowed."))
         }
         found = .Some(ResourceInfo { resource: resource.clone(), issuer: issuer.clone(), scopes: std.text.join(doc.scopes_supported ?? [], " ") })
         break
@@ -512,7 +516,7 @@ fn metadata_urls(issuer: str) -> Vec<str> {
 
 /// Authorization server metadata, from OAuth or OpenID discovery, with its issuer checked and
 /// PKCE required.
-fn server_info(issuer: str) -> Result<ServerInfo, McpError> needs {
+fn server_info(issuer: str, allow_loopback: bool) -> Result<ServerInfo, McpError> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -522,8 +526,8 @@ fn server_info(issuer: str) -> Result<ServerInfo, McpError> needs {
     let .Some(_) = split_url(issuer) else {
         return .Err(failed("the authorization server's issuer is not a URL."))
     }
-    if !is_secure_endpoint(issuer) {
-        return .Err(failed("the authorization server's issuer is not HTTPS."))
+    if !endpoint_allowed(issuer, allow_loopback) {
+        return .Err(failed("the authorization server's issuer is not allowed."))
     }
     let urls = metadata_urls(issuer)
     if urls.is_empty() {
@@ -531,7 +535,7 @@ fn server_info(issuer: str) -> Result<ServerInfo, McpError> needs {
     }
     let wrong_issuer = false
     for where in urls {
-        let answer = match get_json(where) {
+        let answer = match get_json(where, allow_loopback) {
             .Ok(got) => got,
             .Err(_) => continue,
         }
@@ -553,11 +557,11 @@ fn server_info(issuer: str) -> Result<ServerInfo, McpError> needs {
         if token.is_empty() {
             return .Err(failed("the authorization server's metadata has no token endpoint."))
         }
-        if !is_secure_endpoint(authorize) || !is_secure_endpoint(token) {
-            return .Err(failed("the authorization server's endpoints are not HTTPS."))
+        if !endpoint_allowed(authorize, allow_loopback) || !endpoint_allowed(token, allow_loopback) {
+            return .Err(failed("the authorization server's endpoints are not HTTPS or allowed loopback."))
         }
-        if doc.registration_endpoint is .Some(register) && !is_secure_endpoint(register) {
-            return .Err(failed("the authorization server's registration endpoint is not HTTPS."))
+        if doc.registration_endpoint is .Some(register) && !endpoint_allowed(register, allow_loopback) {
+            return .Err(failed("the authorization server's registration endpoint is not HTTPS or allowed loopback."))
         }
         // Without the field, PKCE is not known to be supported, and Gambit refuses to go on.
         let methods = doc.code_challenge_methods_supported ?? []
@@ -610,7 +614,7 @@ struct ClientDocument {
 
 /// Registers a client, in the order the specification gives: the client id in the server's
 /// settings, a Client ID Metadata Document, a registration saved before, or dynamic registration.
-fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redirect_uri: str) -> Result<ClientInfo, McpError> needs {
+fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redirect_uri: str, allow_loopback: bool) -> Result<ClientInfo, McpError> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -639,7 +643,7 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
         application_type: "native",
     }
     let body: http.ClientBody = .Json { data: std.json.encode(doc) }
-    let answer = match web_call(true, register, [("Content-Type", "application/json")], .Some(body)) {
+    let answer = match web_call(true, register, [("Content-Type", "application/json")], .Some(body), allow_loopback) {
         .Ok(got) => got,
         .Err(error) => return .Err(error),
     }
@@ -653,7 +657,12 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
     }
     let lock = lock_oauth_store(dir)
     defer unlock_oauth_store(move lock)
-    let merged = get_oauth_entry(dir, resource) ?? TokenEntry {}
+    let old = get_oauth_entry(dir, resource)
+    // A changed issuer is a different authorization server: no old tokens or scopes stay.
+    let merged = match old {
+        .Some(found) => if found.issuer == info.issuer { found.clone() } else { TokenEntry {} },
+        .None => TokenEntry {},
+    }
     merged.issuer = info.issuer.clone()
     merged.token_endpoint = info.token_endpoint.clone()
     merged.client_id = client_id.clone()
@@ -732,10 +741,14 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     if !server.headers().is_empty() {
         fail failed("MCP server '${server.name}' already sends fixed headers. Gambit does not start a sign-in for it.")
     }
+    if !token_url_allowed(url) {
+        fail failed("MCP server '${server.name}' needs HTTPS for a sign-in (plain HTTP is only allowed on loopback).")
+    }
+    let allow_loopback = url_is_loopback(url)
     let resource = canonical_resource(url)
     let challenge = probe_challenge(server)?
-    let info = protected_resource(url, resource, challenge)?
-    let meta = server_info(info.issuer)?
+    let info = protected_resource(url, resource, challenge, allow_loopback)?
+    let meta = server_info(info.issuer, allow_loopback)?
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
         _ => fail failed("Gambit could not listen on a loopback port for the sign-in.")
     }
@@ -748,7 +761,7 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
     }
     let redirect_uri = "http://127.0.0.1:${port}/callback"
     let saved = get_oauth_entry(dir, resource)
-    let client = choose_client(dir, server, meta, resource, redirect_uri)?
+    let client = choose_client(dir, server, meta, resource, redirect_uri, allow_loopback)?
     let verifier = make_verifier()?
     let state = make_state()?
     let scope = scope_to_ask(challenge, info, saved)
@@ -931,7 +944,11 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     if current.client_secret is .Some(secret) {
         fields.push(("client_secret", secret.clone()))
     }
-    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields))) {
+    let allow_loopback = url_is_loopback(resource)
+    if !endpoint_allowed(current.token_endpoint, allow_loopback) {
+        return .Err(failed("the authorization server's token endpoint is not allowed."))
+    }
+    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), allow_loopback) {
         .Ok(got) => got,
         .Err(error) => return .Err(error),
     }
@@ -1000,7 +1017,11 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
     if entry.client_secret is .Some(secret) {
         fields.push(("client_secret", secret.clone()))
     }
-    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields))) {
+    let allow_loopback = url_is_loopback(resource)
+    if !endpoint_allowed(entry.token_endpoint, allow_loopback) {
+        return .Err(failed("the authorization server's token endpoint is not allowed."))
+    }
+    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), allow_loopback) {
         .Ok(got) => got,
         .Err(error) => return .Err(error),
     }
