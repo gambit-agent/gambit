@@ -481,6 +481,18 @@ priv fn process_runs(pattern: str) -> bool needs { std.sys.Process } {
     }
 }
 
+/// Whether a process has ended. The system takes a moment for all of a sandbox after it was killed.
+priv fn is_gone(pattern: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while process_runs(pattern) {
+        if std.perf.now_ns() > end {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
 test "where a sandbox is installed, stopping and time limits end commands and leave nothing" {
     let target = std.os.target()
     if target is .Linux || target is .MacOs {
@@ -502,7 +514,7 @@ test "where a sandbox is installed, stopping and time limits end commands and le
                 }
                 assert code == 124 && !std.sys.Fs.exists(late)?
                 assert !std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, ".gambit"))?
-                assert !process_runs("sleep 41") && !process_runs("sleep 40")
+                assert is_gone("[s]leep 41") && is_gone("[s]leep 40")
                 let started = std.sys.Clock.now()
                 let stopped = ""
                 match try gambit.tools.run_command(ws.clone(), Command { text: "sleep 39; echo late > late.txt", folder: root.clone(), timeout_ms: .None }, { => std.sys.Clock.now() - started > 400_000_000 }, { _ => () }) {
@@ -511,11 +523,11 @@ test "where a sandbox is installed, stopping and time limits end commands and le
                 }
                 assert stopped == "[command stopped by the user]" && !std.sys.Fs.exists(late)?
                 assert !std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, ".gambit"))?
-                assert !process_runs("sleep 39")
+                assert is_gone("[s]leep 39")
                 let (_, done) = gambit.tools.run_command(ws, Command { text: "nohup sleep 38 >/dev/null 2>&1 & echo started", folder: root.clone(), timeout_ms: .None }, { => false }, { _ => () }) catch {
                     ToolError { .. } => { assert false; return }
                 }
-                assert done == 0 && !process_runs("sleep 38")
+                assert done == 0 && is_gone("[s]leep 38")
                 assert !std.sys.Fs.exists(gambit.paths.join(root, ".git"))? && !std.sys.Fs.exists(gambit.paths.join(root, ".gambit"))?
             } else {
                 assert found.reason.starts_with("no sandbox on this system")
