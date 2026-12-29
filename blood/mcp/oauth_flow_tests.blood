@@ -478,3 +478,104 @@ test "a server that needs sign-in is named for the model" {
         std.sync.Channel.release(move queue)
     }
 }
+
+test "a token handed to send for a plain address that is not loopback is left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        // 127.0.0.2 reaches this machine, and is not what Gambit counts as loopback.
+        assert !token_url_allowed("http://127.0.0.2:80/mcp") && token_url_allowed("http://127.0.0.1:80/mcp")
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-plain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        // The fake server listens on every interface, so that the machine's own address reaches it.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let lan: Vec<str> = (std.sys.Net.local_addrs()?).filter { ip => ip != std.sys.Ipv4Addr.LOCALHOST }.map { ip => ip.text() }
+        if lan.is_empty() {
+            // Nothing but loopback here: the guard itself is what was checked above.
+            return
+        }
+        let cfg = Fake { port, resource: "http://127.0.0.1:${port}/mcp", issuer: "http://127.0.0.1:${port}" }
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let hub = Hub { state, queue, changed }
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path.clone(), "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let plain = Server { name: "plain", type: "streamable-http", url: .Some("http://${lan[0]}:${port}/mcp") }
+            assert !token_url_allowed("http://${lan[0]}:${port}/mcp")
+            let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
+            let direct = try { send(plain, Posted { line, method: "server/discover", era: .Modern }, .Some("should-not-leave"), 5_000, { => false })? }
+            let status = match direct { .Ok(reply) => reply.status, .Err(_) => 0 }
+            let via_hub = try { post_authorized(hub, 1, plain, Posted { line: request_line(2, "server/discover", dress(empty_object(), .Modern)), method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let asks = std.tasks.Task.join_ok(move server)
+            (status, via_hub, asks)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        let (status, via_hub, asks) = asks
+        assert status == 401 && asks.len() == 2
+        assert asks.all { ask => header_of(ask, "Authorization") == "" }
+        let needs = match via_hub { .Ok(.NeedsSignIn { .. }) => true, _ => false }
+        assert needs
+    }
+}
+
+test "an older login is not mistaken for the sign-in that was stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-old")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone() }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-old",
+            access_token: "old-access",
+            refresh_token: "old-refresh",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
+        scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let first = begin_login(dir.path().clone(), server_def)?
+            let begun = try { begin_login(dir.path().clone(), server_def)? }
+            let newer = match begun {
+                .Ok(found) => found,
+                .Err(McpError { message }) => {
+                    first.close()
+                    fail McpError { message }
+                },
+            }
+            // The newer sign-in is given up. The first one's record is gone, and the token is the old one's.
+            newer.cancel(dir.path().clone())
+            let seen = first.poll(dir.path().clone())
+            first.close()
+            match seen {
+                .Failed { message } => assert message.contains("stopped"),
+                .SignedIn { .. } => fail failed("the older login was taken for a finished sign-in"),
+                .Waiting => fail failed("the sign-in still waits although its record is gone"),
+            }
+            assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "old-access"
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+}
