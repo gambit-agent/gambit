@@ -71,7 +71,7 @@ Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) a
 | `ollama` (local, no key) | `ollama:<model>` | `OLLAMA_HOST` |
 | `bedrock` (Amazon) | `bedrock:<model or profile id>` | `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys, or a profile |
 
-`codex/<model>` uses the login of the `codex` program. A provider connected with `/connect` comes before the environment.
+`codex/<model>` uses the login of the `codex` program. A provider connected with `/connect` comes before the environment. Bedrock also needs a region: `AWS_REGION`, or the one of the profile. SSO and assumed roles are not supported. Ollama and Bedrock are new and were only tried with servers made for the tests.
 
 `/model` opens the list, `/model <id>` takes a model directly. For models that offer it, the next dialog sets how hard to think and, on OpenRouter, which host to use. `Fastest (nitro)` there, or `:nitro` after the id, asks for the fastest one, which can cost more. The choice is kept for later sessions.
 
@@ -95,7 +95,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
 | `/rename [title]` | Give the conversation a title; alone, show it |
 | `/recap` | Show what was asked, done and left open. One request to the model; the conversation stays as it is |
-| `/export [full] [file]` | Write the conversation as Markdown. `full` adds thinking and tool output. Check it for secrets before sharing |
+| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Check it for secrets before sharing |
 | `/import [setup\|memory\|chats]` | Bring MCP servers, hooks, rules, memories and chats from Claude Code. Shows the list and asks first |
 | `/side <question>`, `/btw <question>` | Ask beside the conversation, also while Gambit works; see below |
 | `/skill <name> [task]` | Use a skill |
@@ -106,7 +106,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
 | `/auto-review [on\|off]`, `/approve` | Have a model judge risky calls first; allow the call it denied last once. See `permissions-and-hooks.md` |
-| `/mcp login <name>`, `/mcp logout <name>` | Sign in to an MCP server in the browser, and out again |
+| `/mcp login <name>`, `/mcp logout <name>` | Sign in to an MCP server in the browser within three minutes, and out again |
 | `/agents`, `/hooks`, `/plugins`, `/mcp`, `/lsp`, `/sandbox` | Show what is set up. They change nothing |
 | `/sidebar` | Show or hide the sidebar |
 | `/quit` | Exit |
@@ -121,9 +121,9 @@ Type `/` for the list. Commands written as files are in it too.
 | `@agent <task>` | Have that agent do it. `@agent-<name>` always means the agent |
 | `@template [args]` at the start | Use a prompt template |
 
-Images: `Ctrl+V` takes one from the clipboard, and image files can be dropped on the terminal. Long pastes are folded into `[Pasted text]`. A message sent while Gambit works is read before the model's next step; `Up` takes one back that still waits. Images have to wait until the turn has ended.
+Images: `Ctrl+V` takes one from the clipboard, and image files can be dropped on the terminal. Long pastes are folded into `[Pasted text]`. A message sent while Gambit works is read before the model's next step; `Up` takes one back that still waits. Images, `!`, `#` and commands that begin work of their own, such as `/review`, have to wait until the turn has ended.
 
-Images are drawn in coloured blocks. `"imageProtocol": "auto"` in `config.json` draws them sharply in terminals that say they can (Kitty graphics or Sixel).
+PNG, JPEG, GIF, WebP and BMP up to 20 MB work, AVIF does not. Images are drawn in coloured blocks. `"imageProtocol": "auto"` in `config.json` draws them sharply in terminals that say they can (Kitty graphics or Sixel). That is new; `"blocks"` goes back.
 
 ## Keys
 
@@ -146,7 +146,7 @@ Images are drawn in coloured blocks. `"imageProtocol": "auto"` in `config.json` 
 | `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll |
 | Drag | Copy text |
 
-- **Permission question:** `Y` allows, `A` always allows (when it is offered), `N` or `Esc` denies.
+- **Permission question:** `Y` allows, `A` always allows (when it is offered), `N` or `Esc` denies. A command that does not fit has to be scrolled to its end before `Y` and `A` work.
 - **Activity:** arrows or `j`/`k` move, `Enter` opens an agent's conversation, where a message goes to that agent and `Esc` leads back; `f` filters, `/` searches, `o` widens the output, `c` copies it, `x` stops the task.
 - **Changes:** `Left`/`Right` change the file, `s` shows both sides next to each other, `g` switches to everything not committed, `Shift+Left`/`Shift+Right` move sideways.
 - **Questions of the model:** arrows move, numbers pick, `Ctrl+Space` ticks several, `Tab`/`Shift+Tab` go to the next or previous question, `?` helps.

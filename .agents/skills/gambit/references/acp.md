@@ -20,7 +20,7 @@ Settings, Providers, Add provider, Local ACP command: the absolute path to `gamb
 
 ## MCP servers
 
-Those the editor names are connected for its session, next to those in `~/.gambit/mcp-servers.json`, and are never saved. Programs and streamable HTTP work, SSE does not. `/mcp` lists them. Only the editor can change its own.
+Those the editor names are connected for its session, next to those in `~/.gambit/mcp-servers.json`, and are never saved. Programs and streamable HTTP work, SSE does not. `/mcp` lists them, and `/mcp login <name>` signs in: the address comes into the conversation. Only the editor can change its own.
 
 ## Settings of a session
 
@@ -28,13 +28,13 @@ Those the editor names are connected for its session, next to those in `~/.gambi
 |---|---|
 | Model (`model`) | Models of all connected providers. The choice is kept for later sessions |
 | Permission mode (`permission-mode`) | Normal (at the start), Accept edits, Auto-accept, Plan |
-| Reasoning effort (`reasoning-effort`) | Default, or a level the model knows |
+| Reasoning effort (`reasoning-effort`) | Default, or a level the model knows. For models of Ollama only Default |
 
 ## Commands
 
 - Answer with text: `/help`, `/model [id]`, `/clear`, `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`, `/lsp`, `/plugins`, `/sandbox`, `/auto-review`, `/approve`, `/export`, `/rename`, `/recap`, `/import` (only lists).
 - Start a turn: `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and commands from files.
-- Only in the terminal UI: `/connect`, `/side`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`. Typed anyway, they say what to use instead.
+- Only in the terminal UI: `/connect`, `/side`, `/btw`, `/resume`, `/themes`, `/fork`, `/loop`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`. Typed anyway, they say what to use instead.
 
 New command files are offered after a session is opened or resumed again.
 

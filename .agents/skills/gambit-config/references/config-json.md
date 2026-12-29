@@ -15,7 +15,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
 | `autoReviewModel` | none | Model for that, instead of the one in use |
-| `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}` |
+| `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}`. Not on Windows: there is none, and commands would be refused |
 | `imageProtocol` | `"blocks"` | How images are drawn: `blocks`, `auto`, `kitty` or `sixel` |
 | `providers` | `{}` | Keys and logins, see below |
 
@@ -32,7 +32,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 }
 ```
 
-A key or address in `providers` comes before the environment. The entries are read for every request, so a change applies at once. `chatgpt` also has `accessToken`, `refreshToken`, `expiresAt` and `accountId`; do not write those by hand, use `/connect chatgpt`.
+A key or address in `providers` comes before the environment. Bedrock also needs a region, from `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile. The entries are read for every request, so a change applies at once. `chatgpt` also has `accessToken`, `refreshToken`, `expiresAt` and `accountId`; do not write those by hand, use `/connect chatgpt`.
 
 | Provider | Model ids | From the environment |
 |---|---|---|
