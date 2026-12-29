@@ -198,7 +198,9 @@ priv fn bedrock_send(listener: std.os.Fd, status: str, headers: str, first: [u8]
 
 priv fn bedrock_frames(events: Vec<(str, str)>) -> Vec<u8> {
     let out: Vec<u8> = []
-    for (kind, payload) in events {
+    for (kind, wrapped) in events {
+        // AWS names the event in the header alone.
+        let payload = wrapped["{\"${kind}\":".len()..wrapped.len() - 1]
         let frame = event_frame([(":event-type", kind.clone()), (":content-type", "application/json"), (":message-type", "event")], std.bytes.of_str(payload))
         for b in frame {
             out.push(b)
@@ -277,11 +279,6 @@ test "a busy Bedrock answer is tried again, and an exception in the middle ends 
         }
         assert asked.len() == 2 && asked[0].lower().contains("authorization: bearer bedrock-api-key") && !asked[0].lower().contains("x-amz-date")
         // An exception frame after the first words stops the answer and names Bedrock.
-        let middle = bedrock_frames([
-            ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
-            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Half\"}}}"),
-            ("throttlingException", "{\"message\":\"slow down\"}"),
-        ])
         // Put the last event in an exception frame, as AWS sends failures.
         let plain = bedrock_frames([
             ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
@@ -306,8 +303,6 @@ test "a busy Bedrock answer is tried again, and an exception in the middle ends 
         }
         let .Err(.Status { status, detail, .. }) = failed else { assert false; return }
         assert status == 429 && detail == "Bedrock: slow down"
-        // An existing middle variable is not left unused.
-        assert middle.len() > 0
     }
 }
 

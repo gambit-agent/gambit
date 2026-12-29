@@ -28,35 +28,22 @@ fn push_percent(mut out: str, b: u8) {
     out.push(std.text.from_scalar(digits.byte((b & 15).to_u64()).to_u32()))
 }
 
-/// Percent-encodes every byte except `A-Z a-z 0-9 - . _ ~`. A path keeps `/` and already encoded
-/// `%XX` triplets, which a model id with `:` and `/` brings with it.
-priv fn encode_aws(text: str, keep_slash: bool, keep_percent: bool) -> str {
+/// Percent-encodes every byte except `A-Z a-z 0-9 - . _ ~`. A path keeps `/`.
+priv fn encode_aws(text: str, keep_slash: bool) -> str {
     let out = ""
-    let i: u64 = 0
-    while i < text.len() {
+    for i in 0..text.len() {
         let b = text.byte(i)
         if unreserved(b) || (keep_slash && b == '/') {
             out.push(std.text.from_scalar(b.to_u32()))
-            i += 1
-        } else if keep_percent && b == '%' && i + 2 < text.len() {
-            let high = hex_digit(text.byte(i + 1))
-            let low = hex_digit(text.byte(i + 2))
-            if high is .Some(_) && low is .Some(_) {
-                out.push(text[i..i + 3].clone())
-                i += 3
-            } else {
-                push_percent(mut out, b)
-                i += 1
-            }
         } else {
             push_percent(mut out, b)
-            i += 1
         }
     }
     out
 }
 
-/// A path as SigV4 counts it: dot segments resolved, repeated slashes gone, then encoded.
+/// A path as SigV4 counts it: dot segments resolved, repeated slashes gone, then encoded. What is
+/// encoded in the URL already is encoded again, as every service but S3 wants it.
 fn canonical_path(raw: str) -> str {
     let trimmed = if raw.is_empty() { "/" } else { raw }
     let trailing = trimmed.ends_with("/")
@@ -74,7 +61,7 @@ fn canonical_path(raw: str) -> str {
         return "/"
     }
     let normalized = "/${std.text.join(parts, "/")}${if trailing { "/" } else { "" }}"
-    encode_aws(normalized, true, true)
+    encode_aws(normalized, true)
 }
 
 fn percent_decode(text: str) -> str {
@@ -109,7 +96,7 @@ fn canonical_query(raw: str) -> str {
         let eq = find_at(part, "=") ?? part.len()
         let key = part[0..eq].clone()
         let value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
-        pairs.push((encode_aws(percent_decode(key), false, false), encode_aws(percent_decode(value), false, false)))
+        pairs.push((encode_aws(percent_decode(key), false), encode_aws(percent_decode(value), false)))
     }
     pairs.sort_by { a, b => match std.text.cmp(a.0, b.0) { .Equal => std.text.cmp(a.1, b.1), other => other } }
     std.text.join(pairs.map { pair => "${pair.0}=${pair.1}" }, "&")

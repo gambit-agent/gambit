@@ -2,13 +2,16 @@
 ///
 /// Ollama's default context is 4096 tokens whatever the model could take, and it cuts longer input
 /// without a word. Every request therefore sets `options.num_ctx` to the window the model is listed
-/// with, and windows too small to hold tools and a conversation are marked in the model list.
+/// with: what the user chose for it, or else as much as is usually affordable. And windows too small to hold tools and a conversation are marked in the model list.
 namespace gambit.providers
 
 /// Used when the server does not say how much a model can take.
 pub const OLLAMA_FALLBACK_CONTEXT: u64 = 8_192
 /// A smaller window cannot hold the system prompt and the tools.
 pub const OLLAMA_MIN_WINDOW: u64 = 8_000
+/// Asked for when nobody chose a window and the model could take more. Ollama reserves memory for all
+/// of it, and what a model could take at most is often more than a computer has.
+pub const OLLAMA_USUAL_WINDOW: u64 = 32_768
 
 /// Ollama takes `host:port`, `http://host:port`, `https://host` and so on. Answers a full root URL.
 pub fn ollama_base(text: str) -> str {
@@ -62,7 +65,10 @@ struct OllamaRunningList { models: Vec<OllamaRunning> = [] }
 
 struct OllamaShow {
     capabilities: Vec<str> = [],
+    /// The most it takes.
     window: u64 = 0,
+    /// What its Modelfile asks for.
+    chosen: u64 = 0,
     efforts: Efforts = Efforts {},
 }
 
@@ -154,13 +160,13 @@ fn parse_show(text: str) -> OllamaShow {
             }
         }
     }
-    if out.window == 0 && doc.get_view("parameters") is .Some(parameters) {
+    if doc.get_view("parameters") is .Some(parameters) {
         if parameters.as_str() is .Some(lines) {
             for line in lines.lines() {
                 let parts: Vec<str> = line.split(" ").map { part => part.trim().clone() }
                 let parts = parts.filter { part => !part.is_empty() }
                 if parts.len() >= 2 && parts[0] == "num_ctx" {
-                    out.window = std.num.parse_u64(parts[1].clone()) ?? 0
+                    out.chosen = std.num.parse_u64(parts[1].clone()) ?? 0
                 }
             }
         }
@@ -198,7 +204,9 @@ fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
         let (status, shown) = post_json(.Ollama, access, "api/show", "{\"model\":${std.json.encode(name)}}")?
         let show = if status >= 200 && status < 300 { parse_show(shown) } else { OllamaShow {} }
         let loaded = loaded_context(running, name)
-        let window = if show.window > 0 { show.window } else if loaded > 0 { loaded } else { OLLAMA_FALLBACK_CONTEXT }
+        let most = if show.window > 0 { show.window } else { std.num.max(loaded, OLLAMA_FALLBACK_CONTEXT) }
+        // A model that is loaded with more goes on with that, so it need not be loaded again.
+        let window = std.num.min(most, if show.chosen > 0 { show.chosen } else { std.num.max(loaded, OLLAMA_USUAL_WINDOW) })
         let reasons: Vec<str> = []
         if !show.capabilities.is_empty() && !show.capabilities.contains("tools") {
             reasons.push("no tools")
