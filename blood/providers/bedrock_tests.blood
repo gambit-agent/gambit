@@ -352,3 +352,26 @@ test "Bedrock lists foundation models and inference profiles what the account ma
         assert model_name("bedrock:amazon.nova-pro-v1:0").routed_id() == .Some("amazon/nova-pro")
     }
 }
+
+test "a Bedrock answer that ends without messageStop is an error, not a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "bedrock-api-key", aws_region: "us-east-1" }
+        let request = ChatRequest { model: "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", messages: [user_message("hi")] }
+        let body = bedrock_frames([
+            ("messageStart", "{\"messageStart\":{\"role\":\"assistant\"}}"),
+            ("contentBlockDelta", "{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Half\"}}}"),
+        ])
+        let (result, _) = scope {
+            let server = fork {
+                let none: Vec<u8> = []
+                bedrock_send(listener, "200 OK", "Content-Type: application/vnd.amazon.eventstream\r\n", body.clone(), none)
+            }
+            let result = try stream_chat(access, request, |_| true, { => false })
+            (result, std.tasks.Task.join_ok(move server))
+        }
+        let .Err(.BadStream(why)) = result else { assert false; return }
+        assert why.starts_with("Bedrock:") && why.contains("complete")
+    }
+}

@@ -226,3 +226,42 @@ test "Ollama streams lines, reads a window it was given, and names itself when i
         assert why.contains("Ollama:")
     }
 }
+
+test "an Ollama answer cut off before done is an error, not a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "" }
+        let cut = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":{\"path\":\"a\",\"content\":\"x\"}}}]},\"done\":false}\n"
+        let request = ChatRequest { model: "ollama:m", messages: [user_message("hi")], tools: [tool_def("write", "Write a file", "{\"type\":\"object\"}")] }
+        let (result, _) = scope {
+            let server = fork { answer(listener, "200 OK", "Content-Type: application/x-ndjson\r\n", cut) }
+            let result = try stream_chat(access.clone(), request.clone(), |_| true, { => false })
+            (result, std.tasks.Task.join_ok(move server))
+        }
+        let .Err(.BadStream(why)) = result else { assert false; return }
+        assert why.starts_with("Ollama:") && why.contains("complete")
+        // With nothing shown, the same failure may be tried again.
+        let (empty, _) = scope {
+            let server = fork { answer(listener, "200 OK", "Content-Type: application/x-ndjson\r\n", "") }
+            let draft = Draft {}
+            let result = try attempt(access.clone(), request.clone(), model_name("ollama:m"), mut draft, |_| true, { => false })
+            (result, std.tasks.Task.join_ok(move server))
+        }
+        let .Err(.BadStream(why2)) = empty else { assert false; return }
+        assert why2 == "the answer ended before it was complete" && is_passing(.BadStream(why2))
+        // Stopping by the user keeps the words that arrived.
+        let stopped = "{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":{\"path\":\"a\",\"content\":\"x\"}}}]},\"done\":false}\n"
+        let stop = std.sync.Atomic.new(false)
+        let (kept, _) = scope {
+            let server = fork { answer(listener, "200 OK", "Content-Type: application/x-ndjson\r\n", stopped) }
+            let result = try stream_chat(access, request, { event =>
+                if event is .Text { stop.store(true, .Release) }
+                true
+            }, { => stop.load(.Acquire) })
+            (result, std.tasks.Task.join_ok(move server))
+        }
+        let .Ok(turn) = kept else { assert false; return }
+        assert turn.message.content == .Some("Hi")
+    }
+}
