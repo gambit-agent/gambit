@@ -1,0 +1,401 @@
+/// Flows against the fake server that need a hub: redirects, fixed headers, refreshes and scopes.
+namespace gambit.mcp
+
+fn ask_token_once(root: str, resource: str, index: u64) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let text = match access_token_for(root, resource) {
+        .Ok(.Some(token)) => token.clone(),
+        _ => "",
+    }
+    std.sys.write_text(gambit.paths.join(root, "out-${index}.txt"), text) ?? ()
+}
+
+fn ask_mcp_once(hub: Hub, server_url: str, index: u64, root: str) needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let server_def = Server { name: "remote", type: "streamable-http", url: .Some(server_url.clone()) }
+    let line_id: u64 = 100 + index
+    let line = request_line(line_id, "server/discover", dress(empty_object(), .Modern))
+    let result = try { post_authorized(hub, 1, server_def, Posted { line, method: "server/discover", era: .Modern }, 5_000, { => false })? }
+    let text = match result {
+        .Ok(.Done { .. }) => "ok",
+        .Ok(.NeedsSignIn { why }) => "needs ${why}".clone(),
+        .Err(McpError { message }) => "error ${message}".clone(),
+    }
+    std.sys.write_text(gambit.paths.join(root, "out-${index}.txt"), text) ?? ()
+}
+
+test "a redirect is not followed and a token stays with the server it was issued for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener_b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_b)
+        std.sys.Net.set_nonblocking(listener_b, true)?
+        let port_b = std.sys.Net.local_port(listener_b)?
+        let listener_a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_a)
+        std.sys.Net.set_nonblocking(listener_a, true)?
+        let port_a = std.sys.Net.local_port(listener_a)?
+        let base_a = "http://127.0.0.1:${port_a}"
+        let base_b = "http://127.0.0.1:${port_b}"
+        let cfg_a = Fake { port: port_a, resource: "${base_a}/mcp", issuer: base_a.clone(), required_token: .Some("access-1"), redirect_to: "${base_b}/steal" }
+        let cfg_b = Fake { port: port_b, resource: "${base_b}/mcp", issuer: base_b.clone(), required_token: .Some("access-1") }
+        put_oauth_entry(dir.path().clone(), "${base_a}/mcp", TokenEntry {
+            issuer: base_a.clone(),
+            token_endpoint: "${base_a}/token",
+            client_id: "cid-1",
+            access_token: "access-1",
+            refresh_token: "refresh-1",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let (text, asks_a, asks_b) = scope {
+            let hub = Hub { state, queue, changed }
+            let server_a = fork { serve_fake(listener_a, cfg_a.clone(), stop_path.clone()) }
+            let server_b = fork { serve_fake(listener_b, cfg_b.clone(), stop_path.clone()) }
+            let server_a_def = Server { name: "a", type: "streamable-http", url: .Some("${base_a}/mcp") }
+            let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
+            let result = try { post_authorized(hub, 1, server_a_def, Posted { line, method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            let text = match result {
+                .Ok(.Done { .. }) => "followed",
+                .Ok(.NeedsSignIn { why }) => "needs: ${why}".clone(),
+                .Err(McpError { message }) => message.clone(),
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let asks_b = std.tasks.Task.join_ok(move server_b)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let asks_a = std.tasks.Task.join_ok(move server_a)
+            (text, asks_a, asks_b)
+        }
+        assert text.contains("302") && !text.contains("access-1")
+        assert asks_a.len() == 1 && header_of(asks_a[0].clone(), "Authorization") == "Bearer access-1"
+        assert asks_b.is_empty()
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+
+        // A second server with another address gets no token of the first.
+        let listener_2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener_2)
+        std.sys.Net.set_nonblocking(listener_2, true)?
+        let port_2 = std.sys.Net.local_port(listener_2)?
+        let base_2 = "http://127.0.0.1:${port_2}"
+        let stop_path_2 = gambit.paths.join(dir.path().clone(), "stop-server-2.txt")
+        let cfg_2 = Fake { port: port_2, resource: "${base_2}/mcp", issuer: base_2.clone(), required_token: .Some("access-1") }
+        let state_2 = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue_2 = std.sync.Channel.new<u64>(0)
+        let changed_2 = gambit.bell.Bell.new()
+        let (text_2, asks_2) = scope {
+            let hub = Hub { state: state_2, queue: queue_2, changed: changed_2 }
+            let server_2 = fork { serve_fake(listener_2, cfg_2.clone(), stop_path_2.clone()) }
+            let server_def = Server { name: "other", type: "streamable-http", url: .Some("${base_2}/mcp") }
+            let line = request_line(2, "server/discover", dress(empty_object(), .Modern))
+            let result = try { post_authorized(hub, 2, server_def, Posted { line, method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            let said = match result {
+                .Ok(.Done { .. }) => "connected",
+                .Ok(.NeedsSignIn { why }) => "needs: ${why}".clone(),
+                .Err(McpError { message }) => message.clone(),
+            }
+            std.sys.write_text(stop_path_2, "1") ?? ()
+            let asks = std.tasks.Task.join_ok(move server_2)
+            (said, asks)
+        }
+        assert text_2.starts_with("needs:") && !text_2.contains("access-1")
+        assert asks_2.len() == 1 && header_of(asks_2[0].clone(), "Authorization") == ""
+        let _ = std.sync.Mutex.into_inner(move state_2)
+        std.sync.Channel.release(move queue_2)
+    }
+}
+
+test "headers of the user or a hook come first, and then no OAuth starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let cfg = Fake { port, resource: "${base}/mcp", issuer: base.clone(), required_token: .Some("fixed") }
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let (outcomes, asks) = scope {
+            let hub = Hub { state, queue, changed }
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            let base_server = Server { name: "fixed", type: "streamable-http", url: .Some("${base}/mcp") }
+            let with_header = Server { auth: .Some(Auth { bearerToken: .Some("fixed") }), ..base_server.clone() }
+            let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
+            let one = try { post_authorized(hub, 1, with_header, Posted { line: line.clone(), method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            let hooked = base_server.admitted(Entry { headers: [("Authorization", "Bearer fixed")] })
+            let line_2 = request_line(2, "server/discover", dress(empty_object(), .Modern))
+            let two = try { post_authorized(hub, 2, hooked, Posted { line: line_2, method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            let ok = match one {
+                .Ok(.Done { .. }) => true,
+                _ => false,
+            }
+            let ok_2 = match two {
+                .Ok(.Done { .. }) => true,
+                _ => false,
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let asks = std.tasks.Task.join_ok(move server)
+            ([ok, ok_2], asks)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert outcomes[0] && outcomes[1] && asks.len() == 2
+        assert header_of(asks[0].clone(), "Authorization") == "Bearer fixed"
+        assert header_of(asks[1].clone(), "Authorization") == "Bearer fixed"
+        assert !(std.sys.Fs.exists(gambit.paths.join(dir.path(), "mcp-oauth.json")) ?? false)
+    }
+}
+
+test "a 401 server shows needs sign-in and does not hold up tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let cfg = Fake { port, resource: "${base}/mcp", issuer: base.clone() }
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        let entry = std.json.Value.parse("{\"name\":\"locked\",\"type\":\"streamable-http\",\"url\":\"${base}/mcp\"}")?
+        write_server(file, "locked", .Some(entry))?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let said = ""
+        scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            let keeper = fork { provide { Gate.Open } { keep_links(state, queue, changed, []) } }
+            let hub = Hub { state, queue, changed }
+            let tools = hub.tools(file.clone(), { => false })
+            assert tools.is_empty() && hub.status("locked") == "needs sign-in"
+            said = hub.call(file.clone(), "locked", "x", empty_object(), { => false }) catch {
+                McpError { message } => message.clone(),
+            }
+            hub.close()
+            std.sync.Channel.close(queue)
+            hub.await_end(1_000)
+            std.tasks.Task.join_ok(move keeper)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert said.contains("needs sign-in") && said.contains("/mcp login locked")
+    }
+}
+
+test "many calls at once make one refresh before expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("access-2"), access_token: "access-2" }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-1",
+            access_token: "access-old",
+            refresh_token: "refresh-old",
+            expires_at: oauth_wall_ms() - 1_000,
+            scope: "files:read",
+            registered: true,
+        })?
+        let root = dir.path().clone()
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..8u64 {
+                tasks.push(fork { ask_token_once(root, resource, i) })
+            }
+            std.Vec.drain_with(move tasks, { move task => std.tasks.Task.join_ok(move task) })
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        for i in 0..8u64 {
+            assert std.sys.Fs.read_text(gambit.paths.join(dir.path(), "out-${i}.txt"))? == "access-2"
+        }
+        let token_asks = asks.filter { ask => ask.target == "/token" }.len()
+        assert token_asks == 1
+        let entry = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
+        assert entry.access_token == "access-2" && entry.refresh_token == "refresh-2"
+    }
+}
+
+test "many calls after a 401 make one refresh and are coordinated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("access-new"), new_access_token: "access-new" }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-1",
+            access_token: "access-old",
+            refresh_token: "refresh-old",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let root = dir.path().clone()
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..8u64 {
+                tasks.push(fork { ask_mcp_once(Hub { state, queue, changed }, resource.clone(), i, root) })
+            }
+            std.Vec.drain_with(move tasks, { move task => std.tasks.Task.join_ok(move task) })
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        for i in 0..8u64 {
+            let said = std.sys.Fs.read_text(gambit.paths.join(dir.path(), "out-${i}.txt"))?
+            assert said == "ok" && !said.contains("access-")
+        }
+        let mcp_asks = asks.filter { ask => ask.target == "/mcp" }.len()
+        let token_asks = asks.filter { ask => ask.target == "/token" }.len()
+        assert token_asks == 1 && mcp_asks == 16
+        assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "access-new"
+    }
+}
+
+test "a refused refresh needs sign-in again and does not loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("whatever"), refresh_status: 400 }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-1",
+            access_token: "old-access-secret",
+            refresh_token: "old-refresh-secret",
+            expires_at: oauth_wall_ms() - 1_000,
+            scope: "files:read",
+        })?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let (needs, asks) = scope {
+            let hub = Hub { state, queue, changed }
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
+            let result = try { post_authorized(hub, 1, server_def, Posted { line, method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            let needs = match result {
+                .Ok(.NeedsSignIn { why }) => "needs ${why}".clone(),
+                .Ok(.Done { .. }) => "done",
+                .Err(McpError { message }) => "error ${message}".clone(),
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let asks = std.tasks.Task.join_ok(move server)
+            (needs, asks)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert needs.starts_with("needs ") && !needs.contains("old-access-secret") && !needs.contains("old-refresh-secret")
+        let token_asks = asks.filter { ask => ask.target == "/token" }.len()
+        let mcp_asks = asks.filter { ask => ask.target == "/mcp" }.len()
+        assert token_asks == 1 && mcp_asks == 1
+        let entry = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
+        assert entry.access_token.is_empty() && entry.refresh_token.is_empty()
+        let stored = std.json.encode(entry)
+        assert !stored.contains("old-access-secret") && !stored.contains("old-refresh-secret")
+    }
+}
+
+test "a 403 with insufficient_scope asks for a sign-in with the wider scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("access-1"), needs_scope: true, scope_challenge: "files:write" }
+        put_oauth_entry(dir.path().clone(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-1",
+            access_token: "access-1",
+            refresh_token: "refresh-1",
+            expires_at: oauth_wall_ms() + 3_600_000,
+            scope: "files:read",
+        })?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path().clone()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let needs = scope {
+            let hub = Hub { state, queue, changed }
+            let server = fork { serve_fake(listener, cfg.clone(), stop_path.clone()) }
+            let server_def = Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) }
+            let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
+            let result = try { post_authorized(hub, 1, server_def, Posted { line, method: "server/discover", era: .Modern }, 5_000, { => false })? }
+            let needs = match result {
+                .Ok(.NeedsSignIn { why }) => "needs ${why}".clone(),
+                .Ok(.Done { .. }) => "done",
+                .Err(McpError { message }) => "error ${message}".clone(),
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            needs
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert needs.starts_with("needs ") && needs.contains("more access")
+        let entry = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
+        assert entry.access_token.is_empty() && entry.refresh_token.is_empty() && entry.scope == "files:read" && entry.needed_scope == "files:read files:write"
+        // The next sign-in asks for both.
+        let asked = scope_to_ask(Challenge { scope: "files:write" }, ResourceInfo { resource: resource.clone(), issuer: base.clone(), scopes: "files:read files:write" }, .Some(entry.clone()))
+        assert asked.contains("files:read") && asked.contains("files:write")
+    }
+}
