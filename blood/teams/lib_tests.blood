@@ -167,10 +167,10 @@ test "what always fails does not go on for ever" {
 
 test "named members that wait do not keep others from starting" {
     let kinds: Vec<Kind> = [Kind { name: "probe", role: "explorer", part: "looks" }]
-    // They fill the room, but none of them works.
-    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "probe")], kinds, 2)?
-    assert team.recruits().is_empty()
+    let team = Team.new("t", "g", [member("a"), member("b")], [task("x", [], "probe"), task("y", [], "probe")], kinds, 3)?
+    assert team.recruits() == [(0, 1)]
     assert team.next_for("a", "") == Next.Wait && team.next_for("b", "") == Next.Wait
+    // Their places stay theirs, so that there are never more agents than there is room for.
     assert team.recruits() == [(0, 1)] && team.settle().is_none() && !team.is_over
     // One holds a task and waits for an answer, the other has given this one back.
     let mixed = Team.new("t", "g", [member("a"), member("b")], [task("own", [], "a"), task("free")], kinds, 9)?
@@ -223,4 +223,30 @@ test "a team that is resumed tries again what was given up" {
     assert team.recruits() == [(0, 2)]
     team.revive(2)
     assert team.recruits() == [(0, 1), (0, 2)]
+}
+
+test "a team that rests ends when its work is done all the same" {
+    let tasks: Vec<NewTask> = []
+    for i in 0..12u64 {
+        tasks.push(task("t${i}", [], "probe"))
+    }
+    let team = probes(tasks, 12)?
+    let names = hire(mut team)
+    for i in 0..MAX_FAILURES {
+        assert !team.end_member(names[i], .Failed, "", "provider answered 503: down")
+    }
+    assert team.resting
+    // Of the two that are left one still gets through. So the provider is there again.
+    team.complete(11, "probe-11", "")?
+    assert !team.end_member("probe-11", .Finished, "", "") && !team.resting && team.recruits().len() == MAX_FAILURES
+
+    // The lead does what is left while everyone rests.
+    let alone = probes([task("a", [], "probe")], 1)?
+    while !alone.resting {
+        let _ = alone.end_member(hire(mut alone)[0], .Failed, "", "request failed: no route")
+    }
+    assert !alone.end_if_spent() && alone.resting && !alone.is_over
+    alone.complete(1, LEAD, "done by hand")?
+    assert alone.end_if_spent() && alone.is_over && !alone.end_if_spent()
+    assert !can_pass("request failed: http://x is not encrypted") && !can_pass("spending limit of $5 reached") && can_pass("ChatGPT usage limit reached.")
 }

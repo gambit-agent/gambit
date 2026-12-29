@@ -55,7 +55,7 @@ pub struct StartTeamArgs {
     pub name: str,
     /// What the team is to achieve together, with the facts and decisions everyone needs. Put in it what you have already found out, so members do not look for it again: they do not see the conversation and start cold.
     pub goal: str,
-    /// Specialists, one for each part that can go on at the same time, and kinds of agents (many: true) for work that comes in many pieces. There is no limit: as many as the work needs.
+    /// Specialists, one for each part that can go on at the same time, and kinds of agents (many: true) for work that comes in many pieces. There is no limit to the agents of a kind.
     pub members: Vec<MemberArgs>,
     /// Pieces of work with a clear end, as many as there are. Members can add more. Whoever is free gets the next one. Leave out when the members are to discuss something.
     pub tasks: Option<Vec<NewTaskArgs>> = .None,
@@ -370,28 +370,41 @@ fn Board.recruit(board: Board) needs { std.sys.Fs, std.sys.Random } {
     board.save_teams()
 }
 
-/// Lets teams rest that have to, and wakes those that have.
-fn Board.look_at_rests(board: Board) needs { std.sys.Fs, std.sys.Random } {
+/// Lets teams rest that have to, wakes those that have, and ends those that nobody is in any more:
+/// the lead can do the last tasks itself while a team rests.
+fn Board.look_at_teams(board: Board) needs { std.sys.Fs, std.sys.Random } {
     let now = std.perf.now_ns()
-    let is_awake = board.state.with { mut state =>
-        let is_awake = false
+    let has_news = board.state.with { mut state =>
+        let has_news = false
         for i in 0..state.teams.len() {
-            if state.teams[i].rest_until > 0 {
-                if now >= state.teams[i].rest_until {
-                    state.teams[i].rest_until = 0
-                    state.teams[i].team.end_rest()
-                    is_awake = true
+            if state.teams[i].team.is_over || state.closing {
+                continue
+            }
+            if state.teams[i].team.end_if_spent() {
+                let one = state.teams[i]
+                if one.session == state.session {
+                    state.mail.push(team_report(one.team))
                 }
-            } else if !state.teams[i].team.is_over && state.teams[i].team.begin_rest() is .Some(length) {
-                state.teams[i].rest_until = now + length
+                has_news = true
+            } else if !state.teams[i].team.resting {
+                state.teams[i].rest_until = 0
+            } else if state.teams[i].rest_until == 0 {
+                state.teams[i].rest_until = now + (state.teams[i].team.begin_rest() ?? 0)
+            } else if now >= state.teams[i].rest_until {
+                state.teams[i].rest_until = 0
+                state.teams[i].team.end_rest()
+                has_news = true
             }
         }
-        is_awake
+        has_news
     }
-    if is_awake {
+    if has_news {
         board.recruit()
+        board.changed.ring()
     }
 }
+
+fn team_report(team: gambit.teams.Team) -> Letter { Letter.Report { title: "Team ${team.name}", text: team.report(), ok: true } }
 
 /// Whether a team is at work, also when none of its agents is right now.
 pub fn Board.has_team(board: Board, session: str) -> bool { board.state.with { mut state => find_team(state, session).is_some() } }
@@ -755,7 +768,7 @@ fn leave_team(mut state: BoardState, task: Task, output: str) -> Option<Option<L
     if !is_news {
         return .Some(.None)
     }
-    .Some(.Some(Letter.Report { title: "Team ${team.name}", text: team.report(), ok: true }))
+    .Some(.Some(team_report(team)))
 }
 
 /// The arguments with the number of a task as text, however the model wrote it.

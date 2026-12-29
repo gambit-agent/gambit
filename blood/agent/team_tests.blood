@@ -216,3 +216,35 @@ test "only so many commands of agents run at once" {
         assert ran
     }
 }
+
+test "the board lets a team rest, wakes it, and reports when nobody is left" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let _ = use_tool(lead(), board, "startTeam", "{\"name\":\"t\",\"goal\":\"g\",\"members\":[{\"name\":\"p\",\"role\":\"explorer\",\"prompt\":\"x\",\"many\":true}],\"tasks\":[{\"title\":\"a\",\"assignee\":\"p\"}]}")
+            let number: u64 = 1
+            while !(board.team("s") ?? { assert false; return }).resting {
+                board.finish(number, .Failed, "", "provider answered 500: down", 2)
+                board.recruit()
+                number += 1
+            }
+            let count = board.tasks("s").len()
+            board.look_at_teams()
+            board.look_at_teams()
+            assert board.has_team("s") && board.tasks("s").len() == count && board.state.with { mut state => state.teams[0].rest_until > 0 }
+            // The rest is over: one agent tries, fails, and everyone rests again.
+            board.state.with { mut state => state.teams[0].rest_until = 1 }
+            board.look_at_teams()
+            assert board.tasks("s").len() == count + 1
+            board.finish(number, .Failed, "", "provider answered 500: down", 2)
+            board.look_at_teams()
+            assert !board.has_mail("") && board.has_team("s")
+            assert use_tool(lead(), board, "teamTasks", "{\"action\":\"complete\",\"id\":1,\"result\":\"by hand\"}").contains("completed")
+            board.look_at_teams()
+            let mail = board.take("")
+            assert !board.has_team("s") && mail.len() == 1 && letter_text(mail[0]).contains("1 of 1 tasks completed")
+            board.look_at_teams()
+            assert !board.has_mail("")
+        })
+        assert ran
+    }
+}

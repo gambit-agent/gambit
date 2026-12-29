@@ -258,6 +258,10 @@ fn Team.can_do(team: Team, id: u64, member: str, kind: str) -> bool {
 /// Whether what made an agent fail may be over in a while, such as an outage or a usage limit.
 fn can_pass(failure: str) -> bool {
     let text = failure.lower()
+    // It says so itself: this is how Gambit refuses an address.
+    if text.contains("is not encrypted") {
+        return false
+    }
     for sign in ["request failed", "bad stream", "answered 408", "answered 409", "answered 429", "answered 5", "usage limit"] {
         if text.contains(sign) {
             return true
@@ -288,18 +292,22 @@ pub fn Team.recruits(team: Team) -> Vec<(u64, u64)> {
     if team.is_over || team.kinds.is_empty() || team.resting || (is_troubled && !can_pass(team.last_failure)) {
         return out
     }
-    let active: u64 = 0
+    let (there, working): (u64, u64) = (0, 0)
     // Named members that wait for work. One that holds a task waits for an answer.
     let idle: Vec<str> = []
     for member in team.members {
-        if member.state is .Working || (member.state is .Waiting && !member.kind.is_empty()) {
-            active += 1
-        } else if member.state is .Waiting && team.held(member.name).is_empty() {
+        if !member.state.is_gone() {
+            there += 1
+        }
+        if member.state is .Working {
+            working += 1
+        } else if member.state is .Waiting && member.kind.is_empty() && team.held(member.name).is_empty() {
             idle.push(member.name.clone())
         }
     }
-    // After a rest one agent finds out whether it goes on.
-    let room = if is_troubled { 1 } else { team.room }
+    // One that waits keeps its place, for it can be woken at any time. After a rest a single agent
+    // finds out whether it goes on.
+    let (active, room): (u64, u64) = if is_troubled { (working, 1) } else { (there, team.room) }
     for i in team.done_before..team.tasks.len() {
         let task = team.tasks[i]
         if active + out.len() >= room {
@@ -576,16 +584,31 @@ pub fn Team.end_member(mut team: Team, name: str, state: MemberState, said: str,
         team.last_failure = error.clone()
         team.resting = !team.kinds.is_empty() && team.failed_in_row >= MAX_FAILURES && can_pass(error)
     } else if state is .Finished {
+        // It works again, so nobody has to wait any longer.
         team.failed_in_row = 0
         team.rests = 0
+        team.resting = false
     }
     // Of thousands only those at work are of interest. What they did is with the tasks.
     if !team.members[at].kind.is_empty() {
         team.members.retain { member => member.name != name }
     }
-    let is_last = !team.members.any({ member => !member.state.is_gone() }) && !team.resting && team.recruits().is_empty()
-    team.is_over = team.is_over || is_last
-    is_last
+    if team.is_over { !team.members.any({ member => !member.state.is_gone() }) } else { team.end_if_spent() }
+}
+
+/// Ends the team when nobody is in it any more and nobody will come, also not after a rest. True when
+/// this was the end.
+pub fn Team.end_if_spent(mut team: Team) -> bool {
+    if team.is_over || team.members.any({ member => !member.state.is_gone() }) {
+        return false
+    }
+    let was_resting = std.mem.replace(mut team.resting, false)
+    if !team.recruits().is_empty() {
+        team.resting = was_resting
+        return false
+    }
+    team.is_over = true
+    true
 }
 
 /// Makes a team that was cut off ready to go on: what was being done is free again, and nobody is there.
