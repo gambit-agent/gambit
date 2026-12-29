@@ -24,6 +24,8 @@ const MAX_PAGES: u64 = 64
 enum State {
     Starting,
     Ready,
+    /// The server answered 401 or 403 and needs the user to sign in.
+    NeedsSignIn { why: str },
     Failed { why: str },
 }
 
@@ -60,9 +62,14 @@ pub struct HubState {
     closing: bool = false,
     /// For the user.
     warnings: Vec<str> = [],
+    /// Where Gambit keeps tokens of MCP sign-ins.
+    data_dir: str = "",
 }
 
 pub fn HubState.new() -> HubState { HubState {} }
+
+/// A hub of a conversation, with the folder of Gambit's data where sign-ins are kept.
+pub fn HubState.in_dir(data_dir: str) -> HubState { HubState { data_dir: data_dir.clone() } }
 
 /// The parts of the hub. Whoever starts Gambit owns them.
 @derive(Copy)
@@ -112,10 +119,12 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 {
 }
 
 /// Ends the link to a server, so that the next use begins a new one.
-fn Hub.drop_link(hub: Hub, name: str) {
+pub fn Hub.drop_link(hub: Hub, name: str) {
     hub.state.with { mut state => state.links.retain { link => link.server.name != name } }
     hub.changed.ring()
 }
+
+fn Hub.data_dir(hub: Hub) -> str { hub.state.with { mut state => state.data_dir.clone() } }
 
 /// Sets the servers that whoever opened the conversation brings along. They are only known here and
 /// come before those of the same name in the file. One that is reached in another way than before
@@ -212,6 +221,7 @@ fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || 
         let (state, era, session) = hub.look(number)
         match state {
             .Ready => return (era, session),
+            .NeedsSignIn { why } => fail failed("MCP server '${name}' needs sign-in${if why.is_empty() { "" } else { " (${why})" }}. Run /mcp login ${name}."),
             .Failed(why) => fail failed("MCP server '${name}': ${why}"),
             .Starting => (),
         }
@@ -276,6 +286,7 @@ fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, li
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
+    std.sys.Fs,
 } fails { McpError } {
     let number = hub.link_to(server, true)
     let (era, session) = hub.await_ready(number, server.name, START_MS, stopped)?
@@ -285,7 +296,14 @@ fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, li
     let line = request_line(new_ticket(hub), method, dress(params, era))
     // It may be reached with other headers than the file has.
     let reached = hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].server.clone() } else { server.clone() } }
-    post(reached, Posted { line, method: method.clone(), era, session, subject: subject_of(method, params) }, limit_ms, stopped)?.0
+    match try post_authorized(hub, number, reached.clone(), Posted { line, method: method.clone(), era, session, subject: subject_of(method, params) }, limit_ms, stopped) {
+        .Ok(.Done { answer, .. }) => answer.clone(),
+        .Ok(.NeedsSignIn { why }) => {
+            hub.set_state(number, .NeedsSignIn { why: why.clone() })
+            fail failed("MCP server '${server.name}' needs sign-in${if why.is_empty() { "" } else { " (${why})" }}. Run /mcp login ${server.name}.")
+        }
+        .Err(error) => fail error,
+    }
 }
 
 @derive(std.Json)
@@ -317,6 +335,7 @@ fn Hub.request_done(hub: Hub, server: Server, method: str, params: std.json.Valu
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
+    std.sys.Fs,
 } fails { McpError } {
     let asked = params.clone()
     for round in 0..MAX_ROUNDS {
@@ -348,6 +367,7 @@ fn Hub.cancel_task(hub: Hub, server: Server, about: std.json.Value) needs {
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
+    std.sys.Fs,
 } {
     let _: str = hub.request(server, "tasks/cancel", about, 2_000, { => false }) ?? ""
 }
@@ -358,6 +378,7 @@ fn Hub.follow_task(hub: Hub, server: Server, id: str, pause_ms: u64, limit_ms: u
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
+    std.sys.Fs,
 } fails { McpError } {
     let about = with_entries(empty_object(), [("taskId", .Some(text_value(id)))])
     let end = now_ms() + limit_ms
@@ -438,6 +459,7 @@ pub fn Hub.status(hub: Hub, name: str) -> str {
                 return match link.state {
                     .Starting => "starting",
                     .Ready => "connected, ${link.tools.len()} ${if link.tools.len() == 1 { "tool" } else { "tools" }}",
+                    .NeedsSignIn { .. } => "needs sign-in",
                     .Failed(why) => "failed: ${why}",
                 }
             }
