@@ -45,11 +45,15 @@ Or set the folders and the network yourself:
   workspace itself) cannot be renamed away to make a new one. In a folder without a repository,
   `.git` itself stays read-only, so `git init` fails. The rest of an existing `.git` stays
   writable, so `git add` and `git commit` work in the workspace.
-- **Not create Unix domain sockets** (`socket(AF_UNIX)` gets `EPERM`; `socketpair` still works) and
-  **not use `io_uring`** (`io_uring_setup`, `io_uring_enter` and `io_uring_register` get `EPERM`).
-  `/run` is hidden, and `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMUX`
-  are dropped, so systemd, D-Bus, tmux, ssh and gpg agents, docker and Windows programs under WSL
-  are out of reach.
+- **Not create Unix domain or vsock sockets** (`socket(AF_UNIX)` and `socket(AF_VSOCK)` get `EPERM`;
+  `socketpair` still works) and **not use `io_uring`** (`io_uring_setup`, `io_uring_enter` and
+  `io_uring_register` get `EPERM`). `/run` is hidden, and `DBUS_SESSION_BUS_ADDRESS`,
+  `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` and `TMUX` are dropped, so systemd, D-Bus, tmux, ssh and gpg
+  agents, docker, the host of a virtual machine and Windows programs under WSL are out of reach.
+- **No capabilities, also for root.** Commands run in a user namespace of their own where the system
+  allows one, without any capability, and `/proc/sys` is read-only. So root cannot mount the
+  read-only folders writable. Root also loses its power over files of others: in a project that
+  belongs to another user, the sandbox is not available, and Gambit says so.
 - **Not reach processes outside**, and leave nothing behind: commands get their own pid, IPC and
   UTS namespaces, so they cannot signal other processes, and children they start (including with
   `nohup ... &`) end with the command. A new terminal session keeps `/dev/tty` away. Time limits and
@@ -60,6 +64,15 @@ Or set the folders and the network yourself:
   (such as `/tmp`): settings, permissions, conversations and the sandbox's own bookkeeping stay
   out of reach. The one exception is an agent's own worktree folder when it lies inside the data
   folder, which stays writable with its own protected paths read-only on top.
+- **One spelling only.** On a disk that finds `.git` also as `.GIT` or `GIT~1`, such as `/mnt/c` under
+  WSL, read-only mounts protect one of the names and not the others. The sandbox is not available
+  for a project there; move it to a disk of Linux. This was not tried on macOS, whose disks usually
+  ignore case too.
+- **A repository where there is none.** A folder with `HEAD`, `objects` and `refs` in it is a git
+  repository even without `.git`, and its `config` can start programs. Gambit's own git calls do not
+  take it for one, but your own `git status` in that folder would. When a command leaves one in the
+  workspace folder, its result says so; nothing is deleted. The same goes for a nested repository in
+  a subfolder, about which nothing is said: your own git runs in it what its config says.
 - **Symlinked protected paths refuse the sandbox.** If `.git`, `.git/hooks`, `.git/config`,
   `.git/commondir`, `.git/config.worktree`, `.git/info` or `.gambit` is a symbol link, Gambit does
   not start the command and says which path is a link. A `writable` folder that does not exist is
@@ -80,7 +93,7 @@ repository is added to `writable`.
 
 | System | How it is enforced | When it is not available |
 |---|---|---|
-| Linux (tested) | [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), found on `PATH`: a read-only root with writable binds for the folders above, `/run` as an empty tmpfs, `.git` mounted on itself so it cannot be renamed, the protected paths read-only on top; a pid namespace, new terminal session and unset service variables; a network namespace when `network` is off; and a seccomp filter that refuses Unix sockets and foreign/x32 architectures | `bwrap` is not installed, or it is installed but cannot start a sandboxed command with the real arguments and filter (for example when unprivileged user namespaces are disabled). Install bubblewrap from your distribution |
+| Linux (tested) | [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), found on `PATH`: a read-only root with writable binds for the folders above, `/run` as an empty tmpfs, `.git` mounted on itself so it cannot be renamed, the protected paths read-only on top; a user namespace without capabilities, a pid namespace, a read-only `/proc/sys`, new terminal session and unset service variables; a network namespace when `network` is off; and a seccomp filter that refuses Unix and vsock sockets, `io_uring` and foreign/x32 architectures | `bwrap` is not installed; the only `bwrap`, `bash` or `git` on `PATH` is in a folder that commands may write; the project is on a disk that ignores case; or `bwrap` is installed but cannot start a sandboxed command with the real arguments and filter (for example when unprivileged user namespaces are disabled). Install bubblewrap from your distribution |
 | macOS (**not yet tested**) | `/usr/bin/sandbox-exec` with a generated seatbelt profile. Only that path counts, not one on `PATH`. The profile denies hooks, filters, external diff, `file-link` to protected paths, renaming the folders above them, and network when off; it allows no Mach lookups, so `launchctl` and `osascript` cannot reach services | `/usr/bin/sandbox-exec` is missing or cannot start a sandboxed command |
 | Windows | Nothing. Windows cannot confine a command's writes, processes and network without replacing the user's token and folder permissions, so Gambit does not claim a sandbox there | Always |
 
@@ -89,14 +102,22 @@ the sandbox is not available on this machine. Gambit probes the sandbox program 
 generated profile, flags and filter when it starts, and never shows a protection that is not in
 force. macOS enforcement is marked as not yet tested there.
 
+### Programs on `PATH`
+
+With the sandbox on, Gambit looks for `bwrap`, `bash` and `git` once, when it starts, and uses their
+full paths from then on. Those in the workspace, in a temporary folder or in a `writable` folder do
+not count: a project often has a folder on `PATH`, such as an active `.venv/bin`, and a command could
+put its own `git` there for Gambit to run outside. `PATH` itself stays as it is for the programs that
+Gambit starts. Language servers and filters of git are therefore still found along `PATH`.
+
 ### Placeholders for missing protected paths
 
 Bubblewrap mounts read-only paths over the real ones. For a protected path that does not exist
 (`.git` in a folder without a repository, `.git/commondir` or `.git/config.worktree`, `.git/hooks`,
 `.git/info`, `.gambit`), Gambit creates a temporary placeholder for the duration of the command and
 removes it afterwards, so the workspace is left as it was. A missing `.git/commondir` placeholder
-points at the repository's own `.git` folder, so git inside the sandbox behaves as usual while the
-file stays read-only. With a `.git` file (a worktree), the file stays read-only and its real git
+says `.`, the repository's own `.git` folder, so git inside the sandbox behaves as usual while the
+file stays read-only, and a copy of the project made meanwhile is a repository of its own. With a `.git` file (a worktree), the file stays read-only and its real git
 folder is outside the writable roots.
 
 Commands of one workspace, including those of another Gambit process, share their placeholders. A
@@ -115,27 +136,34 @@ reason, which asks you.
 
 ## Gambit's own git calls
 
-Gambit reads git with hardened calls (`gambit.sandbox.git_command_in` / `run_git_in`), whichever
-sandbox setting is on: `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`,
-`-c core.attributesFile=/dev/null`, `-c core.pager=cat`, `--attr-source=4b825dc...` (Git's empty
-tree), and `--no-ext-diff --no-textconv` on `diff` and `show` wherever their subcommand sits,
-including after `-c` settings. There is no extra git process on the normal path.
+Gambit reads git with hardened calls (`gambit.sandbox.run_git_in`), whether the sandbox is on or not.
+Nothing that the settings of a repository name is started:
 
-When git refuses `--attr-source` itself — old git says `unknown option` and a SHA-256 repository
-says `bad --attr-source` — the call is made once more without that option and with every configured
-filter driver stopped through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`
-(`filter.<name>.clean=`, `.smudge=`, `.process=`, `.required=false`). Passing these through the
-environment keeps a driver name with `=` in it whole (git 2.31 or newer). Only error text naming
-`attr-source` causes the second run; any other failure is returned as it is. Monitoring, hooks,
-`diff.external`, textconv and `filter.*` commands therefore do not run during Gambit's own git
-reads, and a new repository or `.git/commondir` cannot fool them.
+| What | How |
+|---|---|
+| Monitor, hooks, pager | `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.pager=cat` |
+| Filters | `--attr-source` with Git's empty tree and `core.attributesFile=/dev/null` |
+| External diff and textconv | `--no-ext-diff --no-textconv` on `diff` and `show` |
+| Programs that check signatures | `log.showSignature=false` |
+| Programs that connect to a remote | `GIT_ALLOW_PROTOCOL=none`: also an object that is missing is not fetched |
+| Settings of nested repositories | `--ignore-submodules=dirty` on `diff` and `status`: a new commit in a submodule is told, changed files in it are not |
+| Files that look like a repository | `safe.bareRepository=explicit` (git 2.38) |
 
-Git checks `--attr-source` before changing anything for `add`, but `worktree add -b` creates the
-new branch before it reads attributes and fails. The retry for that command uses `-B` on the same
-branch, which resets the branch the failed run just made, so creating a worktree also works on old
-Git and in SHA-256 repositories. What is left on older Git or SHA-256: attributes from
-`.gitattributes` still apply to Git's non-command features such as `eol`, `ident` and
-`working-tree-encoding`; they do not run programs.
+Nothing Gambit does itself needs a remote. In a partial clone (`git clone --filter`), `/review` of
+older commits can therefore fail with `could not fetch ... from promisor remote`; look at them once
+with your own git, which fetches what is missing.
+
+When git refuses `--attr-source` itself (older git says `unknown option`, and a SHA-256
+repository says `bad --attr-source`), the call is made once more without that option and with every
+configured filter driver stopped through `GIT_CONFIG_COUNT` (git 2.31 or newer), which keeps driver
+names with a `=` in them whole. Settings you pass that way yourself are kept.
+
+The worktree of an agent is the exception. `git worktree add` and `git add` for it follow attributes
+and filters as your own git does, or files of Git LFS would arrive as pointers and scripts with the
+wrong line ends. A sandboxed command cannot change `.git/config`, so these filters are your own.
+Monitors and hooks stay off, also hooks that are named in the settings (git 2.54), and filters of
+repositories nested in the worktree do not run. A filter is still found along `PATH`: if a folder of
+the project is on it, give filters a full path.
 
 Your own git commands (in `bash`, `!` or hooks) are not changed and keep your hooks. The sandbox
 also makes `.git/info` read-only, so the model cannot write `.git/info/attributes`; an existing
