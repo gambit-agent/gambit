@@ -209,3 +209,27 @@ test "instance-role variables reach the configuration and say so" {
         }
     }
 }
+
+test "Bedrock refuses a region that is not only letters, digits and dashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-bedrock-region")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        for bad in ["us-east-1.evil.com", "us east", "us/east", "us:east", "us_east", "us+1"] {
+            let mine = bedrock_keys(home, [("AWS_BEARER_TOKEN_BEDROCK", "key"), ("AWS_REGION", bad.clone())])
+            let hint = mine.missing("bedrock:x") ?? ""
+            assert hint.contains("not valid") && hint.contains("letters, digits and -")
+            let access = try mine.access(.Bedrock)
+            assert access.is_err()
+            if access is .Err(.Refused { detail, .. }) {
+                assert detail.contains("not valid")
+            }
+        }
+        // The same from a profile's region.
+        put(home, ".aws/credentials", "[work]\naws_access_key_id = AK\naws_secret_access_key = S\nregion = bad.region\n")
+        let profile = bedrock_keys(home, [("AWS_PROFILE", "work")])
+        assert (profile.missing("bedrock:x") ?? "").contains("not valid")
+        let good = bedrock_keys(home, [("AWS_BEARER_TOKEN_BEDROCK", "key"), ("AWS_REGION", "eu-west-1")])
+        assert (good.access(.Bedrock)?).aws_region == "eu-west-1"
+    }
+}

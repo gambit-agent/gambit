@@ -288,8 +288,27 @@ fn bedrock_body(request: ChatRequest, model: ModelName) -> str {
     body.finish().encode()
 }
 
+/// Whether a region can safely be part of an AWS host name: letters, digits and dashes only.
+pub fn aws_region_ok(zone: str) -> bool {
+    if zone.is_empty() {
+        return false
+    }
+    for i in 0..zone.len() {
+        let b = zone.byte(i)
+        let is_letter = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let is_digit = b >= '0' && b <= '9'
+        if !is_letter && !is_digit && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
 /// A request to ConverseStream, signed with the API key or SigV4.
 fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock } fails { ChatError } {
+    if !access.aws_region.is_empty() && !aws_region_ok(access.aws_region) {
+        fail ChatError.Refused { detail: "Bedrock region \"${access.aws_region}\" is not valid. Only letters, digits and - are allowed." }
+    }
     let encoded = encode_aws(model.name, false)
     let url = "${trim_slash(access.base_url)}/model/${encoded}/converse-stream"
     let body = bedrock_body(request, model)
@@ -615,6 +634,9 @@ fn bedrock_list_models(access: Access) -> Vec<ModelInfo> needs {
 } fails { ChatError } {
     if access.aws_region.is_empty() {
         fail ChatError.Refused { detail: "Bedrock needs a region. Set AWS_REGION, AWS_DEFAULT_REGION or region in the AWS profile." }
+    }
+    if !aws_region_ok(access.aws_region) {
+        fail ChatError.Refused { detail: "Bedrock region \"${access.aws_region}\" is not valid. Only letters, digits and - are allowed." }
     }
     if access.key.is_empty() && (access.access_key.is_empty() || access.secret_key.is_empty()) {
         fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
