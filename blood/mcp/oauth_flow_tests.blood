@@ -293,7 +293,9 @@ test "many calls after a 401 make one refresh and are coordinated" {
         }
         let mcp_asks = asks.filter { ask => ask.target == "/mcp" }.len()
         let token_asks = asks.filter { ask => ask.target == "/token" }.len()
-        assert token_asks == 1 && mcp_asks == 16
+        // Every call asks at least once, and at most once more after the 401: how many of the
+        // others were still waiting when the new token came depends on timing alone.
+        assert token_asks == 1 && mcp_asks >= 8 && mcp_asks <= 16
         assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "access-new"
     }
 }
@@ -453,13 +455,15 @@ test "opening a browser starts without waiting and never through a shell" {
             _ => assert cmd.program == "xdg-open" && cmd.args.contains(url),
         }
         assert cmd.program != "cmd.exe" && cmd.program != "sh" && !cmd.program.ends_with("/sh")
+        // The program marks the moment it ends, two seconds from now. Gambit does not wait for that.
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-detached")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let marker = gambit.paths.join(dir.path(), "ended.txt")
         let slow = std.sys.command(gambit.paths.bash_program())
         std.sys.arg(mut slow, "-c")
-        std.sys.arg(mut slow, "sleep 1")
-        let start = std.perf.now_ns()
+        std.sys.arg(mut slow, "sleep 2; echo done > '${marker}'")
         start_detached(slow)
-        let elapsed = std.perf.now_ns() - start
-        assert elapsed < 500_000_000
+        assert !(std.sys.Fs.exists(marker) ?? false)
     }
 }
 
