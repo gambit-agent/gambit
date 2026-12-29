@@ -402,3 +402,29 @@ test "two chat imports at once keep the conversation, and a loser never deletes 
         assert leftovers == [session_id]
     }
 }
+
+test "secrets in shown URLs, server arguments and hook commands are hidden" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        let claude_json = "/home/u/.claude.json"
+        gambit.files.save(claude_json, r#"{"mcpServers":{"remote":{"type":"http","url":"https://alice:s3cr3t@mcp.example.com/mcp?api_key=urlkey123&mode=fast#fragsecret","headers":{"X-API-Key":"headersecret"}},"local":{"command":"node","args":["--api-key","argsecret1","--token=argsecret2","API_TOKEN=argsecret3","Bearer","argsecret4","--port=8080","abc123DEF456ghi789JKL012mno345","--config","path/to/config.json"]}}}"#)?
+        gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"curl -H \"Authorization: Bearer hooksecret\" --api-key hookkey1 https://hookuser:hookpass@example.com/hook?token=qsecret&ok=maybe"}]}]}}"#)?
+        let plan = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: claude_json.clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        let text = Plan.text(plan.clone())
+        for secret in ["alice", "s3cr3t", "urlkey123", "fragsecret", "argsecret1", "argsecret2", "argsecret3", "argsecret4", "abc123DEF456ghi789JKL012mno345", "hooksecret", "hookkey1", "hookuser", "hookpass", "qsecret", "headersecret"] {
+            assert !text.contains(secret)
+        }
+        assert text.contains("https://[hidden]@mcp.example.com/mcp?api_key=[hidden]&mode=[hidden]#[hidden]")
+        assert text.contains("--api-key [hidden]") && text.contains("--token=[hidden]") && text.contains("API_TOKEN=[hidden]")
+        assert text.contains("Bearer [hidden]") && text.contains("--port=8080") && text.contains("path/to/config.json")
+        assert text.contains("\"Authorization: Bearer [hidden]\"")
+        assert text.contains("https://[hidden]@example.com/hook?token=[hidden]&ok=[hidden]")
+        // The saved server still has the real values it needs.
+        let applied = apply_plan(plan, true)
+        assert applied.failed.is_empty()
+        let stored = std.sys.Fs.read_text("/data/mcp-servers.json")?
+        assert stored.contains("s3cr3t") && stored.contains("argsecret1") && stored.contains("headersecret")
+    }
+}
