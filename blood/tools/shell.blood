@@ -68,8 +68,8 @@ fn after_read(mut stream: Stream, read: Result<u64, std.sys.IoError>) -> bool {
 }
 
 /// Runs a command to its end, its time limit, or until `stopped` says so. Stopping it stops what
-/// it started, too. With `leaves_nothing`, so does its end.
-fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, leaves_nothing: bool, stopped: || -> bool, heard: |[u8]| -> ()) -> ShellOutput needs {
+/// it started, too.
+fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> ()) -> ShellOutput needs {
     std.sys.Process,
 } fails { std.sys.IoError, ToolError } {
     let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
@@ -108,11 +108,10 @@ fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, leaves_n
             has_news = after_read(mut stderr, read) || has_news
         }
         if exit.is_none() {
-            // Without pipes to wait for, this is what is waited for.
-            exit = if stdout.open || stderr.open || !leaves_nothing { child.try_wait() ?? .None } else { child.wait_within(POLL_NS) ?? .None }
+            exit = child.try_wait() ?? .None
         }
         quiet = if has_news { 0 } else { quiet + 1 }
-        if (!stdout.open && !stderr.open && (exit.is_some() || !leaves_nothing)) || (exit.is_some() && quiet >= QUIET_POLLS) {
+        if (!stdout.open && !stderr.open) || (exit.is_some() && quiet >= QUIET_POLLS) {
             break
         }
     }
@@ -262,7 +261,7 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
     let timeout_ms = command.timeout_ms
     let limit: Option<u64> = if timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     let (prepared, held) = prepared_command(ws, command)?
-    let out = run_watched(prepared.cmd, "", limit, prepared.sandboxed, stopped, heard) catch {
+    let out = run_watched(prepared.cmd, "", limit, stopped, heard) catch {
         std.sys.IoError { kind, .. } => {
             let _ = leave_sandbox(prepared, move held)
             fail ToolError { message: "Cannot start ${prepared.program}: ${std.text.show(kind)}" }
@@ -295,7 +294,7 @@ pub struct Printed {
 
 /// Runs a program with `input` on its standard input.
 pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process } fails { ToolError } {
-    let out = run_watched(cmd, input, .Some(limit_ns), false, stopped, { _ => () }) catch {
+    let out = run_watched(cmd, input, .Some(limit_ns), stopped, { _ => () }) catch {
         std.sys.IoError { kind, .. } => fail ToolError { message: "${cmd.program}: ${std.text.show(kind)}" },
         _ => ?
     }

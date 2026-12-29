@@ -56,8 +56,7 @@ Or set the folders and the network yourself:
   belongs to another user, the sandbox is not available, and Gambit says so.
 - **Not reach processes outside**, and leave nothing behind: commands get their own pid, IPC and
   UTS namespaces, so they cannot signal other processes, and children they start (including with
-  `nohup ... &`) end with the command. On macOS Gambit ends them itself, except those that move to a
-  session of their own. A new terminal session keeps `/dev/tty` away. Time limits and
+  `nohup ... &`) end with the command. A new terminal session keeps `/dev/tty` away. Time limits and
   stopping end the whole tree.
 - **Use the network** only when `network` is true. It is off by default; when on, `/etc/resolv.conf`
   is bound back over the hidden `/run` so name resolution works.
