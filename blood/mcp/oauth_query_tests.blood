@@ -1,0 +1,69 @@
+/// The query is part of a server's identity.
+namespace gambit.mcp
+
+test "a token for one query is not offered to another, and the query is sent as resource" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-query")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp?tenant=a"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), required_token: .Some("access-1"), access_token: "access-1" }
+        // The sign-in, with nothing else linear alive that a failure would leave behind.
+        let asked = ""
+        let asks = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let begun = try { begin_login(dir.path(), Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) })? }
+            let login = match begun {
+                .Ok(found) => found,
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let state_param = param_of(query_params(login.url), "state") ?? ""
+            asked = param_of(query_params(login.url), "resource") ?? ""
+            let redirect = login.redirect_uri.clone()
+            login.close()
+            match try { finish_login(dir.path(), resource, "${redirect}?code=code-1&state=${state_param}&iss=${base}")? } {
+                .Ok(_) => (),
+                .Err(error) => fail error,
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let hub = Hub { state, queue, changed }
+        // The identity keeps the query: another tenant has no token, this one has it.
+        let wanted: Vec<str> = ["${base}/mcp?tenant=b", "${base}/mcp?tenant=a"]
+        let found: Vec<Result<Option<str>, McpError>> = wanted.map { url => token_for_server(hub, url) }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        let other = match found[0].clone() { .Ok(got) => got, .Err(McpError { message }) => Option<str>.Some(message) }
+        let own = match found[1].clone() { .Ok(got) => got, .Err(McpError { message }) => Option<str>.Some(message) }
+        assert other == .None && own == .Some("access-1")
+        // RFC 8707: the most specific URI of the server is the resource, query included.
+        let sent = param_of(query_params(asks[4].body), "resource") ?? ""
+        dbg("resource asked for at authorization: ${asked}; at the token endpoint: ${sent}")
+        assert asks.len() == 5 && asked == resource && sent == resource
+    }
+}
+
+test "the canonical identity keeps the query, and metadata without it is a prefix" {
+    assert canonical_resource("https://Host.example.com:443/mcp?tenant=a") == "https://host.example.com/mcp?tenant=a"
+    assert canonical_resource("https://host.example.com/mcp?tenant=a#x") == "https://host.example.com/mcp?tenant=a"
+    assert canonical_resource("https://host.example.com/mcp?tenant=a") != canonical_resource("https://host.example.com/mcp?tenant=b")
+    let c1 = resource_covers("https://host.example.com/mcp", "https://host.example.com/mcp?tenant=a")
+    let c2 = resource_covers("https://host.example.com/mcp?tenant=a", "https://host.example.com/mcp?tenant=a")
+    let c3 = resource_covers("https://host.example.com/mcp?tenant=b", "https://host.example.com/mcp?tenant=a")
+    let c4 = resource_covers("https://host.example.com/mc", "https://host.example.com/mcp?tenant=a")
+    dbg("covers: ${c1} ${c2} ${c3} ${c4}")
+    assert c1 && c2 && !c3 && !c4
+}
