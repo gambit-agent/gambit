@@ -4,6 +4,8 @@ namespace gambit.tui
 /// Cells for an image in the conversation at most.
 const IMAGE_COLUMNS: u64 = 44
 const IMAGE_ROWS: u64 = 11
+/// The tag of the canvas of the image in the peek.
+const PEEK_CANVAS_TAG: u32 = 0xffff_fffe
 
 /// An image as it is shown.
 @derive(std.Eq, std.Show)
@@ -13,6 +15,10 @@ pub struct Shown {
     pub bytes: u64,
     /// `.None` when it cannot be drawn.
     pub small: Option<gambit.pictures.Preview>,
+    /// The image as the model gets it, for sharp drawing.
+    pub picture: gambit.providers.Picture,
+    /// Names it in Kitty placeholders and in the cache of the screen.
+    pub id: u32,
 }
 
 /// An image of the message being written.
@@ -39,8 +45,23 @@ pub struct Peek {
     pub top: u64 = 0,
 }
 
-pub fn shown_of(picture: gambit.providers.Picture, small: Option<gambit.pictures.Preview>) -> Shown {
-    Shown { name: picture.name.clone(), bytes: picture.data.len() / 4 * 3, small: small.clone() }
+/// A name for an image that stays the same while it is in the conversation. Never zero, and
+/// never one of the image ids of the startup probe.
+pub fn image_id_of(picture: gambit.providers.Picture) -> u32 {
+    let hash = std.hash.fnv1a32(std.bytes.of_str(picture.data))
+    let id = hash & 0x00ff_ffff
+    if id == 0 {
+        1
+    } else if id == 31337 || id == 31338 {
+        id + 1
+    } else {
+        id
+    }
+}
+
+pub fn shown_of(move picture: gambit.providers.Picture, small: Option<gambit.pictures.Preview>) -> Shown {
+    let id = image_id_of(picture)
+    Shown { name: picture.name.clone(), bytes: picture.data.len() / 4 * 3, small: small.clone(), picture, id }
 }
 
 fn size_text(bytes: u64) -> str { if bytes >= 1_000_000 { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_000_000.0, 1)} MB" } else { "${std.num.max(bytes / 1_000, 1)} KB" } }
@@ -53,13 +74,36 @@ fn attach(mut s: AppState, picture: gambit.providers.Picture, small: Option<gamb
     let before = s.input.text()[0..caret].clone()
     let gap = if before.is_empty() || before.ends_with(" ") || before.ends_with("\n") { "" } else { " " }
     let _ = s.input.insert("${gap}${label} ")
-    s.images.push(Attached { label, picture: picture.clone(), shown: shown_of(picture, small) })
+    s.images.push(Attached { label, picture: picture.clone(), shown: shown_of(picture.clone(), small) })
 }
 
 /// The images whose labels are still in the text.
 fn images_in(s: AppState, text: str) -> Vec<Attached> { s.images.filter { image => text.contains(image.label) } }
 
-/// Rows that draw an image.
+/// What the image rows depend on.
+pub fn image_style(s: AppState) -> ImageStyle {
+    ImageStyle { mode: s.image_mode, cell_w: s.cell_w, cell_h: s.cell_h, bg: hex_of(s.look, .Background) }
+}
+
+/// A number that changes when any part of the image style changes.
+pub fn image_key(style: ImageStyle) -> u64 {
+    let mode = match style.mode {
+        .Blocks => 0u64,
+        .Kitty => 1,
+        .KittyDirect => 2,
+        .Sixel => 3,
+    }
+    mode << 56 | (style.cell_w.to_u64() & 0xffff) << 40 | (style.cell_h.to_u64() & 0xffff) << 24 | (style.bg.to_u64() & 0x00ff_ffff)
+}
+
+/// Cells the image takes when drawn sharply.
+pub fn image_cells(shown: Shown, style: ImageStyle, cols: u64, rows: u64) -> (u32, u32) {
+    let .Some(small) = shown.small else { return (0, 0) }
+    let (w, h) = if small.orig_w > 0 && small.orig_h > 0 { (small.orig_w, small.orig_h) } else { (small.w.to_u32(), small.h.to_u32()) }
+    fit_cells(w, h, cols, rows, style.cell_w, style.cell_h)
+}
+
+/// Rows that draw an image with half blocks.
 fn picture_rows(small: gambit.pictures.Preview, cols: u64, rows: u64) -> Vec<Row> {
     small.cells(cols, rows).map { line =>
         let pieces: Vec<Piece> = []
@@ -75,17 +119,59 @@ fn picture_rows(small: gambit.pictures.Preview, cols: u64, rows: u64) -> Vec<Row
     }
 }
 
-/// The images of a message below its text.
-fn image_rows(images: Vec<Shown>, cols: u64) -> Vec<Row> {
+/// Rows that draw an image sharply, or reserve its cells for the screen to fill.
+fn picture_rows_sharp(shown: Shown, style: ImageStyle, cols: u64, rows: u64) -> Vec<Row> {
+    let (w, h) = image_cells(shown, style, cols, rows)
     let out: Vec<Row> = []
-    for i in 0..images.len() {
-        out.push(Row {})
-        if images[i].small is .Some(small) {
-            out.append_move(picture_rows(small, std.num.min(cols, IMAGE_COLUMNS), IMAGE_ROWS))
+    if w == 0 || h == 0 {
+        return out
+    }
+    for row in 0..h {
+        match style.mode {
+            .Kitty => out.push(Row {
+                pieces: [Piece { text: placeholder_row(shown.id, row, w), colors: .Some((shown.id, style.bg)) }],
+                image: .Some(RowImage { id: shown.id, row, rows: h, cols: w }),
+            }),
+            .KittyDirect | .Sixel => out.push(Row {
+                pieces: [Piece { text: blanks(w.to_u64()) }],
+                ground: .Some(.Background),
+                image: .Some(RowImage { id: shown.id, row, rows: h, cols: w }),
+            }),
+            .Blocks => (),
         }
-        out.push(Row { pieces: fit([Piece { text: "[Image #${i + 1}]", ink: .Accent }, Piece { text: " ${images[i].name} · ${size_text(images[i].bytes)} · Ctrl+Y or click to view", ink: .Muted }], cols) })
     }
     out
+}
+
+/// The images of a message below its text.
+fn image_rows(images: Vec<Shown>, cols: u64, style: ImageStyle) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let room = std.num.min(cols, IMAGE_COLUMNS)
+    for i in 0..images.len() {
+        let image = images[i]
+        out.push(Row {})
+        if image.small is .Some(small) {
+            match style.mode {
+                .Blocks => out.append_move(picture_rows(small, room, IMAGE_ROWS)),
+                .Kitty => out.append_move(picture_rows_sharp(image, style, room, IMAGE_ROWS)),
+                .KittyDirect | .Sixel => out.append_move(picture_rows_sharp(image, style, room, IMAGE_ROWS)),
+            }
+        }
+        out.push(Row { pieces: fit([Piece { text: "[Image #${i + 1}]", ink: .Accent }, Piece { text: " ${image.name} · ${size_text(image.bytes)} · Ctrl+Y or click to view", ink: .Muted }], cols) })
+    }
+    out
+}
+
+fn note_used(mut s: AppState, id: u32, cols: u32, rows: u32, layer: u8) {
+    for i in 0..s.used_images.len() {
+        if s.used_images[i].id == id && s.used_images[i].layer == layer {
+            if cols.to_u64() * rows.to_u64() > s.used_images[i].cols.to_u64() * s.used_images[i].rows.to_u64() {
+                s.used_images[i] = UsedImage { id, cols, rows, layer }
+            }
+            return
+        }
+    }
+    s.used_images.push(UsedImage { id, cols, rows, layer })
 }
 
 /// Shows what goes along with the message being written, or with the last one that was sent.
@@ -141,23 +227,73 @@ fn peek_key(mut s: AppState, ev: tui.KeyEvent) {
 fn draw_peek(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) {
     let .Some(peek) = std.mem.take(mut s.peek) else { return }
     let theme = s.look.clone()
+    let style = image_style(s)
     let cols = if width > 8 { width - 8 } else { 1 }
     let rows = if height > 8 { height - 8 } else { 1 }
     let index = std.num.min(peek.index, peek.sights.len() - 1)
-    let (title, about, body): (str, str, Vec<Row>) = match peek.sights[index] {
-        .Image { title, shown } => (title.clone(), "${shown.name} · ${size_text(shown.bytes)}", if shown.small is .Some(small) { picture_rows(small, cols, rows) } else { [Row { pieces: [Piece { text: "This image cannot be drawn here. The model gets it as it is.", ink: .Muted }] }] }),
-        .Text { title, text } => (title.clone(), "", plain_rows(text, .Body, cols)),
-    }
-    peek.top = std.num.min(peek.top, body.len() - std.num.min(rows, body.len()))
-    v.overlay("peek", tui.Overlay {
-        width: .fixed((cols + 4).to_u16()), background: color(theme, .Background), border: .Rounded, border_color: color(theme, .Border), backdrop_alpha: BACKDROP, padding: .x(1),
-    }) { mut v =>
-        draw_row(mut v, theme, Row { pieces: fit([Piece { text: title, ink: .Accent, bold: true }, Piece { text: "  ${about}${if peek.sights.len() > 1 { "  ${index + 1} of ${peek.sights.len()}" } else { "" }}", ink: .Muted }], cols) })
-        for i in peek.top..std.num.min(body.len(), peek.top + rows) {
-            draw_row(mut v, theme, body[i])
-        }
-        let hints: Vec<(str, str)> = if peek.sights.len() > 1 { [("← →", "next"), ("↑ ↓", "scroll"), ("Esc", "close")] } else { [("↑ ↓", "scroll"), ("Esc", "close")] }
-        draw_row(mut v, theme, Row { pieces: key_hints(hints) })
+    let sight = peek.sights[index].clone()
+    let hints: Vec<(str, str)> = if peek.sights.len() > 1 { [("← →", "next"), ("↑ ↓", "scroll"), ("Esc", "close")] } else { [("↑ ↓", "scroll"), ("Esc", "close")] }
+    match sight {
+        .Image { title, shown } => {
+            let about = "${shown.name} · ${size_text(shown.bytes)}"
+            let has_small = shown.small.is_some()
+            let sharp_rows = if has_small && style.mode is .Kitty {
+                let (w, h) = image_cells(shown, style, cols, rows)
+                if w > 0 && h > 0 {
+                    note_used(mut s, shown.id, w, h, 1)
+                    picture_rows_sharp(shown, style, cols, rows)
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+            let canvas_size: Option<(u32, u32)> = if has_small && (style.mode is .Sixel || style.mode is .KittyDirect) {
+                let (w, h) = image_cells(shown, style, cols, rows)
+                if w > 0 && h > 0 {
+                    s.peek_canvas = .Some(PeekCanvas { image: shown.id, cols: w, rows: h })
+                    .Some((w, h))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let draw_rows: Vec<Row> = match style.mode {
+                .Blocks => if shown.small is .Some(small) { picture_rows(small, cols, rows) } else { [] },
+                .Kitty => sharp_rows,
+                .KittyDirect | .Sixel => [],
+            }
+            peek.top = std.num.min(peek.top, draw_rows.len() - std.num.min(rows, draw_rows.len()))
+            v.overlay("peek", tui.Overlay {
+                width: .fixed((cols + 4).to_u16()), background: color(theme, .Background), border: .Rounded, border_color: color(theme, .Border), backdrop_alpha: BACKDROP, padding: .x(1),
+            }) { mut v =>
+                draw_row(mut v, theme, Row { pieces: fit([Piece { text: title, ink: .Accent, bold: true }, Piece { text: "  ${about}${if peek.sights.len() > 1 { "  ${index + 1} of ${peek.sights.len()}" } else { "" }}", ink: .Muted }], cols) })
+                if canvas_size is .Some((w, h)) {
+                    v.canvas("peek-image", tui.CanvasOptions { width: .fixed(w.to_u16()), height: .fixed(h.to_u16()), tag: PEEK_CANVAS_TAG, background: color(theme, .Background) })
+                } else if !has_small {
+                    draw_row(mut v, theme, Row { pieces: [Piece { text: "This image cannot be drawn here. The model gets it as it is.", ink: .Muted }] })
+                } else {
+                    for i in peek.top..std.num.min(draw_rows.len(), peek.top + rows) {
+                        draw_row(mut v, theme, draw_rows[i])
+                    }
+                }
+                draw_row(mut v, theme, Row { pieces: key_hints(hints) })
+            }
+        },
+        .Text { title, text } => {
+            let body = plain_rows(text, .Body, cols)
+            peek.top = std.num.min(peek.top, body.len() - std.num.min(rows, body.len()))
+            v.overlay("peek", tui.Overlay {
+                width: .fixed((cols + 4).to_u16()), background: color(theme, .Background), border: .Rounded, border_color: color(theme, .Border), backdrop_alpha: BACKDROP, padding: .x(1),
+            }) { mut v =>
+                draw_row(mut v, theme, Row { pieces: fit([Piece { text: title, ink: .Accent, bold: true }, Piece { text: "  ${if peek.sights.len() > 1 { "  ${index + 1} of ${peek.sights.len()}" } else { "" }}", ink: .Muted }], cols) })
+                for i in peek.top..std.num.min(body.len(), peek.top + rows) {
+                    draw_row(mut v, theme, body[i])
+                }
+                draw_row(mut v, theme, Row { pieces: key_hints(hints) })
+            }
+        },
     }
     s.peek = .Some(peek)
 }
