@@ -233,9 +233,13 @@ fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: 
     }
     loop {
         let seen = board.changed.count()
-        let over = board.count_over(wanted)
-        if over == wanted.len() || (any && over > 0) {
+        let (over, open) = board.look_for_ends(wanted)
+        if open == 0 || (any && open < wanted.len()) {
             break
+        }
+        // Someone may write to one that has ended, and it would run again. That is not waited for.
+        for id in over {
+            let _ = wanted.remove(id)
         }
         if Frontend.stopped() {
             result = .Stopped
@@ -731,6 +735,8 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
         fail gambit.tools.ToolError { message: "Name at least one task." }
     }
     let ids: Vec<str> = []
+    // What has ended is not waited for, also when it starts again meanwhile.
+    let open: Vec<str> = []
     for id in args.taskIds {
         let task = known_task(cfg, board, id)?
         if task.kind is .Loop {
@@ -741,9 +747,16 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
             fail gambit.tools.ToolError { message: "You did not start ${id}, so waiting for it could take for ever.${if cfg.team.is_empty() { "" } else { " Write to your teammates with messageTeam, and end your turn: an answer or a new task comes to you by itself." }}" }
         }
         ids.push(task.id.clone())
+        if !task.status.is_over() {
+            open.push(task.id.clone())
+        }
+    }
+    let is_any = args.mode == .Some(WaitMode.any)
+    if is_any && open.len() < ids.len() {
+        open = []
     }
     let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(gambit.tools.nanos(ms)) } else { .None }
-    let note = match wait_for(cfg, board, ids, args.mode == .Some(WaitMode.any), limit) {
+    let note = match wait_for(cfg, board, open, is_any, limit) {
         .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
         .Interrupted => "${interrupt_note(cfg)} What is still running is reported to you when it finishes.\n\n",
         .TimedOut => "The time is up; not everything has finished.\n\n",

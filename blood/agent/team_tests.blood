@@ -414,7 +414,7 @@ test "a team goes on from where it was, not from what was written down" {
             assert use_tool(cfg, board, "teamTasks", "{\"action\":\"resume\"}").contains("still finishing")
             board.finish(1, .Cancelled, "", "", 1)
             board.finish(2, .Cancelled, "", "", 1)
-            assert !board.has_team("s") && board.had_team("s") && !board.had_team("x")
+            assert !board.has_team("s")
             assert use_tool(cfg, board, "teamTasks", "{\"action\":\"resume\"}").contains("1 of 2 tasks completed")
         })
         assert ran
@@ -440,6 +440,46 @@ test "a team that is still leaving does not overwrite the next one" {
             assert (saved_team("/data", "s") ?? { assert false; return }).name == "billing"
             board.keep_teams()
             assert (saved_team("/data", "s") ?? { assert false; return }).name == "billing"
+        })
+        assert ran
+    }
+}
+
+test "a report is owed until the last one has left, but not for a team that was stopped" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            assert !board.owes_report("s")
+            let _ = use_tool(lead(), board, "startTeam", DUO)
+            let (api, page) = (member_config(board, "api"), member_config(board, "page"))
+            let _ = use_tool(api, board, "teamTasks", complete(1))
+            let _ = use_tool(page, board, "teamTasks", complete(2))
+            assert next_step(board, api, "done") == "wait" && next_step(board, page, "done") == "wait"
+            assert !board.has_team("s") && !board.has_mail("") && board.owes_report("s")
+            board.finish(1, .Completed, "done", "", 1)
+            assert board.owes_report("s")
+            board.finish(2, .Completed, "done", "", 1)
+            assert !board.owes_report("s") && board.has_mail("") && board.had_team("s")
+            let _ = use_tool(lead(), board, "startTeam", DUO)
+            let _ = use_tool(lead(), board, "teamTasks", "{\"action\":\"stop\"}")
+            assert !board.owes_report("s") && !board.had_team("s")
+        })
+        assert ran
+    }
+}
+
+test "an older copy that is written slowly does not outlive the end of Gambit" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let ran = with_board({ board =>
+            let _ = use_tool(cfg, board, "startTeam", DUO)
+            let newest = board.team("s") ?? { assert false; return }
+            // What `keep_teams` leaves for whoever still writes.
+            board.state.with { mut state =>
+                state.kept_teams = [(team_file("/data", "s"), gambit.teams.Team { name: "newest", ..newest.clone() })]
+                state.teams[0].saved_at = 0
+            }
+            board.save_teams()
+            assert (saved_team("/data", "s") ?? { assert false; return }).name == "newest"
         })
         assert ran
     }

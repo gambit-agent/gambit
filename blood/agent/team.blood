@@ -464,8 +464,15 @@ fn team_report(team: gambit.teams.Team) -> Letter { Letter.Report { title: "Team
 /// Whether a team is at work, also when none of its agents is right now.
 pub fn Board.has_team(board: Board, session: str) -> bool { board.state.with { mut state => find_team(state, session).is_some() } }
 
-/// Whether a conversation has had a team since Gambit was started, also one that has ended.
-pub fn Board.had_team(board: Board, session: str) -> bool { board.state.with { mut state => state.teams.any { one => one.session == session } } }
+/// Whether a conversation has had a team since Gambit was started, also one that has ended by itself.
+pub fn Board.had_team(board: Board, session: str) -> bool { board.state.with { mut state => state.teams.any { one => one.session == session && !one.team.is_stopped } } }
+
+/// Whether the report of a team is still to come. The last ones may be leaving a team that is over.
+pub fn Board.owes_report(board: Board, session: str) -> bool {
+    board.state.with { mut state =>
+        state.teams.any { one => one.session == session && !one.team.is_stopped && (!one.team.is_over || one.team.members.any({ member => !member.state.is_gone() })) }
+    }
+}
 
 /// Writes down how far the teams are. Call it when Gambit ends, before their agents are stopped.
 pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
@@ -481,6 +488,9 @@ pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
             if !one.is_saved && !one.config.data_dir.is_empty() && is_latest(state, i) {
                 out.push((team_file(one.config.data_dir, one.session), one.team.clone()))
             }
+        }
+        if state.is_saving_teams {
+            state.kept_teams = out.clone()
         }
         out
     }
@@ -538,7 +548,14 @@ fn Board.save_teams(board: Board) needs { std.sys.Fs } {
         for (path, team) in due {
             gambit.files.save(path, std.json.encode(team)) ?? ()
         }
-        board.state.with { mut state => state.is_saving_teams = false }
+        // It took so long that Gambit has ended meanwhile, and this was the older copy.
+        let kept: Vec<(str, gambit.teams.Team)> = board.state.with { mut state =>
+            state.is_saving_teams = false
+            std.mem.take(mut state.kept_teams)
+        }
+        for (path, team) in kept {
+            gambit.files.save(path, std.json.encode(team)) ?? ()
+        }
     }
 }
 
