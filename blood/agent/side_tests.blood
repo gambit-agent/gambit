@@ -204,3 +204,63 @@ test "a side turn refuses an edit in Auto-accept mode, keeps the file, and sends
         let _ = std.sync.Mutex.into_inner(move seen)
     }
 }
+
+test "hooks guard what a side conversation may run, and never hear of what it may not" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-side-hooks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let state = std.sync.Mutex.new(BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<News>(0)
+        let asks = std.sync.Channel.new<Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root.clone(), false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = Outer { mcp, lsp }
+        let board = Board { state, queue, changed, trees, tally, news, asks, outer }
+        board.open("s")
+        let task = Task { id: "side-1", kind: .Side, title: "why", status: .Waiting, background: false, session: "s" }
+        board.add(task.clone(), .Side(SideWork { history: [], prompt: "why", config: AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s" } }))
+        assert board.begin(1, 1)
+        let bash = gambit.paths.bash_program()
+        let seen_problems: Vec<str> = []
+        let seen = gambit.hooks.Hooks {
+            list: gambit.hooks.parse("{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"printf hit >> \\\"$$GAMBIT_PROJECT_DIR/seen.txt\\\"\"}]}]}}", "test", mut seen_problems),
+            root: root.clone(), bash: bash.clone(), data_dir: root.clone(), session: "s",
+        }
+        let seen_cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", session: "s", me: "side-1", side: true, hooks: seen }
+        let shown = Task { status: .Running, ..task.clone() }
+        provide { Frontend.Side(board, 1, shown.clone(), .None) } {
+            let .Err((result, status)) = clear_call(seen_cfg.clone(), [], side_call("edit")) else { assert false; return }
+            assert status == .Failed && result.text.contains("only read")
+        }
+        assert !(std.sys.Fs.exists(gambit.paths.join(root, "seen.txt")) ?? false)
+        // A hook that guards reading still blocks a side conversation's read.
+        let guard_problems: Vec<str> = []
+        let guard = gambit.hooks.Hooks {
+            list: gambit.hooks.parse("{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Read\",\"hooks\":[{\"command\":\"echo 'not this file' >&2; exit 2\"}]}]}}", "test", mut guard_problems),
+            root: root.clone(), bash, data_dir: root.clone(), session: "s",
+        }
+        let guard_cfg = AgentConfig { hooks: guard, ..seen_cfg.clone() }
+        provide { Frontend.Side(board, 1, shown, .None) } {
+            let .Err((result, status)) = clear_call(guard_cfg.clone(), [], side_call("read")) else { assert false; return }
+            assert status == .Failed && result.text == "A hook of the user stopped this call: not this file"
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Channel.release(move calls)
+    }
+}
