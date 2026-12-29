@@ -505,3 +505,47 @@ test "two imports at once keep each other's servers, hooks and rules" {
         assert rules.contains("\"extra\": 3") && rules.contains("Bash(alpha:*)") && rules.contains("Bash(beta:*)")
     }
 }
+
+test "a refused deny or ask rule keeps its allow from being imported" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"permissions":{"deny":["Bash(npm test)","Read(secrets/**)"],"ask":["Read(private/**)"],"allow":["Bash(npm test)","Bash(npm *)","Bash(npm run build)","Read(secrets/keys.txt)","Read(private/data.txt)","Bash(pnpm test)","Read(docs/**)"]}}"#)?
+        let plan = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: "".clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        for name in ["deny Bash(npm test)", "deny Read(secrets/**)", "ask Read(private/**)"] {
+            let entry = named(plan.clone(), "Permission rule", name)
+            assert entry.status == .NotSupported && entry.detail.contains("missing")
+        }
+        for (name, guard) in [
+            ("allow Bash(npm test)", "deny Bash(npm test)"),
+            ("allow Bash(npm:*)", "deny Bash(npm test)"),
+            ("allow Read(secrets/keys.txt)", "deny Read(secrets/**)"),
+            ("allow Read(private/data.txt)", "ask Read(private/**)"),
+        ] {
+            let entry = named(plan.clone(), "Permission rule", name)
+            assert entry.status == .NotSupported && entry.detail.contains(guard)
+        }
+        // Clearly disjoint rules are still taken.
+        assert named(plan.clone(), "Permission rule", "allow Bash(npm run build)").status == .NeedsYes
+        assert named(plan.clone(), "Permission rule", "allow Bash(pnpm test)").status == .NeedsYes
+        assert named(plan, "Permission rule", "allow Read(docs/**)").status == .NeedsYes
+        let applied = apply_plan(plan, true)
+        assert applied.failed.is_empty() && applied.taken.len() == 3
+        let stored = std.sys.Fs.read_text("/data/permission-rules.json")?
+        assert stored.contains("Bash(npm run build)") && stored.contains("Bash(pnpm test)") && stored.contains("Read(docs/**)")
+        assert !stored.contains("Bash(npm:*)") && !stored.contains("Read(secrets") && !stored.contains("Read(private")
+        assert !stored.contains("deny") && !stored.contains("ask")
+
+        // When coverage cannot be told (an anchored deny), an allow of the same tool is refused.
+        gambit.files.save("/data2/placeholder", "")?
+        let claude2 = "/home/u/.claude2"
+        gambit.files.save(gambit.paths.join(claude2, "settings.json"), r#"{"permissions":{"deny":["Read(/abs/**)"],"allow":["Read(docs/**)"]}}"#)?
+        let unsure = plan_at(Where { root: root.clone(), data_dir: "/data2".clone(), claude_dir: claude2.clone(), claude_json: "".clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert named(unsure.clone(), "Permission rule", "deny Read(/abs/**)").status == .NotSupported
+        assert named(unsure.clone(), "Permission rule", "deny Read(/abs/**)").detail.contains("missing")
+        let refused = named(unsure.clone(), "Permission rule", "allow Read(docs/**)")
+        assert refused.status == .NotSupported && refused.detail.contains("deny Read(/abs/**)")
+        assert unsure.rules.is_empty()
+    }
+}

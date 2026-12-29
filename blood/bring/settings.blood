@@ -124,6 +124,138 @@ struct Candidate {
     also: Vec<str>,
 }
 
+priv fn shell_act(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '$' || c == '`' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' || c == '\n' || c == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bash_prefix(body: str) -> str {
+    let text = body.trim().clone()
+    if text.ends_with(":*") || text.ends_with(" *") {
+        return text[0..text.len() - 2].trim().clone()
+    }
+    text
+}
+
+priv fn starts_with_words(text: str, prefix: str) -> bool {
+    text == prefix || text.starts_with("${prefix} ")
+}
+
+priv fn bash_covers(guard_body: str, allow_body: str) -> bool {
+    let guard = guard_body.trim().clone()
+    let allow = allow_body.trim().clone()
+    if guard.is_empty() || guard == "*" || allow.is_empty() || allow == "*" {
+        return true
+    }
+    if shell_act(guard) || shell_act(allow) {
+        return true
+    }
+    let allow_is_prefix = allow.ends_with(":*") || allow.ends_with(" *")
+    let allow_cmd = if allow_is_prefix { bash_prefix(allow) } else { allow.clone() }
+    if allow_cmd.contains("*") {
+        return true
+    }
+    if guard.count("*") == 0 {
+        if allow_is_prefix {
+            return starts_with_words(guard, allow_cmd)
+        }
+        return guard == allow_cmd
+    }
+    // A wildcard deny can match something the allow lets through when the first word agrees.
+    let guard_words = guard.split_whitespace()
+    let allow_words = allow_cmd.split_whitespace()
+    if guard_words.is_empty() || allow_words.is_empty() {
+        return true
+    }
+    if guard_words[0].contains("*") || allow_words[0].contains("*") {
+        return true
+    }
+    guard_words[0] == allow_words[0]
+}
+
+priv fn path_parts(text: str) -> Vec<str> {
+    let normalized = if text.starts_with("./") { text[2..].clone() } else { text.clone() }
+    let out: Vec<str> = []
+    for part in normalized.split("/") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn literal_parts(parts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts {
+        if part.contains("*") {
+            break
+        }
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn path_covers(guard_body: str, allow_body: str) -> bool {
+    let guard = guard_body.trim().clone()
+    let allow = allow_body.trim().clone()
+    if guard.is_empty() || guard == "*" || allow.is_empty() || allow == "*" {
+        return true
+    }
+    if guard.starts_with("!") || guard.contains("..") || guard.starts_with("/") {
+        return true
+    }
+    if allow.starts_with("~/") || allow.starts_with("/") || allow.contains("\\") {
+        return true
+    }
+    let guard_parts = path_parts(guard)
+    let allow_parts = path_parts(allow.clone())
+    if guard_parts.is_empty() || allow_parts.is_empty() {
+        return true
+    }
+    // A bare name can match at any depth, including inside a denied folder.
+    if allow_parts.len() == 1 && !allow.contains("*") {
+        return true
+    }
+    if guard_parts[0].contains("*") || allow_parts[0].contains("*") {
+        return true
+    }
+    let guard_prefix = literal_parts(guard_parts)
+    let allow_prefix = literal_parts(allow_parts)
+    if guard_prefix.is_empty() || allow_prefix.is_empty() {
+        return true
+    }
+    let shared = std.num.min(guard_prefix.len(), allow_prefix.len())
+    for i in 0..shared {
+        if guard_prefix[i] != allow_prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a denied or asked rule of Claude Code that was not imported could cover an allow rule.
+/// True when it certainly does or when that cannot be told.
+priv fn guard_covers(guard_rule: str, allow_rule: str) -> bool {
+    let (guard_tool, guard_body, guard_ok) = content_of(guard_rule)
+    let (allow_tool, allow_body, allow_ok) = content_of(allow_rule)
+    if guard_tool.is_empty() || guard_tool != allow_tool {
+        return false
+    }
+    if !guard_ok || !allow_ok {
+        return true
+    }
+    match guard_tool {
+        "Bash" => bash_covers(guard_body, allow_body),
+        "Read" | "Edit" | "Glob" | "Grep" => path_covers(guard_body, allow_body),
+        _ => true,
+    }
+}
+
 priv fn collect_candidates(
     lists: std.json.Value,
     place: str,
@@ -132,6 +264,7 @@ priv fn collect_candidates(
     mut entries: Vec<Entry>,
     mut candidates: Vec<Candidate>,
 ) {
+    let refused_guards: Vec<(str, str)> = []
     for action in ["deny", "ask", "allow"] {
         let .Some(given) = field(lists, action) else { continue }
         if !given.is_array() {
@@ -149,13 +282,39 @@ priv fn collect_candidates(
                 continue
             }
             if !can_take {
-                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail: "not taken: this folder is not trusted" })
+                let detail = if action == "deny" || action == "ask" {
+                    "not taken: this folder is not trusted; this rule is missing from Gambit".clone()
+                } else {
+                    "not taken: this folder is not trusted".clone()
+                }
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail })
                 continue
             }
             let for_allow = action == "allow"
             match convert_rule(original, for_allow, user_settings) {
-                .Err(why) => entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail: why.clone() }),
+                .Err(why) => {
+                    let detail = if action == "deny" || action == "ask" {
+                        refused_guards.push((action.clone(), original.clone()))
+                        "${why}; this rule is missing from Gambit".clone()
+                    } else {
+                        why.clone()
+                    }
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail })
+                }
                 .Ok(converted) => {
+                    let covered_by = ""
+                    if action == "allow" {
+                        for i in 0..refused_guards.len() {
+                            if guard_covers(refused_guards[i].1, original) {
+                                covered_by = "${refused_guards[i].0} ${refused_guards[i].1}".clone()
+                                break
+                            }
+                        }
+                    }
+                    if !covered_by.is_empty() {
+                        entries.push(Entry { part: .Setup, kind: "Permission rule", name: "allow ${converted}", status: .NotSupported, detail: "not taken: ${covered_by} is not imported and is missing from Gambit, and could cover it" })
+                        continue
+                    }
                     let found: Option<u64> = .None
                     for j in 0..candidates.len() {
                         if candidates[j].converted == converted {
