@@ -10,7 +10,8 @@ const REPLACED: str = ".old-"
 @cli.Command(name: "gambit update", after_help: """
 Without a version the latest release is installed, unless this one is newer. Whoever
 has a pre-release gets the next pre-release until there is a full one. Name a version
-to go back to it.
+to go back to it. When Homebrew, Scoop or your system installed Gambit, this only says
+whether there is a new one and how to get it.
 
 Environment:
   GAMBIT_REPO     GitHub repository to download from. Default: gambit-agent/gambit.
@@ -308,6 +309,53 @@ fn find_folder(options: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys
     gambit.paths.join(gambit.paths.join(gambit.paths.home_dir() ?? ".", ".local"), "bin")
 }
 
+/// A package manager that put this program where it is. It keeps a list of its files, and would lose
+/// or undo what is changed behind its back.
+@derive(Copy, std.Eq, std.Show)
+enum Keeper {
+    Homebrew,
+    Scoop,
+    /// `pacman` and the like, which own `/usr/bin`.
+    System,
+}
+
+/// Who looks after the program at `place`, with symbolic links resolved. `has_records` tells whether
+/// the files are next to it that Scoop leaves with each program, as its folder can have any name.
+fn keeper(place: str, has_records: bool) -> Option<Keeper> {
+    let path = place.replace("\\", "/").lower()
+    if path.contains("/cellar/gambit-agent/") {
+        .Some(.Homebrew)
+    } else if path.contains("/scoop/apps/gambit/") || (path.contains("/apps/gambit/") && has_records) {
+        .Some(.Scoop)
+    } else if path.starts_with("/usr/bin/") {
+        .Some(.System)
+    } else {
+        .None
+    }
+}
+
+/// What to tell whoever wants an update, when a package manager has to make it.
+fn refer(by: Keeper, current: str, found: str, wish: Wish) -> str fails { UpdateError } {
+    let name = match by {
+        .Homebrew => "Homebrew",
+        .Scoop => "Scoop",
+        .System => "The package manager of your system",
+    }
+    if choose(current, found, wish, true) is .Stay(why) {
+        return why
+    }
+    if wish is .Exactly(_) {
+        fail UpdateError { message: "${name} installed it, and has only the latest release. For ${found}, remove Gambit there and use the installer: https://github.com/${REPOSITORY}/blob/main/INSTALL.md" }
+    }
+    let how = match by {
+        .Homebrew => "update it with:\n\n    brew upgrade gambit-agent",
+        // It does not replace a program that runs.
+        .Scoop => "close Gambit everywhere and update it with:\n\n    scoop update gambit",
+        .System => "update it there, such as with pacman, paru or yay.",
+    }
+    "Gambit ${found} is out, and you have ${current}. ${name} installed it, so ${how}\n\nA new release can take some hours to get there."
+}
+
 fn update(options: Options, current: str) -> str needs {
     std.sys.Stdio,
     std.sys.Env,
@@ -327,6 +375,18 @@ fn update(options: Options, current: str) -> str needs {
     let wish: Wish = if asked.is_empty() { .Next } else if !is_named { .Latest } else { .Exactly(if asked.starts_with("v") { asked[1..].clone() } else { asked }) }
     let repository = (std.sys.Env.var("GAMBIT_REPO") ?? REPOSITORY).trim().clone()
     let setting = Setting { releases: "https://github.com/${repository}/releases", list: "https://api.github.com/repos/${repository}/releases?per_page=10", current: current.clone(), platform: find_platform()?, folder: find_folder(options) }
+    // Whoever names a folder knows what they do.
+    let is_placed = !(options.install_dir ?? "").trim().is_empty() || !(std.sys.Env.var("GAMBIT_BIN_DIR") ?? "").trim().is_empty()
+    if !is_placed {
+        let me = std.sys.Process.self_path() ?? ""
+        let place = std.sys.Fs.resolve(me) ?? me
+        let folder = std.path.parent_in(std.path.host_flavor(), place) ?? ""
+        let has_records = ["install.json", "manifest.json"].all { name => std.sys.Fs.exists(gambit.paths.join(folder, name)) ?? false }
+        if keeper(place, has_records) is .Some(by) {
+            let release = if wish is .Next { find_next(setting)? } else { find_release(setting, wish)? }
+            return refer(by, current, release.version, wish)?
+        }
+    }
     install(setting, wish)?
 }
 
