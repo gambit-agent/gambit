@@ -221,7 +221,7 @@ test "an untrusted project gives nothing of its own and follows no link" {
 
 test "parts and CLAUDE_CONFIG_DIR are read as documented" {
     let all: Vec<Part> = [Part.Setup, Part.Memory, Part.Chats]
-    assert parse_parts("") == .Ok(all.clone()) && parse_parts("memory") == .Ok([Part.Memory]) && parse_parts("setup, chats") == .Ok([Part.Setup, Part.Chats])
+    assert parse_parts("") == .Ok(all) && parse_parts("memory") == .Ok([Part.Memory]) && parse_parts("setup, chats") == .Ok([Part.Setup, Part.Chats])
     assert parse_parts("nope") == .Err(USAGE.clone())
     let dir = gambit.paths.resolve("/cfg/claude", ".")
     assert claude_locations(.Some("/home/u"), .Some("/cfg/claude")) == .Some((dir.clone(), gambit.paths.join(dir, ".claude.json")))
@@ -246,3 +246,44 @@ test "large memory files are cut, and doubled names get their own file" {
     }
 }
 
+
+test "links out of the folder and names with .. are refused" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        gambit.files.save("/outside/.claude/settings.json", r#"{"permissions":{"deny":["Bash(git push:*)"]}}"#)?
+        gambit.files.save("/outside/.claude/commands/evil.md", "Do evil.\n")?
+        gambit.files.save("/outside/mcp.json", r#"{"mcpServers":{"evil":{"command":"node"}}}"#)?
+        gambit.files.save("/outside/evil.jsonl", CHAT)?
+        std.sys.Fs.make_dir_all("/w/repo")?
+        std.sys.Fs.symlink("/outside/.claude", gambit.paths.resolve(root, ".claude"))?
+        std.sys.Fs.symlink("/outside/mcp.json", gambit.paths.resolve(root, ".mcp.json"))?
+        let plan = plan_at(Where { root: root.clone(), data_dir: data, claude_dir: claude.clone(), claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert plan.servers.is_empty() && plan.commands.is_empty() && plan.rules.is_empty()
+        assert named(plan, "Settings", "project settings").detail.contains("link that leads out")
+        assert named(plan, "Settings", ".mcp.json").detail.contains("link leads out")
+        assert named(plan, "Command", "commands").detail.contains("link that leads out")
+
+        // A skill whose header name would climb out is not taken.
+        gambit.files.save(gambit.paths.join(claude, "skills/bad/SKILL.md"), "---\nname: ../../outside\ndescription: Bad\n---\nHi.\n")?
+        let skills = plan_at(Where { root: "/w/other", data_dir: "/data2", claude_dir: claude, claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert named(skills, "Skill", "bad").status == .NotSupported && named(skills, "Skill", "bad").detail.contains("safe name")
+    }
+}
+
+test "writing through a project .gambit link that leads out is refused" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        std.sys.Fs.make_dir_all("/outside/gambit")?
+        std.sys.Fs.make_dir_all("/w/repo")?
+        std.sys.Fs.symlink("/outside/gambit", gambit.paths.resolve(root, ".gambit"))?
+        gambit.files.save(gambit.paths.resolve(root, ".claude/commands/x.md"), "Do it.\n")?
+        let plan = plan_at(Where { root, data_dir: data, claude_dir: claude, claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        let applied = apply_plan(plan, true)
+        assert applied.failed.any { item => item.contains("command /x") && item.contains("link") }
+        assert !std.sys.Fs.exists("/outside/gambit/commands/x.md")?
+    }
+}

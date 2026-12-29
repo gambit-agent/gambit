@@ -23,11 +23,15 @@ priv fn labels_of_servers(servers: Vec<ServerAdd>) -> Vec<str> {
     out
 }
 
-priv fn apply_servers(servers: Vec<ServerAdd>, mut applied: Applied) needs { std.sys.Fs } {
+priv fn apply_servers(servers: Vec<ServerAdd>, base_dir: str, mut applied: Applied) needs { std.sys.Fs } {
     if servers.is_empty() {
         return
     }
     let target = servers[0].target.clone()
+    if !stays_in_when_written(base_dir, target) {
+        fail_all(labels_of_servers(servers), "${target}: a link leads out of its folder", mut applied)
+        return
+    }
     let base = match read_json_capped(target, MAX_JSON_BYTES) {
         .Err(why) => {
             fail_all(labels_of_servers(servers), "${target}: ${why}", mut applied)
@@ -61,8 +65,13 @@ priv fn apply_servers(servers: Vec<ServerAdd>, mut applied: Applied) needs { std
     }
 }
 
-priv fn apply_commands(commands: Vec<CommandAdd>, mut applied: Applied) needs { std.sys.Fs } {
+priv fn apply_commands(root: str, data_dir: str, commands: Vec<CommandAdd>, mut applied: Applied) needs { std.sys.Fs } {
     for add in commands {
+        let base = if gambit.paths.contains(data_dir, add.target) { data_dir } else { root }
+        if !stays_in_when_written(base, add.target) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
         let bytes = std.bytes.of_str(add.text)
         match write_new_bytes(add.target, bytes) {
             .Ok(true) => applied.taken.push(add.label.clone()),
@@ -72,8 +81,13 @@ priv fn apply_commands(commands: Vec<CommandAdd>, mut applied: Applied) needs { 
     }
 }
 
-priv fn apply_skills(skills: Vec<SkillAdd>, mut applied: Applied) needs { std.sys.Fs } {
+priv fn apply_skills(root: str, data_dir: str, skills: Vec<SkillAdd>, mut applied: Applied) needs { std.sys.Fs } {
     for add in skills {
+        let base = if gambit.paths.contains(data_dir, add.dir) { data_dir } else { root }
+        if !stays_in_when_written(base, add.dir) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
         if stat_of(add.dir) is .Some(_) {
             applied.already.push(add.label.clone())
             continue
@@ -81,6 +95,12 @@ priv fn apply_skills(skills: Vec<SkillAdd>, mut applied: Applied) needs { std.sy
         let problem = ""
         for file in add.files {
             let path = gambit.paths.join(add.dir, file.rel)
+            if !safe_rel(file.rel) || !stays_in_when_written(base, path) {
+                if problem.is_empty() {
+                    problem = "a file name or link leads out of its folder"
+                }
+                continue
+            }
             let bytes = file.bytes.clone()
             match write_new_bytes(path, bytes) {
                 .Ok(true) => (),
@@ -143,8 +163,13 @@ priv fn hooks_file_of(to_project: bool, root: str, data_dir: str) -> str {
     }
 }
 
-priv fn apply_hook_file(file: str, adds: Vec<HookAdd>, mut applied: Applied) needs { std.sys.Fs } {
+priv fn apply_hook_file(file: str, base_dir: str, adds: Vec<HookAdd>, mut applied: Applied) needs { std.sys.Fs } {
     if adds.is_empty() {
+        return
+    }
+    if !stays_in_when_written(base_dir, file) {
+        let labels = adds.map { add => add.label.clone() }
+        fail_all(labels, "${file}: a link leads out of its folder", mut applied)
         return
     }
     let base = match read_json_capped(file, MAX_JSON_BYTES) {
@@ -244,8 +269,8 @@ priv fn apply_hooks(root: str, data_dir: str, hooks: Vec<HookAdd>, mut applied: 
             user.push(add.clone())
         }
     }
-    apply_hook_file(user_file, user, mut applied)
-    apply_hook_file(project_file, project, mut applied)
+    apply_hook_file(user_file, data_dir, user, mut applied)
+    apply_hook_file(project_file, root, project, mut applied)
 }
 
 priv fn lists_has(lists: std.json.Value, rule: str) -> bool {
@@ -349,6 +374,12 @@ priv fn apply_rules(root: str, data_dir: str, rules: Vec<RuleAdd>, allow_rules: 
 }
 
 priv fn apply_memories(root: str, data_dir: str, memories: Vec<MemoryAdd>, mut applied: Applied) needs { std.sys.Fs, std.sys.Clock } {
+    if !stays_in_when_written(data_dir, gambit.paths.join(data_dir, "memory")) {
+        for add in memories {
+            applied.failed.push("${add.label}: the memory folder is a link that leads out of its folder")
+        }
+        return
+    }
     let store = gambit.memory.Store.new(data_dir, root)
     for add in memories {
         let all = store.list()
@@ -372,7 +403,15 @@ priv fn apply_memories(root: str, data_dir: str, memories: Vec<MemoryAdd>, mut a
 priv fn apply_chats(root: str, data_dir: str, chats: Vec<ChatAdd>, mut applied: Applied) needs { std.sys.Fs } {
     let conversations = gambit.paths.join(data_dir, "conversations")
     for add in chats {
+        if uuid_id(add.id) is .None {
+            applied.failed.push("${add.label}: it has no valid conversation id")
+            continue
+        }
         let folder = gambit.paths.join(conversations, add.id)
+        if !stays_in_when_written(data_dir, folder) {
+            applied.failed.push("${add.label}: a link leads out of its folder")
+            continue
+        }
         if stat_of(folder) is .Some(_) {
             applied.already.push(add.label.clone())
             continue
@@ -430,9 +469,9 @@ pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, 
             applied.skipped.push(entry_summary(entry))
         }
     }
-    apply_servers(plan.servers, mut applied)
-    apply_commands(plan.commands, mut applied)
-    apply_skills(plan.skills, mut applied)
+    apply_servers(plan.servers, plan.data_dir, mut applied)
+    apply_commands(plan.root, plan.data_dir, plan.commands, mut applied)
+    apply_skills(plan.root, plan.data_dir, plan.skills, mut applied)
     apply_hooks(plan.root, plan.data_dir, plan.hooks, mut applied)
     apply_rules(plan.root, plan.data_dir, plan.rules, allow_rules, mut applied)
     apply_memories(plan.root, plan.data_dir, plan.memories, mut applied)

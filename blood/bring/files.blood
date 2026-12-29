@@ -358,3 +358,80 @@ priv fn header_has_key(text: str, key: str) -> bool {
     }
     false
 }
+
+/// A single folder or file name that cannot climb out of its folder.
+priv fn safe_part(text: str) -> bool {
+    if text.is_empty() || text == "." || text == ".." || text.starts_with(".") {
+        return false
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '/' || c == '\\' || c == ':' || c < 32 {
+            return false
+        }
+    }
+    true
+}
+
+/// A relative path whose every part is a plain name.
+priv fn safe_rel(text: str) -> bool {
+    if text.is_empty() || text.starts_with("/") {
+        return false
+    }
+    for part in text.split("/") {
+        if !safe_part(part) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `path` exists, also when it is a link that `lstat` cannot see.
+priv fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    if stat_of(path) is .Some(_) {
+        return true
+    }
+    match try std.sys.Fs.exists(path) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+/// The real path of `path`, or of its nearest folder that exists.
+priv fn real_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let current = path.clone()
+    loop {
+        if exists_follow(current) {
+            return match try std.sys.Fs.resolve(current) {
+                .Ok(found) => .Some(found),
+                .Err(_) => .None,
+            }
+        }
+        let parent = std.path.parent_in(std.path.host_flavor(), current) ?? ""
+        if parent.is_empty() || parent == current {
+            return .None
+        }
+        current = parent
+    }
+}
+
+/// Whether `path`, after following links that exist, is still inside `base`.
+priv fn stays_in(base: str, path: str) -> bool needs { std.sys.Fs } {
+    if !exists_follow(path) {
+        return true
+    }
+    let .Some(real_base) = real_of(base) else { return false }
+    let .Some(real) = real_of(path) else { return false }
+    gambit.paths.contains(real_base, real)
+}
+
+/// Whether a new file at `path` would stay inside `base`, judging by the nearest folder that
+/// exists. Used before writing, so a link cannot lead outside.
+priv fn stays_in_when_written(base: str, path: str) -> bool needs { std.sys.Fs } {
+    if !gambit.paths.contains(base, path) {
+        return false
+    }
+    let .Some(real_base) = real_of(base) else { return false }
+    let .Some(real) = real_of(path) else { return false }
+    gambit.paths.contains(real_base, real)
+}
