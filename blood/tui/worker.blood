@@ -69,7 +69,7 @@ layer Screen(
     desk: view Desk,
     ready: view gambit.launch.Ready,
     session: view gambit.session.Session,
-): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+): gambit.agent.Frontend needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, gambit.guardian.Reviewer } {
     fn show(event: gambit.agent.Event) {
         let line = desk.line
         session.add_event(event) catch {
@@ -93,7 +93,7 @@ layer Screen(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        desk.judge(ready, "", call, limits, advice)
+        desk.judge(ready, "", call, limits, advice, { => is_stopping(desk.controls) })
     }
 
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { desk.consult(ready, "", call) }
@@ -121,14 +121,26 @@ pub fn answer_agents(
     waker: terminal.Waker,
     controls: Controls,
     ready: gambit.launch.Ready,
-) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
-    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking }
+    review: gambit.guardian.Watch,
+) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+} {
+    let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, board, review }
     loop {
         let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
         board.answer(ask.ticket, if ask.is_question {
             gambit.agent.Response.Consulted { result: desk.consult(ready, ask.who, ask.call) }
         } else {
-            gambit.agent.Response.Judged { verdict: desk.judge(ready, ask.who, ask.call, ask.limits, ask.advice) }
+            gambit.agent.Response.Judged { verdict: provide { gambit.guardian.Reviewer.Live(board) } {
+                desk.judge(ready, ask.who, ask.call, ask.limits, ask.advice, { => is_stopping(controls) || board.is_agent_stopped(ask.agent) })
+            } }
         })
     }
 }
@@ -187,6 +199,8 @@ fn run_turn(
     let history = messages
     let mode = current_mode(controls)
     ready.brief(session, mode)
+    board.note_model(ready.agent.model, ready.agent.model_host)
+    gambit.guardian.reset_turn(desk.review)
     let prompt = ""
     if !start.prompt.is_empty() {
         set_halted(controls, false)
@@ -216,7 +230,7 @@ fn run_turn(
     ready.agent.window = current_window(controls)
     tell(line, Msg.Overhead { tokens: gambit.agent.request_overhead(ready.agent) })
     let reach = gambit.agent.reach_of(ready.agent, board)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Screen(desk, ready, session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
         gambit.agent.run_turn(ready.agent, board, history, prompt, start.review)
     }
     tell(line, Msg.TurnDone {
@@ -254,7 +268,7 @@ fn compact(
 } {
     let (line, controls) = (desk.line, desk.controls)
     ready.agent.window = current_window(controls)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), Screen(desk, ready, session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } {
         gambit.agent.compact_now(ready.agent, .Some(board), messages, focus)
     }
     if !outcome.done && !is_stopping(controls) {
@@ -343,7 +357,7 @@ fn answer_loop(
         }
         .Add(wanted) => {
             ready.brief(session, current_mode(desk.controls))
-            let made = provide { Screen(desk, ready, session) } { try gambit.agent.add_loop(ready.agent, board, wanted) }
+            let made = provide { gambit.guardian.Reviewer.Live(board), Screen(desk, ready, session) } { try gambit.agent.add_loop(ready.agent, board, wanted) }
             match made {
                 .Ok((_, one)) => .Ok(gambit.launch.describe_new_loop(one)),
                 .Err(error) => .Err(error.message.clone()),
@@ -453,6 +467,7 @@ pub fn work(
     settings: gambit.launch.Ready,
     first: gambit.session.Session,
     earlier: std.sync.Channel<Vec<gambit.providers.Message>>,
+    review: gambit.guardian.Watch,
 ) needs {
     terminal.TermWakeSys,
     http.Tls,
@@ -465,7 +480,7 @@ pub fn work(
     std.sys.Process,
 } {
     let line = Line { inbox, waker }
-    let desk = Desk { line, controls, answers, asking }
+    let desk = Desk { line, controls, answers, asking, board, review }
     let ready = settings.clone()
     ready.agent.can_ask = true
     gambit.hooks.tidy(ready.data_dir)
@@ -595,6 +610,7 @@ pub fn work(
                 ready.agent.model = id.clone()
                 ready.agent.reasoning_effort = effort.clone()
                 ready.agent.model_host = host.clone()
+                board.note_model(id, host)
                 if !gambit.config.write_model_selection(ready.data_dir, id, effort, host) {
                     tell(line, Msg.Fault { text: "Could not save the model choice." })
                 }

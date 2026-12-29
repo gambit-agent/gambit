@@ -9,6 +9,8 @@ pub struct Desk {
     pub answers: view std.sync.Channel<Reply>,
     /// Held while a question is on the screen: one at a time, whoever asks.
     pub asking: view std.sync.Semaphore,
+    pub board: view gambit.agent.Board,
+    pub review: gambit.guardian.Watch,
 }
 
 /// Shows a question and waits for the answer. `.None` when Gambit closes.
@@ -64,14 +66,42 @@ fn Desk.judge(
     call: gambit.providers.ToolCall,
     limits: Vec<Vec<gambit.tools.Active>>,
     advice: gambit.permissions.Advice,
-) -> gambit.agent.Verdict needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    stopped: || -> bool,
+) -> gambit.agent.Verdict needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    gambit.guardian.Reviewer,
+} {
     let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
     facts.plan_only = gambit.tools.changes_plan(ready.agent.workspace, facts)
     if ready.judge.outside_bounds(limits, facts) is .Some(reason) {
         return .Deny(reason.clone())
     }
     let ruling = gambit.permissions.heed(ready.judge.ruling(facts), advice)
-    match gambit.permissions.decide(current_mode(desk.controls), ruling, facts) {
+    let (board_model, board_host) = desk.board.model()
+    let model = if board_model.is_empty() { ready.agent.model.clone() } else { board_model }
+    let model_host = if board_model.is_empty() { ready.agent.model_host.clone() } else { board_host }
+    let context = gambit.guardian.Context {
+        root: ready.agent.workspace.root.clone(),
+        data_dir: ready.data_dir.clone(),
+        session: desk.board.session(),
+        model,
+        model_host,
+    }
+    let gambit.guardian.Judged { outcome, note, usage, warning } = gambit.guardian.decide(current_mode(desk.controls), ruling, call, facts, context, desk.review, stopped)
+    if !warning.is_empty() {
+        tell(desk.line, Msg.Warn { text: warning })
+    }
+    if usage is .Some(spent) {
+        tell(desk.line, Msg.Spent { usage: spent, context: 0 })
+    }
+    if !note.is_empty() {
+        let text = if who.is_empty() { note.clone() } else { "${note} (${who})" }
+        tell(desk.line, Msg.Note { text })
+    }
+    match outcome {
         .Allow => .Allow,
         .Deny(reason) => .Deny(reason.clone()),
         .Ask { always, because } => {
