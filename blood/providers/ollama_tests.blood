@@ -228,6 +228,28 @@ test "Ollama streams lines, reads a window it was given, and names itself when i
     }
 }
 
+test "an answer without a reason counts when its server says that it is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "" }
+        let request = ChatRequest { model: "lmstudio:m", messages: [user_message("hi")] }
+        let said = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n"
+        for (body, goes_on, is_turn) in [("${said}data: [DONE]\n\n", true, true), ("${said}", true, false), ("${said}", false, true), ("data: [DONE]\n\n", true, false)] {
+            let (result, _) = scope {
+                let server = fork { answer(listener, "200 OK", "Content-Type: text/event-stream\r\n", body) }
+                let draft = Draft {}
+                let result = try attempt(access, request, model_name("lmstudio:m"), mut draft, |_| goes_on, { => false })
+                (result, std.tasks.Task.join_ok(move server))
+            }
+            assert result.is_ok() == is_turn
+            if result is .Ok(turn) {
+                assert turn.message.content == .Some("Hi") && turn.finish_reason.is_none()
+            }
+        }
+    }
+}
+
 test "an Ollama answer cut off before done is an error, not a turn" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

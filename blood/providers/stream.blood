@@ -219,6 +219,7 @@ fn read_ollama_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Dr
             }
             let going = reader.take(mut draft, line, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
             if !going {
+                draft.is_over = true
                 reader.finish(mut draft, model)
                 return .None
             }
@@ -231,6 +232,7 @@ fn read_ollama_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Dr
             if !rest.is_empty() {
                 let going = reader.take(mut draft, rest, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
                 if !going {
+                    draft.is_over = true
                     reader.finish(mut draft, model)
                     return .None
                 }
@@ -265,6 +267,7 @@ fn read_bedrock_answer(mut body: http.BodyHandle, model: ModelName, mut draft: D
             let payload = "{${std.json.encode(name)}:${std.text.from_utf8_lossy(frame.payload)}}"
             let going = reader.take(mut draft, payload, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
             if !going {
+                draft.is_over = true
                 reader.finish(mut draft, model)
                 return .None
             }
@@ -298,6 +301,7 @@ fn read_answer(mut body: http.BodyHandle, model: ModelName, mut draft: Draft, on
             let .Some(one) = event else { break }
             let going = reader.take(mut draft, one.data, on_event) catch { std.json.Bad { .. } => return .Some(.BadStream("the answer makes no sense")) }
             if !going {
+                draft.is_over = true
                 reader.finish(mut draft, model)
                 return .None
             }
@@ -345,8 +349,9 @@ fn attempt(
         fail error.clone()
     }
     // Only a complete answer becomes a turn: its tool calls could otherwise run from half an answer.
-    // Stopping by the user keeps what there is.
-    if draft.finish_reason.is_none() && !stopped() {
+    // Some servers end one properly without a reason. Stopping by the user keeps what there is.
+    let is_complete = draft.finish_reason.is_some() || (draft.is_over && draft.is_begun())
+    if !is_complete && !stopped() {
         fail ChatError.BadStream { detail: "the answer ended before it was complete" }
     }
     std.mem.replace(mut draft, Draft {}).turn(request.model, message_call_ids(request.messages))
