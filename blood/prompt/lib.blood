@@ -11,6 +11,25 @@ pub struct DocLimits {
     pub max_bytes: u64 = 64_000,
     /// Names looked for in folders without an `AGENTS.md`.
     pub other_names: Vec<str> = [],
+    /// Whether links to files outside of the project are followed. Not in a folder that is not trusted:
+    /// what is read goes to the provider, and a repository can have a link to any file of the user.
+    pub follows_links: bool = false,
+}
+
+/// Whether `path`, in the project below `top`, is a link to a file outside of it.
+fn leads_out(top: str, path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    gambit.paths.contains(top, path) && !gambit.paths.contains(std.sys.Fs.resolve(top) ?? top.clone(), real)
+}
+
+/// The text of a file of the project, or nothing when it is a link that must not be followed, which
+/// `skipped` then names.
+fn read_own(top: str, path: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
+    if !limits.follows_links && leads_out(top, path) {
+        skipped.push(gambit.paths.display(top, path))
+        return ""
+    }
+    gambit.files.read(path) ?? ""
 }
 
 /// Whether a workspace file is a copy of the built-in prompt, perhaps of another version: the
@@ -21,9 +40,9 @@ fn is_copy(text: str) -> bool {
 
 /// The built-in prompt with the workspace's `system.prompt.md`, which adds to it, or replaces it
 /// when its header says `mode: replace`.
-fn base(root: str) -> str needs { std.sys.Fs } {
+fn base(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
     let own = BUILTIN.trim()
-    let doc = gambit.files.parse((gambit.files.read(gambit.paths.join(root, WORKSPACE_FILE)) ?? "").trim())
+    let doc = gambit.files.parse(read_own(gambit.paths.project_root(root), gambit.paths.join(root, WORKSPACE_FILE), limits, mut skipped).trim())
     let text = doc.body.trim()
     if text.is_empty() {
         return own.clone()
@@ -51,20 +70,21 @@ fn folders_down_to(root: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// `AGENTS.md` of every folder on the way to `root`, the general ones first.
-pub fn project_docs(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
+fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
     let left = limits.max_bytes
     let parts: Vec<str> = []
     let names: Vec<str> = ["AGENTS.md"]
     for name in limits.other_names {
         names.push(name.clone())
     }
-    for folder in folders_down_to(root) {
+    let folders = folders_down_to(root)
+    for folder in folders {
         for name in names {
             let path = gambit.paths.join(folder, name)
             if !gambit.files.exists(path) {
                 continue
             }
-            let text = gambit.files.read(path) ?? ""
+            let text = read_own(folders[0], path, limits, mut skipped)
             let kept = text[0..text.floor_char_boundary(std.num.min(left, text.len()))].clone()
             if !kept.trim().is_empty() {
                 left -= kept.len()
@@ -88,6 +108,9 @@ pub struct Briefing {
     pub instructions: str,
     /// Documents of the project.
     pub docs: str,
+    /// Which of them were not read, because they are links that lead out of the project.
+    pub skipped: Vec<str> = [],
+    limits: DocLimits = DocLimits {},
     /// Text the user adds for this run.
     pub additions: Vec<str> = [],
     /// Someone can answer questions and approve plans.
@@ -102,7 +125,22 @@ pub struct Briefing {
 }
 
 pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits) -> Briefing needs { std.sys.Fs } {
-    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions: base(root), docs: project_docs(root, limits) }
+    let skipped: Vec<str> = []
+    let instructions = base(root, limits, mut skipped)
+    let docs = project_docs(root, limits, mut skipped)
+    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, skipped, limits: limits.clone() }
+}
+
+/// Reads the documents of the project again, with links that lead out of it: it is trusted now.
+pub fn Briefing.trust(mut briefing: Briefing) needs { std.sys.Fs } {
+    if briefing.limits.follows_links {
+        return
+    }
+    briefing.limits.follows_links = true
+    let none: Vec<str> = []
+    briefing.instructions = base(briefing.root, briefing.limits, mut none)
+    briefing.docs = project_docs(briefing.root, briefing.limits, mut none)
+    briefing.skipped = none
 }
 
 /// Looks at the environment again before the next turn. For when another conversation is opened.

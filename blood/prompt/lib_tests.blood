@@ -30,6 +30,11 @@ test "an empty or copied workspace prompt changes nothing" {
     }
 }
 
+priv fn docs_of(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
+    let skipped: Vec<str> = []
+    project_docs(root, limits, mut skipped)
+}
+
 test "project documents are read from the top of the repository down" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/up/repo/.git")?
@@ -40,13 +45,13 @@ test "project documents are read from the top of the repository down" {
         put("/up/repo/a/b/AGENTS.md", "deep")?
         put("/up/repo/a/b/CLAUDE.md", "not this")?
         let limits = DocLimits { other_names: ["CLAUDE.md"] }
-        assert project_docs("/up/repo/a/b", limits) == "top\n\nmiddle\n\ndeep"
-        assert project_docs("/up/repo/a/b", DocLimits {}) == "top\n\ndeep"
-        assert project_docs("/up/repo/a/b", DocLimits { max_bytes: 5, other_names: ["CLAUDE.md"] }) == "top\n\nmi"
-        assert project_docs("/up/repo/a/b", DocLimits { max_bytes: 0 }) == ""
+        assert docs_of("/up/repo/a/b", limits) == "top\n\nmiddle\n\ndeep"
+        assert docs_of("/up/repo/a/b", DocLimits {}) == "top\n\ndeep"
+        assert docs_of("/up/repo/a/b", DocLimits { max_bytes: 5, other_names: ["CLAUDE.md"] }) == "top\n\nmi"
+        assert docs_of("/up/repo/a/b", DocLimits { max_bytes: 0 }) == ""
         // Outside a repository only the folder itself counts.
         std.sys.Fs.make_dir_all("/up/plain")?
-        assert project_docs("/up/plain", limits) == ""
+        assert docs_of("/up/plain", limits) == ""
         assert instructions("/up/repo", DocLimits {}).ends_with("\n\n--- project-doc ---\n\ntop")
     }
 }
@@ -79,5 +84,25 @@ test "the prompt has every part and stays the same while nothing changes" {
         assert briefing.text("m/x").contains("## Saved memories")
         let told = Briefing { docs: "Rule.", ..briefing.clone() }
         assert told.agent_text(true).contains("Rule.") && told.agent_text(true).contains("Speak Spanish") && !told.agent_text(false).contains("Rule.")
+    }
+}
+
+test "links out of the project are followed only when it is trusted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/a")?
+        put("/home/u/secret", "a key")?
+        put("/repo/CLAUDE.md", "ours")?
+        std.sys.Fs.symlink("/repo/CLAUDE.md", "/repo/AGENTS.md")?
+        std.sys.Fs.symlink("/home/u/secret", "/repo/a/AGENTS.md")?
+        std.sys.Fs.symlink("/home/u/secret", "/repo/a/system.prompt.md")?
+        let briefing = Briefing.new("/repo/a", "1", gambit.memory.Store { dir: "/none", project: "/repo" }, DocLimits {})
+        assert briefing.docs == "ours" && !briefing.guidance().contains("a key") && briefing.skipped == ["a/system.prompt.md", "a/AGENTS.md"]
+        briefing.trust()
+        assert briefing.docs == "ours\n\na key" && briefing.instructions.contains("a key") && briefing.skipped.is_empty()
+        // One that the user names in the environment is no link of the repository.
+        assert docs_of("/repo/a", DocLimits { other_names: ["/home/u/secret"] }) == "ours"
+        std.sys.Fs.remove("/repo/a/AGENTS.md")?
+        assert docs_of("/repo/a", DocLimits { other_names: ["/home/u/secret"] }) == "ours\n\na key"
     }
 }

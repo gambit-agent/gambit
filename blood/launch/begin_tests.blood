@@ -89,9 +89,26 @@ test "the user is told which variables of .env do not count" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
         std.sys.Fs.make_dir_all("/w")?
         let ready = ready_in("/w")
-        assert ready.env_note().is_none()
+        assert ready.folder_notes().is_empty()
         ready.left_out = ["GAMBIT_DATA_HOME", "OPENROUTER_BASE_URL"]
-        let note = ready.env_note() ?? ""
-        assert note.starts_with("GAMBIT_DATA_HOME, OPENROUTER_BASE_URL in this folder's .env are ignored")
+        assert ready.folder_notes()[0].starts_with("GAMBIT_DATA_HOME, OPENROUTER_BASE_URL in this folder's .env are ignored")
+    }
+}
+
+test "a folder from somebody else reaches nothing of the user's before it is trusted" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/clone/.git")?
+        gambit.files.save("/home/u/secret", "a key")?
+        gambit.files.save("/clone/.env", "WORKSPACE_ROOT=/home/u\nGAMBIT_MODEL=x/m\n")?
+        std.sys.Fs.symlink("/home/u/secret", "/clone/AGENTS.md")?
+        let ready = prepare_in("/clone", .None, false)?
+        let notes = ready.folder_notes()
+        assert ready.agent.workspace.root == "/clone" && ready.agent.model == "x/m" && ready.briefing.docs.is_empty()
+        assert notes.len() == 2 && notes[0].starts_with("AGENTS.md is a link to a file outside") && notes[1].starts_with("WORKSPACE_ROOT in this folder's .env is ignored")
+        ready.trust()
+        assert ready.briefing.docs == "a key" && ready.folder_notes().len() == 1
+        // The next start knows that it is trusted.
+        gambit.permissions.trust("/home/u/.gambit", "/clone")?
+        assert prepare_in("/clone", .None, false)?.briefing.docs == "a key"
     }
 }
