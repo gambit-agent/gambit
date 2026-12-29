@@ -209,12 +209,12 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
     let .Some(argument) = limit else { return true }
     let stops = rule.action != Action.Allow
     if call.tool == "writeStdin" {
-        let text = if call.typed.is_empty() { call.command.clone() } else { call.typed.clone() }
+        let texts = typed_texts(call)
         if stops {
-            return may_run(argument, typed_line(text, false)) || may_run(argument, typed_line(text, true))
+            return texts.any { text => may_run(argument, typed_line(text, "")) || may_run(argument, typed_line(text, "\n")) }
         }
-        // Keys that change the line could make something else of what is allowed.
-        return !has_keys(text.trim()) && is_covered(argument, text.trim())
+        // What is not plain could make something else of what is allowed.
+        return !texts.any { text => !is_plain_text(text.trim()) || text.trim().contains("\n") || text.trim().contains("\r") || !is_covered(argument, text.trim()) }
     }
     if call.tool == "bash" {
         return if stops { may_run(argument, call.command) } else { is_covered(argument, call.command) }
@@ -237,12 +237,21 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
 
 /// What the rules say about a call, or `.None` when they say nothing.
 pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) -> Option<Ruling> needs { std.sys.Fs } {
+    if call.only_listens() {
+        // Only a rule against the tool itself speaks about reading.
+        for rule in rules {
+            if rule.action == Action.Deny && split_rule(rule.text).1.is_none() && names_tool(split_rule(rule.text).0, call.tool) {
+                return .Some(Ruling { action: .Deny, rule: rule.text.clone() })
+            }
+        }
+        return .None
+    }
     let changes = is_file_change(call.tool)
     if !changes && rules.is_empty() {
         return .None
     }
     let files = call.paths.map { path => names_of(place, path) }
-    let keys_ask = call.tool == "writeStdin" && has_unknown_keys(typed_text(call)) && concerns_typed(rules)
+    let keys_ask = call.tool == "writeStdin" && !gambit.tools.is_interrupt(call.command) && typed_texts(call).any({ text => !is_plain_text(text) }) && concerns_typed(rules)
     for action in ACTIONS {
         if action == Action.Ask && changes {
             for names in files {
@@ -257,7 +266,7 @@ pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) ->
             }
         }
         if action == Action.Ask && keys_ask {
-            return .Some(Ruling { action, rule: "text has keys that rules cannot follow" })
+            return .Some(Ruling { action, rule: "text has keys or characters that rules cannot follow" })
         }
     }
     .None
@@ -268,34 +277,20 @@ pub fn names_tool(name: str, tool: str) -> bool {
     one_of(tool, rule_tools(name)) || (gambit.files.is_added_tool(name) && tool.starts_with("${name}__"))
 }
 
-fn has_keys(text: str) -> bool {
+/// Whether text is what a shell sees as it is: printable ASCII, and Enter. Keys such as Backspace mean
+/// something else in each program, and where the language is not set, a shell takes the bytes of other
+/// letters for keys, too.
+fn is_plain_text(text: str) -> bool {
     for i in 0..text.len() {
-        if text.byte(i) < 32 || text.byte(i) == 127 {
-            return true
+        let c = text.byte(i)
+        if (c < 32 && c != '\n' && c != '\r') || c >= 127 {
+            return false
         }
     }
-    false
+    true
 }
 
-/// Keys understood in typed text: Enter, Backspace, Ctrl+C and Ctrl+U.
-fn is_known_key(c: u32) -> bool { c == 3 || c == 8 || c == 10 || c == 13 || c == 21 || c == 127 }
-
-fn has_unknown_keys(text: str) -> bool {
-    for c in text.chars() {
-        if (c < 32 || c == 127) && !is_known_key(c) {
-            return true
-        }
-    }
-    false
-}
-
-fn typed_text(call: gambit.tools.CallFacts) -> str {
-    if call.tool == "writeStdin" {
-        if call.typed.is_empty() { call.command.clone() } else { call.typed.clone() }
-    } else {
-        ""
-    }
-}
+fn typed_texts(call: gambit.tools.CallFacts) -> Vec<str> { if call.typed.is_empty() { [call.command.clone()] } else { call.typed.clone() } }
 
 /// Whether a deny or ask rule may say something about text typed into a shell.
 fn concerns_typed(rules: Vec<Rule>) -> bool {
@@ -311,32 +306,18 @@ fn concerns_typed(rules: Vec<Rule>) -> bool {
     false
 }
 
-/// What a shell makes of typed text: Enter ends the line, and Backspace, Ctrl+C and Ctrl+U take
-/// something back. Other keys are dropped, or stand for a line break when `break_keys` is true.
-fn typed_line(text: str, break_keys: bool) -> str {
-    let line: Vec<std.text.Char> = []
-    let nl: std.text.Char = '\n'
-    for c in text.chars() {
-        match c {
-            8 | 127 => if !line.is_empty() && line[line.len() - 1] != nl {
-                let _ = line.pop() ?? 0
-            },
-            3 | 21 => while !line.is_empty() && line[line.len() - 1] != nl {
-                let _ = line.pop() ?? 0
-            },
-            10 | 13 => line.push(nl),
-            _ => if c < 32 || c == 127 {
-                if break_keys {
-                    line.push(nl)
-                }
-            } else {
-                line.push(c)
-            },
-        }
-    }
+/// Typed text as a script, with `gap` for each key that is no text. Such text asks in any case; this
+/// finds what is forbidden outright.
+fn typed_line(text: str, gap: str) -> str {
     let out = ""
-    for c in line {
-        out.push_char(c)
+    for c in gambit.tools.for_terminal(text).chars() {
+        if c == '\r' {
+            out.push("\n")
+        } else if c < 32 || c == 127 {
+            out.push(gap)
+        } else {
+            out.push_char(c)
+        }
     }
     out
 }
@@ -391,12 +372,10 @@ pub fn suggest(call: gambit.tools.CallFacts) -> Option<str> {
         }
     }
     if call.tool == "writeStdin" {
-        let whole = if call.typed.is_empty() { call.command.clone() } else { call.typed.clone() }
+        let whole = call.typed_text()
         let text = whole.trim()
-        for c in text.chars() {
-            if c < 32 || c == 127 {
-                return .None
-            }
+        if call.typed.len() > 1 || !is_plain_text(text) || text.contains("\n") || text.contains("\r") {
+            return .None
         }
         return match suggest_command(text) {
             .Some(command) => .Some("WriteStdin(${command})"),

@@ -9,38 +9,39 @@ struct StdinSlot {
     replies: Vec<(u64, gambit.tools.StdinReply)> = [],
     next: u64 = 1,
     open: bool = true,
-    /// Text sent since the last line end, still in the shell's input line.
-    pending: str = "",
+    /// What may be on the shell's input line: text sent since the last line end. The first has all
+    /// of it, the others what is left if Ctrl+C or Ctrl+D cleared the line. Empty when nothing is.
+    pending: Vec<str> = [],
 }
 
-/// What stays on the shell's input line after `text` is typed after `pending`. Only plain text,
-/// Enter, Backspace, Ctrl+C and Ctrl+U are understood; other keys stay in the line. A line that ends
-/// with a backslash goes on after Enter.
-fn pending_after(pending: str, text: str) -> str {
-    let line: Vec<std.text.Char> = []
-    let nl: std.text.Char = '\n'
-    for c in "${pending}${text}".chars() {
-        match c {
-            10 | 13 => if !line.is_empty() && line[line.len() - 1] == '\\' {
-                line.push(nl)
-            } else {
-                line.clear()
-            },
-            8 | 127 => if !line.is_empty() && line[line.len() - 1] != nl {
-                let _ = line.pop() ?? 0
-            },
-            21 => while !line.is_empty() && line[line.len() - 1] != nl {
-                let _ = line.pop() ?? 0
-            },
-            3 => line.clear(),
-            _ => line.push(c),
+/// What stays on a line after `text`. Enter ends it, unless a backslash is before it: then the line
+/// goes on. All other keys stay in the line, for the rules to see.
+fn rest_of_line(text: str) -> str {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\r' && (i == 0 || text.byte(i - 1) != '\\') {
+            start = i + 1
         }
     }
-    let out = ""
-    for c in line {
-        out.push_char(c)
+    text[start..].clone()
+}
+
+/// What may stay on the shell's input line after `text` is typed. Ctrl+C and Ctrl+D clear it in a
+/// shell and not in every program, so what follows them is judged both ways.
+fn pending_after(pending: Vec<str>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines: Vec<str> = if pending.is_empty() { [""] } else { pending.clone() }
+    for line in lines {
+        // As the terminal gets it: `\r\n` is one Enter.
+        let rest = if gambit.tools.is_interrupt(text) { line.clone() } else { rest_of_line(gambit.tools.for_terminal("${line}${text}")) }
+        if !out.contains(rest.clone()) {
+            out.push(rest)
+        }
     }
-    out
+    if gambit.tools.is_interrupt(text) && !out.contains("") {
+        out.push("")
+    }
+    if out == [""] { [] } else { out }
 }
 
 fn open_stdin(mut state: BoardState, number: u64, task_id: str) {
@@ -51,7 +52,7 @@ fn close_stdin_state(mut state: BoardState, number: u64) {
     let .Some(i) = find_stdin_number(state, number) else { return }
     state.stdin[i].open = false
     state.stdin[i].requests = []
-    state.stdin[i].pending = ""
+    state.stdin[i].pending = []
 }
 
 fn find_stdin_number(state: BoardState, number: u64) -> Option<u64> {
@@ -62,10 +63,10 @@ fn find_stdin_task(state: BoardState, task_id: str) -> Option<u64> {
     state.stdin.find_index { slot => slot.task_id == task_id }
 }
 
-/// Text sent to the command since the last line end, still in the shell's input line.
-pub fn Board.stdin_pending(board: Board, task_id: str) -> str {
+/// What may be on the input line of the command from calls before.
+pub fn Board.stdin_pending(board: Board, task_id: str) -> Vec<str> {
     board.state.with { mut state =>
-        let .Some(i) = find_stdin_task(state, task_id) else { return "" }
+        let .Some(i) = find_stdin_task(state, task_id) else { return [] }
         state.stdin[i].pending.clone()
     }
 }
@@ -79,7 +80,7 @@ pub fn Board.typed_stdin(board: Board, move facts: gambit.tools.CallFacts) -> ga
     if pending.is_empty() {
         return facts
     }
-    facts.typed = "${pending}${facts.command}"
+    facts.typed = pending.map { line => "${line}${facts.command}" }
     facts
 }
 
@@ -107,7 +108,7 @@ fn Board.answer_stdin(board: Board, number: u64, id: u64, reply: gambit.tools.St
 
 /// Sends text to a running terminal command and waits for what came since the last read.
 pub fn Board.write_stdin(board: Board, task_id: str, text: str, wait_ms: u64) -> Result<gambit.tools.StdinReply, str> needs { Frontend } {
-    let queued: Result<u64, str> = board.state.with { mut state =>
+    let queued: Result<(u64, Vec<str>), str> = board.state.with { mut state =>
         let .Some(i) = find_stdin_task(state, task_id) else {
             return .Err("Task ${task_id} was not started with tty: true. Start it with bash background: true and tty: true to write to it.")
         }
@@ -117,12 +118,12 @@ pub fn Board.write_stdin(board: Board, task_id: str, text: str, wait_ms: u64) ->
         let id = state.stdin[i].next
         state.stdin[i].next += 1
         let pending = state.stdin[i].pending.clone()
-        state.stdin[i].pending = pending_after(pending, text)
+        state.stdin[i].pending = pending_after(pending.clone(), text)
         state.stdin[i].requests.push(gambit.tools.StdinRequest { id, text: text.clone(), wait_ms })
-        .Ok(id)
+        .Ok((id, pending))
     }
-    let id = match queued {
-        .Ok(id) => id,
+    let (id, before) = match queued {
+        .Ok(found) => found,
         .Err(why) => return .Err(why),
     }
     loop {
@@ -132,6 +133,9 @@ pub fn Board.write_stdin(board: Board, task_id: str, text: str, wait_ms: u64) ->
             for k in 0..state.stdin[i].replies.len() {
                 if state.stdin[i].replies[k].0 == id {
                     let removed = state.stdin[i].replies.remove(k) catch { std.NotFound { .. } => return .None }
+                    if state.stdin[i].open && removed.1.typed is .Some(part) {
+                        state.stdin[i].pending = pending_after(before.clone(), part)
+                    }
                     return .Some(.Ok(removed.1))
                 }
             }

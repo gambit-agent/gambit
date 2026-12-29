@@ -172,17 +172,39 @@ test "a terminal command runs on the board, takes input and is cancelled" {
     }
 }
 
-test "pending input follows known keys only" {
-    assert pending_after("r", "m") == "rm"
-    assert pending_after("rm", " -rf /tmp/x\n") == ""
-    assert pending_after("rm", "\u{3}") == ""
-    assert pending_after("rm", "\u{15}") == ""
-    assert pending_after("rm", "\u{8}") == "r"
-    assert pending_after("r", "\u{4}") == "r\u{4}"
-    assert pending_after("r", "\u{5}m") == "r\u{5}m"
-    assert pending_after("r\u{4}", "m keep.txt\n") == ""
-    assert pending_after("r", "\u{4}m keep.txt") == "r\u{4}m keep.txt"
-    assert pending_after("rm", "x") == "rmx"
+test "pending input is what may be on the line" {
+    assert pending_after([], "r") == ["r"] && pending_after(["r"], "m") == ["rm"] && pending_after(["rm"], " -rf /tmp/x\n").is_empty()
+    // Ctrl+C and Ctrl+D clear the line, or they do not.
+    assert pending_after(["r"], "\u{3}") == ["r", ""] && pending_after(["r"], "\u{4}") == ["r", ""] && pending_after([], "\u{3}").is_empty()
+    assert pending_after(["r", ""], "m keep.txt") == ["rm keep.txt", "m keep.txt"] && pending_after(["r", ""], "m\n").is_empty()
+    assert pending_after(["ab", "b"], "\u{3}") == ["ab", "b", ""]
+    // Other keys, and those together with text, stay for the rules to see.
+    assert pending_after(["r"], "\u{5}m") == ["r\u{5}m"] && pending_after(["rm"], "\u{8}") == ["rm\u{8}"] && pending_after(["r"], "\u{4}m") == ["r\u{4}m"]
+    assert pending_after(["r\u{8}"], "x\n").is_empty()
+}
+
+test "a program that takes a part leaves that part on the line" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            scope {
+                let receiver = fork {
+                    loop {
+                        let seen = board.changed.count()
+                        if board.take_stdin_request(1) is .Some(req) {
+                            board.answer_stdin(1, req.id, gambit.tools.StdinReply { output: "", running: true, error: "stuck", typed: .Some("ls\rr") })
+                            break
+                        }
+                        board.pause_since(seen)
+                    }
+                }
+                let answer = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"ls\\nrx\\n\"}")
+                std.tasks.Task.join_ok(move receiver)
+                assert answer.contains("error: stuck") && board.stdin_pending("a") == ["r"]
+            }
+        })
+        assert ran
+    }
 }
 
 test "pieces sent to a shell are checked as one line" {
@@ -203,11 +225,11 @@ test "pieces sent to a shell are checked as one line" {
                     }
                 }
                 let first = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"r\"}")
-                assert board.stdin_pending("a") == "r"
+                assert board.stdin_pending("a") == ["r"]
                 let facts = board.typed_stdin(gambit.tools.call_facts("writeStdin", "{\"taskId\":\"a\",\"text\":\"m -rf /tmp/x\"}"))
-                assert facts.typed == "rm -rf /tmp/x"
+                assert facts.typed == ["rm -rf /tmp/x"]
                 let second = use_tool(lead(), board, "writeStdin", "{\"taskId\":\"a\",\"text\":\"m -rf /tmp/x\"}")
-                assert board.stdin_pending("a") == "rm -rf /tmp/x"
+                assert board.stdin_pending("a") == ["rm -rf /tmp/x"]
                 std.tasks.Task.join_ok(move receiver)
                 (first, second)
             }
@@ -289,8 +311,10 @@ test "the conversation writes to a command in its terminal" {
 }
 
 test "a line that ends with a backslash goes on after Enter" {
-    assert pending_after("", "r\\\n") == "r\\\n" && pending_after("r\\\n", "m keep.txt") == "r\\\nm keep.txt"
-    assert pending_after("r\\\n", "m keep.txt\n").is_empty() && pending_after("r\\\n", "x\u{15}m") == "r\\\nm" && pending_after("r\\\n", "\u{3}").is_empty()
+    for enter in ["\n", "\r", "\r\n"] {
+        assert pending_after([], "r\\${enter}") == ["r\\\r"]
+    }
+    assert pending_after(["r\\\r"], "m keep.txt") == ["r\\\rm keep.txt"] && pending_after(["r\\\r"], "m keep.txt\n").is_empty()
     let judged = gambit.permissions.may_run("rm:*", "r\\\nm keep.txt\n")
     assert judged
 }
