@@ -1,0 +1,68 @@
+namespace gambit.acp
+
+priv fn route(keys: gambit.accounts.Keys, id: str) -> Option<str> needs { std.sys.Fs } {
+    for one in list_routes(keys) {
+        if one.providerId == id && one.current is .Some(now) {
+            return .Some("${now.apiType} ${now.baseUrl}")
+        }
+    }
+    .None
+}
+
+/// Why the route was not taken, or nothing.
+priv fn problem(keys: gambit.accounts.Keys, asked: str) -> str needs { std.sys.Fs } {
+    let read = std.json.decode<RouteAsked>(asked) ?? RouteAsked { providerId: "?" }
+    match try set_route(keys, read) {
+        .Ok(_) => "",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+test "an editor sets where a provider is and with which key, as /connect does" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let keys = gambit.accounts.Keys { data_dir: "/d" }
+        assert route(keys, "openai").is_none() && list_routes(keys).any({ one => one.providerId == "anthropic" && one.supported == ["anthropic"] })
+        // Those that take more than an address and a key.
+        assert !list_routes(keys).any({ one => one.providerId == "chatgpt" || one.providerId == "bedrock" })
+        assert problem(keys, "{\"providerId\":\"openai\",\"apiType\":\"openai\",\"baseUrl\":\"https://proxy.example/v1\",\"headers\":{\"Authorization\":\"Bearer sk-1\"}}") == ""
+        assert route(keys, "openai") == .Some("openai https://proxy.example/v1") && std.sys.Fs.read_text("/d/config.json")?.contains("sk-1")
+        // The list never tells the key.
+        assert !std.json.encode(Routes { providers: list_routes(keys) }).contains("sk-1")
+        drop_route(keys, RouteAsked { providerId: "openai" })?
+        assert route(keys, "openai").is_none() && !std.sys.Fs.read_text("/d/config.json")?.contains("sk-1")
+        assert problem(keys, "{\"providerId\":\"lmstudio\",\"apiType\":\"openai\",\"baseUrl\":\"http://192.168.1.5:1234/v1\"}") == "" && route(keys, "lmstudio").is_some()
+    }
+}
+
+test "what would send a key to the wrong place is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let keys = gambit.accounts.Keys { data_dir: "/d" }
+        assert keys.connect(.OpenAI, gambit.accounts.Credential { apiKey: .Some("sk-old") })
+        for (asked, why) in [
+            // Without a key of its own, a new address would get the old one.
+            ("\"openai\",\"apiType\":\"openai\",\"baseUrl\":\"https://other.example/v1\"", "Give the key"),
+            ("\"openai\",\"apiType\":\"openai\",\"baseUrl\":\"http://other.example/v1\",\"headers\":{\"x-api-key\":\"k\"}", "not encrypted"),
+            ("\"openai\",\"apiType\":\"openai\",\"baseUrl\":\"nowhere\",\"headers\":{\"x-api-key\":\"k\"}", "not an address"),
+            ("\"openai\",\"apiType\":\"anthropic\",\"baseUrl\":\"https://o.example/v1\"", "is used with"),
+            ("\"openai\",\"apiType\":\"openai\",\"baseUrl\":\"https://o.example/v1\",\"headers\":{\"X-Team\":\"a\"}", "cannot send the header"),
+            ("\"chatgpt\",\"apiType\":\"openai\",\"baseUrl\":\"https://o.example/v1\"", "no provider"),
+            ("\"../x\",\"apiType\":\"openai\",\"baseUrl\":\"https://o.example/v1\"", "no provider"),
+        ] {
+            assert problem(keys, "{\"providerId\":${asked}}").contains(why)
+        }
+        assert route(keys, "openai") == .Some("openai https://api.openai.com/v1") && std.sys.Fs.read_text("/d/config.json")?.contains("sk-old")
+    }
+}
+
+test "signing out forgets what is saved, and says so about what is not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let keys = gambit.accounts.Keys { data_dir: "/d", variables: [("ZAI_API_KEY", "z")] }
+        assert keys.connect(.OpenAI, gambit.accounts.Credential { apiKey: .Some("a") }) && keys.connect(.ChatGPT, gambit.accounts.Credential { refreshToken: .Some("r") })
+        sign_out(keys)?
+        assert !keys.is_connected(.OpenAI) && !keys.is_connected(.ChatGPT) && keys.is_connected(.ZAI)
+        assert (try drop_route(keys, RouteAsked { providerId: "zai" })) is .Err(error) && error.message.contains("environment")
+    }
+}

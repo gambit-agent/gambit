@@ -11,7 +11,11 @@ struct Setup {
     effort: Option<str> = .None,
     host: Option<str> = .None,
     mode: gambit.permissions.Mode = .Normal,
+    /// The mode to go back to when the model began to plan by itself.
+    before_plan: Option<gambit.permissions.Mode> = .None,
     models: Vec<gambit.providers.ModelInfo> = [],
+    /// Providers that can be asked, also for models they do not list.
+    connected: Vec<gambit.providers.Provider> = [],
     /// `~/.gambit`, where the choice of a model is kept.
     data_dir: str = "",
 }
@@ -20,6 +24,30 @@ struct Setup {
 struct Asked {
     request: jsonrpc.Id,
     input: Input,
+    /// The prompt as it came, for version 2.
+    echo: std.json.Value = std.json.Value.Null,
+}
+
+/// What a conversation does next.
+enum Job {
+    Prompt(Asked),
+    /// Something in the background has ended, and the model has to hear of it.
+    Follow,
+    /// The time of a loop has come.
+    Loop,
+}
+
+/// An agent that the editor knows as a session of its own.
+struct Child {
+    task: str,
+    is_working: bool = false,
+}
+
+/// The message that is being written in a session, and the thought.
+struct Stream {
+    session: str,
+    message: str = "",
+    thought: str = "",
 }
 
 struct Entry {
@@ -28,6 +56,8 @@ struct Entry {
     setup: Setup,
     /// MCP servers of the editor, as it named them last. They can hold keys.
     servers: Vec<gambit.mcp.Server> = [],
+    /// Further folders of the workspace.
+    folders: Vec<str> = [],
     /// Waits here for the task that runs it.
     room: Option<Room> = .None,
     asked: Option<Asked> = .None,
@@ -37,7 +67,23 @@ struct Entry {
     stopping: bool = false,
     /// A question of this conversation waits on the editor: one at a time, whoever asks.
     asking: bool = false,
+    /// Prompts that came while another one was worked on, for version 2.
+    held: Vec<Asked> = [],
+    /// Requests to close it that are answered when its work has ended.
+    closings: Vec<jsonrpc.Id> = [],
+    /// How its work stands, and what goes on beside it, as the editor heard last.
+    state: str = "idle",
+    background: Vec<Backdrop> = [],
+    children: Vec<Child> = [],
+    /// Tasks the user wants to end.
+    stops: Vec<str> = [],
+    /// How often `follow_agents` has looked at everything.
+    looks: u64 = 0,
+    /// The summary of older messages that is being written.
+    compaction: str = "",
     closed: bool = false,
+    /// It goes from the disk as well, once nobody works in it.
+    deleted: bool = false,
 }
 
 /// A request to the editor.
@@ -51,6 +97,13 @@ pub struct DeskState {
     entries: Vec<Entry> = [],
     waiting: Vec<Waiting> = [],
     next: i64 = 1,
+    client: Client = Client {},
+    streams: Vec<Stream> = [],
+    /// Somebody tells how work stands.
+    is_telling: bool = false,
+    /// Tells ids of this run from those of others, and counts them.
+    tag: str = "m",
+    last_id: u64 = 0,
 }
 
 @derive(Copy)
@@ -92,10 +145,173 @@ fn Desk.tell<T: std.Json>(desk: Desk, session: str, move update: T) needs { std.
     desk.send(out)
 }
 
-fn Desk.say(desk: Desk, session: str, text: str) needs { std.sys.Stdio } {
+fn Desk.say(desk: Desk, session: str, text: str) needs { std.sys.Stdio } { desk.speak(session, false, text) }
+
+/// Tells more of the message or the thought that is being written.
+fn Desk.speak(desk: Desk, session: str, is_thought: bool, text: str) needs { std.sys.Stdio } {
     if !text.is_empty() {
-        desk.tell(session, Chunk { sessionUpdate: "agent_message_chunk", content: TextContent { text: text.clone() } })
+        desk.tell(session, Chunk { sessionUpdate: if is_thought { "agent_thought_chunk" } else { "agent_message_chunk" }, content: TextContent { text: text.clone() }, messageId: desk.stream_id(session, is_thought) })
     }
+}
+
+fn next_id(mut state: DeskState) -> str {
+    state.last_id += 1
+    "${state.tag}-${state.last_id}"
+}
+
+fn Desk.new_id(desk: Desk) -> str { desk.state.with { mut state => next_id(mut state) } }
+
+/// The id of what is being written. Version 1 does without.
+fn Desk.stream_id(desk: Desk, session: str, is_thought: bool) -> Option<str> {
+    desk.state.with { mut state =>
+        if !state.client.is_second {
+            return .None
+        }
+        let at = state.streams.find_index({ one => one.session == session }) ?? {
+            state.streams.push(Stream { session: session.clone() })
+            state.streams.len() - 1
+        }
+        let known = if is_thought { state.streams[at].thought.clone() } else { state.streams[at].message.clone() }
+        if known.is_empty() {
+            known = next_id(mut state)
+            if is_thought { state.streams[at].thought = known.clone() } else { state.streams[at].message = known.clone() }
+        }
+        .Some(known)
+    }
+}
+
+/// The message, or the thought, that is being written is complete.
+fn Desk.end_message(desk: Desk, session: str, is_thought: bool) {
+    desk.state.with { mut state =>
+        if state.streams.find_index({ one => one.session == session }) is .Some(at) {
+            if is_thought { state.streams[at].thought = "" } else { state.streams[at].message = "" }
+        }
+    }
+}
+
+/// What comes next in a session is another message, and another thought.
+fn Desk.end_messages(desk: Desk, session: str) { desk.state.with { mut state => state.streams.retain { one => one.session != session } } }
+
+/// The settings as the editor reads them.
+fn Desk.options(desk: Desk, setup: Setup) -> Vec<ConfigOption> { worded(options_of(setup), desk.client()) }
+
+/// A change in how the work of a conversation stands.
+enum Shift {
+    /// It goes on, or waits for the user.
+    Active(str),
+    /// It has ended.
+    Idle { reason: str, usage: Option<TurnUsage>, error: Option<Trouble> },
+    /// Something in the background has begun or ended.
+    Beside(Vec<Backdrop>),
+}
+
+/// Makes the change. Answers with what the editor is told, if it is news.
+fn Entry.shift(mut entry: Entry, change: Shift) -> Option<StateUpdate> {
+    match change {
+        .Active(state) => {
+            // An answer that comes after the end changes nothing.
+            if state == "running" && entry.state == "idle" && !entry.busy {
+                return .None
+            }
+            entry.state = state.clone()
+            .Some(StateUpdate { state: state.clone(), background: entry.background.clone() })
+        }
+        .Idle { reason, usage, error } => {
+            entry.state = "idle"
+            .Some(StateUpdate { state: "idle", stopReason: reason.clone(), usage, error: error.clone(), background: entry.background.clone() })
+        }
+        .Beside(background) => {
+            if entry.background == background {
+                return .None
+            }
+            entry.background = background.clone()
+            .Some(StateUpdate { state: entry.state.clone(), background: background.clone() })
+        }
+    }
+}
+
+fn Desk.shift(desk: Desk, session: str, change: Shift) -> Option<StateUpdate> {
+    desk.state.with { mut state =>
+        if !state.client.is_second {
+            return .None
+        }
+        // One that was closed still tells its end.
+        let at = state.entries.find_index({ entry => entry.session == session && (!entry.closed || entry.busy) }) ?? return .None
+        state.entries[at].shift(change)
+    }
+}
+
+/// Tells how the work of a conversation stands. Only version 2 knows this. One at a time, so that the
+/// last one told is how it is.
+fn Desk.tell_state(desk: Desk, session: str, change: Shift) needs { std.sys.Stdio } {
+    while desk.state.with({ mut state => std.mem.replace(mut state.is_telling, true) }) {
+        desk.changed.wait(1_000_000)
+    }
+    if desk.shift(session, change) is .Some(told) {
+        // Drafts of version 2 had the usage here, and T3 Code still reads it.
+        desk.tell(session, if desk.client().is_t3 { told } else { StateUpdate { usage: .None, ..told } })
+    }
+    desk.state.with { mut state => state.is_telling = false }
+}
+
+/// Tells that work goes on, or waits for the user.
+fn Desk.tell_active(desk: Desk, session: str, state: str) needs { std.sys.Stdio } { desk.tell_state(session, .Active(state.clone())) }
+
+/// Tells that work has ended, and why.
+fn Desk.tell_idle(desk: Desk, session: str, reason: str, usage: Option<TurnUsage>, error: Option<Trouble>) needs { std.sys.Stdio } {
+    desk.end_messages(session)
+    desk.tell_state(session, .Idle { reason: reason.clone(), usage, error: error.clone() })
+}
+
+/// Tells what goes on in the background, when that has changed.
+fn Desk.tell_background(desk: Desk, session: str, background: Vec<Backdrop>) needs { std.sys.Stdio } { desk.tell_state(session, .Beside(background.clone())) }
+
+fn Desk.client(desk: Desk) -> Client { desk.state.with { mut state => state.client } }
+
+/// Longest title of a notice. The rest goes below it.
+const MAX_NOTICE: u64 = 160
+
+/// Tells the user something that is not part of the answer.
+fn Desk.note(desk: Desk, session: str, severity: str, text: str) needs { std.sys.Stdio } {
+    let said = text.trim()
+    if said.is_empty() {
+        return
+    }
+    if !desk.client().notices {
+        // In the answer, a warning would look like the model's own words.
+        if severity == "warning" { std.sys.Stdio.eprintln("Warning: ${said}") } else { desk.say(session, "\n\n_${said}_\n\n") }
+        return
+    }
+    let first = said.lines()[0].trim().clone()
+    if first == said && first.len() <= MAX_NOTICE {
+        desk.tell(session, NoticeUpdate { severity: severity.clone(), title: first })
+        return
+    }
+    let title = if first.len() <= MAX_NOTICE { first } else { "${first[0..first.floor_char_boundary(MAX_NOTICE)].trim_end()}…" }
+    desk.tell(session, NoticeUpdate { severity: severity.clone(), title, description: .Some(said.clone()) })
+}
+
+/// Tells that older messages are being summarized.
+fn Desk.begin_compaction(desk: Desk, session: str) needs { std.sys.Stdio } {
+    if !desk.client().compaction {
+        return
+    }
+    let id = "compaction-${std.perf.now_ns()}"
+    let last = desk.state.with { mut state => if place_of(state, session) is .Some(at) { std.mem.replace(mut state.entries[at].compaction, id.clone()) } else { "" } }
+    if !last.is_empty() {
+        desk.tell(session, CompactionUpdate { compactionId: last, status: "failed" })
+    }
+    desk.tell(session, CompactionUpdate { compactionId: id, status: "in_progress" })
+}
+
+/// Tells how the summary that is being written ended. False when the editor did not hear of any.
+fn Desk.end_compaction(desk: Desk, session: str, status: str, summary: str = "") -> bool needs { std.sys.Stdio } {
+    let id = desk.state.with { mut state => if place_of(state, session) is .Some(at) { std.mem.take(mut state.entries[at].compaction) } else { "" } }
+    if id.is_empty() {
+        return false
+    }
+    desk.tell(session, CompactionUpdate { compactionId: id, status: status.clone(), summary: if summary.is_empty() { [] } else { [TextContent { text: summary.clone() }] } })
+    true
 }
 
 /// Who puts a question to the user. It is dropped when nobody waits for the answer any more.
@@ -130,12 +346,29 @@ fn Desk.ask<T: std.Json>(desk: Desk, session: str, voice: Voice, method: str, pa
     let out = std.bytes.Bytes.new()
     jsonrpc.encode_request_raw_into(.Int(id), method, .Some(std.json.encode(params)), mut out) ?? return .None
     desk.send(out)
+    // An agent beside it does not hold up the conversation.
+    if voice is .Turn {
+        desk.tell_active(session, "requires_action")
+    }
     loop {
         if desk.collect(id, place, voice) is .Some(result) {
+            if voice is .Turn {
+                desk.tell_active(session, "running")
+            }
+            if result.is_none() && desk.client().is_second {
+                desk.drop_request(id)
+            }
             return result.clone()
         }
         desk.changed.wait(LOOK_AGAIN_NS)
     }
+}
+
+/// Tells the editor that nobody waits for the answer to a request any more.
+fn Desk.drop_request(desk: Desk, id: i64) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into("$$/cancel_request", .Some(std.json.encode(Dropped { requestId: id })), mut out) ?? return
+    desk.send(out)
 }
 
 /// Waits until no other question of the conversation is open. Answers with its place, or `.None` when
@@ -224,35 +457,182 @@ fn Desk.set_servers(desk: Desk, session: str, servers: Vec<gambit.mcp.Server>) {
     }
 }
 
-/// Hands a prompt on. False while another one is worked on.
+fn Desk.folders(desk: Desk, session: str) -> Vec<str> {
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].folders.clone() } else { [] } }
+}
+
+fn Desk.set_folders(desk: Desk, session: str, folders: Vec<str>) {
+    desk.state.with { mut state =>
+        if place_of(state, session) is .Some(at) {
+            state.entries[at].folders = folders.clone()
+        }
+    }
+}
+
+/// Marks a conversation to be deleted. Whoever works in it does that at the end.
+fn Desk.mark_deleted(desk: Desk, session: str) {
+    desk.state.with { mut state =>
+        for i in 0..state.entries.len() {
+            if state.entries[i].session == session {
+                state.entries[i].deleted = true
+            }
+        }
+    }
+}
+
+fn Desk.is_deleted(desk: Desk, place: u64) -> bool { desk.state.with { mut state => state.entries[place].deleted } }
+
+/// Hands a prompt on. While another one is worked on, it waits in version 2; in version 1 the answer is
+/// false.
 fn Desk.hand_on(desk: Desk, session: str, asked: Asked) -> bool {
     let taken = desk.state.with { mut state =>
         let at = place_of(state, session) ?? return false
         if state.entries[at].busy {
-            return false
+            if state.client.is_second {
+                state.entries[at].held.push(asked.clone())
+            }
+            return state.client.is_second
         }
         state.entries[at].busy = true
         state.entries[at].stopping = false
-        state.entries[at].asked = .Some(Asked { request: asked.request.clone(), input: asked.input.clone() })
+        state.entries[at].asked = .Some(asked.clone())
         true
     }
     desk.changed.ring()
     taken
 }
 
-/// The next prompt of the conversation at `place`, or `.None` once it is closed. One that came
-/// just before that is still handed out, because it wants an answer.
-fn Desk.next(desk: Desk, place: u64) -> Option<Asked> {
+/// The next prompt of the conversation at `place`, or `.None` once it is closed.
+fn Desk.next(desk: Desk, place: u64) -> Option<Asked> { if desk.next_job(place, { => .None }) is .Some(.Prompt(asked)) { .Some(asked) } else { .None } }
+
+/// What the conversation at `place` does next, or `.None` once it is closed. A prompt that came just
+/// before that is still handed out, because it wants an answer. `own` is asked for what Gambit would
+/// do by itself.
+fn Desk.next_job(desk: Desk, place: u64, own: || -> Option<Job>) -> Option<Job> {
     loop {
         let (asked, open) = desk.state.with { mut state => (std.mem.take(mut state.entries[place].asked), !state.entries[place].closed) }
-        if asked.is_some() || !open {
-            return asked
+        if asked is .Some(prompt) {
+            return .Some(.Prompt(prompt))
+        }
+        if !open {
+            return .None
+        }
+        if own() is .Some(job) && desk.state.with({ mut state =>
+            // A prompt may have come meanwhile.
+            let is_free = !state.entries[place].busy && !state.entries[place].closed
+            if is_free {
+                state.entries[place].busy = true
+                state.entries[place].stopping = false
+            }
+            is_free
+        }) {
+            return .Some(job)
         }
         desk.changed.wait(LOOK_AGAIN_NS)
     }
 }
 
-fn Desk.finish(desk: Desk, place: u64) { desk.state.with { mut state => state.entries[place].busy = false } }
+/// The work at `place` has ended. The next prompt that waits goes ahead.
+fn Desk.finish(desk: Desk, place: u64) {
+    desk.state.with { mut state =>
+        state.entries[place].busy = false
+        if state.entries[place].held.is_empty() || state.entries[place].closed {
+            return
+        }
+        let next = state.entries[place].held[0].clone()
+        state.entries[place].held = state.entries[place].held[1..].to_vec()
+        state.entries[place].busy = true
+        state.entries[place].stopping = false
+        state.entries[place].asked = .Some(next)
+    }
+}
+
+/// The prompts that wait, which nobody will work on now.
+fn Desk.take_held(desk: Desk, session: str) -> Vec<jsonrpc.Id> {
+    desk.state.with { mut state =>
+        let out: Vec<jsonrpc.Id> = []
+        for i in 0..state.entries.len() {
+            if session.is_empty() || state.entries[i].session == session {
+                for one in std.mem.take(mut state.entries[i].held) {
+                    out.push(one.request.clone())
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Answers prompts that wait with that they were cancelled.
+fn Desk.refuse_held(desk: Desk, session: str) needs { std.sys.Stdio } {
+    for request in desk.take_held(session) {
+        desk.refuse(request, jsonrpc.RpcError.new(REQUEST_CANCELLED, "The prompt was cancelled before it began."))
+    }
+}
+
+/// Whether the editor knows an agent as a session.
+fn Desk.is_child(desk: Desk, session: str, task: str) -> bool { desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].children.any { one => one.task == task } } else { false } } }
+
+/// Notes that a task is to end. `follow_agents` does it. False when the editor does not know such a one.
+fn Desk.end_task(desk: Desk, session: str, task: str) -> bool {
+    desk.state.with { mut state =>
+        let at = place_of(state, session) ?? return false
+        let is_known = state.entries[at].children.any({ one => one.task == task }) || state.entries[at].background.any({ one => one.terminalId == task || one.toolCallId == task })
+        if is_known {
+            state.entries[at].stops.push(task.clone())
+        }
+        is_known
+    }
+}
+
+/// The conversation and the agent that a session of an agent belongs to.
+fn Desk.parent_of(desk: Desk, session: str) -> Option<(str, str)> {
+    let cut = session.find(":") ?? return .None
+    let (parent, task) = (session[0..cut].clone(), session[cut + 1..].clone())
+    if desk.is_child(parent, task) { .Some((parent, task)) } else { .None }
+}
+
+/// How often `follow_agents` has looked, or the highest number for a conversation that is closed.
+fn Desk.looks(desk: Desk, session: str) -> u64 { desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].looks } else { std.u64.MAX } } }
+
+/// Waits until everything that agents have done so far is told, but not for long.
+fn Desk.catch_up(desk: Desk, session: str, board: gambit.agent.Board) {
+    if !desk.client().is_second {
+        return
+    }
+    // The one that goes on now may have missed the last of it.
+    let begun = desk.looks(session)
+    let until = std.perf.now_ns() + CATCH_UP_NS
+    while begun < std.u64.MAX && desk.looks(session) < begun + 2 && std.perf.now_ns() < until {
+        let _ = board.news.try_send(gambit.agent.News { id: "", event: gambit.agent.Event.Said { text: "" } })
+        desk.changed.wait(5_000_000)
+    }
+}
+
+const CATCH_UP_NS: u64 = 1_000_000_000
+
+fn Desk.is_busy(desk: Desk, session: str) -> bool { desk.state.with { mut state => state.entries.any { entry => entry.session == session && entry.busy } } }
+
+/// Notes a request to close a conversation, to be answered at its end.
+fn Desk.note_closing(desk: Desk, session: str, request: jsonrpc.Id) {
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].closings.push(request.clone()) } }
+}
+
+fn Desk.take_closings(desk: Desk, place: u64) -> Vec<jsonrpc.Id> { desk.state.with { mut state => std.mem.take(mut state.entries[place].closings) } }
+
+/// Tells that a conversation has been told again as a whole.
+fn Desk.end_replay(desk: Desk, session: str) needs { std.sys.Stdio } {
+    if desk.client().is_second {
+        desk.tell(session, ReplayComplete {})
+    }
+}
+
+/// Tells how work stands, for an editor that comes back to a conversation.
+fn Desk.tell_again(desk: Desk, session: str) needs { std.sys.Stdio } {
+    let now = desk.state.with { mut state => if place_of(state, session) is .Some(at) { state.entries[at].state.clone() } else { "" } }
+    if !now.is_empty() {
+        desk.tell_state(session, if now == "idle" { .Idle { reason: "", usage: .None, error: .None } } else { .Active(now) })
+    }
+}
 
 /// Whether a conversation was closed while a turn ran, and that has not ended yet.
 fn Desk.is_ending(desk: Desk, session: str) -> bool { desk.state.with { mut state => state.entries.any { entry => entry.session == session && entry.closed && entry.busy } } }

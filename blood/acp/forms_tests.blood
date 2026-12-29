@@ -1,0 +1,32 @@
+namespace gambit.acp
+
+priv fn choice(label: str) -> gambit.tools.Choice { gambit.tools.Choice { label: label.clone(), description: "about ${label}" } }
+
+priv fn questions() -> Vec<gambit.tools.Question> {
+    [
+        gambit.tools.Question { question: "Which \"colour\"?", header: "Colour", options: [choice("Red"), choice("Blue")] },
+        gambit.tools.Question { question: "Which sizes?", header: "Sizes", options: [choice("S"), choice("L")], multiSelect: .Some(true) },
+        gambit.tools.Question { question: "What name?", header: "Name", options: [] },
+    ]
+}
+
+test "questions become a form, with a field for the user's own words where they may use them" {
+    let schema = form_schema(questions(), [gambit.tools.Field {}, gambit.tools.Field { is_open: false }, gambit.tools.Field { text: "Ada" }]).encode()
+    let read = std.json.Value.parse(schema)?
+    let fields = read.get("properties")?
+    assert fields.get("question1")?.get("oneOf")?.at(0)?.get("const")?.as_str() == .Some("Red") && fields.get("question1")?.get("description")?.as_str() == .Some("Which \"colour\"?")
+    assert fields.get("question1_other")?.get("type")?.as_str() == .Some("string")
+    assert fields.get("question2")?.get("items")?.get("anyOf")?.len() == 2 && fields.get_view("question2_other").is_none()
+    assert fields.get("question3")?.get("default")?.as_str() == .Some("Ada")
+    // Nothing is required that can be answered in another way.
+    assert read.get("required")?.encode() == "[\"question3\"]"
+    assert form_schema([questions()[0].clone()], [gambit.tools.Field { is_open: false }]).get("required")?.encode() == "[\"question1\"]"
+}
+
+test "answers are read back, and only what was offered counts as a choice" {
+    let read = answers_in(questions(), std.json.Value.parse("{\"question1\":\"Blue\",\"question1_other\":\"dark\",\"question2\":[\"S\",\"XXL\",\"L\"],\"question2_other\":\"M\",\"question3\":\" Eve \"}")?, ", ")
+    assert read.map({ one => one.value.clone() }) == ["Blue", "S, L, M", "Eve"] && read[0].notes == "dark"
+    let own = answers_in(questions(), std.json.Value.parse("{\"question1\":\"Mauve\",\"question1_other\":\"Green\",\"question2\":7}")?, ", ")
+    assert own.map({ one => one.value.clone() }) == ["Green", "", ""]
+    assert answers_in(questions(), std.json.Value.Null, ", ").all { one => one.value.is_empty() }
+}

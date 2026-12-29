@@ -1,0 +1,106 @@
+/// Questions to the user in an editor that shows forms.
+namespace gambit.acp
+
+const ALL: Client = Client { forms: true, plans: true, notices: true, compaction: true }
+
+priv fn a_call_of(tool: str, arguments: str) -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: arguments.clone() } } }
+
+/// Puts a call to the user, who answers with `reply`.
+priv fn answered(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Board, call: gambit.providers.ToolCall, reply: str) -> gambit.tools.ToolResult needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let asked = fork { consult_user(desk, ready, board, "s", "", .Turn, call) }
+        while desk.state.with({ mut state => state.waiting.is_empty() }) {
+            let _ = std.perf.now_ns()
+        }
+        desk.take_reply(desk.state.with({ mut state => state.waiting[0].id }), .Some(reply.clone()))
+        std.tasks.Task.join_ok(move asked)
+    }
+}
+
+priv fn use_client(desk: Desk, client: Client) { desk.state.with { mut state => state.client = client } }
+
+test "the model asks, and hears the choice, the user's own words, or that there is none" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert with_desk({ desk, ready, board, _ =>
+            let call = a_call_of("askUserQuestion", "{\"questions\":[{\"question\":\"Which?\",\"header\":\"Pick\",\"options\":[{\"label\":\"A\",\"preview\":\"[a]\"},{\"label\":\"B\"}]}]}")
+            assert consult_user(desk, ready, board, "s", "", .Turn, call).text.contains("cannot be asked")
+            use_client(desk, ALL)
+            let chosen = answered(desk, ready, board, call, "{\"action\":\"accept\",\"content\":{\"question1\":\"A\"}}")
+            assert chosen.ok && chosen.text.contains("\"answers\":{\"Which?\":\"A\"}")
+            assert answered(desk, ready, board, call, "{\"action\":\"accept\",\"content\":{\"question1_other\":\"C\"}}").text.contains("\"Which?\":\"C\"")
+            for reply in ["{\"action\":\"cancel\"}", "{\"action\":\"decline\"}", "{\"action\":\"accept\",\"content\":{}}", "{}", "no"] {
+                assert !answered(desk, ready, board, call, reply).ok
+            }
+        })
+        let told = std.sys.Stdio.Capture.stdout_text()?
+        assert told.contains("\"method\":\"elicitation/create\"") && told.contains("[a]")
+    }
+}
+
+test "a spending limit is raised by the user alone" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d/conversations/s")?
+        std.sys.write_text("/d/conversations/s/usage.jsonl", "{\"source\":\"conversation\",\"modelId\":\"m\",\"costUsd\":3.0}\n{\"kind\":\"limit\",\"value\":2.0}\n")?
+        assert with_desk({ desk, ready, board, _ =>
+            use_client(desk, ALL)
+            let book = gambit.usage.Book { data_dir: "/d", session: "s" }
+            let call = a_call_of(gambit.agent.LIMIT_QUESTION, "{}")
+            let tries: Vec<(str, bool, f64)> = [("{\"question1\":\"Stop\"}", false, 2.0), ("{}", false, 2.0), ("{\"question1_other\":\"1\"}", false, 2.0), ("{\"question1_other\":\"$$3.50\"}", true, 3.5)]
+            for (content, goes_on, limit) in tries {
+                assert answered(desk, ready, board, call, "{\"action\":\"accept\",\"content\":${content}}").ok == goes_on && book.limit() == .Some(limit)
+            }
+        })
+        // Not as a question for permission, which T3 Code answers itself in some modes.
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("request_permission")
+    }
+}
+
+test "a plan is shown, and the model starts on it only when the user says so" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/plans")?
+        assert with_desk({ desk, known, board, _ =>
+            use_client(desk, ALL)
+            let ready = known.clone()
+            ready.agent.workspace.plan = "/plans/p.md"
+            let leave = a_call_of("exitPlanMode", "{}")
+            assert !consult_user(desk, ready, board, "s", "", .Turn, leave).ok
+            let _ = desk.change("s", { mut setup => setup.mode = .AcceptEdits })
+            assert consult_user(desk, ready, board, "s", "", .Turn, a_call_of("enterPlanMode", "{}")).ok && desk.mode("s") == .Some(gambit.permissions.Mode.Plan)
+            // Nothing is written yet.
+            assert !consult_user(desk, ready, board, "s", "", .Turn, leave).ok
+            std.sys.write_text("/plans/p.md", "# Do it") ?? ()
+            let kept = answered(desk, ready, board, leave, "{\"action\":\"accept\",\"content\":{\"question1\":\"Keep planning\",\"question1_other\":\"smaller\"}}")
+            assert !kept.ok && kept.text.contains("What they say: smaller") && desk.mode("s") == .Some(gambit.permissions.Mode.Plan)
+            assert !answered(desk, ready, board, leave, "{\"action\":\"cancel\"}").ok
+            assert answered(desk, ready, board, leave, "{\"action\":\"accept\",\"content\":{\"question1\":\"Start with this plan\"}}").text.contains("User has approved your Plan")
+            // Back to what it was.
+            assert desk.mode("s") == .Some(gambit.permissions.Mode.AcceptEdits)
+            // The user chose Plan mode: they decide in the editor, and the mode stays.
+            let _ = desk.change("s", { mut setup => setup.mode = .Plan })
+            let shown = consult_user(desk, ready, board, "s", "", .Turn, leave)
+            assert shown.ok && shown.text.contains("do not start") && desk.mode("s") == .Some(gambit.permissions.Mode.Plan)
+        })
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"plan\":{\"type\":\"markdown\",\"planId\":\"plan\",\"content\":\"# Do it\"")
+    }
+}
+
+test "notices and summaries are told in the editor's own way, or in the answer" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert with_desk({ desk, _, _, _ =>
+            desk.note("s", "info", "plain")
+            desk.note("s", "warning", "to the log")
+            desk.begin_compaction("s")
+            assert !desk.end_compaction("s", "completed")
+            use_client(desk, ALL)
+            desk.note("s", "info", "short")
+            desk.note("s", "warning", "first line\nsecond")
+            desk.note("s", "info", "  ")
+            desk.begin_compaction("s")
+            assert desk.end_compaction("s", "completed", "the summary") && !desk.end_compaction("s", "failed")
+        })
+        let told = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert told.len() == 5 && told[0].contains("agent_message_chunk") && std.sys.Stdio.Capture.stderr_text()?.contains("to the log")
+        assert told[1].contains("\"severity\":\"info\",\"title\":\"short\"}") && told[2].contains("\"title\":\"first line\",\"description\":\"first line\\nsecond\"")
+        assert told[3].contains("in_progress") && told[4].contains("\"status\":\"completed\",\"summary\":[{\"type\":\"text\",\"text\":\"the summary\"}]")
+    }
+}

@@ -119,7 +119,7 @@ For code you do not trust, use a container or a separate account.
 | [Language servers](docs/lsp.md) | Errors after a change, and finding code by meaning |
 | [Scripts and CI](docs/headless.md) | `gambit -p` and its options |
 | [Reviewing pull requests](docs/pull-request-reviews.md) | The GitHub Actions workflow |
-| [Editors](docs/acp.md) | `gambit acp` for Zed and others |
+| [Editors](docs/acp.md) | `gambit acp` for Zed, T3 Code and others |
 | [Moving from Claude Code](docs/import.md) | What `/import` brings along |
 | [Configuration](docs/configuration.md) | Providers, settings, variables, where files are |
 

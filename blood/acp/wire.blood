@@ -4,6 +4,23 @@ namespace gambit.acp
 // What an editor asks for.
 
 @derive(std.Json)
+struct Greeting {
+    protocolVersion: u64 = 1,
+    @std.Json(omit_empty)
+    clientCapabilities: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    clientInfo: Option<ClientInfo> = .None,
+    // The same in version 2.
+    @std.Json(omit_empty)
+    capabilities: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    info: Option<ClientInfo> = .None,
+}
+
+@derive(std.Json)
+struct ClientInfo { name: str = "" }
+
+@derive(std.Json)
 struct Workspace {
     cwd: str,
     @std.Json(omit_empty)
@@ -12,7 +29,13 @@ struct Workspace {
     additionalDirectories: Option<Vec<str>> = .None,
     @std.Json(omit_empty)
     mcpServers: Option<Vec<AskedServer>> = .None,
+    /// In version 2: from where on to tell the conversation again.
+    @std.Json(omit_empty)
+    replayFrom: Option<Cursor> = .None,
 }
+
+@derive(std.Json)
+struct Cursor { type: str }
 
 /// An MCP server of the editor. One without a type is a program.
 @derive(std.Json)
@@ -54,6 +77,18 @@ struct PromptAsked {
     prompt: Vec<PromptBlock>,
 }
 
+/// The same prompt as it came, to be echoed.
+@derive(std.Json)
+struct PromptEcho { prompt: std.json.Value }
+
+/// Work in the background that the user wants to end.
+@derive(std.Json)
+struct ItemAsked {
+    sessionId: str,
+    terminalId: str = "",
+    toolCallId: str = "",
+}
+
 /// Part of a prompt. Which fields it has depends on its type.
 @derive(std.Json)
 struct PromptBlock {
@@ -82,6 +117,23 @@ struct PermissionOutcome {
     optionId: str = "",
 }
 
+/// How the user answered a form.
+@derive(std.Json)
+struct FormReply {
+    action: str = "",
+    @std.Json(omit_empty)
+    content: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+struct RouteAsked {
+    providerId: str,
+    apiType: str = "",
+    baseUrl: str = "",
+    @std.Json(omit_empty)
+    headers: Option<std.json.Value> = .None,
+}
+
 // What Gambit answers and tells.
 
 @derive(std.Json, Copy)
@@ -91,16 +143,32 @@ struct Nothing {}
 struct Hello {
     protocolVersion: u64 = 1,
     agentCapabilities: Abilities = Abilities {},
-    authMethods: Vec<str> = [],
+    authMethods: Vec<SignInWay> = [],
     agentInfo: AgentInfo,
+}
+
+/// The editor runs Gambit in a terminal, with `args` behind its own.
+@derive(std.Json)
+struct SignInWay {
+    type: str = "terminal",
+    id: str,
+    name: str,
+    description: str,
+    args: Vec<str>,
 }
 
 @derive(std.Json, Copy)
 struct Abilities {
+    loadSession: bool = true,
     promptCapabilities: PromptAbilities = PromptAbilities {},
     mcpCapabilities: ServerAbilities = ServerAbilities {},
     sessionCapabilities: SessionAbilities = SessionAbilities {},
+    auth: SignInAbilities = SignInAbilities {},
+    providers: Nothing = Nothing {},
 }
+
+@derive(std.Json, Copy)
+struct SignInAbilities { logout: Nothing = Nothing {} }
 
 @derive(std.Json, Copy)
 struct PromptAbilities {
@@ -120,6 +188,9 @@ struct SessionAbilities {
     list: Nothing = Nothing {},
     resume: Nothing = Nothing {},
     close: Nothing = Nothing {},
+    delete: Nothing = Nothing {},
+    fork: Nothing = Nothing {},
+    additionalDirectories: Nothing = Nothing {},
 }
 
 @derive(std.Json)
@@ -138,7 +209,11 @@ struct Opened {
 @derive(std.Json)
 struct ConfigOption {
     type: str = "select",
-    id: str,
+    @std.Json(omit_empty)
+    id: str = "",
+    /// Its id in version 2.
+    @std.Json(omit_empty)
+    configId: str = "",
     name: str,
     category: str,
     currentValue: str,
@@ -165,7 +240,43 @@ struct SessionInfo {
 }
 
 @derive(std.Json)
-struct Stopped { stopReason: str }
+struct Stopped {
+    stopReason: str,
+    @std.Json(omit_empty)
+    usage: Option<TurnUsage> = .None,
+}
+
+/// What a turn took, without its agents. Cached input is part of the input.
+@derive(std.Json, std.Eq, std.Show, Copy)
+struct TurnUsage {
+    totalTokens: u64,
+    inputTokens: u64,
+    outputTokens: u64,
+    cachedReadTokens: u64,
+    cachedWriteTokens: u64,
+}
+
+/// When a limit of a provider ends, as RFC 3339.
+@derive(std.Json, std.Eq, std.Show)
+struct LimitEnd { resetsAt: str }
+
+@derive(std.Json)
+struct Routes { providers: Vec<Route> }
+
+/// Where requests to a provider go. Without `current` it is not connected.
+@derive(std.Json)
+struct Route {
+    providerId: str,
+    supported: Vec<str>,
+    required: bool = false,
+    current: Option<RouteNow>,
+}
+
+@derive(std.Json)
+struct RouteNow {
+    apiType: str,
+    baseUrl: str,
+}
 
 @derive(std.Json)
 struct Update<T: std.Json> {
@@ -184,6 +295,9 @@ struct TextContent {
 struct Chunk {
     sessionUpdate: str,
     content: TextContent,
+    /// Chunks with the same one belong together.
+    @std.Json(omit_empty)
+    messageId: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -198,6 +312,26 @@ struct ToolContent {
     oldText: Option<str> = .None,
     @std.Json(omit_empty)
     newText: Option<str> = .None,
+    // The same in version 2.
+    @std.Json(omit_empty)
+    changes: Vec<FileChange> = [],
+    @std.Json(omit_empty)
+    patch: Option<PatchText> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct FileChange {
+    /// `add`, `delete`, `modify` or `move`.
+    operation: str,
+    path: str,
+    @std.Json(omit_empty)
+    oldPath: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct PatchText {
+    format: str = "git_patch",
+    text: str,
 }
 
 @derive(std.Json)
@@ -209,6 +343,9 @@ struct ToolBegun {
     sessionUpdate: Option<str> = .None,
     toolCallId: str,
     title: str,
+    /// The tool as the model calls it.
+    @std.Json(omit_empty)
+    name: str = "",
     kind: str,
     status: str = "in_progress",
     rawInput: std.json.Value,
@@ -223,13 +360,80 @@ struct ToolDone {
     sessionUpdate: str = "tool_call_update",
     toolCallId: str,
     status: str,
-    content: Vec<ToolContent>,
+    /// Left out when what the call began with still says it.
+    @std.Json(omit_empty)
+    content: Vec<ToolContent> = [],
+    @std.Json(omit_empty)
+    rawOutput: Option<CommandOutput> = .None,
+}
+
+/// What a command did, for editors that show it as one.
+@derive(std.Json, std.Eq, std.Show)
+struct CommandOutput {
+    exitCode: i64,
+    output: str,
 }
 
 @derive(std.Json)
 struct PlanUpdate {
     sessionUpdate: str = "plan",
     entries: Vec<PlanEntry>,
+}
+
+/// A plan in words, as opposed to a list of steps.
+@derive(std.Json)
+struct ProposalUpdate {
+    sessionUpdate: str = "plan_update",
+    plan: Proposal,
+}
+
+@derive(std.Json)
+struct Proposal {
+    type: str = "markdown",
+    planId: str = "plan",
+    content: str,
+    path: str,
+}
+
+@derive(std.Json)
+struct NoticeUpdate {
+    sessionUpdate: str = "notice",
+    severity: str,
+    title: str,
+    @std.Json(omit_empty)
+    description: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct CompactionUpdate {
+    sessionUpdate: str = "compaction_update",
+    compactionId: str,
+    status: str,
+    @std.Json(omit_empty)
+    summary: Vec<TextContent> = [],
+}
+
+@derive(std.Json)
+struct InfoUpdate {
+    sessionUpdate: str = "session_info_update",
+    title: str,
+}
+
+@derive(std.Json)
+struct SuggestionsUpdate {
+    sessionUpdate: str = "prompt_suggestions_update",
+    suggestions: Vec<Suggestion>,
+}
+
+@derive(std.Json)
+struct Suggestion { prompt: Vec<TextContent> }
+
+@derive(std.Json)
+struct FormAsked {
+    sessionId: str,
+    mode: str = "form",
+    message: str,
+    requestedSchema: std.json.Value,
 }
 
 @derive(std.Json)
@@ -261,6 +465,8 @@ struct CommandsUpdate {
 
 @derive(std.Json)
 struct AvailableCommand {
+    @std.Json(omit_empty)
+    type: str = "",
     name: str,
     description: str,
     @std.Json(omit_empty)
@@ -268,7 +474,11 @@ struct AvailableCommand {
 }
 
 @derive(std.Json)
-struct CommandHint { hint: str }
+struct CommandHint {
+    @std.Json(omit_empty)
+    type: str = "",
+    hint: str,
+}
 
 @derive(std.Json)
 struct OptionsUpdate {

@@ -93,6 +93,7 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `GAMBIT_IMAGE_PROTOCOL` | The same as `imageProtocol`, and comes before it |
 | `PROJECT_DOC_MAX_BYTES` | Most that `AGENTS.md` files add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` ¹ | Names to try where there is no `AGENTS.md`, separated by commas |
+| `GAMBIT_ACP_VERSION` | `1` lets `gambit acp` speak only version 1 of its protocol; see [acp.md](acp.md) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` ¹ | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 | **Providers** | |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys |

@@ -1,0 +1,123 @@
+/// What only version 2 of the protocol has.
+namespace gambit.acp
+
+priv fn waits(id: i64) -> Asked { Asked { request: .Int(id), input: Input { text: "${id}", typed: "${id}" } } }
+
+/// Runs `body` with the open conversation `s`, which nobody works in.
+priv fn with_second(body: (Desk) -> ()) -> bool {
+    let state = std.sync.Mutex.new(DeskState { entries: [Entry { session: "s", cwd: "/w", setup: Setup {} }], client: Client { is_second: true } })
+    let changed = gambit.bell.Bell.new()
+    let out = std.sync.Mutex.new(0u64)
+    body(Desk { state, changed, out })
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move out)
+    true
+}
+
+test "prompts that come during a turn wait, and go ahead in their order" {
+    provide { std.sys.Stdio.Capture } {
+        assert with_second({ desk =>
+            assert desk.hand_on("s", waits(1)) && desk.hand_on("s", waits(2)) && desk.hand_on("s", waits(3)) && desk.hand_on("s", waits(4))
+            assert desk.next(0) is .Some(first) && first.input.text == "1"
+            desk.stop("s")
+            desk.finish(0)
+            // The stop was for the turn before.
+            assert !desk.is_stopping("s") && desk.next(0) is .Some(second) && second.input.text == "2"
+            desk.finish(0)
+            assert desk.next(0) is .Some(third) && third.input.text == "3"
+            // Those that never began are refused, and none is worked on.
+            desk.refuse_held("s")
+            desk.finish(0)
+            assert !desk.is_busy("s")
+        })
+        let told = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert told.len() == 1 && told[0].contains("\"id\":4") && told[0].contains("-32800")
+    }
+}
+
+test "Gambit goes on by itself only when no prompt waits" {
+    assert with_second({ desk =>
+        assert desk.next_job(0, { => .Some(.Follow) }) is .Some(.Follow) && desk.is_busy("s")
+        // Meanwhile the user writes.
+        assert desk.hand_on("s", waits(1))
+        desk.finish(0)
+        assert desk.next_job(0, { => .Some(.Follow) }) is .Some(.Prompt(asked)) && asked.input.text == "1"
+        desk.finish(0)
+        desk.close("s")
+        assert desk.next_job(0, { => .Some(.Loop) }).is_none()
+    })
+}
+
+test "how work stands is told in order, always with the background" {
+    provide { std.sys.Stdio.Capture } {
+        assert with_second({ desk =>
+            // Nobody works, so an answer that comes late changes nothing.
+            desk.tell_active("s", "running")
+            assert desk.hand_on("s", waits(1))
+            desk.tell_active("s", "running")
+            desk.tell_background("s", [Backdrop { type: "terminal", terminalId: "t" }])
+            desk.tell_background("s", [Backdrop { type: "terminal", terminalId: "t" }])
+            desk.tell_active("s", "requires_action")
+            desk.tell_idle("s", "end_turn", .Some(usage_of(gambit.providers.Usage { prompt_tokens: 5 })), .None)
+            desk.finish(0)
+            desk.tell_background("s", [])
+        })
+        let told = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert told.len() == 5
+        for (i, wanted) in [
+            (0u64, "\"state\":\"running\",\"background\":[]"),
+            (1, "\"state\":\"running\",\"background\":[{\"type\":\"terminal\",\"terminalId\":\"t\"}]"),
+            (2, "\"state\":\"requires_action\",\"background\":[{"),
+            (3, "\"state\":\"idle\",\"stopReason\":\"end_turn\",\"background\":[{"),
+            (4, "\"state\":\"idle\",\"background\":[]"),
+        ] {
+            assert told[i].contains(wanted)
+        }
+    }
+}
+
+test "T3 Code reads the usage of a turn from its end" {
+    provide { std.sys.Stdio.Capture } {
+        assert with_second({ desk =>
+            desk.state.with { mut state => state.client = Client { is_second: true, is_t3: true } }
+            desk.tell_idle("s", "end_turn", .Some(usage_of(gambit.providers.Usage { prompt_tokens: 5 })), .None)
+        })
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"usage\":{\"totalTokens\":5,\"inputTokens\":5")
+    }
+}
+
+test "the pieces of a message have one id, and the next message another" {
+    assert with_second({ desk =>
+        let first = desk.stream_id("s", false)
+        assert first.is_some() && desk.stream_id("s", false) == first && desk.stream_id("s", true) != first && desk.stream_id("s:a", false) != first
+        let thought = desk.stream_id("s", true)
+        desk.end_message("s", false)
+        assert desk.stream_id("s", false) != first && desk.stream_id("s", true) == thought
+        desk.end_messages("s")
+        assert desk.stream_id("s", true) != thought
+        desk.state.with { mut state => state.client = Client {} }
+        assert desk.stream_id("s", false).is_none()
+    })
+}
+
+test "changes are told as patches with full paths" {
+    let told = std.json.encode(patch_content("/w", "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n--- /dev/null\n+++ b/y.txt\n@@ -0,0 +1,1 @@\n+y\n--- a/z.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-z\n"))
+    assert told.contains("{\"operation\":\"modify\",\"path\":\"/w/x.txt\"}") && told.contains("{\"operation\":\"add\",\"path\":\"/w/y.txt\"}") && told.contains("{\"operation\":\"delete\",\"path\":\"/w/z.txt\"}")
+    assert told.contains("--- /w/x.txt\\n+++ /w/x.txt\\n@@ -1,1 +1,1 @@\\n-old\\n+new\\n") && told.contains("--- /dev/null\\n+++ /w/y.txt") && told.contains("+++ /dev/null")
+    // Text that is no patch, and one that is too long to send.
+    assert patch_content("/w", "hello").is_empty()
+    let long = patch_content("/w", new_file("big.txt", "x".repeat(MAX_PATCH)))
+    assert long.len() == 1 && long[0].patch.is_none() && long[0].changes.len() == 1
+    assert patch_in("Edited x.\n\nDiff:\n```diff\n--- a/x\n```\n") == "--- a/x" && patch_in("Edited x.").is_empty()
+}
+
+test "what was said is told again as whole messages" {
+    provide { std.sys.Stdio.Capture } {
+        assert with_second({ desk =>
+            desk.retell("s", Told { kind: "user_message", id: "1", text: "look" })
+            desk.end_replay("s")
+        })
+        let told = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert told.len() == 2 && told[0].contains("{\"sessionUpdate\":\"user_message\",\"messageId\":\"1\",\"content\":[{\"type\":\"text\",\"text\":\"look\"}]}") && told[1].contains("\"replay_complete\"")
+    }
+}

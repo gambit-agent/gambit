@@ -1,0 +1,66 @@
+/// A saved conversation told again, for an editor that loads it.
+namespace gambit.acp
+
+/// Whether the record is something Gambit answered itself, or keeps for the model alone.
+fn is_silent(record: gambit.session.Record, data: gambit.session.Metadata) -> bool { (record.hidden ?? false) || (data.localOutput ?? false) || (data.compactionSummary ?? false) }
+
+/// Tells the editor everything that was said, oldest first.
+fn replay(desk: Desk, session: str, root: str, records: Vec<gambit.session.Record>) needs { std.sys.Stdio, std.sys.Fs } {
+    for record in records {
+        let data = record.metadata ?? gambit.session.Metadata {}
+        if is_silent(record, data) {
+            continue
+        }
+        let thinking = (data.reasoningText ?? "").trim().clone()
+        if !thinking.is_empty() {
+            desk.retell(session, Told { kind: "agent_thought", id: "${record.id}-thinking", text: thinking })
+        }
+        match record.role {
+            "tool" => replay_call(desk, session, root, record, data),
+            "user" => {
+                let text = gambit.mentions.split_attached(gambit.session.spoken_text(record)).content
+                if !text.trim().is_empty() {
+                    desk.retell(session, Told { kind: "user_message", id: record.id.clone(), text })
+                }
+            }
+            "assistant" => {
+                let text = gambit.session.spoken_text(record)
+                if !text.trim().is_empty() {
+                    desk.retell(session, Told { kind: "agent_message", id: record.id.clone(), text })
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn replay_call(desk: Desk, session: str, root: str, record: gambit.session.Record, data: gambit.session.Metadata) needs { std.sys.Stdio, std.sys.Fs } {
+    let call = gambit.providers.ToolCall {
+        id: (data.toolCallId ?? record.id).clone(), kind: "function",
+        function: gambit.providers.FunctionCall { name: (data.toolName ?? "tool").clone(), arguments: gambit.session.arguments_text(data) },
+    }
+    desk.show(session, root, gambit.agent.Event.ToolStart { call: call.clone(), preamble: .None }, .None, "", "")
+    let status: gambit.agent.ToolStatus = match data.toolStatus ?? "completed" {
+        "failed" => .Failed,
+        "cancelled" => .Cancelled,
+        _ => .Completed,
+    }
+    desk.show(session, root, gambit.agent.Event.ToolEnd { call, preamble: .None, output: gambit.session.replayed_result(data), status, pictures: [] }, .None, "", "")
+}
+
+/// A message that is told again. `kind` is its name without what makes it a piece in version 1.
+struct Told {
+    kind: str,
+    id: str,
+    text: str,
+}
+
+/// Tells a message as a whole.
+fn Desk.retell(desk: Desk, session: str, told: Told) needs { std.sys.Stdio } {
+    if desk.client().is_second {
+        let content: Vec<TextContent> = [TextContent { text: told.text.clone() }]
+        desk.tell(session, WholeMessage { sessionUpdate: told.kind.clone(), messageId: told.id.clone(), content: std.json.Value.parse(std.json.encode(content)) ?? std.json.Value.Null })
+    } else {
+        desk.tell(session, Chunk { sessionUpdate: "${told.kind}_chunk", content: TextContent { text: told.text.clone() }, messageId: .Some(told.id.clone()) })
+    }
+}

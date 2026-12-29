@@ -40,12 +40,8 @@ fn assess(
     if judged.needs_review {
         return .None
     }
-    if !judged.warning.is_empty() {
-        std.sys.Stdio.eprintln("Warning: ${judged.warning}")
-    }
-    if !judged.note.is_empty() {
-        desk.say(origin.session, "\n\n_${judged.note}_\n\n")
-    }
+    desk.note(origin.session, "warning", judged.warning)
+    desk.note(origin.session, "info", judged.note)
     .Some((judged.outcome.clone(), facts.tool.clone()))
 }
 
@@ -66,11 +62,12 @@ fn ask_permission(
         options.push(PermissionChoice { optionId: "allow-always", name: "Always allow ${rule} here", kind: "allow_always" })
     }
     options.push(PermissionChoice { optionId: "reject-once", name: "Reject once", kind: "reject_once" })
-    let about = begun_with(origin.root, call, origin.who, target_of(board, call), stdin_text(board, call))
-    if because is .Some(why) {
-        about.title = "${about.title} - ${why}"
-    }
-    let chosen = ask_user(desk, origin.session, voice, about, options)
+    // In a session of its own, everybody sees who asks.
+    let who = if desk.speaker(origin.session, voice) == origin.session { origin.who.clone() } else { "" }
+    let ws = gambit.tools.Workspace { root: origin.root.clone(), ..ready.agent.workspace.clone() }
+    let about = desk.begun_call(.Some(ws), origin.root, call, who, target_of(board, call), stdin_text(board, call))
+    let title = if because is .Some(why) { "${about.title} - ${why}" } else { about.title.clone() }
+    let chosen = ask_user(desk, origin.session, voice, title, about, options)
     if chosen == "allow-always" && always is .Some(rule) {
         ready.judge.store.add(.Allow, rule, false) catch {
             error => std.sys.Stdio.eprintln("Could not save the rule: ${error.message}")
@@ -147,14 +144,20 @@ fn ask_for_agent(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Boa
     let ask = pending.ask
     let voice = Voice.Agent { board, ask }
     if ask.is_question {
-        return .Consulted { result: consult_user(desk, ready, ask.origin.session, voice, ask.call) }
+        return .Consulted { result: consult_user(desk, ready, board, ask.origin.session, ask.origin.who, voice, ask.call) }
     }
     .Judged { verdict: ask_permission(desk, ready, board, ask.origin, ask.call, pending.tool, pending.always, pending.because, voice) }
 }
 
 /// Lets the user choose. Answers with the id of the choice, or nothing when they chose none.
-fn ask_user(desk: Desk, session: str, voice: Voice, move about: ToolBegun, move options: Vec<PermissionChoice>) -> str needs { std.sys.Stdio } {
-    let reply = desk.ask(session, voice, "session/request_permission", PermissionAsked { sessionId: session.clone(), toolCall: about, options })
+fn ask_user(desk: Desk, session: str, voice: Voice, title: str, move about: ToolBegun, move options: Vec<PermissionChoice>) -> str needs { std.sys.Stdio } {
+    let place = desk.speaker(session, voice)
+    let reply = if desk.client().is_second {
+        desk.ask(session, voice, "session/request_permission", SecondPermission { sessionId: place, title: title.clone(), subject: Subject { toolCall: ToolBegun { status: "pending", ..about } }, options })
+    } else {
+        about.title = title.clone()
+        desk.ask(session, voice, "session/request_permission", PermissionAsked { sessionId: place, toolCall: about, options })
+    }
     let .Some(text) = reply else { return "" }
     let read = std.json.decode<PermissionReply>(text) ?? return ""
     if read.outcome.outcome == "selected" { read.outcome.optionId.clone() } else { "" }
@@ -165,13 +168,18 @@ fn at_limit(desk: Desk, ready: gambit.launch.Ready, session: str, voice: Voice, 
     let book = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.clone() }
     let .Some(reached) = book.reached() else { return true }
     let next = std.num.max(reached.limit * 2.0, (reached.spent * 150.0).ceil() / 100.0)
+    let question = "This conversation has cost ${gambit.usage.money(reached.spent)}, and its limit is ${gambit.usage.money(reached.limit)}. Go on?"
+    if desk.client().forms {
+        // A question for permission may be answered by the editor itself, which must not raise a limit.
+        return at_limit_form(desk, session, voice, book, question, reached.spent, next)
+    }
     let about = ToolBegun {
         toolCallId: "limit-${call.id}",
-        title: "This conversation has cost ${gambit.usage.money(reached.spent)}, and its limit is ${gambit.usage.money(reached.limit)}. Go on?",
+        title: question.clone(),
         kind: "other",
         rawInput: std.json.object().finish(),
     }
-    let chosen = ask_user(desk, session, voice, about, [
+    let chosen = ask_user(desk, session, voice, question, about, [
         PermissionChoice { optionId: "raise", name: "Raise to ${gambit.usage.money(next)}", kind: "allow_once" },
         PermissionChoice { optionId: "lift", name: "No limit here", kind: "allow_always" },
         PermissionChoice { optionId: "stop", name: "Stop", kind: "reject_once" },
@@ -183,10 +191,35 @@ fn at_limit(desk: Desk, ready: gambit.launch.Ready, session: str, voice: Voice, 
     }
 }
 
-/// Puts a question of a plugin to the user. Editors only let them choose one of a few options.
+fn at_limit_form(desk: Desk, session: str, voice: Voice, book: gambit.usage.Book, question: str, spent: f64, next: f64) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let (raise, lift, stop) = ("Raise to ${gambit.usage.money(next)}", "No limit here", "Stop")
+    let asked = gambit.tools.Question { question: question.clone(), header: "Spending", options: [
+        gambit.tools.Choice { label: raise.clone(), description: "Continue, and ask again at the new limit." },
+        gambit.tools.Choice { label: lift.clone(), description: "Continue without a limit in this conversation." },
+        gambit.tools.Choice { label: stop, description: "Stop the current work. Nothing done so far is lost." },
+    ] }
+    let given = ask_form(desk, session, voice, question, [asked], [gambit.tools.Field { is_open: true }]) ?? return false
+    let answer = given[0].value.clone()
+    let limit: Option<f64> = if answer == raise { .Some(next) } else { gambit.usage.parse_amount(answer) }
+    if answer != lift && (limit ?? 0.0) <= spent {
+        return false
+    }
+    book.set_limit(limit)
+}
+
+fn said(text: str) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: text.clone(), ok: true } }
+
+fn refused(text: str) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: text.clone(), ok: false } }
+
+/// Puts a question of a plugin to the user. Without forms, editors only let them choose one of a few
+/// options.
 fn ask_dialog(desk: Desk, session: str, voice: Voice, arguments: str) -> gambit.tools.ToolResult needs { std.sys.Stdio } {
-    let nobody = gambit.tools.ToolResult { text: "Editors cannot ask this.", ok: false }
-    let dialog = gambit.tools.read_dialog(arguments) catch { error => return gambit.tools.ToolResult { text: error.message.clone(), ok: false } }
+    let nobody = refused("Editors cannot ask this.")
+    let dialog = gambit.tools.read_dialog(arguments) catch { error => return refused(error.message) }
+    if desk.client().forms {
+        let given = ask_form(desk, session, voice, "Plugin ${dialog.plugin} asks", dialog.questions, dialog.fields, "\n") ?? return refused("The user did not answer.")
+        return said(dialog.answers_json(given))
+    }
     let given: Vec<gambit.tools.Answer> = []
     for i in 0..dialog.questions.len() {
         let question = dialog.questions[i]
@@ -199,14 +232,93 @@ fn ask_dialog(desk: Desk, session: str, voice: Voice, arguments: str) -> gambit.
         }
         options.push(PermissionChoice { optionId: "cancel", name: "Cancel", kind: "reject_once" })
         let about = ToolBegun { toolCallId: "plugin-${dialog.plugin}-${std.perf.now_ns()}", title: "Plugin ${dialog.plugin}: ${question.question}", kind: "other", rawInput: std.json.object().finish() }
-        let chosen = ask_user(desk, session, voice, about, options.clone())
+        let chosen = ask_user(desk, session, voice, about.title.clone(), about, options.clone())
         let index = options.find_index({ option => option.optionId == chosen }) ?? question.options.len()
         if index >= question.options.len() {
             return nobody
         }
         given.push(gambit.tools.Answer { value: question.options[index].label.clone() })
     }
-    gambit.tools.ToolResult { text: dialog.answers_json(given), ok: true }
+    said(dialog.answers_json(given))
+}
+
+/// Puts the questions of the model to the user.
+fn ask_questions(desk: Desk, session: str, who: str, voice: Voice, arguments: str) -> gambit.tools.ToolResult needs { std.sys.Stdio } {
+    let questions = gambit.tools.read_questions(arguments) catch { error => return refused(error.message) }
+    // Forms have no place for them.
+    for question in questions {
+        for option in question.options {
+            if option.preview is .Some(preview) && !preview.trim().is_empty() {
+                desk.say(desk.speaker(session, voice), "\n\n**${option.label}**\n\n${preview.trim()}\n\n")
+            }
+        }
+    }
+    let count = questions.len()
+    let about = if count == 1 { questions[0].question.clone() } else { "${count} questions" }
+    let message = if who.is_empty() || desk.speaker(session, voice) != session { about } else { "${who}: ${about}" }
+    let given = ask_form(desk, session, voice, message, questions, questions.map { _ => gambit.tools.Field {} }) ?? return refused("User cancelled the question.")
+    if !given.any({ answer => !answer.value.is_empty() }) {
+        return refused("The user skipped the question.")
+    }
+    said(gambit.tools.answers_text(questions, given.map { answer => if answer.value.is_empty() { gambit.tools.Answer { value: "(skipped)", ..answer.clone() } } else { answer.clone() } }))
+}
+
+/// Changes the mode for the model, and tells the editor.
+fn switch_mode(desk: Desk, board: gambit.agent.Board, session: str, mode: gambit.permissions.Mode, before: Option<gambit.permissions.Mode>) needs { std.sys.Stdio } {
+    let setup = desk.change(session, { mut one =>
+        one.mode = mode
+        one.before_plan = before
+    })
+    board.note_mode(mode)
+    desk.tell(session, OptionsUpdate { configOptions: desk.options(setup) })
+}
+
+fn begin_plan(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Board, session: str) -> gambit.tools.ToolResult needs { std.sys.Stdio } {
+    let mode = desk.mode(session) ?? .Normal
+    if mode is .Plan {
+        return said("Already in Plan mode. Continue exploring and write your Plan to the Plan file: ${ready.agent.workspace.plan}")
+    }
+    switch_mode(desk, board, session, .Plan, .Some(mode))
+    said(gambit.tools.plan_start_text(ready.agent.workspace))
+}
+
+/// Shows the plan. When the user chose Plan mode in an editor that shows plans, they go on from there
+/// themselves; otherwise they are asked.
+fn review_plan(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Board, session: str, voice: Voice) -> gambit.tools.ToolResult needs { std.sys.Stdio, std.sys.Fs } {
+    let place = ready.agent.workspace
+    let setup = desk.setup(session) ?? return refused(gambit.agent.CANCELLED_RESULT)
+    if !(setup.mode is .Plan) {
+        return refused("You are not in Plan mode. This tool is only for leaving Plan mode after writing a Plan.")
+    }
+    let plan = gambit.tools.read_plan(place)
+    if plan.is_empty() {
+        return refused("No Plan file found at ${place.plan}. Write your Plan to this file before calling exitPlanMode.")
+    }
+    let shows_plans = desk.client().plans
+    if shows_plans {
+        desk.tell(session, ProposalUpdate { plan: Proposal { content: plan.clone(), path: place.plan.clone() } })
+    } else {
+        desk.say(session, "\n\n${plan}\n\n")
+    }
+    if shows_plans && setup.before_plan.is_none() {
+        return said("The user sees your Plan now and decides what comes next. You are still in Plan mode, so do not start to implement it. End your turn with one short sentence, without repeating the Plan.")
+    }
+    let (start, stay) = ("Start with this plan", "Keep planning")
+    let question = gambit.tools.Question { question: "Start with this plan?", header: "Plan", options: [
+        gambit.tools.Choice { label: start.clone(), description: "Leave Plan mode and implement it." },
+        gambit.tools.Choice { label: stay.clone(), description: "Stay in Plan mode. Say below what should be different." },
+    ] }
+    let given = ask_form(desk, session, voice, question.question, [question.clone()], [gambit.tools.Field {}]) ?? [gambit.tools.Answer { value: "" }]
+    if given[0].value != start {
+        let wish = if given[0].value == stay { given[0].notes.clone() } else { given[0].value.clone() }
+        let why = if wish.is_empty() { "Ask what should be different if they have not said so." } else { "What they say: ${wish}" }
+        return refused("The user rejected the Plan and wants to keep planning. You are still in Plan mode. ${why}")
+    }
+    // The user may have changed the mode themselves while reading.
+    if desk.mode(session) == .Some(gambit.permissions.Mode.Plan) {
+        switch_mode(desk, board, session, setup.before_plan ?? .Normal, .None)
+    }
+    said("${gambit.tools.plan_approved_text(place, plan)}${if given[0].notes.is_empty() { "" } else { "\n\nThe user adds: ${given[0].notes}" }}")
 }
 
 /// Where no turn puts them to the user.
@@ -217,14 +329,24 @@ layer Asker.InEditor(desk: view Desk, move session: str): gambit.hooks.Asker nee
     }
 }
 
-fn consult_user(desk: Desk, ready: gambit.launch.Ready, session: str, voice: Voice, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs { std.sys.Stdio, std.sys.Fs } {
-    if call.function.name == gambit.agent.LIMIT_QUESTION {
+/// Runs a call that only the user can answer, or that changes the mode. `who` is the agent that asks,
+/// or empty.
+fn consult_user(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Board, session: str, who: str, voice: Voice, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs { std.sys.Stdio, std.sys.Fs } {
+    let name = call.function.name
+    if name == gambit.agent.LIMIT_QUESTION {
         return gambit.tools.ToolResult { text: "", ok: at_limit(desk, ready, session, voice, call) }
     }
-    if call.function.name == gambit.tools.PLUGIN_QUESTION {
+    if name == gambit.tools.PLUGIN_QUESTION {
         return ask_dialog(desk, session, voice, call.function.arguments)
     }
-    gambit.tools.ToolResult { text: "Questions cannot be asked in an editor. Ask in your answer instead.", ok: false }
+    if !desk.client().forms {
+        return refused("Questions cannot be asked in this editor. Ask in your answer instead.")
+    }
+    match name {
+        "enterPlanMode" => begin_plan(desk, ready, board, session),
+        "exitPlanMode" => review_plan(desk, ready, board, session, voice),
+        _ => ask_questions(desk, session, who, voice, call.function.arguments),
+    }
 }
 
 /// Answers the agents of a conversation until the channel is closed.
@@ -241,6 +363,66 @@ fn answer_agents(desk: Desk, ready: gambit.launch.Ready, board: gambit.agent.Boa
     board.answer_asks(gambit.agent.DECIDED_AT_ONCE, gambit.agent.REVIEWS_AT_ONCE, { move ask, may_wait => judge_agent(desk, ready, board, review, move ask, may_wait) }, { pending => ask_for_agent(desk, ready, board, pending) })
 }
 
+/// Who speaks: the conversation, or the agent whose session the editor knows.
+fn Desk.speaker(desk: Desk, session: str, voice: Voice) -> str {
+    if voice is .Agent { ask, .. } && desk.is_child(session, ask.origin.agent) {
+        return child_session(session, ask.origin.agent)
+    }
+    session.clone()
+}
+
+/// A call that begins, in the words of the version the editor speaks. `ws` is where it runs, when it has
+/// not begun yet.
+fn Desk.begun_call(desk: Desk, ws: Option<gambit.tools.Workspace>, root: str, call: gambit.providers.ToolCall, who: str, target: str, text: str) -> ToolBegun needs { std.sys.Fs } {
+    if desk.client().is_second {
+        return ToolBegun { content: change_ahead(ws, root, call), ..begun_with(root, call, who, target, text) }
+    }
+    begun_with(root, call, who, target, text, if ws.is_some() { replaced_file(root, call) } else { .None })
+}
+
+/// Tells what happens in a session, be it the conversation or an agent's. `target` and `text` are the
+/// program and the text of a `writeStdin` call.
+fn Desk.show(desk: Desk, session: str, root: str, event: gambit.agent.Event, ws: Option<gambit.tools.Workspace>, target: str, text: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let is_second = desk.client().is_second
+    match event {
+        .Text(more) => desk.speak(session, false, more),
+        .Reasoning(more) => desk.speak(session, true, more),
+        .Said(_) => desk.end_message(session, false),
+        .Thought { .. } => desk.end_message(session, true),
+        .ToolStart { call, .. } => {
+            desk.end_messages(session)
+            desk.tell(session, ToolBegun { sessionUpdate: .Some(if is_second { "tool_call_update" } else { "tool_call" }), ..desk.begun_call(ws, root, call, "", target, text) })
+        }
+        .ToolEnd { call, output, status, .. } => {
+            let done = status is .Completed
+            let end = if is_second { second_ended(root, call, output, done) } else { ended(root, call, output, done) }
+            if is_second && status is .Cancelled {
+                end.status = "cancelled"
+            }
+            desk.tell(session, end)
+            if done && plan_of(call) is .Some(plan) {
+                desk.tell_steps(session, plan)
+            }
+        }
+        .Compacting => desk.begin_compaction(session),
+        .Compacted { summary, saving, .. } => if !desk.end_compaction(session, "completed", "${saving.text()}\n\n${summary}") {
+            desk.note(session, "info", saving.text())
+        },
+        .Notice(told) => desk.note(session, "info", told),
+        .Warning(told) => desk.note(session, "warning", told),
+        _ => (),
+    }
+}
+
+/// Tells the todo list.
+fn Desk.tell_steps(desk: Desk, session: str, plan: PlanUpdate) needs { std.sys.Stdio } {
+    if desk.client().is_second {
+        desk.tell(session, StepsUpdate { plan: Steps { entries: plan.entries.clone() } })
+    } else {
+        desk.tell(session, PlanUpdate { entries: plan.entries.clone() })
+    }
+}
+
 /// Shows a turn in the editor, saves it, and asks the user.
 layer Editor(
     desk: view Desk,
@@ -255,19 +437,9 @@ layer Editor(
         }
         let id = session.id
         match event {
-            .Text(text) => desk.say(id, text),
-            .Reasoning(text) => desk.tell(id, Chunk { sessionUpdate: "agent_thought_chunk", content: TextContent { text: text.clone() } }),
-            .ToolStart { call, .. } => desk.tell(id, ToolBegun { sessionUpdate: .Some("tool_call"), ..begun_with(ready.agent.workspace.root, call, "", target_of(board, call), stdin_text(board, call)) }),
-            .ToolEnd { call, output, status, .. } => {
-                let done = status is .Completed
-                let content = if done { change_in(ready.agent.workspace.root, call) } else { [] }
-                if content.is_empty() {
-                    content.push(text_part(output))
-                }
-                desk.tell(id, ToolDone { toolCallId: call.id.clone(), status: if done { "completed" } else { "failed" }, content })
-                if done && plan_of(call) is .Some(plan) {
-                    desk.tell(id, plan)
-                }
+            .ToolStart { call, .. } => {
+                let ws = ready.agent.workspace.clone()
+                desk.show(id, ready.agent.workspace.root, event, .Some(ws), target_of(board, call), stdin_text(board, call))
             }
             .Spent { context, .. } => {
                 let window = ready.agent.window
@@ -276,10 +448,7 @@ layer Editor(
                     desk.tell(id, UsageUpdate { used: context, size: window, cost: Cost { amount: cost } })
                 }
             }
-            .Compacted { saving, .. } => desk.say(id, "\n\n_${saving.text()}_\n\n"),
-            .Notice(text) => desk.say(id, "\n\n_${text}_\n\n"),
-            .Warning(text) => std.sys.Stdio.eprintln("Warning: ${text}"),
-            _ => (),
+            _ => desk.show(id, ready.agent.workspace.root, event, .None, "", ""),
         }
     }
 
@@ -287,7 +456,7 @@ layer Editor(
         judge_call(desk, ready, board, session.id, call, limits, advice, review)
     }
 
-    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { consult_user(desk, ready, session.id, .Turn, call) }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { consult_user(desk, ready, board, session.id, "", .Turn, call) }
 
     fn read_guard(tool: str) -> gambit.permissions.ReadGuard { ready.judge.read_guard(tool) }
 

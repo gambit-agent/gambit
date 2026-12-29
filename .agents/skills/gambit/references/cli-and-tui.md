@@ -8,6 +8,7 @@ gambit -p "<prompt>" [options]                                answer one prompt 
 gambit install [--install-dir PATH]                           copy this program to where the shell finds it
 gambit update [latest|VERSION]                                install another release
 gambit acp                                                    serve an editor
+gambit acp login                                              connect a provider of models, then exit
 gambit --help | --version
 ```
 

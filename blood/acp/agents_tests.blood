@@ -1,0 +1,99 @@
+/// Agents and background work as version 2 shows them.
+namespace gambit.acp
+
+const SECOND: Client = Client { is_second: true, forms: true, plans: true, notices: true, compaction: true }
+
+priv fn a_task(id: str, kind: gambit.agent.TaskKind, starter: str = "") -> gambit.agent.Task { gambit.agent.Task { id: id.clone(), kind, title: "job ${id}", role: "worker", status: .Running, background: true, session: "s", started_by: starter.clone() } }
+
+/// Puts a task on the board, where nobody works on it.
+priv fn put(board: gambit.agent.Board, task: gambit.agent.Task) { board.add(task, .Command { workspace: gambit.tools.Workspace { root: "/w" }, command: gambit.tools.Command { text: "x", folder: "/w", timeout_ms: .None }, data_dir: "" }) }
+
+/// What the editor was told since the line `from`.
+priv fn told_from(printed: str, from: u64) -> Vec<str> {
+    let lines = printed.trim().lines()
+    let out: Vec<str> = []
+    for i in from..lines.len() {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+test "an agent is a session below whoever started it, and its end is told in both" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert with_desk({ desk, _, board, _ =>
+            use_client(desk, SECOND)
+            let follower = Follower {}
+            put(board, a_task("one", .Agent))
+            put(board, a_task("two", .Agent, "one"))
+            desk.hear(board, "s", "/w", mut follower, gambit.agent.News { id: "one", event: .Heard(.Starter("look around")), root: "/w" })
+            desk.hear(board, "s", "/w", mut follower, gambit.agent.News { id: "two", event: .Heard(.Starter("look closer")), root: "/tree" })
+            desk.hear(board, "s", "/w", mut follower, gambit.agent.News { id: "two", event: .Text("seen"), root: "/tree" })
+            let told = told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 0)
+            // Known first, then its task, then that it works, there and above.
+            assert told.len() == 9
+            assert told[0].contains("{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"subagent_update\",\"sessionId\":\"s:one\",\"title\":\"job one\"") && !told[0].contains("\"cwd\"")
+            assert told[1].contains("{\"sessionId\":\"s:one\",\"update\":{\"sessionUpdate\":\"session_message\"") && told[1].contains("\"senderSessionId\":\"s\"") && told[1].contains("look around")
+            assert told[2].contains("\"sessionId\":\"s:one\"") && told[2].contains("\"state\":\"running\"") && told[3].contains("{\"sessionId\":\"s\",")
+            // The one it started is below it, and works elsewhere.
+            assert told[4].contains("{\"sessionId\":\"s:one\",\"update\":{\"sessionUpdate\":\"subagent_update\",\"sessionId\":\"s:two\"") && told[4].contains("\"cwd\":\"/tree\"") && told[5].contains("\"senderSessionId\":\"s:one\"")
+            assert told[8].contains("{\"sessionId\":\"s:two\",") && told[8].contains("agent_message_chunk") && told[8].contains("seen")
+            // An agent that has just begun something new has not ended.
+            let done = gambit.agent.Task { status: .Failed, error: "no luck", ..a_task("one", .Agent) }
+            desk.tell_ends("s", [done.clone()], follower)
+            assert told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 9).is_empty()
+            follower.fresh = []
+            desk.tell_ends("s", [done.clone(), a_task("two", .Agent, "one")], follower)
+            let ended = told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 9)
+            assert ended.len() == 2 && ended[0].contains("{\"sessionId\":\"s:one\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"error\"") && ended[0].contains("no luck")
+            assert ended[0].contains("\"background\":[{\"type\":\"subagent\",\"sessionId\":\"s:two\"}]") && ended[1].contains("{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"subagent_update\"")
+            // Told once.
+            desk.tell_ends("s", [done.clone()], follower)
+            assert told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 11).is_empty()
+        })
+    }
+}
+
+test "commands and loops in the background are listed until they end" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert with_desk({ desk, _, board, _ =>
+            use_client(desk, SECOND)
+            let follower = Follower {}
+            let waited_for = gambit.agent.Task { background: false, ..a_task("c", .Command) }
+            desk.tell_work(board, "s", "/w", [a_task("a", .Command), a_task("l", .Loop), waited_for], mut follower)
+            let begun = told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 0)
+            assert begun.len() == 3 && begun[0].contains("\"terminal_update\",\"terminalId\":\"a\",\"command\":\"job a\"") && begun[1].contains("\"toolCallId\":\"l\"") && begun[1].contains("\"status\":\"pending\"")
+            assert begun[2].contains("\"background\":[{\"type\":\"terminal\",\"terminalId\":\"a\"},{\"type\":\"tool_call\",\"toolCallId\":\"l\"}]")
+            // Nothing new is not told again.
+            desk.tell_work(board, "s", "/w", [a_task("a", .Command), a_task("l", .Loop)], mut follower)
+            assert told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 3).is_empty()
+            // The editor may end what is listed, and nothing else.
+            assert desk.end_task("s", "a") && !desk.end_task("s", "c") && !desk.end_task("other", "a") && desk.take_stops("s") == ["a"] && desk.take_stops("s").is_empty()
+            desk.tell_work(board, "s", "/w", [gambit.agent.Task { status: .Completed, ..a_task("a", .Command) }, gambit.agent.Task { status: .Cancelled, ..a_task("l", .Loop) }], mut follower)
+            let ended = told_from(std.sys.Stdio.Capture.stdout_text() ?? "", 3)
+            assert ended.len() == 3 && ended[0].contains("\"exitStatus\"") && ended[1].contains("\"status\":\"cancelled\"") && ended[2].contains("\"background\":[]")
+        })
+    }
+}
+
+test "a swarm does not fill the editor with sessions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert with_desk({ desk, _, _, _ =>
+            use_client(desk, SECOND)
+            for i in 0..MAX_CHILDREN {
+                assert desk.expose("s", a_task("${i}", .Agent), "/w", "")
+            }
+            assert !desk.expose("s", a_task("more", .Agent), "/w", "") && desk.expose("s", a_task("0", .Agent), "/w", "")
+            // One below an agent that is no session would have the wrong parent.
+            assert !desk.expose("s", a_task("below", .Agent, "more"), "/w", "")
+            assert desk.background_of("s", [a_task("more", .Agent), a_task("1", .Agent)], "") == [Backdrop { type: "tool_call", toolCallId: "more" }, Backdrop { type: "subagent", sessionId: "s:1" }]
+            assert desk.parent_of("s:1") == .Some(("s", "1")) && desk.parent_of("s:more").is_none() && desk.parent_of("s").is_none()
+        })
+    }
+}
+
+test "the end of a command is read from its result" {
+    assert exit_code_in("exit_code: 4\n\nstdout:\nx") == .Some(4) && exit_code_in("exit_code: 0") == .Some(0)
+    assert exit_code_in("Timed out").is_none() && exit_code_in("exit_code: none\n").is_none()
+    assert in_base64("exit") == "ZXhpdA=="
+    assert tail_of("short") == "short" && tail_of("ä".repeat(MAX_TERMINAL)).len() <= MAX_TERMINAL
+}

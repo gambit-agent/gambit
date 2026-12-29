@@ -1,0 +1,310 @@
+/// Version 2 of the protocol, where it differs from version 1: messages have ids, the end of a turn is
+/// told as a change of state, and what goes on in the background is listed.
+namespace gambit.acp
+
+@derive(std.Json)
+struct SecondHello {
+    protocolVersion: u64 = 2,
+    info: AgentInfo,
+    capabilities: SecondAbilities = SecondAbilities {},
+    authMethods: Vec<SecondSignIn>,
+}
+
+@derive(std.Json, Copy)
+struct SecondAbilities {
+    session: SecondSession = SecondSession {},
+    providers: Nothing = Nothing {},
+}
+
+@derive(std.Json, Copy)
+struct SecondSession {
+    prompt: SecondPrompt = SecondPrompt {},
+    mcp: SecondServers = SecondServers {},
+    delete: Nothing = Nothing {},
+    fork: Nothing = Nothing {},
+    additionalDirectories: Nothing = Nothing {},
+}
+
+@derive(std.Json, Copy)
+struct SecondPrompt {
+    image: Nothing = Nothing {},
+    embeddedContext: Nothing = Nothing {},
+}
+
+@derive(std.Json, Copy)
+struct SecondServers {
+    stdio: Nothing = Nothing {},
+    http: Nothing = Nothing {},
+}
+
+@derive(std.Json)
+struct SecondSignIn {
+    methodId: str,
+    type: str = "terminal",
+    name: str,
+    description: str,
+    args: Vec<str>,
+}
+
+/// The prompt is part of the conversation now, as this message.
+@derive(std.Json)
+struct Inserted { messageId: str }
+
+/// A message as a whole.
+@derive(std.Json)
+struct WholeMessage {
+    sessionUpdate: str,
+    messageId: str,
+    content: std.json.Value,
+}
+
+/// How the work in a session stands. Without a list, nothing is said about the background.
+@derive(std.Json)
+struct StateUpdate {
+    sessionUpdate: str = "state_update",
+    state: str,
+    @std.Json(omit_empty)
+    stopReason: str = "",
+    @std.Json(omit_empty)
+    usage: Option<TurnUsage> = .None,
+    @std.Json(omit_empty)
+    error: Option<Trouble> = .None,
+    background: Vec<Backdrop>,
+}
+
+/// Why work failed, as in the answer to a request.
+@derive(std.Json, std.Eq, std.Show)
+struct Trouble {
+    code: i32,
+    message: str,
+    @std.Json(omit_empty)
+    data: Option<LimitEnd> = .None,
+}
+
+/// Something that goes on in the background. Which id it has depends on its type.
+@derive(std.Json, std.Eq, std.Show)
+struct Backdrop {
+    type: str,
+    @std.Json(omit_empty)
+    terminalId: str = "",
+    @std.Json(omit_empty)
+    toolCallId: str = "",
+    @std.Json(omit_empty)
+    sessionId: str = "",
+}
+
+/// A session of an agent, below the one that started it.
+@derive(std.Json)
+struct ChildUpdate {
+    sessionUpdate: str = "subagent_update",
+    sessionId: str,
+    @std.Json(omit_empty)
+    title: str = "",
+    @std.Json(omit_empty)
+    description: str = "",
+    @std.Json(omit_empty)
+    cwd: str = "",
+    @std.Json(omit_empty)
+    capabilities: Option<Stoppable> = .None,
+    @std.Json(omit_empty)
+    state: Option<ChildState> = .None,
+}
+
+@derive(std.Json, Copy)
+struct Stoppable { cancel: Nothing = Nothing {} }
+
+@derive(std.Json, std.Eq, std.Show)
+struct ChildState {
+    state: str,
+    @std.Json(omit_empty)
+    stopReason: str = "",
+    @std.Json(omit_empty)
+    error: Option<Trouble> = .None,
+}
+
+/// What an agent is told by someone else than the user.
+@derive(std.Json)
+struct SessionMessage {
+    sessionUpdate: str = "session_message",
+    messageId: str,
+    @std.Json(omit_empty)
+    senderSessionId: str = "",
+    recipientSessionId: str,
+    content: Vec<TextContent>,
+}
+
+/// A command in the background.
+@derive(std.Json)
+struct TerminalUpdate {
+    sessionUpdate: str = "terminal_update",
+    terminalId: str,
+    @std.Json(omit_empty)
+    command: str = "",
+    @std.Json(omit_empty)
+    cwd: str = "",
+    @std.Json(omit_empty)
+    capabilities: Option<Stoppable> = .None,
+    @std.Json(omit_empty)
+    output: Option<TerminalBytes> = .None,
+    @std.Json(omit_empty)
+    exitStatus: Option<ExitStatus> = .None,
+}
+
+/// Base64.
+@derive(std.Json)
+struct TerminalBytes { data: str }
+
+@derive(std.Json, Copy)
+struct ExitStatus {
+    @std.Json(omit_empty)
+    exitCode: Option<i64> = .None,
+}
+
+/// Work in the background that is no command and no agent.
+@derive(std.Json)
+struct ErrandUpdate {
+    sessionUpdate: str = "tool_call_update",
+    toolCallId: str,
+    @std.Json(omit_empty)
+    title: str = "",
+    @std.Json(omit_empty)
+    kind: str = "",
+    status: str,
+    @std.Json(omit_empty)
+    capabilities: Option<Stoppable> = .None,
+}
+
+@derive(std.Json)
+struct StepsUpdate {
+    sessionUpdate: str = "plan_update",
+    plan: Steps,
+}
+
+@derive(std.Json)
+struct Steps {
+    type: str = "items",
+    planId: str = "todos",
+    entries: Vec<PlanEntry>,
+}
+
+@derive(std.Json)
+struct ReplayComplete { sessionUpdate: str = "replay_complete" }
+
+@derive(std.Json)
+struct SecondPermission {
+    sessionId: str,
+    title: str,
+    subject: Subject,
+    options: Vec<PermissionChoice>,
+}
+
+@derive(std.Json)
+struct Subject {
+    type: str = "tool_call",
+    toolCall: ToolBegun,
+}
+
+/// A request that nobody needs an answer to any more.
+@derive(std.Json, Copy)
+struct Dropped { requestId: i64 }
+
+const REQUEST_CANCELLED: i32 = -32800
+
+/// The settings in the words of the version the editor speaks.
+fn worded(options: Vec<ConfigOption>, client: Client) -> Vec<ConfigOption> {
+    if !client.is_second {
+        return options.clone()
+    }
+    options.map { option => ConfigOption { id: "", configId: option.id.clone(), ..option.clone() } }
+}
+
+fn worded_commands(commands: Vec<AvailableCommand>, client: Client) -> Vec<AvailableCommand> {
+    if !client.is_second {
+        return commands.clone()
+    }
+    commands.map { command => AvailableCommand { type: "command", input: if command.input is .Some(input) { .Some(CommandHint { type: "text", hint: input.hint.clone() }) } else { .None }, ..command.clone() } }
+}
+
+fn slashed(root: str, path: str) -> str { gambit.paths.to_slash(gambit.paths.resolve(root, path)) }
+
+/// A patch as version 2 wants it: what happens to which file, and the text with full paths. Nothing for
+/// text that is no patch.
+fn patch_content(root: str, patch: str) -> Vec<ToolContent> {
+    let changes: Vec<FileChange> = []
+    let texts: Vec<str> = []
+    for file in gambit.tools.split_patch(patch) {
+        let hunks = file.text.find("\n@@") ?? file.text.len()
+        let body = if hunks < file.text.len() { file.text[hunks..].clone() } else { "" }
+        let (old, new) = (if file.old_path is .Some(path) { slashed(root, path) } else { "" }, if file.new_path is .Some(path) { slashed(root, path) } else { "" })
+        if old.is_empty() && new.is_empty() {
+            continue
+        }
+        let path = if new.is_empty() { old.clone() } else { new.clone() }
+        changes.push(if old.is_empty() {
+            FileChange { operation: "add", path }
+        } else if new.is_empty() {
+            FileChange { operation: "delete", path }
+        } else if old == new {
+            FileChange { operation: "modify", path }
+        } else {
+            FileChange { operation: "move", path, oldPath: old.clone() }
+        })
+        if !body.is_empty() {
+            let (left, right) = (if old.is_empty() { new.clone() } else { old.clone() }, if new.is_empty() { old.clone() } else { new.clone() })
+            texts.push("diff --git ${left} ${right}\n--- ${if old.is_empty() { "/dev/null" } else { old }}\n+++ ${if new.is_empty() { "/dev/null" } else { new }}${body.trim_end()}\n")
+        }
+    }
+    if changes.is_empty() {
+        return []
+    }
+    let text = std.text.join(texts, "")
+    // Half a patch is none.
+    [ToolContent { type: "diff", changes, patch: if text.is_empty() || text.len() > MAX_PATCH { .None } else { .Some(PatchText { text }) } }]
+}
+
+/// Longest patch sent to an editor.
+const MAX_PATCH: u64 = 200_000
+
+/// The change in the result of a call, as `edit` and `write` tell it.
+fn patch_in(output: str) -> str {
+    let start = "\n\nDiff:\n```diff\n"
+    let at = output.find(start) ?? return ""
+    let rest = output[at + start.len()..].clone()
+    rest[0..rest.rfind("\n```") ?? rest.len()].clone()
+}
+
+/// A new file as a patch.
+fn new_file(path: str, text: str) -> str {
+    let lines = text.lines()
+    "--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.len()} @@\n${std.text.join(lines.map { line => "+${line}" }, "\n")}\n"
+}
+
+/// What a call is going to change. `ws` is where it runs, when it has not begun yet: then the files say
+/// what will be different.
+fn change_ahead(ws: Option<gambit.tools.Workspace>, root: str, call: gambit.providers.ToolCall) -> Vec<ToolContent> needs { std.sys.Fs } {
+    if gambit.tools.canonical_id(call.function.name) == "patchFile" {
+        let args = gambit.tools.parse_args<gambit.tools.PatchArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return [] }
+        return patch_content(root, args.patch)
+    }
+    let .Some(place) = ws else { return [] }
+    patch_content(root, gambit.tools.preview(place, call.function.name, call.function.arguments) ?? "")
+}
+
+/// The end of a call in version 2, with what it has changed.
+fn second_ended(root: str, call: gambit.providers.ToolCall, output: str, done: bool) -> ToolDone {
+    let end = ended(root, call, output, done)
+    // A patch was told when the call began.
+    if !done || change_in(root, call).is_empty() || gambit.tools.canonical_id(call.function.name) == "patchFile" {
+        return end
+    }
+    let patch = patch_in(output)
+    // Only a file that was not there is written without one.
+    if patch.is_empty() && (try gambit.tools.parse_args<gambit.tools.WriteArgs>(call.function.arguments)) is .Ok(args) && gambit.tools.canonical_id(call.function.name) == "write" {
+        patch = new_file(gambit.paths.to_slash(args.path), args.content)
+    }
+    let content = patch_content(root, patch)
+    ToolDone { content: if content.is_empty() { [text_part(output)] } else { content }, ..end }
+}
+
+/// The session of an agent. Ids of agents are only different within their conversation.
+fn child_session(session: str, task: str) -> str { "${session}:${task}" }

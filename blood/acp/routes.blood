@@ -1,0 +1,93 @@
+/// `providers/*` of the protocol: where requests to a provider of models go, and with which key. What
+/// is set here is saved as `/connect` does.
+namespace gambit.acp
+
+/// The kind of interface a provider has, or nothing for one that cannot be set this way: signing in
+/// takes a web page, and AWS takes more than an address and a key.
+fn interface_of(about: gambit.providers.Definition) -> str {
+    match about.provider {
+        .ChatGPT | .Codex | .Bedrock => "",
+        .Anthropic => "anthropic",
+        _ => "openai",
+    }
+}
+
+fn list_routes(keys: gambit.accounts.Keys) -> Vec<Route> needs { std.sys.Fs } {
+    let out: Vec<Route> = []
+    for about in gambit.providers.definitions() {
+        let interface = interface_of(about)
+        if interface.is_empty() {
+            continue
+        }
+        out.push(Route {
+            providerId: about.id.clone(),
+            supported: [interface.clone()],
+            current: if keys.address(about.provider) is .Some(address) { .Some(RouteNow { apiType: interface, baseUrl: address }) } else { .None },
+        })
+    }
+    out
+}
+
+fn route_provider(id: str) -> gambit.providers.Definition fails { jsonrpc.RpcError } {
+    if gambit.providers.find_definition(id) is .Some(about) && !interface_of(about).is_empty() {
+        return about.clone()
+    }
+    fail invalid("Gambit has no provider \"${id}\" that can be set here.")
+}
+
+/// The key in the headers an editor gives, or nothing. Others cannot be sent, and leaving one out
+/// silently would only show later, as a request that is refused.
+fn key_in(headers: Option<std.json.Value>) -> str fails { jsonrpc.RpcError } {
+    let .Some(given) = headers else { return "" }
+    let key = ""
+    if given is .Object { keys: names, values } {
+        for i in 0..names.len() {
+            let value = (values.get(i).as_str() ?? "").trim().clone()
+            match std.text.lower(names.get(i)) {
+                "authorization" => key = if std.text.lower(value).starts_with("bearer ") { value[7..].trim().clone() } else { value },
+                "x-api-key" | "api-key" => key = value,
+                other => fail invalid("Gambit cannot send the header \"${other}\". Give the key as Authorization or x-api-key."),
+            }
+        }
+    }
+    key
+}
+
+fn set_route(keys: gambit.accounts.Keys, asked: RouteAsked) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let about = route_provider(asked.providerId)?
+    if asked.apiType != interface_of(about) {
+        fail invalid("${about.name} is used with \"${interface_of(about)}\", not \"${asked.apiType}\".")
+    }
+    let address = asked.baseUrl.trim().clone()
+    if gambit.providers.unfit(about.provider, address) is .Some(why) {
+        fail invalid(why)
+    }
+    let key = key_in(asked.headers)?
+    if about.entrance is .Key && key.is_empty() {
+        // The one there is belongs to the address there is.
+        fail invalid("Give the key for ${about.name} with the address, as a header: Authorization: Bearer <key>.")
+    }
+    let credential = gambit.accounts.Credential { baseURL: .Some(address), apiKey: if key.is_empty() { .None } else { .Some(key) } }
+    if !keys.connect(about.provider, credential) {
+        fail jsonrpc.RpcError.internal_error("Could not save this in config.json.")
+    }
+}
+
+fn drop_route(keys: gambit.accounts.Keys, asked: RouteAsked) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let about = route_provider(asked.providerId)?
+    if !keys.disconnect(about.provider) {
+        fail jsonrpc.RpcError.internal_error("Could not save this in config.json.")
+    }
+    if keys.is_connected(about.provider) {
+        fail invalid("${about.name} is connected through the environment. Remove its variable to disconnect it.")
+    }
+}
+
+/// Forgets all keys and logins that Gambit has saved.
+fn sign_out(keys: gambit.accounts.Keys) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    for about in gambit.providers.definitions() {
+        if keys.is_connected(about.provider) && !keys.is_from_outside(about.provider) && !keys.disconnect(about.provider) {
+            fail jsonrpc.RpcError.internal_error("Could not save this in config.json.")
+        }
+    }
+}

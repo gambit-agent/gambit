@@ -17,8 +17,8 @@
 | `webSearch` | Search the web. Only while OpenRouter is connected; costs a little under one cent |
 | `writeMemory`, `deleteMemory` | Save and forget memories |
 | `activateSkill`, `slashCommand` | Load a skill; use a command from a file |
-| `askUserQuestion` | Ask 1 to 4 questions with choices. Only in the terminal UI |
-| `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. Only in the terminal UI |
+| `askUserQuestion` | Ask 1 to 4 questions with choices. In the terminal UI and in editors with forms |
+| `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. In the terminal UI and in editors with forms |
 | `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
 | `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
