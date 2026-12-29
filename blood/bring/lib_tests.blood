@@ -305,3 +305,50 @@ test "writing through a project .gambit link that leads out is refused" {
         assert !std.sys.Fs.exists("/outside/gambit/permissions.json")?
     }
 }
+
+test "deny wins over ask and allow, and conflicts with existing rules never loosen them" {
+    provide { Machine } {
+        let root = "/w/repo"
+        let data = "/data"
+        let claude = "/home/u/.claude"
+        // The same rule in all three lists: deny is decided before the list is shown.
+        gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"permissions":{"allow":["Bash","Bash(npm *)"],"ask":["Bash","Bash(npm *)"],"deny":["Bash","Bash(npm *)"]}}"#)?
+        let plan = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: "".clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert plan.rules.len() == 2 && plan.rules.any { rule => rule.action == "deny" && rule.rule == "Bash" } && plan.rules.any { rule => rule.action == "deny" && rule.rule == "Bash(npm:*)" }
+        assert !plan.has_allow()
+        assert named(plan.clone(), "Permission rule", "deny Bash").status == .Taken
+        assert named(plan.clone(), "Permission rule", "deny Bash").detail.contains("also listed as")
+        assert named(plan.clone(), "Permission rule", "allow Bash").status == .NotSupported && named(plan.clone(), "Permission rule", "allow Bash").detail == "missing"
+        let applied = apply_plan(plan, true)
+        assert applied.failed.is_empty() && applied.taken.len() == 2
+        let stored = std.json.Value.parse(std.sys.Fs.read_text("/data/permission-rules.json")?)?
+        let every = stored.get("everywhere")?
+        assert every.get("deny")?.len() == 2
+        assert every.get_view("allow").is_none() && every.get_view("ask").is_none()
+
+        // An existing allow is raised to deny, and anything else in the file stays.
+        gambit.files.save("/data/permission-rules.json", r#"{"extra":1,"everywhere":{"allow":["Bash"],"ask":[]}}"#)?
+        let raised = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: "".clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        let deny = named(raised.clone(), "Permission rule", "deny Bash")
+        assert deny.status == .Taken && deny.detail.contains("conflict") && deny.detail.contains("allow")
+        let applied = apply_plan(raised, false)
+        assert applied.failed.is_empty() && applied.taken.len() == 2
+        let stored = std.json.Value.parse(std.sys.Fs.read_text("/data/permission-rules.json")?)?
+        assert stored.get("extra")?.as_u64() == .Some(1)
+        let every = stored.get("everywhere")?
+        assert every.get("deny")?.len() == 2 && every.get("allow")?.len() == 0
+
+        // An existing deny stays when the import only allows it: never made laxer.
+        gambit.files.save("/data/permission-rules.json", r#"{"everywhere":{"deny":["Bash(npm test)"],"ask":["Bash(npm:*)"]}}"#)?
+        gambit.files.save(gambit.paths.join(claude, "settings.json"), r#"{"permissions":{"allow":["Bash(npm test)","Bash(npm *)"]}}"#)?
+        let loose = plan_at(Where { root: root.clone(), data_dir: data.clone(), claude_dir: claude.clone(), claude_json: "".clone(), trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert loose.rules.is_empty() && !loose.has_allow()
+        let first = named(loose.clone(), "Permission rule", "allow Bash(npm test)")
+        assert first.status == .AlreadyThere && first.detail.contains("conflict") && first.detail.contains("deny")
+        let second = named(loose.clone(), "Permission rule", "allow Bash(npm:*)")
+        assert second.status == .AlreadyThere && second.detail.contains("conflict") && second.detail.contains("ask")
+        let before = std.sys.Fs.read_text("/data/permission-rules.json")?
+        let applied = apply_plan(loose, true)
+        assert applied.failed.is_empty() && applied.taken.is_empty() && std.sys.Fs.read_text("/data/permission-rules.json")? == before
+    }
+}

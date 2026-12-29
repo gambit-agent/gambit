@@ -273,107 +273,168 @@ priv fn apply_hooks(root: str, data_dir: str, hooks: Vec<HookAdd>, mut applied: 
     apply_hook_file(project_file, root, project, mut applied)
 }
 
-priv fn lists_has(lists: std.json.Value, rule: str) -> bool {
+priv fn strongest_in_lists(lists: std.json.Value, rule: str) -> Option<str> {
+    let best: Option<str> = .None
     for action in ["deny", "ask", "allow"] {
-        if field(lists, action) is .Some(value) && texts_of_list(value).contains(rule) {
-            return true
+        if field(lists.clone(), action) is .Some(value) && texts_of_list(value).contains(rule) {
+            match best {
+                .None => best = .Some(action.clone()),
+                .Some(found) => if action_rank(action) > action_rank(found) { best = .Some(action.clone()) },
+            }
         }
     }
-    false
+    best
 }
 
-priv fn lists_add(lists: std.json.Value, action: str, rule: str) -> std.json.Value {
-    let current = field(lists, action) ?? value_list([])
+priv fn without_rule(value: std.json.Value, rule: str) -> std.json.Value {
+    let items = list_items(value)
+    let kept: Vec<std.json.Value> = []
+    for item in items {
+        let drop = if item.as_str() is .Some(text) { text == rule } else { false }
+        if !drop {
+            kept.push(item.clone())
+        }
+    }
+    value_list(kept)
+}
+
+/// Puts `rule` under `action` and takes it out of the other lists, so the stricter action always
+/// wins. Unknown entries stay as they are.
+priv fn set_rule_action(lists: std.json.Value, action: str, rule: str) -> std.json.Value {
+    let out = lists.clone()
+    for each in ["deny", "ask", "allow"] {
+        if field(out.clone(), each) is .Some(value) && value.is_array() {
+            out = with_entries(out, [(each.clone(), .Some(without_rule(value, rule)))])
+        }
+    }
+    let current = field(out.clone(), action) ?? value_list([])
     let items = list_items(current)
     items.push(text_value(rule))
-    with_entries(lists, [(action.clone(), .Some(value_list(items)))])
+    with_entries(out, [(action.clone(), .Some(value_list(items)))])
 }
 
-priv fn apply_rules(root: str, data_dir: str, rules: Vec<RuleAdd>, allow_rules: bool, mut applied: Applied) needs { std.sys.Fs } {
+/// The rules object as it would be after taking one rule, or why the file is not what it should
+/// be. The action is empty when a rule already exists with the same or a stricter action.
+priv fn rule_updated(
+    base: std.json.Value,
+    place: str,
+    project: str,
+    action: str,
+    rule: str,
+) -> Result<(str, std.json.Value), str> {
+    if place == "project" {
+        let existing = strongest_in_lists(base.clone(), rule) ?? ""
+        if !existing.is_empty() && action_rank(existing) >= action_rank(action) {
+            return .Ok((existing, base.clone()))
+        }
+        return .Ok(("", set_rule_action(base, action, rule)))
+    }
+    if place == "everywhere" {
+        let lists = field(base.clone(), "everywhere") ?? empty_object()
+        if !lists.is_object() {
+            return .Err("\"everywhere\" is not an object")
+        }
+        let existing = strongest_in_lists(lists.clone(), rule) ?? ""
+        if !existing.is_empty() && action_rank(existing) >= action_rank(action) {
+            return .Ok((existing, base.clone()))
+        }
+        let doc = with_entries(base, [("everywhere", .Some(set_rule_action(lists, action, rule)))])
+        return .Ok(("", doc))
+    }
+    // Here: the project's own lists of the user.
+    let projects = field(base.clone(), "projects") ?? empty_object()
+    if !projects.is_object() {
+        return .Err("\"projects\" is not an object")
+    }
+    let key = project.clone()
+    for (folder, _) in object_entries(projects.clone()) {
+        if gambit.paths.same(folder, project) {
+            key = folder.clone()
+        }
+    }
+    let lists = field(projects.clone(), key) ?? empty_object()
+    if !lists.is_object() {
+        return .Err("the rules of this project are not an object")
+    }
+    let existing = strongest_in_lists(lists.clone(), rule) ?? ""
+    if !existing.is_empty() && action_rank(existing) >= action_rank(action) {
+        return .Ok((existing, base.clone()))
+    }
+    let new_lists = set_rule_action(lists, action, rule)
+    let new_projects = with_entries(projects, [(key.clone(), .Some(new_lists))])
+    let doc = with_entries(base, [("projects", .Some(new_projects))])
+    .Ok(("", doc))
+}
+
+priv fn apply_rule_add(add: RuleAdd, mut applied: Applied) needs { std.sys.Fs } {
+    let path = if add.place == "project" {
+        gambit.paths.resolve(add.project, APPLY_PROJECT_RULES)
+    } else {
+        gambit.paths.join(add.data_dir, "permission-rules.json")
+    }
+    let base_dir = if add.place == "project" { add.project } else { add.data_dir }
+    if !stays_in_when_written(base_dir, path) {
+        applied.failed.push("${add.label}: a link leads out of its folder")
+        return
+    }
+    let outcome: u64 = 0
+    let problem = ""
+    for attempt in 0..5 {
+        let (expected, base) = match read_json_text(path, MAX_JSON_BYTES) {
+            .Err(why) => {
+                problem = "${path}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok(.None) => (Option<str>.None, empty_object()),
+            .Ok(.Some((text, value))) => (Option<str>.Some(text), value),
+        }
+        match rule_updated(base, add.place, add.project, add.action, add.rule) {
+            .Err(why) => {
+                problem = "${path}: ${why}".clone()
+                outcome = 3
+                break
+            }
+            .Ok((existing, doc)) => {
+                if !existing.is_empty() {
+                    outcome = 2
+                    break
+                }
+                match save_json_if_same(path, expected, doc) {
+                    .Ok(true) => {
+                        outcome = 1
+                        break
+                    }
+                    .Ok(false) => continue,
+                    .Err(why) => {
+                        problem = why.clone()
+                        outcome = 3
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if outcome == 0 {
+        problem = "the rules file kept changing while it was updated".clone()
+        outcome = 3
+    }
+    if outcome == 1 {
+        applied.taken.push(add.label.clone())
+    } else if outcome == 2 {
+        applied.already.push(add.label.clone())
+    } else {
+        applied.failed.push("${add.label}: ${problem}")
+    }
+}
+
+priv fn apply_rules(rules: Vec<RuleAdd>, allow_rules: bool, mut applied: Applied) needs { std.sys.Fs } {
     for add in rules {
         if add.action == "allow" && !allow_rules {
             applied.skipped.push("${add.label} (allow rules were not confirmed)")
             continue
         }
-        if add.place == "project" {
-            let path = gambit.paths.resolve(add.project, APPLY_PROJECT_RULES)
-            if !stays_in_when_written(add.project, path) {
-                applied.failed.push("${add.label}: a link leads out of its folder")
-                continue
-            }
-            let base = match read_json_capped(path, MAX_JSON_BYTES) {
-                .Err(why) => {
-                    applied.failed.push("${add.label}: ${path}: ${why}")
-                    continue
-                }
-                .Ok(.None) => empty_object(),
-                .Ok(.Some(found)) => found,
-            }
-            if lists_has(base, add.rule) {
-                applied.already.push(add.label.clone())
-                continue
-            }
-            let updated = lists_add(base, add.action, add.rule)
-            match save_json(path, updated) {
-                .Ok(_) => applied.taken.push(add.label.clone()),
-                .Err(why) => applied.failed.push("${add.label}: ${why}"),
-            }
-            continue
-        }
-        let path = gambit.paths.join(data_dir, "permission-rules.json")
-        let base = match read_json_capped(path, MAX_JSON_BYTES) {
-            .Err(why) => {
-                applied.failed.push("${add.label}: ${path}: ${why}")
-                continue
-            }
-            .Ok(.None) => empty_object(),
-            .Ok(.Some(found)) => found,
-        }
-        if add.place == "everywhere" {
-            let lists = field(base, "everywhere") ?? empty_object()
-            if !lists.is_object() {
-                applied.failed.push("${add.label}: \"everywhere\" in ${path} is not an object")
-                continue
-            }
-            if lists_has(lists, add.rule) {
-                applied.already.push(add.label.clone())
-                continue
-            }
-            let updated = with_entries(base, [("everywhere", .Some(lists_add(lists, add.action, add.rule)))])
-            match save_json(path, updated) {
-                .Ok(_) => applied.taken.push(add.label.clone()),
-                .Err(why) => applied.failed.push("${add.label}: ${why}"),
-            }
-            continue
-        }
-        // Here: the project's own lists of the user.
-        let projects = field(base, "projects") ?? empty_object()
-        if !projects.is_object() {
-            applied.failed.push("${add.label}: \"projects\" in ${path} is not an object")
-            continue
-        }
-        let key = add.project.clone()
-        for (folder, _) in object_entries(projects) {
-            if gambit.paths.same(folder, add.project) {
-                key = folder.clone()
-            }
-        }
-        let lists = field(projects, key) ?? empty_object()
-        if !lists.is_object() {
-            applied.failed.push("${add.label}: the rules of this project in ${path} are not an object")
-            continue
-        }
-        if lists_has(lists, add.rule) {
-            applied.already.push(add.label.clone())
-            continue
-        }
-        let new_lists = lists_add(lists, add.action, add.rule)
-        let new_projects = with_entries(projects, [(key.clone(), .Some(new_lists))])
-        let updated = with_entries(base, [("projects", .Some(new_projects))])
-        match save_json(path, updated) {
-            .Ok(_) => applied.taken.push(add.label.clone()),
-            .Err(why) => applied.failed.push("${add.label}: ${why}"),
-        }
+        apply_rule_add(add, mut applied)
     }
 }
 
@@ -477,7 +538,7 @@ pub fn apply_plan(plan: Plan, allow_rules: bool) -> Applied needs { std.sys.Fs, 
     apply_commands(plan.root, plan.data_dir, plan.commands, mut applied)
     apply_skills(plan.root, plan.data_dir, plan.skills, mut applied)
     apply_hooks(plan.root, plan.data_dir, plan.hooks, mut applied)
-    apply_rules(plan.root, plan.data_dir, plan.rules, allow_rules, mut applied)
+    apply_rules(plan.rules, allow_rules, mut applied)
     apply_memories(plan.root, plan.data_dir, plan.memories, mut applied)
     apply_chats(plan.root, plan.data_dir, plan.chats, mut applied)
     applied

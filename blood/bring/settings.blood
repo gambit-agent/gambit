@@ -16,16 +16,26 @@ priv fn texts_in_list(value: std.json.Value) -> Vec<str> {
     out
 }
 
-priv fn rule_texts(lists: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
+priv fn action_rank(action: str) -> u64 {
+    if action == "deny" {
+        3
+    } else if action == "ask" {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn rule_entries(lists: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
     if !lists.is_object() {
         return out
     }
-    for key in ["deny", "ask", "allow"] {
-        if field(lists, key) is .Some(given) {
+    for action in ["deny", "ask", "allow"] {
+        if field(lists, action) is .Some(given) {
             for text in texts_in_list(given) {
                 if !text.is_empty() {
-                    out.push(text.clone())
+                    out.push((action.clone(), text.clone()))
                 }
             }
         }
@@ -33,34 +43,62 @@ priv fn rule_texts(lists: std.json.Value) -> Vec<str> {
     out
 }
 
-/// Rules already in Gambit's store for one place, so a second import changes nothing.
-priv fn existing_rule_texts(place: str, root: str, data_dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
+/// Rules already in Gambit's store for one place, with their action.
+priv fn existing_rules(place: str, root: str, data_dir: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
     match place {
         "project" => {
             let path = gambit.paths.resolve(root, PROJECT_RULES)
-            if read_json_capped(path, MAX_JSON_BYTES) is .Ok(.Some(file)) {
-                out.append_move(rule_texts(file))
+            match read_json_capped(path, MAX_JSON_BYTES) {
+                .Err(why) => .Err(why),
+                .Ok(.None) => .Ok(out),
+                .Ok(.Some(file)) => .Ok(rule_entries(file)),
             }
         }
         _ => {
             let path = gambit.paths.join(data_dir, "permission-rules.json")
-            if read_json_capped(path, MAX_JSON_BYTES) is .Ok(.Some(file)) {
-                if place == "everywhere" {
-                    if field(file, "everywhere") is .Some(given) {
-                        out.append_move(rule_texts(given))
-                    }
-                } else if field(file, "projects") is .Some(projects) && projects.is_object() {
-                    for (folder, lists) in object_entries(projects) {
-                        if gambit.paths.same(folder, root) {
-                            out.append_move(rule_texts(lists))
+            match read_json_capped(path, MAX_JSON_BYTES) {
+                .Err(why) => .Err(why),
+                .Ok(.None) => .Ok(out),
+                .Ok(.Some(file)) => {
+                    if place == "everywhere" {
+                        match field(file, "everywhere") {
+                            .None => .Ok(out),
+                            .Some(given) => if given.is_object() { .Ok(rule_entries(given)) } else { .Err("\"everywhere\" is not an object".clone()) },
                         }
+                    } else {
+                        let .Some(projects) = field(file, "projects") else { return .Ok(out) }
+                        if !projects.is_object() {
+                            return .Err("\"projects\" is not an object".clone())
+                        }
+                        for (folder, lists) in object_entries(projects) {
+                            if gambit.paths.same(folder, root) {
+                                if lists.is_object() {
+                                    out.append_move(rule_entries(lists))
+                                } else {
+                                    return .Err("the rules of this project are not an object".clone())
+                                }
+                            }
+                        }
+                        .Ok(out)
                     }
                 }
             }
         }
     }
-    out
+}
+
+priv fn strongest_in_rules(rules: Vec<(str, str)>, rule: str) -> Option<str> {
+    let best: Option<str> = .None
+    for (action, text) in rules {
+        if text == rule {
+            match best {
+                .None => best = .Some(action.clone()),
+                .Some(found) => if action_rank(action) > action_rank(found) { best = .Some(action.clone()) },
+            }
+        }
+    }
+    best
 }
 
 priv fn place_label(place: str) -> str {
@@ -79,9 +117,81 @@ priv fn place_file(place: str, root: str, data_dir: str) -> str {
     }
 }
 
-priv fn inspect_rules(
-    lists: std.json.Value,
+struct Candidate {
     action: str,
+    converted: str,
+    original: str,
+    also: Vec<str>,
+}
+
+priv fn collect_candidates(
+    lists: std.json.Value,
+    place: str,
+    user_settings: bool,
+    can_take: bool,
+    mut entries: Vec<Entry>,
+    mut candidates: Vec<Candidate>,
+) {
+    for action in ["deny", "ask", "allow"] {
+        let .Some(given) = field(lists.clone(), action) else { continue }
+        if !given.is_array() {
+            entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "is not a list" })
+            continue
+        }
+        for i in 0..given.len() {
+            let .Some(item) = given.at_view(i) else { continue }
+            let .Some(given_text) = item.as_str() else {
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "a rule is not text" })
+                continue
+            }
+            let original = given_text.trim().clone()
+            if original.is_empty() {
+                continue
+            }
+            if !can_take {
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail: "not taken: this folder is not trusted" })
+                continue
+            }
+            let for_allow = action == "allow"
+            match convert_rule(original, for_allow, user_settings) {
+                .Err(why) => entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail: why.clone() }),
+                .Ok(converted) => {
+                    let found: Option<u64> = .None
+                    for j in 0..candidates.len() {
+                        if candidates[j].converted == converted {
+                            found = .Some(j)
+                            break
+                        }
+                    }
+                    match found {
+                        .Some(j) => {
+                            let old = candidates[j].action.clone()
+                            if action_rank(action) > action_rank(old) {
+                                candidates[j].action = action.clone()
+                                candidates[j].original = original.clone()
+                                if !candidates[j].also.contains(old) {
+                                    candidates[j].also.push(old)
+                                }
+                            } else if action != old && !candidates[j].also.contains(action.clone()) {
+                                candidates[j].also.push(action.clone())
+                            }
+                        }
+                        .None => candidates.push(Candidate {
+                            action: action.clone(),
+                            converted,
+                            original,
+                            also: [],
+                        }),
+                    }
+                }
+            }
+        }
+    }
+    let _ = place
+}
+
+priv fn inspect_all_rules(
+    lists: std.json.Value,
     place: str,
     user_settings: bool,
     root: str,
@@ -90,45 +200,74 @@ priv fn inspect_rules(
     mut entries: Vec<Entry>,
     mut rules: Vec<RuleAdd>,
 ) needs { std.sys.Fs } {
-    if !lists.is_array() {
-        entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "is not a list" })
+    if !lists.is_object() {
+        entries.push(Entry { part: .Setup, kind: "Settings", name: "permissions", status: .NotSupported, detail: "\"permissions\" is not an object" })
         return
     }
-    let existing = existing_rule_texts(place, root, data_dir)
+    let candidates: Vec<Candidate> = []
+    collect_candidates(lists, place, user_settings, can_take, mut entries, mut candidates)
     let target = place_file(place, root, data_dir)
-    for i in 0..lists.len() {
-        let .Some(item) = lists.at_view(i) else { continue }
-        let .Some(given) = item.as_str() else {
-            entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} list", status: .NotSupported, detail: "a rule is not text" })
-            continue
-        }
-        let original = given.trim().clone()
-        if original.is_empty() {
-            continue
-        }
-        if !can_take {
-            entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail: "not taken: this folder is not trusted" })
-            continue
-        }
-        let for_allow = action == "allow"
-        match convert_rule(original, for_allow, user_settings) {
-            .Err(why) => entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${original}", status: .NotSupported, detail: why.clone() }),
-            .Ok(converted) => {
-                if existing.contains(converted) {
-                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${converted}", status: .AlreadyThere, detail: target.clone() })
-                    continue
+    let existing = existing_rules(place, root, data_dir)
+    let existing_problem = match existing.clone() {
+        .Ok(_) => "",
+        .Err(why) => why.clone(),
+    }
+    for action in ["deny", "ask", "allow"] {
+        for candidate in candidates.clone() {
+            if candidate.action != action {
+                continue
+            }
+            let heading = "${candidate.action} ${candidate.converted}"
+            if !existing_problem.is_empty() {
+                entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .NotSupported, detail: "the existing rules in ${target} cannot be read: ${existing_problem}" })
+                continue
+            }
+            let from = if candidate.converted == candidate.original {
+                ""
+            } else {
+                " (from ${candidate.original})"
+            }
+            if !candidate.also.is_empty() {
+                let also = std.text.join(candidate.also, ", ")
+                from = "${from} (also listed as ${also}; ${candidate.action} comes first)".clone()
+            }
+            let existing_action: Option<str> = match existing.clone() {
+                .Ok(found) => strongest_in_rules(found, candidate.converted.clone()),
+                .Err(_) => .None,
+            }
+            match existing_action {
+                .Some(has) => {
+                    if action_rank(has) >= action_rank(candidate.action) {
+                        let detail = if has == candidate.action {
+                            "${target}${from}".clone()
+                        } else {
+                            "conflict: ${target} already has it as ${has}, which comes first; it stays${from}".clone()
+                        }
+                        entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .AlreadyThere, detail })
+                    } else {
+                        entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status: .Taken, detail: "${place_label(place)}${from}; conflict: it replaces the existing ${has} rule → ${target}" })
+                        rules.push(RuleAdd {
+                            label: "rule ${candidate.action} ${candidate.converted}",
+                            action: candidate.action.clone(),
+                            rule: candidate.converted.clone(),
+                            place: place.clone(),
+                            project: root.clone(),
+                            data_dir: data_dir.clone(),
+                        })
+                    }
                 }
-                let status: Status = if for_allow { .NeedsYes } else { .Taken }
-                let from = if converted == original { "" } else { " (from ${original})" }
-                entries.push(Entry { part: .Setup, kind: "Permission rule", name: "${action} ${converted}", status, detail: "${place_label(place)}${from} → ${target}" })
-                rules.push(RuleAdd {
-                    label: "rule ${action} ${converted}",
-                    action: action.clone(),
-                    rule: converted,
-                    place: place.clone(),
-                    project: root.clone(),
-                    data_dir: data_dir.clone(),
-                })
+                .None => {
+                    let status: Status = if candidate.action == "allow" { .NeedsYes } else { .Taken }
+                    entries.push(Entry { part: .Setup, kind: "Permission rule", name: heading, status, detail: "${place_label(place)}${from} → ${target}" })
+                    rules.push(RuleAdd {
+                        label: "rule ${candidate.action} ${candidate.converted}",
+                        action: candidate.action.clone(),
+                        rule: candidate.converted.clone(),
+                        place: place.clone(),
+                        project: root.clone(),
+                        data_dir: data_dir.clone(),
+                    })
+                }
             }
         }
     }
@@ -148,11 +287,15 @@ priv fn inspect_permissions(
         entries.push(Entry { part: .Setup, kind: "Settings", name: "permissions", status: .NotSupported, detail: "\"permissions\" is not an object" })
         return
     }
+    let has_lists = field(perms.clone(), "deny").is_some() || field(perms.clone(), "ask").is_some() || field(perms.clone(), "allow").is_some()
+    if has_lists {
+        inspect_all_rules(perms.clone(), place, user_settings, root, data_dir, can_take, mut entries, mut rules)
+    }
     for (key, value) in object_entries(perms) {
         let name = key.clone()
         let value = value.clone()
         if name == "deny" || name == "ask" || name == "allow" {
-            inspect_rules(value, name, place, user_settings, root, data_dir, can_take, mut entries, mut rules)
+            continue
         } else if name == "defaultMode" {
             let mode = value.as_str() ?? ""
             if mode == "bypassPermissions" {

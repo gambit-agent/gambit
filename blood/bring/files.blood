@@ -109,16 +109,35 @@ priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     }
 }
 
-/// Most `limit` bytes of a regular file as text. Nothing is read from a link or a special file.
-/// Invalid UTF-8 becomes replacement characters. A larger file stops at the limit and says so.
-priv fn read_capped(path: str, limit: u64) -> Option<(str, bool)> needs { std.sys.Fs } {
-    let stat = stat_of(path) ?? return .None
+/// Most `limit` bytes of a regular file as text, telling missing from unreadable.
+/// `.Ok(.None)` when there is no file; `.Err` when there is one but it cannot be read as a regular
+/// file. A file larger than `limit` is marked cut.
+priv fn read_file_result(path: str, limit: u64) -> Result<Option<(str, bool)>, str> needs { std.sys.Fs } {
+    let stat = match try std.sys.Fs.lstat(path) {
+        .Ok(found) => found,
+        .Err(error) => {
+            if error.kind is .NotFound {
+                let exists = match try std.sys.Fs.exists(path) {
+                    .Ok(found) => found,
+                    .Err(_) => return .Err("it cannot be read".clone()),
+                }
+                if exists {
+                    return .Err("it is a link or cannot be read".clone())
+                }
+                return .Ok(.None)
+            }
+            return .Err("it cannot be read: ${std.text.show(error.kind)}".clone())
+        }
+    }
     if !(stat.kind is .File) {
-        return .None
+        if stat.kind is .Symlink {
+            return .Err("it is a link".clone())
+        }
+        return .Err("it is not a regular file".clone())
     }
     let fd = match try std.sys.Fs.open(path, .Read) {
         .Ok(found) => found,
-        .Err(_) => return .None,
+        .Err(error) => return .Err("it cannot be read: ${std.text.show(error.kind)}".clone()),
     }
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.bytes.Bytes.with_capacity(std.num.min(limit + 1, 65_536))
@@ -130,7 +149,7 @@ priv fn read_capped(path: str, limit: u64) -> Option<(str, bool)> needs { std.sy
         let chunk = std.num.min(left, 65_536)
         let read = match try std.sys.Fs.read_some_max(fd, mut bytes, chunk) {
             .Ok(count) => count,
-            .Err(_) => return .None,
+            .Err(error) => return .Err("it cannot be read: ${std.text.show(error.kind)}".clone()),
         }
         if read == 0 {
             break
@@ -139,14 +158,62 @@ priv fn read_capped(path: str, limit: u64) -> Option<(str, bool)> needs { std.sy
     let cut = bytes.len() > limit
     let view = bytes.view_of()
     let used = if cut { view[0..limit] } else { view }
-    .Some((std.text.from_utf8_lossy(used), cut))
+    .Ok(.Some((std.text.from_utf8_lossy(used), cut)))
 }
 
+/// Most `limit` bytes of a regular file as text, or `.None` when there is none that can be read.
+priv fn read_capped(path: str, limit: u64) -> Option<(str, bool)> needs { std.sys.Fs } {
+    match read_file_result(path, limit) {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+/// A JSON object from a file, with the text it was read from. Missing is `.Ok(.None)`; unreadable,
+/// cut, invalid or not an object is `.Err`.
+priv fn read_json_text(path: str, limit: u64) -> Result<Option<(str, std.json.Value)>, str> needs { std.sys.Fs } {
+    match read_file_result(path, limit) {
+        .Err(why) => .Err(why),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some((text, cut))) => {
+            if cut {
+                return .Err("it is larger than ${limit} bytes".clone())
+            }
+            match try std.json.Value.parse(text) {
+                .Ok(value) => if value.is_object() { .Ok(.Some((text, value))) } else { .Err("it is not a JSON object".clone()) },
+                .Err(_) => .Err("it is not valid JSON".clone()),
+            }
+        }
+    }
+}
+
+/// A JSON object from a file, or `.None` when there is no file.
 priv fn read_json_capped(path: str, limit: u64) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
-    let .Some(found) = read_capped(path, limit) else { return .Ok(.None) }
-    match try std.json.Value.parse(found.0) {
-        .Ok(value) => if value.is_object() { .Ok(.Some(value)) } else { .Err("it is not a JSON object") },
-        .Err(_) => .Err("it is not valid JSON"),
+    match read_json_text(path, limit) {
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some((_, value))) => .Ok(.Some(value)),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// Saves `value` only when the file still has `expected` text (or is still missing for `.None`).
+/// `.Ok(false)` says somebody changed it meanwhile.
+priv fn save_json_if_same(path: str, expected: Option<str>, value: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
+    match read_json_text(path, MAX_JSON_BYTES) {
+        .Err(_) => return .Ok(false),
+        .Ok(.None) => if expected is .Some(_) {
+            return .Ok(false)
+        },
+        .Ok(.Some((current, _))) => match expected {
+            .None => return .Ok(false),
+            .Some(old) => if old != current {
+                return .Ok(false)
+            },
+        },
+    }
+    match save_json(path, value) {
+        .Ok(_) => .Ok(true),
+        .Err(why) => .Err(why),
     }
 }
 
@@ -183,7 +250,7 @@ priv fn walk_files(root: str, dir: str, prefix: str, depth: u64, max_depth: u64,
 /// Writes a file that may hold secrets, only its owner may read it. Existing files are never
 /// replaced.
 priv fn save_private(path: str, text: str) -> Result<bool, str> needs { std.sys.Fs } {
-    if stat_of(path) is .Some(_) {
+    if exists_follow(path) {
         return .Ok(false)
     }
     let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
@@ -261,7 +328,7 @@ priv fn list_items(value: std.json.Value) -> Vec<std.json.Value> {
 
 /// Writes a new file, never replacing one that is there. `.Ok(false)` when it was already there.
 priv fn write_new_bytes(path: str, bytes: Vec<u8>) -> Result<bool, str> needs { std.sys.Fs } {
-    if stat_of(path) is .Some(_) {
+    if exists_follow(path) {
         return .Ok(false)
     }
     let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
