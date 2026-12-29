@@ -76,6 +76,7 @@ fn rule_tools(name: str) -> Vec<str> {
         "glob" | "globfiles" => ["glob"],
         "grep" | "search" | "grepfiles" | "searchfiles" => ["grep"],
         "bash" | "shell" | "exec" | "executeshell" => ["bash"],
+        "writestdin" | "stdin" => ["writeStdin"],
         "webfetch" => ["webFetch"],
         "websearch" => ["webSearch"],
         "agent" | "task" | "spawnagent" | "runagents" | "runforeach" => ["spawnAgent", "runAgents", "runForEach", "startTeam"],
@@ -99,8 +100,8 @@ pub fn explain_invalid(text: str) -> Option<str> {
         return if limit is .Some(site) && gambit.web.is_site_pattern(site) { .None } else { .Some("needs the name of a site in parentheses, such as docs.python.org or *.python.org") }
     }
     for tool in rule_tools(name) {
-        if !one_of(tool, ["bash", "read", "grep", "glob", "lsp", "edit", "write", "patchFile", "spawnAgent", "runAgents", "runForEach", "startTeam"]) {
-            return .Some("has a limit in parentheses, which only commands, files, agents and WebFetch support")
+        if !one_of(tool, ["bash", "writeStdin", "read", "grep", "glob", "lsp", "edit", "write", "patchFile", "spawnAgent", "runAgents", "runForEach", "startTeam"]) {
+            return .Some("has a limit in parentheses, which only commands, files, agents, WebFetch and writeStdin support")
         }
     }
     .None
@@ -202,13 +203,14 @@ fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool 
 /// The same with the names of `call.paths`.
 fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Vec<FileName>>) -> bool {
     let (name, limit) = split_rule(rule.text)
-    if !names_tool(name, call.tool) && (call.also.is_empty() || !names_tool(name, call.also)) {
+    if !names_call(name, call) && (call.also.is_empty() || !names_tool(name, call.also)) {
         return false
     }
     let .Some(argument) = limit else { return true }
     let stops = rule.action != Action.Allow
-    if call.tool == "bash" {
-        return if stops { may_run(argument, call.command) } else { is_covered(argument, call.command) }
+    if call.tool == "bash" || call.tool == "writeStdin" {
+        let text = if call.tool == "writeStdin" { call.command.trim().clone() } else { call.command.clone() }
+        return if stops { may_run(argument, text) } else { is_covered(argument, text) }
     }
     if call.tool == "webFetch" {
         let address = gambit.web.parse_address(call.address) ?? return false
@@ -255,6 +257,11 @@ pub fn names_tool(name: str, tool: str) -> bool {
     one_of(tool, rule_tools(name)) || (gambit.files.is_added_tool(name) && tool.starts_with("${name}__"))
 }
 
+/// Whether a rule's name is about this call. `Bash` rules also cover text written to a shell.
+pub fn names_call(name: str, call: gambit.tools.CallFacts) -> bool {
+    names_tool(name, call.tool) || (call.tool == "writeStdin" && names_tool(name, "bash"))
+}
+
 /// Which files searches may show. Made once for a search, however many files it visits.
 pub struct ReadGuard {
     root: str = "",
@@ -296,6 +303,18 @@ pub fn suggest(call: gambit.tools.CallFacts) -> Option<str> {
     if call.tool == "bash" {
         return match suggest_command(call.command) {
             .Some(command) => .Some("Bash(${command})"),
+            .None => .None,
+        }
+    }
+    if call.tool == "writeStdin" {
+        let text = call.command.trim()
+        for c in text.chars() {
+            if c < 32 || c == 127 {
+                return .None
+            }
+        }
+        return match suggest_command(text) {
+            .Some(command) => .Some("WriteStdin(${command})"),
             .None => .None,
         }
     }

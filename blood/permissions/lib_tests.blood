@@ -4,6 +4,8 @@ priv fn here() -> Place { Place { root: "/w", home: .Some("/home/u") } }
 
 priv fn bash(command: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "bash", command: command.clone() } }
 
+priv fn stdin(text: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: "writeStdin", command: text.clone(), target: "t" } }
+
 priv fn on_file(tool: str, path: str) -> gambit.tools.CallFacts { gambit.tools.CallFacts { tool: tool.clone(), paths: [path.clone()] } }
 
 /// What `rules`, given as `deny Bash(x)`, say about a call.
@@ -121,6 +123,29 @@ test "modes decide what no rule speaks about" {
     assert Mode.AcceptEdits.decide(agent) == .Allow && Mode.Plan.decide(agent) == .Allow && Mode.Normal.decide(agent) == .Ask
     assert Mode.AutoAccept.next().next().next() == Mode.AutoAccept
     assert Mode.parse("acceptEdits") == .Some(.AcceptEdits) && Mode.parse("yolo").is_none()
+}
+
+test "text written to a shell is treated like a command" {
+    provide { std.sys.MemFs } {
+        // Modes treat writeStdin like bash.
+        assert Mode.AutoAccept.decide(stdin("ls\n")) == .Allow
+        assert Mode.Normal.decide(stdin("ls\n")) == .Ask
+        assert Mode.AcceptEdits.decide(stdin("ls\n")) == .Ask
+        assert Mode.Plan.decide(stdin("ls\n")) == .Deny
+        // Bash rules cover what is typed into an open shell.
+        assert ruled(["deny Bash(rm:*)"], stdin("rm -rf /tmp/x\n")) == .Some(.Deny)
+        assert ruled(["deny Bash(git push:*)"], stdin("git status\ngit push\n")) == .Some(.Deny)
+        assert ruled(["deny Bash(rm:*)"], stdin("ls\n")).is_none()
+        assert ruled(["allow Bash(git:*)"], stdin("git status\n")) == .Some(.Allow)
+        assert ruled(["allow Bash(git:*)"], stdin("rm -rf /tmp/x\n")).is_none()
+        assert ruled(["deny Bash"], stdin("ls\n")) == .Some(.Deny)
+        // writeStdin rules work too.
+        assert ruled(["deny WriteStdin(rm:*)"], stdin("rm -rf /tmp/x\n")) == .Some(.Deny)
+        assert ruled(["allow WriteStdin(ls)"], stdin("ls\n")) == .Some(.Allow)
+        assert ruled(["allow WriteStdin(ls)"], stdin("ls -la\n")).is_none()
+        assert explain_invalid("WriteStdin(ls)").is_none()
+        assert suggest(stdin("ls\n")) == .Some("WriteStdin(ls)") && suggest(stdin("\u{3}")).is_none()
+    }
 }
 
 test "rules and modes together" {
