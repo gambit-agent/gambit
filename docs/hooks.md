@@ -96,8 +96,8 @@ Hooks for tools also run for the calls of agents and workflows. After a Stop hoo
 has sent the model back 8 times for one message, Gambit finishes anyway.
 
 - **Replaced results** are what the model reads, what you see and what is saved with
-  the conversation. A second hook gets what the first one made of a result. Files a
-  command wrote stay as they are.
+  the conversation. Images of the result are left out. A second hook gets what the
+  first one made of a result. Files a command wrote stay as they are.
 - **Notes of `PreModel`** stay in the conversation, because taking them out again
   would cost what the provider has cached. Another model has nothing cached yet, so
   switching back and forth makes requests dearer.
