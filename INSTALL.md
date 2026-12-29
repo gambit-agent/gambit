@@ -47,7 +47,7 @@ If you used the installer before, delete its program first, so that the shell do
 curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash
 
 # Bash: specific release
-curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.28.1
+curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --version 0.29.0
 
 # Bash: custom install directory
 curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | bash -s -- --install-dir "$HOME/bin"
@@ -64,7 +64,7 @@ GAMBIT_BIN_DIR="$HOME/bin" ./install
 
 ```powershell
 # PowerShell: specific release
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.28.1
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1))) -Version 0.29.0
 
 # PowerShell: a program you built or downloaded
 .\install.ps1 -Binary .\out\gambit.exe
