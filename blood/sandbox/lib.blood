@@ -62,6 +62,8 @@ pub struct Gate {
     /// Where a copy of resolv.conf is staged and the path its symlink points at inside /run.
     pub resolv_file: str = "",
     pub resolv_target: str = "",
+    /// Gambit's data folder, mounted read-only when commands may write above it.
+    pub data_dir: str = "",
 }
 
 /// Whether a bash call runs under the sandbox, for `gambit.permissions`.
@@ -80,8 +82,11 @@ pub enum State {
 pub struct Policy {
     pub workspace: str,
     pub writable: Vec<str>,
-    /// Subpaths of `writable` that stay read-only.
+    /// Subpaths of `writable` that stay read-only; missing ones may get a temporary placeholder.
     pub protected: Vec<str>,
+    /// Paths that stay read-only but are never made into placeholders: Gambit's data folder, the
+    /// seccomp filter and the staged resolv.conf.
+    pub read_only: Vec<str> = [],
     /// Folders that stay writable but are mounted on themselves so they cannot be renamed.
     pub anchors: Vec<str> = [],
     /// The seccomp filter bubblewrap reads from a file descriptor; empty when none is needed.
@@ -140,8 +145,8 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     is_folder
 }
 
-fn path_has(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+fn path_has(program: str, search_path: str) -> bool needs { std.sys.Fs } {
+    for dir in std.path.split_paths(search_path) {
         if dir.is_empty() {
             continue
         }
@@ -159,9 +164,9 @@ fn bpf(mut out: std.bytes.Bytes, code: u16, jt: u8, jf: u8, k: u32) {
     out.push_u32_le(k)
 }
 
-/// The seccomp filter for `arch`: commands may not create Unix domain sockets, while socketpair
-/// stays allowed. Calls from any other architecture or from x32 are refused. Pure, so both
-/// architectures are tested everywhere.
+/// The seccomp filter for `arch`: commands may not create Unix domain sockets or use io_uring,
+/// while socketpair stays allowed. Calls from any other architecture or from x32 are refused.
+/// Pure, so both architectures are tested everywhere.
 pub fn seccomp_filter_for(arch: std.os.CpuArch) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     // seccomp_data: nr at 0, arch at 4, args[0] at 16.
@@ -174,6 +179,10 @@ pub fn seccomp_filter_for(arch: std.os.CpuArch) -> Vec<u8> {
             // x32 system calls carry bit 0x40000000 in the number.
             bpf(mut out, BPF_JMP_JGE_K, 0, 1, 0x40000000)
             bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
+            for nr in [425u32, 426, 427] {
+                bpf(mut out, BPF_JMP_JEQ_K, 0, 1, nr)
+                bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
+            }
             bpf(mut out, BPF_JMP_JEQ_K, 0, 4, 41)
             bpf(mut out, BPF_LD_W_ABS, 0, 0, 16)
             bpf(mut out, BPF_JMP_JEQ_K, 1, 0, 1)
@@ -185,6 +194,10 @@ pub fn seccomp_filter_for(arch: std.os.CpuArch) -> Vec<u8> {
             bpf(mut out, BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH_AARCH64)
             bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
             bpf(mut out, BPF_LD_W_ABS, 0, 0, 0)
+            for nr in [425u32, 426, 427] {
+                bpf(mut out, BPF_JMP_JEQ_K, 0, 1, nr)
+                bpf(mut out, BPF_RET_K, 0, 0, SECCOMP_RET_EPERM)
+            }
             bpf(mut out, BPF_JMP_JEQ_K, 0, 4, 198)
             bpf(mut out, BPF_LD_W_ABS, 0, 0, 16)
             bpf(mut out, BPF_JMP_JEQ_K, 1, 0, 1)
@@ -248,21 +261,23 @@ fn probe_command(backend: Backend, seccomp_file: str) -> std.sys.Command {
     cmd
 }
 
-/// Checks what this machine really has. A program that is installed but cannot start a sandboxed
-/// command does not count as a sandbox.
-pub fn detect() -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Checks what this machine really has, given where Gambit keeps its data and the `PATH` to look
+/// along. A program that is installed but cannot start a sandboxed command does not count as a
+/// sandbox. The probe filter gets a unique name in the data folder, not a predictable one in /tmp.
+pub fn detect_at(data_dir: str, search_path: str) -> Availability needs { std.sys.Fs, std.sys.Process } {
     let target = std.os.target()
     let found = match target {
-        .Linux => decide(.Linux, Tools { bwrap: path_has(BWRAP) }),
+        .Linux => decide(.Linux, Tools { bwrap: path_has(BWRAP, search_path) }),
         .MacOs => decide(.MacOs, Tools { sandbox_exec: exists(SEATBELT_EXEC) }),
         other => decide(other, Tools {}),
     }
     let .Some(backend) = found.backend else { return found }
     let seccomp_file = ""
     if backend is .Bwrap {
-        let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
-        let path = gambit.paths.join(dir, "gambit-sandbox-probe-${std.sys.Process.pid()}.bpf")
+        let folder = if data_dir.is_empty() { "/tmp" } else { gambit.paths.join(data_dir, "tmp") }
+        let path = gambit.paths.join(folder, "sandbox-probe-${std.sys.Process.pid()}-${std.perf.now_ns()}.bpf")
         let written = try {
+            std.sys.Fs.make_dir_all(folder)?
             std.sys.Fs.write(path, seccomp_filter())?
             true
         } catch {
@@ -289,6 +304,11 @@ pub fn detect() -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process
     } else {
         Availability { backend: .None, reason: "no sandbox on this system: ${backend_name(backend)} is installed but could not start a sandboxed command" }
     }
+}
+
+/// The same, reading `PATH` from the environment.
+pub fn detect(data_dir: str) -> Availability needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    detect_at(data_dir, std.sys.Env.var("PATH") ?? "")
 }
 
 /// Whether a bash call of this workspace runs under the sandbox, for `gambit.permissions`.
@@ -412,12 +432,25 @@ fn canonical(path: str) -> str needs { std.sys.Fs } {
 /// protected paths chosen by what the workspace has. Protected paths are made from the resolved
 /// workspace.
 pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
+    resolve_with(policy, false)
+}
+
+fn resolve_with(policy: Policy, git_is_placeholder: bool) -> Policy needs { std.sys.Fs } {
     let root = canonical(policy.workspace)
     let writable: Vec<str> = []
-    for one in policy.writable {
-        let real = canonical(one)
-        if !real.is_empty() && !writable.contains(real.clone()) {
+    for i in 0..policy.writable.len() {
+        let real = canonical(policy.writable[i])
+        // The workspace itself is required; another folder that is not there is left out, so it
+        // cannot make every command fail at the bind mount.
+        if !real.is_empty() && (i == 0 || exists(real)) && !writable.contains(real.clone()) {
             writable.push(real)
+        }
+    }
+    let read_only: Vec<str> = []
+    for one in policy.read_only {
+        let real = canonical(one)
+        if !real.is_empty() && !read_only.contains(real.clone()) {
+            read_only.push(real)
         }
     }
     let git = gambit.paths.join(root, ".git")
@@ -429,60 +462,48 @@ pub fn resolved(policy: Policy) -> Policy needs { std.sys.Fs } {
         gambit.paths.join(git, "info"),
         gambit.paths.join(root, ".gambit"),
     ]
-    if is_dir(git) {
+    if !git_is_placeholder && is_dir(git) {
         // An existing repository: git keeps working inside `.git`, but it cannot be renamed, and the
         // files that run code later stay read-only.
-        return Policy { workspace: root, writable, protected: inner, anchors: [git], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
+        return Policy { workspace: root, writable, protected: inner, read_only, anchors: [git], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
     }
     // No repository, or a worktree's `.git` file: `.git` itself stays read-only, so `git init` and
     // edits of the pointer fail.
     let protected: Vec<str> = [git, gambit.paths.join(root, ".gambit")]
-    Policy { workspace: root, writable, protected, anchors: [], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
+    Policy { workspace: root, writable, protected, read_only, anchors: [], seccomp_file: policy.seccomp_file.clone(), resolv_file: policy.resolv_file.clone(), resolv_target: policy.resolv_target.clone(), network: policy.network }
 }
 
-/// Answers with the placeholder paths created for `ensure_protected`, to remove after the command.
-/// Those are empty directories for `.git`, `.git/hooks`, `.git/info` and `.gambit`, and empty files
-/// for `.git/config`, `.git/commondir` and `.git/config.worktree`, so bubblewrap can mount over
-/// them, and the host workspace is left as it was.
-///
-/// Commands of one workspace share the placeholders, also those of another Gambit: when one is removed
-/// on the host, it is gone from every sandbox that still runs. So each command holds a shared lock, and
-/// `finish` removes them only when nobody else does.
-pub fn ensure_protected(policy: Policy) -> Result<Option<std.sys.Fs.Lock>, str> needs { std.sys.Fs } {
-    let git = gambit.paths.join(policy.workspace, ".git")
-    let base = lease_of(policy)
-    let lock = std.sys.Fs.lock_path("${base}.lock", .Shared) catch {
-        std.sys.IoError { .. } => return .Err("the sandbox could not lock ${base}.lock")
+fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        stat.kind is .Symlink
+    } else {
+        false
     }
+}
+
+/// Refuses a protected path that is a symbol link: bubblewrap would mount over its target, and the
+/// link itself could then be removed and replaced.
+fn check_protected_links(policy: Policy) -> Option<str> needs { std.sys.Fs } {
     for path in policy.protected {
-        if exists(path) {
-            continue
-        }
-        // Noted first, so that the next command removes it should this one never get to it.
-        let made = try {
-            let fd = std.sys.Fs.open("${base}.made", .Append)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, std.bytes.of_str("${path}\n"))?
-            if is_placeholder_file(git, path) {
-                std.sys.write_text(path, placeholder_text(git, path))?
-            } else {
-                std.sys.Fs.make_dir_all(path)?
-            }
-            true
-        } catch { std.sys.IoError { .. } => false }
-        if !made {
-            finish(policy, .Some(lock))
-            return .Err("the sandbox could not make ${path} read-only")
+        if is_symlink(path) {
+            return .Some("${path} is a symbolic link; protected paths must not be links")
         }
     }
-    .Ok(.Some(lock))
+    for path in policy.anchors {
+        if is_symlink(path) {
+            return .Some("${path} is a symbolic link; protected paths must not be links")
+        }
+    }
+    .None
 }
 
-/// Where the lock and the list of placeholders of a workspace are: beside the filter, which no
-/// sandboxed command may write.
-fn lease_of(policy: Policy) -> str {
-    let folder = std.path.parent_in(std.path.host_flavor(), policy.seccomp_file) ?? ""
-    gambit.paths.join(folder, "sandbox-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(policy.workspace)))[0..24]}")
+fn known_placeholders(workspace: str) -> Vec<str> {
+    let git = gambit.paths.join(workspace, ".git")
+    [git.clone(), gambit.paths.join(workspace, ".gambit"), gambit.paths.join(git, "hooks"), gambit.paths.join(git, "info"), gambit.paths.join(git, "config"), gambit.paths.join(git, "commondir"), gambit.paths.join(git, "config.worktree")]
+}
+
+fn is_known_placeholder(workspace: str, path: str) -> bool {
+    known_placeholders(workspace).any { one => one == path }
 }
 
 fn is_placeholder_file(git: str, path: str) -> bool {
@@ -493,22 +514,150 @@ fn is_placeholder_file(git: str, path: str) -> bool {
 /// as usual while the file stays read-only. Others are empty.
 fn placeholder_text(git: str, path: str) -> str { if path == gambit.paths.join(git, "commondir") { "${git}\n" } else { "" } }
 
-/// Ends what `ensure_protected` began. The last command of the workspace removes the placeholders; what
-/// somebody has filled meanwhile stays.
+/// Where the lock, the list of placeholders and the filter of a workspace are: inside Gambit's data
+/// folder, which the sandbox mounts read-only when it lies in a writable root.
+fn lease_of(policy: Policy) -> str needs { std.sys.Fs } {
+    let folder = std.path.parent_in(std.path.host_flavor(), policy.seccomp_file) ?? ""
+    gambit.paths.join(folder, "sandbox-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical(policy.workspace))))[0..24]}")
+}
+
+fn made_lines(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${base}.made") ?? ""
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+fn prepare_locked(policy: Policy, base: str) -> Policy needs { std.sys.Fs } fails { SandboxError } {
+    let root = canonical(policy.workspace)
+    let git_here = gambit.paths.join(root, ".git")
+    let listed = made_lines(base)
+    let git_is_placeholder = listed.any { one => one == git_here }
+    let solved = resolve_with(policy, git_is_placeholder)
+    if check_protected_links(solved) is .Some(why) {
+        fail SandboxError { message: why.clone() }
+    }
+    let workspace = solved.workspace.clone()
+    let git = gambit.paths.join(workspace, ".git")
+    let made_path = "${base}.made"
+    for path in solved.protected {
+        if exists(path) || !is_known_placeholder(workspace, path) {
+            continue
+        }
+        let noted = try {
+            let fd = std.sys.Fs.open(made_path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${path}\n"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !noted {
+            fail SandboxError { message: "the sandbox could not note the placeholder ${path}" }
+        }
+        let made = if is_placeholder_file(git, path) {
+            try { std.sys.Fs.write(path, std.bytes.of_str(placeholder_text(git, path)))?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if !made {
+            fail SandboxError { message: "the sandbox could not make ${path} read-only" }
+        }
+    }
+    solved
+}
+
+/// A policy that could not be made safe to run.
+@derive(std.Eq, std.Show)
+pub struct SandboxError {
+    pub message: str,
+}
+
+/// What `prepare` hands to the caller: the resolved policy and the lock that keeps its placeholders
+/// until the command ends.
+pub struct Prepared {
+    pub policy: Policy,
+    pub lock: Option<std.sys.Fs.Lock> = .None,
+}
+
+/// Decides the workspace's policy and makes the placeholders under a short exclusive lock, while a
+/// shared lock keeps them until the command ends. Symlinked protected paths are refused. Seatbelt
+/// has no placeholders and needs no locks.
+pub fn prepare(policy: Policy) -> Prepared needs { std.sys.Fs } fails { SandboxError } {
+    if policy.seccomp_file.is_empty() {
+        let solved = resolved(policy)
+        if check_protected_links(solved) is .Some(why) {
+            fail SandboxError { message: why.clone() }
+        }
+        return Prepared { policy: solved, lock: .None }
+    }
+    let base = lease_of(policy)
+    let shared = std.sys.Fs.lock_path(base, .Shared) catch {
+        std.sys.IoError { .. } => fail SandboxError { message: "the sandbox could not lock its placeholders" },
+    }
+    let setup = std.sys.Fs.lock_path("${base}.setup", .Exclusive) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.Lock.release(move shared)
+            fail SandboxError { message: "the sandbox could not lock its placeholders" }
+        },
+    }
+    let outcome = try { prepare_locked(policy, base)? } catch {
+        SandboxError { message } => {
+            std.sys.Fs.Lock.release(move setup)
+            std.sys.Fs.Lock.release(move shared)
+            fail SandboxError { message: message.clone() }
+        },
+    }
+    std.sys.Fs.Lock.release(move setup)
+    Prepared { policy: outcome, lock: .Some(shared) }
+}
+
+fn path_depth(path: str) -> u64 {
+    let depth: u64 = 0
+    for c in path.chars() {
+        if c == '/' || c == '\\' {
+            depth += 1
+        }
+    }
+    depth
+}
+
+fn remove_placeholders(workspace: str, base: str) needs { std.sys.Fs } {
+    let git = gambit.paths.join(workspace, ".git")
+    let known = known_placeholders(workspace)
+    let paths: Vec<str> = []
+    for line in made_lines(base) {
+        if !known.any({ one => one == line }) || paths.any({ one => one == line }) || is_symlink(line) {
+            continue
+        }
+        if is_placeholder_file(git, line) && (std.sys.Fs.read_text(line) ?? "?") != placeholder_text(git, line) {
+            continue
+        }
+        paths.push(line.clone())
+    }
+    let ordered: Vec<(u64, str)> = []
+    for path in paths {
+        ordered.push((path_depth(path), path.clone()))
+    }
+    ordered.sort_by { a, b => b.0.cmp(a.0) }
+    for entry in ordered {
+        let path = entry.1
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = try { std.sys.Fs.remove("${base}.made")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Ends what `prepare` began. The last command of the workspace removes only its known placeholders,
+/// deepest first; what somebody has filled meanwhile stays.
 pub fn finish(policy: Policy, move held: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
     let .Some(lock) = move held else { return }
     std.sys.Fs.Lock.release(move lock)
     let base = lease_of(policy)
-    let alone = std.sys.Fs.try_lock_path("${base}.lock") catch { std.sys.IoError { .. } => return }
+    let alone = std.sys.Fs.try_lock_path(base) catch { std.sys.IoError { .. } => return }
     let .Some(last) = move alone else { return }
-    let git = gambit.paths.join(policy.workspace, ".git")
-    for path in (std.sys.Fs.read_text("${base}.made") ?? "").lines() {
-        if path.is_empty() || (is_placeholder_file(git, path) && (std.sys.Fs.read_text(path) ?? "?") != placeholder_text(git, path)) {
-            continue
-        }
-        std.sys.Fs.remove(path) ?? ()
-    }
-    std.sys.Fs.remove("${base}.made") ?? ()
+    remove_placeholders(policy.workspace, base)
     std.sys.Fs.Lock.release(move last)
 }
 
@@ -526,11 +675,25 @@ const SEATBELT_BASE: str = """
 (allow file-write* (literal "/dev/null"))
 """
 
+/// Everything kept read-only: workspace placeholders and the extra read-only paths.
+fn guarded_paths(policy: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in policy.protected {
+        out.push(path.clone())
+    }
+    for path in policy.read_only {
+        if !out.any({ one => one == path }) {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
 /// The folders above protected paths, which must not be renamed or removed so a protected path
 /// cannot be replaced by a new one beside the old.
 fn locked_parents(policy: Policy) -> Vec<str> {
     let out: Vec<str> = []
-    for path in policy.protected {
+    for path in guarded_paths(policy) {
         let parent = std.path.parent_in(std.path.PathFlavor.Posix, path) ?? path.clone()
         if !parent.is_empty() && !out.contains(parent.clone()) {
             out.push(parent)
@@ -543,12 +706,16 @@ fn locked_parents(policy: Policy) -> Vec<str> {
 pub fn seatbelt_profile(policy: Policy) -> str {
     let parts: Vec<str> = [SEATBELT_BASE.clone()]
     let clauses: Vec<str> = []
+    let guarded = guarded_paths(policy)
     for i in 0..policy.writable.len() {
         let root = policy.writable[i]
         let excluded: Vec<str> = []
-        for j in 0..policy.protected.len() {
-            if gambit.paths.contains_in(std.path.PathFlavor.Posix, root, policy.protected[j]) {
+        for j in 0..guarded.len() {
+            if gambit.paths.contains_in(std.path.PathFlavor.Posix, root, guarded[j]) {
                 excluded.push("(require-not (subpath (param \"PROTECTED_${j}\")))")
+            } else if guarded[j] != root && gambit.paths.contains_in(std.path.PathFlavor.Posix, guarded[j], root) {
+                // A worktree inside Gambit's read-only data folder stays writable; protected paths
+                // inside it are excluded by their own clauses.
             }
         }
         if excluded.is_empty() {
@@ -565,7 +732,7 @@ pub fn seatbelt_profile(policy: Policy) -> str {
         parts.push("(deny file-write-unlink (literal (param \"LOCKED_${i}\")))")
         parts.push("(deny file-write-create (literal (param \"LOCKED_${i}\")))")
     }
-    for j in 0..policy.protected.len() {
+    for j in 0..guarded.len() {
         parts.push("(deny file-link (subpath (param \"PROTECTED_${j}\")))")
     }
     if policy.network {
@@ -582,8 +749,9 @@ pub fn seatbelt_invocation(policy: Policy, bash: str, command: str) -> Invocatio
     for i in 0..policy.writable.len() {
         args.push("-DWRITABLE_${i}=${policy.writable[i]}")
     }
-    for j in 0..policy.protected.len() {
-        args.push("-DPROTECTED_${j}=${policy.protected[j]}")
+    let guarded = guarded_paths(policy)
+    for j in 0..guarded.len() {
+        args.push("-DPROTECTED_${j}=${guarded[j]}")
     }
     let locked = locked_parents(policy)
     for j in 0..locked.len() {
@@ -618,15 +786,17 @@ fn run_parents(target: str) -> Vec<str> {
     out
 }
 
-fn shell_quote(text: str) -> str {
-    let out = "'"
+pub fn shell_quote(text: str) -> str {
+    let out = ""
+    let index: u64 = 0
     for part in text.split("'") {
-        if out.len() > 1 {
+        if index > 0 {
             out = "${out}'\\''"
         }
         out = "${out}${part}"
+        index += 1
     }
-    "${out}'"
+    "'${out}'"
 }
 
 /// How `bwrap` runs `bash -lc command` in `folder`. Writable folders are mounted over the read-only
@@ -654,6 +824,11 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
         args.push(root.clone())
         args.push(root.clone())
     }
+    for path in policy.read_only {
+        args.push("--ro-bind-try")
+        args.push(path.clone())
+        args.push(path.clone())
+    }
     for anchor in policy.anchors {
         args.push("--bind-try")
         args.push(anchor.clone())
@@ -663,6 +838,25 @@ pub fn bwrap_args(policy: Policy, bash: str, command: str, folder: str) -> Vec<s
         args.push("--ro-bind-try")
         args.push(path.clone())
         args.push(path.clone())
+    }
+    // A worktree lives inside Gambit's data folder. Its folder becomes writable again, with the
+    // anchors and protected paths inside it read-only on top.
+    for root in policy.writable {
+        if policy.read_only.any({ one => one != root && gambit.paths.contains_in(std.path.PathFlavor.Posix, one, root) }) {
+            args.push("--bind")
+            args.push(root.clone())
+            args.push(root.clone())
+            for anchor in policy.anchors {
+                args.push("--bind-try")
+                args.push(anchor.clone())
+                args.push(anchor.clone())
+            }
+            for path in policy.protected {
+                args.push("--ro-bind-try")
+                args.push(path.clone())
+                args.push(path.clone())
+            }
+        }
     }
     // The place for per-site or proxy network rules is here, between the filesystem binds and the
     // rest of the arguments.
@@ -699,7 +893,7 @@ pub fn bwrap_invocation(policy: Policy, bash: str, command: str, folder: str) ->
     }
     out = "${out} 3< ${shell_quote(policy.seccomp_file)}"
     let wrap: Vec<str> = ["-c", out]
-    Invocation { program: "bash", args: wrap }
+    Invocation { program: bash.clone(), args: wrap }
 }
 
 /// How a command is started under the sandbox backend.
@@ -710,28 +904,121 @@ pub fn invocation(backend: Backend, policy: Policy, bash: str, command: str, fol
     }
 }
 
-/// Global flags for Gambit's own git calls in a workspace that may not be trusted: no fsmonitor,
-/// no hooks, attributes only from the empty tree (so no filters or textconv from `.gitattributes`),
-/// no global attributes file and no pager. `.git/info` is protected by the sandbox so `info/attributes`
-/// cannot be written there either. Callers add `--no-ext-diff` and `--no-textconv` to their diff.
-fn git_global() -> Vec<str> {
-    ["--no-optional-locks", "--attr-source=${EMPTY_TREE}", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "core.pager=cat"]
+/// Global flags for Gambit's own git calls in a workspace that may not be trusted: no fsmonitor, no
+/// hooks, no global attributes file and no pager.
+fn git_base_flags() -> Vec<str> {
+    ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "core.pager=cat"]
 }
 
-/// A git command for Gambit's own use, with the hardening flags of `git_global` before `args`.
-/// `extra` is put after those flags and before `args`, for a command's own `-c` settings.
-pub fn git_command_in(root: str, extra: Vec<str>, args: Vec<str>) -> std.sys.Command {
+/// The position and name of the git subcommand, skipping global options such as `-c key value`.
+fn subcommand_index(args: Vec<str>) -> (u64, str) {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" || arg == "--namespace" || arg == "--super-prefix" || arg == "--config-env" {
+            i += 2
+        } else if arg.starts_with("-") {
+            i += 1
+        } else {
+            return (i, arg.clone())
+        }
+    }
+    (args.len(), "")
+}
+
+/// Commands that read worktree files or attributes, and so could run a filter or textconv command.
+fn reads_attributes(sub: str) -> bool {
+    match sub {
+        "status" | "diff" | "show" | "add" | "worktree" | "checkout" | "switch" | "commit" | "merge" | "grep" | "reset" => true,
+        _ => false,
+    }
+}
+
+/// Whether `--attr-source` can be used here: git 2.40 or newer, and a SHA-1 repository. A quick
+/// attribute read checks both without changing anything.
+fn attr_source_works(root: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("git")
-    for flag in git_global() {
+    for arg in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "--attr-source=${EMPTY_TREE}", "check-attr", "-a", "--", "."] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, root)
+    if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+        out.status is .Code(0)
+    } else {
+        false
+    }
+}
+
+/// Filter drivers configured in this repository or the user's config. Without `--attr-source`,
+/// their `clean` command would run when git compares a file with attributes pointing at them.
+fn filter_drivers(root: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let cmd = std.sys.command("git")
+    for arg in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "config", "--name-only", "--get-regexp", r"^filter\."] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, root)
+    let printed = if (try std.sys.Process.run_status(cmd)) is .Ok(out) { out.stdout } else { "" }
+    for line in printed.lines() {
+        if !line.starts_with("filter.") {
+            continue
+        }
+        let last = line.rfind(".") ?? continue
+        if last > 7 {
+            let name = line[7..last].clone()
+            if !name.is_empty() && !out.contains(name.clone()) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// Flags that stop every configured filter driver from running.
+fn filter_overrides(root: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for driver in filter_drivers(root) {
+        out.push("-c")
+        out.push("filter.${driver}.clean=")
+        out.push("-c")
+        out.push("filter.${driver}.smudge=")
+        out.push("-c")
+        out.push("filter.${driver}.process=")
+        out.push("-c")
+        out.push("filter.${driver}.required=false")
+    }
+    out
+}
+
+/// A git command for Gambit's own use. For commands that read attributes, it uses `--attr-source`
+/// (from the empty tree) when git supports it, and otherwise stops every configured filter driver
+/// instead; `diff` and `show` never use external diff or textconv.
+pub fn git_command_in(root: str, extra: Vec<str>, args: Vec<str>) -> std.sys.Command needs { std.sys.Process } {
+    let combined: Vec<str> = []
+    for one in extra {
+        combined.push(one.clone())
+    }
+    for one in args {
+        combined.push(one.clone())
+    }
+    let (sub_at, sub) = subcommand_index(combined)
+    let harden = reads_attributes(sub)
+    let cmd = std.sys.command("git")
+    for flag in git_base_flags() {
         std.sys.arg(mut cmd, flag)
     }
-    for one in extra {
-        std.sys.arg(mut cmd, one)
+    if harden {
+        if attr_source_works(root) {
+            std.sys.arg(mut cmd, "--attr-source=${EMPTY_TREE}")
+        } else {
+            for flag in filter_overrides(root) {
+                std.sys.arg(mut cmd, flag)
+            }
+        }
     }
-    let adds_diff = !args.is_empty() && (args[0] == "diff" || args[0] == "show")
-    for i in 0..args.len() {
-        std.sys.arg(mut cmd, args[i].clone())
-        if i == 0 && adds_diff {
+    for i in 0..combined.len() {
+        std.sys.arg(mut cmd, combined[i].clone())
+        if harden && (sub == "diff" || sub == "show") && i == sub_at {
             std.sys.arg(mut cmd, "--no-ext-diff")
             std.sys.arg(mut cmd, "--no-textconv")
         }
@@ -741,7 +1028,7 @@ pub fn git_command_in(root: str, extra: Vec<str>, args: Vec<str>) -> std.sys.Com
 }
 
 /// The same without extra settings.
-pub fn git_command(root: str, args: Vec<str>) -> std.sys.Command {
+pub fn git_command(root: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Process } {
     git_command_in(root, [], args)
 }
 
