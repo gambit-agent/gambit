@@ -79,7 +79,18 @@ threading.Thread(target=model.serve_forever, daemon=True).start()
 MODEL = f"http://127.0.0.1:{model.server_address[1]}/v1"
 
 # --- gambit's home -------------------------------------------------------------
+if sys.platform != "linux":
+    raise SystemExit("sign-ins are run on Linux only: here the browser is a fake xdg-open this script "
+                     "puts first on the PATH, and nothing else can open a page")
 home = tempfile.mkdtemp(prefix="gambit-sdk-")
+fake = os.path.join(home, "fake-bin")
+os.makedirs(fake)
+opened = os.path.join(home, "opened.txt")
+with open(os.path.join(fake, "xdg-open"), "w") as f:
+    f.write("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '" + opened + "'\n")
+os.chmod(os.path.join(fake, "xdg-open"), 0o755)
+xdg_on_path = shutil.which("xdg-open", path=fake)
+assert xdg_on_path == os.path.join(fake, "xdg-open"), xdg_on_path
 data = os.path.join(home, "data")
 project = os.path.join(home, "project")
 os.makedirs(data)
@@ -87,11 +98,9 @@ os.makedirs(project)
 with open(os.path.join(data, "mcp-servers.json"), "w") as f:
     json.dump({"servers": {"sdk-test": {"name": "sdk-test", "type": "streamable-http", "url": SDK + "/mcp"}}}, f)
 env = dict(os.environ)
-# No browser opener on the PATH: the browser below is played by this script.
-empty = os.path.join(home, "empty")
-os.makedirs(empty)
+# The only program on the PATH is the fake xdg-open: the browser below is played by this script.
 env.update({"GAMBIT_DATA_HOME": data, "GAMBIT_MODEL": "lmstudio:sdk", "LMSTUDIO_BASE_URL": MODEL,
-            "WORKSPACE_ROOT": project, "PATH": empty})
+            "WORKSPACE_ROOT": project, "PATH": fake})
 token_file = os.path.join(data, "mcp-oauth.json")
 
 
@@ -108,9 +117,15 @@ def run(prompt, timeout=90):
                          capture_output=True, text=True, timeout=timeout)
 
 
+def opened_pages():
+    with open(opened) as f:
+        return [line for line in f.read().splitlines() if line]
+
+
 def sign_in(label):
     """Runs /mcp login and plays the browser. Answers the redirect port it used."""
     before = len(sdk_events())
+    opened_before = len(opened_pages())
     proc = subprocess.Popen([EXE, "-p", "/mcp login sdk-test"], env=env, cwd=project, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     url = None
@@ -149,6 +164,9 @@ def sign_in(label):
     status, _, text = fetch(location)
     idle.close()
     out, err = proc.communicate(timeout=60)
+    pages = opened_pages()
+    if len(pages) != opened_before + 1 or pages[-1] != url:
+        raise SystemExit(f"the page was not opened by the fake xdg-open alone: {pages}")
     new = sdk_events()[before:]
     say(f"[{label}] redirect port {port}; idle connection kept open, favicon answered: {re.sub('<[^>]+>', '', favicon).strip()!r}")
     say(f"[{label}] authorize -> {astatus} -> callback {status}; page: {re.sub('<[^>]+>', '', text).strip()}")
@@ -223,5 +241,6 @@ say("sdk events after logout:", [e["event"] for e in sdk_events()[before:]])
 
 with open(os.path.join(data, "mcp-servers.json")) as f:
     say("== config file never held a token:", "access-" not in f.read())
+say(f"== pages opened: {len(opened_pages())}, all by the fake xdg-open, none elsewhere")
 model.shutdown()
 shutil.rmtree(home, ignore_errors=True)

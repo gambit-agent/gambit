@@ -6,13 +6,17 @@ talks to a paid provider or opens a real browser.
 
 ```sh
 uv run --no-project --with mcp python scripts/sdk-oauth-check/server.py 18473 /tmp/sdk-work
-uv run --no-project --with mcp python scripts/sdk-oauth-check/drive.py 18473 /tmp/sdk-work out/gambit
+python3 scripts/sdk-oauth-check/drive.py 18473 /tmp/sdk-work ./gambit
 ```
+
+`gambit` is the Linux build of the program.
 
 `server.py` is the MCP server on `http://127.0.0.1:18473/mcp` with a tool, the
 authorization server of the SDK, and a log (`events.jsonl` in the work folder).
-`drive.py` runs `gambit -p` with a throwaway data folder and a PATH that holds no
-browser opener, and plays the browser itself: an idle connection and a request
+`drive.py` runs on Linux only. It puts a fake `xdg-open` alone on the PATH, so no
+real browser can be opened, and checks after each sign-in that the fake was the
+only thing asked for the page. It uses a throwaway data folder and plays the
+browser itself: an idle connection and a request
 for `/favicon.ico` come before the redirect. It checks the sign-in, a tool call
 with the token, a renewal after the server forgot the access token, a renewal
 before a token runs out, a second sign-in on the registered port, and signing out.
