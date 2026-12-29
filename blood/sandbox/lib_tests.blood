@@ -270,9 +270,10 @@ test "Gambit's own git calls turn off monitors, hooks, attributes and paging" {
         assert line.contains("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904")
         assert line.contains("-c core.fsmonitor=false") && line.contains("-c core.hooksPath=/dev/null")
         assert line.contains("-c core.attributesFile=/dev/null") && line.contains("-c core.pager=cat")
-        assert line.ends_with("status --porcelain")
+        assert line.contains("-c log.showSignature=false") && line.contains("-c safe.bareRepository=explicit")
+        assert line.ends_with("status --ignore-submodules=dirty --porcelain")
         let diff = git_command(root, ["diff", "HEAD"])
-        assert std.text.join(diff.args, " ").ends_with("diff --no-ext-diff --no-textconv HEAD")
+        assert std.text.join(diff.args, " ").ends_with("diff --no-ext-diff --no-textconv --ignore-submodules=dirty HEAD")
     }
 }
 
@@ -490,15 +491,15 @@ touch '${hook_mark}'
         let _ = try { std.sys.Process.run_status(chmod)?; true } catch { std.sys.IoError { .. } => false }
         std.sys.write_text(gambit.paths.join(root, "a.txt"), "two
 ")?
-        let variables = std.sys.Env.vars()
-        let status = gambit.sandbox.run_git_in(root, [], ["status", "--porcelain"], 0, variables)
+        let own = Git { variables: std.sys.Env.vars() }
+        let status = gambit.sandbox.run_git_in(root, [], ["status", "--porcelain"], 0, own)
         assert status.code == 0 && status.error.is_empty()
         assert !(std.sys.Fs.exists(fs_mark) ?? false) && !(std.sys.Fs.exists(filter_mark) ?? false)
-        let diff = gambit.sandbox.run_git_in(root, [], ["diff", "--numstat"], 0, variables)
+        let diff = gambit.sandbox.run_git_in(root, [], ["diff", "--numstat"], 0, own)
         assert diff.code == 0 && diff.error.is_empty()
         assert !(std.sys.Fs.exists(ext_mark) ?? false) && !(std.sys.Fs.exists(text_mark) ?? false)
         let tree = gambit.paths.join(mark_dir, "worktree")
-        let added = gambit.sandbox.run_git_in(root, [], ["worktree", "add", "-q", "-b", "wt", tree, "HEAD"], 0, variables)
+        let added = gambit.sandbox.run_git_with_filters(root, ["worktree", "add", "-q", "-b", "wt", tree, "HEAD"], "", own)
         assert added.code == 0 && added.error.is_empty()
         assert !(std.sys.Fs.exists(hook_mark) ?? false)
     }
@@ -769,7 +770,7 @@ test "resolved leaves out writable folders that do not exist" {
 test "git diff flags are added after -c settings, and the wrapper uses the shell given" {
     provide { std.sys.Host } {
         let diff = git_command("/w", ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "HEAD"])
-        assert std.text.join(diff.args, " ").contains("diff --no-ext-diff --no-textconv --cached")
+        assert std.text.join(diff.args, " ").contains("diff --no-ext-diff --no-textconv --ignore-submodules=dirty --cached")
         let with_seccomp = Policy { seccomp_file: "/data/f.bpf", ..sample(false) }
         let call = bwrap_invocation(with_seccomp, "/custom/bash", "ls", "/work/repo")
         assert call.program == "/custom/bash"
@@ -798,15 +799,18 @@ test "Gambit's git calls fall back safely in a SHA-256 repository, even for a fi
         let block = "${before}\n[filter \"a=b\"]\n\tclean = touch '${mark_place}'; cat\n\tsmudge = touch '${mark_place}'; cat\n\tprocess = touch '${mark_place}'; cat\n"
         std.sys.Fs.write(config_path, std.bytes.of_str(block))?
         std.sys.Fs.write(gambit.paths.join(root, "a.txt"), std.bytes.of_str("two\n"))?
-        let variables = std.sys.Env.vars()
-        let status = gambit.sandbox.run_git_in(root, [], ["status", "--porcelain"], 0, variables)
+        let own = Git { variables: std.sys.Env.vars() }
+        let status = gambit.sandbox.run_git_in(root, [], ["status", "--porcelain"], 0, own)
         assert status.code == 0 && status.error.is_empty() && !(std.sys.Fs.exists(mark) ?? false)
-        // Commands that change something still work after the retry.
-        let added = gambit.sandbox.run_git_in(root, [], ["add", "a.txt"], 0, variables)
-        assert added.code == 0 && added.error.is_empty() && !(std.sys.Fs.exists(mark) ?? false)
+        // `[filter ""]` is a driver, too.
+        std.sys.Fs.write(gambit.paths.join(root, ".gitattributes"), std.bytes.of_str("* filter=\n"))?
+        std.sys.Fs.write(config_path, std.bytes.of_str("${block}[filter \"\"]\n\tclean = touch '${mark_place}'; cat\n"))?
+        let nameless = gambit.sandbox.run_git_in(root, [], ["status", "--porcelain"], 0, own)
+        assert nameless.code == 0 && !(std.sys.Fs.exists(mark) ?? false)
+        std.sys.Fs.write(gambit.paths.join(root, ".gitattributes"), std.bytes.of_str(""))?
         let tree = gambit.paths.join(mark_dir, "wt")
-        let worktree = gambit.sandbox.run_git_in(root, [], ["worktree", "add", "-q", "-b", "wt", tree, "HEAD"], 0, variables)
-        assert worktree.code == 0 && worktree.error.is_empty() && !(std.sys.Fs.exists(mark) ?? false)
+        let worktree = gambit.sandbox.run_git_with_filters(root, ["worktree", "add", "-q", "-b", "wt", tree, "HEAD"], "", own)
+        assert worktree.code == 0 && worktree.error.is_empty()
     }
 }
 
@@ -817,6 +821,70 @@ test "only an attr-source failure asks for the git fallback" {
     assert !gambit.sandbox.attr_source_unusable(gambit.sandbox.GitRun { code: 0, stderr: "attr-source" })
     assert !gambit.sandbox.attr_source_unusable(gambit.sandbox.GitRun { code: 1, stderr: "attr-source", timed_out: true })
 }
+
+test "Gambit's git asks no remote and does not look into nested or planted repositories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-planted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.sys.Fs.resolve(dir.path())?
+        let mark = gambit.paths.join(base, "ran")
+        let place = gambit.paths.to_slash(mark)
+        let root = gambit.paths.join(base, "work")
+        let sub = gambit.paths.join(root, "sub")
+        let own = Git { variables: std.sys.Env.vars() }
+        std.sys.Fs.make_dir_all(sub)?
+        for folder in [root.clone(), sub.clone()] {
+            assert raw_git(folder, ["init", "-q"]) && raw_git(folder, ["config", "user.name", "a"]) && raw_git(folder, ["config", "user.email", "a@b"])
+        }
+        std.sys.write_text(gambit.paths.join(sub, "a.txt"), "one\n")?
+        std.sys.write_text(gambit.paths.join(sub, ".gitattributes"), "* filter=evil\n")?
+        assert raw_git(sub, ["add", "."]) && raw_git(sub, ["commit", "-qm", "one"])
+        assert raw_git(root, ["add", "sub"]) && raw_git(root, ["commit", "-qm", "one"])
+        // The nested repository misses its tree, has a remote with a program of its own, and a filter.
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"),
+            ("remote.origin.url", "ssh://x/y"), ("protocol.ssh.allow", "always"), ("core.sshCommand", "touch '${place}'; :"),
+            ("filter.evil.clean", "touch '${place}'; cat"),
+        ] {
+            assert raw_git(sub, ["config", key.clone(), value.clone()])
+        }
+        std.sys.write_text(gambit.paths.join(sub, "a.txt"), "two\n")?
+        let tree = run_git_in(sub, [], ["rev-parse", "HEAD^{tree}"], 0, own).stdout.trim().clone()
+        std.sys.Fs.remove(gambit.paths.join(sub, ".git/objects/${tree[0..2]}/${tree[2..]}"))?
+        let status = run_git_in(root, [], ["status", "--porcelain"], 0, own)
+        assert status.code == 0 && status.stdout.is_empty() && !exists(mark)
+        // The same without `--attr-source`, as in old git.
+        let old = std.sys.Process.run_status(git_command_fallback_in(root, [], ["status", "--porcelain"], own))?
+        assert old.status is .Code(0) && old.stdout.is_empty() && !exists(mark)
+        // And in the repository itself: what is missing is not fetched.
+        let _ = run_git_in(sub, [], ["status", "--porcelain"], 0, own)
+        assert !exists(mark)
+        // A new commit in it is still told.
+        assert raw_git(root, ["-C", "sub", "update-ref", "HEAD", run_git_in(sub, [], ["commit-tree", "-m", "two", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"], 0, own).stdout.trim().clone()])
+        assert run_git_in(root, [], ["status", "--porcelain"], 0, own).stdout.contains(" M sub")
+
+        // A folder that is a repository only because of the files in it.
+        let bare = gambit.paths.join(base, "bare")
+        std.sys.Fs.make_dir_all(bare)?
+        assert !is_bare_repository(bare)
+        assert raw_git(bare, ["init", "-q", "--bare", "."]) && is_bare_repository(bare)
+        assert run_git_in(bare, [], ["rev-parse", "--git-dir"], 0, own).code != 0
+        // `.git` may still lead to one.
+        let project = gambit.paths.join(base, "project")
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text(gambit.paths.join(project, ".git"), "gitdir: ../bare\n")?
+        assert run_git_in(project, [], ["rev-parse", "--git-dir"], 0, own).code == 0
+    }
+}
+
+test "Gambit's git keeps the settings the user gives through the environment" {
+    let own = Git { variables: [("A", "1"), ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "safe.directory"), ("GIT_CONFIG_VALUE_0", "*"), ("GIT_ALLOW_PROTOCOL", "ssh"), ("=C:", "C:/x")] }
+    assert child_env(own, [("GIT_COMMON_DIR", "/r/.git")], [("hook.a=b.enabled", "false")]) == .Some([
+        "A=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*", "GIT_ALLOW_PROTOCOL=none", "GIT_COMMON_DIR=/r/.git",
+        "GIT_CONFIG_KEY_1=hook.a=b.enabled", "GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_COUNT=2",
+    ])
+}
+
 test "programs that a command could replace are not used" {
     provide { std.sys.MemFs } {
         for path in ["/w/.venv/bin/git", "/usr/bin/git", "/w/tools/bwrap", "/opt/multi", "/usr/bin/bash"] {

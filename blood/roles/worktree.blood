@@ -13,6 +13,8 @@ pub struct Worktree {
     /// Commit it started from.
     pub base: str,
     pub repository: str,
+    /// The folder with the settings of the repository, `.git` as a rule.
+    pub common: str = "",
 }
 
 /// Why there is no worktree.
@@ -21,21 +23,28 @@ pub struct WorktreeError {
     pub message: str,
 }
 
-fn git(folder: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> str needs { std.sys.Process } fails { WorktreeError } {
-    let run = gambit.sandbox.run_git_in(folder, [], args, 0, variables)
+fn output_of(run: gambit.sandbox.GitRun, name: str) -> str fails { WorktreeError } {
     if !run.error.is_empty() {
         fail WorktreeError { message: "git cannot be started: ${run.error}" }
     }
     if run.code != 0 {
         let said = run.stderr.trim()
-        fail WorktreeError { message: if said.is_empty() { "git ${args[0]} failed" } else { said.clone() } }
+        fail WorktreeError { message: if said.is_empty() { "git ${name} failed" } else { said.clone() } }
     }
     run.stdout.trim_end().clone()
 }
 
+/// What a git command that only reads prints.
+fn ask(folder: str, args: Vec<str>, git: gambit.sandbox.Git) -> str needs { std.sys.Process } fails { WorktreeError } { output_of(gambit.sandbox.run_git_in(folder, [], args, 0, git), args[0])? }
+
+/// Runs a git command that changes something.
+fn change(folder: str, args: Vec<str>, common: str, git: gambit.sandbox.Git) needs { std.sys.Process } fails { WorktreeError } {
+    let _ = output_of(gambit.sandbox.run_git_with_filters(folder, args, common, git), args[0])?
+}
+
 /// Checks out the last commit for the agent `id`. Not to be called twice at once: git locks.
-pub fn create_worktree(root: str, data_dir: str, id: str, variables: Vec<(str, str)> = []) -> Worktree needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
-    let (top, base) = try { (git(root, ["rev-parse", "--show-toplevel"], variables)?, git(root, ["rev-parse", "--verify", "HEAD"], variables)?) } catch {
+pub fn create_worktree(root: str, data_dir: str, id: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Worktree needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    let (top, base) = try { (ask(root, ["rev-parse", "--show-toplevel"], git)?, ask(root, ["rev-parse", "--verify", "HEAD"], git)?) } catch {
         error => fail WorktreeError { message: "isolation \"worktree\" needs a git repository with at least one commit: ${error.message}" }
     }
     let short = id[0..id.floor_char_boundary(std.num.min(8, id.len()))].clone()
@@ -49,24 +58,49 @@ pub fn create_worktree(root: str, data_dir: str, id: str, variables: Vec<(str, s
     // How far the workspace is inside the repository. Asked of git: the same folder can be written
     // in several ways, such as `RUNNER~1` on Windows, and an agent that is sent to the wrong one
     // would work in the original checkout.
-    let inner = git(root, ["rev-parse", "--show-prefix"], variables)?
+    let inner = ask(root, ["rev-parse", "--show-prefix"], git)?
+    // Relative to where it is asked, unless it is somewhere else.
+    let common = gambit.paths.resolve(top, ask(top, ["rev-parse", "--git-common-dir"], git)?)
     let path = gambit.paths.join(folder, "${name}-${short}")
-    let _ = git(top, ["worktree", "add", "-b", branch.clone(), path.clone(), base.clone()], variables)?
+    change(top, ["worktree", "add", "-b", branch.clone(), path.clone(), base.clone()], common, git)?
     let inside = if inner.is_empty() { path.clone() } else { gambit.paths.join(path, if inner.ends_with("/") { inner[0..inner.len() - 1].clone() } else { inner }) }
     // A folder git does not track is missing in a fresh checkout.
     std.sys.Fs.make_dir_all(inside) ?? ()
-    Worktree { path, root: inside, branch, base, repository: top }
+    Worktree { path, root: inside, branch, base, repository: top, common }
+}
+
+/// Stages everything, so that new files are part of the difference.
+fn stage(tree: Worktree, git: gambit.sandbox.Git) needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    // In a nested repository `git add` looks for changed files, and runs filters of the settings in
+    // it, which the agent may have written. For those only the commit is noted.
+    let nested: Vec<str> = []
+    for entry in ask(tree.path, ["ls-files", "--stage", "-z"], git)?.split("\0") {
+        let at = entry.find("\t") ?? continue
+        let path = entry[at + 1..].clone()
+        if entry.starts_with("160000 ") && gambit.files.exists(gambit.paths.join(tree.path, "${path}/.git")) {
+            nested.push(path)
+        }
+    }
+    let args: Vec<str> = ["add", "--all", "--", "."]
+    for path in nested {
+        args.push(":(exclude,literal)${path}")
+    }
+    change(tree.path, args, tree.common, git)?
+    if !nested.is_empty() {
+        let noted: Vec<str> = ["update-index", "--"]
+        noted.append_move(nested)
+        change(tree.path, noted, tree.common, git)?
+    }
 }
 
 /// Removes the worktree when nothing changed in it. Otherwise it stays, and the answer tells where
 /// the changes are and how to bring them over.
-pub fn finish_worktree(tree: Worktree, variables: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Process } fails { WorktreeError } {
-    // Staging makes new files part of the difference.
-    let _ = git(tree.path, ["add", "--all"], variables)?
-    let changed = git(tree.path, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", tree.base.clone()], variables)?
-    if changed.is_empty() && git(tree.path, ["rev-parse", "HEAD"], variables)? == tree.base {
-        let _ = git(tree.repository, ["worktree", "remove", "--force", tree.path.clone()], variables)?
-        let _ = git(tree.repository, ["branch", "-D", tree.branch.clone()], variables)?
+pub fn finish_worktree(tree: Worktree, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    stage(tree, git)?
+    let changed = ask(tree.path, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", tree.base.clone()], git)?
+    if changed.is_empty() && ask(tree.path, ["rev-parse", "HEAD"], git)? == tree.base {
+        change(tree.repository, ["worktree", "remove", "--force", tree.path.clone()], tree.common, git)?
+        change(tree.repository, ["branch", "-D", tree.branch.clone()], tree.common, git)?
         return .None
     }
     let files = changed.lines()

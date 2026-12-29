@@ -12,9 +12,9 @@ pub struct GitTrouble {
     pub message: str,
 }
 
-fn run_git(root: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> gambit.tools.Printed needs { std.sys.Process } fails { GitTrouble } {
+fn run_git(root: str, args: Vec<str>, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> gambit.tools.Printed needs { std.sys.Process } fails { GitTrouble } {
     let name = "git ${std.text.join(args, " ")}"
-    let run = gambit.sandbox.run_git_in(root, ["-c", "core.quotepath=off"], args, GIT_LIMIT_NS, variables)
+    let run = gambit.sandbox.run_git_in(root, ["-c", "core.quotepath=off"], args, GIT_LIMIT_NS, git)
     if !run.error.is_empty() {
         fail GitTrouble { message: "${name} failed: git: ${run.error}" }
     }
@@ -25,8 +25,8 @@ fn run_git(root: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> gambit
 }
 
 /// What a command prints. One that fails is an error.
-fn read_git(root: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> str needs { std.sys.Process } fails { GitTrouble } {
-    let printed = run_git(root, args, variables)?
+fn read_git(root: str, args: Vec<str>, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> str needs { std.sys.Process } fails { GitTrouble } {
+    let printed = run_git(root, args, git)?
     if printed.code != 0 {
         let lines = printed.stderr.trim().lines()
         fail GitTrouble { message: "git ${std.text.join(args, " ")} failed: ${if lines.is_empty() { "exit code ${printed.code}" } else { lines[lines.len() - 1].clone() }}" }
@@ -35,20 +35,20 @@ fn read_git(root: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> str n
 }
 
 /// What a command prints, or `.None` when it says no.
-fn ask_git(root: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Process } fails { GitTrouble } {
-    let printed = run_git(root, args, variables)?
+fn ask_git(root: str, args: Vec<str>, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Option<str> needs { std.sys.Process } fails { GitTrouble } {
+    let printed = run_git(root, args, git)?
     let text = printed.stdout.trim().clone()
     if printed.code == 0 { .Some(text) } else { .None }
 }
 
-fn is_there(root: str, name: str, variables: Vec<(str, str)> = []) -> bool needs { std.sys.Process } fails { GitTrouble } { ask_git(root, ["rev-parse", "--verify", "--quiet", name.clone()], variables)?.is_some() }
+fn is_there(root: str, name: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> bool needs { std.sys.Process } fails { GitTrouble } { ask_git(root, ["rev-parse", "--verify", "--quiet", name.clone()], git)?.is_some() }
 
 /// The commit a name stands for.
-fn commit_of(root: str, name: str, variables: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Process } fails { GitTrouble } {
+fn commit_of(root: str, name: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Option<str> needs { std.sys.Process } fails { GitTrouble } {
     if name.starts_with("-") {
         return .None
     }
-    ask_git(root, ["rev-parse", "--verify", "--quiet", "${name}^{commit}"], variables)?
+    ask_git(root, ["rev-parse", "--verify", "--quiet", "${name}^{commit}"], git)?
 }
 
 /// Files with how many lines changed in them.
@@ -70,14 +70,14 @@ fn Change.note(mut change: Change, file: str, lines: u64) {
     change.lines.push(lines)
 }
 
-fn add_diff(root: str, args: Vec<str>, path: str, mut change: Change, variables: Vec<(str, str)> = []) needs { std.sys.Process } fails { GitTrouble } {
+fn add_diff(root: str, args: Vec<str>, path: str, mut change: Change, git: gambit.sandbox.Git = gambit.sandbox.Git {}) needs { std.sys.Process } fails { GitTrouble } {
     let all: Vec<str> = ["diff", "--numstat", "--relative", "--no-renames"]
     all.append_move(args.clone())
     all.push("--")
     if !path.is_empty() {
         all.push(path.clone())
     }
-    for line in read_git(root, all, variables)?.lines() {
+    for line in read_git(root, all, git)?.lines() {
         let parts = line.split("\t")
         if parts.len() < 3 {
             continue
@@ -103,20 +103,20 @@ fn count_lines(root: str, file: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// What differs from `base`, or from nothing when there is no commit yet.
-fn read_change(root: str, base: Option<Vec<str>>, path: str, with_new: bool, variables: Vec<(str, str)> = []) -> Change needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+fn read_change(root: str, base: Option<Vec<str>>, path: str, with_new: bool, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Change needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
     let change = Change {}
     if base is .Some(args) {
-        add_diff(root, args, path, mut change, variables)?
+        add_diff(root, args, path, mut change, git)?
     } else {
-        add_diff(root, ["--cached"], path, mut change, variables)?
-        add_diff(root, [], path, mut change, variables)?
+        add_diff(root, ["--cached"], path, mut change, git)?
+        add_diff(root, [], path, mut change, git)?
     }
     if with_new {
         let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "--"]
         if !path.is_empty() {
             args.push(path.clone())
         }
-        for file in read_git(root, args, variables)?.lines() {
+        for file in read_git(root, args, git)?.lines() {
             if !file.trim().is_empty() {
                 change.note(file, count_lines(root, file))
                 change.new_files.push(file.clone())
@@ -127,12 +127,12 @@ fn read_change(root: str, base: Option<Vec<str>>, path: str, with_new: bool, var
 }
 
 /// The branch others start from, such as `origin/main`.
-fn default_branch(root: str, variables: Vec<(str, str)> = []) -> str needs { std.sys.Process } fails { GitTrouble } {
-    if ask_git(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], variables)? is .Some(name) && !name.is_empty() {
+fn default_branch(root: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> str needs { std.sys.Process } fails { GitTrouble } {
+    if ask_git(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], git)? is .Some(name) && !name.is_empty() {
         return name.clone()
     }
     for (full, name) in [("refs/remotes/origin/main", "origin/main"), ("refs/remotes/origin/master", "origin/master"), ("refs/heads/main", "main"), ("refs/heads/master", "master")] {
-        if is_there(root, full, variables)? {
+        if is_there(root, full, git)? {
             return name.clone()
         }
     }
@@ -150,9 +150,9 @@ struct Place {
     pushed: str = "",
 }
 
-fn find_place(root: str, variables: Vec<(str, str)> = []) -> Place needs { std.sys.Process } fails { GitTrouble } {
-    let branch = ask_git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], variables)? ?? ""
-    let default = default_branch(root, variables)?
+fn find_place(root: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Place needs { std.sys.Process } fails { GitTrouble } {
+    let branch = ask_git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], git)? ?? ""
+    let default = default_branch(root, git)?
     let slash = if default.contains("/") { (default.find("/") ?? 0) + 1 } else { 0 }
     let local = default[slash..].clone()
     let on_default = !branch.is_empty() && (if default.is_empty() { branch == "main" || branch == "master" } else { branch == local })
@@ -160,11 +160,11 @@ fn find_place(root: str, variables: Vec<(str, str)> = []) -> Place needs { std.s
     if on_default {
         for name in ["@{upstream}", "refs/remotes/origin/${branch}"] {
             if pushed.is_empty() {
-                pushed = ask_git(root, ["rev-parse", "--verify", "--quiet", name.clone()], variables)? ?? ""
+                pushed = ask_git(root, ["rev-parse", "--verify", "--quiet", name.clone()], git)? ?? ""
             }
         }
     }
-    Place { branch, default, on_default, has_commits: is_there(root, "HEAD", variables)?, pushed }
+    Place { branch, default, on_default, has_commits: is_there(root, "HEAD", git)?, pushed }
 }
 
 /// The working tree at a moment: changed files with what is in them.
@@ -174,10 +174,10 @@ pub struct Snapshot {
 }
 
 /// Notes the state of the working tree. `.None` when git cannot tell.
-pub fn snapshot(root: str, variables: Vec<(str, str)> = []) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Process } {
+pub fn snapshot(root: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Process } {
     try {
-        let top = read_git(root, ["rev-parse", "--show-toplevel"], variables)?.trim().clone()
-        let status = read_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], variables)?
+        let top = read_git(root, ["rev-parse", "--show-toplevel"], git)?.trim().clone()
+        let status = read_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], git)?
         let files: Vec<(str, u64)> = []
         for entry in status.split("\0") {
             if entry.len() > 3 {
@@ -186,16 +186,16 @@ pub fn snapshot(root: str, variables: Vec<(str, str)> = []) -> Option<Snapshot> 
                 files.push((file, std.hash.fnv1a(std.bytes.of_str(text))))
             }
         }
-        .Some(Snapshot { head: ask_git(root, ["rev-parse", "HEAD"], variables)? ?? "", files })
+        .Some(Snapshot { head: ask_git(root, ["rev-parse", "HEAD"], git)? ?? "", files })
     } catch {
         GitTrouble { .. } => .None,
     }
 }
 
 /// Files that differ between then and now.
-pub fn changed_since(root: str, before: Option<Snapshot>, variables: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+pub fn changed_since(root: str, before: Option<Snapshot>, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     let .Some(old) = before else { return [] }
-    let .Some(new) = snapshot(root, variables) else { return [] }
+    let .Some(new) = snapshot(root, git) else { return [] }
     let out: Vec<str> = []
     for (one, other) in [(old.files.clone(), new.files.clone()), (new.files.clone(), old.files.clone())] {
         for file in one {
@@ -204,7 +204,7 @@ pub fn changed_since(root: str, before: Option<Snapshot>, variables: Vec<(str, s
             }
         }
     }
-    if old.head != new.head && !old.head.is_empty() && !new.head.is_empty() && (try ask_git(root, ["diff", "--name-only", old.head.clone(), new.head.clone()], variables)) is .Ok(.Some(names)) {
+    if old.head != new.head && !old.head.is_empty() && !new.head.is_empty() && (try ask_git(root, ["diff", "--name-only", old.head.clone(), new.head.clone()], git)) is .Ok(.Some(names)) {
         for file in names.lines() {
             if !out.contains(file) {
                 out.push(file.clone())
@@ -219,23 +219,23 @@ const MAX_NEW_FILES: u64 = 100
 const MAX_NEW_BYTES: u64 = 256_000
 
 /// Everything that is not committed, as one patch. `.None` outside a repository.
-pub fn uncommitted(root: str, variables: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+pub fn uncommitted(root: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     try {
-        if ask_git(root, ["rev-parse", "--show-toplevel"], variables)?.is_none() {
+        if ask_git(root, ["rev-parse", "--show-toplevel"], git)?.is_none() {
             return .None
         }
         let options: Vec<str> = ["--no-color", "--relative", "-M"]
         let against: Vec<str> = ["diff", "HEAD"]
         against.append_move(options.clone())
-        let tracked = run_git(root, against, variables)?
+        let tracked = run_git(root, against, git)?
         let patch = tracked.stdout.clone()
         if tracked.code != 0 {
             // Before the first commit there is no HEAD to compare with.
             let staged: Vec<str> = ["diff", "--cached"]
             staged.append_move(options)
-            patch = read_git(root, staged, variables)?
+            patch = read_git(root, staged, git)?
         }
-        let names = read_git(root, ["ls-files", "--others", "--exclude-standard"], variables)?.lines()
+        let names = read_git(root, ["ls-files", "--others", "--exclude-standard"], git)?.lines()
         for i in 0..std.num.min(names.len(), MAX_NEW_FILES) {
             let path = gambit.paths.join(root, names[i])
             let known = std.sys.Fs.stat(path) ?? continue
