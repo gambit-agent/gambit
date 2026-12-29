@@ -199,7 +199,7 @@ test "hooks advise, and the user's rules come first" {
     let allows = Advice { allows: true }
     let deny = Ruling { action: .Deny, rule: "Bash" }
     assert heed(.Some(deny.clone()), asks) == .Some(deny.clone()) && heed(.Some(deny.clone()), allows) == .Some(deny)
-    assert heed(.None, asks) == .Some(Ruling { action: .Ask, rule: "look twice" }) && heed(.None, allows) == .Some(Ruling { action: .Allow, rule: "a hook" })
+    assert heed(.None, asks) == .Some(Ruling { action: .Ask, rule: "look twice" }) && heed(.None, allows) == .Some(Ruling { action: .Allow, rule: "a hook", from_hook: true })
     let ask = Ruling { action: .Ask, rule: "Bash" }
     assert heed(.Some(ask.clone()), allows) == .Some(ask) && heed(.None, Advice {}).is_none()
 }
@@ -262,4 +262,35 @@ test "a rule for one kind of agent is about every call that starts it" {
             assert evaluate(place, [Rule { action: .Allow, text: "Agent(worker)", source: .Here }], call).is_some() == all
         }
     }
+}
+
+test "a command outside the sandbox always asks unless a rule allows it" {
+    let outside = gambit.tools.CallFacts { tool: "bash", command: "npm install", unsandboxed: true, why: "needs postinstall", sandbox: gambit.sandbox.State.Active }
+    // Every mode asks, including Auto-accept and Plan for a read-only command.
+    for mode in [Mode.AutoAccept, Mode.Normal, Mode.AcceptEdits] {
+        assert decide(mode, .None, outside) is .Ask { because: .Some(why) } && why.contains("needs postinstall")
+    }
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash(npm install:*)", from_hook: false }), outside) == Outcome.Allow
+    // A hook's yes is not a rule that allows it.
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "a hook", from_hook: true }), outside) is .Ask { .. }
+    // Deny still wins, and Plan still refuses commands that change things.
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Deny, rule: "Bash" }), outside) is .Deny { .. }
+    assert decide(Mode.Plan, .None, gambit.tools.CallFacts { tool: "bash", command: "rm -rf /", unsandboxed: true, why: "x", sandbox: gambit.sandbox.State.Active }) is .Deny { .. }
+    // With the sandbox off, the argument changes nothing.
+    let off = gambit.tools.CallFacts { tool: "bash", command: "ls", unsandboxed: true, why: "x" }
+    assert decide(Mode.AutoAccept, .None, off) == Outcome.Allow
+}
+
+test "when the sandbox is on but unavailable, commands are refused with the reason" {
+    let call = gambit.tools.CallFacts { tool: "bash", command: "ls", sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }
+    match decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash" }), call) {
+        .Deny { reason } => assert reason.contains("not available on this system: no sandbox on this system: test") && reason.contains("unsandboxed: true"),
+        _ => assert false,
+    }
+    // Asking to run outside, as a rule allows it, is the way through.
+    let outside = gambit.tools.CallFacts { tool: "bash", command: "ls", unsandboxed: true, why: "test", sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }
+    assert decide(Mode.AutoAccept, .None, outside) is .Ask { because: .Some(why) } && why.contains("not available")
+    assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash" }), outside) == Outcome.Allow
+    // Other tools are not about the sandbox.
+    assert decide(Mode.AutoAccept, .None, gambit.tools.CallFacts { tool: "read", paths: ["a"], sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }) == Outcome.Allow
 }
