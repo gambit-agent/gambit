@@ -341,18 +341,18 @@ test "where a sandbox is installed, bash is confined and says how to ask to leav
     let target = std.os.target()
     if target is .Linux || target is .MacOs {
         provide { std.sys.Host } {
-            let found = gambit.sandbox.detect()
+            let dir = std.r#test.TempDir.with_prefix("gambit-realsandbox")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let data = std.r#test.TempDir.with_prefix("gambit-realsandbox-data")?
+            defer std.r#test.TempDir.close_quiet(move data)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let data_dir = std.sys.Fs.resolve(data.path())?
+            let found = gambit.sandbox.detect(data_dir)
             if found.backend is .Some(_) {
-                let dir = std.r#test.TempDir.with_prefix("gambit-realsandbox")?
-                defer std.r#test.TempDir.close_quiet(move dir)
-                let data = std.r#test.TempDir.with_prefix("gambit-realsandbox-data")?
-                defer std.r#test.TempDir.close_quiet(move data)
-                let root = std.sys.Fs.resolve(dir.path())?
-                let data_dir = std.sys.Fs.resolve(data.path())?
                 std.sys.Fs.make_dir_all(gambit.paths.join(root, ".git"))?
                 std.sys.Fs.make_dir_all(gambit.paths.join(root, ".gambit"))?
                 let seccomp_file = if found.backend is .Some(.Bwrap) { gambit.sandbox.write_seccomp(data_dir) ?? "" } else { "" }
-                let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: found.clone(), temp_dirs: gambit.sandbox.temp_dirs(), seccomp_file }
+                let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: found.clone(), temp_dirs: gambit.sandbox.temp_dirs(), seccomp_file, data_dir: data_dir.clone() }
                 let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(gate) }
                 let inside = alone(ws.clone(), "bash", "{\"command\":\"touch inside.txt\"}", { _, _ => true }, { => false })
                 assert inside.ok && inside.text.starts_with("exit_code: 0")
@@ -397,16 +397,16 @@ test "where a sandbox is installed, stopping and time limits end commands and le
     let target = std.os.target()
     if target is .Linux || target is .MacOs {
         provide { std.sys.Host } {
-            let found = gambit.sandbox.detect()
+            let dir = std.r#test.TempDir.with_prefix("gambit-stop-sandbox")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let data = std.r#test.TempDir.with_prefix("gambit-stop-data")?
+            defer std.r#test.TempDir.close_quiet(move data)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let data_dir = std.sys.Fs.resolve(data.path())?
+            let found = gambit.sandbox.detect(data_dir)
             if found.backend is .Some(.Bwrap) || found.backend is .Some(.Seatbelt) {
-                let dir = std.r#test.TempDir.with_prefix("gambit-stop-sandbox")?
-                defer std.r#test.TempDir.close_quiet(move dir)
-                let data = std.r#test.TempDir.with_prefix("gambit-stop-data")?
-                defer std.r#test.TempDir.close_quiet(move data)
-                let root = std.sys.Fs.resolve(dir.path())?
-                let data_dir = std.sys.Fs.resolve(data.path())?
                 let seccomp_file = if found.backend is .Some(.Bwrap) { gambit.sandbox.write_seccomp(data_dir) ?? "" } else { "" }
-                let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: found.clone(), temp_dirs: gambit.sandbox.temp_dirs(), seccomp_file }
+                let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: found.clone(), temp_dirs: gambit.sandbox.temp_dirs(), seccomp_file, data_dir: data_dir.clone() }
                 let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(gate) }
                 let late = gambit.paths.join(root, "late.txt")
                 let (_, code) = gambit.tools.run_command(ws.clone(), Command { text: "nohup sleep 41 >/dev/null 2>&1 & sleep 40", folder: root.clone(), timeout_ms: .Some(1200) }, { => false }, { _ => () }) catch {
@@ -435,5 +435,25 @@ test "where a sandbox is installed, stopping and time limits end commands and le
         }
     } else {
         assert !(target is .Linux) && !(target is .MacOs)
+    }
+}
+
+test "a sandboxed command too long for one argument gives a clear error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-long-cmd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .Some(.Seatbelt), reason: "" }, temp_dirs: [], seccomp_file: "" }
+        let ws = Workspace { root: root.clone(), bash: gambit.paths.bash_program(), sandbox: .Some(gate) }
+        let long = "a"
+        for _ in 0..17 {
+            long = "${long}${long}"
+        }
+        let failed = ""
+        match try gambit.tools.run_command(ws, Command { text: "echo ${long}", folder: root, timeout_ms: .None }, { => false }, { _ => () }) {
+            .Ok(_) => assert false,
+            .Err(error) => failed = error.message.clone(),
+        }
+        assert failed.contains("too long to run in the OS sandbox") && failed.contains("bytes in one argument")
     }
 }

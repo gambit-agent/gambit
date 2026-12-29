@@ -20,6 +20,9 @@ const TIMEOUT_CODE: i64 = 124
 /// Told to the model when a sandboxed command fails, so it knows how to ask to run it outside.
 priv const SANDBOX_NOTE: str = "This command ran in the OS sandbox. If the sandbox blocked it, call bash again with unsandboxed: true and a reason; that asks the user to run it outside."
 
+/// Most that one argument of a sandboxed command may hold, under the 128 KiB system limit.
+priv const MAX_SANDBOX_ARG: u64 = 120_000
+
 struct ShellOutput {
     code: i64,
     stdout: std.bytes.Bytes,
@@ -181,31 +184,37 @@ fn prepared_command(ws: Workspace, command: Command) -> (Prepared, Option<std.sy
     let .Some(backend) = gate.availability.backend else {
         fail ToolError { message: "The command sandbox is enabled but not available on this system: ${gate.availability.reason}. The command was not run. If it must run outside, call bash again with unsandboxed: true and a reason." }
     }
-    let policy = gambit.sandbox.resolved(gambit.sandbox.policy_for(gate.settings, ws.root, gate.temp_dirs))
-    let policy = if backend is .Bwrap {
+    let base = gambit.sandbox.policy_for(gate.settings, ws.root, gate.temp_dirs)
+    let read_only: Vec<str> = []
+    if !gate.data_dir.is_empty() {
+        read_only.push(gate.data_dir.clone())
+    }
+    if backend is .Bwrap {
         if gate.seccomp_file.is_empty() {
             fail ToolError { message: "The command sandbox cannot start: its seccomp filter is missing." }
         }
-        let guarded = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), resolv_file: gate.resolv_file.clone(), resolv_target: gate.resolv_target.clone(), ..policy.clone() }
-        if !guarded.protected.contains(gate.seccomp_file.clone()) {
-            guarded.protected.push(gate.seccomp_file.clone())
+        read_only.push(gate.seccomp_file.clone())
+        if !gate.resolv_file.is_empty() {
+            read_only.push(gate.resolv_file.clone())
         }
-        if !gate.resolv_file.is_empty() && !guarded.protected.contains(gate.resolv_file.clone()) {
-            guarded.protected.push(gate.resolv_file.clone())
-        }
-        guarded
-    } else {
-        policy
     }
-    let held: Option<std.sys.Fs.Lock> = if backend is .Bwrap {
-        match gambit.sandbox.ensure_protected(policy) {
-            .Ok(lock) => lock,
-            .Err(why) => fail ToolError { message: "The command sandbox cannot start: ${why}." },
-        }
-    } else {
-        .None
+    let base = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), resolv_file: gate.resolv_file.clone(), resolv_target: gate.resolv_target.clone(), read_only, ..base }
+    let ready = gambit.sandbox.prepare(base) catch {
+        gambit.sandbox.SandboxError { message } => fail ToolError { message: "The command sandbox cannot start: ${message}." },
     }
+    let policy = ready.policy
+    let held = ready.lock
     let call = gambit.sandbox.invocation(backend, policy, ws.bash, command.text, command.folder)
+    let oversized: u64 = 0
+    for arg in call.args {
+        if arg.len() > MAX_SANDBOX_ARG {
+            oversized = arg.len()
+        }
+    }
+    if oversized > 0 {
+        gambit.sandbox.finish(policy, move held)
+        fail ToolError { message: "The command is too long to run in the OS sandbox (${oversized} bytes in one argument). Put the long text in a file and run that file." }
+    }
     let cmd = std.sys.command(call.program)
     for arg in call.args {
         std.sys.arg(mut cmd, arg)
