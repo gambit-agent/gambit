@@ -57,7 +57,7 @@ A key or address in `providers` comes before the environment. The entries are re
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, which files are read or whose account is used.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
 
 | Variable | Meaning |
 |---|---|

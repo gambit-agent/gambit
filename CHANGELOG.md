@@ -8,9 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- A `.env` file in a folder can no longer say where your keys are sent (`OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`) or where your settings are (`GAMBIT_DATA_HOME`). Before, starting Gambit in a folder from somebody else could send your provider key to their server, or run a program of theirs, without a question. Set these variables in your environment instead; Gambit tells you when it ignores one.
-- The same goes for `PROJECT_DOC_FALLBACK_FILENAMES`. Before, such a file could have any other file of yours sent to your provider as part of the instructions.
-- Nor for the logins of `codex` and the `AWS_` variables, which say whose account gets the conversation.
+- A `.env` file in a folder can no longer say whose account gets the conversation: the logins of `codex` and the `AWS_` variables count only in the environment.
 - The file tools no longer change anything in `.git`. Git settings can name programs that git starts, so that a file written there could run one without a question.
 - In a folder that is not trusted, a command file of the project no longer takes the place of `/review` or of your own command with the same name.
 
@@ -31,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PreToolUse` hooks for `Bash` also hear what the model types into a running command, with the whole line as `command`.
 - A permission question shows more of a change, and the command in it can always be seen in full before you answer.
 - An undo saves what it removes before the conversation changes, so that nothing is lost when Gambit is killed meanwhile.
+
+## [0.28.1] — 2026-12-29
+
+### Security
+- A `.env` file in a folder can no longer say where your keys are sent (`OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`) or where your settings are (`GAMBIT_DATA_HOME`). Before, starting Gambit in a folder from somebody else could send your provider key to their server, or run a program of theirs, without a question. Set these variables in your environment instead; Gambit tells you when it ignores one.
+- The same goes for `PROJECT_DOC_FALLBACK_FILENAMES`. Before, such a file could have any other file of yours sent to your provider as part of the instructions.
+- Nor can it say in which folder Gambit works (`WORKSPACE_ROOT`). Before, that could be your home folder, with everything in it.
+- An `AGENTS.md` or `system.prompt.md` that is a link to a file outside of the project is only read when you trust the folder. Before, a repository could have such a link to a private file of yours, which then went to your provider.
 
 ## [0.28.0] — 2026-12-29
 

@@ -52,7 +52,7 @@ Off unless `"sandbox": true` is in `config.json`. Commands the model runs with `
 
 Opening a repository for the first time asks. `Y` trusts it and remembers that, `N` or `Esc` goes on without, `Ctrl+C` leaves. The answer covers the whole repository.
 
-Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules. `deny` and `ask` rules still count. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
+Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules, and an `AGENTS.md` or `system.prompt.md` that links to a file outside of the project. `deny` and `ask` rules still count. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
 
 ## Hooks
 

@@ -34,7 +34,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | Variable | Meaning |
 |---|---|
 | `GAMBIT_DATA_HOME` ¹ | Folder instead of `~/.gambit` |
-| `WORKSPACE_ROOT` | Workspace instead of the current folder |
+| `WORKSPACE_ROOT` ¹ | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
 | `GAMBIT_IMAGE_PROTOCOL` | The same as `imageProtocol`, and comes before it |
@@ -53,7 +53,7 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` ¹ | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 
-Variables marked with ¹ do not count in a `.env` file, and Gambit says so when it leaves one out: a folder must not decide where requests and keys go, which files are read, where your settings are, or whose AWS or Codex account gets the conversation. Many projects keep the AWS keys of their own program in a `.env`. The AWS region, also the one of a profile, becomes part of the host's name and may hold only letters, digits and `-`.
+Variables marked with ¹ do not count in a `.env` file, and Gambit says so when it leaves one out: a folder must not decide where requests and keys go, which files are read, where your settings are, where Gambit works, or whose AWS or Codex account gets the conversation. Many projects keep the AWS keys of their own program in a `.env`. The AWS region, also the one of a profile, becomes part of the host's name and may hold only letters, digits and `-`.
 
 ## Files
 
