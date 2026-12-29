@@ -493,6 +493,24 @@ pub fn AgentConfig.begin_changes(mut cfg: AgentConfig) needs { std.sys.Clock } {
     }
 }
 
+/// Keeps the main conversation's snapshot in step with its messages, without copying all of them.
+fn publish_snapshot(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) {
+    let .Some(shared) = board else { return }
+    if cfg.side || !cfg.me.is_empty() {
+        return
+    }
+    shared.sync_snapshot(messages)
+}
+
+/// The same after the messages changed as a whole, such as by compaction.
+fn reset_snapshot(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) {
+    let .Some(shared) = board else { return }
+    if cfg.side || !cfg.me.is_empty() {
+        return
+    }
+    shared.reset_snapshot(messages)
+}
+
 /// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
 /// out. `history` is the conversation so far, without the system prompt. An empty prompt goes on
 /// with the letters on the board.
@@ -551,6 +569,8 @@ pub fn run_prompt(
         }
         steps += 1
         let _ = read_mail(cfg, board, mut messages)
+        // A complete point: every call before here has its result.
+        publish_snapshot(cfg, board, messages)
         let plan = plan_request(cfg, "step", steps, usage.cost, { => std.num.max(context_tokens, room.overhead + gambit.compaction.count_tokens(messages)) })
         if plan.refused is .Some(why) {
             error = .Some(why.clone())
@@ -561,7 +581,11 @@ pub fn run_prompt(
             // It stays in the conversation: taken out again, it would cost what the provider has cached.
             messages.push(hear_hook(plan.note))
         }
-        messages = room.fit(cfg, board, plan.model, std.mem.take(mut messages), steps, context_tokens, mut usage)
+        let fitted = room.fit(cfg, board, plan.model, std.mem.take(mut messages), steps, context_tokens, mut usage)
+        messages = fitted.0
+        if fitted.1 {
+            reset_snapshot(cfg, board, messages)
+        }
         if Frontend.stopped() {
             break
         }
@@ -590,7 +614,7 @@ pub fn run_prompt(
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         context_tokens = turn.usage.total_tokens
-        spend(cfg, board, if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens)
+        spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
@@ -602,6 +626,7 @@ pub fn run_prompt(
             if is_over {
                 // The question goes, and what the user got is what was said last.
                 messages.truncate(messages.len() - 1)
+                reset_snapshot(cfg, board, messages)
                 said = list.clone()
             } else if !said.is_empty() {
                 Frontend.show(Event.Text { text: said.clone() })
@@ -746,6 +771,8 @@ pub fn run_prompt(
     } else if Frontend.stopped() {
         tell_failure(cfg, .Interrupted, "", answers)
     }
+    // The end of a step is a complete point too.
+    publish_snapshot(cfg, board, messages)
     RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, cut_off, interrupted: Frontend.stopped(), messages }
 }
 

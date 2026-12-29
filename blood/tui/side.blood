@@ -24,7 +24,7 @@ pub fn showing_side(s: AppState) -> bool { side_shown(s).is_some() }
 pub fn show_side(mut s: AppState, id: str, question: Option<str>) {
     show_agent(mut s, .None)
     if question is .Some(text) {
-        s.views.retain { view => view.id != id }
+        s.views.retain { view => view.id == id || !view.id.starts_with("side-") }
         change(mut s, id, { mut blocks => blocks.push(Block { kind: .User, text: text.clone() }) })
     }
     let own: Vec<Block> = []
@@ -38,8 +38,11 @@ pub fn show_side(mut s: AppState, id: str, question: Option<str>) {
 
 /// Starts a new side conversation beside the main one. Any earlier one is stopped.
 pub fn begin_side(mut s: AppState, question: str) {
-    if !s.side.is_empty() && task_of(s, s.side) is .Some(task) && !task.status.is_over() {
-        s.stops.push(s.side.clone())
+    if !s.side.is_empty() {
+        let is_over = if task_of(s, s.side) is .Some(task) { task.status.is_over() } else { false }
+        if s.side_start.is_some() || !is_over {
+            s.stops.push(s.side.clone())
+        }
     }
     s.side_count += 1
     let id = "side-${s.side_count}"
@@ -48,14 +51,21 @@ pub fn begin_side(mut s: AppState, question: str) {
     show_side(mut s, id, .Some(question.clone()))
 }
 
-/// Closes the side view and stops its work. The main turn is never touched.
+/// Closes the side view. A question not started yet is taken back; one at work is stopped.
+/// The main turn is never touched.
 pub fn leave_side(mut s: AppState) {
     let .Some(id) = side_shown(s) else {
         show_agent(mut s, .None)
         return
     }
-    if task_of(s, id) is .Some(task) && !task.status.is_over() {
-        s.stops.push(id)
+    if s.side_start.is_some() {
+        s.side_start = .None
+    } else {
+        let is_over = if task_of(s, id) is .Some(task) { task.status.is_over() } else { false }
+        // It may be on the board already, unseen by the UI yet.
+        if !is_over {
+            s.stops.push(id)
+        }
     }
     show_agent(mut s, .None)
 }
@@ -80,4 +90,30 @@ pub fn side_key(mut s: AppState, ev: tui.KeyEvent) -> bool {
         return true
     }
     false
+}
+
+/// A side conversation the UI asks the background task to start.
+@derive(std.Eq, std.Show)
+pub struct SideRequest {
+    pub id: str,
+    pub question: str,
+}
+
+/// Starts side conversations in a task of its own, so the UI and the board stay free while the
+/// snapshot is copied and the work is put together.
+pub fn run_sides(
+    requests: std.sync.Channel<SideRequest>,
+    board: gambit.agent.Board,
+    side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
+    inbox: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    let line = Line { inbox, waker }
+    loop {
+        let request = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let base = side_base.with { agent => agent.clone() }
+        if !gambit.launch.start_side(board, base, request.id, request.question) {
+            tell(line, Msg.Fault { text: "The side conversation could not start." })
+        }
+    }
 }

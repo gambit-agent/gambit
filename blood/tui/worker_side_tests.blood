@@ -1,0 +1,121 @@
+namespace gambit.tui
+
+priv fn wait_side_prompt(side_base: std.sync.Mutex<gambit.agent.AgentConfig>, needle: str, want: bool) -> bool needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        let prompt = side_base.with { agent => agent.system_prompt.clone() }
+        if prompt.contains(needle) == want {
+            return true
+        }
+        if std.sys.Clock.now() - started > 5_000_000_000 {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+test "the side base follows goal, undo and redo" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Reactor(gambit.providers.client_config()),
+        gambit.session.AgentFiles,
+        gambit.hooks.Asker.Nobody,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-worker-side")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let data = gambit.paths.join(root, "data")
+        std.sys.Fs.make_dir_all(data)?
+        let session = gambit.session.start(data, root)?
+        session.add_prompt("hello", "Time: now")?
+        let ready = gambit.launch.Ready {
+            agent: gambit.agent.AgentConfig {
+                workspace: gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program() },
+                model: "m", data_dir: data.clone(),
+                keys: gambit.accounts.Keys { data_dir: data.clone(), home: "" },
+            },
+            judge: gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: data.clone(), project: root.clone(), trusted: false }, root: root.clone(), home: .None },
+            briefing: gambit.prompt.Briefing.new(root, "1", gambit.memory.Store.new(data, root), gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+            data_dir: data, theme: .None, sidebar: true,
+        }
+        let requests = std.sync.Channel.new<Job>(4)
+        let request_sink = requests.sink()
+        let answers = std.sync.Channel.new<Reply>(0)
+        let answer_sink = answers.sink()
+        let asking = std.sync.Semaphore.new(1)
+        let inbox = std.sync.Channel.new<Msg>(8)
+        let inbox_sink = inbox.sink()
+        let earlier = std.sync.Channel.new<Vec<gambit.providers.Message>>(1)
+        let empty: Vec<gambit.providers.Message> = []
+        let _ = earlier.try_send(move empty)
+        let controls = Controls.new(.Normal)
+        let side_base = std.sync.Mutex.new(ready.agent.clone())
+        let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let trees = std.sync.Mutex.new(0u64)
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let news = std.sync.Channel.new<gambit.agent.News>(0)
+        let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
+        let links = std.sync.Mutex.new(gambit.mcp.HubState.new())
+        let calls = std.sync.Channel.new<u64>(0)
+        let linked = gambit.bell.Bell.new()
+        let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root, false, "", []))
+        let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
+        let outer = gambit.agent.Outer { mcp, lsp }
+        let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        scope {
+            let worker = fork {
+                work(requests, answers, asking, inbox_sink, waker, controls, board, ready, session, earlier, side_base)
+            }
+            let _ = requests.try_send(Job.Goal("set ship it"))
+            assert wait_side_prompt(side_base, "ship it", true)
+            let _ = requests.try_send(Job.Goal("clear"))
+            assert wait_side_prompt(side_base, "ship it", false)
+            let _ = requests.try_send(Job.Goal("set old goal"))
+            assert wait_side_prompt(side_base, "old goal", true)
+            let _ = requests.try_send(Job.Rewind)
+            assert wait_side_prompt(side_base, "old goal", false)
+            let _ = requests.try_send(Job.Redo)
+            assert wait_side_prompt(side_base, "old goal", true)
+            std.tasks.Task.cancel(move worker)
+        }
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(answers)
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(earlier)
+        std.sync.Channel.close(news)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(queue)
+        std.sync.Channel.close(calls)
+        let _ = std.sync.Mutex.into_inner(move side_base)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move trees)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        let _ = std.sync.Mutex.into_inner(move links)
+        let _ = std.sync.Mutex.into_inner(move tongues)
+        std.sync.Sink.release<Job>(move request_sink)
+        std.sync.Sink.release<Reply>(move answer_sink)
+        std.sync.Sink.release<Msg>(move inbox_sink)
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move answers)
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move earlier)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move calls)
+    }
+}

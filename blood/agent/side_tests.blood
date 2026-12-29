@@ -117,12 +117,16 @@ test "a side task is not saved or reported, and goes on with what it knows" {
     provide { std.sys.MemFs } {
         let ran = side_board_body({ board =>
             let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", data_dir: "/d" }
-            let (task, work) = side_work(cfg, "side-1", [gambit.providers.user_message("main")], "why?")
-            board.add(task, work)
+            let (task, work) = side_work(cfg.clone(), "side-1", [gambit.providers.user_message("main")], "why?")
+            let .Side(side) = work else { assert false; return }
+            board.add_side(task.clone(), move side)
             assert board.begin(1, 1)
             board.save(1)
             assert !(std.sys.Fs.exists("/d/conversations/s/tasks/side-1/task.json") ?? false)
-            board.remember_side(1, [gambit.providers.user_message("main"), gambit.providers.user_message("why?"), gambit.providers.assistant_message(.Some("because"), [])])
+            board.remember_side(1, SideWork {
+                history: [gambit.providers.user_message("main"), gambit.providers.user_message("why?"), gambit.providers.assistant_message(.Some("because"), [])],
+                prompt: "why?", config: cfg, first: false,
+            })
             board.finish(1, .Completed, "because", "", 2)
             assert !board.has_mail("")
             assert board.write_to("side-1", "and this?")
@@ -221,7 +225,7 @@ test "hooks guard what a side conversation may run, and never hear of what it ma
         let calls = std.sync.Channel.new<u64>(0)
         let linked = gambit.bell.Bell.new()
         let mcp = gambit.mcp.Hub { state: links, queue: calls, changed: linked }
-        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root.clone(), false, "", []))
+        let tongues = std.sync.Mutex.new(gambit.lsp.HubState.new(root, false, "", []))
         let lsp = gambit.lsp.Hub { state: tongues, queue: calls, changed: linked }
         let outer = Outer { mcp, lsp }
         let board = Board { state, queue, changed, trees, tally, news, asks, outer }
@@ -262,5 +266,31 @@ test "hooks guard what a side conversation may run, and never hear of what it ma
         let _ = std.sync.Mutex.into_inner(move links)
         let _ = std.sync.Mutex.into_inner(move tongues)
         std.sync.Channel.release(move calls)
+    }
+}
+
+test "only the last side conversation keeps its history, and a stopped one is not added" {
+    provide { std.sys.MemFs } {
+        let ran = side_board_body({ board =>
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s" }
+            let (first, one) = side_work(cfg.clone(), "side-1", [gambit.providers.user_message("old")], "one")
+            let .Side(side_one) = one else { assert false; return }
+            board.add_side(first, move side_one)
+            assert board.begin(1, 1)
+            let (second, two) = side_work(cfg.clone(), "side-2", [gambit.providers.user_message("new")], "two")
+            let .Side(side_two) = two else { assert false; return }
+            board.add_side(second, move side_two)
+            let .Some((_, .Side(old))) = board.work_of(1) else { assert false; return }
+            assert old.history.is_empty() && old.dropped && board.is_stopped(1)
+            let .Some((_, .Side(now))) = board.work_of(2) else { assert false; return }
+            assert !now.dropped && now.history.len() == 1 && now.history[0].content == .Some("new")
+            // A side conversation stopped before it was added never appears.
+            board.stop("side-3")
+            let (third, three) = side_work(cfg, "side-3", [], "three")
+            let .Side(side_three) = three else { assert false; return }
+            board.add_side(third, move side_three)
+            assert board.task("side-3").is_none()
+        })
+        assert ran
     }
 }

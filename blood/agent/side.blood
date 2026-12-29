@@ -16,6 +16,8 @@ pub struct SideWork {
     pub config: AgentConfig,
     /// Whether the note above still goes with the prompt.
     pub first: bool = true,
+    /// A newer side conversation replaced it, so nothing it still produces is kept.
+    pub dropped: bool = false,
 }
 
 /// Whether a tool may run in a side conversation.
@@ -32,6 +34,15 @@ pub fn is_side_tool(name: str) -> bool {
 /// What the model is told when it calls a tool that a side conversation does not have.
 fn side_refusal(name: str) -> str {
     "This side conversation can only read. The tool \"${gambit.tools.canonical_id(name)}\" cannot run here."
+}
+
+/// An empty place on the board, while a side conversation runs or after a newer one replaced it.
+fn side_stub() -> SideWork {
+    SideWork {
+        history: [], prompt: "",
+        config: AgentConfig { workspace: gambit.tools.Workspace { root: "" }, model: "" },
+        first: false, dropped: true,
+    }
 }
 
 /// Work for a side conversation, with the main conversation's prompt, tools and a copy of what it
@@ -93,18 +104,65 @@ layer Frontend.Side(board: view Board, number: u64, task: view Task, judge: view
     fn stopped() -> bool { board.is_stopped(number) }
 }
 
-/// Keeps what a side conversation knows, for the next question in its view.
-fn Board.remember_side(board: Board, number: u64, history: Vec<gambit.providers.Message>) {
+/// Puts a side conversation on the board, moving its history in without a copy under the lock.
+pub fn Board.add_side(board: Board, task: Task, move work: SideWork) {
+    let dropped: Vec<Work> = []
+    let number: Option<u64> = board.state.with { mut state =>
+        if state.pending_stops.contains(task.id) {
+            // It was stopped before it began.
+            state.pending_stops.retain { id => id != task.id }
+            return .None
+        }
+        // Only the last side conversation can be opened again.
+        for j in 0..state.entries.len() {
+            if state.entries[j].work is .Side {
+                state.entries[j].stop = true
+                dropped.push(std.mem.replace(mut state.entries[j].work, .Side(side_stub())))
+            }
+        }
+        let number = state.next
+        state.next += 1
+        state.entries.push(Entry { number, task: task.clone(), work: .Side(work), reads: true })
+        .Some(number)
+    }
+    let .Some(found) = number else { return }
+    let _ = board.queue.try_send(found)
+    board.changed.ring()
+}
+
+/// Whether a work on the board is a side conversation that was dropped for a newer one.
+fn side_dropped(work: Work) -> bool {
+    if work is .Side(side) { side.dropped } else { false }
+}
+
+/// Takes a side conversation's work off the board for running, moving its history out.
+fn Board.take_side(board: Board, number: u64) -> Option<(Task, SideWork)> {
+    board.state.with { mut state =>
+        let .Some(i) = find_number(state, number) else { return .None }
+        if !(state.entries[i].work is .Side) {
+            return .None
+        }
+        let task = state.entries[i].task.clone()
+        let work = std.mem.replace(mut state.entries[i].work, .Side(side_stub()))
+        let .Side(side) = work else { return .None }
+        .Some((task, side))
+    }
+}
+
+/// Keeps what a side conversation knows, moving it back on the board without a copy.
+fn Board.remember_side(board: Board, number: u64, move work: SideWork) {
     board.state.with { mut state =>
         let .Some(i) = find_number(state, number) else { return }
-        let .Side(old) = state.entries[i].work.clone() else { return }
-        state.entries[i].work = .Side(SideWork { history: history.clone(), first: false, ..old })
+        if side_dropped(state.entries[i].work) {
+            return
+        }
+        state.entries[i].work = .Side(work)
     }
 }
 
 /// Runs a side conversation, even while the main turn goes on. What it costs goes into the
 /// conversation's usage and spending limit; what it says stays in its own view.
-fn run_side(board: Board, number: u64, task: Task, assigned: SideWork) needs {
+fn run_side(board: Board, number: u64, task: Task, move work: SideWork) needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -114,17 +172,18 @@ fn run_side(board: Board, number: u64, task: Task, assigned: SideWork) needs {
     std.sys.Fs,
     std.sys.Process,
 } {
-    let work = assigned.clone()
-    let cfg = work.config.clone()
     let prompt = if work.first { "${SIDE_NOTE}\n\n${work.prompt}" } else { work.prompt.clone() }
-    let reach = reach_of(cfg, board)
-    let outcome = provide { Model.Live(cfg.keys, board), Outside.Live(reach), Frontend.Side(board, number, task, cfg.judge) } {
-        run_prompt(cfg, .Some(board), work.history.clone(), prompt)
+    let history = std.mem.take(mut work.history)
+    let reach = reach_of(work.config, board)
+    let outcome = provide { Model.Live(work.config.keys, board), Outside.Live(reach), Frontend.Side(board, number, task, work.config.judge) } {
+        run_prompt(work.config, .Some(board), move history, move prompt)
     }
     let text = outcome.text.trim().clone()
     let error = outcome.error ?? ""
     let interrupted = outcome.interrupted
-    board.remember_side(number, outcome.messages)
+    work.history = outcome.messages
+    work.first = false
+    board.remember_side(number, move work)
     if interrupted || !error.is_empty() {
         tell_news(board, task.id, Event.Said { text: "" })
     }

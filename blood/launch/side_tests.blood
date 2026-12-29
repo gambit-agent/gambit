@@ -30,28 +30,20 @@ priv fn side_test_with_board(body: |gambit.agent.Board| -> ()) -> bool {
     true
 }
 
-test "a side conversation takes the main one with no tool call left waiting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
-        let session = gambit.session.start("/d", "/w")?
-        session.add_prompt("look at a.ts", "Time: now")?
-        session.add_event(gambit.agent.Event.Said { text: "Reading it" })?
-        let cfg = gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: session.id.clone(), data_dir: "/d", system_prompt: "SYS", can_ask: true }
-        let mid = side_messages(cfg.clone())
-        assert mid.len() == 2 && mid[1].role == "assistant" && mid[1].tool_calls.is_empty()
-        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.ts\"}" } }
-        session.add_event(gambit.agent.Event.ToolEnd { call, preamble: .None, output: "hello", status: .Completed })?
-        let after = side_messages(cfg.clone())
-        assert after.len() == 3 && after[1].role == "assistant" && after[1].tool_calls.len() == 1 && after[2].role == "tool" && (after[2].content ?? "") == "hello"
-        let before = session.records()?
+test "a side conversation starts from the snapshot of the main one" {
+    provide { std.sys.MemFs } {
+        let cfg = gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", data_dir: "/d", system_prompt: "SYS", can_ask: true }
+        let main: Vec<gambit.providers.Message> = [gambit.providers.user_message("ask"), gambit.providers.assistant_message(.Some("reading"), [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.ts\"}" } }]), gambit.providers.tool_message("1", "hello")]
         let ran = side_test_with_board({ board =>
+            board.reset_snapshot(main)
             assert start_side(board, cfg.clone(), "side-1", "why?")
-            let tasks = board.tasks(session.id)
+            let tasks = board.tasks("s")
             assert tasks.len() == 1 && tasks[0].kind is .Side && tasks[0].id == "side-1" && !tasks[0].background && tasks[0].title == "why?"
+            let .Some((_, .Side(side))) = board.work_of(1) else { assert false; return }
+            assert side.history == main && side.prompt == "why?" && side.first
             assert !start_side(board, cfg.clone(), "side-2", "   ")
         })
         assert ran
-        let after_main = session.records()?
-        assert after_main.len() == before.len() && after_main[after_main.len() - 1].content == before[before.len() - 1].content
     }
 }
 

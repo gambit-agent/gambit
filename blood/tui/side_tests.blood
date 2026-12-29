@@ -31,6 +31,7 @@ test "a side conversation runs beside the main turn and leaves it as it was" {
     assert s.zoom == .Some("side-1") && s.side == "side-1" && s.side_start == .Some("what is in a.ts?")
     assert s.busy && s.jobs == [Job.Run("go")]
     s.tasks = [side_task(.Running)]
+    s.side_start = .None
     let shown = side_screen(mut s, 100, 30)
     assert shown.contains("← Main / SIDE  what is in a.ts?") && shown.contains("what is in a.ts?") && !shown.contains("main first")
     apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "It reads a" } })
@@ -58,6 +59,7 @@ test "Esc in the side view never stops the main turn, and /btw is the same comma
     let _ = side_enter(mut s, "/btw quick check")
     assert s.side == "side-1" && s.side_start == .Some("quick check") && s.zoom == .Some("side-1")
     s.tasks = [side_task(.Running)]
+    s.side_start = .None
     let _ = side_press(mut s, terminal.KEY_ESCAPE)
     assert s.zoom.is_none() && s.stops == ["side-1"] && s.busy && !s.stopping
     let _ = side_press(mut s, terminal.KEY_ESCAPE)
@@ -70,6 +72,7 @@ test "a question of the main turn is still seen while the side view is open" {
     let _ = side_enter(mut s, "go")
     let _ = side_enter(mut s, "/side why?")
     s.tasks = [side_task(.Running)]
+    s.side_start = .None
     apply_msg(mut s, .Ask { question: Question { who: "", subject: "Run shell command: ls" } })
     let asked = side_screen(mut s, 120, 30)
     assert asked.contains("Permission Required") && asked.contains("Run shell command: ls") && asked.contains("← Main / SIDE")
@@ -86,6 +89,7 @@ test "tools and todos of a side conversation stay out of the main conversation" 
     assert s.todos.len() == 1 && s.todos[0].content == "Main step"
     let _ = side_enter(mut s, "/side what is in a.ts?")
     s.tasks = [side_task(.Running)]
+    s.side_start = .None
     let side_todos = "{\"todos\":[{\"content\":\"Side step\",\"status\":\"completed\"}]}"
     apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.ToolStart { call: gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: side_todos.clone() } }, preamble: .None } })
     apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.ToolEnd {
@@ -114,6 +118,7 @@ test "Ctrl+T puts the side answer into the composer" {
     let _ = side_enter(mut s, "go")
     let _ = side_enter(mut s, "/side why?")
     s.tasks = [side_task(.Completed)]
+    s.side_start = .None
     apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "Because a.ts does" } })
     apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Said { text: "Because a.ts does" } })
     let _ = handle_key(mut s, tui.KeyEvent { code: 't', mods: terminal.MOD_CTRL })
@@ -121,4 +126,56 @@ test "Ctrl+T puts the side answer into the composer" {
     let _ = side_press(mut s, terminal.KEY_ESCAPE)
     assert s.zoom.is_none() && s.input.text() == "Because a.ts does"
     assert side_screen(mut s, 100, 30).contains("Because a.ts does")
+}
+
+test "Esc right after /side takes back a question that has not started" {
+    let s = side_state()
+    let _ = side_enter(mut s, "go")
+    let _ = side_enter(mut s, "/side quick?")
+    assert s.zoom == .Some("side-1") && s.side_start == .Some("quick?")
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && s.side_start.is_none() && s.stops.is_empty() && s.tasks.is_empty()
+    assert !s.stopping && s.busy
+}
+
+test "Esc stops a side conversation that reached the board before the UI knew of it" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side started?")
+    s.side_start = .None
+    assert s.tasks.is_empty()
+    let _ = side_press(mut s, terminal.KEY_ESCAPE)
+    assert s.zoom.is_none() && s.stops == ["side-1"] && !s.stopping
+}
+
+test "a new side conversation drops the view and late events of the old one" {
+    let s = side_state()
+    let _ = side_enter(mut s, "/side one")
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "old answer" } })
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Said { text: "old answer" } })
+    assert side_screen(mut s, 100, 30).contains("old answer")
+    let _ = side_enter(mut s, "/side two")
+    assert s.side == "side-2" && s.zoom == .Some("side-2")
+    assert !s.views.any({ view => view.id == "side-1" })
+    assert !side_screen(mut s, 100, 30).contains("old answer")
+    apply_msg(mut s, .Agent { id: "side-1", event: gambit.agent.Event.Text { text: "late answer" } })
+    assert !s.views.any({ view => view.id == "side-1" }) && !side_screen(mut s, 100, 30).contains("late answer")
+    apply_msg(mut s, .Agent { id: "side-2", event: gambit.agent.Event.Text { text: "new answer" } })
+    apply_msg(mut s, .Agent { id: "side-2", event: gambit.agent.Event.Said { text: "new answer" } })
+    assert side_screen(mut s, 100, 30).contains("new answer")
+}
+
+test "the first prompt of the terminal UI already says the user can be asked" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let memory = gambit.memory.Store.new("/w", "/w")
+        let judge = gambit.permissions.Judge.new("/w", "/w")
+        let ready = gambit.launch.Ready {
+            agent: gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m" },
+            judge, briefing: gambit.prompt.Briefing.new("/w", "1", memory, gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+            data_dir: "/w", theme: .None, sidebar: true,
+        }
+        let session = gambit.session.start("/w", "/w")?
+        prepare_ui(mut ready, session, .Normal)
+        assert ready.agent.can_ask && ready.agent.system_prompt.contains(gambit.prompt.ASKING.trim())
+    }
 }
