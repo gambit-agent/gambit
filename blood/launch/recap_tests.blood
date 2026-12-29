@@ -6,7 +6,7 @@ layer Model.RecapFake(calls: view std.sync.Atomic<u64>): gambit.agent.Model {
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let _ = bump_calls(calls)
         let prompt = request.messages[0].content ?? ""
-        let text = "- Asked: fix the parser\n- Done: fixed it\n- Open: tests\nMODEL=${request.model}\nSYSTEM=${request.system}\nASK=${prompt}"
+        let text = "- Asked: fix the parser\n- Done: fixed it\n- Open: tests\nMODEL=${request.model}\nHOST=${request.host ?? ""}\nSYSTEM=${request.system}\nASK=${prompt}"
         gambit.providers.Turn {
             message: gambit.providers.assistant_message(.Some(text), []),
             usage: gambit.providers.Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.25 },
@@ -32,13 +32,16 @@ test "recap asks once with the compaction model, costs it, and leaves the conver
         std.sys.Fs.make_dir_all("/w")?
         let ready = ready_in("/w")
         let session = gambit.session.start("/w", "/w")?
-        assert recap_messages(session)? is .None && calls.load(.Relaxed) == 0
+        assert recap_history(session.records()?) is .None && calls.load(.Relaxed) == 0
         session.add_user("fix the parser")?
         session.add_event(.Said { text: "fixed it" })?
         session.set_title("Parser")?
         let before = session.records()?
         let before_text = std.sys.Fs.read_text(session.transcript_path())?
-        let history = recap_messages(session)? ?? []
+        let history: Vec<gambit.providers.Message> = match recap_history(session.records()?) {
+            .Some(found) => found,
+            .None => [],
+        }
         assert !history.is_empty()
         let cfg = gambit.agent.AgentConfig {
             compaction_model: .Some("cheap/model"),
@@ -54,5 +57,38 @@ test "recap asks once with the compaction model, costs it, and leaves the conver
         assert session.records()?.len() == before.len() && std.sys.Fs.read_text(session.transcript_path())? == before_text
         let entries = gambit.usage.Book { data_dir: "/w", session: session.id.clone() }.entries()
         assert entries.len() == 1 && entries[0].source == "recap" && entries[0].modelId == "cheap/model" && entries[0].costUsd == 0.25
+    }
+}
+
+test "recap stops at the spending limit and keeps the host" {
+    let calls = std.sync.Atomic.new(0u64)
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.RecapSilent, Model.RecapFake(calls) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        session.add_user("fix the parser")?
+        session.add_event(.Said { text: "fixed it" })?
+        let history = gambit.session.to_messages(session.records()?)
+        let book = gambit.usage.Book { data_dir: "/w", session: session.id.clone() }
+        let entry = gambit.usage.entry_of(.Conversation, "", "m", gambit.providers.Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.02 })
+        assert book.record(entry).is_empty() && book.set_limit(.Some(0.01))
+        let cfg = gambit.agent.AgentConfig {
+            model: "m",
+            model_host: .Some("fast-host"),
+            session: session.id.clone(),
+            data_dir: "/w",
+            ..ready.agent.clone()
+        }
+        let stopped = gambit.agent.recap_now(cfg, .None, history)
+        assert stopped.error is .Some(why) && why.contains("Stopped at the spending limit") && calls.load(.Relaxed) == 0
+        assert book.set_limit(.None)
+        let placed = gambit.agent.recap_now(gambit.agent.AgentConfig {
+            model: "m",
+            model_host: .Some("fast-host"),
+            session: session.id.clone(),
+            data_dir: "/w",
+            ..ready.agent.clone()
+        }, .None, history)
+        assert placed.error.is_none() && placed.text.contains("HOST=fast-host") && calls.load(.Relaxed) == 1
     }
 }
