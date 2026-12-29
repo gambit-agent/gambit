@@ -205,6 +205,33 @@ priv fn inspect_servers_object(
     }
 }
 
+/// What is needed of `.claude.json`. Claude Code keeps much more there, such as everything that was
+/// typed, and only these fields are kept in memory.
+@derive(std.Json)
+struct ClaudeFile {
+    mcpServers: Option<std.json.Value> = .None,
+    projects: Map<str, Option<ClaudeProject>> = Map.new(),
+}
+
+@derive(std.Json)
+struct ClaudeProject {
+    mcpServers: Option<std.json.Value> = .None,
+}
+
+const MAX_CLAUDE_FILE_BYTES: u64 = 20_000_000
+
+/// `.claude.json`, an empty one when there is none.
+priv fn read_claude_file(path: str) -> Result<ClaudeFile, str> needs { std.sys.Fs } {
+    match read_file_result(path, MAX_CLAUDE_FILE_BYTES)? {
+        .None => .Ok(ClaudeFile {}),
+        .Some((_, true)) => .Err("it is larger than 20 MB"),
+        .Some((text, _)) => match try std.json.decode<ClaudeFile>(text) {
+            .Ok(file) => .Ok(file),
+            .Err(bad) => .Err("it is not valid JSON, or not as Claude Code writes it: ${bad.format()}"),
+        },
+    }
+}
+
 /// Finds MCP servers of the user and of this project.
 priv fn inspect_mcp(where: Where, mut entries: Vec<Entry>, mut servers: Vec<ServerAdd>) needs { std.sys.Fs } {
     let root = where.root
@@ -219,23 +246,23 @@ priv fn inspect_mcp(where: Where, mut entries: Vec<Entry>, mut servers: Vec<Serv
             return
         }
     }
-    match read_json_capped(claude_json, MAX_JSON_BYTES) {
+    match read_claude_file(claude_json) {
         .Err(why) => entries.push(Entry { part: .Setup, kind: "Settings", name: "claude.json", status: .NotSupported, detail: "${claude_json}: ${why}" }),
-        .Ok(.None) => (),
-        .Ok(.Some(file)) => {
-            if field(file, "mcpServers") is .Some(given) {
+        .Ok(file) => {
+            if file.mcpServers is .Some(given) {
                 inspect_servers_object("user", given, target, root, true, existing, claude_json, mut entries, mut servers)
             }
-            if field(file, "projects") is .Some(projects) && projects.is_object() {
-                for (folder, state) in object_entries(projects) {
-                    if gambit.paths.same(folder, root) && state.is_object() && field(state, "mcpServers") is .Some(given) {
-                        if trusted {
-                            inspect_servers_object("local", given, target, root, true, existing, claude_json, mut entries, mut servers)
-                        } else {
-                            // A project's servers are not trusted in an untrusted folder.
-                            inspect_mcp_untrusted(given, mut entries)
-                        }
-                    }
+            for folder in file.projects.keys() {
+                if !gambit.paths.same(folder, root) {
+                    continue
+                }
+                let own = (file.projects.lookup(folder) ?? .None) ?? ClaudeProject {}
+                let .Some(given) = own.mcpServers else { continue }
+                if trusted {
+                    inspect_servers_object("local", given, target, root, true, existing, claude_json, mut entries, mut servers)
+                } else {
+                    // A project's servers are not trusted in an untrusted folder.
+                    inspect_mcp_untrusted(given, mut entries)
                 }
             }
         },
