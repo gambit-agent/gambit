@@ -112,7 +112,7 @@ fn leave(mut room: Room, mode: gambit.permissions.Mode, reason: str) needs { std
 }
 
 /// Works on one prompt.
-fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Input) -> Ended needs {
+fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Input, review: gambit.guardian.Watch) -> Ended needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
@@ -138,6 +138,8 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
         ready.agent.window = model.context_length
     }
     ready.brief(room.session, setup.mode)
+    board.note_model(setup.model, setup.host)
+    gambit.guardian.begin_turn(review)
 
     let (word, argument) = gambit.launch.split_word(input.text)
     let start = gambit.launch.TurnStart { prompt: input.text.clone(), pictures: input.pictures.clone() }
@@ -151,9 +153,23 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 desk.say(id, choose_model(desk, ready, id, argument))
                 return Ended {}
             }
+            "/auto-review" => {
+                let (text, _) = gambit.launch.answer_auto_review(ready, review, argument)
+                desk.say(id, text)
+                return Ended {}
+            }
+            "/approve" => {
+                let (text, _) = gambit.guardian.approve(review)
+                desk.say(id, text)
+                return Ended {}
+            }
             "/clear" | "/reset" => {
                 leave(mut room, setup.mode, "clear")
+                // Its agents would go on in a conversation that knows nothing of them.
+                board.stop_all(id)
+                let _ = board.take("")
                 forget(mut room)?
+                gambit.guardian.forget(review)
                 room.source = "clear"
                 desk.say(id, "Forgot the conversation so far.")
                 return Ended {}
@@ -171,7 +187,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
                 return Ended {}
             }
             .Compact(focus) => {
-                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), Editor(desk, ready, room.session) } {
+                let done = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.guardian.Reviewer.Live(board), Editor(desk, ready, room.session, review, board) } {
                     gambit.agent.compact_now(ready.agent, .Some(board), std.mem.take(mut room.messages), focus)
                 }
                 room.messages = done.messages.clone()
@@ -204,7 +220,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     ready.agent.begin_changes()
     board.note_mode(setup.mode)
     let reach = gambit.agent.reach_of(ready.agent, board)
-    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Editor(desk, ready, room.session) } {
+    let outcome = provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Editor(desk, ready, room.session, review, board) } {
         gambit.agent.run_turn(ready.agent, board, std.mem.take(mut room.messages), begun.prompt, start.review)
     }
     room.messages = outcome.messages.clone()
@@ -219,7 +235,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
 }
 
 /// Answers the prompts of the conversation at `place` until it is closed.
-fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) needs {
+fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room, review: gambit.guardian.Watch) needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Process,
@@ -235,7 +251,7 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room) ne
     room.source = if room.messages.is_empty() { "startup" } else { "resume" }
     while desk.next(place) is .Some(asked) {
         mode = (desk.setup(room.session.id) ?? Setup {}).mode
-        let ended = run_prompt(desk, board, mut room, asked.input) catch {
+        let ended = run_prompt(desk, board, mut room, asked.input, review) catch {
             gambit.session.SessionError { message } | gambit.memory.MemoryError { message } | gambit.tools.ToolError { message } | gambit.launch.HeldBack { message } => Ended { error: message.clone() }
         }
         // Before the answer, because the next prompt may follow at once.
@@ -268,6 +284,8 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let ready = room.ready.clone()
     ready.brief(room.session, .Normal)
     let session = room.session.clone()
+    let review_state = std.sync.Mutex.new(gambit.guardian.State.new(ready.agent.auto_review, ready.agent.auto_review_model))
+    let review = gambit.guardian.Watch { state: review_state }
     let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
@@ -290,11 +308,11 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
-        let clerk = fork { answer_agents(desk, ready, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) }
+        let clerk = fork { answer_agents(desk, ready, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }, review) }
         let scout = fork { introduce(desk, ready, session.id) }
         let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
-        work(desk, place, board, move room)
+        work(desk, place, board, move room, review)
         board.close()
         board.keep_teams()
         board.stop_all(session.id)
@@ -312,6 +330,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         std.tasks.Task.join_ok(move linguist)
     }
     let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move review_state)
     let _ = std.sync.Mutex.into_inner(move trees)
     let _ = std.sync.Mutex.into_inner(move tally)
     std.sync.Channel.release(move queue)

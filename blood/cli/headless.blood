@@ -13,25 +13,60 @@ pub struct RunSettings {
     pub mode: gambit.permissions.Mode,
     pub allowed: Vec<str>,
     pub workspace: gambit.tools.Workspace,
+    pub model: str = "",
+    pub model_host: Option<str> = .None,
+    pub data_dir: str = "",
+    /// The most this run may cost, and what the conversation had cost before it.
+    pub max_cost: Option<f64> = .None,
+    pub spent_before: f64 = 0.0,
 }
 
 /// Decides for a user who is not there: what would be asked is denied.
 fn judge_call(
     settings: RunSettings,
     judge: gambit.permissions.Judge,
+    board: Option<gambit.agent.Board>,
+    origin: gambit.agent.Origin,
     call: gambit.providers.ToolCall,
     limits: Vec<Vec<gambit.tools.Active>>,
     advice: gambit.permissions.Advice,
-) -> gambit.agent.Verdict needs { std.sys.Fs } {
+    review: gambit.guardian.Watch,
+    stopped: () -> bool,
+) -> gambit.agent.Verdict needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    gambit.guardian.Reviewer,
+} {
+    let away = judge.called_from(origin.root)
+    let here: view gambit.permissions.Judge = judge.unless(away)
     let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
     facts.plan_only = gambit.tools.changes_plan(settings.workspace, facts)
-    if !settings.allowed.is_empty() && !judge.is_listed(settings.allowed, facts) {
+    if !settings.allowed.is_empty() && !here.is_listed(settings.allowed, facts) {
         return .Deny("${facts.tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(settings.allowed, ", ")}. A command rule matches one simple command, without pipes, redirects or chaining.")
     }
-    if judge.outside_bounds(limits, facts) is .Some(reason) {
+    if here.outside_bounds(limits, facts) is .Some(reason) {
         return .Deny(reason.clone())
     }
-    match gambit.permissions.decide(settings.mode, gambit.permissions.heed(judge.ruling(facts), advice), facts) {
+    let judged = gambit.guardian.decide(call, facts, origin, review, stopped, { =>
+        gambit.guardian.Live { mode: settings.mode, ruling: gambit.permissions.heed(here.ruling(facts), advice) }
+    }, { =>
+        gambit.guardian.Context {
+            data_dir: settings.data_dir.clone(),
+            model: settings.model.clone(),
+            model_host: settings.model_host.clone(),
+            board,
+            max_cost: settings.max_cost,
+            spent_before: settings.spent_before,
+        }
+    })
+    if !judged.warning.is_empty() {
+        std.sys.Stdio.eprintln("Warning: ${judged.warning}")
+    }
+    if !judged.note.is_empty() {
+        std.sys.Stdio.eprintln(judged.note)
+    }
+    match judged.outcome {
         .Allow => .Allow,
         .Deny(reason) => .Deny(reason.clone()),
         .Ask { .. } => .Deny("Permission denied for ${facts.tool}: it needs the user's approval, and nobody can answer in this run."),
@@ -40,16 +75,36 @@ fn judge_call(
 
 fn nobody() -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "Nobody can answer in this run.", ok: false } }
 
-/// Answers the agents of the run until the channel is closed.
-fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board) needs { std.sys.Fs } {
-    loop {
-        let ask = board.asks.recv() catch { std.sync.ChannelClosed { .. } => return }
-        board.answer(ask.ticket, if ask.is_question {
-            gambit.agent.Response.Consulted { result: nobody() }
-        } else {
-            gambit.agent.Response.Judged { verdict: judge_call(settings, judge, ask.call, ask.limits, ask.advice) }
-        })
+/// Answers a call of an agent of the run.
+fn answer_agent(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board, ask: gambit.agent.Ask, review: gambit.guardian.Watch) -> gambit.agent.Response needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+} {
+    if ask.is_question {
+        return .Consulted { result: nobody() }
     }
+    provide { gambit.guardian.Reviewer.Live(board) } {
+        .Judged { verdict: judge_call(settings, judge, .Some(board), ask.origin, ask.call, ask.limits, ask.advice, review, { => !board.is_awaited(ask) }) }
+    }
+}
+
+/// Answers the agents of the run until the channel is closed.
+fn answer_agents(settings: RunSettings, judge: gambit.permissions.Judge, board: gambit.agent.Board, review: gambit.guardian.Watch) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+    std.tasks.Tasks,
+} {
+    board.answer_asks(gambit.agent.REVIEWS_AT_ONCE, { move ask => .Done(answer_agent(settings, judge, board, ask, review)) }, { _ => .Consulted { result: nobody() } })
 }
 
 /// Prints the turn, saves it, and answers for a user who is not there: what would be asked is
@@ -58,7 +113,9 @@ pub layer Headless(
     settings: view RunSettings,
     judge: view gambit.permissions.Judge,
     session: view gambit.session.Session,
-): gambit.agent.Frontend needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    review: gambit.guardian.Watch,
+    board: Option<gambit.agent.Board>,
+): gambit.agent.Frontend needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, gambit.guardian.Reviewer } {
     fn show(event: gambit.agent.Event) {
         if event is .Warning(text) {
             std.sys.Stdio.eprintln("Warning: ${text}")
@@ -74,7 +131,7 @@ pub layer Headless(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        judge_call(settings, judge, call, limits, advice)
+        judge_call(settings, judge, board, gambit.agent.Origin { root: settings.workspace.root.clone(), session: session.id.clone() }, call, limits, advice, review, { => false })
     }
 
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { nobody() }

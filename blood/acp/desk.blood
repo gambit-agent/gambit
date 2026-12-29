@@ -35,6 +35,8 @@ struct Entry {
     busy: bool = false,
     /// The user wants it to stop.
     stopping: bool = false,
+    /// A question of this conversation waits on the editor: one at a time, whoever asks.
+    asking: bool = false,
     closed: bool = false,
 }
 
@@ -96,8 +98,29 @@ fn Desk.say(desk: Desk, session: str, text: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Asks the editor and waits. `.None` when it does not answer or the user stops the work.
-fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Option<str> needs { std.sys.Stdio } {
+/// Who puts a question to the user. It is dropped when nobody waits for the answer any more.
+@derive(Copy)
+enum Voice {
+    /// The conversation's turn, until the user stops it.
+    Turn,
+    /// An agent beside it, which goes on when the turn is stopped.
+    Agent { board: gambit.agent.Board, ask: view gambit.agent.Ask },
+}
+
+fn Voice.is_heard(voice: Voice) -> bool {
+    match voice {
+        .Turn => true,
+        .Agent { board, ask } => board.is_awaited(ask),
+    }
+}
+
+/// Whether a question of the conversation in `entry` is no longer to be asked.
+fn is_over(entry: Entry, voice: Voice) -> bool { entry.closed || entry.stopping && voice is .Turn }
+
+/// Asks the editor and waits. `.None` when it does not answer or nobody wants to know any more.
+fn Desk.ask<T: std.Json>(desk: Desk, session: str, voice: Voice, method: str, params: T) -> Option<str> needs { std.sys.Stdio } {
+    let .Some(place) = desk.take_turn(session, voice) else { return .None }
+    defer desk.end_turn(place)
     let id = desk.state.with { mut state =>
         let id = state.next
         state.next += 1
@@ -108,28 +131,51 @@ fn Desk.ask<T: std.Json>(desk: Desk, session: str, method: str, params: T) -> Op
     jsonrpc.encode_request_raw_into(.Int(id), method, .Some(std.json.encode(params)), mut out) ?? return .None
     desk.send(out)
     loop {
-        if desk.collect(id, session) is .Some(result) {
+        if desk.collect(id, place, voice) is .Some(result) {
             return result.clone()
         }
         desk.changed.wait(LOOK_AGAIN_NS)
     }
 }
 
-/// The answer to a request, once there is one or nobody waits for it any more.
-fn Desk.collect(desk: Desk, id: i64, session: str) -> Option<Option<str>> {
-    let stopping = desk.is_stopping(session)
-    desk.state.with { mut state =>
-        for i in 0..state.waiting.len() {
-            if state.waiting[i].id == id {
-                let given = state.waiting[i].reply.clone()
-                if given.is_some() || stopping {
-                    state.waiting.retain { one => one.id != id }
-                    return .Some(given ?? .None)
-                }
-                return .None
+/// Waits until no other question of the conversation is open. Answers with its place, or `.None` when
+/// the question is not to be asked any more.
+fn Desk.take_turn(desk: Desk, session: str, voice: Voice) -> Option<u64> {
+    while voice.is_heard() {
+        let seen = desk.changed.count()
+        let (place, is_mine) = desk.state.with { mut state =>
+            let at = place_of(state, session) ?? return (Option<u64>.None, false)
+            if is_over(state.entries[at], voice) {
+                return (Option<u64>.None, false)
             }
+            (Option<u64>.Some(at), !std.mem.replace(mut state.entries[at].asking, true))
         }
-        .Some(.None)
+        if place.is_none() || is_mine {
+            return place
+        }
+        desk.changed.wait_since(seen, LOOK_AGAIN_NS)
+    }
+    .None
+}
+
+/// Lets the next question of the conversation at `place` go ahead. By place, because one that was
+/// closed can have been opened again under the same name.
+fn Desk.end_turn(desk: Desk, place: u64) {
+    desk.state.with { mut state => state.entries[place].asking = false }
+    desk.changed.ring()
+}
+
+/// The answer to a request, once there is one or nobody waits for it any more.
+fn Desk.collect(desk: Desk, id: i64, place: u64, voice: Voice) -> Option<Option<str>> {
+    let is_heard = voice.is_heard()
+    desk.state.with { mut state =>
+        let i = state.waiting.find_index({ one => one.id == id }) ?? return .Some(.None)
+        let given = state.waiting[i].reply.clone()
+        if given.is_none() && is_heard && !is_over(state.entries[place], voice) {
+            return .None
+        }
+        state.waiting.retain { one => one.id != id }
+        .Some(given ?? .None)
     }
 }
 
@@ -141,6 +187,16 @@ fn Desk.take_reply(desk: Desk, id: i64, reply: Option<str>) {
         }
     }
     desk.changed.ring()
+}
+
+/// The mode of a conversation, or `.None` when it is closed.
+fn Desk.mode(desk: Desk, session: str) -> Option<gambit.permissions.Mode> {
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { .Some(state.entries[at].setup.mode) } else { .None } }
+}
+
+/// The model of a conversation and its host.
+fn Desk.model(desk: Desk, session: str) -> (str, Option<str>) {
+    desk.state.with { mut state => if place_of(state, session) is .Some(at) { (state.entries[at].setup.model.clone(), state.entries[at].setup.host.clone()) } else { ("", .None) } }
 }
 
 fn Desk.setup(desk: Desk, session: str) -> Option<Setup> {

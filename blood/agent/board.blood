@@ -5,6 +5,8 @@
 /// `dispatch` does.
 namespace gambit.agent
 
+/// How many reviews of calls by a model run at the same time, for all agents together.
+pub const REVIEWS_AT_ONCE: u64 = 8
 /// Most output of a command that is kept while it runs; older output is dropped.
 const MAX_LIVE_OUTPUT: u64 = 200_000
 /// Longest result told without being asked for.
@@ -192,6 +194,11 @@ pub struct BoardState {
     told: Vec<(str, str)> = [],
     /// Mode of the conversation.
     mode: gambit.permissions.Mode = .AutoAccept,
+    /// Model of the conversation, for work that is not the main model request.
+    model: str = "",
+    model_host: Option<str> = .None,
+    /// Keys and logins, for requests beside the main one.
+    keys: gambit.accounts.Keys = gambit.accounts.Keys {},
     /// Work that was cut off when Gambit was closed, and the model does not know of yet.
     cut_off: Vec<u64> = [],
     /// `write_waiting` runs.
@@ -205,6 +212,10 @@ pub struct BoardState {
     kept_teams: Vec<(str, gambit.teams.Team)> = [],
     /// Jobs of the dispatcher that are about to end.
     ended: Vec<u64> = [],
+    /// Places for reviews that are taken; see `take_reviews`.
+    reviews: u64 = 0,
+    /// Tickets of calls whose agents wait for the answer.
+    asking: Vec<u64> = [],
     /// How many agents can work at the same time in teams, and how many commands of agents; see `dispatch`.
     room: u64 = 64,
     cores: u64 = 8,
@@ -260,17 +271,48 @@ pub struct News {
     pub event: Event,
 }
 
+/// Whose call it is.
+@derive(std.Eq, std.Show)
+pub struct Origin {
+    /// Title of the agent. Empty for the conversation itself, like `agent`.
+    pub who: str = "",
+    /// Id of the agent.
+    pub agent: str = "",
+    /// The folder it works in, which is another one in a worktree.
+    pub root: str,
+    /// The conversation it belongs to.
+    pub session: str,
+}
+
 /// A call an agent wants to make.
 @derive(std.Eq, std.Show)
 pub struct Ask {
-    pub ticket: u64,
-    /// Title of the agent.
-    pub who: str,
+    /// These two are filled in by `Board.ask`.
+    pub ticket: u64 = 0,
+    pub number: u64 = 0,
+    pub origin: Origin,
     pub call: gambit.providers.ToolCall,
     pub limits: Vec<Vec<gambit.tools.Active>>,
     pub advice: gambit.permissions.Advice,
     /// It is a question to the user: `Consulted` answers it.
     pub is_question: bool,
+}
+
+/// A call that only the user can decide about.
+@derive(std.Eq, std.Show)
+pub struct Pending {
+    pub ask: Ask,
+    /// The tool as rules name it.
+    pub tool: str = "",
+    pub always: Option<str> = .None,
+    pub because: Option<str> = .None,
+}
+
+/// What came of a call without waiting for the user.
+@derive(std.Eq, std.Show)
+pub enum Step {
+    Done(Response),
+    User(Pending),
 }
 
 /// The answer to an `Ask`.
@@ -323,6 +365,44 @@ pub fn Board.open(board: Board, session: str) {
         state.session = session.clone()
         state.mail = []
     }
+}
+
+/// Whether that conversation is open.
+pub fn Board.is_open(board: Board, session: str) -> bool { board.state.with { mut state => state.session == session } }
+
+/// Does something while no other conversation can be opened. False when `session` is not open.
+/// `act` must not use the board.
+pub fn Board.while_open(board: Board, session: str, act: () -> ()) -> bool {
+    board.state.with { mut state =>
+        if state.session != session {
+            return false
+        }
+        act()
+        true
+    }
+}
+
+/// Notes the model of the conversation, for requests beside the main one.
+pub fn Board.note_model(board: Board, model: str, host: Option<str>) {
+    board.state.with { mut state =>
+        state.model = model.clone()
+        state.model_host = host.clone()
+    }
+}
+
+/// The model of the conversation and its host.
+pub fn Board.model(board: Board) -> (str, Option<str>) {
+    board.state.with { mut state => (state.model.clone(), state.model_host.clone()) }
+}
+
+/// Notes the keys and logins for requests beside the main one.
+pub fn Board.note_keys(board: Board, keys: gambit.accounts.Keys) {
+    board.state.with { mut state => state.keys = keys.clone() }
+}
+
+/// The keys and logins for requests beside the main one.
+pub fn Board.keys(board: Board) -> gambit.accounts.Keys {
+    board.state.with { mut state => state.keys.clone() }
 }
 
 /// The work of a conversation, oldest first.
@@ -784,6 +864,76 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
     may_run
 }
 
+/// Decides about the calls of agents until the channel is closed, several at a time. Those that need
+/// the user wait for `ask_user` in a line of their own and hold up nobody else.
+@inline
+pub fn Board.answer_asks(board: Board, workers: u64, decide: (move Ask) -> Step, ask_user: (Pending) -> Response) needs { std.tasks.Tasks } {
+    let questions = std.sync.Channel.new<Pending>(0)
+    scope {
+        let asker = fork {
+            loop {
+                let received: Result<Pending, std.sync.ChannelClosed> = try questions.recv()
+                let .Ok(pending) = received else { break }
+                let ticket = pending.ask.ticket
+                board.answer(ticket, ask_user(pending))
+            }
+        }
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..std.num.max(workers, 1) {
+            tasks.push_linear(fork {
+                loop {
+                    let received: Result<Ask, std.sync.ChannelClosed> = try board.asks.recv()
+                    let .Ok(ask) = received else { break }
+                    let ticket = ask.ticket
+                    match decide(move ask) {
+                        .Done(response) => board.answer(ticket, response),
+                        .User(pending) => { let _ = questions.try_send(pending) }
+                    }
+                }
+            })
+        }
+        std.Vec.drain_with(move tasks, { move one => std.tasks.Task.join_ok(move one) })
+        std.sync.Channel.close(questions)
+        std.tasks.Task.join_ok(move asker)
+    }
+    std.sync.Channel.release(move questions)
+}
+
+/// Waits until `count` of the `REVIEWS_AT_ONCE` places for reviews are free, and takes them. All of
+/// them are for a review that must run alone. False when `give_up` says so first.
+pub fn Board.take_reviews(board: Board, count: u64, give_up: () -> bool) -> bool {
+    while !give_up() {
+        let seen = board.changed.count()
+        let taken = board.state.with { mut state =>
+            let fits = state.reviews + count <= REVIEWS_AT_ONCE
+            if fits {
+                state.reviews += count
+            }
+            fits
+        }
+        if taken {
+            return true
+        }
+        board.pause_since(seen)
+    }
+    false
+}
+
+/// Gives back what `take_reviews` took.
+pub fn Board.give_reviews(board: Board, count: u64) {
+    board.state.with { mut state => state.reviews -= count }
+    board.changed.ring()
+}
+
+/// Whether an agent still waits for the answer to its call. Not when it was stopped, though it may be
+/// at work again by now.
+pub fn Board.is_awaited(board: Board, ask: Ask) -> bool {
+    board.state.with { mut state =>
+        let .Some(i) = find_number(state, ask.number) else { return false }
+        !state.entries[i].stop && state.asking.contains(ask.ticket)
+    }
+}
+
 /// Answers an agent that asked.
 pub fn Board.answer(board: Board, ticket: u64, response: Response) {
     board.state.with { mut state => state.answers.push((ticket, response.clone())) }
@@ -795,9 +945,12 @@ pub fn Board.answer(board: Board, ticket: u64, response: Response) {
 fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
     let ticket = board.state.with { mut state =>
         state.next += 1
+        state.asking.push(state.next)
         state.next
     }
+    defer board.stop_asking(ticket)
     ask.ticket = ticket
+    ask.number = number
     if board.asks.try_send(move ask).is_err() {
         return .None
     }
@@ -823,6 +976,8 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
     }
     .None
 }
+
+fn Board.stop_asking(board: Board, ticket: u64) { board.state.with { mut state => state.asking.retain { one => one != ticket } } }
 
 fn Board.is_stopped(board: Board, number: u64) -> bool {
     board.state.with { mut state => if find_number(state, number) is .Some(i) { state.entries[i].stop } else { true } }

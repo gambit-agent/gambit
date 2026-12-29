@@ -1,0 +1,52 @@
+namespace gambit.launch
+
+test "/auto-review shows its state and saves on or off" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(ready.agent.auto_review, ready.agent.auto_review_model))
+        let review = gambit.guardian.Watch { state: slot }
+        let (off, ok) = answer_auto_review(ready, review, "")
+        assert ok && off == "Auto-review is off. /auto-review on turns it on."
+        let (on, ok) = answer_auto_review(ready, review, "on")
+        assert ok && on == "Auto-review is on, using the conversation's model." && review.enabled()
+        assert (gambit.files.read("/w/config.json") ?? "").contains("\"autoReview\": true")
+        let (stated, ok) = answer_auto_review(ready, review, "")
+        assert ok && stated == "Auto-review is on, using the conversation's model."
+        let (off, ok) = answer_auto_review(ready, review, "OFF")
+        assert ok && off == "Auto-review is off. /auto-review on turns it on." && !review.enabled()
+        assert (gambit.files.read("/w/config.json") ?? "").contains("\"autoReview\": false")
+        let (bad, ok) = answer_auto_review(ready, review, "maybe")
+        assert !ok && bad == AUTO_REVIEW_USAGE
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+test "/auto-review names the reviewer model, and works without a running turn" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(false, Option.Some("anthropic:safe")))
+        let review = gambit.guardian.Watch { state: slot }
+        let (off, ok) = answer_auto_review(ready, review, "")
+        assert ok && off == "Auto-review is off. Its model is anthropic:safe. /auto-review on turns it on."
+        let (on, ok) = answer_auto_review(ready, review, "on")
+        assert ok && on == "Auto-review is on, using anthropic:safe."
+        let _ = std.sync.Mutex.into_inner(move slot)
+        let (told, ok) = answer_auto_review_now(ready, "")
+        assert ok && told == "Auto-review is off. /auto-review on turns it on."
+    }
+}
+
+test "the list for unknown commands names the auto-review commands" {
+    provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        let typed = read_typed(ready, mut session, "/no-such", .Normal, .None, .None)?
+        match typed {
+            .Answered { text, ok } => assert !ok && text.contains("/auto-review") && text.contains("/approve"),
+            _ => assert false,
+        }
+    }
+}

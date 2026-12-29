@@ -1,0 +1,326 @@
+/// A model that judges calls which the permission mode would ask the user about. It only stands in
+/// front of that question: rules, hooks and Plan mode speak first, and whatever it does not answer
+/// clearly is asked.
+namespace gambit.guardian
+
+/// How long the reviewer may take before the user is asked instead.
+pub const LIMIT_NS: u64 = 30_000_000_000
+/// After this many denials by the reviewer in one turn, the user is asked instead.
+const MAX_DENIALS: u64 = 3
+/// Calls with longer arguments are asked about. Showing the reviewer a part would hide the rest.
+const MAX_ARGUMENTS: u64 = 32_768
+
+/// What a review needs besides the call.
+pub struct Context {
+    pub data_dir: str = "",
+    /// The model of the conversation, used when the reviewer has none of its own.
+    pub model: str,
+    pub model_host: Option<str> = .None,
+    pub limit_ns: u64 = LIMIT_NS,
+    /// Where all reviews are counted, and what the conversation has cost.
+    pub board: Option<gambit.agent.Board> = .None,
+    /// The most this run may cost, as `--max-cost` sets it.
+    pub max_cost: Option<f64> = .None,
+    /// What the conversation had cost before this run.
+    pub spent_before: f64 = 0.0,
+}
+
+/// What decides about a call at this moment.
+pub struct Live {
+    pub mode: gambit.permissions.Mode,
+    pub ruling: Option<gambit.permissions.Ruling>,
+    /// The conversation of the call is the one that is open.
+    pub is_open: bool = true,
+}
+
+@derive(std.Eq, std.Show, Copy)
+enum Action {
+    Allow,
+    Ask,
+    Deny,
+}
+
+@derive(std.Eq, std.Show)
+struct Answer {
+    action: Action,
+    reason: str,
+}
+
+/// A call the reviewer denied.
+@derive(std.Eq, std.Show)
+struct Called {
+    tool: str,
+    arguments: str,
+    origin: gambit.agent.Origin,
+}
+
+fn Called.is(one: Called, call: gambit.providers.ToolCall, origin: gambit.agent.Origin) -> bool { one.tool == call.function.name && one.arguments == call.function.arguments && one.origin == origin }
+
+/// What is remembered about the reviewer while a conversation is open.
+pub struct State {
+    enabled: bool,
+    /// Model of the reviewer, if not the one in use.
+    model: Option<str>,
+    /// The call of the conversation that was denied last, and that of its agents. Agents work at the
+    /// same time, and must not push out what the user is about to approve.
+    denied: Option<Called> = .None,
+    denied_agent: Option<Called> = .None,
+    /// What the user approved with `/approve`, each for one time.
+    approved: Vec<Called> = [],
+    /// Denials since the turn began.
+    denials: u64 = 0,
+    /// What reviews have cost since the turn began.
+    spent: gambit.providers.Usage = gambit.providers.Usage {},
+    /// Counts the conversations, so that a review which began in an earlier one is told.
+    era: u64 = 0,
+}
+
+pub fn State.new(enabled: bool, model: Option<str>) -> State { State { enabled, model: model.clone() } }
+
+/// Uses up the approval of a call, if it has one.
+fn State.take_approval(mut state: State, call: gambit.providers.ToolCall, origin: gambit.agent.Origin) -> bool {
+    let is_found = false
+    state.approved.retain { one =>
+        // The same call can have been approved twice.
+        let is_it = !is_found && one.is(call, origin)
+        is_found = is_found || is_it
+        !is_it
+    }
+    if is_found {
+        state.denials = 0
+    }
+    is_found
+}
+
+fn State.wants_reviews(state: State) -> bool { state.enabled && state.denials < MAX_DENIALS }
+
+/// The state, shared by a front end and those who decide for its agents.
+@derive(Copy)
+pub struct Watch {
+    pub state: view std.sync.Mutex<State>,
+}
+
+pub fn Watch.enabled(watch: Watch) -> bool { watch.state.with { s => s.enabled } }
+
+pub fn Watch.model(watch: Watch) -> Option<str> { watch.state.with { s => s.model.clone() } }
+
+pub fn Watch.set_enabled(watch: Watch, on: bool) { watch.state.with { mut s => s.enabled = on } }
+
+/// Allows the call that the reviewer denied last to run once: that of the conversation, or of an
+/// agent when it has none. Answers with what to tell the user, and whether there was one.
+pub fn approve(watch: Watch) -> (str, bool) {
+    watch.state.with { mut s =>
+        let taken = std.mem.take(mut s.denied) ?? (std.mem.take(mut s.denied_agent) ?? return ("The reviewer has denied no call that could be approved.", false))
+        let by = if taken.origin.who.is_empty() { "" } else { " by the agent \"${taken.origin.who}\"" }
+        let told = "Approved once: ${taken.tool}${by} in ${taken.origin.root}: ${one_line(taken.arguments, 80)}\nIt runs when the model tries exactly this again."
+        s.approved.push(taken)
+        (told, true)
+    }
+}
+
+/// Forgets what was denied and approved, because another conversation begins.
+pub fn forget(watch: Watch) {
+    watch.state.with { mut s => s = State { era: s.era + 1, ..State.new(s.enabled, s.model) } }
+}
+
+/// Starts counting denials and costs again.
+pub fn begin_turn(watch: Watch) {
+    watch.state.with { mut s =>
+        s.denials = 0
+        s.spent = gambit.providers.Usage {}
+    }
+}
+
+/// What reviews have cost since the turn began.
+pub fn Watch.spent(watch: Watch) -> gambit.providers.Usage { watch.state.with { s => s.spent } }
+
+/// What was decided about a call, and what the user should know of a review.
+@derive(std.Eq, std.Show)
+pub struct Judged {
+    pub outcome: gambit.permissions.Outcome,
+    /// What the reviewer did, in one line.
+    pub note: str = "",
+    pub usage: Option<gambit.providers.Usage> = .None,
+    /// Why what it cost could not be written down.
+    pub warning: str = "",
+}
+
+/// What came of asking the reviewer. Without `said` it counts as if nobody had been asked.
+struct Finding {
+    said: Option<Answer> = .None,
+    usage: Option<gambit.providers.Usage> = .None,
+    warning: str = "",
+}
+
+enum Way {
+    User,
+    Approved,
+    Review { model: Option<str>, era: u64 },
+}
+
+/// Decides about a call as hooks, rules and the mode say, and asks the reviewer where the user would
+/// be asked.
+///
+/// `current` is read again after a review, however it ended, and the strictest of both times and the
+/// reviewer counts. `about` is only needed for a review. A call that was stopped or whose
+/// conversation is no longer open never becomes a question.
+pub fn decide(
+    call: gambit.providers.ToolCall,
+    facts: gambit.tools.CallFacts,
+    origin: gambit.agent.Origin,
+    watch: Watch,
+    stopped: () -> bool,
+    current: () -> Live,
+    about: () -> Context,
+) -> Judged needs { Reviewer, std.sys.Fs, std.sys.Clock } {
+    let before = current()
+    let usual = gambit.permissions.decide(before.mode, before.ruling, facts)
+    if !(usual is .Ask { .. }) {
+        return Judged { outcome: usual }
+    }
+    if stopped() {
+        return Judged { outcome: cancelled() }
+    }
+    if !before.is_open {
+        return Judged { outcome: closed() }
+    }
+    // The user wants to be asked. So does Plan mode: what it asks about may change something.
+    if usual is .Ask { because: .Some(_), .. } || before.mode is .Plan {
+        return Judged { outcome: usual }
+    }
+    let way = watch.state.with { mut s =>
+        if s.take_approval(call, origin) {
+            return Way.Approved
+        }
+        if s.wants_reviews() && call.function.arguments.len() <= MAX_ARGUMENTS { Way.Review { model: s.model.clone(), era: s.era } } else { Way.User }
+    }
+    match way {
+        .User => Judged { outcome: usual },
+        .Approved => Judged { outcome: .Allow, note: note_of(call, origin, "allowed", "you approved it") },
+        .Review { model, era } => {
+            let found = review(call, origin, about(), model, watch, stopped)
+            settle(call, facts, origin, usual, found, era, watch, stopped, current)
+        }
+    }
+}
+
+fn cancelled() -> gambit.permissions.Outcome { .Deny(gambit.agent.CANCELLED_RESULT.clone()) }
+
+fn closed() -> gambit.permissions.Outcome { .Deny("Permission denied: another conversation is open now, and nobody can be asked about this one.") }
+
+/// Decides after a review. `usual` is what was decided before it.
+fn settle(
+    call: gambit.providers.ToolCall,
+    facts: gambit.tools.CallFacts,
+    origin: gambit.agent.Origin,
+    usual: gambit.permissions.Outcome,
+    found: Finding,
+    era: u64,
+    watch: Watch,
+    stopped: () -> bool,
+    current: () -> Live,
+) -> Judged {
+    let judged = Judged { outcome: cancelled(), usage: found.usage, warning: found.warning.clone() }
+    if stopped() {
+        return judged
+    }
+    let now = current()
+    let live = gambit.permissions.decide(now.mode, now.ruling, facts)
+    let denies = found.said is .Some(answer) && answer.action == Action.Deny && !(live is .Deny(_))
+    // At once with noting the denial: the user may turn the reviewer off or open another conversation.
+    let (is_same, counts) = watch.state.with { mut s =>
+        let is_same = now.is_open && s.era == era
+        if is_same && s.enabled && denies {
+            s.denials += 1
+            let one = Called { tool: call.function.name.clone(), arguments: call.function.arguments.clone(), origin: origin.clone() }
+            if origin.agent.is_empty() { s.denied = .Some(one) } else { s.denied_agent = .Some(one) }
+        }
+        (is_same, s.enabled)
+    }
+    if !is_same {
+        judged.outcome = closed()
+        return judged
+    }
+    // The user is asked, unless something below is sure.
+    judged.outcome = if live is .Allow { usual.clone() } else { live.clone() }
+    if found.said is .Some(answer) && counts {
+        if denies {
+            judged.outcome = .Deny("Permission denied for ${call.function.name} by auto-review: ${answer.reason} Do not find another way around this denial; ask the user.")
+            judged.note = note_of(call, origin, "denied", answer.reason)
+        } else if answer.action == Action.Allow && (live is .Allow || live is .Ask { because: .None, .. } && !(now.mode is .Plan)) {
+            judged.outcome = .Allow
+            judged.note = note_of(call, origin, "allowed", answer.reason)
+        }
+    }
+    judged
+}
+
+fn is_late(deadline: u64, stopped: () -> bool) -> bool { std.perf.now_ns() >= deadline || stopped() }
+
+/// Asks the reviewer once there is a place. With a limit on what may be spent, only one is at work:
+/// what it costs is known when the next one begins.
+fn review(
+    call: gambit.providers.ToolCall,
+    origin: gambit.agent.Origin,
+    context: Context,
+    own_model: Option<str>,
+    watch: Watch,
+    stopped: () -> bool,
+) -> Finding needs { Reviewer, std.sys.Fs, std.sys.Clock } {
+    let deadline = std.perf.now_ns() + context.limit_ns
+    let book = gambit.usage.Book { data_dir: context.data_dir.clone(), session: origin.session.clone() }
+    let .Some(board) = context.board else {
+        let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
+        let found = ask_reviewer(call, origin, context, own_model, watch, book, tally, deadline, stopped)
+        let _ = std.sync.Mutex.into_inner(move tally)
+        return found
+    }
+    let is_limited = context.max_cost.is_some() || board.tally.with({ mut tally => tally.limited(book) })
+    let places = if is_limited { gambit.agent.REVIEWS_AT_ONCE } else { 1 }
+    if !board.take_reviews(places, { => is_late(deadline, stopped) }) {
+        return Finding {}
+    }
+    defer board.give_reviews(places)
+    ask_reviewer(call, origin, context, own_model, watch, book, board.tally, deadline, stopped)
+}
+
+fn ask_reviewer(
+    call: gambit.providers.ToolCall,
+    origin: gambit.agent.Origin,
+    context: Context,
+    own_model: Option<str>,
+    watch: Watch,
+    book: gambit.usage.Book,
+    tally: std.sync.Mutex<gambit.usage.Tally>,
+    deadline: u64,
+    stopped: () -> bool,
+) -> Finding needs { Reviewer, std.sys.Fs, std.sys.Clock } {
+    let model = own_model ?? context.model.clone()
+    // It may have been turned off while others were at work.
+    if model.trim().is_empty() || !watch.state.with({ s => s.wants_reviews() }) {
+        return Finding {}
+    }
+    let (spent, reached) = tally.with { mut tally => (tally.spent(book), tally.reached(book)) }
+    if reached.is_some() || context.max_cost is .Some(most) && spent - context.spent_before >= most {
+        return Finding {}
+    }
+    let prompt = user_prompt(call, origin, context.data_dir, { => is_late(deadline, stopped) })
+    if is_late(deadline, stopped) {
+        return Finding {}
+    }
+    let request = gambit.providers.ChatRequest {
+        model: model.clone(),
+        system: SYSTEM.clone(),
+        messages: [gambit.providers.user_message(prompt)],
+        host: if own_model.is_some() { .None } else { context.model_host.clone() },
+        conversation: "auto-review-${origin.session}",
+    }
+    let .Ok(turn) = (try Reviewer.step(request, deadline, stopped)) else { return Finding {} }
+    let usage = turn.usage
+    let warning = tally.with { mut tally => tally.record(book, gambit.usage.entry_of(.Review, "", model, usage)) }
+    watch.state.with { mut s => s.spent = gambit.providers.usage_add(s.spent, usage) }
+    // Half an answer, or one that wants to call tools, says nothing.
+    let is_whole = turn.message.tool_calls.is_empty() && (turn.finish_reason == .Some("stop") || turn.finish_reason == .Some("end_turn"))
+    let said: Option<Answer> = if is_whole && !is_late(deadline, stopped) { parse_answer(turn.message.content ?? "") } else { .None }
+    Finding { said, usage: .Some(usage), warning }
+}

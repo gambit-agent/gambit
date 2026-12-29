@@ -109,7 +109,12 @@ pub fn explain_invalid(text: str) -> Option<str> {
 
 /// Folders a path rule is measured from.
 pub struct Place {
+    /// The folder of the conversation. Rules that allow are measured from here only.
     pub root: str,
+    /// Others that rules which stop something are measured from as well.
+    pub beyond: Vec<str> = [],
+    /// Where paths in a call start, when that is not `root`.
+    pub start: str = "",
     pub home: Option<str>,
 }
 
@@ -174,34 +179,62 @@ fn PathRule.matches(rule: PathRule, file: FileName) -> bool {
     rule.itself.matches(from_start, .File) || rule.inside_it.matches(from_start, .File)
 }
 
+/// The names of a file for rules measured from different folders.
+struct Names {
+    /// From the conversation's folder.
+    own: Vec<FileName>,
+    /// From the others, for rules that stop something.
+    beyond: Vec<FileName> = [],
+    /// What the call names when it is read from the conversation's folder although it was made in
+    /// another. A rule that allows has to cover this as well, or it would allow more there than here.
+    usual: Option<Vec<FileName>> = .None,
+}
+
 /// A file as a call names it and as it is after following links: a link to a forbidden file is that
 /// file.
-fn names_of(place: Place, target: str) -> Vec<FileName> needs { std.sys.Fs } {
-    let full = gambit.paths.resolve(place.root, target)
-    let real = std.sys.Fs.resolve(full) ?? full.clone()
-    // No link is left in it. When it is in the project all the same, then that has none either.
-    let real_root = if gambit.paths.contains(place.root, real) { place.root.clone() } else { std.sys.Fs.resolve(place.root) ?? place.root.clone() }
-    let out: Vec<FileName> = [FileName.new(place.root, full)]
+fn names_from(root: str, full: str, real: str) -> Vec<FileName> needs { std.sys.Fs } {
+    let out: Vec<FileName> = [FileName.new(root, full)]
     if real != full {
+        // No link is left in `real`. When it is in the folder all the same, then that has none either.
+        let real_root = if gambit.paths.contains(root, real) { root.clone() } else { std.sys.Fs.resolve(root) ?? root.clone() }
         out.push(FileName.new(real_root, real))
     }
     out
 }
 
-fn is_named(place: Place, pattern: str, names: Vec<FileName>) -> bool {
-    let .Some(rule) = PathRule.new(place.home, pattern) else { return false }
-    names.any { name => rule.matches(name) }
+fn names_of(place: Place, target: str) -> Names needs { std.sys.Fs } {
+    let full = gambit.paths.resolve(if place.start.is_empty() { place.root } else { place.start }, target)
+    let real = std.sys.Fs.resolve(full) ?? full.clone()
+    let names = Names { own: names_from(place.root, full, real) }
+    for folder in place.beyond {
+        names.beyond.append_move(names_from(folder, full, real))
+    }
+    if !place.start.is_empty() {
+        let usual = gambit.paths.resolve(place.root, target)
+        names.usual = .Some(names_from(place.root, usual, std.sys.Fs.resolve(usual) ?? usual.clone()))
+    }
+    names
 }
 
-/// Whether a path rule names `target`.
-pub fn matches_path(place: Place, pattern: str, target: str) -> bool needs { std.sys.Fs } { is_named(place, pattern, names_of(place, target)) }
+/// Whether a path rule covers a file. `stops` tells rules that deny or ask from those that allow.
+fn is_named(place: Place, pattern: str, names: Names, stops: bool) -> bool {
+    let .Some(rule) = PathRule.new(place.home, pattern) else { return false }
+    let is_own = names.own.any { name => rule.matches(name) }
+    if stops {
+        return is_own || names.beyond.any({ name => rule.matches(name) })
+    }
+    match names.usual {
+        .Some(usual) => usual.any({ name => rule.matches(name) }) && (is_own || names.beyond.any({ name => rule.matches(name) })),
+        .None => is_own,
+    }
+}
 
 fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool needs { std.sys.Fs } {
     rule_names(place, rule, call, call.paths.map { path => names_of(place, path) })
 }
 
 /// The same with the names of `call.paths`.
-fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Vec<FileName>>) -> bool {
+fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Names>) -> bool {
     let (name, limit) = split_rule(rule.text)
     if !names_tool(name, call.tool) && (call.also.is_empty() || !names_tool(name, call.also)) {
         return false
@@ -220,7 +253,7 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
         return if stops { call.roles.contains(argument) } else { !call.roles.any({ role => role != argument }) }
     }
     for names in files {
-        if is_named(place, argument, names) == stops {
+        if is_named(place, argument, names, stops) == stops {
             return stops
         }
     }
@@ -237,7 +270,7 @@ pub fn evaluate(place: Place, rules: Vec<Rule>, call: gambit.tools.CallFacts) ->
     for action in ACTIONS {
         if action == Action.Ask && changes {
             for names in files {
-                if is_named(place, PROJECT_RULES, names) || is_named(place, PROJECT_HOOKS, names) || is_named(place, PROJECT_PLUGINS, names) {
+                if is_named(place, PROJECT_RULES, names, true) || is_named(place, PROJECT_HOOKS, names, true) || is_named(place, PROJECT_PLUGINS, names, true) {
                     return .Some(Ruling { action, rule: "changes to permission rules, hooks and plugins" })
                 }
             }
@@ -258,8 +291,10 @@ pub fn names_tool(name: str, tool: str) -> bool {
 
 /// Which files a tool may show. Made once for a search, however many files it visits.
 pub struct ReadGuard {
-    root: str = "",
-    real_root: str = "",
+    /// Where the names of files start.
+    start: str = "",
+    /// Folders that rules are measured from, as written and after following links.
+    roots: Vec<(str, str)> = [],
     denied: Vec<PathRule> = [],
     is_shut: bool = false,
 }
@@ -279,8 +314,14 @@ fn ReadGuard.new(place: Place, rules: Vec<Rule>, tool: str) -> ReadGuard needs {
             denied.push(one.clone())
         }
     }
-    let real_root = if denied.is_empty() { "" } else { std.sys.Fs.resolve(place.root) ?? place.root.clone() }
-    ReadGuard { root: place.root.clone(), real_root, denied }
+    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied }
+    if !guard.denied.is_empty() {
+        guard.roots.push((place.root.clone(), std.sys.Fs.resolve(place.root) ?? place.root.clone()))
+        for folder in place.beyond {
+            guard.roots.push((folder.clone(), std.sys.Fs.resolve(folder) ?? folder.clone()))
+        }
+    }
+    guard
 }
 
 /// Whether no rule keeps a file from being read. `name` is its path from the workspace, `real` where
@@ -289,8 +330,13 @@ pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool {
     if guard.is_shut || guard.denied.is_empty() {
         return !guard.is_shut
     }
-    let (named, found) = (FileName.new(guard.root, gambit.paths.resolve(guard.root, name)), FileName.new(guard.real_root, real))
-    !guard.denied.any { rule => rule.matches(named) || rule.matches(found) }
+    let full = gambit.paths.resolve(guard.start, name)
+    let names: Vec<FileName> = []
+    for (root, real_root) in guard.roots {
+        names.push(FileName.new(root, full))
+        names.push(FileName.new(real_root, real))
+    }
+    !guard.denied.any { rule => names.any { file => rule.matches(file) } }
 }
 
 /// The rule "always allow" would add for a call, or `.None` when none is safe to offer.

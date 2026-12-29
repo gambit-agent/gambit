@@ -9,33 +9,40 @@ pub struct Desk {
     pub answers: view std.sync.Channel<Reply>,
     /// Held while a question is on the screen: one at a time, whoever asks.
     pub asking: view std.sync.Semaphore,
+    pub board: view gambit.agent.Board,
+    pub review: gambit.guardian.Watch,
 }
 
-/// Shows a question and waits for the answer. `.None` when Gambit closes.
-fn Desk.ask(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, move msg: Msg) -> Option<Reply> needs {
+/// Shows a question and waits for the answer. `.None` when Gambit closes, or when `wanted` says that
+/// nobody waits for it any more.
+fn Desk.ask(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, move msg: Msg, wanted: () -> bool) -> Option<Reply> needs {
     terminal.TermWakeSys,
     std.sys.Fs,
     std.sys.Process,
 } {
-    if !desk.take_turn() {
+    if !desk.take_turn(wanted) {
         return .None
     }
     defer desk.asking.release(1)
-    desk.put(ready, kind, message, msg)
+    desk.put(ready, kind, message, msg, wanted)
 }
 
-/// Waits until no other question is on the screen. False when Gambit closes.
-fn Desk.take_turn(desk: Desk) -> bool {
+/// Waits until no other question is on the screen. False when it need not be asked any more.
+fn Desk.take_turn(desk: Desk, wanted: () -> bool) -> bool {
     while !desk.asking.acquire_timeout(1, std.time.millis(100)) {
-        if desk.answers.is_closed() {
+        if desk.answers.is_closed() || !wanted() {
             return false
         }
     }
-    true
+    if wanted() {
+        return true
+    }
+    desk.asking.release(1)
+    false
 }
 
 /// Shows a question to whoever has the turn to ask, and waits for the answer.
-fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, move msg: Msg) -> Option<Reply> needs {
+fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, move msg: Msg, wanted: () -> bool) -> Option<Reply> needs {
     terminal.TermWakeSys,
     std.sys.Fs,
     std.sys.Process,
@@ -49,49 +56,153 @@ fn Desk.put(desk: Desk, ready: gambit.launch.Ready, kind: str, message: str, mov
         subject: kind.clone(),
         data: [("notification_type", gambit.hooks.text_value(kind)), ("title", gambit.hooks.text_value("Gambit")), ("message", gambit.hooks.text_value(message))],
     }, { => desk.answers.is_closed() }) }
-    match try desk.answers.recv() {
-        .Ok(reply) => .Some(reply),
-        .Err(_) => .None,
-    }
-}
-
-/// Decides about a call, for the conversation or an agent called `who`, and asks the user when the
-/// rules, the hooks and the mode do not say.
-fn Desk.judge(
-    desk: Desk,
-    ready: gambit.launch.Ready,
-    who: str,
-    call: gambit.providers.ToolCall,
-    limits: Vec<Vec<gambit.tools.Active>>,
-    advice: gambit.permissions.Advice,
-) -> gambit.agent.Verdict needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
-    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
-    facts.plan_only = gambit.tools.changes_plan(ready.agent.workspace, facts)
-    if ready.judge.outside_bounds(limits, facts) is .Some(reason) {
-        return .Deny(reason.clone())
-    }
-    let ruling = gambit.permissions.heed(ready.judge.ruling(facts), advice)
-    match gambit.permissions.decide(current_mode(desk.controls), ruling, facts) {
-        .Allow => .Allow,
-        .Deny(reason) => .Deny(reason.clone()),
-        .Ask { always, because } => {
-            let subject = question_for(Call { name: call.function.name.clone(), arguments: call.function.arguments.clone() })
-            let reply = desk.ask(ready, "permission_prompt", "Gambit needs your permission: ${subject}", Msg.Ask { question: Question {
-                who: who.clone(),
-                subject,
-                always: always.clone(),
-                because: because.clone(),
-                change: gambit.tools.preview(ready.agent.workspace, call.function.name, call.function.arguments),
-            } }) ?? Reply.Deny
-            if reply is .Always && always is .Some(rule) {
-                ready.judge.store.add(.Allow, rule, false) catch {
-                    error => tell(desk.line, Msg.Fault { text: error.message.clone() })
-                }
-            }
-            if reply is .Allow || reply is .Always { .Allow } else { .Deny("The user denied permission for ${facts.tool}.") }
+    loop {
+        match desk.answers.recv_timeout(100_000_000) {
+            .Ok(reply) => return .Some(reply.clone()),
+            .Err(.Closed) => return .None,
+            .Err(_) => if !wanted() {
+                tell(desk.line, .Withdraw)
+                return .None
+            },
         }
     }
 }
+
+/// Decides about a call as hooks, rules, the mode and the reviewer say, and tells the user what the
+/// reviewer did. Also answers with the tool as rules name it.
+fn Desk.assess(
+    desk: Desk,
+    ready: gambit.launch.Ready,
+    origin: gambit.agent.Origin,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+    advice: gambit.permissions.Advice,
+    stopped: () -> bool,
+) -> (gambit.permissions.Outcome, str) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    gambit.guardian.Reviewer,
+} {
+    let away = ready.judge.called_from(origin.root)
+    let judge: view gambit.permissions.Judge = ready.judge.unless(away)
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    facts.plan_only = gambit.tools.changes_plan(ready.agent.workspace, facts)
+    if judge.outside_bounds(limits, facts) is .Some(reason) {
+        return (.Deny(reason.clone()), facts.tool.clone())
+    }
+    let judged = gambit.guardian.decide(call, facts, origin, desk.review, stopped, { =>
+        gambit.guardian.Live { mode: current_mode(desk.controls), ruling: gambit.permissions.heed(judge.ruling(facts), advice), is_open: desk.board.is_open(origin.session) }
+    }, { =>
+        let (model, model_host) = desk.board.model()
+        gambit.guardian.Context { data_dir: ready.data_dir.clone(), model, model_host, board: .Some(desk.board) }
+    })
+    // Another conversation is not told what this one has cost, or what was decided in it.
+    let _ = desk.board.while_open(origin.session, { =>
+        if judged.usage is .Some(spent) {
+            tell(desk.line, Msg.Spent { usage: spent, context: 0 })
+        }
+        if !judged.warning.is_empty() {
+            tell(desk.line, Msg.Warn { text: judged.warning.clone() })
+        }
+        if !judged.note.is_empty() {
+            tell(desk.line, Msg.Note { text: judged.note.clone() })
+        }
+    })
+    (judged.outcome.clone(), facts.tool.clone())
+}
+
+/// Asks the user about a call, and keeps the rule when they always allow it.
+fn Desk.ask_permission(
+    desk: Desk,
+    ready: gambit.launch.Ready,
+    origin: gambit.agent.Origin,
+    call: gambit.providers.ToolCall,
+    tool: str,
+    always: Option<str>,
+    because: Option<str>,
+    wanted: () -> bool,
+) -> gambit.agent.Verdict needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+    let subject = question_for(Call { name: call.function.name.clone(), arguments: call.function.arguments.clone() })
+    let place = gambit.tools.Workspace { root: origin.root.clone(), ..ready.agent.workspace.clone() }
+    let answer = desk.ask(ready, "permission_prompt", "Gambit needs your permission: ${subject}", Msg.Ask { question: Question {
+        who: origin.who.clone(),
+        subject,
+        always: always.clone(),
+        because: because.clone(),
+        change: gambit.tools.preview(place, call.function.name, call.function.arguments),
+    } }, wanted)
+    let .Some(reply) = answer else { return .Deny(gambit.agent.CANCELLED_RESULT.clone()) }
+    if reply is .Always && always is .Some(rule) {
+        ready.judge.store.add(.Allow, rule, false) catch {
+            error => tell(desk.line, Msg.Fault { text: error.message.clone() })
+        }
+    }
+    if reply is .Allow || reply is .Always { .Allow } else { .Deny("The user denied permission for ${tool}.") }
+}
+
+/// Decides about a call of the conversation, with the user where that is needed.
+fn Desk.judge(
+    desk: Desk,
+    ready: gambit.launch.Ready,
+    session: str,
+    call: gambit.providers.ToolCall,
+    limits: Vec<Vec<gambit.tools.Active>>,
+    advice: gambit.permissions.Advice,
+) -> gambit.agent.Verdict needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    gambit.guardian.Reviewer,
+} {
+    let origin = gambit.agent.Origin { root: ready.agent.workspace.root.clone(), session: session.clone() }
+    let (outcome, tool) = desk.assess(ready, origin, call, limits, advice, { => is_stopping(desk.controls) })
+    match outcome {
+        .Allow => .Allow,
+        .Deny(reason) => .Deny(reason.clone()),
+        .Ask { always, because } => desk.ask_permission(ready, origin, call, tool, always, because, { => !is_stopping(desk.controls) }),
+    }
+}
+
+/// Decides about a call of an agent as far as that is possible without the user.
+fn Desk.judge_agent(desk: Desk, ready: gambit.launch.Ready, move ask: gambit.agent.Ask) -> gambit.agent.Step needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    http.HostLookup,
+} {
+    if ask.is_question {
+        return .User(gambit.agent.Pending { ask })
+    }
+    let (outcome, tool) = provide { gambit.guardian.Reviewer.Live(desk.board) } {
+        desk.assess(ready, ask.origin, ask.call, ask.limits, ask.advice, { => !desk.board.is_awaited(ask) })
+    }
+    match outcome {
+        .Allow => .Done(.Judged { verdict: .Allow }),
+        .Deny(reason) => .Done(.Judged { verdict: .Deny(reason.clone()) }),
+        .Ask { always, because } => .User(gambit.agent.Pending { ask, tool, always: always.clone(), because: because.clone() }),
+    }
+}
+
+/// Asks the user about what an agent wants, unless it does not matter any more: it was stopped, or
+/// another conversation was opened while others were asked.
+fn Desk.ask_for_agent(desk: Desk, ready: gambit.launch.Ready, pending: gambit.agent.Pending) -> gambit.agent.Response needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let ask = pending.ask
+    if ask.is_question {
+        return .Consulted { result: desk.consult(ready, ask.origin.who, ask.call, { => desk.is_wanted(ask) }) }
+    }
+    .Judged { verdict: desk.ask_permission(ready, ask.origin, ask.call, pending.tool, pending.always, pending.because, { => desk.is_wanted(ask) }) }
+}
+
+fn Desk.is_wanted(desk: Desk, ask: gambit.agent.Ask) -> bool { desk.board.is_awaited(ask) && desk.board.is_open(ask.origin.session) }
 
 fn said(text: str) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: text.clone(), ok: true } }
 
@@ -102,7 +213,7 @@ fn set_mode(controls: Controls, line: Line, mode: gambit.permissions.Mode) needs
     tell(line, Msg.ModeSet { mode })
 }
 
-fn Desk.review_plan(desk: Desk, ready: gambit.launch.Ready) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+fn Desk.review_plan(desk: Desk, ready: gambit.launch.Ready, wanted: () -> bool) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
     let place = ready.agent.workspace
     if !(current_mode(desk.controls) is .Plan) {
         return refused("You are not in Plan mode. This tool is only for leaving Plan mode after writing a Plan.")
@@ -111,7 +222,7 @@ fn Desk.review_plan(desk: Desk, ready: gambit.launch.Ready) -> gambit.tools.Tool
     if plan.is_empty() {
         return refused("No Plan file found at ${place.plan}. Write your Plan to this file before calling exitPlanMode.")
     }
-    let reply = desk.ask(ready, "permission_prompt", "Gambit needs your permission: Review the plan", Msg.ReviewPlan { plan: plan.clone() }) ?? Reply.Deny
+    let reply = desk.ask(ready, "permission_prompt", "Gambit needs your permission: Review the plan", Msg.ReviewPlan { plan: plan.clone() }, wanted) ?? Reply.Deny
     if !(reply is .Allow) {
         return refused("The user rejected the Plan and wants to keep planning. You are still in Plan mode. Ask what should be different if they have not said so.")
     }
@@ -123,11 +234,11 @@ fn Desk.review_plan(desk: Desk, ready: gambit.launch.Ready) -> gambit.tools.Tool
 }
 
 /// Asks whether to go on past the spending limit. All that wait there share one question.
-fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: str) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: str, wanted: () -> bool) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
     let args = std.json.decode<gambit.agent.LimitArgs>(arguments) catch { std.json.Bad { .. } => return refused("Bad arguments.") }
     let book = gambit.usage.Book { data_dir: ready.data_dir.clone(), session: args.session.clone() }
-    if !desk.take_turn() {
-        return refused("Gambit is closing.")
+    if !desk.take_turn(wanted) {
+        return refused("Nobody can be asked any more.")
     }
     defer desk.asking.release(1)
     // Someone else may have asked meanwhile.
@@ -147,7 +258,7 @@ fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: st
             gambit.tools.Choice { label: stop.clone(), description: "Stop the current work, background agents included. Nothing done so far is lost." },
         ],
     }
-    let answer = match desk.put(ready, "question", question.question, Msg.AskAll { who: who.clone(), questions: [question.clone()] }) {
+    let answer = match desk.put(ready, "question", question.question, Msg.AskAll { who: who.clone(), questions: [question.clone()] }, wanted) {
         .Some(.Answers(given)) => if given.is_empty() { "" } else { given[0].value.clone() },
         _ => "",
     }
@@ -162,21 +273,21 @@ fn Desk.at_limit(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: st
 /// Puts questions of plugins on the screen where no turn does so.
 layer Asker.AtDesk(desk: view Desk, ready: view gambit.launch.Ready): gambit.hooks.Asker needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
     fn ask(arguments: str) -> Option<str> {
-        let answer = desk.ask_dialog(ready, "", arguments)
+        let answer = desk.ask_dialog(ready, "", arguments, { => !is_stopping(desk.controls) })
         if answer.ok { .Some(answer.text.clone()) } else { .None }
     }
 }
 
-fn Desk.ask_dialog(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: str) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
+fn Desk.ask_dialog(desk: Desk, ready: gambit.launch.Ready, who: str, arguments: str, wanted: () -> bool) -> gambit.tools.ToolResult needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Process } {
     let dialog = gambit.tools.read_dialog(arguments) catch { error => return refused(error.message) }
-    match desk.ask(ready, "question", dialog.questions[0].question, Msg.AskDialog { who: who.clone(), dialog: dialog.clone() }) {
+    match desk.ask(ready, "question", dialog.questions[0].question, Msg.AskDialog { who: who.clone(), dialog: dialog.clone() }, wanted) {
         .Some(.Answers(given)) => said(dialog.answers_json(given)),
         _ => refused("The user did not answer."),
     }
 }
 
 /// Runs a call that only the user can answer, or that changes the mode with their consent.
-fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
+fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.providers.ToolCall, wanted: () -> bool) -> gambit.tools.ToolResult needs {
     terminal.TermWakeSys,
     std.sys.Fs,
     std.sys.Process,
@@ -190,14 +301,14 @@ fn Desk.consult(desk: Desk, ready: gambit.launch.Ready, who: str, call: gambit.p
             set_mode(desk.controls, desk.line, .Plan)
             said(gambit.tools.plan_start_text(ready.agent.workspace))
         }
-        "exitPlanMode" => desk.review_plan(ready),
-        name if name == gambit.tools.PLUGIN_QUESTION => desk.ask_dialog(ready, who, call.function.arguments),
-        "spendingLimit" => desk.at_limit(ready, who, call.function.arguments),
+        "exitPlanMode" => desk.review_plan(ready, wanted),
+        name if name == gambit.tools.PLUGIN_QUESTION => desk.ask_dialog(ready, who, call.function.arguments, wanted),
+        "spendingLimit" => desk.at_limit(ready, who, call.function.arguments, wanted),
         _ => {
             let questions = gambit.tools.read_questions(call.function.arguments) catch {
                 error => return refused(error.message)
             }
-            match desk.ask(ready, "question", questions[0].question, Msg.AskAll { who: who.clone(), questions: questions.clone() }) {
+            match desk.ask(ready, "question", questions[0].question, Msg.AskAll { who: who.clone(), questions: questions.clone() }, wanted) {
                 .Some(.Answers(given)) => said(gambit.tools.answers_text(questions, given)),
                 _ => refused("User cancelled the question."),
             }
