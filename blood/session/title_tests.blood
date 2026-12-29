@@ -92,3 +92,27 @@ test "titles from a message, from disk and from a fork have no controls or bidi 
         assert wide.len() <= MAX_TITLE && wide.ends_with(" (fork)") && wide.starts_with("é")
     }
 }
+
+/// Leaves half a record at the end, as a program that was killed does.
+priv fn break_off(session: Session) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(session.transcript_path())?
+    std.sys.write_text(session.transcript_path(), "${text}{\"kind\":\"message\",\"ro")?
+}
+
+test "what follows a half-written line is not lost with it" {
+    provide { Machine } {
+        let session = start("/data", "/repo")?
+        session.add_user("first")?
+        break_off(session)?
+        session.set_title("Mine")?
+        assert open("/data", "/repo", session.id)?.0.title == "Mine"
+        break_off(session)?
+        let (copy, _) = session.fork()?
+        assert open("/data", "/repo", copy.id)?.0.title == "Mine (fork)"
+        session.add_user("second")?
+        let texts: Vec<str> = session.records()?.filter({ one => one.role == "user" }).map { one => one.content.clone() }
+        assert texts == ["first", "second"]
+        // A whole file gets no empty lines.
+        assert !std.sys.Fs.read_text(copy.transcript_path())?.contains("\n\n")
+    }
+}
