@@ -9,7 +9,6 @@ pub const LIMIT_NS: u64 = 30_000_000_000
 pub const MAX_DENIALS: u64 = 3
 
 /// What the reviewer needs to know about the conversation it acts for.
-@derive(std.Eq, std.Show)
 pub struct Context {
     pub root: str,
     pub data_dir: str,
@@ -19,6 +18,12 @@ pub struct Context {
     pub model_host: Option<str> = .None,
     /// How long the reviewer may take.
     pub limit_ns: u64 = LIMIT_NS,
+    /// The board of the conversation, for its shared spending tally.
+    pub board: Option<gambit.agent.Board> = .None,
+    /// The most this run may cost, as `--max-cost` sets it.
+    pub max_cost: Option<f64> = .None,
+    /// What the conversation had cost before this run.
+    pub spent_before: f64 = 0.0,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -145,7 +150,26 @@ fn record_usage(context: Context, model: str, usage: gambit.providers.Usage) -> 
         return ""
     }
     let book = gambit.usage.Book { data_dir: context.data_dir.clone(), session: context.session.clone() }
-    book.record(gambit.usage.entry_of(.Review, "", model, usage))
+    match context.board {
+        .Some(board) => board.spend_review(context.data_dir, context.session, model, usage),
+        .None => book.record(gambit.usage.entry_of(.Review, "", model, usage)),
+    }
+}
+
+/// Whether the conversation has reached its limit, or the run its most, before a review is asked for.
+fn over_budget(context: Context) -> bool needs { std.sys.Fs } {
+    if context.data_dir.is_empty() || context.session.is_empty() {
+        return false
+    }
+    if context.board is .Some(board) {
+        return board.review_over_budget(context.data_dir, context.session, context.max_cost, context.spent_before)
+    }
+    let book = gambit.usage.Book { data_dir: context.data_dir.clone(), session: context.session.clone() }
+    let spent = gambit.usage.sum(book.entries()).cost
+    if context.max_cost is .Some(most) && spent - context.spent_before >= most {
+        return true
+    }
+    book.reached() is .Some(_)
 }
 
 /// Decides about one call as the rules, the mode and the reviewer say.
@@ -190,7 +214,7 @@ pub fn decide(
         return Judged { outcome: dropped(move live) }
     }
     let (enabled, chosen, denials) = watch.state.with { s => (s.enabled, s.model.clone(), s.denials) }
-    if !enabled || denials >= MAX_DENIALS || stopped() {
+    if !enabled || denials >= MAX_DENIALS || stopped() || over_budget(context) {
         return Judged { outcome: .Ask { always: always.clone(), because: because.clone() } }
     }
     let model = chosen ?? context.model.clone()

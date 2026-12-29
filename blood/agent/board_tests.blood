@@ -207,3 +207,22 @@ test "an agent that is stopped and written to before it begins runs once" {
         assert board.reopen("a", "go on", false) && called(board) == 1 && begins(board, 1) == 1 && begins(board, 1) == 0
     })
 }
+
+test "reviewer cost goes through the shared tally and stops at the limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ran = with_board({ board =>
+            let book = gambit.usage.Book { data_dir: "/d", session: "s" }
+            assert !board.review_over_budget("/d", "s", Option.Some(0.10), 0.0)
+            let problem = board.spend_review("/d", "s", "m", gambit.providers.Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.11 })
+            assert problem.is_empty()
+            assert board.review_over_budget("/d", "s", Option.Some(0.10), 0.0)
+            assert board.tally.with { mut tally => tally.spent(book) } == 0.11
+            assert book.entries().len() == 1 && book.entries()[0].source == "review"
+            assert book.set_limit(Option.Some(0.10))
+            assert board.review_over_budget("/d", "s", Option.None, 0.0)
+            // Another conversation's book does not count.
+            assert !board.review_over_budget("/d", "other", Option.Some(0.10), 0.0)
+        })
+        assert ran
+    }
+}

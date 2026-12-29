@@ -421,6 +421,41 @@ test "a denial tells the model why and not to go around it, and /approve allows 
 }
 
 
+
+test "the spending limit is checked before each review, and reviewer cost is counted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let ctx = Context { root: "/w", data_dir: "/d", session: "s", model: "m", max_cost: .Some(0.10) }
+        let run = bash("npm test")
+        let facts = facts_of(run)
+        provide { Fake(ALLOW.clone(), seen) } {
+            assert decide(run, facts, ctx, watch, { => false }, { => live_for(.Normal, .None) }).outcome is .Allow
+            assert count(seen) == 1
+            let over = decide(run, facts, ctx, watch, { => false }, { => live_for(.Normal, .None) })
+            assert over.outcome is .Ask { because: .None, .. } && over.note.is_empty() && count(seen) == 1
+        }
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+
+        // The conversation's own spending limit works the same way.
+        let seen = empty_seen()
+        let slot = std.sync.Mutex.new(State.new(true, .None))
+        let watch = Watch { state: slot }
+        let book = gambit.usage.Book { data_dir: "/lim", session: "s" }
+        assert book.set_limit(.Some(0.10))
+        let ctx = Context { root: "/w", data_dir: "/lim", session: "s", model: "m" }
+        provide { Fake(ALLOW.clone(), seen) } {
+            assert decide(run, facts, ctx, watch, { => false }, { => live_for(.Normal, .None) }).outcome is .Allow
+            let over = decide(run, facts, ctx, watch, { => false }, { => live_for(.Normal, .None) })
+            assert over.outcome is .Ask { because: .None, .. } && count(seen) == 1
+        }
+        let _ = std.sync.Mutex.into_inner(move seen)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
 test "an approval belongs to its folder, agent and conversation, and the reviewer sees the agent's folder" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let seen = empty_seen()
