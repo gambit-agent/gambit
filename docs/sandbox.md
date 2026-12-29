@@ -5,7 +5,7 @@
 | System | |
 |---|---|
 | Linux, WSL | Works, with [bubblewrap](https://github.com/containers/bubblewrap) |
-| macOS | Hardly tested. It has run in Gambit's own tests, but nobody has worked with it yet. `/sandbox` still calls it "not yet tested" |
+| macOS | Hardly tested. Gambit's own tests of it pass on a Mac, but nobody has worked with it yet. `/sandbox` still calls it "not yet tested" |
 | Windows | **There is none.** Leave the setting off there, or every command is refused until you allow it to run without the sandbox. Use WSL, a container or a separate account instead |
 
 ## Turn it on
