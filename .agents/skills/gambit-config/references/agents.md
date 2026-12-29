@@ -36,7 +36,7 @@ Read the diff first. Report only problems you can point to in the code.
 
 ## Tools
 
-- Names of Gambit or Claude Code: `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, `slashCommand`, `activateSkill`, `writeMemory`, `spawnAgent`, `runAgents`, `sendMessage`, `askUserQuestion`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `waitForTasks`, `cancelTask`, `runScript`.
+- Names of Gambit or Claude Code: `read`, `viewImage`, `glob`, `grep`, `lsp`, `edit`, `write`, `patchFile`, `bash`, `writeStdin`, `webFetch`, `webSearch`, `slashCommand`, `activateSkill`, `writeMemory`, `spawnAgent`, `runAgents`, `sendMessage`, `askUserQuestion`, `readTaskOutput`, `listTasks`, `getTaskStatus`, `waitForTasks`, `cancelTask`, `runScript`.
 - `Edit` and `Write` include `patchFile`; `Agent` stands for all three tools that start and reach agents.
 - Only `Bash` can be limited: `Bash(git diff:*)`. Any other entry with parentheses is left out, so the agent does not get that tool.
 - `mcp__github` stands for a whole server, `mcp__github__create_issue` for one tool. Plugins go the same way: `plugin__jira`, `plugin__jira__find`.

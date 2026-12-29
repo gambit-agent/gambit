@@ -2,7 +2,7 @@
 
 ## Slash commands
 
-Markdown files in `.gambit/commands/` of the workspace and in `~/.gambit/commands/`, also in subfolders: `git/commit.md` is `/git/commit`, and `/commit` while only one has that name. A command of the project hides the user's with the same file name. Built-in commands come first, except that an own `review` replaces `/review`.
+Markdown files in `.gambit/commands/` of the workspace and in `~/.gambit/commands/`, also in subfolders: `git/commit.md` is `/git/commit`, and `/commit` while only one has that name. A command of the project hides the user's with the same file name. Built-in commands come first, except that an own `review` replaces `/review`. Until the folder is trusted, a command of the project does neither.
 
 ```markdown
 ---

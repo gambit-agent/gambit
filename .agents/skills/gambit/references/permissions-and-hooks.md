@@ -46,7 +46,7 @@ Off unless turned on with `/auto-review on` (`autoReview` in `config.json`). Whe
 
 ## Sandbox
 
-Off unless `"sandbox": true` is in `config.json`. Commands the model runs with `bash` then write only in the workspace and temporary folders, and have no network. It uses bubblewrap (`bwrap`) on Linux and `sandbox-exec` on macOS (not tested yet). There is none for Windows: while it is on there, each command has to be allowed to run without it. `{"enabled": true, "network": true, "writable": ["/var/build"]}` opens more. The model can ask to run a command outside of it, which the user always has to allow, also in Auto-accept. `/sandbox` shows how it stands. It does not confine what the user types after `!`, hooks, plugins or MCP servers.
+Off unless `"sandbox": true` is in `config.json`. Commands the model runs with `bash` then write only in the workspace and temporary folders, and have no network. It uses bubblewrap (`bwrap`) on Linux and `sandbox-exec` on macOS (not tested yet). There is none for Windows: while it is on there, each command has to be allowed to run without it. `{"enabled": true, "network": true, "writable": ["/var/build"]}` opens more. The model can ask to run a command outside of it, which the user has to allow, also in Auto-accept, unless a rule names the command, such as `Bash(npm install:*)`. The same goes for adding an MCP server, which runs outside. `/sandbox` shows how it stands. It does not confine what the user types after `!`, hooks, plugins, MCP servers or language servers.
 
 ## Trusted folders
 

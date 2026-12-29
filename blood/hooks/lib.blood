@@ -15,6 +15,8 @@ pub struct Occasion {
     /// The tool and its arguments as JSON, for tool events.
     pub tool: str = "",
     pub arguments: str = "",
+    /// For text typed into a command: the whole line, with the pieces typed before. See `CallFacts`.
+    pub typed: Vec<str> = [],
     /// What the hooks are told besides what they are always told.
     pub data: Vec<(str, std.json.Value)> = [],
     /// The agent it happens in, and its role. Empty for the conversation itself.
@@ -89,8 +91,14 @@ pub fn matches_tool(matcher: str, name: str) -> bool {
     regex.is_match(pattern, tool) || regex.is_match(pattern, claude_name(tool))
 }
 
+/// Whether a call types text into a command. For hooks that is a command, too: in an open shell it is.
+fn types_text(facts: gambit.tools.CallFacts) -> bool { facts.tool == "writeStdin" && !facts.only_listens() }
+
+/// What `types_text` types, as the command that hooks look at.
+fn typed_command(facts: gambit.tools.CallFacts) -> str { std.text.join(if facts.typed.is_empty() { [facts.command.clone()] } else { facts.typed.clone() }, "\n") }
+
 /// Whether a matcher means a call. One through `call-mcp-tool` is also one of the server's tool.
-fn matches_call(matcher: str, facts: gambit.tools.CallFacts) -> bool { matches_tool(matcher, facts.tool) || (!facts.also.is_empty() && matches_tool(matcher, facts.also)) }
+fn matches_call(matcher: str, facts: gambit.tools.CallFacts) -> bool { matches_tool(matcher, facts.tool) || (types_text(facts) && matches_tool(matcher, "bash")) || (!facts.also.is_empty() && matches_tool(matcher, facts.also)) }
 
 /// What the server's tool gets of a call through `call-mcp-tool`; otherwise the arguments as they are.
 fn inner_arguments(facts: gambit.tools.CallFacts, arguments: str) -> str {
@@ -99,6 +107,17 @@ fn inner_arguments(facts: gambit.tools.CallFacts, arguments: str) -> str {
     }
     let given = std.json.Value.parse(arguments) ?? std.json.Value.Null
     if field(given, "arguments") is .Some(inner) { inner.encode() } else { "{}" }
+}
+
+fn without_field(value: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) != name {
+            out.push(keys.get(i).clone(), values.get(i).clone())
+        }
+    }
+    out.finish()
 }
 
 /// The arguments of the whole call, with others for the server's tool.
@@ -448,7 +467,16 @@ fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, fold
     if !about.tool.is_empty() {
         told.push("tool_name", text_value(if facts.also.is_empty() { claude_name(facts.tool) } else { facts.also.clone() }))
         told.push("gambit_tool", text_value(facts.tool))
-        told.push("tool_input", hook_input(inner_arguments(facts, about.arguments)))
+        let input = hook_input(inner_arguments(facts, about.arguments))
+        if types_text(facts) && without_field(input, "command") is .Object { keys, values } {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                out.push(keys.get(i).clone(), values.get(i).clone())
+            }
+            out.push("command", text_value(typed_command(facts)))
+            input = out.finish()
+        }
+        told.push("tool_input", input)
     }
     for (key, value) in about.data {
         told.push(key, if result is .Some(text) && has_result(about.event) && is_result_key(key) { text_value(text) } else { value.clone() })
@@ -462,6 +490,7 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
     let result: Option<str> = .None
     let input: str = ""
     let facts = gambit.tools.call_facts(about.tool, about.arguments)
+    facts.typed = about.typed.clone()
     let folder = if about.folder.is_empty() { hooks.root.clone() } else { about.folder.clone() }
     for hook in hooks.list {
         if hook.event != about.event || stopped() {
@@ -502,8 +531,15 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
         }
     }
     let outcome = combine(outcomes)
+    if outcome.arguments is .Some(changed) && types_text(facts) {
+        // It can have pieces that were typed already, so nothing but the text itself is changed here.
+        if field(std.json.Value.parse(changed) ?? std.json.Value.Null, "command") is .Some(other) && other.as_str() is .Some(text) && text != typed_command(facts) {
+            outcome.blocked = .Some("it wants this instead of the text: ${text}")
+        }
+    }
     if outcome.arguments is .Some(changed) {
-        let inner = tool_input(std.json.Value.parse(changed) ?? std.json.Value.Null, inner_arguments(facts, about.arguments))
+        let given = std.json.Value.parse(changed) ?? std.json.Value.Null
+        let inner = tool_input(if types_text(facts) { without_field(given, "command") } else { given }, inner_arguments(facts, about.arguments))
         outcome.arguments = .Some(outer_arguments(facts, about.arguments, inner))
     }
     outcome

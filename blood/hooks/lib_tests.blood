@@ -138,3 +138,28 @@ test "hooks run in the project and get the call on their input" {
         assert waits.run(.None, command("ls"), { => false }) == Outcome {}
     }
 }
+
+priv fn types(text: str, typed: Vec<str>) -> Occasion { Occasion { event: "PreToolUse", tool: "writeStdin", arguments: std.json.encode(gambit.tools.WriteStdinArgs { taskId: "t1", text: text.clone() }), typed: typed.clone() } }
+
+test "hooks for Bash hear what is typed into a command, as the whole line" {
+    provide { Asker.Nobody, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-typed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let bash = gambit.paths.bash_program()
+        let guard = Hooks { bash: bash.clone(), ..single(root, "PreToolUse", "{\"command\":\"cat > \\\"$$GAMBIT_PROJECT_DIR/seen.json\\\"; if grep -q forbidden \\\"$$GAMBIT_PROJECT_DIR/seen.json\\\"; then echo no >&2; exit 2; fi\"}", "Bash") }
+        assert guard.run(.None, types("echo forbidden\n", []), { => false }).blocked == .Some("no")
+        // The first half was typed before.
+        assert guard.run(.None, types("den\n", ["echo forbidden\n"]), { => false }).blocked == .Some("no")
+        let input = std.json.Value.parse(std.sys.Fs.read_text(gambit.paths.join(root, "seen.json"))?)?
+        let given = field(input, "tool_input") ?? std.json.Value.Null
+        assert text_field(input, "tool_name") == "writeStdin" && text_field(given, "text") == "den\n" && text_field(given, "command") == "echo forbidden\n"
+        assert guard.run(.None, types("ls\n", []), { => false }) == Outcome {}
+        // Only reading what a command says is no command.
+        std.sys.Fs.remove(gambit.paths.join(root, "seen.json"))?
+        assert guard.run(.None, types("", []), { => false }) == Outcome {} && !std.sys.Fs.exists(gambit.paths.join(root, "seen.json"))?
+        // A hook that wants another command cannot take back what was typed, so nothing is typed.
+        let other = Hooks { bash, ..single(root, "PreToolUse", "{\"command\":\"echo '{\\\"hookSpecificOutput\\\":{\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{\\\"command\\\":\\\"rtk ls\\\"}}}'\"}", "Bash") }
+        assert (other.run(.None, types("ls\n", []), { => false }).blocked ?? "").contains("rtk ls")
+    }
+}

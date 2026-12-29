@@ -448,6 +448,19 @@ test "what Bedrock's answers say is not counted as thinking" {
     assert kept_thinking(Message { original: .Some(Original { model: model.clone(), items }), ..assistant_message(.Some("a long answer"), []) }, model) == 5
 }
 
+test "ids of calls from other models are made to fit Claude, the same in the call and its result" {
+    assert claude_id("toolu_01-aB") == "toolu_01-aB" && claude_id("functions.read:0") != claude_id("functions.read:1") && claude_id("").len() > 5
+    let request = ChatRequest { model: "", messages: [user_message("hi"), assistant_message(.None, [ToolCall { id: "functions.read:0", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } }]), tool_message("functions.read:0", "")] }
+    let id = claude_id("functions.read:0")
+    let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    let body = bedrock_body(ChatRequest { model: model.id(), ..request.clone() }, model)
+    assert bedrock_field(body, "messages.1.content.0.toolUse.toolUseId") == "\"${id}\"" && bedrock_field(body, "messages.2.content.0.toolResult.toolUseId") == "\"${id}\""
+    // A command without output would otherwise end the conversation.
+    assert bedrock_field(body, "messages.2.content.0.toolResult.content.0.text") == "\"(no output)\""
+    let claude = messages_body(ChatRequest { model: "anthropic:claude-opus-5-6", ..request }, model_name("anthropic:claude-opus-5-6"))
+    assert bedrock_field(claude, "messages.1.content.0.id") == "\"${id}\"" && bedrock_field(claude, "messages.2.content.0.tool_use_id") == "\"${id}\""
+}
+
 test "Bedrock gets no empty texts, which it refuses" {
     let picture = Picture { name: "a.png", mime: "image/png", data: "aGk=" }
     let request = ChatRequest {

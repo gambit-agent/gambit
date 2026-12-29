@@ -84,7 +84,8 @@ Or set the folders and the network yourself:
 These rules cover everything the model starts with `bash`: foreground commands, `background: true`,
 commands of agents (including agents in worktrees), and commands a `runScript` or workflow runs.
 Commands you type after `!`, your own hooks, and Gambit's own file tools are not inside this
-sandbox; the file tools already stay within the workspace. In an agent's worktree, the worktree is
+sandbox; the file tools already stay within the workspace, never change what is in `.git`, and ask
+before they change hooks, plugins or rules in `.gambit`. In an agent's worktree, the worktree is
 the writable folder; its git metadata lives in the main repository, outside the writable folders, so
 `git status` and `git diff` work there while `git add` and `git commit` fail unless the main
 repository is added to `writable`.
@@ -160,7 +161,8 @@ names with a `=` in them whole. Settings you pass that way yourself are kept.
 
 The worktree of an agent is the exception. `git worktree add` and `git add` for it follow attributes
 and filters as your own git does, or files of Git LFS would arrive as pointers and scripts with the
-wrong line ends. A sandboxed command cannot change `.git/config`, so these filters are your own.
+wrong line ends. Neither a sandboxed command nor the file tools can change
+`.git/config`, so these filters are your own.
 Monitors and hooks stay off, also hooks that are named in the settings (git 2.54), and filters of
 repositories nested in the worktree do not run. A filter is still found along `PATH`: if a folder of
 the project is on it, give filters a full path.
@@ -193,6 +195,10 @@ with no user to ask (`gambit -p`) it is refused.
   `~/.gambit`. Reading is allowed everywhere by design; deny rules of `read` do not stop a program.
 - **Commands outside the model's `bash`.** `!` commands and hooks run with your account, outside
   the sandbox.
+- **MCP servers and language servers.** They run with your account, outside the sandbox. While the
+  sandbox is on, the model can therefore only add an MCP server (`add-mcp-server`) after asking you,
+  in every mode. A language server can run code of the project, such as the build script of a Rust
+  crate with `rust-analyzer`; `"lsp": false` in `config.json` turns them off.
 - **macOS enforcement** has not been run on a Mac yet; only its generated profile and arguments are
   tested on every system, and `/sandbox` says so.
 - **Code you run elsewhere.** Run untrusted code in a container or as a separate user.
