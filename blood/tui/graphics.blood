@@ -421,51 +421,322 @@ pub fn kitty_place_into(
     out.push_str(",C=1,q=2\u{1b}\\")
 }
 
-/// A palette entry of the Sixel encoder: the 216 colors of a 6x6x6 cube, then 40 greys.
-fn sixel_rgb(reg: u8) -> (u8, u8, u8) {
-    if reg < 216 {
-        let r = reg / 36
-        let g = (reg / 6) % 6
-        let b = reg % 6
-        let levels: [u8; 6] = [0, 51, 102, 153, 204, 255]
-        (levels[r.to_u64()], levels[g.to_u64()], levels[b.to_u64()])
+/// A palette chosen for one raster: exact colours when there are 256 or fewer, otherwise boxes of
+/// a 5-bit histogram split by median cut.
+pub struct SixelPalette {
+    pub colors: Vec<u32> = [],
+    exact: bool = false,
+    sorted_keys: Vec<u32> = [],
+    sorted_index: Vec<u8> = [],
+    by_bin: Vec<u16> = [],
+}
+
+@derive(std.Default, Copy)
+struct SixelBin {
+    count: u32 = 0,
+    r: u32 = 0,
+    g: u32 = 0,
+    b: u32 = 0,
+}
+
+@derive(std.Default, Copy)
+struct CutBox {
+    start: u64 = 0,
+    end: u64 = 0,
+    r_lo: u8 = 0,
+    r_hi: u8 = 0,
+    g_lo: u8 = 0,
+    g_hi: u8 = 0,
+    b_lo: u8 = 0,
+    b_hi: u8 = 0,
+    count: u64 = 0,
+    r_sum: u64 = 0,
+    g_sum: u64 = 0,
+    b_sum: u64 = 0,
+}
+
+fn sixel_pixel(rgba: [u8], i: u64, bg: u32) -> (u8, u8, u8) {
+    let p = i * 4
+    let r = rgba[p].to_u32()
+    let g = rgba[p + 1].to_u32()
+    let b = rgba[p + 2].to_u32()
+    let a = rgba[p + 3].to_u32()
+    if a == 255 {
+        (r.to_u8(), g.to_u8(), b.to_u8())
     } else {
-        let v = ((reg.to_u32() - 216) * 255 / 39).to_u8()
-        (v, v, v)
+        let bg_r = (bg >> 16) & 255
+        let bg_g = (bg >> 8) & 255
+        let bg_b = bg & 255
+        (
+            ((r * a + bg_r * (255 - a) + 127) / 255).to_u8(),
+            ((g * a + bg_g * (255 - a) + 127) / 255).to_u8(),
+            ((b * a + bg_b * (255 - a) + 127) / 255).to_u8(),
+        )
     }
 }
 
-/// Encodes a raster as a Sixel DCS sequence, put over `bg` where it is transparent.
-pub fn sixel_into(mut out: std.bytes.Bytes, raster: gambit.pictures.Raster, bg: u32) {
+@overflow(wrap)
+fn sixel_color_hash(rgb: u32) -> u64 {
+    ((rgb * 2654435761u32) >> 22).to_u64()
+}
+
+fn sixel_bin_of(r: u8, g: u8, b: u8) -> u64 {
+    ((r.to_u64() >> 3) << 10) | ((g.to_u64() >> 3) << 5) | (b.to_u64() >> 3)
+}
+
+fn sixel_exact_palette(move colors: Vec<u32>) -> SixelPalette {
+    let sorted_keys = colors.clone()
+    sorted_keys.sort()
+    let sorted_index: Vec<u8> = []
+    for ki in 0..sorted_keys.len() {
+        let key = sorted_keys[ki]
+        let at = 0u64
+        for i in 0..colors.len() {
+            if colors[i] == key {
+                at = i
+            }
+        }
+        sorted_index.push(at.to_u8())
+    }
+    SixelPalette { colors, exact: true, sorted_keys, sorted_index, by_bin: [] }
+}
+
+/// The palette of a raster, put over `bg` where it is transparent.
+pub fn sixel_palette(raster: gambit.pictures.Raster, bg: u32) -> SixelPalette {
+    sixel_palette_of(raster.rgba.view_of(), raster.w.to_u64() * raster.h.to_u64(), bg)
+}
+
+priv fn sixel_palette_of(rgba: [u8], count: u64, bg: u32) -> SixelPalette {
+    if count == 0 {
+        return SixelPalette {}
+    }
+    // Up to 256 exact colours keep them as they are.
+    let keys: Vec<u32> = Vec.filled<u32>(1024u64, 0xffff_ffffu32)
+    let exact_colors: Vec<u32> = []
+    let all_exact = for i in 0..count {
+        let (r, g, b) = sixel_pixel(rgba, i, bg)
+        let rgb = r.to_u32() << 16 | g.to_u32() << 8 | b.to_u32()
+        let slot = sixel_color_hash(rgb) & 1023
+        while keys[slot] != 0xffff_ffffu32 && keys[slot] != rgb {
+            slot = (slot + 1) & 1023
+        }
+        if keys[slot] == 0xffff_ffffu32 {
+            keys[slot] = rgb
+            if exact_colors.len() >= 256 {
+                break false
+            }
+            exact_colors.push(rgb)
+        }
+    } else {
+        true
+    }
+    if all_exact {
+        return sixel_exact_palette(move exact_colors)
+    }
+    // Many colours: median cut over a 5-bit histogram, averaging the colours of each box.
+    let bins: Vec<SixelBin> = Vec.filled<SixelBin>(32768u64, SixelBin {})
+    for i in 0..count {
+        let (r, g, b) = sixel_pixel(rgba, i, bg)
+        let bin = sixel_bin_of(r, g, b)
+        let old = bins[bin]
+        bins[bin] = SixelBin { count: old.count + 1, r: old.r + r.to_u32(), g: old.g + g.to_u32(), b: old.b + b.to_u32() }
+    }
+    let order: Vec<u16> = Vec.with_capacity<u16>(4096u64)
+    for bin in 0..32768u64 {
+        if bins[bin].count > 0 {
+            order.push(bin.to_u16())
+        }
+    }
+    if order.is_empty() {
+        return SixelPalette {}
+    }
+    let boxes: Vec<CutBox> = [sixel_box(order.view_of(), bins, 0, order.len())]
+    let tmp: Vec<u16> = Vec.filled<u16>(order.len(), 0u16)
+    while boxes.len() < 256 {
+        let best: i64 = -1
+        let best_range = 0u16
+        let best_axis = 0u8
+        let best_count = 0u64
+        for bi in 0..boxes.len() {
+            let bx = boxes[bi]
+            let rr = (bx.r_hi - bx.r_lo).to_u16()
+            let gg = (bx.g_hi - bx.g_lo).to_u16()
+            let bb = (bx.b_hi - bx.b_lo).to_u16()
+            let range = std.num.max(rr, std.num.max(gg, bb))
+            if range == 0 {
+                continue
+            }
+            let axis: u8 = if rr >= gg && rr >= bb { 0 } else if gg >= bb { 1 } else { 2 }
+            if best < 0 || range > best_range || (range == best_range && bx.count > best_count) {
+                best = bi.to_i64()
+                best_range = range
+                best_axis = axis
+                best_count = bx.count
+            }
+        }
+        if best < 0 {
+            break
+        }
+        let bi = best.to_u64()
+        let bx = boxes[bi]
+        let len = bx.end - bx.start
+        let counts: [u32; 32] = [0u32; 32]
+        for p in bx.start..bx.end {
+            let key = sixel_axis_key(order[p].to_u64(), best_axis)
+            counts[key] += 1
+        }
+        let next: [u32; 32] = [0u32; 32]
+        let acc: u32 = 0
+        for k in 0..32u64 {
+            next[k] = acc
+            acc += counts[k]
+        }
+        for p in bx.start..bx.end {
+            let bin = order[p]
+            let key = sixel_axis_key(bin.to_u64(), best_axis)
+            let at = next[key].to_u64()
+            tmp[at] = bin
+            next[key] += 1
+        }
+        for j in 0..len {
+            order[bx.start + j] = tmp[j]
+        }
+        let half = (bx.count + 1) / 2
+        let acc_count = 0u64
+        let split = bx.start + 1
+        for p in bx.start..bx.end {
+            acc_count += bins[order[p].to_u64()].count.to_u64()
+            if acc_count >= half {
+                split = p + 1
+                break
+            }
+        }
+        if split <= bx.start {
+            split = bx.start + 1
+        }
+        if split >= bx.end {
+            split = bx.end - 1
+        }
+        let left = sixel_box(order.view_of(), bins, bx.start, split)
+        let right = sixel_box(order.view_of(), bins, split, bx.end)
+        boxes[bi] = left
+        boxes.push(right)
+    }
+    let colors: Vec<u32> = []
+    for bi in 0..boxes.len() {
+        let bx = boxes[bi]
+        let bx_count = std.num.max(bx.count, 1)
+        let r = std.num.min(255u64, (bx.r_sum + bx_count / 2) / bx_count).to_u32()
+        let g = std.num.min(255u64, (bx.g_sum + bx_count / 2) / bx_count).to_u32()
+        let b = std.num.min(255u64, (bx.b_sum + bx_count / 2) / bx_count).to_u32()
+        colors.push(r << 16 | g << 8 | b)
+    }
+    let by_bin: Vec<u16> = Vec.filled<u16>(32768u64, 0xffffu16)
+    for bi in 0..boxes.len() {
+        let bx = boxes[bi]
+        for p in bx.start..bx.end {
+            by_bin[order[p].to_u64()] = bi.to_u16()
+        }
+    }
+    SixelPalette { colors, exact: false, sorted_keys: [], sorted_index: [], by_bin }
+}
+
+fn sixel_axis_key(bin: u64, axis: u8) -> u64 {
+    if axis == 0 {
+        (bin >> 10) & 31
+    } else if axis == 1 {
+        (bin >> 5) & 31
+    } else {
+        bin & 31
+    }
+}
+
+fn sixel_box(order: [u16], bins: Vec<SixelBin>, start: u64, end: u64) -> CutBox {
+    let r_lo = 255u8
+    let r_hi = 0u8
+    let g_lo = 255u8
+    let g_hi = 0u8
+    let b_lo = 255u8
+    let b_hi = 0u8
+    let count = 0u64
+    let r_sum = 0u64
+    let g_sum = 0u64
+    let b_sum = 0u64
+    for p in start..end {
+        let bin = order[p].to_u64()
+        let rb = ((bin >> 10) & 31).to_u8()
+        let gb = ((bin >> 5) & 31).to_u8()
+        let bb = (bin & 31).to_u8()
+        r_lo = std.num.min(r_lo, rb)
+        r_hi = std.num.max(r_hi, rb)
+        g_lo = std.num.min(g_lo, gb)
+        g_hi = std.num.max(g_hi, gb)
+        b_lo = std.num.min(b_lo, bb)
+        b_hi = std.num.max(b_hi, bb)
+        let cur = bins[bin]
+        count += cur.count.to_u64()
+        r_sum += cur.r.to_u64()
+        g_sum += cur.g.to_u64()
+        b_sum += cur.b.to_u64()
+    }
+    CutBox { start, end, r_lo, r_hi, g_lo, g_hi, b_lo, b_hi, count, r_sum, g_sum, b_sum }
+}
+
+fn sixel_palette_index(palette: SixelPalette, r: u8, g: u8, b: u8) -> u8 {
+    let rgb = r.to_u32() << 16 | g.to_u32() << 8 | b.to_u32()
+    if palette.exact {
+        let keys = palette.sorted_keys.view_of()
+        let lo = 0u64
+        let hi = keys.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let key = keys[mid]
+            if key == rgb {
+                return palette.sorted_index[mid]
+            } else if key < rgb {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+    }
+    let bin = sixel_bin_of(r, g, b)
+    if bin < palette.by_bin.len() {
+        let slot = palette.by_bin[bin]
+        if slot != 0xffffu16 {
+            return slot.to_u8()
+        }
+    }
+    let best = 0u8
+    let best_d = 1_000_000_000u32
+    for i in 0..palette.colors.len() {
+        let c = palette.colors[i]
+        let dr = ((c >> 16) & 255).to_i32() - r.to_i32()
+        let dg = ((c >> 8) & 255).to_i32() - g.to_i32()
+        let db = (c & 255).to_i32() - b.to_i32()
+        let d = (dr * dr + dg * dg + db * db).to_u32()
+        if d < best_d {
+            best_d = d
+            best = i.to_u8()
+        }
+    }
+    best
+}
+
+/// Encodes a raster with a palette taken from the whole picture, put over `bg` where it is
+/// transparent.
+pub fn sixel_into_palette(mut out: std.bytes.Bytes, raster: gambit.pictures.Raster, bg: u32, palette: SixelPalette) {
     let w = raster.w.to_u64()
     let h = raster.h.to_u64()
     if w == 0 || h == 0 {
         return
     }
-    let (bg_r, bg_g, bg_b) = ((bg >> 16) & 255, (bg >> 8) & 255, bg & 255)
     let count = w * h
     let idx = Vec.with_capacity<u8>(count)
     let used: [bool; 256] = [false; 256]
     for i in 0..count {
-        let p = i * 4
-        let r = raster.rgba[p].to_u32()
-        let g = raster.rgba[p + 1].to_u32()
-        let b = raster.rgba[p + 2].to_u32()
-        let a = raster.rgba[p + 3].to_u32()
-        let rr = if a == 255 { r } else { (r * a + bg_r * (255 - a) + 127) / 255 }
-        let gg = if a == 255 { g } else { (g * a + bg_g * (255 - a) + 127) / 255 }
-        let bb = if a == 255 { b } else { (b * a + bg_b * (255 - a) + 127) / 255 }
-        let mx = std.num.max(rr, std.num.max(gg, bb))
-        let mn = std.num.min(rr, std.num.min(gg, bb))
-        let reg: u8 = if mx - mn < 24 {
-            let luma = (rr * 30 + gg * 59 + bb * 11) / 100
-            (216 + (luma * 39 + 127) / 255).to_u8()
-        } else {
-            let rq = (rr * 5 + 127) / 255
-            let gq = (gg * 5 + 127) / 255
-            let bq = (bb * 5 + 127) / 255
-            (rq * 36 + gq * 6 + bq).to_u8()
-        }
+        let (r, g, b) = sixel_pixel(raster.rgba.view_of(), i, bg)
+        let reg = sixel_palette_index(palette, r, g, b)
         idx.push(reg)
         used[reg.to_u64()] = true
     }
@@ -482,15 +753,18 @@ pub fn sixel_into(mut out: std.bytes.Bytes, raster: gambit.pictures.Raster, bg: 
     out.push_byte(';')
     out.push_u64(h)
     for reg in regs {
-        let (r, g, b) = sixel_rgb(reg)
+        let color = palette.colors[reg.to_u64()]
+        let r = ((color >> 16) & 255).to_u64()
+        let g = ((color >> 8) & 255).to_u64()
+        let b = (color & 255).to_u64()
         out.push_byte('#')
         out.push_u64(reg.to_u64())
         out.push_str(";2;")
-        out.push_u64(((r.to_u64() * 100 + 127) / 255))
+        out.push_u64((r * 100 + 127) / 255)
         out.push_byte(';')
-        out.push_u64(((g.to_u64() * 100 + 127) / 255))
+        out.push_u64((g * 100 + 127) / 255)
         out.push_byte(';')
-        out.push_u64(((b.to_u64() * 100 + 127) / 255))
+        out.push_u64((b * 100 + 127) / 255)
     }
     let nregs = regs.len()
     let masks = Vec.filled<u8>(nregs * w, 0u8)
@@ -545,6 +819,12 @@ pub fn sixel_into(mut out: std.bytes.Bytes, raster: gambit.pictures.Raster, bg: 
     out.push_str("\u{1b}\\")
 }
 
+/// Encodes a raster as a Sixel DCS sequence, put over `bg` where it is transparent.
+pub fn sixel_into(mut out: std.bytes.Bytes, raster: gambit.pictures.Raster, bg: u32) {
+    let palette = sixel_palette(raster, bg)
+    sixel_into_palette(mut out, raster, bg, palette)
+}
+
 /// One image that has been sent or prepared.
 struct Asset {
     id: u32,
@@ -559,7 +839,9 @@ struct Asset {
     sixel_rows: u32 = 0,
     sixel_w: u32 = 0,
     sixel_h: u32 = 0,
+    sixel_bg: u32 = 0,
     sixel_rgba: Vec<u8> = [],
+    sixel_palette: SixelPalette = SixelPalette {},
 }
 
 /// What the terminal holds of the images, and what the last frame drew.
@@ -821,18 +1103,28 @@ fn ensure_kitty(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, 
 }
 
 /// Prepares the full raster of an image for Sixel.
-fn ensure_sixel(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> bool {
+fn ensure_sixel(mut g: Graphics, index: u64, cols: u32, rows: u32, cell_w: u32, cell_h: u32, bg: u32) -> bool {
     if g.assets[index].sixel_cols == cols && g.assets[index].sixel_rows == rows && g.assets[index].sixel_w > 0 {
+        if g.assets[index].sixel_bg != bg {
+            let pixels = g.assets[index].sixel_w.to_u64() * g.assets[index].sixel_h.to_u64()
+            let palette = sixel_palette_of(g.assets[index].sixel_rgba.view_of(), pixels, bg)
+            g.assets[index].sixel_palette = palette
+            g.assets[index].sixel_bg = bg
+        }
         return true
     }
     let picture = g.assets[index].picture.clone()
     let (w, h) = target_pixels(cols, rows, cell_w, cell_h)
     let .Some(raster) = gambit.pictures.raster(picture, w, h) else { return false }
+    let pixels = raster.w.to_u64() * raster.h.to_u64()
+    let palette = sixel_palette_of(raster.rgba.view_of(), pixels, bg)
     g.assets[index].sixel_cols = cols
     g.assets[index].sixel_rows = rows
     g.assets[index].sixel_w = raster.w
     g.assets[index].sixel_h = raster.h
+    g.assets[index].sixel_bg = bg
     g.assets[index].sixel_rgba = raster.rgba
+    g.assets[index].sixel_palette = palette
     true
 }
 
@@ -1020,7 +1312,7 @@ pub fn Graphics.plan(mut g: Graphics, s: AppState, d: tui.engine.Decl, l: tui.en
                             std.num.min(crop_h, sh - std.num.min(sh, crop_y)).to_u32(),
                         )
                     } else {
-                        if !ensure_sixel(mut g, index, p.full_cols, p.full_rows, cell_w, cell_h) {
+                        if !ensure_sixel(mut g, index, p.full_cols, p.full_rows, cell_w, cell_h, bg) {
                             continue
                         }
                         let rw = g.assets[index].sixel_w
@@ -1034,12 +1326,13 @@ pub fn Graphics.plan(mut g: Graphics, s: AppState, d: tui.engine.Decl, l: tui.en
                         let cw = std.num.max(1u64, std.num.min(x1, rw.to_u64()) - std.num.min(x0, rw.to_u64()))
                         let ch = std.num.max(1u64, std.num.min(y1, rh.to_u64()) - std.num.min(y0, rh.to_u64()))
                         let crop = crop_raster(rw, rh, g.assets[index].sixel_rgba.view_of(), x0.to_u32(), y0.to_u32(), cw.to_u32(), ch.to_u32())
+                        let palette = g.assets[index].sixel_palette.clone()
                         let current = crop
                         let bytes = std.bytes.Bytes.with_capacity(256u64)
                         let fits = false
                         for _attempt in 0..16 {
                             let trial = std.bytes.Bytes.with_capacity(256u64)
-                            sixel_into(mut trial, copy_raster(current), bg)
+                            sixel_into_palette(mut trial, copy_raster(current), bg, palette)
                             if trial.len() <= MAX_SHARP_BYTES || (current.w <= 1 && current.h <= 1) {
                                 bytes = trial
                                 fits = true

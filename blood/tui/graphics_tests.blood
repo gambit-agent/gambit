@@ -168,13 +168,13 @@ test "Sixel bytes: colors, transparency and runs" {
     let one = gambit.pictures.Raster { w: 1, h: 1, rgba: rgba4([(255, 0, 0, 255)]) }
     let out = std.bytes.Bytes.with_capacity(64u64)
     sixel_into(mut out, one, 0)
-    assert text_of(out.view_of()) == "\u{1b}Pq\"1;1;1;1#180;2;100;0;0#180@-\u{1b}\\"
+    assert text_of(out.view_of()) == "\u{1b}Pq\"1;1;1;1#0;2;100;0;0#0@-\u{1b}\\"
     // Half-transparent red over black is darker.
     let half = gambit.pictures.Raster { w: 1, h: 1, rgba: rgba4([(255, 0, 0, 128)]) }
     let out2 = std.bytes.Bytes.with_capacity(64u64)
     sixel_into(mut out2, half, 0x000000)
     let s = text_of(out2.view_of())
-    assert s.contains("#108;2;60;0;0")
+    assert s.contains("#0;2;50;0;0")
     // Two equal pixels in a row use a repeat, and the lower pixel is in the next band.
     let two = gambit.pictures.Raster { w: 2, h: 7, rgba: rgba4([(255, 0, 0, 255), (255, 0, 0, 255), (0, 255, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255), (0, 0, 255, 255)]) }
     let out3 = std.bytes.Bytes.with_capacity(64u64)
@@ -454,4 +454,114 @@ test "terminal replies never become typed text" {
 test "sharp images have to be asked for" {
     assert wants_sharp(.Some("auto")) && wants_sharp(.Some(" Kitty ")) && wants_sharp(.Some("sixel"))
     assert !wants_sharp(.None) && !wants_sharp(.Some("blocks")) && !wants_sharp(.Some("what"))
+}
+
+fn pct(v: u32) -> u32 { (v * 100 + 127) / 255 }
+fn unpct(p: u32) -> u32 { p * 255 / 100 }
+fn sixel_roundtrip(c: u32) -> (u32, u32, u32) {
+    (unpct(pct((c >> 16) & 255)), unpct(pct((c >> 8) & 255)), unpct(pct(c & 255)))
+}
+fn abs_diff(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+fn nearest_color(colors: Vec<u32>, rgb: u32) -> u32 {
+    let best = colors[0]
+    let best_d = 1_000_000_000i64
+    let r = ((rgb >> 16) & 255).to_i64()
+    let g = ((rgb >> 8) & 255).to_i64()
+    let b = (rgb & 255).to_i64()
+    for c in colors {
+        let dr = ((c >> 16) & 255).to_i64() - r
+        let dg = ((c >> 8) & 255).to_i64() - g
+        let db = (c & 255).to_i64() - b
+        let d = dr * dr + dg * dg + db * db
+        if d < best_d { best_d = d; best = c }
+    }
+    best
+}
+
+test "Sixel keeps dark reds and greens red and green" {
+    let dark_red = 0x3d1421u32
+    let dark_green = 0x1f2d1au32
+    let few = gambit.pictures.Raster { w: 2, h: 2, rgba: rgba4([(61, 20, 33, 255), (31, 45, 26, 255), (61, 20, 33, 255), (31, 45, 26, 255)]) }
+    let pal = sixel_palette(few, 0)
+    assert pal.colors.len() == 2 && pal.colors[0] == dark_red && pal.colors[1] == dark_green
+    let dr = sixel_roundtrip(dark_red)
+    let dg = sixel_roundtrip(dark_green)
+    assert dr.0 > dr.1 && dr.0 > dr.2 && dg.1 > dg.0 && dg.1 > dg.2
+    assert abs_diff(dr.0, 61) <= 7 && abs_diff(dr.1, 20) <= 7 && abs_diff(dr.2, 33) <= 7
+    assert abs_diff(dg.0, 31) <= 7 && abs_diff(dg.1, 45) <= 7 && abs_diff(dg.2, 26) <= 7
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    sixel_into(mut out, few, 0)
+    let text = text_of(out.view_of())
+    assert text.contains("#0;2;24;8;13") && text.contains("#1;2;12;18;10")
+    // Many colours: the dark colours stay red and green, and at most 256 colours are used.
+    let pixels = Vec.with_capacity<u8>(40u64 * 40u64 * 4u64)
+    for i in 0..40u64 * 40u64 {
+        let (r, g, b): (u8, u8, u8) = if i < 200 {
+            (61, 20, 33)
+        } else if i < 400 {
+            (31, 45, 26)
+        } else {
+            let k = i - 400
+            ((100 + (k * 37) % 151).to_u8(), (100 + (k * 59) % 157).to_u8(), (100 + (k * 83) % 149).to_u8())
+        }
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255)
+    }
+    let many = gambit.pictures.Raster { w: 40, h: 40, rgba: pixels }
+    let pal2 = sixel_palette(many, 0)
+    assert pal2.colors.len() > 1 && pal2.colors.len() <= 256
+    let red = sixel_roundtrip(nearest_color(pal2.colors, dark_red))
+    let green = sixel_roundtrip(nearest_color(pal2.colors, dark_green))
+    assert red.0 > red.1 && red.0 > red.2
+    assert green.1 > green.0 && green.1 > green.2
+    let out2 = std.bytes.Bytes.with_capacity(1024u64)
+    sixel_into(mut out2, many, 0)
+    let text2 = text_of(out2.view_of())
+    assert text2.split(";2;").len() - 1 <= 256
+    // The same input always gives the same bytes.
+    let out3 = std.bytes.Bytes.with_capacity(1024u64)
+    sixel_into(mut out3, many, 0)
+    assert std.bytes.eq(out2.view_of(), out3.view_of())
+}
+
+test "Sixel keeps 256 colours exactly and takes a crop's palette from the whole picture" {
+    let pixels = Vec.with_capacity<u8>(1024u64 * 4u64)
+    for i in 0..256u32 {
+        for _ in 0..4 {
+            pixels.push(i.to_u8())
+            pixels.push(((i * 3) % 256).to_u8())
+            pixels.push(((i * 7) % 256).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    let exact = gambit.pictures.Raster { w: 32, h: 32, rgba: pixels }
+    let pal = sixel_palette(exact, 0)
+    assert pal.colors.len() == 256
+    for i in 0..256u32 {
+        assert pal.colors[i.to_u64()] == i << 16 | ((i * 3) % 256) << 8 | ((i * 7) % 256)
+    }
+    // 512 exact colours all in the 5-bit bin of #3d1421: only 256 are used.
+    let full_px = Vec.with_capacity<u8>(512u64 * 4u64)
+    for i in 0..512u64 {
+        full_px.push((56 + i % 8).to_u8())
+        full_px.push((16 + (i / 8) % 8).to_u8())
+        full_px.push((32 + (i / 64) % 8).to_u8())
+        full_px.push(255u8)
+    }
+    let full = gambit.pictures.Raster { w: 32, h: 16, rgba: full_px }
+    let crop = gambit.pictures.Raster { w: 1, h: 1, rgba: rgba4([(61, 20, 33, 255)]) }
+    let full_pal = sixel_palette(full, 0)
+    let crop_pal = sixel_palette(crop, 0)
+    assert full_pal.colors.len() == 1 && crop_pal.colors.len() == 1
+    assert crop_pal.colors[0] == 0x3d1421u32 && full_pal.colors[0] != 0x3d1421u32
+    let with_full = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into_palette(mut with_full, crop, 0, full_pal)
+    let own = std.bytes.Bytes.with_capacity(64u64)
+    sixel_into(mut own, crop, 0)
+    assert !std.bytes.eq(with_full.view_of(), own.view_of())
+    let c = full_pal.colors[0]
+    let expected = "#0;2;${pct((c >> 16) & 255)};${pct((c >> 8) & 255)};${pct(c & 255)}"
+    assert text_of(with_full.view_of()).contains(expected)
 }
