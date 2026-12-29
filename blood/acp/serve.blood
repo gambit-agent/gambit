@@ -42,12 +42,13 @@ fn introduce(desk: Desk, ready: gambit.launch.Ready, session: str) needs {
     }
 }
 
-/// Models to choose from until the providers have been asked.
+/// Models to choose from until the providers have been asked. Some editors set the model right after
+/// opening a conversation, and only one from this first list.
 fn first_models(ready: gambit.launch.Ready) -> Vec<gambit.providers.ModelInfo> needs { std.sys.Fs } {
     let out: Vec<gambit.providers.ModelInfo> = []
     for about in gambit.providers.definitions() {
         if ready.agent.keys.is_connected(about.provider) {
-            out.append_move(gambit.providers.usual_models(about.provider))
+            out.append_move(ready.agent.keys.first_models(about.provider))
         }
     }
     out
@@ -126,6 +127,8 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
     if !room.note.is_empty() {
         desk.say(id, "${std.mem.replace(mut room.note, "")}\n\n")
     }
+    // The editor may have named others since the last prompt.
+    board.outer.mcp.give(desk.servers(id))
     let ready = room.ready.clone()
     ready.agent.model = setup.model.clone()
     ready.agent.reasoning_effort = setup.effort.clone()
@@ -351,9 +354,9 @@ fn open_room(desk: Desk, asked: Workspace) -> (u64, str) needs { std.sys.Fs, std
         gambit.session.SessionError { message } => fail jsonrpc.RpcError.new(-32002, message.clone())
     }
     let setup = Setup { model: ready.agent.model.clone(), effort: ready.agent.reasoning_effort.clone(), host: ready.agent.model_host.clone(), models: first_models(ready), data_dir: ready.data_dir.clone() }
-    let servers: Vec<str> = (asked.mcpServers ?? []).map { server => server.name.clone() }
-    let note = if servers.is_empty() { "" } else { "_The MCP servers of the editor (${std.text.join(servers, ", ")}) are not connected. Gambit uses its own; see /mcp._" }
-    let entry = Entry { session: session.id.clone(), cwd: ready.agent.workspace.root.clone(), setup, room: .Some(Room { ready, session: session.clone(), messages: gambit.session.to_messages(records), note }) }
+    let (servers, others) = servers_of(asked.mcpServers ?? [], ready.agent.workspace.root)
+    let note = if others.is_empty() { "" } else { "_These MCP servers of the editor are not connected, because Gambit only knows programs and HTTP: ${std.text.join(others, ", ")}._" }
+    let entry = Entry { session: session.id.clone(), cwd: ready.agent.workspace.root.clone(), setup, servers, room: .Some(Room { ready, session: session.clone(), messages: gambit.session.to_messages(records), note }) }
     let place = desk.state.with { mut state =>
         state.entries.push(entry.clone())
         state.entries.len() - 1
@@ -427,6 +430,8 @@ fn answer_request(desk: Desk, request: jsonrpc.Request) -> Option<u64> needs { s
             let asked = params_of<Workspace>(request)?
             // One that is open already goes on as it is.
             if desk.setup(asked.sessionId ?? "") is .Some(setup) {
+                // Their keys may be new.
+                desk.set_servers(asked.sessionId ?? "", servers_of(asked.mcpServers ?? [], folder_in(asked.cwd)?).0)
                 desk.answer(id, Opened { configOptions: options_of(setup) })
                 return .None
             }
