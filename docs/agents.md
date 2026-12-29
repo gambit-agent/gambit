@@ -5,7 +5,7 @@ Gambit can hand work to other agents, one or hundreds of them. Ask for it in you
 | For | Use |
 |---|---|
 | One task on the side | "have an agent look into ..." or `@explorer`, `@worker`, `@reviewer` |
-| A closer look before a fix | [`/swarm`](#a-look-from-three-sides) |
+| Something big, with as many agents as it takes | [`/swarm`](#swarms) |
 | Parts that depend on each other | [`/team`](#agent-teams) |
 | Up to 50 like tasks | [a batch](#batches-scripts-and-workflows) |
 | Up to 1,000 agents in steps | [`/workflow`](#batches-scripts-and-workflows) |
@@ -27,9 +27,27 @@ Background agents report back when they finish. If a turn is running, the result
 
 With `-p`, Gambit waits for background agents and lets the model act on their results before it exits.
 
-## A look from three sides
+## Swarms
 
-`/swarm fix the race in @src/queue.ts` starts three explorers that only read. One traces how the code behaves, one looks at what a change would touch, and one plans how to check it. Gambit then does the work with their reports. It also works with `gambit -p`, and costs what the extra agents cost.
+`/swarm <task>` makes the agent you talk to the lead of a swarm. Use it for work that is too much for one agent: a feature across the whole stack, a migration, an audit.
+
+```
+/swarm build the billing feature: API, page, migrations, tests
+/swarm poke holes in the security of this application and write me a report
+```
+
+1. **Plan.** The lead looks around, splits the work, and decides the interfaces between the parts before anyone builds.
+2. **Work.** It starts specialists, each with its own part, files and context. They share a list of tasks with what depends on what, and write to each other or to everyone.
+3. **Grow.** For work in many pieces it describes a kind of agent, and Gambit starts a fresh one for each task that is ready. Agents add the tasks they discover, so one that maps out a part of the system calls in others to go into depth, and findings bring in agents that try to refute them.
+4. **Check.** The lead puts the parts together. Then agents that built none of it review them and run the tests. What they find is fixed and checked again.
+
+**There is no limit to the number of agents.** How many work at the same time depends on the computer: about 160 with 32 processor threads, and 70 with 16 or fewer. The others follow as places become free. Agents run as many commands at once as there are processor threads. With a simulated model, a swarm of 2,000 agents and 10,000 tasks took 460 MB of memory.
+
+**It costs as much as all its agents**, and a large one can run for hours or days. `--max-cost` or a [spending limit](configuration.md) ends it when enough is spent. When ten agents in a row fail, for example because the provider is down, no more start, and the lead tells you.
+
+**It can go on later.** Tasks and results are saved while it works. If Gambit was closed, open the conversation again and tell it to go on: what is done stays done.
+
+With `gambit -p "/swarm ..."` it runs without the user interface until the work is finished.
 
 ## Agent teams
 
@@ -43,7 +61,7 @@ A team is for work whose parts depend on each other: a feature with an API, a pa
 - You can go on working with Gambit meanwhile, and ask it how the team is doing, to add tasks, or to stop it. One report comes at the end. Members only write to the conversation in between when you have to know something.
 - Members can be built-in or [custom agents](#custom-agents) and ask for permission like any agent. Give each its own files, or its own git worktree.
 - A `TaskCompleted` [hook](hooks.md) can refuse a task until, for example, its tests pass.
-- A team costs as much as all its members together. For independent work, plain agents are cheaper. It does not survive a restart.
+- A team costs as much as all its members together. For independent work, plain agents are cheaper. If Gambit was closed, ask it to go on with the team.
 
 ## Batches, scripts and workflows
 

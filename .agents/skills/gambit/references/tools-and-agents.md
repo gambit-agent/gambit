@@ -72,11 +72,11 @@ Commands and agents can run in the background. `Ctrl+B` shows them. When an agen
 
 ## Teams
 
-`/team <goal>` has 2 to 8 agents work on one goal. They share a list of tasks, get the next free one by themselves and write to each other. It suits work whose parts depend on each other; for independent parts `runAgents` is cheaper.
+`/team <goal>` has two or more agents work on one goal. They share a list of tasks, get the next free one by themselves and write to each other. It suits work whose parts depend on each other; for independent parts `runAgents` is cheaper.
 
-- One team per conversation, at most 60 tasks, and 30 messages per member.
+- One team per conversation, and 30 messages per member. A message to `all` counts as five.
 - `Ctrl+B` shows the members. Open one to write to it.
-- The team ends when nobody has work left, and one report tells the results. It does not go on after a restart.
+- The team ends when nobody has work left, and one report tells the results. After a restart it can be resumed.
 
 ## Workflows
 
@@ -110,7 +110,12 @@ return checked
 
 ## Swarm
 
-`/swarm <issue>` has three explorers look into something first: how it works, what a change would touch and how to check it. Then the conversation goes on with their reports and does the work.
+`/swarm <task>` makes the conversation the lead of as many agents as a task needs. It plans the parts and their interfaces, starts a team, puts the results together, and has agents that built none of it review and test them.
+
+- There is no limit to the number of agents. How many work at once depends on the processor: about 160 with 32 threads, 70 with 16 or fewer. Agents run as many commands at once as there are threads.
+- A member with `many: true` is a kind of agent: a fresh one starts for each task that is ready. Tasks can be listed with `items` or `files`, one for each, and members can add tasks.
+- It costs as much as all its agents. The spending limit ends it. After ten failures in a row no more agents start.
+- Tasks and results are saved. When Gambit was closed, `teamTasks` with `resume` goes on with what is open.
 
 ## Review
 

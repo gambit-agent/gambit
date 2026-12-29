@@ -35,6 +35,8 @@ struct SavedAgent {
     max_steps: u64 = DEFAULT_MAX_STEPS,
     tools: Vec<str> = [],
     bounds: Vec<Vec<gambit.tools.Active>> = [],
+    /// One of the many of a kind. Its team starts others when it goes on.
+    passing: bool = false,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -84,6 +86,7 @@ fn saved_agent(work: AgentWork) -> SavedAgent {
         max_steps: cfg.max_steps,
         tools: (cfg.tools ?? []).clone(),
         bounds: cfg.bounds.clone(),
+        passing: work.passing,
     }
 }
 
@@ -176,12 +179,18 @@ fn is_held(folder: str) -> bool needs { std.sys.Fs } {
 
 /// Puts the saved tasks of a conversation back on the board. `base` is what agents work with now.
 pub fn Board.restore(board: Board, base: AgentConfig, saved: Vec<SavedTask>) needs { std.sys.Fs } {
+    if board.team(base.session).is_none() && cut_off_team(base.data_dir, base.session) is .Some(found) {
+        board.state.with { mut state => state.cut_off_team = .Some(found.clone()) }
+    }
     for one in saved {
         if one.repeats is .Some(kept) {
             // Loops have not stopped, they waited. They need a Gambit that stays open.
             if !one.task.status.is_over() && !base.ends_with_turn && board.task(one.task.id).is_none() {
                 board.add(Task { status: .Waiting, ..one.task.clone() }, Work.Loop { one: gambit.loops.Loop { phase: .Waiting, ..kept.clone() }, config: base.clone() })
             }
+            continue
+        }
+        if one.agent is .Some(agent) && agent.passing {
             continue
         }
         let was_cut_off = !one.task.status.is_over()
@@ -249,11 +258,30 @@ pub fn Board.take_cut_off(board: Board, session: str) -> Vec<str> needs { std.sy
         board.save(number)
         tasks.push(task.clone())
     }
-    cut_off_lines(tasks)
+    cut_off_lines(tasks, board.state.with { mut state => std.mem.take(mut state.cut_off_team) })
+}
+
+/// The team that was at work when Gambit was closed: its name, and what the model is told.
+fn cut_off_team(data_dir: str, session: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let team = (unfinished_team(data_dir, session) ?? return .None).clone()
+    if team.is_over { .None } else { .Some((team.name.clone(), "- The team \"${team.name}\", with ${team.count_completed()} of ${team.tasks.len()} tasks completed. teamTasks with the action resume goes on with the others.")) }
 }
 
 /// Agents of agents are their affair.
-fn cut_off_lines(tasks: Vec<Task>) -> Vec<str> { tasks.filter({ task => task.started_by.is_empty() }).map { task => "- \"${task.title}\" (${name_of(task.kind)} task ${task.id})" } }
+fn cut_off_lines(tasks: Vec<Task>, team: Option<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for task in tasks {
+        // Hundreds of members would say the same.
+        let is_member = if team is .Some((name, _)) { task.title.starts_with("${name}: ") } else { false }
+        if task.started_by.is_empty() && !is_member {
+            out.push("- \"${task.title}\" (${name_of(task.kind)} task ${task.id})")
+        }
+    }
+    if team is .Some((_, line)) {
+        out.push(line.clone())
+    }
+    out
+}
 
 /// The same for a conversation that is not on a board yet.
 pub fn cut_off_in(data_dir: str, session: str) -> Vec<str> needs { std.sys.Fs } {
@@ -263,7 +291,7 @@ pub fn cut_off_in(data_dir: str, session: str) -> Vec<str> needs { std.sys.Fs } 
             tasks.push(one.task.clone())
         }
     }
-    cut_off_lines(tasks)
+    cut_off_lines(tasks, cut_off_team(data_dir, session))
 }
 
 /// Says that Gambit is about to end: what it cuts off is not saved as finished.

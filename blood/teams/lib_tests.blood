@@ -11,6 +11,7 @@ priv fn why(result: Result<(), TeamError>) -> str { if result is .Err(error) { e
 test "a team is checked before it starts" {
     assert (try Team.new("t", "g", [member("a"), member("a")], [])) is .Err(_)
     assert (try Team.new("t", "g", [member("a"), member("lead")], [])) is .Err(_)
+    assert (try Team.new("t", "g", [member("a"), member("all")], [])) is .Err(_)
     assert (try duo([task("x", [2]), task("y")])) is .Err(_)
     assert (try duo([task("x", [7])])) is .Err(_)
     assert (try duo([task("x", [], "nobody")])) is .Err(_)
@@ -71,4 +72,95 @@ test "a free task keeps the team going until someone takes it" {
     team.members[1].state = .Waiting
     assert team.settle().is_none() && !team.is_over
     assert team.next_for("page", "") is .Work(_)
+}
+
+test "a large team stays readable, and writing to everyone counts more" {
+    let (members, tasks): (Vec<Member>, Vec<NewTask>) = ([], [])
+    for i in 0..64u64 {
+        members.push(member("m${i}"))
+    }
+    for i in 0..400u64 {
+        tasks.push(task("job ${i}"))
+    }
+    let team = Team.new("big", "g", members, tasks)?
+    for i in 1..=400u64 {
+        team.complete(i, "m1", "x".repeat(5_000))?
+    }
+    assert team.report().len() < 160_000 && team.describe().lines().len() == 2
+    for _ in 0..MAX_MESSAGES / ALL_COUNTS {
+        let _ = team.send("m1", ALL)?
+    }
+    assert (try team.send("m1", "m2")).is_err() && (try team.send("m2", "m1")).is_ok()
+}
+
+priv fn probes(tasks: Vec<NewTask>, room: u64) -> Team fails { TeamError } { Team.new("audit", "g", [], tasks, [Kind { name: "probe", role: "explorer", part: "looks" }, Kind { name: "judge", role: "reviewer", part: "doubts" }], room)? }
+
+/// Starts whoever is needed. Answers with their names.
+priv fn hire(mut team: Team) -> Vec<str> {
+    let out: Vec<str> = []
+    for (at, id) in team.recruits() {
+        if team.recruit(at, id, "agent-${id}") is .Some(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+test "agents come as there is work and room for them" {
+    let team = probes([task("a", [], "probe"), task("b", [], "probe"), task("c"), task("check", [1, 2], "judge")], 2)?
+    assert hire(mut team) == ["probe-1", "probe-2"] && hire(mut team).is_empty()
+    assert team.recruit(0, 1, "late").is_none()
+    // The first goes on with what is free, and leaves when nothing is.
+    team.complete(1, "probe-1", "door open")?
+    assert team.next_for("probe-1", "") is .Work(_) && team.held("probe-1") == [3]
+    team.complete(2, "probe-2", "")?
+    assert team.next_for("probe-2", "") == Next.Leave && !team.end_member("probe-2", .Finished, "", "")
+    assert hire(mut team) == ["judge-1"] && team.assignment(4).contains("door open")
+    // Members find more to do, and everyone else had left.
+    team.complete(3, "probe-1", "")?
+    let _ = team.add([task("d", [], "probe")])?
+    assert !team.end_member("probe-1", .Finished, "", "") && hire(mut team) == ["probe-3"]
+    team.complete(5, "probe-3", "")?
+    assert !team.end_member("probe-3", .Finished, "", "")
+    team.complete(4, "judge-1", "true")?
+    assert team.end_member("judge-1", .Finished, "", "") && team.is_over && team.report().contains("4 agents took part")
+}
+
+test "a fresh agent takes over after some tasks" {
+    let tasks: Vec<NewTask> = []
+    for i in 0..7u64 {
+        tasks.push(task("t${i}", [], "probe"))
+    }
+    let team = probes(tasks, 1)?
+    assert hire(mut team) == ["probe-1"]
+    for i in 1..=TASKS_EACH {
+        team.complete(i, "probe-1", "")?
+        let _ = team.claim_next("probe-1")
+    }
+    assert team.held("probe-1").is_empty() && team.next_for("probe-1", "") == Next.Leave && !team.end_member("probe-1", .Finished, "", "")
+    assert hire(mut team) == ["probe-2"] && team.held("probe-2") == [6]
+}
+
+test "what always fails does not go on for ever" {
+    let team = probes([task("bad", [], "probe")], 1)?
+    for _ in 0..MAX_REFUSALS {
+        let name = hire(mut team)[0].clone()
+        let is_last = team.end_member(name, .Failed, "", "no money")
+        assert is_last == team.recruits().is_empty()
+    }
+    assert team.is_over && team.count_completed() == 0
+    let many: Vec<NewTask> = []
+    for i in 0..50u64 {
+        many.push(task("t${i}", [], "probe"))
+    }
+    let broke = probes(many, 1)?
+    let count: u64 = 0
+    while !broke.is_over {
+        let _ = broke.end_member(hire(mut broke)[0], .Failed, "", "no money")
+        count += 1
+    }
+    assert count == MAX_FAILURES && broke.report().contains("no money") && broke.report().contains("resume")
+    // It goes on with what is open, and not from the start.
+    broke.revive(3)
+    assert hire(mut broke).len() == 3 && !broke.is_over
 }

@@ -10,10 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.28.0] — 2026-12-28
 
 ### Added
+- `/swarm` leads as many agents as a task needs. The agent you talk to plans the parts and the interfaces between them, starts specialists that share a task list and write to each other, puts their work together, and has others review and test it. There is no limit to their number; the computer decides how many work at the same time. Before, it only had three agents look around. See [docs/agents.md](docs/agents.md#swarms).
+- Teams can grow: with a kind of agent, a fresh one starts for every task that is ready. Tasks can be listed for every file of a pattern, members can add tasks, and a message can go to everyone.
+- A team that was cut off when Gambit was closed can go on later. What is done stays done.
 - One call starts an agent for each of up to 1,000 files or other things: ask for something about every file of a folder. You get the finished list as soon as the last agent is done. Before, the model wrote out every assignment, and then checked and repeated every answer, which took longer than the work itself. See [docs/agents.md](docs/agents.md#batches-scripts-and-workflows).
 - When a request of a batch gets stuck at a slow host, Gambit sends it a second time and takes the answer that comes first. That is one request in twenty at most.
 
 ### Changed
+- Teams no longer have a limit of 8 members and 60 tasks.
+- Agents run as many commands at the same time as the computer has processor threads. The others wait for their turn.
 - 16 agents of a batch work at the same time, or 32 when they only read, instead of 8.
 - Long answers of a batch get the room that short ones leave over. Before, each answer of a large batch was cut to the same length.
 - The model reads all files it needs in one step, and does small jobs itself instead of handing them to agents.

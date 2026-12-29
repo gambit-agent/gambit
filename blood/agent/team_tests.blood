@@ -51,6 +51,10 @@ test "a team shares its tasks, writes to each other and reports once" {
             assert letters.len() == 1 && letter_text(letters[0]).contains("teammate \"api\" (worker)") && letter_text(letters[0]).ends_with("use /v2")
             assert use_tool(api, board, "messageTeam", "{\"to\":\"lead\",\"message\":\"EUR or USD?\"}").starts_with("Sent to lead")
             assert board.take("").len() == 1
+            assert use_tool(api, board, "messageTeam", "{\"to\":\"all\",\"message\":\"ids are text\"}").starts_with("Sent to all")
+            assert use_tool(lead(), board, "messageTeam", "{\"to\":\"all\",\"message\":\"hurry\"}") == "Sent to 2 members."
+            let (to_page, to_api) = (board.take(page.me), board.take(api.me))
+            assert to_page.len() == 2 && letter_text(to_page[0]).contains("\"api\" (worker) to everyone") && to_api.len() == 1 && letter_text(to_api[0]).contains("lead to everyone")
 
             let done = use_tool(api, board, "teamTasks", "{\"action\":\"complete\",\"id\":\"#1\",\"result\":\"table invoices\"}")
             assert done.starts_with("Task #1 is completed, 1 of 2 are.") && done.contains("nothing for you to do")
@@ -116,4 +120,67 @@ test "a hook can refuse a completion" {
         })
         assert ran
     }
+}
+
+const AUDIT: str = """
+{"name":"audit","goal":"Find holes","members":[{"name":"probe","role":"explorer","prompt":"Look.","many":true},{"name":"writer","role":"explorer","prompt":"Write.","many":true}],
+"tasks":[{"title":"look at {item}","description":"All of {item}.","files":"src/*.ts","assignee":"probe"},{"title":"rules","items":["login","files"],"assignee":"probe"},{"title":"report","assignee":"writer","dependsOn":[1,2]}]}
+"""
+
+test "a swarm grows with its tasks, and goes on after Gambit was closed" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        for name in ["a", "b", "c"] {
+            gambit.files.save("/w/src/${name}.ts", "x")?
+        }
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 2 }
+            assert use_tool(cfg, board, "startTeam", AUDIT.replace("[1,2]", "[4]")).starts_with("ERROR ")
+            let _ = use_tool(cfg, board, "startTeam", AUDIT)
+            let team = board.team("s") ?? { assert false; return }
+            assert team.tasks.map({ task => task.title.clone() }) == ["look at src/a.ts", "look at src/b.ts", "look at src/c.ts", "rules: login", "rules: files", "report"]
+            assert team.tasks[0].description == "All of src/a.ts." && team.tasks[5].depends_on == [1, 2, 3, 4, 5]
+            assert team.members.map({ member => member.name.clone() }) == ["probe-1", "probe-2"]
+            let .Some((task, .Agent(work))) = board.work_of(1) else { assert false; return }
+            assert task.title == "audit: probe-1" && work.prompt.ends_with("Task #1: look at src/a.ts\n\nAll of src/a.ts.")
+            let probe = AgentConfig { me: task.id.clone(), team: "audit", role: "explorer", ..cfg.clone() }
+            assert use_tool(probe, board, "teamTasks", "{\"action\":\"complete\",\"id\":\"1\",\"result\":\"eval in a.ts\"}").contains("Task #3: look at src/c.ts")
+            // Numbers up to six are the tasks there are, seven is the first new one.
+            let added = use_tool(probe, board, "teamTasks", "{\"action\":\"add\",\"tasks\":[{\"title\":\"refute {item}\",\"items\":[\"x\",\"y\"],\"assignee\":\"probe\",\"dependsOn\":[1]},{\"title\":\"sum up\",\"dependsOn\":[7]}]}")
+            assert added.contains("#9 \"sum up\"") && (board.team("s") ?? { assert false; return }).tasks[8].depends_on == [7, 8]
+            assert use_tool(cfg, board, "teamTasks", "{\"action\":\"results\",\"id\":\"1-3\"}") == "#1 look at src/a.ts (probe-1)\neval in a.ts"
+            board.state.with { mut state => state.teams[0].saved_at = 0 }
+            board.save_teams()
+        })
+        assert ran
+        assert cut_off_in("/data", "s").len() == 1 && cut_off_in("/data", "other").is_empty()
+        let again = with_board({ board =>
+            board.restore(cfg, [])
+            let lines = board.take_cut_off("s")
+            assert lines.len() == 1 && lines[0].contains("\"audit\", with 1 of 9 tasks completed") && board.take_cut_off("s").is_empty()
+            assert use_tool(cfg, board, "teamTasks", "{\"action\":\"resume\"}").contains("1 of 9 tasks completed")
+            let team = board.team("s") ?? { assert false; return }
+            assert team.members.len() == 6 && team.tasks[0].result == "eval in a.ts" && team.tasks[1].notes.len() == 1
+            assert use_tool(cfg, board, "teamTasks", "{\"action\":\"resume\"}").starts_with("ERROR ")
+        })
+        assert again
+    }
+}
+
+test "agents of a kind leave the board when they are done, but not what they cost" {
+    let ran = with_board({ board =>
+        let .Agent(plain) = work("", 0) else { assert false; return }
+        for i in 0..500u64 {
+            board.add(Task { usage: gambit.providers.Usage { cost: 0.5 }, ..task("p${i}", "", true) }, Work.Agent(AgentWork { passing: i != 3, config: AgentConfig { data_dir: "/data", ..plain.config.clone() }, ..plain.clone() }))
+        }
+        for i in 1..=400u64 {
+            board.finish(i, .Completed, "", "", 2)
+        }
+        board.let_go()
+        let left = board.tasks("s")
+        assert left.len() == 201 && left[0].id == "p3" && left[200].id == "p499" && board.gone_cost("s") == 149.5 && board.gone_cost("x") == 0.0
+        board.let_go()
+        assert board.tasks("s").len() == 201
+    })
+    assert ran
 }
