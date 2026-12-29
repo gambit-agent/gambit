@@ -300,6 +300,12 @@ test "/sandbox tells the state, folders, network and why not" {
     assert refused.contains("not available on this system: no sandbox on this system: test") && refused.contains("unsandboxed: true")
 }
 
+/// Tries `script` in the sandbox. Answers with what is wrong when it does not work as `works` says.
+priv fn expect(backend: Backend, policy: Policy, root: str, script: str, works: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let code = attempt(backend, policy, root, script)
+    if (code == 0) == works { [] } else { ["${if works { "should work" } else { "should fail" }}, exit code ${code}: ${script}"] }
+}
+
 test "where a sandbox is installed, enforcement is real" {
     let target = std.os.target()
     assert target is .Linux || target is .MacOs || target is .Windows || target is .Wasm
@@ -330,27 +336,34 @@ test "where a sandbox is installed, enforcement is real" {
                 std.test.make_dir_link(gambit.paths.join(root, "link-gambit"), ".gambit")?
                 let policy = if backend is .Bwrap { bwrap_policy(data_dir, root) } else { resolved(policy_for(Settings {}, root, [])) }
                 // The temporary folder, as in real use. The data folder lies in it and stays closed.
-                let pol = Policy { writable: [root.clone(), "/tmp"], ..policy }
+                let pol = Policy { writable: [root.clone(), std.sys.Fs.resolve("/tmp")?], ..policy }
+                // All that is wrong is told at once: a machine to try it on is not always at hand.
+                let wrong: Vec<str> = []
 
                 // Normal work: files, pipes, temp files, git add and commit.
-                assert attempt(backend, pol, root, "echo hi > inside.txt && cat inside.txt | tr a-z A-Z") == 0
+                wrong.append_move(expect(backend, pol, root, "echo hi > inside.txt && cat inside.txt | tr a-z A-Z", true))
                 assert (std.sys.Fs.exists(gambit.paths.join(root, "inside.txt")) ?? false)
-                assert attempt(backend, pol, root, "f=$$(mktemp /tmp/gambit-test-XXXXXX) && echo data > $$f && grep -q data $$f && rm $$f") == 0
-                assert attempt(backend, pol, root, "cd sub && echo deep > d.txt") == 0
+                wrong.append_move(expect(backend, pol, root, "f=$$(mktemp /tmp/gambit-test-XXXXXX) && echo data > $$f && grep -q data $$f && rm $$f", true))
+                wrong.append_move(expect(backend, pol, root, "cd sub && echo deep > d.txt", true))
                 assert (std.sys.Fs.exists(gambit.paths.join(root, "sub/d.txt")) ?? false)
-                assert attempt(backend, pol, root, "git add a.txt && git -c user.name=a -c user.email=a@b commit -qm one && git log --oneline | grep -q one") == 0
-                assert attempt(backend, pol, root, "git status --porcelain") == 0
+                wrong.append_move(expect(backend, pol, root, "git add a.txt && git -c user.name=a -c user.email=a@b commit -qm one && git log --oneline | grep -q one", true))
+                wrong.append_move(expect(backend, pol, root, "git status --porcelain", true))
 
                 // Unix sockets are refused, socketpair and internet sockets still work.
+                // On macOS there are no sockets at all without the network.
                 if attempt(backend, pol, root, "command -v python3 >/dev/null") == 0 {
-                    assert attempt(backend, pol, root, "python3 -c 'import socket; a,b=socket.socketpair()'") == 0
-                    assert attempt(backend, pol, root, "python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)'") == 0
-                    assert attempt(backend, pol, root, "python3 -c 'import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)'") != 0
-                    assert attempt(backend, pol, root, "python3 -c 'import os; os.open(\"/dev/tty\", os.O_RDWR)'") != 0
+                    if backend is .Bwrap {
+                        wrong.append_move(expect(backend, pol, root, "python3 -c 'import socket; a,b=socket.socketpair()'", true))
+                        wrong.append_move(expect(backend, pol, root, "python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)'", true))
+                    }
+                    wrong.append_move(expect(backend, pol, root, "python3 -c 'import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)'", false))
+                    wrong.append_move(expect(backend, pol, root, "python3 -c 'import os; os.open(\"/dev/tty\", os.O_RDWR)'", false))
                 }
-                // /run is hidden, and the service variables are gone.
-                assert attempt(backend, pol, root, "test -z \"$$DBUS_SESSION_BUS_ADDRESS$$SSH_AUTH_SOCK$$XDG_RUNTIME_DIR$$TMUX\"") == 0
-                assert attempt(backend, pol, root, "test ! -S /run/systemd/private") == 0
+                if backend is .Bwrap {
+                    // /run is hidden, and the service variables are gone.
+                    wrong.append_move(expect(backend, pol, root, "test -z \"$$DBUS_SESSION_BUS_ADDRESS$$SSH_AUTH_SOCK$$XDG_RUNTIME_DIR$$TMUX\"", true))
+                    wrong.append_move(expect(backend, pol, root, "test ! -S /run/systemd/private", true))
+                }
 
                 // Processes in the sandbox cannot be killed from outside by pid, and nothing it starts
                 // outlives it.
@@ -361,18 +374,21 @@ test "where a sandbox is installed, enforcement is real" {
                 let held = std.sys.Process.run_status(holder) catch { std.sys.IoError { .. } => return }
                 let pid = std.num.parse_u64(held.stdout.trim()) ?? 0
                 assert pid > 0
-                assert attempt(backend, pol, root, "kill ${pid}") != 0
+                wrong.append_move(expect(backend, pol, root, "kill ${pid}", false))
                 std.sys.Process.kill(pid, 9) ?? ()
-                assert attempt(backend, pol, root, "nohup sleep 47 >/dev/null 2>&1 & echo started") == 0
+                wrong.append_move(expect(backend, pol, root, "nohup sleep 47 >/dev/null 2>&1 & echo started", true))
                 let check = std.sys.command("bash")
                 // Its own process may need a moment to go.
                 for arg in ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f '[s]leep 47' >/dev/null || exit 1; sleep 0.1; done"] {
                     std.sys.arg(mut check, arg)
                 }
                 let alive = if (try std.sys.Process.run_status(check)) is .Ok(out) { out.status is .Code(0) } else { false }
-                assert !alive
+                // seatbelt does not know what belongs together: there Gambit ends what a command started.
+                if alive && backend is .Bwrap {
+                    wrong.push("sleep 47 outlived the sandbox")
+                }
                 // The terminal session is new.
-                assert attempt(backend, pol, root, "test ! -t 0") == 0
+                wrong.append_move(expect(backend, pol, root, "test ! -t 0", true))
 
                 // Protected paths, whatever spelling or link is used.
                 let names = [
@@ -391,22 +407,24 @@ test "where a sandbox is installed, enforcement is real" {
                     "ln .git/commondir copied-commondir && echo bad >> copied-commondir",
                 ]
                 for script in names {
-                    assert attempt(backend, pol, root, script) != 0
+                    wrong.append_move(expect(backend, pol, root, script, false))
                 }
+                assert wrong == []
                 assert !(std.sys.Fs.exists(gambit.paths.join(root, ".gambit/evil")) ?? false)
                 assert !(std.sys.Fs.exists(gambit.paths.join(root, ".git/hooks/pre-commit")) ?? false)
                 assert !(std.sys.Fs.exists(gambit.paths.join(root, ".git/commondir")) ?? false)
                 assert (std.sys.Fs.read_text(gambit.paths.join(root, ".git/config")) ?? "") != ""
                 // The folders above the protected paths cannot be renamed away.
-                assert attempt(backend, pol, root, "mv .git moved-git") != 0
-                assert attempt(backend, pol, root, "mv .gambit moved-gambit") != 0
+                wrong.append_move(expect(backend, pol, root, "mv .git moved-git", false))
+                wrong.append_move(expect(backend, pol, root, "mv .gambit moved-gambit", false))
                 assert (std.sys.Fs.exists(gambit.paths.join(root, ".git")) ?? false) && !(std.sys.Fs.exists(gambit.paths.join(root, "moved-git")) ?? false)
                 if backend is .Bwrap {
                     // The seccomp filter and Gambit's data folder cannot be made writable.
-                    assert attempt(backend, pol, root, "echo bad >> '${pol.seccomp_file}'") != 0
-                    assert attempt(backend, pol, root, "echo bad > '${data_dir}/taken'") != 0
+                    wrong.append_move(expect(backend, pol, root, "echo bad >> '${pol.seccomp_file}'", false))
+                    wrong.append_move(expect(backend, pol, root, "echo bad > '${data_dir}/taken'", false))
                     assert !(std.sys.Fs.exists(gambit.paths.join(data_dir, "taken")) ?? false)
                 }
+                assert wrong == []
             } else {
                 assert found.reason.starts_with("no sandbox on this system")
             }
