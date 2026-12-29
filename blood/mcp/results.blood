@@ -83,9 +83,9 @@ fn Gallery.add(mut gallery: Gallery, data: str, name: str) {
     if size > MAX_IMAGE_BYTES || gallery.bytes + size > MAX_TOTAL_IMAGE_BYTES {
         return
     }
-    let picture = try { gambit.pictures.from_bytes(bytes, name)? } catch { gambit.pictures.PictureError { .. } => return }
+    let ready = try { gambit.image_ready.from_bytes(bytes)? } catch { gambit.image_ready.PictureError { .. } => return }
     gallery.bytes += size
-    gallery.pictures.push(picture)
+    gallery.pictures.push(gambit.providers.Picture { name: name.clone(), mime: ready.mime, data: ready.data })
 }
 
 fn Gallery.add_resource(mut gallery: Gallery, resource: Resource, index: u64) {
@@ -130,6 +130,7 @@ fn read_call_result(result: str) -> Answer fails { McpError } {
         let is_error = doc.opt_bool("isError")? ?? false
         let structured: Option<str> = if doc.opt_field("structuredContent")? is .Some(value) { .Some(std.text.from_utf8_lossy(value.raw()?)) } else { .None }
         let parts: Vec<str> = []
+        let extras: Vec<str> = []
         let gallery = Gallery {}
         if doc.opt_field("content")? is .Some(entries) {
             let list = entries
@@ -144,18 +145,25 @@ fn read_call_result(result: str) -> Answer fails { McpError } {
                     std.json.Bad { .. } => .None,
                 }
                 let .Some(one) = decoded else {
-                    parts.push(std.text.from_utf8_lossy(raw))
+                    let line = std.text.from_utf8_lossy(raw)
+                    parts.push(line.clone())
+                    extras.push(line)
                     index += 1
                     continue
                 }
-                parts.push(content_text(one, raw))
+                let line = content_text(one, raw)
+                if one.type != "text" {
+                    extras.push(line.clone())
+                }
+                parts.push(line)
                 gallery.add_content(one, index)
                 index += 1
             }
         }
-        // Servers repeat structured results as text for older clients.
+        // Servers repeat structured results as text for older clients, but pictures stay named.
         let body = if structured is .Some(text) {
-            std.json.format_pretty(text) ?? text
+            let shown = std.json.format_pretty(text) ?? text
+            if extras.is_empty() { shown } else { "${shown}\n${std.text.join(extras, "\n")}" }
         } else {
             std.text.join(parts, "\n")
         }
