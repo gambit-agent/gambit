@@ -72,7 +72,7 @@ fn run_turns(
     http.HostLookup,
 } {
     let reach = gambit.agent.reach_of(ready.agent, board)
-    gambit.guardian.reset_turn(watching)
+    gambit.guardian.begin_turn(watching)
     provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Headless(settings, ready.judge, session, watching, .Some(board)) } {
         if focus is .Some(text) {
             let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
@@ -124,6 +124,12 @@ fn run_turns(
         }
         outcome
     }
+}
+
+/// What a run came to, with what its reviews have cost.
+fn with_reviews(move outcome: gambit.agent.RunOutcome, watch: gambit.guardian.Watch) -> gambit.agent.RunOutcome {
+    outcome.usage = gambit.providers.usage_add(outcome.usage, watch.spent())
+    outcome
 }
 
 /// Runs the prompt with a board beside it, for agents and commands in the background.
@@ -195,7 +201,7 @@ fn run_with_agents(
         std.tasks.Task.join_ok(move clerk)
         std.tasks.Task.join_ok(move keeper)
         std.tasks.Task.join_ok(move linguist)
-        outcome
+        with_reviews(outcome, watching)
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move review_state)
@@ -265,15 +271,12 @@ fn execute(options: Options) -> u8 needs {
         model_host: ready.agent.model_host.clone(),
         data_dir: ready.data_dir.clone(),
         max_cost: ready.agent.max_cost,
-        spent_before: ready.agent.spent_before,
     }
     let (session, records) = gambit.launch.open_session(ready, options.start())?
     ready.brief(session, settings.mode)
     ready.agent.ends_with_turn = true
-    if ready.agent.max_cost.is_some() {
-        ready.agent.spent_before = gambit.usage.sum(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.entries()).cost
-    }
-    let settings = budget_settings(move settings, ready.data_dir, session.id)
+    settings.count_from_here(session.id)
+    ready.agent.spent_before = settings.spent_before
     if format is .Stream {
         print_line(InitEvent {
             session_id: session.id.clone(),
@@ -323,14 +326,11 @@ fn execute(options: Options) -> u8 needs {
     if outcome.error.is_some() { 1 } else { 0 }
 }
 
-/// What the conversation had cost before this run, when `--max-cost` counts it.
-fn budget_settings(move settings: RunSettings, data_dir: str, session: str) -> RunSettings needs { std.sys.Fs } {
-    let spent = if settings.max_cost.is_some() {
-        gambit.usage.sum(gambit.usage.Book { data_dir: data_dir.clone(), session: session.clone() }.entries()).cost
-    } else {
-        0.0
+/// Leaves out of `--max-cost` what the conversation has cost already.
+fn RunSettings.count_from_here(mut settings: RunSettings, session: str) needs { std.sys.Fs } {
+    if settings.max_cost.is_some() {
+        settings.spent_before = gambit.usage.sum(gambit.usage.Book { data_dir: settings.data_dir.clone(), session: session.clone() }.entries()).cost
     }
-    RunSettings { spent_before: spent, ..settings }
 }
 
 /// The outcome of a run that Gambit answered itself.

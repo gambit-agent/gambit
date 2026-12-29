@@ -93,10 +93,10 @@ layer Screen(
     }
 
     fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict {
-        desk.judge(ready, gambit.guardian.Caller { root: ready.agent.workspace.root.clone(), session: session.id.clone() }, call, limits, advice, { => is_stopping(desk.controls) })
+        desk.judge(ready, session.id, call, limits, advice)
     }
 
-    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { desk.consult(ready, "", call) }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { desk.consult(ready, "", call, { => !is_stopping(desk.controls) }) }
 
     fn read_guard() -> gambit.permissions.ReadGuard { ready.judge.read_guard() }
 
@@ -112,8 +112,7 @@ pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.S
     }
 }
 
-/// Answers the calls of agents until the channel is closed. Calls that need the user go to one
-/// queue of their own, one after the other.
+/// Answers the calls of agents until the channel is closed.
 pub fn answer_agents(
     board: gambit.agent.Board,
     answers: std.sync.Channel<Reply>,
@@ -135,13 +134,7 @@ pub fn answer_agents(
     std.tasks.Tasks,
 } {
     let desk = Desk { line: Line { inbox, waker }, controls, answers, asking, board, review }
-    board.answer_asks(gambit.guardian.AT_ONCE, { ask =>
-        if ask.is_question {
-            gambit.agent.Step.User(gambit.agent.Pending { ask })
-        } else {
-            desk.judge_step(ready, move ask)
-        }
-    }, { pending => desk.answer_pending(ready, pending) })
+    board.answer_asks(gambit.agent.REVIEWS_AT_ONCE, { move ask => desk.judge_agent(ready, move ask) }, { pending => desk.ask_for_agent(ready, pending) })
 }
 
 /// A point in time where the user is: the date with the time, and the time alone.
@@ -199,7 +192,7 @@ fn run_turn(
     let mode = current_mode(controls)
     ready.brief(session, mode)
     board.note_model(ready.agent.model, ready.agent.model_host)
-    gambit.guardian.reset_turn(desk.review)
+    gambit.guardian.begin_turn(desk.review)
     let prompt = ""
     if !start.prompt.is_empty() {
         set_halted(controls, false)
@@ -657,13 +650,14 @@ pub fn work(
                     .Ok((opened, records)) => {
                         leave(line, controls, ready, session, "resume")
                         messages = gambit.session.to_messages(records)
-                        tell(line, Msg.Opened { id: opened.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: opened.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: opened.id.clone() }.own_usage() })
                         session = opened.clone()
                         source = "resume"
                         ready.briefing.refresh()
                         ready.brief(session, current_mode(controls))
+                        // First, so that nothing of the old conversation is shown in this one.
                         ready.open_board(board, session)
                         gambit.guardian.forget(review)
+                        tell(line, Msg.Opened { id: session.id.clone(), blocks: blocks_of(records), tokens: gambit.compaction.count_tokens(messages), goal: session.goal.clone(), used: gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }.own_usage() })
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }
@@ -672,7 +666,6 @@ pub fn work(
                 match try gambit.session.start(ready.data_dir, root) {
                     .Ok(started) => {
                         leave(line, controls, ready, session, "clear")
-                        tell(line, Msg.Opened { id: started.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
                         messages = []
                         session = started.clone()
                         source = "clear"
@@ -680,6 +673,7 @@ pub fn work(
                         ready.brief(session, current_mode(controls))
                         ready.open_board(board, session)
                         gambit.guardian.forget(review)
+                        tell(line, Msg.Opened { id: session.id.clone(), blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {} })
                     }
                     .Err(error) => tell(line, Msg.Fault { text: error.message.clone() }),
                 }

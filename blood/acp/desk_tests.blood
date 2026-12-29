@@ -37,11 +37,11 @@ test "questions to the editor go one after the other" {
         let out = std.sync.Mutex.new(0u64)
         let desk = Desk { state, changed, out }
         scope {
-            let first = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let first = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             while desk.state.with({ mut state => state.waiting.is_empty() }) {
                 let _ = std.perf.now_ns()
             }
-            let second = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let second = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             // The second waits for its turn instead of asking the editor at the same time.
             desk.changed.wait(30_000_000)
             assert desk.state.with { mut state => state.waiting.len() == 1 && state.waiting[0].id == 1 }
@@ -66,18 +66,18 @@ test "a question of one conversation does not hold up another, and a stop ends t
         let out = std.sync.Mutex.new(0u64)
         let desk = Desk { state, changed, out }
         scope {
-            let first = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let first = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             while desk.state.with({ mut state => state.waiting.is_empty() }) {
                 let _ = std.perf.now_ns()
             }
-            let other = fork { desk.ask("b", "session/request_permission", Nothing {}) }
+            let other = fork { desk.ask("b", .Turn, "session/request_permission", Nothing {}) }
             while desk.state.with({ mut state => state.waiting.len() < 2 }) {
                 let _ = std.perf.now_ns()
             }
             desk.take_reply(2, .Some("{}"))
             assert std.tasks.Task.join_ok(move other) == .Some("{}")
             // The second of "a" waits for its turn when the user stops.
-            let second = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let second = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             desk.stop("a")
             let one = std.tasks.Task.join_ok(move first)
             let two = std.tasks.Task.join_ok(move second)
@@ -96,7 +96,7 @@ test "a question to the editor ends with its answer or with the user's stop" {
         let out = std.sync.Mutex.new(0u64)
         let desk = Desk { state, changed, out }
         scope {
-            let answered = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let answered = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             while desk.state.with({ mut state => state.waiting.is_empty() }) {
                 let _ = std.perf.now_ns()
             }
@@ -104,7 +104,7 @@ test "a question to the editor ends with its answer or with the user's stop" {
             desk.take_reply(99, .Some("{}"))
             desk.take_reply(1, .Some("{\"ok\":1}"))
             assert std.tasks.Task.join_ok(move answered) == .Some("{\"ok\":1}")
-            let stopped = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let stopped = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             desk.stop("a")
             assert std.tasks.Task.join_ok(move stopped).is_none()
         }
@@ -114,32 +114,55 @@ test "a question to the editor ends with its answer or with the user's stop" {
     }
 }
 
-test "an old question frees only its own turn, not a newer entry of the same id" {
+test "a question of a closed conversation ends, though it was opened again under the same name" {
     provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let state = std.sync.Mutex.new(DeskState { entries: [entry("a")] })
         let changed = gambit.bell.Bell.new()
         let out = std.sync.Mutex.new(0u64)
         let desk = Desk { state, changed, out }
         scope {
-            let first = fork { desk.ask("a", "session/request_permission", Nothing {}) }
+            let first = fork { desk.ask("a", .Turn, "session/request_permission", Nothing {}) }
             while desk.state.with({ mut state => state.waiting.is_empty() }) {
                 let _ = std.perf.now_ns()
             }
-            desk.close("a")
+            // Both before the question looks again.
+            desk.state.with { mut state =>
+                state.entries[0].stopping = true
+                state.entries[0].closed = true
+                state.entries.push(Entry { asking: true, ..entry("a") })
+            }
+            desk.changed.ring()
             assert std.tasks.Task.join_ok(move first).is_none()
-            // A newer conversation with the same id takes its own turn.
-            desk.state.with { mut s => s.entries.push(entry("a")) }
-            let second = fork { desk.ask("a", "session/request_permission", Nothing {}) }
-            while desk.state.with({ mut state => state.waiting.is_empty() }) {
-                let _ = std.perf.now_ns()
-            }
-            desk.end_turn(0)
-            assert desk.state.with { mut s => s.entries[0].asking == false && s.entries[1].asking == true }
-            let id = desk.state.with { mut s => s.waiting[0].id }
-            desk.take_reply(id, .Some("{}"))
-            assert std.tasks.Task.join_ok(move second) == .Some("{}")
+            // The turn of the new one is not the old one's to give back.
+            assert desk.state.with { mut state => !state.entries[0].asking && state.entries[1].asking && state.waiting.is_empty() }
         }
         let _ = std.sync.Mutex.into_inner(move state)
         let _ = std.sync.Mutex.into_inner(move out)
     }
+}
+
+test "a stop does not take the turn, and the mode and model are told without the list of models" {
+    let state = std.sync.Mutex.new(DeskState { entries: [entry("a")] })
+    let changed = gambit.bell.Bell.new()
+    let out = std.sync.Mutex.new(0u64)
+    let desk = Desk { state, changed, out }
+    let _ = desk.change("a", { mut setup =>
+        setup.mode = .Plan
+        setup.model = "m"
+        setup.host = .Some("h")
+        for i in 0..500u64 {
+            setup.models.push(gambit.providers.ModelInfo { id: "provider/a-model-with-a-long-name-${i}", name: "A model with a long name ${i}" })
+        }
+    })
+    let before = std.perf.heap_bytes()
+    let _ = desk.mode("a")
+    let _ = desk.model("a")
+    assert std.perf.heap_bytes() - before < 1_000
+    assert desk.mode("a") == .Some(gambit.permissions.Mode.Plan) && desk.model("a") == ("m", .Some("h"))
+    desk.stop("a")
+    assert desk.take_turn("a", .Turn).is_none() && desk.state.with { mut state => !state.entries[0].asking }
+    desk.close("a")
+    assert desk.mode("a").is_none() && desk.model("a") == ("", .None) && desk.take_turn("a", .Turn).is_none()
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move out)
 }
