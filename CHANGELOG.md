@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - A `.env` file in a folder can no longer say where your keys are sent (`OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`) or where your settings are (`GAMBIT_DATA_HOME`). Before, starting Gambit in a folder from somebody else could send your provider key to their server, or run a program of theirs, without a question. Set these variables in your environment instead; Gambit tells you when it ignores one.
-- `PROJECT_DOC_FALLBACK_FILENAMES` can no longer name a file outside of the folder. Before, the `.env` of a folder from somebody else could have any file of yours sent to your provider as part of the instructions.
+- The same goes for `PROJECT_DOC_FALLBACK_FILENAMES`. Before, such a file could have any other file of yours sent to your provider as part of the instructions.
 
 ### Added
 - **A sandbox for commands**, off by default. With `"sandbox": true` in `config.json`, what the model runs with `bash` writes only in the workspace and in temporary folders, and has no network. It uses bubblewrap on Linux and `sandbox-exec` on macOS, which nobody has tested yet; there is none for Windows. The model can ask to run a command outside of it, and you are asked every time. `/sandbox` shows how it stands. See [docs/sandbox.md](docs/sandbox.md).

@@ -57,7 +57,7 @@ A key or address in `providers` comes before the environment. The entries are re
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST` and the `AWS_` variables for profiles, regions, files and addresses do not count in a `.env` file: a folder must not say where keys go or where settings are.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `PROJECT_DOC_FALLBACK_FILENAMES` and the `AWS_` variables for profiles, regions, files and addresses do not count in a `.env` file: a folder must not say where keys go, where settings are or which files are read.
 
 | Variable | Meaning |
 |---|---|
@@ -69,6 +69,6 @@ Read when Gambit starts, also from a `.env` file in the folder where it starts. 
 | `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window asked of Ollama (at most 32,768 unless set) |
 | `GAMBIT_IMAGE_PROTOCOL` | Same as `imageProtocol`, and comes before it |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
-| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas. One that leads out of the folder is ignored |
+| `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | Keys of providers | See the table above |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR` | For `gambit update`: from where, and where to |
