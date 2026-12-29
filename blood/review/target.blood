@@ -115,32 +115,32 @@ fn nothing(what: str) -> Found { .Not { text: "Nothing to review${what}", is_err
 
 /// What is not in the default branch yet, or not pushed on the default branch itself, with what is
 /// not committed. `path` limits it.
-fn open_work(root: str, path: str, is_ambiguous: bool) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
-    let place = find_place(root)?
+fn open_work(root: str, path: str, is_ambiguous: bool, variables: Vec<(str, str)> = []) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let place = find_place(root, variables)?
     let inside = if path.is_empty() { "" } else { " in ${path}" }
     let suffix = if path.is_empty() { "" } else { " -- ${quoted_path(path)}" }
     let base = "HEAD"
     let commits = ""
     if place.has_commits && place.on_default && !place.pushed.is_empty() {
-        let count = std.num.parse_u64(ask_git(root, ["rev-list", "--count", "${place.pushed}..HEAD"])? ?? "0") ?? 0
+        let count = std.num.parse_u64(ask_git(root, ["rev-list", "--count", "${place.pushed}..HEAD"], variables)? ?? "0") ?? 0
         if count > 0 {
             base = place.pushed.clone()
             commits = "${count_text(count, "commit")} not pushed yet on ${place.branch}"
         }
     } else if place.has_commits && !place.on_default && !place.default.is_empty() {
-        let count = std.num.parse_u64(ask_git(root, ["rev-list", "--count", "${place.default}..HEAD"])? ?? "0") ?? 0
+        let count = std.num.parse_u64(ask_git(root, ["rev-list", "--count", "${place.default}..HEAD"], variables)? ?? "0") ?? 0
         if count > 0 {
-            base = ask_git(root, ["merge-base", place.default.clone(), "HEAD"])? ?? place.default
+            base = ask_git(root, ["merge-base", place.default.clone(), "HEAD"], variables)? ?? place.default
             commits = "${count_text(count, "commit")} on ${if place.branch.is_empty() { "HEAD" } else { place.branch.clone() }} not in ${place.default}"
         }
     }
     let from: Option<Vec<str>> = if place.has_commits { .Some([base.clone()]) } else { .None }
-    let change = read_change(root, from, path, true)?
+    let change = read_change(root, from, path, true, variables)?
     if change.files.is_empty() {
         return nothing(if path.is_empty() { "." } else { " for ${path}${if is_ambiguous { " (read as a path, though it is also a git ref)" } else { "" }}: it has no file changes." })
     }
     let head: Option<Vec<str>> = if place.has_commits { .Some(["HEAD"]) } else { .None }
-    let has_open = commits.is_empty() || !read_change(root, head, path, true)?.files.is_empty()
+    let has_open = commits.is_empty() || !read_change(root, head, path, true, variables)?.files.is_empty()
     let label = "${commits}${if !commits.is_empty() && has_open { " and " } else { "" }}${if has_open { "uncommitted changes" } else { "" }}${inside}"
     let command = if place.has_commits { "git diff --relative ${base}${suffix}" } else { "git diff --relative --cached${suffix}; git diff --relative${suffix}" }
     make_target(root, change, label, command, path, is_ambiguous)
@@ -167,36 +167,36 @@ fn split_range(text: str) -> Option<Range> {
 
 fn unknown(name: str) -> Found { .Not { text: "Unknown git ref, range or path: ${name}. /review help explains the targets.", is_error: true } }
 
-fn range_target(root: str, wanted: Range) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+fn range_target(root: str, wanted: Range, variables: Vec<(str, str)> = []) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
     let range = "${wanted.from}${wanted.dots}${wanted.to}"
-    if commit_of(root, wanted.from)?.is_none() || commit_of(root, wanted.to)?.is_none() {
+    if commit_of(root, wanted.from, variables)?.is_none() || commit_of(root, wanted.to, variables)?.is_none() {
         return unknown(range)
     }
-    let change = read_change(root, .Some([range.clone()]), "", false)?
+    let change = read_change(root, .Some([range.clone()]), "", false, variables)?
     if change.files.is_empty() {
         return nothing(" for ${range}: it has no file changes.")
     }
     make_target(root, change, "the range ${range}", "git diff --relative ${range}", "", false)
 }
 
-fn commit_target(root: str, name: str) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
-    let parent = commit_of(root, "${name}^")? ?? EMPTY_TREE
-    let change = read_change(root, .Some([parent.clone(), name.clone()]), "", false)?
+fn commit_target(root: str, name: str, variables: Vec<(str, str)> = []) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let parent = commit_of(root, "${name}^", variables)? ?? EMPTY_TREE
+    let change = read_change(root, .Some([parent.clone(), name.clone()]), "", false, variables)?
     if change.files.is_empty() {
         return nothing(" for ${name}: the commit has no file changes.")
     }
-    let subject = ask_git(root, ["log", "-1", "--format=%h %s", name.clone()])? ?? name
+    let subject = ask_git(root, ["log", "-1", "--format=%h %s", name.clone()], variables)? ?? name
     make_target(root, change, "commit ${subject}", "git diff --relative ${parent} ${name}", "", false)
 }
 
 /// The rules of the project where the change has not touched them.
-fn read_rules(root: str, target: Target) -> Rules needs { std.sys.Process } fails { GitTrouble } {
-    let place = find_place(root)?
+fn read_rules(root: str, target: Target, variables: Vec<(str, str)> = []) -> Rules needs { std.sys.Process } fails { GitTrouble } {
+    let place = find_place(root, variables)?
     let source = if place.on_default { if place.pushed.is_empty() { "HEAD" } else { place.pushed.clone() } } else if place.default.is_empty() { "HEAD" } else { place.default.clone() }
-    let prefix = ask_git(root, ["rev-parse", "--show-prefix"])? ?? ""
+    let prefix = ask_git(root, ["rev-parse", "--show-prefix"], variables)? ?? ""
     let texts: Vec<str> = []
     for name in ["AGENTS.md", "REVIEW.md"] {
-        let text = ask_git(root, ["show", "${source}:${prefix}${name}"])? ?? ""
+        let text = ask_git(root, ["show", "${source}:${prefix}${name}"], variables)? ?? ""
         texts.push(text[0..text.floor_char_boundary(std.num.min(MAX_RULES, text.len()))].clone())
     }
     let is_changed = target.files.contains("REVIEW.md") || target.skipped.any({ item => item.file == "REVIEW.md" })
@@ -204,38 +204,38 @@ fn read_rules(root: str, target: Target) -> Rules needs { std.sys.Process } fail
 }
 
 /// Finds the change `wanted` names. Empty for all open work.
-pub fn find_target(root: str, wanted: str) -> Found needs { std.sys.Fs, std.sys.Process } {
+pub fn find_target(root: str, wanted: str, variables: Vec<(str, str)> = []) -> Found needs { std.sys.Fs, std.sys.Process } {
     let result = try {
-        if ask_git(root, ["rev-parse", "--is-inside-work-tree"])? != .Some("true") {
+        if ask_git(root, ["rev-parse", "--is-inside-work-tree"], variables)? != .Some("true") {
             return .Not { text: "/review needs a git repository. ${root} is not inside one.", is_error: true }
         }
         let name = wanted.trim().clone()
         let found = if name.is_empty() {
-            open_work(root, "", false)?
+            open_work(root, "", false, variables)?
         } else if name == "uncommitted" {
-            let has_commits = is_there(root, "HEAD")?
+            let has_commits = is_there(root, "HEAD", variables)?
             let head: Option<Vec<str>> = if has_commits { .Some(["HEAD"]) } else { .None }
-            let change = read_change(root, head, "", true)?
+            let change = read_change(root, head, "", true, variables)?
             if change.files.is_empty() {
                 nothing(": there are no uncommitted changes.")
             } else {
                 make_target(root, change, "uncommitted changes", if has_commits { "git diff --relative HEAD" } else { "git diff --relative --cached; git diff --relative" }, "", false)
             }
         } else if split_range(name) is .Some(range) {
-            range_target(root, range)?
+            range_target(root, range, variables)?
         } else {
-            let is_commit = commit_of(root, name)?.is_some()
+            let is_commit = commit_of(root, name, variables)?.is_some()
             if gambit.files.exists(gambit.paths.resolve(root, name)) {
-                open_work(root, name, is_commit)?
-            } else if !name.starts_with("-") && (is_there(root, "refs/heads/${name}")? || is_there(root, "refs/remotes/${name}")?) {
-                range_target(root, Range { from: name, dots: "...", to: "HEAD" })?
+                open_work(root, name, is_commit, variables)?
+            } else if !name.starts_with("-") && (is_there(root, "refs/heads/${name}", variables)? || is_there(root, "refs/remotes/${name}", variables)?) {
+                range_target(root, Range { from: name, dots: "...", to: "HEAD" }, variables)?
             } else if is_commit {
-                commit_target(root, name)?
+                commit_target(root, name, variables)?
             } else {
                 unknown(name)
             }
         }
-        if found is .Ready { target, .. } { Found.Ready { target: target.clone(), rules: read_rules(root, target)? } } else { found }
+        if found is .Ready { target, .. } { Found.Ready { target: target.clone(), rules: read_rules(root, target, variables)? } } else { found }
     } catch {
         GitTrouble { message } => Found.Not { text: "Could not read the change to review: ${message}", is_error: true },
     }

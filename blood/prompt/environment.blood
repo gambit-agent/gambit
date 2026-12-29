@@ -11,17 +11,12 @@ fn local_day() -> str needs { std.sys.Clock } {
     std.time.format_date(std.time.utc(std.time.Timestamp { ns: now.ns + offset * 1_000_000_000 }).date)
 }
 
-/// A question to `git` itself: only the program knows the user's filters, line endings and global
-/// ignore file, which Blood's `git` package does not apply. The folder may not be trusted, so a
-/// monitor it configures is not started, and the user's own git is not disturbed.
-fn git(root: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Process } {
-    let cmd = gambit.sandbox.git_command(root, args)
-    std.sys.timeout(mut cmd, GIT_LIMIT_NS)
-    cmd
-}
-
-fn answer(output: std.sys.Output) -> Option<str> {
-    if output.status is .Code(0) && !output.timed_out { .Some(output.stdout.trim_end().clone()) } else { .None }
+/// The questions are asked of `git` itself: only the program knows the user's filters, line endings
+/// and global ignore file, which Blood's `git` package does not apply. The folder may not be
+/// trusted, so a monitor or hook it configures is not started, and the user's own git is not
+/// disturbed.
+fn answer(run: gambit.sandbox.GitRun) -> Option<str> {
+    if run.code == 0 && !run.timed_out && run.error.is_empty() { .Some(run.stdout.trim_end().clone()) } else { .None }
 }
 
 /// `status` is what `git status --short --branch` printed, `log` what `git log --oneline` did.
@@ -57,10 +52,13 @@ fn platform() -> str {
     "${system} (${if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" }})"
 }
 
-fn describe_environment(root: str, today: str) -> str needs { std.sys.Process } {
-    let asked: Vec<std.sys.Command> = [git(root, ["status", "--short", "--branch"]), git(root, ["log", "--oneline", "-5"])]
-    let answers = std.sys.run_batch(asked, 2) ?? []
-    let state = if answers.len() == 2 { describe_git(answer(answers[0]), answer(answers[1])) } else { describe_git(.None, .None) }
+fn describe_environment(root: str, today: str, variables: Vec<(str, str)>) -> str needs { std.sys.Process } {
+    let requests: Vec<gambit.sandbox.GitRequest> = [
+        gambit.sandbox.GitRequest { args: ["status", "--short", "--branch"] },
+        gambit.sandbox.GitRequest { args: ["log", "--oneline", "-5"] },
+    ]
+    let runs = gambit.sandbox.run_git_batch_in(root, requests, GIT_LIMIT_NS, variables)
+    let state = if runs.len() == 2 { describe_git(answer(runs[0]), answer(runs[1])) } else { describe_git(.None, .None) }
     let shell = if std.os.target() is .Windows { "bash (Git Bash; use POSIX syntax and forward slashes)" } else { "bash" }
     "## Environment\n\n- Working directory: ${root}\n- Platform: ${platform()}\n- Shell used by the bash tool: ${shell}\n- Today's date: ${today}\n${state}\n\nThe git details are a snapshot and do not update while you work."
 }

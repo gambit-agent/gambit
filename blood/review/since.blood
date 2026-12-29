@@ -59,18 +59,17 @@ fn read_standing(output: str) -> Standing {
 }
 
 /// What git prints, or `.None` when it says no or takes too long.
-fn ask_quickly(root: str, args: Vec<str>, limit_ns: u64) -> Option<str> needs { std.sys.Process } {
+fn ask_quickly(root: str, args: Vec<str>, limit_ns: u64, variables: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Process } {
     // A monitor, hook or filter the repository configures is not started: the folder may not be
     // trusted.
-    let cmd = gambit.sandbox.git_command(root, args)
-    let printed = gambit.tools.run_with_input(cmd, "", limit_ns, { => false }) catch { gambit.tools.ToolError { .. } => return .None }
-    if printed.code == 0 && !printed.timed_out { .Some(printed.stdout) } else { .None }
+    let run = gambit.sandbox.run_git_in(root, [], args, limit_ns, variables)
+    if run.code == 0 && !run.timed_out && run.error.is_empty() { .Some(run.stdout) } else { .None }
 }
 
-fn look_at(root: str, known_top: str, limit_ns: u64) -> Option<Standing> needs { std.sys.Fs, std.sys.Process } {
-    let printed = ask_quickly(root, ["status", "--porcelain=v2", "--branch", "-z"], limit_ns) ?? return .None
+fn look_at(root: str, known_top: str, limit_ns: u64, variables: Vec<(str, str)> = []) -> Option<Standing> needs { std.sys.Fs, std.sys.Process } {
+    let printed = ask_quickly(root, ["status", "--porcelain=v2", "--branch", "-z"], limit_ns, variables) ?? return .None
     let now = read_standing(printed)
-    now.top = if known_top.is_empty() { (ask_quickly(root, ["rev-parse", "--show-toplevel"], limit_ns) ?? return .None).trim().clone() } else { known_top.clone() }
+    now.top = if known_top.is_empty() { (ask_quickly(root, ["rev-parse", "--show-toplevel"], limit_ns, variables) ?? return .None).trim().clone() } else { known_top.clone() }
     now.files.truncate(MAX_CHECKED)
     for i in 0..now.files.len() {
         let stat = std.sys.Fs.stat(gambit.paths.join(now.top, now.files[i].path)) ?? continue
@@ -81,17 +80,17 @@ fn look_at(root: str, known_top: str, limit_ns: u64) -> Option<Standing> needs {
 
 /// Notes how the repository stands. `earlier` is what was known of it before. `.None` when there
 /// is no repository, or a slow one.
-pub fn stand(root: str, earlier: Option<Standing>) -> Option<Standing> needs { std.sys.Fs, std.sys.Process } {
-    look_at(root, if earlier is .Some(old) { old.top.clone() } else { "" }, QUICK_NS)
+pub fn stand(root: str, earlier: Option<Standing>, variables: Vec<(str, str)> = []) -> Option<Standing> needs { std.sys.Fs, std.sys.Process } {
+    look_at(root, if earlier is .Some(old) { old.top.clone() } else { "" }, QUICK_NS, variables)
 }
 
 fn short(commit: str) -> str { if commit == NO_COMMIT { "none" } else { commit[0..std.num.min(7, commit.len())].clone() } }
 
 /// What changed since `before`, a line each, for the model.
-pub fn changes_since(root: str, before: Standing) -> Vec<str> needs { std.sys.Fs, std.sys.Process } { changes_within(root, before, QUICK_NS) }
+pub fn changes_since(root: str, before: Standing, variables: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Fs, std.sys.Process } { changes_within(root, before, QUICK_NS, variables) }
 
-fn changes_within(root: str, before: Standing, limit_ns: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
-    let now = look_at(root, before.top, limit_ns) ?? return []
+fn changes_within(root: str, before: Standing, limit_ns: u64, variables: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let now = look_at(root, before.top, limit_ns, variables) ?? return []
     let out: Vec<str> = []
     if before.branch != now.branch {
         out.push("- Branch: ${before.branch} -> ${now.branch}")
@@ -99,7 +98,7 @@ fn changes_within(root: str, before: Standing, limit_ns: u64) -> Vec<str> needs 
     if before.commit != now.commit {
         out.push("- Latest commit: ${short(before.commit)} -> ${short(now.commit)}")
         let range = if before.commit == NO_COMMIT { now.commit.clone() } else { "${before.commit}..${now.commit}" }
-        let commits = (ask_quickly(root, ["log", "--oneline", "-${MAX_LOGGED + 1}", range], limit_ns) ?? "").lines()
+        let commits = (ask_quickly(root, ["log", "--oneline", "-${MAX_LOGGED + 1}", range], limit_ns, variables) ?? "").lines()
         for i in 0..std.num.min(commits.len(), MAX_LOGGED) {
             out.push("  ${commits[i]}")
         }

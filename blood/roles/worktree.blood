@@ -21,21 +21,21 @@ pub struct WorktreeError {
     pub message: str,
 }
 
-fn git(folder: str, args: Vec<str>) -> str needs { std.sys.Process } fails { WorktreeError } {
-    let cmd = gambit.sandbox.git_command(folder, args)
-    let output = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind, .. } => fail WorktreeError { message: "git cannot be started: ${std.text.show(kind)}" }
+fn git(folder: str, args: Vec<str>, variables: Vec<(str, str)> = []) -> str needs { std.sys.Process } fails { WorktreeError } {
+    let run = gambit.sandbox.run_git_in(folder, [], args, 0, variables)
+    if !run.error.is_empty() {
+        fail WorktreeError { message: "git cannot be started: ${run.error}" }
     }
-    if !(output.status is .Code(0)) {
-        let said = output.stderr.trim()
+    if run.code != 0 {
+        let said = run.stderr.trim()
         fail WorktreeError { message: if said.is_empty() { "git ${args[0]} failed" } else { said.clone() } }
     }
-    output.stdout.trim_end().clone()
+    run.stdout.trim_end().clone()
 }
 
 /// Checks out the last commit for the agent `id`. Not to be called twice at once: git locks.
-pub fn create_worktree(root: str, data_dir: str, id: str) -> Worktree needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
-    let (top, base) = try { (git(root, ["rev-parse", "--show-toplevel"])?, git(root, ["rev-parse", "--verify", "HEAD"])?) } catch {
+pub fn create_worktree(root: str, data_dir: str, id: str, variables: Vec<(str, str)> = []) -> Worktree needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    let (top, base) = try { (git(root, ["rev-parse", "--show-toplevel"], variables)?, git(root, ["rev-parse", "--verify", "HEAD"], variables)?) } catch {
         error => fail WorktreeError { message: "isolation \"worktree\" needs a git repository with at least one commit: ${error.message}" }
     }
     let short = id[0..id.floor_char_boundary(std.num.min(8, id.len()))].clone()
@@ -49,9 +49,9 @@ pub fn create_worktree(root: str, data_dir: str, id: str) -> Worktree needs { st
     // How far the workspace is inside the repository. Asked of git: the same folder can be written
     // in several ways, such as `RUNNER~1` on Windows, and an agent that is sent to the wrong one
     // would work in the original checkout.
-    let inner = git(root, ["rev-parse", "--show-prefix"])?
+    let inner = git(root, ["rev-parse", "--show-prefix"], variables)?
     let path = gambit.paths.join(folder, "${name}-${short}")
-    let _ = git(top, ["worktree", "add", "-b", branch.clone(), path.clone(), base.clone()])?
+    let _ = git(top, ["worktree", "add", "-b", branch.clone(), path.clone(), base.clone()], variables)?
     let inside = if inner.is_empty() { path.clone() } else { gambit.paths.join(path, if inner.ends_with("/") { inner[0..inner.len() - 1].clone() } else { inner }) }
     // A folder git does not track is missing in a fresh checkout.
     std.sys.Fs.make_dir_all(inside) ?? ()
@@ -60,13 +60,13 @@ pub fn create_worktree(root: str, data_dir: str, id: str) -> Worktree needs { st
 
 /// Removes the worktree when nothing changed in it. Otherwise it stays, and the answer tells where
 /// the changes are and how to bring them over.
-pub fn finish_worktree(tree: Worktree) -> Option<str> needs { std.sys.Process } fails { WorktreeError } {
+pub fn finish_worktree(tree: Worktree, variables: Vec<(str, str)> = []) -> Option<str> needs { std.sys.Process } fails { WorktreeError } {
     // Staging makes new files part of the difference.
-    let _ = git(tree.path, ["add", "--all"])?
-    let changed = git(tree.path, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", tree.base.clone()])?
-    if changed.is_empty() && git(tree.path, ["rev-parse", "HEAD"])? == tree.base {
-        let _ = git(tree.repository, ["worktree", "remove", "--force", tree.path.clone()])?
-        let _ = git(tree.repository, ["branch", "-D", tree.branch.clone()])?
+    let _ = git(tree.path, ["add", "--all"], variables)?
+    let changed = git(tree.path, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", tree.base.clone()], variables)?
+    if changed.is_empty() && git(tree.path, ["rev-parse", "HEAD"], variables)? == tree.base {
+        let _ = git(tree.repository, ["worktree", "remove", "--force", tree.path.clone()], variables)?
+        let _ = git(tree.repository, ["branch", "-D", tree.branch.clone()], variables)?
         return .None
     }
     let files = changed.lines()

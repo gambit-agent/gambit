@@ -115,22 +115,31 @@ reason, which asks you.
 
 ## Gambit's own git calls
 
-Gambit reads git with hardened calls (`gambit.sandbox.git_command`), whichever sandbox setting is
-on: `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`, `-c core.attributesFile=/dev/null`,
-`-c core.pager=cat`, and `--no-ext-diff --no-textconv` on `diff` and `show` wherever their
-subcommand sits, including after `-c` settings. For commands that read worktree files or attributes
-(`status`, `diff`, `show`, `add`, `worktree` and the like), Gambit uses Git's empty tree as the
-attribute source (`--attr-source=4b825dc...`) when Git is 2.40 or newer and the repository is
-SHA-1. On older Git or in a SHA-256 repository the attribute source option is not used; instead
-Gambit stops every configured filter driver (`-c filter.<name>.clean=`, `.smudge=`, `.process=`,
-`.required=false`) for those commands. A repository's configured monitor, hooks, `diff.external`,
-textconv and `filter.*` commands therefore do not run during Gambit's own git reads, and a new
-repository or `.git/commondir` cannot fool them. What is left on older Git or SHA-256: attributes
-from `.gitattributes` still apply to Git's non-command features such as `eol`, `ident` and
-`working-tree-encoding`; they do not run programs. Your own git commands (in `bash`, `!` or hooks)
-are not changed and keep your hooks. The sandbox also makes `.git/info` read-only, so the model
-cannot write `.git/info/attributes`; an existing `.git/info/attributes` is treated as the user's
-local configuration.
+Gambit reads git with hardened calls (`gambit.sandbox.git_command_in` / `run_git_in`), whichever
+sandbox setting is on: `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null`,
+`-c core.attributesFile=/dev/null`, `-c core.pager=cat`, `--attr-source=4b825dc...` (Git's empty
+tree), and `--no-ext-diff --no-textconv` on `diff` and `show` wherever their subcommand sits,
+including after `-c` settings. There is no extra git process on the normal path.
+
+When git refuses `--attr-source` itself — old git says `unknown option` and a SHA-256 repository
+says `bad --attr-source` — the call is made once more without that option and with every configured
+filter driver stopped through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`
+(`filter.<name>.clean=`, `.smudge=`, `.process=`, `.required=false`). Passing these through the
+environment keeps a driver name with `=` in it whole (git 2.31 or newer). Only error text naming
+`attr-source` causes the second run; any other failure is returned as it is. Monitoring, hooks,
+`diff.external`, textconv and `filter.*` commands therefore do not run during Gambit's own git
+reads, and a new repository or `.git/commondir` cannot fool them.
+
+Git checks `--attr-source` before changing anything for `add`, but `worktree add -b` creates the
+new branch before it reads attributes and fails. The retry for that command uses `-B` on the same
+branch, which resets the branch the failed run just made, so creating a worktree also works on old
+Git and in SHA-256 repositories. What is left on older Git or SHA-256: attributes from
+`.gitattributes` still apply to Git's non-command features such as `eol`, `ident` and
+`working-tree-encoding`; they do not run programs.
+
+Your own git commands (in `bash`, `!` or hooks) are not changed and keep your hooks. The sandbox
+also makes `.git/info` read-only, so the model cannot write `.git/info/attributes`; an existing
+`.git/info/attributes` is treated as the user's local configuration.
 
 ## Running one command outside the sandbox
 
