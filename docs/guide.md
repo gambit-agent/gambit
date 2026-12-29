@@ -34,6 +34,9 @@ Type `/` for the list.
 | `/diff` | Look through what has changed (`Ctrl+G`) |
 | `/redo` | Bring back what `Esc Esc` just undid, files included |
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
+| `/rename [title]` | Give the conversation a title; alone, show it |
+| `/export [full] [file]` | Write the conversation as Markdown, with tool calls and changes as diffs. `full` adds thinking and tool output |
+| `/recap` | Show where the conversation stands: what was asked, done and left open |
 | `/skill <name> [task]` | Use a skill |
 | `/memory`, `/memory forget <name>` | Show saved memories, or forget one |
 | `/goal <goal>` | Work until it is reached. `/goal set` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
