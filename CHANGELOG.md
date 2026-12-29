@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Fastest (nitro)` for models of OpenRouter, in the dialog after `/model`: the host with the most tokens per second, which can cost more.
+
+### Fixed
+- Model ids that end in `:nitro`, `:floor`, `:exacto` or `:online` are known as the model they belong to. Conversations with them were shortened far too early, their options could not be set, and editors refused them.
+
 ## [0.27.0] — 2026-12-28
 
 ### Added

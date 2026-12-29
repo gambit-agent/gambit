@@ -69,7 +69,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 
 `codex/<model>` uses the login of the `codex` program. A provider connected with `/connect` comes before the environment.
 
-`/model` opens the list, `/model <id>` takes a model directly. For models that offer it, the next dialog sets how hard to think and, on OpenRouter, which host to use. The choice is kept for later sessions.
+`/model` opens the list, `/model <id>` takes a model directly. For models that offer it, the next dialog sets how hard to think and, on OpenRouter, which host to use. `Fastest (nitro)` there, or `:nitro` after the id, asks for the fastest one, which can cost more. The choice is kept for later sessions.
 
 ## Slash commands
 
