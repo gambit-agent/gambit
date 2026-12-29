@@ -165,3 +165,42 @@ test "a stopped wait ends at once, and keys never go out unprotected" {
         assert !why.is_empty()
     }
 }
+
+/// Never gets a connection, or is turned down at once, and notes how long it was to try.
+layer Deaf(move limits: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, hangs: u64): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let count = limits.with { all =>
+            all.with { mut list =>
+                list.push(req.timeout.connect_ms)
+                list.len()
+            }
+        }
+        fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: if count <= hangs { .Timeout { phase: .Connect } } else { .Connect { detail: "refused" } } }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+priv fn limits_tried(hangs: u64, stopped: bool) -> Vec<u64> {
+    let first: Vec<u64> = []
+    let limits = std.sync.Shared.new(std.sync.Mutex.new(move first))
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Deaf(limits.share(), hangs) } {
+        match try open_soon(http.ClientRequest.post("https://example.com"), { => stopped }) {
+            .Ok(opened) => {
+                let (_, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+                http.Client.close_body_quiet(move body)
+            }
+            .Err(_) => (),
+        }
+    }
+    let tried = limits.with { all => all.with { mut list => list.clone() } }
+    std.sync.Shared.release_mutex(move limits)
+    tried
+}
+
+test "a connection that hangs is given up soon, and the next one gets more time" {
+    let usual = http.ClientTimeout {}.connect_ms
+    assert limits_tried(9, false) == [2_500, 5_000, usual]
+    assert limits_tried(1, false) == [2_500, 5_000] && limits_tried(0, false) == [2_500] && limits_tried(9, true) == [2_500]
+}
