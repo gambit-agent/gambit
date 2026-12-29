@@ -250,6 +250,37 @@ test "a server cannot ask for a wait without end" {
     assert wait_wish(.None, .Some(longest.clone())) == .Some(LONGEST_WISH_MS) && wait_wish(.Some(longest), .None) == .Some(LONGEST_WISH_MS)
 }
 
+priv fn marks_in(request: ChatRequest) -> u64 {
+    let model = model_name(request.model)
+    let body = if form_of(model.provider) is .Messages { messages_body(request, model) } else { chat_body(request, model) }
+    body.split("\"cache_control\"").len() - 1
+}
+
+test "a request to Claude has four cache marks at most, and the picture's goes first" {
+    let picture = Picture { name: "a.png", mime: "image/png", data: "QUFB" }
+    let call = ToolCall { id: "c1", kind: "function", function: FunctionCall { name: "viewImage", arguments: "{}" } }
+    let viewed: Vec<Message> = [user_message("hi"), assistant_message(.None, [call]), Message { pictures: [picture], ..tool_message("c1", "Viewed a") }]
+    for id in ["anthropic/claude-haiku-5.5", "anthropic:claude-haiku-5-5"] {
+        for notes in 0..5u64 {
+            let messages: Vec<Message> = []
+            for i in 0..notes {
+                messages.push(system_message("note ${i}"))
+            }
+            messages.append_move(viewed.clone())
+            let request = ChatRequest { model: id.clone(), system: "sys", messages }
+            assert marks_in(request) <= 4
+            // The two last messages and the prompt always keep theirs.
+            let body = body_of(request)
+            if id == "anthropic/claude-haiku-5.5" {
+                assert at(body, "messages.0.content.0.cache_control") != "null" && at(body, "messages.${notes + 1}.content.0.cache_control") != "null" && at(body, "messages.${notes + 3}.content.0.cache_control") != "null"
+                assert (at(body, "messages.${notes + 4}.content.1.cache_control") != "null") == (notes == 0)
+                // Of the notes, the latest has one.
+                assert notes == 0 || at(body, "messages.${notes}.content.0.cache_control") != "null"
+            }
+        }
+    }
+}
+
 test "LM Studio says which of its models see images" {
     let names: Vec<str> = ["a", "b", "c", "d"]
     let models: Vec<ModelInfo> = names.map { name => ModelInfo { id: "lmstudio:${name}", name: name.clone() } }

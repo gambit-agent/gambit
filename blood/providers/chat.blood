@@ -139,51 +139,69 @@ fn pictures_line(name: str, id: str) -> str {
     if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
 }
 
-/// Whether a picture message placed before `from` is one of the last two the provider caches up to.
-fn near_end(messages: Vec<Message>, from: u64) -> bool {
+/// Most marks Claude takes in one request.
+const MAX_MARKS: u64 = 4
+
+/// The notes that get a mark: the latest, as far as the prompt and the `points` of `cache_points`
+/// leave some.
+fn note_points(messages: Vec<Message>, points: Vec<u64>, has_prompt: bool) -> Vec<u64> {
+    let free = MAX_MARKS - points.len() - (if has_prompt { 1 } else { 0 })
+    let out: Vec<u64> = []
+    for i in 0..messages.len() {
+        let at = messages.len() - 1 - i
+        if messages[at].role == "system" && out.len() < free {
+            out.push(at)
+        }
+    }
+    out
+}
+
+/// The results whose pictures end in a mark: of the last two messages the provider caches up to, the
+/// messages with pictures counted, and `free` at most.
+fn picture_points(messages: Vec<Message>, free: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
     let after: u64 = 0
-    let i = from
-    while i < messages.len() && after < 2 {
-        let one = messages[i]
-        if one.role == "tool" {
-            let end = i
-            let has_pictures = false
-            while end < messages.len() && messages[end].role == "tool" {
-                if !messages[end].pictures.is_empty() {
-                    has_pictures = true
-                }
-                if !(messages[end].content ?? "").is_empty() {
-                    after += 1
-                    if after >= 2 {
-                        return false
-                    }
-                }
-                end += 1
-            }
-            if has_pictures {
+    let end = messages.len()
+    while end > 0 && after < 2 && out.len() < free {
+        let start = end - 1
+        if messages[start].role != "tool" {
+            if messages[start].role == "user" && !(messages[start].content ?? "").is_empty() {
                 after += 1
-                if after >= 2 {
-                    return false
-                }
             }
-            i = end
+            end = start
             continue
         }
-        if one.role == "user" && !(one.content ?? "").is_empty() {
-            after += 1
-            if after >= 2 {
-                return false
+        // The pictures of all results in a row follow the last of them.
+        while start > 0 && messages[start - 1].role == "tool" {
+            start -= 1
+        }
+        let last: Option<u64> = .None
+        let texts: u64 = 0
+        for i in start..end {
+            if !messages[i].pictures.is_empty() {
+                last = .Some(i)
+            }
+            if !(messages[i].content ?? "").is_empty() {
+                texts += 1
             }
         }
-        i += 1
+        if last is .Some(at) {
+            out.push(at)
+            after += 1
+        }
+        after += texts
+        end = start
     }
-    after < 2
+    out
 }
 
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude has to be told what to keep.
     let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
     let points: Vec<u64> = if is_claude { cache_points(request.messages) } else { [] }
+    let notes: Vec<u64> = if is_claude { note_points(request.messages, points, !request.system.is_empty()) } else { [] }
+    let used = points.len() + notes.len() + (if request.system.is_empty() { 0 } else { 1 })
+    let shown: Vec<u64> = if is_claude { picture_points(request.messages, MAX_MARKS - used) } else { [] }
     let deferred = Deferred {}
     let messages = "["
     let count: u64 = 0
@@ -199,9 +217,6 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             let parts: Vec<str> = []
             let names: Map<str, str> = Map.new()
             let names_known = false
-            let marked = false
-            let mark_known = false
-            let left: u64 = 0
             while i < request.messages.len() && request.messages[i].role == "tool" {
                 let one = request.messages[i]
                 if count > 0 {
@@ -210,15 +225,6 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                 messages.push(chat_message(mut deferred, one, i, model, points.contains(i)))
                 count += 1
                 if !one.pictures.is_empty() {
-                    if is_claude && !mark_known {
-                        let end = i
-                        while end < request.messages.len() && request.messages[end].role == "tool" {
-                            left += request.messages[end].pictures.len()
-                            end += 1
-                        }
-                        marked = near_end(request.messages, end)
-                        mark_known = true
-                    }
                     if !names_known {
                         if start > 0 && request.messages[start - 1].role == "assistant" {
                             for call in request.messages[start - 1].tool_calls {
@@ -232,12 +238,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                     parts.push(std.json.encode(TextPart { text: pictures_line(name, id) }))
                     let k: u64 = 0
                     for picture in one.pictures {
-                        let mark: Option<Switch> = if is_claude {
-                            left -= 1
-                            if marked && left == 0 { .Some(Switch { type: "ephemeral" }) } else { .None }
-                        } else {
-                            .None
-                        }
+                        let mark: Option<Switch> = if k + 1 == one.pictures.len() && shown.contains(i) { .Some(Switch { type: "ephemeral" }) } else { .None }
                         let url = deferred.image_url(picture, i, k)
                         parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url }, cache_control: mark }))
                         k += 1
@@ -258,7 +259,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
         if count > 0 {
             messages.push(",")
         }
-        messages.push(chat_message(mut deferred, message, i, model, is_claude && message.role == "system" || points.contains(i)))
+        messages.push(chat_message(mut deferred, message, i, model, notes.contains(i) || points.contains(i)))
         count += 1
         i += 1
     }
