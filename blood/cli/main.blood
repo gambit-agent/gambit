@@ -59,6 +59,7 @@ fn run_turns(
     prompt: str,
     review: Option<gambit.review.Plan>,
     focus: Option<str>,
+    watching: gambit.guardian.Watch,
 ) -> gambit.agent.RunOutcome needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -71,7 +72,8 @@ fn run_turns(
     http.HostLookup,
 } {
     let reach = gambit.agent.reach_of(ready.agent, board)
-    provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), Headless(settings, ready.judge, session) } {
+    gambit.guardian.reset_turn(watching)
+    provide { gambit.agent.Model.Live(ready.agent.keys, board), gambit.agent.Outside.Live(reach), gambit.guardian.Reviewer.Live(board), Headless(settings, ready.judge, session, watching) } {
         if focus is .Some(text) {
             let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
             return answered(settings.format, if done.done { "Compacted the conversation." } else { gambit.launch.not_compacted(done) }, true, done.usage)
@@ -149,6 +151,8 @@ fn run_with_agents(
     http.HostLookup,
 } {
     let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
+    let review_state = std.sync.Mutex.new(gambit.guardian.State.new(ready.agent.auto_review, ready.agent.auto_review_model))
+    let watching = gambit.guardian.Watch { state: review_state }
     let queue = std.sync.Channel.new<u64>(0)
     let changed = gambit.bell.Bell.new()
     let trees = std.sync.Mutex.new(0u64)
@@ -171,12 +175,12 @@ fn run_with_agents(
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
-        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) }
+        let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }, watching) }
         let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
         // The prompt says it already.
         let _ = board.take_cut_off(session.id)
-        let outcome = run_turns(ready, settings, session, board, history, prompt, review, focus)
+        let outcome = run_turns(ready, settings, session, board, history, prompt, review, focus, watching)
         board.close()
         board.keep_teams()
         board.stop_all(session.id)
@@ -194,6 +198,7 @@ fn run_with_agents(
         outcome
     }
     let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move review_state)
     let _ = std.sync.Mutex.into_inner(move trees)
     let _ = std.sync.Mutex.into_inner(move tally)
     std.sync.Channel.release(move queue)
@@ -256,6 +261,9 @@ fn execute(options: Options) -> u8 needs {
         mode: options.mode()?,
         allowed: options.allowed_tools.clone(),
         workspace: ready.agent.workspace.clone(),
+        model: ready.agent.model.clone(),
+        model_host: ready.agent.model_host.clone(),
+        data_dir: ready.data_dir.clone(),
     }
     let (session, records) = gambit.launch.open_session(ready, options.start())?
     ready.brief(session, settings.mode)
