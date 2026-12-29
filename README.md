@@ -33,7 +33,20 @@ Windows PowerShell:
 irm https://raw.githubusercontent.com/gambit-agent/gambit/main/install.ps1 | iex
 ```
 
-This gets the program for your system (x64 or arm64; on Windows x64, on macOS from version 15), checks its SHA256 and puts it in `~/.local/bin`. [INSTALL.md](INSTALL.md) has the other options, updating, and building from source. On Windows, Gambit runs commands in Git Bash, so [Git](https://git-scm.com/downloads/win) has to be installed.
+Homebrew, on macOS and Linux:
+
+```bash
+brew install gambit-agent/tap/gambit-agent
+```
+
+Scoop, on Windows:
+
+```powershell
+scoop bucket add gambit https://github.com/gambit-agent/scoop-bucket
+scoop install gambit/gambit
+```
+
+The first two get the program for your system (x64 or arm64; on Windows x64, on macOS from version 15), check its SHA256 and put it in `~/.local/bin`. [INSTALL.md](INSTALL.md) has the other options, updating, and building from source. On Windows, Gambit runs commands in Git Bash, so [Git](https://git-scm.com/downloads/win) has to be installed.
 
 ## Start
 

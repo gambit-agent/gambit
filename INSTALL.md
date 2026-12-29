@@ -18,9 +18,7 @@ The installer downloads the matching binary for your platform, verifies it again
 
 ## Package managers
 
-The package is called `gambit-agent` where `gambit` is another program, such as the tools for game theory. The command is always `gambit`.
-
-Homebrew, on macOS 15 or later and on Linux:
+Homebrew, on macOS 15 or later and on Linux. The package is `gambit-agent`, because `gambit` is another program there, with tools for game theory:
 
 ```bash
 brew install gambit-agent/tap/gambit-agent
@@ -33,7 +31,14 @@ scoop bucket add gambit https://github.com/gambit-agent/scoop-bucket
 scoop install gambit/gambit
 ```
 
-New releases get there within a few hours. Update with `brew upgrade gambit-agent` or `scoop update gambit`. `gambit update` leaves programs of package managers alone and says so.
+The command is `gambit` in both. New releases get there within some hours. A package manager also makes the updates:
+
+| Installed with | Update | Remove |
+|---|---|---|
+| Homebrew | `brew upgrade gambit-agent` | `brew uninstall gambit-agent` |
+| Scoop | `scoop update gambit`, with Gambit closed | `scoop uninstall gambit` |
+
+If you used the installer before, delete its program first, so that the shell does not find the old one: `~/.local/bin/gambit`, or `%USERPROFILE%\.local\bin\gambit.exe` on Windows. Your conversations and settings in `~/.gambit` stay.
 
 ## Options
 
@@ -90,6 +95,8 @@ To install a specific release, run:
 ```bash
 gambit update 0.25.0
 ```
+
+When Homebrew, Scoop or the package manager of your system installed Gambit, `gambit update` changes nothing. It says whether there is a new release and [how to get it](#package-managers).
 
 `gambit update` accepts `[latest|VERSION]`, `--version VERSION`, `--install-dir PATH` and `--no-modify-path`. `latest` and `stable` both resolve to the latest GitHub release. Without a version, a pre-release such as `0.28.0-blood.1` is updated to the next pre-release until there is a full release that is newer.
 

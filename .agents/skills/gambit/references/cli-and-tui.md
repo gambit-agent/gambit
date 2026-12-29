@@ -54,6 +54,8 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 
 `gambit update` installs the latest release from GitHub, checks its SHA-256 and replaces the program where it is, also while Gambit runs. Open windows keep their version until they are started again. A pre-release is updated to the next pre-release until there is a newer full release. `gambit update VERSION` goes to a certain one. `--install-dir PATH` or `GAMBIT_BIN_DIR` says where, `GAMBIT_REPO` from which repository (default `gambit-agent/gambit`).
 
+Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) and Scoop (`scoop bucket add gambit https://github.com/gambit-agent/scoop-bucket`, then `scoop install gambit/gambit`). `gambit update` does not change a program from there or in `/usr/bin`. It says whether there is a new release and how to get it: `brew upgrade gambit-agent`, or `scoop update gambit` with Gambit closed.
+
 ## Providers and models
 
 `/connect [provider]` connects one, or disconnects it.
