@@ -1,0 +1,110 @@
+/// Numbers a server chooses, and a renewal that a logout must beat.
+namespace gambit.mcp
+
+test "a token life beyond what a clock can hold is cut to a sane one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-life")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake { port, resource: resource.clone(), issuer: base.clone(), expires_in: 18_446_744_073_709_551_615 }
+        let saved = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let begun = try { begin_login(dir.path(), Server { name: "remote", type: "streamable-http", url: .Some(resource.clone()) })? }
+            let login = match begun {
+                .Ok(found) => found,
+                .Err(McpError { message }) => fail McpError { message },
+            }
+            let state = param_of(query_params(login.url), "state") ?? ""
+            let redirect = login.redirect_uri.clone()
+            login.close()
+            let finished = try { finish_login(dir.path(), resource, "${redirect}?code=code-1&state=${state}&iss=${base}")? }
+            match finished {
+                .Ok(_) => (),
+                .Err(error) => fail error,
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            std.tasks.Task.join_ok(move server)
+        }
+        assert saved.len() == 5
+        let entry = get_oauth_entry(dir.path(), resource) ?? TokenEntry {}
+        let life_ms = entry.expires_at - oauth_wall_ms()
+        // No more than thirty days, and the clock did not wrap: the token still counts as fresh.
+        assert life_ms <= 30 * 24 * 3_600 * 1_000 && entry_is_fresh(entry, oauth_wall_ms())
+        assert saved[4].target == "/token"
+    }
+}
+
+test "a logout during a renewal wins: the renewed token is not written back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-oauth-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let release = gambit.paths.join(dir.path(), "release.txt")
+        let arrived = gambit.paths.join(dir.path(), "arrived.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let resource = "${base}/mcp"
+        let cfg = Fake {
+            port,
+            resource: resource.clone(),
+            issuer: base.clone(),
+            token_waits_for: release.clone(),
+            token_arrived: arrived.clone(),
+        }
+        put_oauth_entry(dir.path(), resource, TokenEntry {
+            issuer: base.clone(),
+            token_endpoint: "${base}/token",
+            client_id: "cid-1",
+            access_token: "old",
+            refresh_token: "refresh-old",
+            expires_at: oauth_wall_ms() - 1_000,
+            scope: "files:read",
+        })?
+        let root = dir.path()
+        let renewed = scope {
+            let server = fork { serve_fake(listener, cfg, stop_path) }
+            errdefer {
+                std.sys.write_text(stop_path, "1") ?? ()
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            let renewing = fork { access_token_for(root, resource) }
+            let arrival = std.perf.now_ns() + 6_000_000_000
+            while !(std.sys.Fs.exists(arrived) ?? false) && std.perf.now_ns() < arrival {
+                let _ = std.perf.now_ns()
+            }
+            assert std.sys.Fs.exists(arrived) ?? false
+            // The user logs out while the authorization server is still thinking.
+            let forgot = try { forget_login(dir.path(), resource)? }
+            std.sys.write_text(release, "1") ?? ()
+            let token = std.tasks.Task.join_ok(move renewing)
+            match forgot {
+                .Ok(_) => (),
+                .Err(error) => fail error,
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            token
+        }
+        let after = get_oauth_entry(dir.path(), resource)
+        dbg("after a logout during a renewal: saved login present ${after.is_some()}")
+        assert after.is_none()
+        let came_back = match renewed {
+            .Ok(.Some(_)) => true,
+            _ => false,
+        }
+        assert !came_back
+    }
+}

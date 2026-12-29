@@ -223,6 +223,20 @@ say("gambit says:", r.stdout.strip()[:300], "| rc", r.returncode)
 say("tool result:", model_log[-1]["tool_messages"] if model_log else None)
 say("sdk events:", [e["event"] for e in sdk_events()[before:]])
 
+say("== 5b. three Gambits at once with a token that ran out renew it once")
+set_control(expires_in=2)
+sign_in("short login 2")
+time.sleep(3)
+set_control(expires_in=3600)
+model_log.clear()
+before = len(sdk_events())
+runs = [subprocess.Popen([EXE, "-p", "call the tool"], env=env, cwd=project, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+answers = [p.communicate(timeout=90)[0].strip() for p in runs]
+say("each Gambit finished:", [p.returncode for p in runs], "| tool results:", model_log[-1]["tool_messages"])
+say("sdk events:", [e["event"] for e in sdk_events()[before:]])
+say("renewals:", [e["event"] for e in sdk_events()[before:]].count("token_refresh"))
+
 say("== 6. sign in a second time: the registered port and client are used again")
 port2 = sign_in("login 2")
 say("same port:", port2 == port1)

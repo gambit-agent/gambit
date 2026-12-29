@@ -7,8 +7,10 @@ const PENDING_FILE: str = "mcp-oauth-pending.json"
 const LOCK_FILE: str = "mcp-oauth.lock"
 /// A token is renewed this long before it runs out.
 const REFRESH_MARGIN_MS: u64 = 60_000
-/// Longest wait for another task or process that is renewing the same token.
-const LOCK_WAIT_NS: i64 = 120_000_000_000
+/// Longest wait for the store while another process writes it.
+const STORE_WAIT_NS: i64 = 60_000_000_000
+/// Longest wait for another Gambit that is renewing the token of the same server.
+const RENEW_WAIT_NS: i64 = 60_000_000_000
 
 /// A login and the client that asked for it, tied to one server address.
 @derive(std.Eq, std.Json)
@@ -141,22 +143,52 @@ fn remove_pending(dir: str, resource: str) needs { std.sys.Fs } fails { McpError
     put_in_store(dir, .Pending, resource, .None)?
 }
 
-/// One lock for both files, so that two processes share one registration and one renewal. A disk
-/// that cannot be locked, as a read-only one, goes on without it.
-fn lock_oauth_store(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+/// The lock of the store, held only to read, change and write the two files. It is never held
+/// during a request to a server. A disk that cannot be locked, as a read-only one, goes on
+/// without it.
+fn lock_store(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
     if dir.is_empty() {
         return .None
     }
     try {
         std.sys.Fs.make_dir_all(dir)?
-        .Some(std.sys.Fs.lock_path_within(gambit.paths.join(dir, LOCK_FILE), std.time.Duration { ns: LOCK_WAIT_NS })?)
+        .Some(std.sys.Fs.lock_path_within(gambit.paths.join(dir, LOCK_FILE), std.time.Duration { ns: STORE_WAIT_NS })?)
     } catch { std.sys.IoError { .. } => .None }
 }
 
-fn unlock_oauth_store(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+fn unlock_store(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
     match lock {
         .Some(held) => std.sys.Fs.Lock.release(move held),
         .None => (),
+    }
+}
+
+/// The lock of one server's renewal, so that two Gambits renewing the same token send one
+/// request. Other servers never wait for it, whatever this one's authorization server does.
+fn lock_renewal(dir: str, resource: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() {
+        return .None
+    }
+    let name = "renew-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(resource)))}.lock"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Some(std.sys.Fs.lock_path_within(gambit.paths.join(dir, name), std.time.Duration { ns: RENEW_WAIT_NS })?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn unlock_renewal(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match lock {
+        .Some(held) => std.sys.Fs.Lock.release(move held),
+        .None => (),
+    }
+}
+
+/// Forgets the record of a sign-in that is still waiting, but only if it is this one.
+fn abandon_pending(dir: str, resource: str, state: str) needs { std.sys.Fs, std.sys.Clock } {
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
+    if get_pending(dir, resource) is .Some(current) && current.state == state {
+        let _ = remove_pending_quiet(dir, resource)
     }
 }
 
@@ -168,8 +200,14 @@ fn clear_tokens(entry: TokenEntry) -> TokenEntry {
     TokenEntry { access_token: "", refresh_token: "", expires_at: 0, ..entry.clone() }
 }
 
+/// Whether the saved login is still the one `entry` read: not forgotten or signed in anew.
+fn is_same_login(saved: TokenEntry, entry: TokenEntry) -> bool {
+    saved.refresh_token == entry.refresh_token && saved.access_token == entry.access_token && saved.issuer == entry.issuer && saved.client_id == entry.client_id
+}
+
 /// The access token for a request, renewed first when it is about to run out. `.None` when a
-/// sign-in is needed: there is none, or the renewal was refused.
+/// sign-in is needed: there is none, or the renewal was refused. No lock is taken for a server
+/// that has no token or no refresh token.
 fn access_token_for(dir: str, resource: str) -> Result<Option<str>, McpError> needs {
     http.Tls,
     std.sys.Net,
@@ -178,15 +216,10 @@ fn access_token_for(dir: str, resource: str) -> Result<Option<str>, McpError> ne
     http.HostLookup,
     std.sys.Fs,
 } {
-    let now = oauth_wall_ms()
-    if get_oauth_entry(dir, resource) is .Some(found) && entry_is_fresh(found, now) {
-        return .Ok(.Some(found.access_token.clone()))
-    }
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
-    let .Some(entry) = get_oauth_entry(dir, resource) else { return .Ok(.None) }
+    let found = get_oauth_entry(dir, resource)
+    let .Some(entry) = found else { return .Ok(.None) }
     if entry_is_fresh(entry, oauth_wall_ms()) {
-        return .Ok(.Some(entry.access_token.clone()))
+        return .Ok(.Some(entry.access_token))
     }
     if entry.refresh_token.is_empty() {
         return .Ok(.None)
@@ -194,8 +227,8 @@ fn access_token_for(dir: str, resource: str) -> Result<Option<str>, McpError> ne
     renew_entry(dir, resource, entry)
 }
 
-/// The access token after a server refused `stale` with 401. Another task may have renewed it
-/// already; then its token is used instead of asking the authorization server again.
+/// The access token after a server refused `stale` with 401. Another Gambit may have renewed
+/// it already; then its token is used instead of asking the authorization server again.
 fn access_token_after_401(dir: str, resource: str, stale: str) -> Result<Option<str>, McpError> needs {
     http.Tls,
     std.sys.Net,
@@ -204,21 +237,28 @@ fn access_token_after_401(dir: str, resource: str, stale: str) -> Result<Option<
     http.HostLookup,
     std.sys.Fs,
 } {
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
-    let .Some(entry) = get_oauth_entry(dir, resource) else { return .Ok(.None) }
+    let found = get_oauth_entry(dir, resource)
+    let .Some(entry) = found else { return .Ok(.None) }
     if !entry.access_token.is_empty() && entry.access_token != stale && entry.expires_at > oauth_wall_ms() {
-        return .Ok(.Some(entry.access_token.clone()))
+        return .Ok(.Some(entry.access_token))
     }
     if entry.refresh_token.is_empty() {
-        return match try put_oauth_entry(dir, resource, clear_tokens(entry)) {
-            .Ok(_) => .Ok(.None),
-            .Err(error) => .Err(error),
+        // Without a refresh token the refused token is worthless.
+        let lock = lock_store(dir)
+        defer unlock_store(move lock)
+        if get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, entry) {
+            return match try put_oauth_entry(dir, resource, clear_tokens(entry)) {
+                .Ok(_) => .Ok(.None),
+                .Err(error) => .Err(error),
+            }
         }
+        return .Ok(.None)
     }
     renew_entry(dir, resource, entry)
 }
 
+/// Renews the login `entry` belongs to. The store's lock is taken only around the writing: the
+/// renewal itself holds only this server's lock.
 fn renew_entry(dir: str, resource: str, entry: TokenEntry) -> Result<Option<str>, McpError> needs {
     http.Tls,
     std.sys.Net,
@@ -227,15 +267,39 @@ fn renew_entry(dir: str, resource: str, entry: TokenEntry) -> Result<Option<str>
     http.HostLookup,
     std.sys.Fs,
 } {
-    match refresh_entry(entry, resource) {
-        .Ok(.Some(fresh)) => match try { put_oauth_entry(dir, resource, fresh)? } {
-            .Ok(_) => .Ok(.Some(fresh.access_token.clone())),
-            .Err(error) => .Err(error),
+    let renewal = lock_renewal(dir, resource)
+    defer unlock_renewal(move renewal)
+    // Another Gambit may have renewed this login while this one waited for the lock.
+    if get_oauth_entry(dir, resource) is .Some(now) && !is_same_login(now, entry) {
+        if !now.access_token.is_empty() {
+            return .Ok(.Some(now.access_token))
+        }
+        return .Ok(.None)
+    }
+    let renewed = refresh_entry(entry, resource)
+    let store = lock_store(dir)
+    defer unlock_store(move store)
+    match renewed {
+        .Ok(.Some(fresh)) => {
+            // A sign-in or a logout during the renewal wins: the new token is not written over it.
+            if get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, entry) {
+                match try put_oauth_entry(dir, resource, fresh) {
+                    .Ok(_) => (),
+                    .Err(error) => return .Err(error),
+                }
+                return .Ok(.Some(fresh.access_token))
+            }
+            .Ok(.None)
         },
         // The server used up or refused the refresh token. No second try: sign in again.
-        .Ok(.None) => match try put_oauth_entry(dir, resource, clear_tokens(entry)) {
-            .Ok(_) => .Ok(.None),
-            .Err(error) => .Err(error),
+        .Ok(.None) => {
+            if get_oauth_entry(dir, resource) is .Some(now) && is_same_login(now, entry) {
+                match try put_oauth_entry(dir, resource, clear_tokens(entry)) {
+                    .Ok(_) => (),
+                    .Err(error) => return .Err(error),
+                }
+            }
+            .Ok(.None)
         },
         .Err(error) => .Err(error),
     }
@@ -244,8 +308,8 @@ fn renew_entry(dir: str, resource: str, entry: TokenEntry) -> Result<Option<str>
 /// A `403 insufficient_scope` asks for a wider scope. The tokens are dropped, and the next sign-in
 /// requests these scopes together with those that were granted before.
 fn note_needed_scope(dir: str, resource: str, scope: str) needs { std.sys.Fs, std.sys.Clock } fails { McpError } {
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
     let .Some(entry) = get_oauth_entry(dir, resource) else { return }
     let widened = scope_union([entry.scope.clone(), entry.needed_scope.clone(), scope.clone()])
     let fresh = clear_tokens(entry)
@@ -270,8 +334,8 @@ fn remove_pending_quiet(dir: str, resource: str) -> bool needs { std.sys.Fs } {
 
 /// Forgets the login, registration and any sign-in that is underway. True when there was one.
 fn forget_login(dir: str, resource: str) -> Result<bool, McpError> needs { std.sys.Fs, std.sys.Clock } {
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
     let had_entry = get_oauth_entry(dir, resource).is_some()
     let had_pending = get_pending(dir, resource).is_some()
     match try remove_oauth_entry(dir, resource) {

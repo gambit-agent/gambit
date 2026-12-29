@@ -4,6 +4,8 @@ namespace gambit.mcp
 
 /// How long a sign-in waits for the browser or for a pasted address.
 pub const LOGIN_WAIT_MS: u64 = 180_000
+/// Longest life a server may grant a token, in seconds: what it says above this is cut to it.
+const MAX_TOKEN_LIFE_S: u64 = 30 * 24 * 3_600
 
 const LOGIN_TIMEOUT_MS: u64 = 10_000
 const OAUTH_IO_MS: u64 = 30_000
@@ -689,8 +691,8 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
     if client_id.is_empty() {
         return .Err(failed("the authorization server did not give Gambit a client id."))
     }
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
     let old = get_oauth_entry(dir, resource)
     // A changed issuer is a different authorization server: no old tokens or scopes stay.
     let merged = match old {
@@ -831,8 +833,8 @@ pub fn begin_login(dir: str, server: Server) -> Login needs {
         wants_iss: meta.wants_iss,
         created_ms: oauth_wall_ms(),
     }
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
     put_pending(dir, resource, pending)?
     Login {
         name: server.name.clone(),
@@ -868,13 +870,6 @@ fn redirect_port_of(uri: str) -> u16 {
     let rest = uri[17..].clone()
     let slash = rest.find("/") ?? rest.len()
     std.num.parse_u16(rest[0..slash].clone()) ?? 0
-}
-
-/// Forgets a sign-in that is still waiting, but only if it is this one.
-fn abandon_pending(dir: str, resource: str, state: str) needs { std.sys.Fs } {
-    if get_pending(dir, resource) is .Some(current) && current.state == state {
-        let _ = remove_pending_quiet(dir, resource)
-    }
 }
 
 /// Escapes text for the small pages the browser shows.
@@ -1050,13 +1045,13 @@ pub fn Login.close(move login: Login) needs { std.sys.Net } {
 }
 
 /// Stops a sign-in that is underway and forgets its pending record, if it is still there.
-pub fn Login.cancel(move login: Login, dir: str) needs { std.sys.Net, std.sys.Fs } {
+pub fn Login.cancel(move login: Login, dir: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     abandon_pending(dir, login.resource, login.pending.state)
     std.sys.Net.close_quiet(move login.listener)
 }
 
 /// Stops a sign-in that may be underway, consuming the whole option.
-pub fn stop_login(move login: Option<Login>, dir: str) needs { std.sys.Net, std.sys.Fs } {
+pub fn stop_login(move login: Option<Login>, dir: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     match login {
         .Some(one) => one.cancel(dir),
         .None => (),
@@ -1078,7 +1073,18 @@ pub fn finish_login(dir: str, resource: str, address: str) -> Result<str, McpErr
     complete_from(dir, resource, pending, address)
 }
 
-/// The token exchange and its checks. The lock makes sure one code is exchanged once.
+/// Ends a sign-in that failed, unless a login was saved meanwhile (another Gambit may have
+/// finished this sign-in). Called with the store's lock held.
+fn drop_sign_in(dir: str, resource: str) needs { std.sys.Fs } {
+    match get_oauth_entry(dir, resource) {
+        .Some(entry) if !entry.access_token.is_empty() => (),
+        _ => {
+            let _ = remove_pending_quiet(dir, resource)
+        },
+    }
+}
+
+/// The token exchange and its checks. The store's lock is held only around the writing.
 fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Result<str, McpError> needs {
     http.Tls,
     std.sys.Net,
@@ -1110,8 +1116,6 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     if code.is_empty() {
         return .Err(failed("The sign-in response has no code."))
     }
-    let lock = lock_oauth_store(dir)
-    defer unlock_oauth_store(move lock)
     let .Some(current) = get_pending(dir, resource) else {
         return .Err(failed("The sign-in is no longer waiting. Run /mcp login again."))
     }
@@ -1138,21 +1142,24 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
         .Ok(got) => got,
         .Err(error) => return .Err(error),
     }
+    // From here the store's lock is held: a code is used up, and only one Gambit may write.
+    let lock = lock_store(dir)
+    defer unlock_store(move lock)
     if answer.status != 200 {
-        let _ = remove_pending_quiet(dir, resource)
+        drop_sign_in(dir, resource)
         return .Err(failed("The authorization server refused the sign-in (${answer.status})."))
     }
     let token = try { std.json.decode<TokenAnswer>(answer.text)? } catch { std.json.Bad { .. } => return .Err(failed("The authorization server's answer cannot be read.")) }
     if token.token_type is .Some(kind) && std.text.lower(kind) != "bearer" {
-        let _ = remove_pending_quiet(dir, resource)
+        drop_sign_in(dir, resource)
         return .Err(failed("The authorization server gave a token that Gambit cannot use."))
     }
     let access = (token.access_token ?? "").clone()
     if access.is_empty() {
-        let _ = remove_pending_quiet(dir, resource)
+        drop_sign_in(dir, resource)
         return .Err(failed("The authorization server gave no access token."))
     }
-    let expires = seconds_in(token.expires_in) ?? 3_600
+    let expires = std.num.min(seconds_in(token.expires_in) ?? 3_600, MAX_TOKEN_LIFE_S)
     let entry = TokenEntry {
         issuer: current.issuer.clone(),
         token_endpoint: current.token_endpoint.clone(),
@@ -1228,7 +1235,7 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
     if access.is_empty() {
         return .Ok(.None)
     }
-    let expires = seconds_in(token.expires_in) ?? 3_600
+    let expires = std.num.min(seconds_in(token.expires_in) ?? 3_600, MAX_TOKEN_LIFE_S)
     .Ok(.Some(TokenEntry {
         access_token: access.clone(),
         refresh_token: (token.refresh_token ?? entry.refresh_token.clone()).clone(),
