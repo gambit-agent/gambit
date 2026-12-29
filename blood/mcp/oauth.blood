@@ -1239,33 +1239,48 @@ fn refresh_entry(entry: TokenEntry, resource: str) -> Result<Option<TokenEntry>,
     }))
 }
 
-/// Opens the authorization address in the browser of the desktop. Over SSH this fails quietly and
-/// the address is still shown as text. Only called when the user asked to sign in.
-pub fn open_browser(url: str) -> () needs { std.sys.Process } {
+/// The program that opens a browser for an address, without a shell.
+fn browser_command(url: str) -> std.sys.Command {
     match std.os.target() {
         .Windows => {
-            let cmd = std.sys.command("explorer.exe")
+            let cmd = std.sys.command("rundll32.exe")
+            std.sys.arg(mut cmd, "url.dll,FileProtocolHandler")
             std.sys.arg(mut cmd, url)
-            match try { std.sys.Process.run_status(cmd)? } {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
+            cmd
         }
         .MacOs => {
             let cmd = std.sys.command("open")
             std.sys.arg(mut cmd, url)
-            match try { std.sys.Process.run_status(cmd)? } {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
+            cmd
         }
         _ => {
             let cmd = std.sys.command("xdg-open")
             std.sys.arg(mut cmd, url)
-            match try { std.sys.Process.run_status(cmd)? } {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
+            cmd
         }
     }
+}
+
+/// Starts a program and does not wait for it. The caller asked for it, so a browser that stays
+/// open does not hold up the sign-in.
+fn start_detached(cmd: std.sys.Command) needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = match try { std.sys.spawn_io(cmd, options)? } {
+        .Ok(found) => found,
+        .Err(_) => return,
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child, error } = refused
+            let _ = error
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+/// Opens the authorization address in the browser of the desktop. Over SSH this fails quietly and
+/// the address is still shown as text. Only called when the user asked to sign in.
+pub fn open_browser(url: str) -> () needs { std.sys.Process } {
+    start_detached(browser_command(url))
 }
