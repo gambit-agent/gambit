@@ -62,6 +62,9 @@ struct Hand {
 
 struct FlowState {
     hands: Vec<Hand> = [],
+    /// Those the script has not heard of yet, and how many it has.
+    open: std.Set<str> = std.Set.new(),
+    told: u64 = 0,
     phase: str = "",
     /// Where agents with a worktree left their changes.
     notes: Vec<str> = [],
@@ -77,7 +80,9 @@ fn split_answer(output: str) -> (str, str) {
     (output[0..at].clone(), output[at..].trim().clone())
 }
 
-layer Crew.OnBoard(board: view Board, number: u64, task: view Task, work: view FlowWork, state: view std.sync.Mutex<FlowState>): gambit.script.Crew needs {
+/// `plain` is what every agent works with, without the texts that the board keeps once. The first agent
+/// brings those along.
+layer Crew.OnBoard(board: view Board, number: u64, task: view Task, work: view FlowWork, plain: view AgentConfig, roles: view Vec<gambit.roles.Role>, state: view std.sync.Mutex<FlowState>): gambit.script.Crew needs {
     std.sys.Fs,
     std.sys.Random,
 } {
@@ -98,10 +103,14 @@ layer Crew.OnBoard(board: view Board, number: u64, task: view Task, work: view F
             role: wanted.role.clone(), prompt: prompt.clone(), description: if label.is_empty() { .None } else { .Some(label) },
             isolation: if wanted.worktree ?? false { .Some(.worktree) } else { .None },
         }
-        let (hand, assigned) = prepare_agent(work.config, [], args, false, task.id, work.width) catch {
+        let (hand, assigned) = prepare_with(plain, roles, [], args, false, task.id, work.width) catch {
             gambit.tools.ToolError { message } => return .Err(message.clone())
         }
         let config = assigned.config.clone()
+        if count == 0 {
+            config.agent_prompt = work.config.agent_prompt.clone()
+            config.review_prompt = work.config.review_prompt.clone()
+        }
         if wanted.model is .Some(model) && !model.trim().is_empty() {
             config = AgentConfig { model: model.trim().clone(), model_host: .None, window: 0, ..config }
             hand.model = model.trim().clone()
@@ -113,31 +122,27 @@ layer Crew.OnBoard(board: view Board, number: u64, task: view Task, work: view F
             config.answer = .Some(gambit.providers.tool_def(ANSWER_TOOL.clone(), "Give your final answer. Call it once, when you are done.", schema.encode()))
         }
         board.add(hand, Work.Agent(AgentWork { config, ..assigned }))
-        state.with { mut now => now.hands.push(Hand { id: hand.id.clone(), has_schema: wanted.schema.is_some() }) }
+        state.with { mut now =>
+            now.hands.push(Hand { id: hand.id.clone(), has_schema: wanted.schema.is_some() })
+            let _ = now.open.insert(hand.id.clone())
+        }
         note_flow(board, number, state)
         .Ok(count + 1)
     }
 
     fn next() -> Option<(u64, gambit.script.Reply)> {
-        let wanted: std.Set<str> = std.Set.new()
-        state.with { mut now =>
-            for hand in now.hands {
-                if !hand.told {
-                    let _ = wanted.insert(hand.id.clone())
-                }
-            }
-        }
-        if wanted.is_empty() {
+        if state.with({ mut now => now.open.is_empty() }) {
             return .None
         }
         loop {
+            let seen = board.changed.count()
             if board.is_stopped(number) {
                 return .None
             }
-            if board.first_over(wanted) is .Some(id) {
+            if state.with({ mut now => board.first_over(now.open) }) is .Some(id) {
                 return .Some(tell_script(board, number, state, id))
             }
-            board.pause()
+            board.pause_since(seen)
         }
     }
 
@@ -157,6 +162,8 @@ fn tell_script(board: Board, number: u64, state: std.sync.Mutex<FlowState>, id: 
     let (place, has_schema) = state.with { mut now =>
         let i = now.hands.find_index({ hand => hand.id == id }) ?? 0
         now.hands[i].told = true
+        now.told += 1
+        let _ = now.open.remove(id)
         (i + 1, now.hands[i].has_schema)
     }
     note_flow(board, number, state)
@@ -189,7 +196,7 @@ fn tokens_of_hands(board: Board, state: std.sync.Mutex<FlowState>) -> u64 {
 
 /// Says in one line how far it is.
 fn note_flow(board: Board, number: u64, state: std.sync.Mutex<FlowState>) {
-    let (phase, all, done) = state.with { mut now => (now.phase.clone(), now.hands.len(), now.hands.filter({ hand => hand.told }).len()) }
+    let (phase, all, done) = state.with { mut now => (now.phase.clone(), now.hands.len(), now.told) }
     let agents = if all == 0 { "" } else { "${done} of ${all} ${if all == 1 { "agent" } else { "agents" }} done" }
     board.note_progress(number, if phase.is_empty() { agents } else if agents.is_empty() { phase } else { "${phase}: ${agents}" })
 }
@@ -219,6 +226,8 @@ fn carry_flow(board: Board, number: u64, task: Task, work: FlowWork) needs {
     offered.append_move(waiting.map { tool => tool.function.name.clone() })
     let reach = reach_of(cfg, board)
     let state = std.sync.Mutex.new(FlowState {})
+    let plain = AgentConfig { agent_prompt: "", review_prompt: "", system_prompt: "", ..cfg.clone() }
+    let roles = gambit.roles.custom(cfg.roles)
     let cost: std.sync.Mutex<(u64, f64)> = std.sync.Mutex.new((0, 0.0))
     let shared: Option<Board> = .Some(board)
     let id = task.id.clone()
@@ -226,7 +235,7 @@ fn carry_flow(board: Board, number: u64, task: Task, work: FlowWork) needs {
     let active: Vec<gambit.tools.Active> = []
     let outcome = provide { Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home) } {
         let (store, name) = ("", "")
-        provide { Caller.Tools(cfg, shared, active, offered, move id, cost, move store, move name), Crew.OnBoard(board, number, task, work, state) } { gambit.script.run_flow(work.script, work.args) }
+        provide { Caller.Tools(cfg, shared, active, offered, move id, cost, move store, move name), Crew.OnBoard(board, number, task, work, plain, roles, state) } { gambit.script.run_flow(work.script, work.args) }
     }
     let tokens = tokens_of_hands(board, state)
     let ended = std.sync.Mutex.into_inner(move state)

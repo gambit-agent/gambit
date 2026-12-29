@@ -13,7 +13,7 @@ test "a bell rings more than once, and nobody is awake in between" {
             }
             for wanted in 1..=3u64 {
                 // Rung only once it sleeps. With a flag that stays set there is nobody to wait for.
-                while bell.all.waiting.load(.Acquire) == 0 {
+                while bell.all.waiting() == 0 {
                     let _ = std.perf.now_ns()
                 }
                 assert rounds.load(.Acquire) == wanted - 1
@@ -24,11 +24,11 @@ test "a bell rings more than once, and nobody is awake in between" {
         assert rounds.load(.Acquire) == 3
         let started = std.perf.now_ns()
         bell.wait(30_000_000)
-        assert std.perf.now_ns() - started >= 25_000_000 && bell.all.waiting.load(.Acquire) == 0
+        assert std.perf.now_ns() - started >= 25_000_000 && bell.all.waiting() == 0
     }
 }
 
-priv fn is_awaited(one: Clapper) -> bool { one.waiting.load(.Acquire) > 0 }
+priv fn is_awaited(one: Clapper) -> bool { one.waiting() > 0 }
 
 test "a call for one wakes nobody else" {
     provide { std.tasks.PoolTasks } {
@@ -50,5 +50,57 @@ test "a call for one wakes nobody else" {
             std.tasks.Task.join_ok(move other)
         }
         assert woken.load(.Acquire) == 1
+    }
+}
+
+test "a bell that rang between looking and waiting is not missed" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let limit: u64 = 20_000_000_000
+        let started = std.perf.now_ns()
+        let (all, mine) = (bell.count(), bell.count_one(7))
+        bell.ring()
+        bell.ring_one(7)
+        bell.wait_since(all, limit)
+        bell.wait_one_since(7, mine, limit)
+        assert std.perf.now_ns() - started < limit / 2
+        // Heard once, it sleeps again, and another number does not wake it.
+        let seen = bell.count_one(7)
+        bell.ring_one(8)
+        let again = std.perf.now_ns()
+        bell.wait_one_since(7, seen, 30_000_000)
+        assert std.perf.now_ns() - again >= 25_000_000
+        assert !is_awaited(bell.all) && !is_awaited(bell.own[7])
+    }
+}
+
+test "two tasks that wake each other never wait for the limit" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let turn = std.sync.Atomic.new(0u64)
+        let started = std.perf.now_ns()
+        scope {
+            let other = fork { take_turns(bell, turn, 1) }
+            take_turns(bell, turn, 0)
+            std.tasks.Task.join_ok(move other)
+        }
+        assert turn.load(.SeqCst) == 4_000 && std.perf.now_ns() - started < 20_000_000_000
+    }
+}
+
+/// Counts up whenever the count is even, or odd. One missed call would cost a minute.
+priv fn take_turns(bell: Bell, turn: std.sync.Atomic<u64>, mine: u64) {
+    loop {
+        let seen = bell.count()
+        let now = turn.load(.SeqCst)
+        if now >= 4_000 {
+            return
+        }
+        if now % 2 == mine {
+            let _ = turn.fetch_add(1, .SeqCst)
+            bell.ring()
+        } else {
+            bell.wait_since(seen, 60_000_000_000)
+        }
     }
 }
