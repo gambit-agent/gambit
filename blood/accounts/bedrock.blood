@@ -111,37 +111,15 @@ fn Keys.bedrock_region(keys: Keys) -> Option<str> needs { std.sys.Fs } {
     ])
 }
 
-fn Keys.bedrock_runtime_url(keys: Keys) -> str needs { std.sys.Fs } {
-    let zone = keys.bedrock_region() ?? ""
-    let zone = if gambit.providers.aws_region_ok(zone) { zone } else { "" }
-    let general = keys.variable("AWS_ENDPOINT_URL") ?? ""
-    if keys.variable("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") is .Some(url) {
-        return url
-    }
-    if !general.is_empty() {
-        return general
-    }
-    if zone.is_empty() {
-        return gambit.providers.definition(.Bedrock).base_url.clone()
-    }
-    "https://bedrock-runtime.${zone}.amazonaws.com".clone()
+/// Where a part of Bedrock is: what its own variable says, or the one for all of AWS, or its usual
+/// place in the region.
+fn Keys.bedrock_url(keys: Keys, variable: str, host: str, zone: str) -> str {
+    without_slash(keys.variable(variable) ?? keys.variable("AWS_ENDPOINT_URL") ?? "https://${host}.${zone}.amazonaws.com")
 }
 
-fn Keys.bedrock_control_url(keys: Keys) -> str needs { std.sys.Fs } {
-    let zone = keys.bedrock_region() ?? ""
-    let zone = if gambit.providers.aws_region_ok(zone) { zone } else { "" }
-    let general = keys.variable("AWS_ENDPOINT_URL") ?? ""
-    if keys.variable("AWS_ENDPOINT_URL_BEDROCK") is .Some(url) {
-        return url
-    }
-    if !general.is_empty() {
-        return general
-    }
-    if zone.is_empty() {
-        return ""
-    }
-    "https://bedrock.${zone}.amazonaws.com".clone()
-}
+fn Keys.runtime_url(keys: Keys, zone: str) -> str { keys.bedrock_url("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "bedrock-runtime", zone) }
+
+fn Keys.control_url(keys: Keys, zone: str) -> str { keys.bedrock_url("AWS_ENDPOINT_URL_BEDROCK", "bedrock", zone) }
 
 fn section_has_any(settings: Vec<IniSection>, credentials: Vec<IniSection>, config_name: str, credential_name: str, fields: [str]) -> bool {
     for field in fields {
@@ -221,29 +199,17 @@ fn Keys.bedrock_settings(keys: Keys) -> AwsSettings needs { std.sys.Fs } fails {
         }
     }
     let zone = keys.bedrock_region() ?? ""
-    if zone.is_empty() {
-        fail BedrockProblem { message: "Bedrock needs a region. Set AWS_REGION, AWS_DEFAULT_REGION or add region to the AWS profile." }
+    if gambit.providers.region_problem(zone) is .Some(message) {
+        fail BedrockProblem { message: message.clone() }
     }
-    if !gambit.providers.aws_region_ok(zone) {
-        fail BedrockProblem { message: "Bedrock region \"${zone}\" is not valid. Only letters, digits and - are allowed." }
-    }
-    let general = keys.variable("AWS_ENDPOINT_URL") ?? ""
-    let runtime_url = filled(saved.baseURL) ?? first_some([
-        keys.variable("AWS_ENDPOINT_URL_BEDROCK_RUNTIME"),
-        if general.is_empty() { .None } else { .Some(general.clone()) },
-    ]) ?? "https://bedrock-runtime.${zone}.amazonaws.com"
-    let control_url = first_some([
-        keys.variable("AWS_ENDPOINT_URL_BEDROCK"),
-        if general.is_empty() { .None } else { .Some(general.clone()) },
-    ]) ?? "https://bedrock.${zone}.amazonaws.com"
     AwsSettings {
         bearer,
         access_key,
         secret_key,
         session_token,
         aws_region: zone,
-        runtime_url: without_slash(runtime_url),
-        control_url: without_slash(control_url),
+        runtime_url: if filled(saved.baseURL) is .Some(address) { without_slash(address) } else { keys.runtime_url(zone) },
+        control_url: keys.control_url(zone),
     }
 }
 
@@ -252,11 +218,13 @@ fn Keys.typed_access(keys: Keys, provider: gambit.providers.Provider, text: str)
         return access_with(provider, typed_credential(provider, text))
     }
     let credential = typed_credential(provider, text)
+    // Whoever uses it looks at the region first.
+    let zone = keys.bedrock_region() ?? ""
     gambit.providers.Access {
-        base_url: without_slash(keys.bedrock_runtime_url()),
+        base_url: keys.runtime_url(zone),
         key: filled(credential.apiKey) ?? "",
-        aws_region: keys.bedrock_region() ?? "",
-        control_url: keys.bedrock_control_url(),
+        control_url: keys.control_url(zone),
+        aws_region: zone,
     }
 }
 

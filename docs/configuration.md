@@ -39,14 +39,16 @@ Environment variables, also from a `.env` file in the folder where Gambit starts
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys of providers |
 | `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL` | Address of OpenRouter and LM Studio (`http://localhost:1234/v1`) |
-| `OLLAMA_HOST` | Address of Ollama (`localhost:11434`, `http://host:11434`, `https://host` and so on); process environment only, see below |
+| `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host` and so on. Without a port it is 11434, or the usual one with `https://` |
 | `AWS_BEARER_TOKEN_BEDROCK` | Bedrock API key. Without one, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) sign requests |
-| `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` | AWS profile and region for Bedrock (an explicit region variable wins over the profile's); process environment only, see below |
-| `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_WEB_IDENTITY_TOKEN_FILE` | Other locations of the AWS files, endpoints for Bedrock's runtime and control plane, and instance-role markers that produce a clear unsupported message; process environment only, see below |
+| `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION` ¹ | AWS profile and region for Bedrock (an explicit region variable wins over the profile's) |
+| `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` ¹ | Other locations of the AWS files |
+| `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL` ¹ | Other addresses for Bedrock's runtime and control plane |
+| `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_WEB_IDENTITY_TOKEN_FILE` ¹ | Roles of a container or instance. Gambit does not support them and says so |
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` | Login of the `codex` program for `codex/` models (`~/.codex/auth.json`) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 
-Variables that say where a provider is, which files to read or which region to use are read only from the process environment, never from a `.env` file: `OLLAMA_HOST`, `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_WEB_IDENTITY_TOKEN_FILE`. The AWS region is put into the name of the host, so it may contain only letters, digits and `-`; anything else is refused rather than sent. `OPENROUTER_BASE_URL` and `LMSTUDIO_BASE_URL` still work as before.
+Variables marked with ¹ only count in the environment itself, not in `.env`: a folder must not decide where requests and keys go, or which files are read. The AWS region, also the one of a profile, becomes part of the host's name and may hold only letters, digits and `-`.
 
 ## Files
 
