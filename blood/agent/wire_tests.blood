@@ -31,3 +31,73 @@ test "an answer is heard while it comes, and a turn can be stopped" {
         })
     }
 }
+
+test "only a request that is far slower than its like is sent again, and few of them" {
+    let ran = with_board({ board =>
+        board.state.with { mut state =>
+            let second: u64 = 1_000_000_000
+            for _ in 0..7u64 {
+                note_wait(mut state, "x", second)
+            }
+            assert !may_send_again(mut state, "x", 60 * second)
+            note_wait(mut state, "x", second)
+            assert !may_send_again(mut state, "x", 3 * second + second / 2) && !may_send_again(mut state, "y", 60 * second) && !may_send_again(mut state, "", 60 * second)
+            assert may_send_again(mut state, "x", 4 * second)
+            // Slow for all: the next one only after twenty answers.
+            assert !may_send_again(mut state, "x", 60 * second)
+            for _ in 0..12u64 {
+                note_wait(mut state, "x", second / 10)
+            }
+            assert !may_send_again(mut state, "x", 2 * second) && may_send_again(mut state, "x", 4 * second)
+            for i in 0..100u64 {
+                note_wait(mut state, "x", second)
+                note_wait(mut state, "n${i}", second)
+            }
+            assert state.crowds.len() == KEPT_CROWDS && state.crowds.all({ one => one.waits.len() <= KEPT_WAITS })
+        }
+    })
+    assert ran
+}
+
+/// Answers a request as the dispatcher would.
+priv fn answer_wire(board: Board, number: u64, result: Result<gambit.providers.Turn, gambit.providers.ChatError>) {
+    let asker = board.state.with { mut state =>
+        let at = wire_at(state, number) ?? return 0
+        state.wires[at].result = .Some(result.clone())
+        state.wires[at].has_ended = true
+        state.wires[at].asker
+    }
+    board.changed.ring_one(asker)
+}
+
+test "a request that is stuck is sent again, and the first to answer counts" {
+    provide { std.tasks.PoolTasks } {
+        let turn = gambit.providers.Turn { model: .Some("m"), message: gambit.providers.assistant_message(.Some("ab"), []), usage: gambit.providers.Usage {}, reasoning: "", finish_reason: .Some("stop") }
+        for first_fails in [false, true] {
+            let ran = with_board({ board =>
+                board.state.with { mut state =>
+                    for _ in 0..ENOUGH_WAITS {
+                        note_wait(mut state, "x", 1_000)
+                    }
+                }
+                let (done, first) = scope {
+                    let sender = fork {
+                        let first = board.queue.recv() ?? 0
+                        let second = board.queue.recv() ?? 0
+                        if first_fails {
+                            answer_wire(board, first, .Err(gambit.providers.ChatError.Http { detail: "gone" }))
+                        }
+                        answer_wire(board, second, .Ok(turn.clone()))
+                        first
+                    }
+                    let done = try board.ask_model(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, gambit.providers.ChatRequest { crowd: "x", ..a_request() }, { _ => () }, { => false })
+                    (done, std.tasks.Task.join_ok(move sender))
+                }
+                assert done is .Ok(answer) && answer.message.content == .Some("ab")
+                assert board.state.with { mut state => state.wires.is_empty() && state.abandoned.contains(first) != first_fails }
+                assert board.forget_abandoned(first) != first_fails && !board.forget_abandoned(first)
+            })
+            assert ran
+        }
+    }
+}
