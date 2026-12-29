@@ -160,3 +160,29 @@ test "a list is right when the agents had a checkout of their own" {
     })
     assert ran
 }
+
+priv fn wait_as(board: Board, me: str, id: str, ms: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    use_tool(AgentConfig { me: me.clone(), depth: 1, ..lead() }, board, "waitForTasks", "{\"taskIds\":[\"${id}\"],\"timeoutMs\":${ms}}")
+}
+
+test "an agent waits only for what it has started" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            for (id, starter) in [("a", ""), ("b", "a"), ("c", "b"), ("d", "")] {
+                board.add(task(id, starter, true), work("", 0))
+            }
+            // Itself, the one that started it, and one that may be waiting for it.
+            for id in ["b", "a", "d"] {
+                assert wait_as(board, "b", id, 1).contains("You did not start ${id}")
+            }
+            assert wait_as(board, "b", "c", 1).starts_with("The time is up") && wait_as(board, "a", "c", 1).starts_with("The time is up")
+            // The conversation can be woken at any time.
+            assert wait_as(board, "", "a", 1).starts_with("The time is up")
+            board.finish(4, .Completed, "", "", 1)
+            assert wait_as(board, "b", "d", 1).starts_with("[{")
+            board.finish(3, .Completed, "", "", 1)
+            assert wait_as(board, "b", "c", 18_446_744_073_709_551_615).starts_with("[{")
+        })
+        assert ran
+    }
+}

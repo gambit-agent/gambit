@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A connection to a provider that hung cost up to 12 seconds, and nothing said so. Gambit now gives up on it after 2.5 seconds and opens another one.
+- In a batch with more agents than places, an agent could be run a second time after it was done, and cost twice.
+- An agent that waited for itself, for the one that started it or for another that waited for it did so for ever. It is told that this cannot work.
+- A number that is far too large, such as a time limit the model gave a command, ended Gambit.
 - Scripts of the model failed with "the name of a tool is missing" when it named the parts of a call in `call_all`. Both ways work now.
 
 ## [0.27.1] — 2026-12-28

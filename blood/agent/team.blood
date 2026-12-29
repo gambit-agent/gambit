@@ -464,6 +464,9 @@ fn team_report(team: gambit.teams.Team) -> Letter { Letter.Report { title: "Team
 /// Whether a team is at work, also when none of its agents is right now.
 pub fn Board.has_team(board: Board, session: str) -> bool { board.state.with { mut state => find_team(state, session).is_some() } }
 
+/// Whether a conversation has had a team since Gambit was started, also one that has ended.
+pub fn Board.had_team(board: Board, session: str) -> bool { board.state.with { mut state => state.teams.any { one => one.session == session } } }
+
 /// Writes down how far the teams are. Call it when Gambit ends, before their agents are stopped.
 pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
     // Someone may be writing an older copy right now.
@@ -473,8 +476,9 @@ pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
     }
     let due: Vec<(str, gambit.teams.Team)> = board.state.with { mut state =>
         let out: Vec<(str, gambit.teams.Team)> = []
-        for one in state.teams {
-            if !one.is_saved && !one.config.data_dir.is_empty() {
+        for i in 0..state.teams.len() {
+            let one = state.teams[i]
+            if !one.is_saved && !one.config.data_dir.is_empty() && is_latest(state, i) {
                 out.push((team_file(one.config.data_dir, one.session), one.team.clone()))
             }
         }
@@ -483,6 +487,17 @@ pub fn Board.keep_teams(board: Board) needs { std.sys.Fs } {
     for (path, team) in due {
         gambit.files.save(path, std.json.encode(team)) ?? ()
     }
+}
+
+/// Whether a conversation has started no other team since. There is one file for all of them, so an
+/// earlier one whose last agents are still leaving must not be written over it.
+fn is_latest(state: BoardState, i: u64) -> bool {
+    for k in i + 1..state.teams.len() {
+        if state.teams[k].session == state.teams[i].session {
+            return false
+        }
+    }
+    true
 }
 
 fn team_file(data_dir: str, session: str) -> str { gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "team.json") }
@@ -501,7 +516,7 @@ fn Board.teams_to_save(board: Board) -> Vec<(str, gambit.teams.Team)> {
             let one = state.teams[i]
             // Also in a team that has ended some may still finish what they have.
             let is_final = one.team.is_over && !one.team.members.any({ member => !member.state.is_gone() })
-            if one.is_saved || one.config.data_dir.is_empty() || (!is_final && one.saved_at > 0 && now < one.saved_at + SAVE_NS) {
+            if one.is_saved || one.config.data_dir.is_empty() || !is_latest(state, i) || (!is_final && one.saved_at > 0 && now < one.saved_at + SAVE_NS) {
                 continue
             }
             out.push((team_file(one.config.data_dir, one.session), one.team.clone()))
@@ -538,7 +553,10 @@ fn saved_team(data_dir: str, session: str) -> Option<gambit.teams.Team> needs { 
 
 /// The same, when it was cut off or stopped before its work was done.
 fn unfinished_team(data_dir: str, session: str) -> Option<gambit.teams.Team> needs { std.sys.Fs } {
-    let team = (saved_team(data_dir, session) ?? return .None).clone()
+    open_part((saved_team(data_dir, session) ?? return .None).clone())
+}
+
+fn open_part(move team: gambit.teams.Team) -> Option<gambit.teams.Team> {
     if team.count_completed() < team.tasks.len() { .Some(team) } else { .None }
 }
 
@@ -546,7 +564,12 @@ fn resume_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>)
     if board.team(cfg.session).is_some() {
         fail gambit.tools.ToolError { message: "The team is at work." }
     }
-    let .Some(team) = unfinished_team(cfg.data_dir, cfg.session) else { fail gambit.tools.ToolError { message: "There is no team with open tasks to go on with." } }
+    // The file is a few seconds old, or there is none.
+    let last: Option<gambit.teams.Team> = board.state.with { mut state => last_team(state, cfg.session) }
+    if last is .Some(before) && before.members.any({ member => !member.state.is_gone() }) {
+        fail gambit.tools.ToolError { message: "Some agents of the team \"${before.name}\" are still finishing. Try again in a minute." }
+    }
+    let .Some(team) = (if last is .Some(found) { open_part(found.clone()) } else { unfinished_team(cfg.data_dir, cfg.session) }) else { fail gambit.tools.ToolError { message: "There is no team with open tasks to go on with." } }
     team.revive(board.room())
     launch_team(cfg, board, limits, team)?
 }
@@ -803,7 +826,8 @@ fn decide_next(mut state: BoardState, me: str, said: str) -> Option<MemberNext> 
                 return .None
             }
         }
-        if state.teams[t].team.members.any({ member => member.agent == entry.task.id }) && !entry.mail.is_empty() {
+        // Nobody reads what came for one that has left.
+        if !entry.mail.is_empty() && !entry.task.status.is_over() && state.teams[t].team.members.any({ member => member.agent == entry.task.id }) {
             return .None
         }
     }

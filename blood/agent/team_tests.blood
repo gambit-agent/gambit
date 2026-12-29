@@ -383,3 +383,64 @@ test "what two threads do at the same moment does no harm" {
         assert ran
     }
 }
+
+test "mail for a member that has failed does not keep the team waiting" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let _ = use_tool(lead(), board, "startTeam", DUO)
+            let (api, page) = (member_config(board, "api"), member_config(board, "page"))
+            assert use_tool(page, board, "messageTeam", "{\"to\":\"api\",\"message\":\"hurry\"}").starts_with("Sent to api")
+            board.finish(1, .Failed, "", "broken", 1)
+            assert next_step(board, page, "").contains("Task #1: schema")
+            let _ = use_tool(page, board, "teamTasks", complete(1))
+            let _ = use_tool(page, board, "teamTasks", complete(2))
+            assert next_step(board, page, "done") == "wait" && next_step(board, page, "") == "leave"
+            assert !board.has_team("s") && next_step(board, api, "") == "leave"
+        })
+        assert ran
+    }
+}
+
+test "a team goes on from where it was, not from what was written down" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let ran = with_board({ board =>
+            assert !board.had_team("s")
+            let _ = use_tool(cfg, board, "startTeam", a_team("", "${ONE_TASK},${ONE_TASK}"))
+            let first = member_config(board, "p-1")
+            let _ = use_tool(first, board, "teamTasks", complete(1))
+            assert (saved_team("/data", "s") ?? { assert false; return }).count_completed() == 0
+            let _ = use_tool(cfg, board, "teamTasks", "{\"action\":\"stop\"}")
+            assert use_tool(cfg, board, "teamTasks", "{\"action\":\"resume\"}").contains("still finishing")
+            board.finish(1, .Cancelled, "", "", 1)
+            board.finish(2, .Cancelled, "", "", 1)
+            assert !board.has_team("s") && board.had_team("s") && !board.had_team("x")
+            assert use_tool(cfg, board, "teamTasks", "{\"action\":\"resume\"}").contains("1 of 2 tasks completed")
+        })
+        assert ran
+    }
+}
+
+test "a team that is still leaving does not overwrite the next one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let ran = with_board({ board =>
+            let _ = use_tool(cfg, board, "startTeam", a_team("", ONE_TASK))
+            let _ = use_tool(cfg, board, "teamTasks", "{\"action\":\"stop\"}")
+            let _ = use_tool(cfg, board, "startTeam", DUO)
+            board.finish(1, .Cancelled, "", "", 1)
+            board.state.with { mut state =>
+                assert state.teams.len() == 2
+                for i in 0..state.teams.len() {
+                    state.teams[i].saved_at = 0
+                    state.teams[i].is_saved = false
+                }
+            }
+            board.save_teams()
+            assert (saved_team("/data", "s") ?? { assert false; return }).name == "billing"
+            board.keep_teams()
+            assert (saved_team("/data", "s") ?? { assert false; return }).name == "billing"
+        })
+        assert ran
+    }
+}
