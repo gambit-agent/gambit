@@ -1,0 +1,45 @@
+/// `/auto-review`: whether a model judges risky calls before the user is asked.
+namespace gambit.launch
+
+pub const AUTO_REVIEW_USAGE: str = "Usage: /auto-review [on|off]."
+
+fn describe_auto_review(review: gambit.guardian.Watch) -> str {
+    let model = review.model()
+    if review.enabled() {
+        match model {
+            .Some(name) => "Auto-review is on, using ${name}.",
+            .None => "Auto-review is on, using the conversation's model.",
+        }
+    } else {
+        match model {
+            .Some(name) => "Auto-review is off. Its model is ${name}. /auto-review on turns it on.",
+            .None => "Auto-review is off. /auto-review on turns it on.",
+        }
+    }
+}
+
+/// Tells the state of auto-review, or turns it on or off and remembers it in `config.json`.
+pub fn answer_auto_review(ready: Ready, review: gambit.guardian.Watch, argument: str) -> (str, bool) needs { std.sys.Fs } {
+    let word = std.text.lower(argument.trim())
+    match word {
+        "" | "status" => (describe_auto_review(review), true),
+        "on" | "off" => {
+            let on = word == "on"
+            if !gambit.config.write_setting(ready.data_dir, "autoReview", .Some(.Bool(on))) {
+                return ("Could not save auto-review in config.json.", false)
+            }
+            review.set_enabled(on)
+            (describe_auto_review(review), true)
+        }
+        _ => (AUTO_REVIEW_USAGE.clone(), false),
+    }
+}
+
+/// The same command where the setting only lives in `config.json`, such as `gambit -p`.
+pub fn answer_auto_review_now(ready: Ready, argument: str) -> (str, bool) needs { std.sys.Fs } {
+    let slot = std.sync.Mutex.new(gambit.guardian.State.new(ready.agent.auto_review, ready.agent.auto_review_model))
+    let review = gambit.guardian.Watch { state: slot }
+    let answer = answer_auto_review(ready, review, argument)
+    let _ = std.sync.Mutex.into_inner(move slot)
+    answer
+}
