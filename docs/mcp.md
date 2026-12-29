@@ -80,12 +80,53 @@ same document shape can be edited with tools. Fields:
 | `auth.bearerToken` | streamable-http | Sends `Authorization: Bearer <token>`. |
 | `auth.apiKey`, `auth.headerName` | streamable-http | Sends a key in a named header. |
 | `auth.customHeaders` | streamable-http | Static header map, also the storage for `headers` given to `add-mcp-server`. |
+| `auth.clientId`, `auth.clientSecret` | streamable-http | A pre-registered OAuth client for this server. |
+| `auth.clientMetadataUrl` | streamable-http | An HTTPS Client ID Metadata Document to use when the authorization server supports them. |
 | `enabled` | all | Disabled servers are skipped at startup. |
 
 Unknown fields are preserved when Gambit reads and re-saves the file, so
 hand-written or tool-specific keys survive a round trip. Protocol 2026-07-28 has
-no transport-level sessions, so HTTP auth headers are static and applied to
-every request.
+no transport-level sessions. Fixed headers set by the user or by a `PreConnect`
+hook are applied to every request; they come first, and when they are present
+OAuth is not started.
+
+## Signing in
+
+For a `streamable-http` server without fixed headers, Gambit follows the MCP
+authorization flow. A server that answers `401` is shown in `/mcp` as
+**needs sign-in**; that does not hold up the start of Gambit or a turn.
+
+- `/mcp login <name>` starts a sign-in. It reads the server's protected resource
+  metadata and the authorization server's metadata (OAuth 2.0 and OpenID
+  discovery, with the issuer checked), registers a client, and opens the
+  authorization page only because you asked to sign in.
+- The redirect is a loopback address on `127.0.0.1` with a free port. The
+  address is also shown as text, for people over SSH: copy the address the
+  browser was sent to and run `/mcp login <name> <address>` to finish.
+- `/mcp logout <name>` forgets the login and any sign-in that is underway.
+
+The sign-in uses authorization code with PKCE `S256`, a `state` value, the
+`iss` parameter when the authorization server sends it or requires it, and the
+`resource` parameter identifying the server. A client is chosen in this order:
+`auth.clientId` from the server's settings, a Client ID Metadata Document when
+the authorization server advertises one and `auth.clientMetadataUrl` is set,
+a registration saved earlier for the same issuer, then dynamic registration.
+The sign-in refuses an authorization server without PKCE `S256`, metadata for
+another resource, a metadata issuer that does not match, endpoints that are
+not HTTPS (except loopback), a wrong `state`, and a wrong or missing `iss`.
+
+Tokens and the client registration are kept in `~/.gambit/mcp-oauth.json`
+(owner-only, like provider logins in `config.json`), keyed by the server's
+canonical address. They are never written to `mcp-servers.json`, logs, errors,
+the transcript, or anything the model sees. An access token is only sent to
+the server address it was issued for, and redirects are not followed with it.
+
+The token is renewed before it runs out and once after a `401`. Renewals are
+coordinated with a lock file, so many calls at once, agents beside the
+conversation, and two Gambit processes make one renewal. A refused renewal
+marks the server as needing sign-in again and is not retried in a loop. A
+`403` with `insufficient_scope` also needs a new sign-in, with the wider scope
+joined to the scope granted before.
 
 ## Management tools
 
@@ -173,10 +214,14 @@ server's side: a tool with plain arguments.
 
 ## Changed tools
 
-Gambit subscribes to changes of the tools (`subscriptions/listen`, or
-`notifications/tools/list_changed` of older servers) and asks for the list again,
-so a server can add or remove a tool during a conversation. Resources and prompts
-are asked for when they are needed.
+For a `stdio` server, changes of the tools are learned at once: Gambit sends
+`subscriptions/listen` to servers of 2026-07-28, listens for
+`notifications/tools/list_changed` of older ones, and asks for the list again
+when it hears one. A server on the network does not tell Gambit that way: its
+tools are listed when the connection begins, and Gambit asks for the list again
+on the next use after five minutes (`LIST_AGAIN_MS`), so a tool added during a
+conversation appears then. Resources and prompts are asked for when they are
+needed.
 
 ## Results
 
@@ -189,14 +234,14 @@ are asked for when they are needed.
 
 - `stdio` starts the server as a program with `command`, `args`, `cwd` and `env`
   (added to the environment Gambit has). It ends with Gambit.
-- `streamable-http` sends JSON-RPC to `url` with fixed headers.
+- `streamable-http` sends JSON-RPC to `url`, with fixed headers or with a sign-in (`/mcp login`).
 - HTTP+SSE is not supported. Such servers need an upgrade to `streamable-http`.
 - Lists are read up to 64 pages.
 
 ## Not supported
 
 - The Events extension, MCP Apps and embedded UI, completions and logging levels
-- OAuth; use fixed tokens and headers
+- Enterprise authorization (SSO and administrator-managed policies) and the OS keyring
 - Serving MCP to other clients
 
 ## Hooks and plugins
@@ -209,4 +254,6 @@ some of its tools. See [hooks](hooks.md#events) and the example for
 
 `blood test gambit.mcp` starts a small server with Bash that repeats what servers
 made with the official SDK answered, for the current protocol and the older one
-(`blood/mcp/sample_tests.blood`).
+(`blood/mcp/sample_tests.blood`). Signing in, metadata discovery, renewals and
+refusals are tested against a fake MCP and authorization server on loopback
+(`blood/mcp/oauth_tests.blood`, `blood/mcp/oauth_flow_tests.blood`).
