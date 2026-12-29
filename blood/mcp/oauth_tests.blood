@@ -35,6 +35,9 @@ struct Fake {
     redirect_to: str = "",
     reject_status: u16 = 0,
     reject_body: str = "",
+    /// The token endpoint waits for this file before it answers, and notes in `arrived` that it was asked.
+    token_waits_for: str = "",
+    token_arrived: str = "",
 }
 
 fn header_of(ask: Ask, name: str) -> str {
@@ -121,7 +124,7 @@ fn send_reply(move fd: std.os.Fd, status: u16, headers: Vec<(str, str)>, body: s
     std.sys.Net.close_quiet(move fd)
 }
 
-fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) {
+fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sys.Fs, std.sys.Clock } {
     let q = ask.target.find("?") ?? ask.target.len()
     let path = ask.target[0..q].clone()
     let base = "http://127.0.0.1:${cfg.port}"
@@ -176,6 +179,14 @@ fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) {
         return (201, [("Content-Type", "application/json")], "{\"client_id\":\"cid-1\"}")
     }
     if path == "/token" {
+        if !cfg.token_waits_for.is_empty() {
+            std.sys.write_text(cfg.token_arrived, "asked") ?? ()
+            let waited: u64 = 0
+            while !(std.sys.Fs.exists(cfg.token_waits_for) ?? false) && waited < 1_200 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                waited += 1
+            }
+        }
         let params = query_params(ask.body)
         let grant = param_of(params, "grant_type") ?? ""
         if grant == "refresh_token" {
