@@ -1,0 +1,107 @@
+/// Nothing that Claude Code denies becomes allowed in Gambit.
+namespace gambit.bring
+
+/// The plan for a user whose settings deny `denied` and allow `allowed`.
+priv fn plan_of(denied: Vec<str>, allowed: Vec<str>) -> Plan needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    gambit.files.save("/home/u/.claude/settings.json", "{\"permissions\":{\"deny\":${std.json.encode(denied)},\"allow\":${std.json.encode(allowed)}}}")?
+    plan_at(Where { root: "/w/repo", data_dir: "/data", claude_dir: "/home/u/.claude", claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+}
+
+/// The rules of a plan, such as `deny Read(.env)`.
+priv fn rules_of(plan: Plan) -> Vec<str> { plan.rules.map { rule => "${rule.action} ${rule.rule}" } }
+
+test "a deny that is not taken stops every allow it can be about" {
+    provide { Machine } {
+        for (denied, allowed) in [
+            ("mcp__*", "mcp__github__create_issue"),
+            ("mcp__github__delete_*", "mcp__github"),
+            ("mcp__github__delete_*", "mcp__github__*"),
+            ("mcp__github__delete_*", "mcp__github__delete_repo"),
+            ("mcp__*__read_file", "mcp__fs__read_file"),
+            ("mcp__*__read_file", "mcp__fs"),
+            ("mcp__github__find(limit:5)", "mcp__github"),
+            ("mcp__github(limit:5)", "mcp__github__find"),
+            ("*", "Bash(npm:*)"),
+            ("*", "WebSearch"),
+            ("B*", "Bash(npm:*)"),
+            ("Wri*", "Edit(docs/a.md)"),
+            ("Task(Explore)", "Agent"),
+            ("Agent(Explore)", "Task"),
+            ("Read(/etc/**)", "Edit"),
+            ("Read(/etc/**)", "Edit(docs/a.md)"),
+            // Claude Code looks at the files of these commands, and Gambit does not.
+            ("Read(.env)", "Bash(cat:*)"),
+            ("Edit(.env)", "Bash(tee:*)"),
+            ("Read(.env)", "Bash"),
+            ("Read(.env)", "Bash(/bin/cat:*)"),
+            ("Read(.env)", "Bash(timeout 5 cat:*)"),
+            ("Read(.env)", "Bash(LANG=C cat:*)"),
+        ] {
+            let plan = plan_of([denied.clone()], [allowed.clone()])?
+            assert !rules_of(plan).any { rule => rule.starts_with("allow") }
+            let entry = plan.entries.filter({ one => one.name.starts_with("allow") })[0].clone()
+            assert entry.status == .NotSupported && entry.detail.contains("deny ${denied}")
+        }
+        // What has nothing to do with it is still offered.
+        for (denied, allowed) in [("mcp__github__delete_*", "mcp__jira"), ("mcp__github__delete_*", "mcp__github__find"), ("mcp__*__read_file", "mcp__fs__write_file"), ("B*", "Edit"), ("Read(.env)", "Bash(npm:*)")] {
+            assert rules_of(plan_of([denied.clone()], [allowed.clone()])?).any { rule => rule.starts_with("allow") }
+        }
+    }
+}
+
+test "a Read deny is taken for changes too, as Claude Code means it" {
+    provide { Machine } {
+        let plan = plan_of(["Read(.env)"], ["Edit"])?
+        assert rules_of(plan) == ["deny Read(.env)", "deny Edit(.env)", "allow Edit"]
+        assert named(plan, "Permission rule", "deny Edit(.env)").detail.contains("Read(.env)")
+        // An ask is not: Claude Code asks for reading only.
+        gambit.files.save("/home/u/.claude/settings.json", r#"{"permissions":{"ask":["Read(.env)"]}}"#)?
+        let asked = plan_at(Where { root: "/w/repo", data_dir: "/data", claude_dir: "/home/u/.claude", claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert rules_of(asked) == ["ask Read(.env)"]
+    }
+}
+
+test "paths are taken where Gambit denies as much, and allows no more" {
+    for (rule, denied, allowed) in [
+        // One folder and `/**`: at any depth when denied, at one place when allowed.
+        ("Read(secrets/**)", "Read(**/secrets/**)", "Read(secrets/**)"),
+        ("Read(./secrets/**)", "Read(**/secrets/**)", "Read(secrets/**)"),
+        ("Edit(src/components/**)", "Edit(src/components/**)", "Edit(src/components/**)"),
+        ("Edit(./src/a.ts)", "Edit(src/a.ts)", "Edit(src/a.ts)"),
+        ("Read(./.env)", "Read(.env)", "Read(./.env)"),
+        ("Read(**/secrets/**)", "Read(**/secrets/**)", "Read(**/secrets/**)"),
+        ("Read(.env)", "Read(.env)", "Read(.env)"),
+    ] {
+        assert convert_rule(rule, false, false) == .Ok(denied.clone())
+        assert convert_rule(rule, true, false) == .Ok(allowed.clone())
+    }
+}
+
+test "an allow is not saved when a deny could not be" {
+    provide { Machine } {
+        gambit.files.save("/home/u/.claude/settings.json", r#"{"permissions":{"allow":["Bash(npm:*)"]}}"#)?
+        gambit.files.save("/w/repo/.claude/settings.json", r#"{"permissions":{"deny":["Bash(npm publish:*)"]}}"#)?
+        let plan = plan_at(Where { root: "/w/repo", data_dir: "/data", claude_dir: "/home/u/.claude", claude_json: "", trusted: true }, [Part.Setup], "2026-06-01T00:00:00Z")
+        gambit.files.save("/w/repo/.gambit/permissions.json", "{ broken")?
+        let applied = apply_plan(plan, true)
+        assert applied.failed.len() == 1 && applied.failed[0].contains("npm publish")
+        assert applied.taken.is_empty() && applied.skipped.any { text => text.contains("allow Bash(npm:*)") }
+        assert !std.sys.Fs.exists("/data/permission-rules.json")?
+    }
+}
+
+test "settings of an organization are named, and their denies stop an allow" {
+    provide { Machine } {
+        gambit.files.save("/home/u/.claude/settings.json", r#"{"permissions":{"allow":["Bash(git:*)","WebSearch","Read(docs/**)"]}}"#)?
+        gambit.files.save("/etc/claude-code/managed-settings.json", r#"{"permissions":{"deny":["Bash(git push:*)"]}}"#)?
+        let place = Where { root: "/w/repo", data_dir: "/data", claude_dir: "/home/u/.claude", claude_json: "", trusted: true, managed_dir: "/etc/claude-code" }
+        let plan = plan_at(place, [Part.Setup], "2026-06-01T00:00:00Z")
+        assert plan.entries.any { entry => entry.kind == "Settings" && entry.name.contains("managed-settings.json") && entry.detail.contains("organization") }
+        assert rules_of(plan) == ["allow WebSearch", "allow Read(docs/**)"]
+        // Parts in files of their own count too: `.env` can be below `docs`.
+        gambit.files.save("/etc/claude-code/managed-settings.d/10-files.json", r#"{"permissions":{"deny":["Read(.env)"]}}"#)?
+        assert rules_of(plan_at(place, [Part.Setup], "2026-06-01T00:00:00Z")) == ["allow WebSearch"]
+        gambit.files.save("/etc/claude-code/managed-settings.json", "{ broken")?
+        assert rules_of(plan_at(place, [Part.Setup], "2026-06-01T00:00:00Z")).is_empty()
+    }
+}

