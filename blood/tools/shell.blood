@@ -153,11 +153,13 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
 /// program; some thirty years are as good as no limit.
 pub fn nanos(ms: u64) -> u64 { std.num.min(ms, 1_000_000_000_000) * 1_000_000 }
 
-/// A command ready to spawn, under the sandbox when one is on.
+/// A command ready to spawn, under the sandbox when one is on. `remove` are placeholder paths the
+/// sandbox needed and that are removed after the command.
 struct Prepared {
     cmd: std.sys.Command,
     program: str,
     sandboxed: bool,
+    remove: Vec<str> = [],
 }
 
 fn plain_command(ws: Workspace, command: Command) -> std.sys.Command {
@@ -176,13 +178,28 @@ fn prepared_command(ws: Workspace, command: Command) -> Prepared needs { std.sys
         return Prepared { cmd: plain_command(ws, command), program: ws.bash.clone(), sandboxed: false }
     }
     let .Some(backend) = gate.availability.backend else {
-        fail ToolError { message: "The command sandbox is enabled but not available on this system: ${gate.availability.reason}. The command was not run. If it must run outside the sandbox, call bash again with unsandboxed: true and a reason." }
+        fail ToolError { message: "The command sandbox is enabled but not available on this system: ${gate.availability.reason}. The command was not run. If it must run outside, call bash again with unsandboxed: true and a reason." }
     }
     let policy = gambit.sandbox.resolved(gambit.sandbox.policy_for(gate.settings, ws.root, gate.temp_dirs))
-    if backend is .Bwrap {
-        if gambit.sandbox.ensure_protected(policy) is .Some(why) {
-            fail ToolError { message: "The command sandbox cannot start: ${why}." }
+    let policy = if backend is .Bwrap {
+        if gate.seccomp_file.is_empty() {
+            fail ToolError { message: "The command sandbox cannot start: its seccomp filter is missing." }
         }
+        let guarded = gambit.sandbox.Policy { seccomp_file: gate.seccomp_file.clone(), ..policy.clone() }
+        if !guarded.protected.contains(gate.seccomp_file.clone()) {
+            guarded.protected.push(gate.seccomp_file.clone())
+        }
+        guarded
+    } else {
+        policy
+    }
+    let remove: Vec<str> = if backend is .Bwrap {
+        match gambit.sandbox.ensure_protected(policy.clone()) {
+            .Ok(made) => made,
+            .Err(why) => fail ToolError { message: "The command sandbox cannot start: ${why}." },
+        }
+    } else {
+        []
     }
     let call = gambit.sandbox.invocation(backend, policy, ws.bash, command.text, command.folder)
     let cmd = std.sys.command(call.program)
@@ -190,7 +207,7 @@ fn prepared_command(ws: Workspace, command: Command) -> Prepared needs { std.sys
         std.sys.arg(mut cmd, arg)
     }
     std.sys.in_dir(mut cmd, command.folder)
-    Prepared { cmd, program: call.program, sandboxed: true }
+    Prepared { cmd, program: call.program, sandboxed: true, remove }
 }
 
 /// Runs a command to its end. The answer is what the model reads, and the exit code: a command
@@ -202,14 +219,24 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
     let timeout_ms = command.timeout_ms
     let limit: Option<u64> = if timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     let prepared = prepared_command(ws, command)?
+    let program = prepared.program.clone()
+    let sandboxed = prepared.sandboxed
+    let remove = prepared.remove.clone()
     let out = run_watched(prepared.cmd, "", limit, stopped, heard) catch {
-        std.sys.IoError { kind, .. } => fail ToolError { message: "Cannot start ${prepared.program}: ${std.text.show(kind)}" },
-        _ => ?
+        std.sys.IoError { kind, .. } => {
+            gambit.sandbox.cleanup(remove)
+            fail ToolError { message: "Cannot start ${program}: ${std.text.show(kind)}" }
+        },
+        gambit.tools.ToolError { message } => {
+            gambit.sandbox.cleanup(remove)
+            fail ToolError { message: message.clone() }
+        },
     }
+    gambit.sandbox.cleanup(remove)
     if out.timed_out {
         out.stdout.push_str("\n(command timed out after ${timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
     }
-    let note = if prepared.sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}" } else { "" }
+    let note = if sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}" } else { "" }
     ("exit_code: ${out.code}\n\n${section("stdout", out.stdout)}\n\n${section("stderr", out.stderr)}${note}", out.code)
 }
 
@@ -238,8 +265,16 @@ pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: 
 /// Runs a command in the workspace and keeps apart what it printed where.
 pub fn run_quietly(ws: Workspace, command: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
     let prepared = prepared_command(ws, Command { text: command.clone(), folder: ws.root.clone(), timeout_ms: .None })?
-    let printed = run_with_input(prepared.cmd, "", limit_ns, stopped)?
-    if prepared.sandboxed && printed.code != 0 && !printed.timed_out {
+    let sandboxed = prepared.sandboxed
+    let remove = prepared.remove.clone()
+    let printed = run_with_input(prepared.cmd, "", limit_ns, stopped) catch {
+        gambit.tools.ToolError { message } => {
+            gambit.sandbox.cleanup(remove)
+            fail ToolError { message: message.clone() }
+        },
+    }
+    gambit.sandbox.cleanup(remove)
+    if sandboxed && printed.code != 0 && !printed.timed_out {
         Printed { stderr: "${printed.stderr}\n\n${SANDBOX_NOTE}", ..printed }
     } else {
         printed
