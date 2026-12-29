@@ -125,33 +125,21 @@ fn chat_message(message: Message, model: ModelName, is_cache_point: bool) -> str
     std.json.encode(out)
 }
 
-/// A line that says which tool call the pictures after it belong to.
-fn pictures_line(messages: Vec<Message>, message: Message) -> str {
-    let id = (message.tool_call_id ?? "").clone()
-    let name = ""
-    for seen in messages {
-        for call in seen.tool_calls {
-            if call.id == id {
-                name = call.function.name.clone()
-            }
+/// The name of the tool call whose result is in a step, from the assistant message just before it.
+fn call_name(messages: Vec<Message>, start: u64, id: str) -> str {
+    if start == 0 || messages[start - 1].role != "assistant" {
+        return ""
+    }
+    for call in messages[start - 1].tool_calls {
+        if call.id == id {
+            return call.function.name.clone()
         }
     }
-    if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
+    ""
 }
 
-/// The user message that carries the pictures of a step's tool results, after all of them.
-fn picture_message(messages: Vec<Message>, calls: Vec<Message>) -> str {
-    let parts: Vec<str> = []
-    for message in calls {
-        if message.pictures.is_empty() {
-            continue
-        }
-        parts.push(std.json.encode(TextPart { text: pictures_line(messages, message) }))
-        for picture in message.pictures {
-            parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }))
-        }
-    }
-    std.json.encode(ChatMessage { role: "user", content: json_list(parts) })
+fn pictures_line(name: str, id: str) -> str {
+    if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
 }
 
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
@@ -168,7 +156,8 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
     while i < request.messages.len() {
         let message = request.messages[i]
         if message.role == "tool" {
-            let calls: Vec<Message> = []
+            let start = i
+            let parts: Vec<str> = []
             while i < request.messages.len() && request.messages[i].role == "tool" {
                 let one = request.messages[i]
                 if count > 0 {
@@ -176,15 +165,22 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                 }
                 messages.push(chat_message(one, model, points.contains(i)))
                 count += 1
-                calls.push(one.clone())
+                if !one.pictures.is_empty() {
+                    let id = (one.tool_call_id ?? "").clone()
+                    let name = call_name(request.messages, start, id)
+                    parts.push(std.json.encode(TextPart { text: pictures_line(name, id) }))
+                    for picture in one.pictures {
+                        parts.push(std.json.encode(ImagePart { image_url: ImageAddress { url: picture.address() } }))
+                    }
+                }
                 i += 1
             }
             // Chat completions allows only text in a tool message, so pictures follow all results.
-            if calls.any({ one => !one.pictures.is_empty() }) {
+            if !parts.is_empty() {
                 if count > 0 {
                     messages.push(",")
                 }
-                messages.push(picture_message(request.messages, calls))
+                messages.push(std.json.encode(ChatMessage { role: "user", content: json_list(parts) }))
                 count += 1
             }
             continue
