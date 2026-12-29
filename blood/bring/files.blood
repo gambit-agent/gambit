@@ -196,13 +196,51 @@ priv fn read_json_capped(path: str, limit: u64) -> Result<Option<std.json.Value>
     }
 }
 
+/// Saves a JSON file that is not there yet, private to its owner, never replacing one that appears.
+priv fn save_json_new(path: str, value: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
+    let text = std.json.encode(value)
+    let pretty = std.json.format_pretty(text) ?? text
+    let body = "${pretty}\n"
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !folder.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("could not create ${folder}: ${std.text.show(kind)}")
+        }
+    }
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) {
+        .Ok(found) => found,
+        .Err(error) => if error.kind is .Exists {
+            return .Ok(false)
+        } else {
+            return .Err("could not write ${path}: ${std.text.show(error.kind)}")
+        },
+    }
+    match try std.sys.Fs.write_all(fd, std.bytes.of_str(body)) {
+        .Ok(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(true)
+        }
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move fd)
+            match try std.sys.Fs.remove(path) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            .Err("could not write ${path}: ${std.text.show(error.kind)}")
+        }
+    }
+}
+
 /// Saves `value` only when the file still has `expected` text (or is still missing for `.None`).
-/// `.Ok(false)` says somebody changed it meanwhile.
+/// `.Ok(false)` says somebody changed it meanwhile, or that a new file had appeared.
 priv fn save_json_if_same(path: str, expected: Option<str>, value: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
     match read_json_text(path, MAX_JSON_BYTES) {
         .Err(_) => return .Ok(false),
-        .Ok(.None) => if expected is .Some(_) {
-            return .Ok(false)
+        .Ok(.None) => match expected {
+            .Some(_) => return .Ok(false),
+            .None => return save_json_new(path, value),
         },
         .Ok(.Some((current, _))) => match expected {
             .None => return .Ok(false),
@@ -212,8 +250,9 @@ priv fn save_json_if_same(path: str, expected: Option<str>, value: std.json.Valu
         },
     }
     match save_json(path, value) {
-        .Ok(_) => .Ok(true),
-        .Err(why) => .Err(why),
+        .Ok(true) => .Ok(true),
+        .Ok(false) => .Ok(false),
+        .Err(why) => .Err(why.clone()),
     }
 }
 
