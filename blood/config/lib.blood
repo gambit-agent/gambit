@@ -70,6 +70,18 @@ pub struct CliConfig {
     pub doc_names: Vec<str> = [],
     /// How many tokens tools of MCP servers may take in every request.
     pub direct_tools: Option<u64> = .None,
+    /// The OS sandbox for commands the model runs; off unless `sandbox` in `config.json` turns it on.
+    pub sandbox: SandboxConfig = SandboxConfig {},
+}
+
+/// `sandbox` in `config.json`: true, false, or `{ "enabled": true, "network": false, "writable": [...] }`.
+@derive(std.Eq, std.Show)
+pub struct SandboxConfig {
+    pub enabled: bool = false,
+    /// Whether sandboxed commands may reach the network. Off by default.
+    pub network: bool = false,
+    /// More folders commands may write, absolute or from the workspace root.
+    pub writable: Vec<str> = [],
 }
 
 /// `~/.gambit/config.json`, limited to the fields the CLI uses.
@@ -179,6 +191,34 @@ fn env_value(env: config.Snapshot, key: str) -> Option<str> {
         config.Error { .. } => Option.None
     }
     clean(value)
+}
+
+/// Reads the `sandbox` entry of `config.json`, leniently: anything unexpected leaves the sandbox
+/// off. A true value, or an object with `"enabled": true`, turns it on.
+pub fn parse_sandbox(text: Option<str>) -> SandboxConfig {
+    let .Some(raw) = text else { return SandboxConfig {} }
+    let whole = std.json.Value.parse(raw) ?? return SandboxConfig {}
+    let .Some(found) = whole.get_view("sandbox") else { return SandboxConfig {} }
+    if found.as_bool() is .Some(on) {
+        return SandboxConfig { enabled: on }
+    }
+    if !found.is_object() {
+        return SandboxConfig {}
+    }
+    let enabled = if found.get_view("enabled") is .Some(on) { on.as_bool() ?? false } else { false }
+    let network = if found.get_view("network") is .Some(on) { on.as_bool() ?? false } else { false }
+    let writable: Vec<str> = []
+    if found.get_view("writable") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) && item.as_str() is .Some(path) {
+                let trimmed = path.trim()
+                if !trimmed.is_empty() {
+                    writable.push(trimmed.clone())
+                }
+            }
+        }
+    }
+    SandboxConfig { enabled, network, writable }
 }
 
 /// Parses `config.json` text leniently: bad JSON keeps the defaults.
@@ -338,5 +378,6 @@ pub fn merge_config(
         doc_bytes: read_count(env_value(env, "PROJECT_DOC_MAX_BYTES")),
         direct_tools: read_count(env_value(env, "GAMBIT_MAX_DIRECT_MCP_TOKENS")),
         doc_names: split_names(env_value(env, "PROJECT_DOC_FALLBACK_FILENAMES") ?? ""),
+        sandbox: parse_sandbox(user_text),
     }
 }
