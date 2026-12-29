@@ -54,6 +54,32 @@ pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 } fails { gambit.providers.ChatError } {
     let access = if provider == gambit.providers.Provider.OpenRouter && !keys.is_connected(provider) { access_with(provider, Credential {}) } else { keys.access(provider)? }
     let models = gambit.providers.list_models(provider, access)?
+    keys.finish_fetch(provider, models)
+}
+
+/// The same without `http.Client`, for callers that only need a window or a price.
+fn Keys.fetch_models_plain(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { gambit.providers.ChatError } {
+    let access = if provider == gambit.providers.Provider.OpenRouter && !keys.is_connected(provider) { access_with(provider, Credential {}) } else { keys.access(provider)? }
+    let models = gambit.providers.list_models_plain(provider, access)?
+    keys.finish_fetch(provider, models)
+}
+
+/// What a fetched list is told about windows and prices before it is kept.
+fn Keys.finish_fetch(keys: Keys, provider: gambit.providers.Provider, move models: Vec<gambit.providers.ModelInfo>) -> Vec<gambit.providers.ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
     // OpenRouter's list is read once, however many models look for a twin in it.
     let asks_twin = provider == gambit.providers.Provider.Bedrock || (provider != gambit.providers.Provider.OpenRouter && provider != gambit.providers.Provider.LMStudio && models.any({ model => model.context_length == 0 }))
     let openrouter = if asks_twin { keys.known_models(.OpenRouter) } else { [] }
@@ -83,7 +109,6 @@ pub fn Keys.fetch_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 
 /// The provider's models as they were not long ago. Empty when nothing is known.
 fn Keys.known_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gambit.providers.ModelInfo> needs {
-    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -96,7 +121,7 @@ fn Keys.known_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gam
     if saved.at <= now && now - saved.at < LIST_LIFE_MS {
         return saved.models.clone()
     }
-    match try keys.fetch_models(provider) {
+    match try keys.fetch_models_plain(provider) {
         .Ok(models) => models,
         .Err(_) => {
             keys.save_list(provider, SavedList { at: now + RETRY_AFTER_MS - LIST_LIFE_MS, models: saved.models.clone() })
@@ -150,7 +175,6 @@ fn twin_in(openrouter: Vec<gambit.providers.ModelInfo>, model: gambit.providers.
 }
 
 fn Keys.routed_twin(keys: Keys, model: gambit.providers.ModelName) -> Option<gambit.providers.ModelInfo> needs {
-    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -163,7 +187,6 @@ fn Keys.routed_twin(keys: Keys, model: gambit.providers.ModelName) -> Option<gam
 
 /// Tokens a model takes in going by OpenRouter's list, or else by its name.
 fn Keys.usual_window(keys: Keys, model: gambit.providers.ModelName) -> u64 needs {
-    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -179,7 +202,6 @@ fn Keys.usual_window(keys: Keys, model: gambit.providers.ModelName) -> u64 needs
 
 /// Tokens a model takes in, or 0 when that cannot be found out.
 pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
-    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -216,7 +238,7 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
         return gambit.providers.OLLAMA_FALLBACK_CONTEXT
     }
     // At home a model may have been loaded with another window since.
-    let own = if is_local { keys.fetch_models(model.provider) ?? [] } else { keys.known_models(model.provider) }
+    let own = if is_local { keys.fetch_models_plain(model.provider) ?? [] } else { keys.known_models(model.provider) }
     if find_model(own, id) is .Some(found) && found.context_length > 0 {
         return found.context_length
     }
@@ -225,7 +247,6 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
 
 /// US dollars for a request. Providers other than OpenRouter do not say, so it is worked out.
 pub fn Keys.cost(keys: Keys, id: str, usage: gambit.providers.Usage) -> f64 needs {
-    http.Client,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,

@@ -289,6 +289,35 @@ fn ollama_models(access: Access) -> Vec<ModelInfo> needs {
     out
 }
 
+/// The same list, one model after another, for paths that hold no `http.Client`.
+fn ollama_models_plain(access: Access) -> Vec<ModelInfo> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    let root = ollama_root(access)
+    let tags = std.json.decode<OllamaTags>(fetch("${root}/api/tags", .Ollama, access)?) ?? OllamaTags {}
+    let running_text = (try fetch("${root}/api/ps", .Ollama, access)).ok() ?? ""
+    let running = std.json.decode<OllamaRunningList>(running_text) ?? OllamaRunningList {}
+    let names: Vec<str> = []
+    for tag in tags.models {
+        let name = if !tag.name.is_empty() { tag.name.clone() } else { tag.model.clone() }
+        if !name.is_empty() && !names.contains(name) {
+            names.push(name)
+        }
+    }
+    let out: Vec<ModelInfo> = []
+    for name in names {
+        let (status, shown) = post_json(.Ollama, access, "api/show", "{\"model\":${std.json.encode(name)}}")?
+        let show = if status >= 200 && status < 300 { parse_show(shown) } else { OllamaShow {} }
+        out.push(ollama_model_info(name, show, loaded_context(running, name)))
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
 fn ollama_arguments(text: str) -> std.json.Value {
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
     if parsed is .Some(value) && value.is_object() {
