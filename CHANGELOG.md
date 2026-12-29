@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-28
+
+### Added
+- One call starts an agent for each of up to 1,000 files or other things: ask for something about every file of a folder. You get the finished list as soon as the last agent is done. Before, the model wrote out every assignment, and then checked and repeated every answer, which took longer than the work itself. See [docs/agents.md](docs/agents.md#batches-scripts-and-workflows).
+- When a request of a batch gets stuck at a slow host, Gambit sends it a second time and takes the answer that comes first. That is one request in twenty at most.
+
+### Changed
+- 16 agents of a batch work at the same time, or 32 when they only read, instead of 8.
+- Long answers of a batch get the room that short ones leave over. Before, each answer of a large batch was cut to the same length.
+- The model reads all files it needs in one step, and does small jobs itself instead of handing them to agents.
+
+### Fixed
+- A connection to a provider that hung cost up to 12 seconds, and nothing said so. Gambit now gives up on it after 2.5 seconds and opens another one.
+- Scripts of the model failed with "the name of a tool is missing" when it named the parts of a call in `call_all`. Both ways work now.
+
 ## [0.27.1] — 2026-12-28
 
 ### Added
