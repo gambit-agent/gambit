@@ -171,7 +171,15 @@ fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sy
             let challenge = "Bearer resource_metadata=\"${base}/.well-known/oauth-protected-resource/mcp\", scope=\"${cfg.scope_challenge}\""
             return (401, [("WWW-Authenticate", challenge), ("Content-Type", "application/json")], "{}")
         }
-        let id: Option<u64> = std.json.Cursor.new(ask.body).opt_u64("id") ?? .None
+        let doc = std.json.Cursor.new(ask.body)
+        let id: Option<u64> = doc.opt_u64("id") ?? .None
+        // The headers have to say what the message says.
+        let method: Option<str> = doc.opt_str("method") ?? .None
+        let params: Option<std.json.Cursor> = doc.opt_field("params") ?? .None
+        let subject: Option<str> = if params is .Some(given) { given.opt_str("name") ?? .None } else { .None }
+        if header_of(ask, "MCP-Protocol-Version") != "2026-07-28" || header_of(ask, "Mcp-Method") != (method ?? "") || header_of(ask, "Mcp-Name") != (subject ?? "") {
+            return (400, [("Content-Type", "application/json")], "{}")
+        }
         let head = "{\"jsonrpc\":\"2.0\",\"id\":${id ?? 0}"
         if ask.body.contains("tools/list") {
             return (200, [("Content-Type", "application/json")], "${head},\"result\":{\"tools\":[]}}")
@@ -461,10 +469,11 @@ test "loopback waits past idle and unrelated requests and a wrong state" {
             let browsers = fork {
                 let favicon = browser_call(callback_port, "/favicon.ico")
                 let bad = browser_call(callback_port, "/callback?code=code-1&state=wrong&iss=${base}")
-                // Any page can send this one, so it must not end the sign-in.
-                let twice = browser_call(callback_port, "/callback?code=code-1&state=wrong&state=wrong2&iss=${base}")
+                // Neither may one that knows the state, but names it or the code twice.
+                let twice = browser_call(callback_port, "/callback?code=code-1&state=${state}&state=${state}&iss=${base}")
+                let codes = browser_call(callback_port, "/callback?code=other&code=code-1&state=${state}&iss=${base}")
                 let good = browser_call(callback_port, "/callback?code=code-1&state=${state}&iss=${base}")
-                (favicon, bad, good, twice)
+                (favicon, bad, good, twice, codes)
             }
             let result = login.wait(dir.path().clone(), 8_000, { => false })
             std.sys.Net.close_quiet(move idle_client)
@@ -476,7 +485,7 @@ test "loopback waits past idle and unrelated requests and a wrong state" {
             assert said == "Signed in to remote."
             assert answered.0.contains("404 Not Found") && answered.0.contains("Not here")
             assert answered.1.contains("400 Bad Request") && answered.1.contains("wrong state")
-            assert answered.3.contains("400 Bad Request")
+            assert answered.3.contains("400 Bad Request") && answered.4.contains("400 Bad Request")
             assert answered.2.contains("200 OK") && answered.2.contains("Signed in to remote.")
             assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "secret-access"
             std.sys.write_text(stop_path, "1") ?? ()

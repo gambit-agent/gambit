@@ -73,3 +73,34 @@ test "an older server on the network is greeted, keeps its session and answers i
         assert names == ["mcp__old__x"] && called.starts_with("fine\n") && listed == "no such method (-32601)"
     }
 }
+
+test "a server of today is told in headers what a message is about" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-mcp-headers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let client = greeted(false)?
+        let params = with_entries(empty_object(), [("name", .Some(text_value("find"))), ("arguments", .Some(empty_object()))])
+        let _ = Question.Any { method: "tools/call", params, note: .None }.put(mut client)?
+        let _ = Question.Tools { cursor: .None }.put(mut client)?
+        let letters = client.take_outbound()
+        let said = scope {
+            let server = fork { serve_fake(listener, Fake { port, required_token: .Some("t") }, stop_path) }
+            let there = Server { name: "new", type: "streamable-http", url: .Some("http://127.0.0.1:${port}/mcp") }
+            let said: Vec<u16> = []
+            for letter in letters {
+                // The fake server refuses headers that do not fit the message.
+                let reply = try send(there, Posted { letter: letter.clone(), session: "s-1" }, .Some("t"), 5_000, { => false })
+                said.push(match reply { .Ok(received) => received.status, .Err(_) => 0 })
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            said
+        }
+        assert said == [200, 200]
+    }
+}
