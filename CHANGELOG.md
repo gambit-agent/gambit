@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit -p` with `--output-format stream-json --verbose` prints the tool calls of agents too. They have `agent_id` and `agent`, the title of the agent.
 - The workflow that reviews pull requests says so on the pull request when a review takes longer than 25 minutes. Its log shows what Gambit is doing, and with versions after 0.30.0 also what its agents do.
 - The workflow that reviews pull requests can post as a GitHub App of your own instead of `github-actions`. See [docs/pull-request-reviews.md](docs/pull-request-reviews.md#post-as-your-own-app).
+- **Signing in takes fewer steps.** `/connect chatgpt` copies the code by itself and opens the page with `Enter` or a click, and says how long the code is good. Where a key is asked for, `Ctrl+O` or a click opens the page to get one. Over SSH the address is copied for the browser of your own computer, also with `/mcp login`. Whoever has no model yet gets the list of models right after connecting.
 
 ### Changed
 - A review with `--max-cost` or `--max-minutes` hands in what it has found before the money or the time is used up. Before, all of it was lost.
