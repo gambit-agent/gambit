@@ -25,6 +25,7 @@ flowchart TD
   APP --> ACP
   APP --> UPD
   TUI --> LAUNCH
+  TUI --> UPD
   CLI --> LAUNCH
   ACP --> LAUNCH
   LAUNCH --> AGENT
@@ -82,7 +83,7 @@ network.
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `mermaid`, `ui.tokens` |
 | `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
-| `gambit.update` | `gambit update` | `http`, `cli` derive |
+| `gambit.update` | `gambit update`, and the update offered in the terminal UI | `http`, `cli` derive |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI | `tui`, `fuzzy`, `diff`, `git` |
 

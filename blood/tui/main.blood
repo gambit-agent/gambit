@@ -10,6 +10,7 @@ fn pass_on(
     answers: std.sync.Sink<Reply>,
     chores: std.sync.Sink<Chore>,
     lookups: std.sync.Sink<Chore>,
+    wishes: std.sync.Sink<Chore>,
     board: gambit.agent.Board,
     side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
     side_requests: std.sync.Sink<SideRequest>,
@@ -67,8 +68,11 @@ fn pass_on(
     }
     for chore in std.mem.take(mut s.chores) {
         // Some providers take long to answer, which should hold up nothing else.
-        let is_slow = chore is .ListModels(_) || chore is .ListHosts(_)
-        let _ = if is_slow { lookups.try_send(chore.clone()) } else { chores.try_send(chore.clone()) }
+        let _ = match chore {
+            .ListModels(_) | .ListHosts(_) => lookups.try_send(chore.clone()),
+            .Upgrade => wishes.try_send(chore.clone()),
+            _ => chores.try_send(chore.clone()),
+        }
     }
     for job in std.mem.take(mut s.jobs) {
         if requests.try_send(job.clone()).is_err() {
@@ -229,6 +233,8 @@ fn run_tui(options: Options) -> u8 needs {
     let chore_sink = chores.sink()
     let lookups = std.sync.Channel.new<Chore>(0)
     let lookup_sink = lookups.sink()
+    let wishes = std.sync.Channel.new<Chore>(0)
+    let wish_sink = wishes.sink()
     let side_requests = std.sync.Channel.new<SideRequest>(8)
     let side_request_sink = side_requests.sink()
     let controls = Controls.new(mode)
@@ -253,9 +259,10 @@ fn run_tui(options: Options) -> u8 needs {
     let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
     let outer = gambit.agent.Outer { mcp, lsp }
     let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }
-    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base, side_request_sink)
+    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
+    let own = gambit.update.Installation.find("")
     let rc: i32 = 0
     scope {
         let worker = fork {
@@ -275,11 +282,16 @@ fn run_tui(options: Options) -> u8 needs {
             assist(chores, inbox_sink, waker, ready, gambit.mcp.Hub { state: links, queue: calls, changed: linked }, clipboard, review)
         }
         let scout = fork { look_up(lookups, inbox_sink, waker, ready.agent.keys) }
+        let updater = fork {
+            if ready.update_check && !options.connect {
+                keep_current(wishes, inbox_sink, waker, own, ready.data_dir)
+            }
+        }
         rc = run_screen(sharp, mut rt, mut state, run_config, wake, inbox,
             { mut s, mut v => {
                 read_clock(mut s, v.now())
                 look_at_board(mut s, board)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base, side_request_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
                 draw(mut s, mut v)
             } },
             { mut s, move msg => {
@@ -287,12 +299,12 @@ fn run_tui(options: Options) -> u8 needs {
                 if std.mem.take(mut s.handed_over) is .Some(text) {
                     hand_over(text, mux)
                 }
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base, side_request_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
                 if is_done_connecting(s) { tui.Action.Quit } else { tui.Action.Redraw }
             } },
             { mut s, ev, bytes => {
                 let action = handle_event(mut s, ev, bytes, std.sys.Clock.now())
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, board, side_base, side_request_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
                 if is_done_connecting(s) { tui.Action.Quit } else { action }
             } },
         )
@@ -309,6 +321,7 @@ fn run_tui(options: Options) -> u8 needs {
         std.sync.Channel.close(requests)
         std.sync.Channel.close(chores)
         std.sync.Channel.close(lookups)
+        std.sync.Channel.close(wishes)
         std.sync.Channel.close(side_requests)
         std.sync.Channel.close(queue)
         changed.ring()
@@ -321,6 +334,7 @@ fn run_tui(options: Options) -> u8 needs {
         std.tasks.Task.cancel(move linguist)
         std.tasks.Task.cancel(move loader)
         std.tasks.Task.cancel(move scout)
+        std.tasks.Task.cancel(move updater)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move dispatcher)
         std.tasks.Task.cancel(move watcher)
@@ -340,6 +354,7 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<Reply>(move answers)
     let _ = std.sync.Channel.into_vec<Chore>(move chores)
     let _ = std.sync.Channel.into_vec<Chore>(move lookups)
+    let _ = std.sync.Channel.into_vec<Chore>(move wishes)
     let _ = std.sync.Channel.into_vec<SideRequest>(move side_requests)
     let _ = std.sync.Channel.into_vec<u64>(move queue)
     let _ = std.sync.Mutex.into_inner(move state_of_board)
@@ -358,6 +373,7 @@ fn run_tui(options: Options) -> u8 needs {
     std.sync.Sink.release<Reply>(move answer_sink)
     std.sync.Sink.release<Chore>(move chore_sink)
     std.sync.Sink.release<Chore>(move lookup_sink)
+    std.sync.Sink.release<Chore>(move wish_sink)
     std.sync.Sink.release<SideRequest>(move side_request_sink)
     // Whoever asked for a provider wants to know whether there is one now.
     if rc == 0 && (!state.only_connects || state.has_connected) { 0 } else { 1 }
