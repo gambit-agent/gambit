@@ -18,6 +18,9 @@ pub struct Credential {
     pub expiresAt: Option<u64> = .None,
     @std.Json(omit_empty)
     pub accountId: Option<str> = .None,
+    /// A custom address may go without encryption. Only the user's own file or environment says so.
+    @std.Json(omit_empty)
+    pub allowHttp: Option<bool> = .None,
 }
 
 /// Where keys are looked for: the file first, then the environment as it was at the start.
@@ -94,6 +97,21 @@ pub fn typed_credential(provider: gambit.providers.Provider, text: str) -> Crede
     }
 }
 
+/// What was typed, keeping what was saved beside it: a custom address typed in `/connect` must
+/// not throw away its key or its `allowHttp`, which are set in the file or the environment.
+pub fn Keys.typed_credential(keys: Keys, provider: gambit.providers.Provider, text: str) -> Credential needs { std.sys.Fs } {
+    let typed = typed_credential(provider, text)
+    if provider != gambit.providers.Provider.Custom {
+        return typed
+    }
+    let saved = keys.saved(provider)
+    Credential {
+        apiKey: if filled(saved.apiKey).is_some() { saved.apiKey } else { keys.variable("GAMBIT_CUSTOM_API_KEY") },
+        allowHttp: saved.allowHttp,
+        ..typed
+    }
+}
+
 fn without_slash(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
 
 /// How to get to a provider with this credential, without asking anyone.
@@ -103,6 +121,7 @@ pub fn access_with(provider: gambit.providers.Provider, credential: Credential) 
         base_url: if provider == gambit.providers.Provider.Ollama { gambit.providers.ollama_base(base_url) } else { base_url },
         key: filled(credential.apiKey) ?? filled(credential.accessToken) ?? "",
         account: (credential.accountId ?? "").clone(),
+        allow_http: credential.allowHttp ?? false,
     }
 }
 
@@ -116,6 +135,10 @@ fn Keys.credential(keys: Keys, provider: gambit.providers.Provider) -> Option<Cr
     let (key, address) = (filled(found.apiKey), filled(found.baseURL))
     found.apiKey = if key.is_some() { key } else { keys.variable(about.key_variable) }
     found.baseURL = if address.is_some() { address } else { keys.variable(about.address_variable) }
+    if provider == gambit.providers.Provider.Custom && found.allowHttp.is_none() {
+        let wished = (keys.variable("GAMBIT_CUSTOM_ALLOW_HTTP") ?? "").lower()
+        found.allowHttp = if wished == "true" || wished == "1" { .Some(true) } else { .None }
+    }
     let is_there = match about.entrance {
         .Key => found.apiKey.is_some(),
         .SignIn => found.accessToken.is_some() || found.refreshToken.is_some(),
@@ -154,7 +177,7 @@ pub fn Keys.missing(keys: Keys, model: str) -> Option<str> needs { std.sys.Fs } 
         return .None
     }
     let about = gambit.providers.definition(provider)
-    let variable = if !about.key_variable.is_empty() { about.key_variable.clone() } else { about.address_variable.clone() }
+    let variable = if about.entrance == gambit.providers.Entrance.Address && !about.address_variable.is_empty() { about.address_variable.clone() } else if !about.key_variable.is_empty() { about.key_variable.clone() } else { about.address_variable.clone() }
     .Some("${about.name} is not connected. Use /connect ${about.id}${if variable.is_empty() { "" } else { ", or set ${variable}" }}.")
 }
 
