@@ -11,7 +11,7 @@
 
 Gambit reads and edits your code, runs commands, and hands work to other agents, with the model you choose. It is one program of less than 20 MB.
 
-- **Any model.** OpenRouter, OpenAI, Anthropic, ChatGPT Plus/Pro, Z.AI Coding Plan, Amazon Bedrock, or your own computer with LM Studio or Ollama.
+- **Any model.** OpenRouter, TrustedRouter, OpenAI, Anthropic, ChatGPT Plus/Pro, Z.AI Coding Plan, Amazon Bedrock, or your own computer with LM Studio or Ollama.
 - **Many agents.** Start one on the side, a team that shares a list of tasks, or one for each of up to 1,000 files. You can go on talking to Gambit meanwhile.
 - **You decide what it may do.** From asking about everything to asking about nothing, with rules for single commands and files. A second model can judge the doubtful calls first, and on Linux a sandbox can confine commands to your project.
 - **Undo that includes files.** `Esc Esc` takes back your last message and what Gambit changed because of it.

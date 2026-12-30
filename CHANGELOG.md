@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- TrustedRouter as a provider: `/connect trustedrouter` or `TRUSTEDROUTER_API_KEY`, and models such as `trustedrouter:anthropic/claude-sonnet-5.6`. As with OpenRouter, you can choose the host of a model, or the fastest one with `:nitro`.
 - The workflow that reviews pull requests can post as a GitHub App of your own instead of `github-actions`. See [docs/pull-request-reviews.md](docs/pull-request-reviews.md#post-as-your-own-app).
 
 ## [0.30.0] — 2026-12-29
