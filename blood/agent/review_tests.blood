@@ -180,3 +180,58 @@ test "what a review found comes plainly when the turn after it failed" {
     let fixes = plain_outcome(begun, "FOUND", true)
     assert fixes.text.starts_with("FOUND") && fixes.text.contains("ended early") && fixes.error == .Some("time limit reached")
 }
+
+priv fn git_in(root: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    all.append_move(args.clone())
+    gambit.sandbox.run_git_with_filters(root, all, "", gambit.sandbox.Git {}).stdout.trim().clone()
+}
+
+test "a pull request is checked out for its reviewers, who run nothing of a stranger, and nothing is left" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-checkout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.sys.Fs.resolve(dir.path())?
+        let (root, data) = (gambit.paths.join(base, "work"), gambit.paths.join(base, "data"))
+        std.sys.Fs.make_dir_all(root)?
+        let _ = git_in(root, ["init", "-q", "-b", "main"])
+        gambit.files.save(gambit.paths.join(root, "a.ts"), "one\n")?
+        let _ = git_in(root, ["add", "."])
+        let _ = git_in(root, ["commit", "-qm", "first"])
+        let from = git_in(root, ["rev-parse", "HEAD"])
+        gambit.files.save(gambit.paths.join(root, "a.ts"), "two\n")?
+        // It wants its files to go through a program the user has set up.
+        gambit.files.save(gambit.paths.join(root, ".gitattributes"), "*.ts filter=boom\n")?
+        let _ = git_in(root, ["add", "."])
+        let _ = git_in(root, ["commit", "-qm", "second"])
+        let head = git_in(root, ["rev-parse", "HEAD"])
+        let _ = git_in(root, ["reset", "-q", "--hard", from.clone()])
+        let _ = git_in(root, ["config", "filter.boom.smudge", "echo RAN; cat"])
+        for is_own in [true, false] {
+            let target = gambit.review.Target { label: "l", diff_command: "d", files: ["a.ts"], changed_lines: 2, large: false, pull: .Some(gambit.review.Pull { number: 1, from: from.clone(), head: head.clone(), is_own }) }
+            let plan = gambit.review.Plan { target }
+            let work = AgentConfig { data_dir: data.clone(), workspace: gambit.tools.Workspace { root: root.clone(), others: ["/other"], readable: ["/skills"], plan: "/plans/x.md" }, model: "m" }
+            let seen: std.sync.Mutex<Vec<bool>> = std.sync.Mutex.new([])
+            let ran = with_board({ board =>
+                let made = try check_out(board, "12345678-a", mut plan, mut work)
+                let .Ok(.Some(one)) = made else { return }
+                let place = work.workspace.root.clone()
+                let prompt = plan.assignments(80)[0].clone()
+                seen.with { mut now =>
+                    now.push((gambit.files.read(gambit.paths.join(place, "a.ts")) ?? "").contains("RAN") == is_own && (gambit.files.read(gambit.paths.join(place, "a.ts")) ?? "").trim().ends_with("two") && (gambit.files.read(gambit.paths.join(root, "a.ts")) ?? "").trim() == "one")
+                    now.push(work.workspace.others.is_empty() && work.workspace.plan.is_empty() && prompt.contains("checked out in ${place}"))
+                    now.push(if is_own { work.tools.is_none() && work.workspace.readable == ["/skills", "/other"] } else { work.tools == .Some(["read", "glob", "grep"]) && work.workspace.readable.len() == 1 })
+                    now.push(is_own == plan.target.change_file.is_empty() && is_own != prompt.contains("you have no commands"))
+                    now.push(is_own || (gambit.files.read(plan.target.change_file) ?? "").contains("+two"))
+                }
+                // Reviewers may have left something there.
+                gambit.files.save(gambit.paths.join(place, "left.txt"), "x") ?? ()
+                board.clear_checkout(one, gambit.sandbox.Git {})
+                seen.with { mut now => now.push(!gambit.files.exists(place) && !gambit.files.exists("${place}-change")) }
+            })
+            let all = std.sync.Mutex.into_inner(move seen)
+            assert ran && all == [true, true, true, true, true, true]
+            assert git_in(root, ["branch", "--list", "gambit/*"]).is_empty() && git_in(root, ["worktree", "list"]).lines().len() == 1 && git_in(root, ["status", "--porcelain"]).is_empty()
+        }
+    }
+}

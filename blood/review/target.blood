@@ -75,14 +75,19 @@ fn quoted_path(path: str) -> str {
     path.clone()
 }
 
-fn make_target(root: str, change: Change, label: str, diff_command: str, path: str, is_ambiguous: bool) -> Found needs { std.sys.Fs } {
+fn make_target(root: str, change: Change, label: str, diff_command: str, path: str, is_ambiguous: bool, heads: Option<Vec<(str, str)>> = .None) -> Found needs { std.sys.Fs } {
     let files: Vec<str> = []
     let skipped: Vec<Skipped> = []
     let sizes: Vec<(u64, str)> = []
     let total: u64 = 0
     for i in 0..change.files.len() {
         let file = change.files[i].clone()
-        let reason = skip_reason(file, change.binary.contains(file), head_of(root, file) ?? "")
+        // Files of a commit that is not checked out have been looked at already.
+        let head = match heads {
+            .Some(known) => if known.find_index({ one => one.0 == file }) is .Some(at) { known[at].1.clone() } else { "" },
+            .None => head_of(root, file) ?? "",
+        }
+        let reason = skip_reason(file, change.binary.contains(file), head)
         if !reason.is_empty() {
             skipped.push(Skipped { file, reason })
             continue
@@ -98,6 +103,10 @@ fn make_target(root: str, change: Change, label: str, diff_command: str, path: s
             lines.push("- ${sizes[i].1}: ${sizes[i].0} changed lines")
         }
         lines.push("")
+        if heads.is_some() {
+            lines.push("A pull request is only reviewed as a whole. Check it out and review some of its commits, for example /review <commit>..HEAD.")
+            return .Not { text: std.text.join(lines, "\n"), is_error: false }
+        }
         lines.push("Review a smaller target instead, for example /review ${if path.is_empty() { "<folder or file>" } else { "${path}/<folder>" }} or /review <commit>..HEAD.")
         return .Not { text: std.text.join(lines, "\n"), is_error: false }
     }
@@ -165,7 +174,7 @@ fn split_range(text: str) -> Option<Range> {
     .Some(Range { from: if left.is_empty() { "HEAD" } else { left }, dots: dots.clone(), to: if right.is_empty() { "HEAD" } else { right } })
 }
 
-fn unknown(name: str) -> Found { .Not { text: "Unknown git ref, range or path: ${name}. /review help explains the targets.", is_error: true } }
+fn unknown(name: str) -> Found { .Not { text: "Unknown git ref, range, path or pull request: ${name}. /review help explains the targets.", is_error: true } }
 
 fn range_target(root: str, wanted: Range, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
     let range = "${wanted.from}${wanted.dots}${wanted.to}"
@@ -194,22 +203,39 @@ fn read_rules(root: str, target: Target, git: gambit.sandbox.Git = gambit.sandbo
     let place = find_place(root, git)?
     let source = if place.on_default { if place.pushed.is_empty() { "HEAD" } else { place.pushed.clone() } } else if place.default.is_empty() { "HEAD" } else { place.default.clone() }
     let prefix = ask_git(root, ["rev-parse", "--show-prefix"], git)? ?? ""
+    rules_at(root, RulesPlace { commit: source.clone(), name: source, prefix }, target, git)?
+}
+
+/// Where the rules are read from.
+struct RulesPlace {
+    commit: str,
+    /// What the commit is called.
+    name: str,
+    /// The folder in it, with a slash at the end, or empty.
+    prefix: str = "",
+}
+
+fn rules_at(root: str, from: RulesPlace, target: Target, git: gambit.sandbox.Git) -> Rules needs { std.sys.Process } fails { GitTrouble } {
     let texts: Vec<str> = []
     for name in ["AGENTS.md", "REVIEW.md"] {
-        let text = ask_git(root, ["show", "${source}:${prefix}${name}"], git)? ?? ""
+        let text = ask_git(root, ["show", "${from.commit}:${from.prefix}${name}"], git)? ?? ""
         texts.push(text[0..text.floor_char_boundary(std.num.min(MAX_RULES, text.len()))].clone())
     }
     let is_changed = target.files.contains("REVIEW.md") || target.skipped.any({ item => item.file == "REVIEW.md" })
-    Rules { agents: texts[0].clone(), review: texts[1].clone(), source, is_changed }
+    Rules { agents: texts[0].clone(), review: texts[1].clone(), source: from.name.clone(), is_changed }
 }
 
-/// Finds the change `wanted` names. Empty for all open work.
-pub fn find_target(root: str, wanted: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> Found needs { std.sys.Fs, std.sys.Process } {
+/// Finds the change `wanted` names. Empty for all open work. A pull request is only fetched with
+/// `may_fetch`, which takes a folder the user trusts.
+pub fn find_target(root: str, wanted: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}, may_fetch: bool = false) -> Found needs { std.sys.Fs, std.sys.Process } {
     let result = try {
         if ask_git(root, ["rev-parse", "--is-inside-work-tree"], git)? != .Some("true") {
             return .Not { text: "/review needs a git repository. ${root} is not inside one.", is_error: true }
         }
         let name = wanted.trim().clone()
+        if read_named(name) is .Some(named) {
+            return pull_target(root, named, git, may_fetch)?
+        }
         let found = if name.is_empty() {
             open_work(root, "", false, git)?
         } else if name == "uncommitted" {
@@ -231,6 +257,8 @@ pub fn find_target(root: str, wanted: str, git: gambit.sandbox.Git = gambit.sand
                 range_target(root, Range { from: name, dots: "...", to: "HEAD" }, git)?
             } else if is_commit {
                 commit_target(root, name, git)?
+            } else if number_in(name) is .Some(number) {
+                return pull_target(root, Named { number }, git, may_fetch)?
             } else {
                 unknown(name)
             }
