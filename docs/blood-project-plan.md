@@ -60,7 +60,8 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 ### Providers
 
 - [x] OpenRouter, with the choice of a host for a model
-- [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, Ollama, Amazon Bedrock, `/connect`; `codex/` models with the login of the `codex` program
+- [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, Ollama, Amazon Bedrock, any OpenAI-compatible server (`custom`), `/connect`; `codex/` models with the login of the `codex` program
+- [ ] For `custom`: a window and prices set by hand, for servers whose list has none, and more than one such server
 - [x] New attempts after network errors and when a provider is busy (`schedule`)
 - [x] What a model thought goes back to it with the next request, also after a restart
 

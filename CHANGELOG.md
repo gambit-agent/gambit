@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `gambit -p --max-minutes N` ends a run after so many minutes, and `--effort LEVEL` says how hard the model thinks.
-- **A custom provider**: any OpenAI-compatible server — a gateway, a proxy, a local server — can be connected by its address with `/connect custom`, with a key when it wants one and without when it does not. Gambit fetches its list of models and takes the window, prices, images, tool calls and reasoning levels from it, so spending limits count; what a model thought is given back to it between tool calls. An unencrypted address away from this computer needs `allowHttp` in your own settings. See [docs/configuration.md](docs/configuration.md#custom-provider). (#95)
+- **A custom provider**: any OpenAI-compatible server — a gateway, a proxy, a local server — can be connected by its address with `/connect custom`, with a key when it wants one and without when it does not. Gambit fetches its list of models and takes the window, prices, images, tool calls and reasoning levels from it, so spending limits count where the server says a price; what a model thought is given back to it between tool calls. An unencrypted address away from this computer needs `allowHttp` in your own settings. See [docs/configuration.md](docs/configuration.md#custom-provider). (#95)
 - **Gambit tells you about a new release** when you open it, with a notice in the top right corner that goes away after a few seconds or when you type. `Ctrl+N` or a click installs it while you work on, and the next start uses it. `Esc` skips that release. With Homebrew, Scoop or a package manager it says how to update there. `"updateCheck": false` in `config.json` turns it off.
 - `gambit -p` with `--output-format stream-json --verbose` prints the tool calls of agents too. They have `agent_id` and `agent`, the title of the agent.
 - The workflow that reviews pull requests says so on the pull request when a review takes longer than 25 minutes. Its log shows what Gambit is doing, and with versions after 0.30.0 also what its agents do.
@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A review with `--max-cost` or `--max-minutes` hands in what it has found before the money or the time is used up. Before, all of it was lost.
 - Reviews are quicker. A reviewer has 80 steps (200 with `deep`) and then hands in what it has: one that wandered off used to hold up the whole review. Reviewers also stay in the repository, instead of searching the disk for what is missing or downloading it.
+- `/model` warns about models that cannot call tools, which Gambit needs for its work. This goes by the provider's list, also that of OpenRouter.
 - Gambit is built with Blood 0.0.27. MCP connections now use Blood's own MCP client, which checks more strictly what servers send: tools without an input schema are left out with a warning, and older servers must name a version of the protocol from `2024-11-05` to `2025-11-25`.
 - Older MCP servers on the network are told the version of the protocol that was agreed on, instead of always `2025-11-25`.
 - When a provider says with a date how long to wait, Gambit waits until then. Before, it only understood seconds.
