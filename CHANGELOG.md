@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The workflow that reviews pull requests can post as a GitHub App of your own instead of `github-actions`. See [docs/pull-request-reviews.md](docs/pull-request-reviews.md#post-as-your-own-app).
 
 ### Changed
+- **Started in a folder of a repository you trust, the file tools reach the rest of it.** Before, `read`, `grep` and `edit` were refused there, and Gambit went on with shell commands, whose changes cannot be undone. Only Auto changes files outside of the folder without asking; with the sandbox on, or with `--allowed-tools`, they are only read. See [docs/permissions.md](docs/permissions.md#folders-inside-a-repository).
+- A file tool that may not reach a path says what it can reach, so that the model does not try the next one.
 - `/model` warns about models that cannot call tools, which Gambit needs for its work. This goes by the provider's list, also that of OpenRouter.
 - Gambit is built with Blood 0.0.27. MCP connections now use Blood's own MCP client, which checks more strictly what servers send: tools without an input schema are left out with a warning, and older servers must name a version of the protocol from `2024-11-05` to `2025-11-25`.
 - Older MCP servers on the network are told the version of the protocol that was agreed on, instead of always `2025-11-25`.

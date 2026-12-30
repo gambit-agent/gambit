@@ -39,6 +39,34 @@ pub struct LaunchError {
     pub message: str,
 }
 
+/// The top folder of the repository around `root`, or `.None` when `root` is the top or the rest is not
+/// for the file tools. Where the repository holds the home folder, as with dotfiles kept in git, or
+/// Gambit's data, it is far more than a project: keys, and the rules and trust of Gambit itself.
+fn repository_around(root: str, data_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let top = gambit.paths.project_root(root)
+    // Behind a link, `top` need not be what the user trusts.
+    if gambit.paths.same(top, root) || !gambit.paths.same(top, gambit.paths.project_root(std.sys.Fs.resolve(root) ?? return .None)) {
+        return .None
+    }
+    let home = gambit.paths.home_dir() ?? return .None
+    for own in [home, data_dir.clone()] {
+        if gambit.paths.contains(top, own) || gambit.paths.contains(top, std.sys.Fs.resolve(own) ?? own.clone()) {
+            return .None
+        }
+    }
+    .Some(top)
+}
+
+/// Lets the file tools reach the repository around the workspace. Call it only when the user trusts
+/// that repository. With the sandbox on it is only read: commands cannot change it either.
+fn open_repository(mut workspace: gambit.tools.Workspace, data_dir: str) needs { std.sys.Fs, std.sys.Env } {
+    let top = repository_around(workspace.root, data_dir) ?? return
+    workspace.repository = top
+    if workspace.sandbox.is_some() {
+        workspace.only_reads_repository()
+    }
+}
+
 /// Reads the configuration and finds the workspace, its rules and the shell.
 pub fn prepare(model: Option<str>, show_reasoning: bool) -> Ready needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { LaunchError } { prepare_in("", model, show_reasoning)? }
 
@@ -113,6 +141,9 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         shelves,
         commands: gambit.commands.shelves(root, settings.gambit_dir, judge.store.trusted),
         sandbox,
+    }
+    if judge.store.trusted {
+        open_repository(mut workspace, settings.gambit_dir)
     }
     let hooks = gambit.hooks.load(settings.gambit_dir, root, workspace.bash, judge.store.trusted)
     let git = gambit.sandbox.Git { program: found.programs.git.clone(), variables: std.sys.Env.vars() }
@@ -208,6 +239,7 @@ pub fn Ready.brief(mut ready: Ready, session: gambit.session.Session, mode: gamb
     ready.briefing.can_ask = ready.agent.can_ask
     ready.briefing.can_schedule = !ready.agent.ends_with_turn
     ready.briefing.others = ready.agent.workspace.others.clone()
+    ready.briefing.repository = ready.agent.workspace.repository.clone()
     ready.briefing.goal = gambit.session.goal_text(session.goal)
     ready.agent.system_prompt = ready.briefing.text(ready.agent.model)
     ready.agent.agent_prompt = ready.briefing.agent_text(true)

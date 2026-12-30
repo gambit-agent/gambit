@@ -53,7 +53,7 @@ It does **not** hold for:
 
 - Commands you type after `!`, and your hooks and plugins.
 - [MCP servers](mcp.md) and [language servers](lsp.md). They run with your account. A language server can run code of the project, such as build scripts; `"lsp": false` in `config.json` turns them off. While the sandbox is on, Gambit asks before it adds an MCP server, in every mode.
-- Gambit's own tools for files. They stay in the project anyway, never change what is in `.git`, and ask before they change hooks, plugins or rules in `.gambit`.
+- Gambit's own tools for files. They change files only in the folder you started Gambit in, even when it is part of a larger repository, never change what is in `.git`, and ask before they change hooks, plugins or rules in `.gambit`.
 
 ## Running a command outside
 
