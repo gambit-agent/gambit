@@ -352,7 +352,8 @@ fn Hub.ask_program(hub: Hub, number: u64, question: Question, limit_ms: u64, sto
     }
 }
 
-/// Sends a request to a server on the network. Nothing when the server does not take the token.
+/// Sends a request to a server on the network, and answers with its result as the server wrote it.
+/// Nothing when the server does not take the token.
 fn Hub.ask_remote(hub: Hub, number: u64, server: Server, question: Question, token: Option<str>, limit_ms: u64, stopped: || -> bool) -> Option<Answered> needs {
     http.Tls,
     std.sys.Net,
@@ -361,31 +362,22 @@ fn Hub.ask_remote(hub: Hub, number: u64, server: Server, question: Question, tok
     http.HostLookup,
     std.sys.Fs,
 } fails { McpError } {
-    let taken: Option<(mcp.client.CallId, Vec<mcp.client.Outbound>, mcp.client.Client, str)> = hub.state.with { mut state =>
+    let taken: Option<(mcp.client.CallId, Vec<mcp.client.Outbound>, str)> = hub.state.with { mut state =>
         let .Some(i) = find_link(state, number) else { fail gone() }
         if !(state.links[i].state is .Ready) {
             return .None
         }
         let call = question.put(mut state.links[i].client)?
         let letters = state.links[i].client.take_outbound()
-        // The answer is read with a copy, because the link can begin again or be replaced before it
-        // comes. The link itself need not wait for it.
-        let own = state.links[i].client.clone()
+        // The link need not wait for the answer: it can begin again or be replaced before that comes.
         let _ = state.links[i].client.stream_ended(call)
-        .Some((call, letters, own, state.links[i].session.clone()))
+        .Some((call, letters, state.links[i].session.clone()))
     }
-    let .Some((call, letters, own, session)) = taken else { return .Some(.NotReady) }
+    let .Some((call, letters, session)) = taken else { return .Some(.NotReady) }
     let out: Option<Answered> = .None
     for letter in letters {
         match post_with(hub, server, Posted { letter: letter.clone(), session: session.clone() }, token, limit_ms, stopped)? {
-            .Some(.Done { answer, .. }) => {
-                let reply: Result<mcp.client.Response, McpError> = match hear(mut own, answer) {
-                    .Some(.Response { call: of, response }) if of == call => .Ok(response),
-                    .Some(.Failed { call: of, error }) if of == call => .Err(client_error(error)),
-                    _ => .Err(failed("the server did not answer the request")),
-                }
-                out = .Some(.Done { reply })
-            }
+            .Some(.Done { answer, .. }) => out = .Some(.Done { reply: try read_reply(call, answer) }),
             .Some(.NeedsSignIn { why }) => out = .Some(.NeedsSignIn { why }),
             .None => (),
         }

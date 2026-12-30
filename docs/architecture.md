@@ -53,7 +53,7 @@ network.
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
 | `gambit.lsp` | Client for language servers: errors in changed files, and the tool `lsp` | `gambit.pipes` |
 | `gambit.pipes` | Programs that are spoken to over their standard input and output | `std.sys` |
-| `gambit.mcp` | Client for MCP servers, with signing in: the connections of all agents, on top of Blood's client | `mcp.client`, `mcp.tasks`, `mcp.oauth`, `http` |
+| `gambit.mcp` | Client for MCP servers, with signing in: the connections of all agents, on top of Blood's client | `mcp.client`, `mcp.tasks`, `mcp.oauth`, `jsonrpc`, `http` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | `html` |

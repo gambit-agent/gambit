@@ -46,16 +46,36 @@ fn greet_old(mut client: mcp.client.Client) -> mcp.client.CallId fails { McpErro
     asked
 }
 
+/// The message without halves of characters, which servers in JavaScript send when they cut a text.
+/// Blood's packages take no such message.
+fn mended(message: str) -> Option<str> {
+    let value = std.json.Value.parse(message) ?? return .None
+    .Some(value.encode())
+}
+
 /// Gives the client a message of its server.
 fn hear(mut client: mcp.client.Client, message: str) -> Option<mcp.client.Event> {
     let heard = client.feed(message)
-    if heard is .Some(.InvalidMessage { .. }) {
-        // Servers in JavaScript send halves of characters when they cut a text. The client takes no
-        // such message, so they are replaced first.
-        let mended = std.json.Value.parse(message) ?? return .None
-        return client.feed(mended.encode())
+    if heard is .Some(.InvalidMessage { .. }) && mended(message) is .Some(whole) {
+        return client.feed(whole)
     }
     heard
+}
+
+/// Reads the reply to `call` without the client, for calls that their link does not wait for.
+fn read_reply(call: mcp.client.CallId, message: str) -> mcp.client.Response fails { McpError } {
+    let limits = jsonrpc.Options { max_payload_bytes: MAX_ANSWER, max_batch_len: 1 }
+    let said = jsonrpc.parse_message_bytes_with(message, limits) catch {
+        _ => jsonrpc.parse_message_bytes_with(mended(message) ?? "", limits) catch { error => fail failed(error.message) }
+    }
+    let .Response { response } = said else { fail failed("the server did not answer the request") }
+    if response.id.as_i64() != .Some(call.wire_id()) {
+        fail failed("the server did not answer the request")
+    }
+    match response.outcome {
+        .Result { raw } => .Raw { value: mcp.JsonValue.parse(raw) catch { error => fail failed(error.message) } },
+        .Error { error } => fail failed("${error.message} (${error.code})"),
+    }
 }
 
 /// Whether a message is the reply to a request of ours.
