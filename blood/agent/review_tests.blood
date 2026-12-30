@@ -108,6 +108,12 @@ test "an agent hands in its answer when the time or the money is used up, and it
             // The last steps are for the answer, or all that was found would be lost.
             let long = run_prompt(AgentConfig { model: "quick", max_steps: 10, ..base.clone() }, .None, [], "review")
             assert long.text == "{\"findings\":[]}" && long.steps == 9 && !long.cut_off && long.hurried == .Some(.Steps)
+            // With money for one more request, that one has to be the answer.
+            let last = run_prompt(AgentConfig { model: "quick", answer_at_cost: 0.3, max_cost: .Some(0.55), ..base.clone() }, .None, [], "review")
+            assert last.text == "{\"findings\":[]}" && last.steps == 3 && last.hurried == .Some(.Limit)
+            // The same with very few steps.
+            let short = run_prompt(AgentConfig { model: "quick", max_steps: 2, ..base.clone() }, .None, [], "review")
+            assert short.text == "{\"findings\":[]}" && short.steps == 2 && !short.cut_off
             // It does not go on for ever with what is left for the others.
             let deaf = run_prompt(AgentConfig { model: "deaf", answer_at_cost: 0.1, ..base.clone() }, .None, [], "review")
             assert (deaf.error ?? "").contains("gave no answer") && deaf.steps == 5
@@ -132,7 +138,16 @@ test "a review divides its time and its money" {
 
 test "nobody waits for work beyond the end of the time" {
     assert lead().why_stopped("command stopped") == "[command stopped by the user]"
-    assert AgentConfig { ends_at: 1, ..lead() }.why_stopped("command stopped") == "[command stopped: the time is up]"
+    let over = AgentConfig { ends_at: 1, ..lead() }
+    assert over.why_stopped("command stopped") == "[command stopped: the time is up]"
+    // Scripts and their calls only hear that they were stopped.
+    let failed = gambit.tools.plain_failure("[command stopped by the user]")
+    assert over.told(failed).text == "[command stopped: the time is up]" && lead().told(failed) == failed
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Outside.Nothing, Frontend.Free } {
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: RUN_SCRIPT, arguments: "{\"description\":\"read\",\"code\":\"return call('read', { path = 'a' })\"}" } }
+        let ended = run_script(over, .None, [], ["read"], call)
+        assert !ended.ok && ended.text.contains("stopped, because the time is up") && !ended.text.contains("by the user")
+    }
     provide { Frontend.Free } {
         let ran = with_board({ board =>
             board.add(task("slow", "", false), work("", 0))
@@ -155,4 +170,13 @@ test "a review is only complete when every agent was done" {
     assert why_incomplete(false, false, [done.clone(), tired.clone()]).contains("used up its steps")
     assert why_incomplete(false, false, [tired, late]).contains("time or the money")
     assert why_incomplete(true, false, [done.clone()]).contains("interrupted") && why_incomplete(true, true, [done]).contains("time or the money")
+}
+
+test "what a review found comes plainly when the turn after it failed" {
+    let begun = RunOutcome { text: "I will now", usage: gambit.providers.Usage {}, context_tokens: 0, steps: 1, error: .Some("time limit reached"), interrupted: false, messages: [] }
+    let report = plain_outcome(begun, "FOUND", false)
+    assert report.text.starts_with("FOUND") && report.text.contains("time limit reached") && !report.text.contains("I will now") && report.error.is_none()
+    // Findings that were to be fixed are told as well, but the run has failed.
+    let fixes = plain_outcome(begun, "FOUND", true)
+    assert fixes.text.starts_with("FOUND") && fixes.text.contains("ended early") && fixes.error == .Some("time limit reached")
 }
