@@ -15,16 +15,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The workflow that reviews pull requests says so on the pull request when a review takes longer than 25 minutes. Its log shows what Gambit is doing, and with versions after 0.30.0 also what its agents do.
 - TrustedRouter as a provider: `/connect trustedrouter` or `TRUSTEDROUTER_API_KEY`, and models such as `trustedrouter:anthropic/claude-sonnet-5.6`. As with OpenRouter, you can choose the host of a model, or the fastest one with `:nitro`.
 - The workflow that reviews pull requests can post as a GitHub App of your own instead of `github-actions`. See [docs/pull-request-reviews.md](docs/pull-request-reviews.md#post-as-your-own-app).
+- **Signing in takes fewer steps.** `/connect chatgpt` copies the code by itself and opens the page with `Enter` or a click, and says how long the code is good. Where a key is asked for, `Ctrl+O` or a click opens the page to get one. Over SSH the address is copied for the browser of your own computer, also with `/mcp login`. Whoever has no model yet gets the list of models right after connecting.
 
 ### Changed
+- **Started in a folder of a repository you trust, the file tools reach the rest of it.** Before, `read`, `grep` and `edit` were refused there, and Gambit went on with shell commands, whose changes cannot be undone. Only Auto changes files outside of the folder without asking; with the sandbox on, or with `--allowed-tools`, they are only read. See [docs/permissions.md](docs/permissions.md#folders-inside-a-repository).
+- A file tool that may not reach a path says what it can reach, so that the model does not try the next one.
 - A review with `--max-cost` or `--max-minutes` hands in what it has found before the money or the time is used up. Before, all of it was lost.
 - Reviews are quicker. A reviewer has 80 steps (200 with `deep`) and then hands in what it has: one that wandered off used to hold up the whole review. Reviewers also stay in the repository, instead of searching the disk for what is missing or downloading it.
+- **More of a conversation comes from the provider's cache**, which costs less:
+  - OpenRouter is told which requests belong together, so that it stays with one host, which has the conversation cached. `usage.jsonl` says which host answered.
+  - OpenAI gets the instructions as the first message. Since GPT-6.2 it never caches them in their old place.
+  - Qwen models and DeepSeek V3.2 on OpenRouter, which only cache what is marked, get marks.
+  - With Claude, the end of the request before is always marked, also after many tool calls at once. This matters most on Amazon Bedrock.
 - `/model` warns about models that cannot call tools, which Gambit needs for its work. This goes by the provider's list, also that of OpenRouter.
 - Gambit is built with Blood 0.0.27. MCP connections now use Blood's own MCP client, which checks more strictly what servers send: tools without an input schema are left out with a warning, and older servers must name a version of the protocol from `2024-11-05` to `2025-11-25`.
 - Older MCP servers on the network are told the version of the protocol that was agreed on, instead of always `2025-11-25`.
 - When a provider says with a date how long to wait, Gambit waits until then. Before, it only understood seconds.
 - MCP servers over HTTP must answer with the id of the request, and a list of tools that repeats a page is an error.
 - `gambit update` only takes versions that follow Semantic Versioning: no underscores, and no zeros in front of a number.
+
+### Fixed
+- OpenRouter models offer the reasoning efforts their list gives them — `max` among them for `deepseek/deepseek-v4.1-flash-1214` — and the effort chosen there is sent as it is instead of being brought down to `xhigh`. An effort left from another model is brought to the nearest one the list names, and editors show the one that is sent.
 
 ### Security
 - The page that ends an MCP sign-in ignores addresses that name the state or the code twice.

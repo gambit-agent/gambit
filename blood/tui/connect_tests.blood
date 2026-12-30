@@ -98,18 +98,129 @@ test "signing in shows a page and a code, and can be given up" {
     let _ = enter(mut s, "/connect chatgpt")
     apply_msg(mut s, .Providers(provider_rows("")))
     assert s.chores[1] == Chore.SignIn("chatgpt") && screen(mut s, 100, 40).contains("Starting ChatGPT authorization…")
-    apply_msg(mut s, .SignInCode { page: "https://auth.openai.com/codex/device", code: "ABCD-1234" })
+    apply_msg(mut s, .SignInCode { page: "https://auth.openai.com/codex/device", code: "ABCD-1234", life_ms: 900_000 })
     let text = screen(mut s, 100, 40)
     assert text.contains("https://auth.openai.com/codex/device") && text.contains("ABCD-1234") && text.contains("Waiting for approval…")
     apply_msg(mut s, .ConnectFailed("The code has run out."))
-    assert screen(mut s, 100, 40).contains("Enter retry")
+    assert screen(mut s, 100, 40).contains("Enter retry") && !screen(mut s, 100, 40).contains("Open in browser")
+    s.chores.clear()
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert s.chores[2] == Chore.SignIn("chatgpt")
+    assert s.chores == [Chore.SignIn("chatgpt")]
     let _ = press(mut s, terminal.KEY_ESCAPE)
-    assert s.chores[3] == Chore.StopSignIn
+    assert s.chores[1] == Chore.StopSignIn
     // A code that comes too late is not shown over the list.
-    apply_msg(mut s, .SignInCode { page: "https://x", code: "LATE" })
-    assert !screen(mut s, 100, 40).contains("LATE")
+    apply_msg(mut s, .SignInCode { page: "https://x", code: "LATE", life_ms: 900_000 })
+    assert !screen(mut s, 100, 40).contains("LATE") && s.chores.len() == 2
+}
+
+priv fn signing_in(is_remote: bool) -> AppState {
+    let s = state()
+    s.is_remote = is_remote
+    let _ = enter(mut s, "/connect chatgpt")
+    apply_msg(mut s, .Providers(provider_rows("")))
+    s.chores.clear()
+    apply_msg(mut s, .SignInCode { page: "https://auth.openai.com/codex/device", code: "ABCD-1234", life_ms: 900_000 })
+    s
+}
+
+test "the code is copied by itself, and the page opens with a key or a click" {
+    let s = signing_in(false)
+    assert s.chores == [Chore.Copy("ABCD-1234")]
+    // Only what has happened is told.
+    let before = screen(mut s, 100, 40)
+    assert !before.contains("copied") && before.contains("Open the page and enter the code.") && before.contains("The code is good for 15 more minutes.")
+    apply_msg(mut s, .Copied("something else"))
+    assert !screen(mut s, 100, 40).contains("copied")
+    apply_msg(mut s, .Copied("ABCD-1234"))
+    let after = screen(mut s, 100, 40)
+    assert after.contains("ABCD-1234  copied") && after.contains("Open the page and paste the code.")
+    assert after.contains("Enter Open in browser") && after.contains("C Copy code") && after.contains("L Copy link")
+    s.chores.clear()
+    let _ = press(mut s, terminal.KEY_ENTER)
+    click_on(mut s, "Open in browser")?
+    click_on(mut s, "https://auth.openai.com")?
+    let page = "https://auth.openai.com/codex/device"
+    assert s.chores == [Chore.OpenPage(page.clone()), Chore.OpenPage(page.clone()), Chore.OpenPage(page.clone())]
+    s.chores.clear()
+    let _ = press(mut s, 'l')
+    let _ = press(mut s, 'c')
+    click_on(mut s, "Copy link")?
+    click_on(mut s, "Copy code")?
+    assert s.chores == [Chore.Copy(page.clone()), Chore.Copy("ABCD-1234"), Chore.Copy(page.clone()), Chore.Copy("ABCD-1234")]
+    apply_msg(mut s, .Copied(page.clone()))
+    let link = screen(mut s, 100, 40)
+    assert link.contains("${page}  copied") && !link.contains("ABCD-1234  copied") && link.contains("enter the code.")
+}
+
+test "a sign-in goes on without a browser or a clipboard, and says so" {
+    let s = signing_in(false)
+    let blocks = s.blocks.len()
+    apply_msg(mut s, .CopyFailed)
+    assert screen(mut s, 100, 40).contains("Could not copy the text") && screen(mut s, 100, 40).contains("Waiting for approval…")
+    apply_msg(mut s, .PageFailed)
+    let text = screen(mut s, 100, 40)
+    assert text.contains("No browser could be opened.") && text.contains("ABCD-1234") && s.blocks.len() == blocks
+    // Trying again takes the complaint away.
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert !screen(mut s, 100, 40).contains("No browser could be opened.")
+    // Without the dialog it is told in the conversation.
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    apply_msg(mut s, .CopyFailed)
+    assert last(s).text.contains("Could not copy the text")
+}
+
+test "at another computer the address is copied, not opened" {
+    let s = signing_in(true)
+    let page = "https://auth.openai.com/codex/device"
+    apply_msg(mut s, .HandOver("ABCD-1234"))
+    let text = screen(mut s, 100, 40)
+    assert s.handed_over == .Some("ABCD-1234") && text.contains("ABCD-1234  copied") && !text.contains("Open in browser") && text.contains("on your computer")
+    s.chores.clear()
+    let _ = press(mut s, terminal.KEY_ENTER)
+    click_on(mut s, "https://auth.openai.com")?
+    assert s.chores == [Chore.Copy(page.clone()), Chore.Copy(page.clone())]
+}
+
+test "the time a code has left is counted down" {
+    let connect = Connect { code_ends: 900_000_000_000 }
+    assert life_text(connect, 0).contains("15 more minutes") && life_text(connect, 30_000_000_000).contains("15 more")
+    assert life_text(connect, 779_000_000_000).contains("3 more") && life_text(connect, 839_000_000_000).contains("2 more")
+    assert life_text(connect, 840_000_000_000).contains("less than a minute") && life_text(connect, 999_000_000_000).contains("less than a minute")
+}
+
+test "the page with the keys opens from where a key is typed" {
+    let s = state()
+    let _ = enter(mut s, "/connect openai")
+    apply_msg(mut s, .Providers(provider_rows("")))
+    s.chores.clear()
+    assert screen(mut s, 100, 40).contains("Ctrl+O open page")
+    paste(mut s, "sk-1")
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'o', mods: terminal.MOD_CTRL })
+    click_on(mut s, "https://platform.openai.com")?
+    let page = "https://platform.openai.com/api-keys"
+    assert s.chores == [Chore.OpenPage(page.clone()), Chore.OpenPage(page.clone())] && s.connect_input.text() == "sk-1"
+    s.is_remote = true
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'o', mods: terminal.MOD_CTRL })
+    assert s.chores[2] == Chore.Copy(page.clone()) && screen(mut s, 100, 40).contains("Ctrl+O copy link")
+}
+
+test "the dialog to sign in fits a small terminal" {
+    let s = signing_in(false)
+    let text = screen(mut s, 44, 30)
+    assert text.contains("Open in browser") && text.contains("Copy code") && text.contains("Copy link") && text.contains("Esc cancel")
+}
+
+test "whoever has no model yet chooses one after connecting" {
+    let s = new_state(Setup { model: "" })
+    open_connect(mut s, "")
+    s.chores.clear()
+    apply_msg(mut s, .Connected("OpenAI"))
+    assert s.connect.is_none() && s.picker == .Some(PickerKind.Model) && s.chores == [Chore.ListModels(true)]
+    // Someone who has one goes on with it.
+    let other = state()
+    apply_msg(mut other, .Connected("OpenAI"))
+    assert other.picker.is_none() && other.chores == [Chore.ListModels(false)]
 }
 
 test "models of TrustedRouter have a badge and hosts of their own" {

@@ -1,0 +1,90 @@
+namespace gambit.tools
+
+/// Gambit was started in `/repo/app`, and the user trusts `/repo`.
+const IN_REPO: Workspace = Workspace { root: "/repo/app", repository: "/repo" }
+
+priv fn lay_out() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["/repo/.git/hooks", "/repo/app", "/repo/lib", "/repository", "/out"] {
+        std.sys.Fs.make_dir_all(folder)?
+    }
+    std.sys.write_text("/repo/lib/theme.txt", "needle")?
+    std.sys.write_text("/repo/app/own.txt", "needle")?
+    std.sys.write_text("/repo/.git/config", "[core]")?
+    std.sys.write_text("/repository/x.txt", "s")?
+    std.sys.write_text("/out/secret.txt", "s")?
+    std.sys.Fs.symlink("/out", "/repo/lib/link")?
+}
+
+priv fn use(ws: Workspace, name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { Drafts.Alone } { execute(ws, name, arguments, { _, _ => true }, { => false }) }
+}
+
+test "file tools reach the repository around the workspace" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_out()?
+        assert use(IN_REPO, "read", "{\"path\":\"../lib/theme.txt\"}").text.contains("1: needle")
+        assert use(IN_REPO, "glob", "{\"pattern\":\"**/theme*.txt\",\"path\":\"..\"}").text == "/repo/lib/theme.txt"
+        assert use(IN_REPO, "grep", "{\"pattern\":\"needle\",\"path\":\"..\"}").text.contains("/repo/lib/theme.txt:1:needle")
+        // Without a path, a search stays in the folder.
+        assert use(IN_REPO, "grep", "{\"pattern\":\"needle\"}").text == "own.txt:1:needle"
+        assert use(IN_REPO, "edit", "{\"path\":\"../lib/theme.txt\",\"oldString\":\"needle\",\"newString\":\"pin\"}").ok
+        assert std.sys.Fs.read_text("/repo/lib/theme.txt")? == "pin"
+        assert (preview(IN_REPO, "write", "{\"path\":\"../lib/theme.txt\",\"content\":\"new\"}") ?? "").contains("+new")
+    }
+}
+
+test "the repository is where the file tools end" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_out()?
+        for path in ["../../out/secret.txt", "/out/secret.txt", "/repository/x.txt", "../lib/link/secret.txt"] {
+            let read = use(IN_REPO, "read", "{\"path\":\"${path}\"}")
+            assert !read.ok && read.text.starts_with("Access denied") && read.text.contains("/repo/app and its repository /repo")
+            assert use(IN_REPO, "write", "{\"path\":\"${path}\",\"content\":\"x\"}").text.starts_with("Access denied")
+        }
+        for path in ["../.git/config", "../.git/hooks/pre-commit"] {
+            assert use(IN_REPO, "write", "{\"path\":\"${path}\",\"content\":\"x\"}").text.contains("belongs to git")
+        }
+        assert use(IN_REPO, "read", "{\"path\":\" \"}").text == "Parameter \"path\" must be a non-empty string."
+        assert use(IN_REPO, "write", "{\"path\":\" \",\"content\":\"x\"}").text == "Parameter \"path\" must be a non-empty string."
+        // Somebody who works elsewhere has nothing to do with it.
+        let away = Workspace { root: "/data/worktrees/a", ..IN_REPO.clone() }
+        assert !use(away, "read", "{\"path\":\"/repo/lib/theme.txt\"}").ok && !use(away, "write", "{\"path\":\"/repo/lib/theme.txt\",\"content\":\"x\"}").ok
+        assert std.sys.Fs.read_text("/repo/.git/config")? == "[core]" && std.sys.Fs.read_text("/out/secret.txt")? == "s"
+    }
+}
+
+test "a repository that is only read is not changed" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_out()?
+        let ws = IN_REPO.clone()
+        ws.only_reads_repository()
+        assert use(ws, "read", "{\"path\":\"../lib/theme.txt\"}").ok
+        assert !use(ws, "write", "{\"path\":\"../lib/theme.txt\",\"content\":\"x\"}").ok && use(ws, "write", "{\"path\":\"own.txt\",\"content\":\"x\"}").ok
+    }
+}
+
+test "commands do not start in the rest of the repository" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_out()?
+        let refused = use(IN_REPO, "bash", "{\"command\":\"npm test\",\"workdir\":\"../lib\"}")
+        assert !refused.ok && refused.text.contains("workdir has to be inside the workspace /repo/app")
+    }
+}
+
+test "changes outside of the folder are told from others" {
+    provide { std.sys.MemFs } {
+        lay_out()?
+        let plan = Workspace { plan: "/data/plans/a.md", ..IN_REPO.clone() }
+        assert changes_beyond(plan, "write", "{\"path\":\"../lib/theme.txt\",\"content\":\"\"}") && changes_beyond(plan, "edit", "{\"path\":\"/repo/new.txt\",\"oldString\":\"a\",\"newString\":\"b\"}")
+        // One file of a patch is enough.
+        assert changes_beyond(plan, "patchFile", "{\"patch\":\"--- a/own.txt\\n+++ b/own.txt\\n@@ -1 +1 @@\\n-needle\\n+x\\n--- a/../lib/theme.txt\\n+++ b/../lib/theme.txt\\n@@ -1 +1 @@\\n-needle\\n+x\\n\"}")
+        // Through a link, too.
+        std.sys.Fs.symlink("/repo/lib", "/repo/app/lib")?
+        assert changes_beyond(plan, "write", "{\"path\":\"lib/theme.txt\",\"content\":\"\"}")
+        for path in ["own.txt", "../app/own.txt", "/data/plans/a.md", "/out/secret.txt"] {
+            assert !changes_beyond(plan, "write", "{\"path\":\"${path}\",\"content\":\"\"}")
+        }
+        assert !changes_beyond(plan, "read", "{\"path\":\"../lib/theme.txt\"}")
+        assert !changes_beyond(Workspace { root: "/repo/app", others: ["/repo/lib"] }, "write", "{\"path\":\"/repo/lib/theme.txt\",\"content\":\"\"}")
+    }
+}

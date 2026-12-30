@@ -63,7 +63,7 @@ Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) a
 
 ## Providers and models
 
-`/connect [provider]` connects one, or disconnects it.
+`/connect [provider]` connects one, or disconnects it. `Ctrl+O` or a click on the address opens the page to get a key. For ChatGPT, the code is copied at once, `Enter` opens the page to paste it on, `C` copies the code again and `L` the address. Over SSH the address is copied instead of opened. Without a model so far, the list of models opens after connecting.
 
 | Provider | Model ids | Key from the environment |
 |---|---|---|

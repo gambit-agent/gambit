@@ -303,6 +303,15 @@ struct ClearedCall {
     notes: Vec<str>,
 }
 
+/// Whether this run could change any file with a command. Only then may its file tools change those
+/// outside of the folder without a question: an agent without `bash` was kept in the folder.
+fn has_free_commands(cfg: AgentConfig, bounds: Vec<Vec<gambit.tools.Active>>) -> bool needs { std.sys.Fs } {
+    if cfg.tools is .Some(offered) && !offered.contains("bash") {
+        return false
+    }
+    if cfg.judge is .Some(judge) { judge.frees_commands(bounds) } else { false }
+}
+
 /// Runs the hooks before a call and asks whether it may run. Otherwise answers with what the model
 /// is told. `active` are the limits of the skills in use.
 fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, asked: gambit.providers.ToolCall) -> Result<ClearedCall, (gambit.tools.ToolResult, ToolStatus)> needs {
@@ -334,7 +343,11 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if !active.is_empty() {
         bounds.push(active.clone())
     }
-    let advice = gambit.permissions.Advice { asks: before.asks, allows: before.allows, reason: before.reason.clone() }
+    let advice = gambit.permissions.Advice { asks: before.asks, allows: before.allows, reason: before.reason.clone(), leaves: gambit.tools.changes_beyond(cfg.workspace, call.function.name, call.function.arguments) }
+    if advice.leaves && !advice.asks && !has_free_commands(cfg, bounds) {
+        advice.asks = true
+        advice.reason = gambit.permissions.LEAVING.clone()
+    }
     if Frontend.authorize(call, bounds, advice) is .Deny(reason) {
         return .Err((plain_result(reason, false), .Failed))
     }
@@ -837,7 +850,7 @@ pub fn run_prompt(
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         context_tokens = turn.usage.total_tokens
-        spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens)
+        spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens, turn.host)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }

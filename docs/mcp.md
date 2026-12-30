@@ -60,7 +60,7 @@ Many servers on the network want you to sign in, in the browser. `/mcp` shows th
 
 You have three minutes, and can go on working meanwhile. `/mcp logout tracker` forgets the login, or stops the wait.
 
-**Over SSH** the browser is on another computer than Gambit. Open the address by hand and sign in. The browser then cannot show the last page, whose address begins with `http://127.0.0.1`. Copy that address and finish with:
+**Over SSH** the browser is on another computer than Gambit. Gambit puts the address on the clipboard of your own computer, if your terminal allows that (OSC 52). Open it by hand and sign in. The browser then cannot show the last page, whose address begins with `http://127.0.0.1`. Copy that address and finish with:
 
 ```
 /mcp login tracker http://127.0.0.1:...

@@ -1,0 +1,111 @@
+namespace gambit.providers
+
+/// A question, and `rounds` answers that each call `calls` tools at once.
+priv fn working(model: str, rounds: u64, calls: u64) -> ChatRequest {
+    let messages: Vec<Message> = [user_message("go")]
+    for round in 0..rounds {
+        let made: Vec<ToolCall> = []
+        for i in 0..calls {
+            made.push(ToolCall { id: "c${round}x${i}", kind: "function", function: FunctionCall { name: "read", arguments: "{}" } })
+        }
+        messages.push(assistant_message(.None, made))
+        for i in 0..calls {
+            messages.push(tool_message("c${round}x${i}", "result ${round} ${i}"))
+        }
+    }
+    ChatRequest { model: model.clone(), system: "sys", messages, conversation: "s1" }
+}
+
+priv fn marks(body: str) -> u64 { body.split("\"cache_control\"").len() - 1 }
+
+test "a request is marked where the one before it ended, however many tools were called at once" {
+    for calls in [1u64, 2, 12] {
+        let before = working("m", 2, calls)
+        let after = working("m", 3, calls)
+        let (old, new) = (cache_points(before.messages), cache_points(after.messages))
+        assert old[0] == before.messages.len() - 1 && new == [after.messages.len() - 1, old[0]]
+    }
+    // Nothing came back from the last call, and the user wrote only spaces.
+    assert cache_points([user_message("a"), assistant_message(.Some("b"), []), tool_message("x", "c"), tool_message("y", ""), user_message(" ")]) == [2, 0]
+    // Notes have marks of their own.
+    assert cache_points([user_message("a"), system_message("note")]) == [0]
+}
+
+test "Bedrock gets a cache point after both of the last two rounds of parallel calls" {
+    let id = "bedrock:global.anthropic.claude-opus-5-6"
+    let body = std.json.Value.parse(bedrock_body(working(id, 3, 12), model_name(id)))?
+    // Of the seven messages, 4 and 6 are the last results. Each has twelve, then the point.
+    assert at(body, "messages.4.content.12.cachePoint.type") == "\"default\"" && at(body, "messages.6.content.12.cachePoint.type") == "\"default\""
+    assert at(body, "messages.2.content.12") == "null" && body.encode().split("\"cachePoint\"").len() - 1 == 3
+}
+
+test "models on OpenRouter that keep only what is marked get marks" {
+    for id in ["qwen/qwen3-coder-plus", "qwen/qwen3-max:nitro", "deepseek/deepseek-v3.2", "anthropic/claude-opus-5.6"] {
+        let request = working(id, 3, 2)
+        let body = body_of(request)
+        assert marks(body.encode()) == 3
+        assert at(body, "messages.0.content.0.cache_control.type") == "\"ephemeral\"" && at(body, "messages.7.content.0.cache_control.type") == "\"ephemeral\"" && at(body, "messages.10.content.0.cache_control.type") == "\"ephemeral\""
+        for notes in 1..6u64 {
+            request.messages.push(system_message("note ${notes}"))
+            assert marks(chat_body(request, model_name(id))) <= MAX_MARKS
+        }
+    }
+    // The rest caches by itself, dated versions of Qwen take no marks, and other providers have no such model.
+    for id in ["deepseek/deepseek-v4.1-flash-1214", "qwen/qwen3.5-plus-02-15", "google/gemini-4-neon", "openai/gpt-5.6", "lmstudio:qwen/qwen3-max", "custom:qwen/qwen3-max", "trustedrouter:qwen/qwen3-max"] {
+        assert marks(body_of(working(id, 3, 2)).encode()) == 0
+    }
+    // Pictures are only marked for Claude.
+    let picture = Picture { name: "a.png", mime: "image/png", data: "QUFB" }
+    for (id, wanted) in [("qwen/qwen3.6-plus", 3u64), ("anthropic/claude-opus-5.6", 4u64)] {
+        let request = working(id, 2, 2)
+        request.messages[6].pictures = [picture.clone()]
+        assert marks(chat_body(request, model_name(id))) == wanted
+    }
+}
+
+test "the picture of the round before is marked, however many tools were called since" {
+    let request = working("anthropic/claude-opus-5.6", 3, 3)
+    // The last result of the second round.
+    request.messages[8].pictures = [Picture { name: "a.png", mime: "image/png", data: "QUFB" }]
+    assert picture_points(request.messages, 1) == [8]
+}
+
+test "routers are told which requests belong together" {
+    let request = working("deepseek/deepseek-chat", 1, 1)
+    assert at(body_of(request), "session_id") == "\"s1\""
+    assert at(body_of(ChatRequest { model: "trustedrouter:a/b", ..request.clone() }), "session_id") == "\"s1\""
+    // An agent has a conversation of its own.
+    assert at(body_of(ChatRequest { conversation: "s1-a", ..request.clone() }), "session_id") == "\"s1-a\""
+    assert at(body_of(ChatRequest { conversation: "", ..request.clone() }), "session_id") == "null"
+    // They refuse longer ones, and does without.
+    let long = std.text.join(Vec.filled(MAX_SESSION_ID, "x"), "")
+    assert at(body_of(ChatRequest { conversation: long.clone(), ..request.clone() }), "session_id") == "\"${long}\""
+    assert at(body_of(ChatRequest { conversation: "${long}x", ..request.clone() }), "session_id") == "null"
+    for id in ["lmstudio:a", "zai:glm-4.6", "custom:a"] {
+        assert at(body_of(ChatRequest { model: id.clone(), ..request.clone() }), "session_id") == "null"
+    }
+}
+
+test "OpenAI hears what is said later where it was said, so that all before it stays cached" {
+    let request = working("openai:gpt-6.2-sol", 1, 1)
+    let before = responses_body(request, model_name(request.model))
+    request.messages.push(system_message("note"))
+    let after = std.json.Value.parse(responses_body(request, model_name(request.model)))?
+    assert at(after, "instructions") == "null" && at(after, "input.0") == "{\"role\":\"developer\",\"content\":\"sys\"}"
+    assert at(after, "input.4") == "{\"role\":\"developer\",\"content\":\"note\"}"
+    // The earlier input is the start of the later one.
+    let input = at(std.json.Value.parse(before)?, "input")
+    assert at(after, "input").starts_with(input[0..input.len() - 1])
+    // Without a prompt there is nothing to say, but subscriptions want something.
+    let bare = ChatRequest { model: "openai:gpt-5.6", messages: [user_message("hi")] }
+    assert at(body_of(bare), "instructions") == "null" && at(body_of(bare), "input.0.role") == "\"user\""
+    assert at(body_of(ChatRequest { model: "codex/gpt-6-luna", ..bare.clone() }), "instructions") == "\"You are a helpful assistant.\""
+}
+
+test "an answer says which host of OpenRouter it is from" {
+    let (turn, _) = hear("a/b", ["{\"provider\":\"DeepInfra\",\"model\":\"a/b\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}", "[DONE]"])?
+    assert turn.host == .Some("DeepInfra")
+    // Other servers may mean something else by it.
+    let (odd, shown) = hear("lmstudio:a", ["{\"provider\":{\"id\":1},\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}", "[DONE]"])?
+    assert odd.host.is_none() && shown == "<Hi>"
+}
