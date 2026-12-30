@@ -1,0 +1,66 @@
+/// Commands put together at random. Whatever stands around it, a command that runs must be seen.
+namespace gambit.permissions
+
+/// Closed on their own, so that what follows them runs.
+priv const BEFORE: [str; 12] = [
+    "ls", "echo 'a # b'", "echo \"it's\"", "echo a#b", "echo \\'", "echo \"\\\"\"", "echo \"$(ls)\"", "echo \"a `ls` b\"", "echo $(ls 'a b')#c", "echo ''#\\'",
+    "ls 2>&1", "(cd src)",
+]
+
+priv const BETWEEN: [str; 7] = ["\n", "; ", " && ", " | ", " # ", " \\\n# ", ";#"]
+
+/// What a comment may hold without a meaning.
+priv const NOISE: [str; 10] = ["it's", "\"", "'", "`", "$(", "a", " ", "#", "\\", ")"]
+
+/// Something harmless and what separates it from the next command.
+priv fn draw_before(mut t: std.Tape) -> str {
+    let out: str = BEFORE[t.pick(BEFORE.len())].clone()
+    let between: str = BETWEEN[t.pick(BETWEEN.len())].clone()
+    out.push(between)
+    if between.contains("#") {
+        for _ in 0..t.pick(5) {
+            out.push(NOISE[t.pick(NOISE.len())])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "no comment, quote or substitution hides the command behind it" {
+    verify.property(name: "hiding", seed: 494, trials: 2_000) { mut t =>
+        let command: str = ""
+        for _ in 0..=t.pick(4) {
+            command.push(draw_before(mut t))
+        }
+        command.push("git push")
+        t.show("command", command)
+        may_run("git push:*", command) && !is_read_only(command) && !is_covered("ls:*", command) && !is_covered("echo:*", command)
+    }
+}
+
+/// A program, flags that are harmless, a letter and a name of the option that writes or runs.
+priv const WRITERS: [(str, str, str, str); 4] = [
+    ("sort", "bdfgnrsu", "o", "--output"), ("date", "uR", "s", "--set"), ("file", "bikL", "C", "--compile"), ("git grep", "inlw", "O", "--open-files-in-pager"),
+]
+
+test "no spelling of an option that writes passes as reading" {
+    verify.property(name: "options", seed: 495, trials: 1_000) { mut t =>
+        let (program, flags, letter, name) = WRITERS[t.pick(WRITERS.len())]
+        let command: str = program.clone()
+        if t.bool() {
+            command.push(" -")
+            for _ in 0..t.pick(4) {
+                let at = t.pick(flags.len())
+                command.push(flags[at..at + 1])
+            }
+            command.push(letter)
+            command.push(["out in", " out in"][t.pick(2)])
+        } else {
+            command.push(" ")
+            command.push(name[0..t.uint_span(3, name.len())])
+            command.push([" out in", "=out in"][t.pick(2)])
+        }
+        t.show("command", command)
+        !is_read_only(command)
+    }
+}

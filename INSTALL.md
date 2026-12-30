@@ -16,6 +16,8 @@ curl -fsSL https://raw.githubusercontent.com/gambit-agent/gambit/main/install | 
 
 The installer downloads the matching binary for your platform, verifies it against the release `manifest.json`, installs it to the user-local bin directory, and adds that directory to PATH when possible.
 
+On x64, the processor needs AVX2: Intel Haswell (2013), AMD Zen (2017) or newer. Some later Pentium, Celeron and Atom models do not have it. Gambit does not start on a processor without it.
+
 ## Package managers
 
 Homebrew, on macOS 15 or later and on Linux. The package is `gambit-agent`, because `gambit` is another program there, with tools for game theory:
