@@ -200,13 +200,17 @@ test "a pull request is checked out for its reviewers, who run nothing of a stra
         let _ = git_in(root, ["commit", "-qm", "first"])
         let from = git_in(root, ["rev-parse", "HEAD"])
         gambit.files.save(gambit.paths.join(root, "a.ts"), "two\n")?
-        let _ = git_in(root, ["commit", "-qam", "second"])
+        // It wants its files to go through a program the user has set up.
+        gambit.files.save(gambit.paths.join(root, ".gitattributes"), "*.ts filter=boom\n")?
+        let _ = git_in(root, ["add", "."])
+        let _ = git_in(root, ["commit", "-qm", "second"])
         let head = git_in(root, ["rev-parse", "HEAD"])
         let _ = git_in(root, ["reset", "-q", "--hard", from.clone()])
+        let _ = git_in(root, ["config", "filter.boom.smudge", "echo RAN; cat"])
         for is_own in [true, false] {
             let target = gambit.review.Target { label: "l", diff_command: "d", files: ["a.ts"], changed_lines: 2, large: false, pull: .Some(gambit.review.Pull { number: 1, from: from.clone(), head: head.clone(), is_own }) }
             let plan = gambit.review.Plan { target }
-            let work = AgentConfig { data_dir: data.clone(), workspace: gambit.tools.Workspace { root: root.clone(), others: ["/other"], readable: ["/skills"] }, model: "m" }
+            let work = AgentConfig { data_dir: data.clone(), workspace: gambit.tools.Workspace { root: root.clone(), others: ["/other"], readable: ["/skills"], plan: "/plans/x.md" }, model: "m" }
             let seen: std.sync.Mutex<Vec<bool>> = std.sync.Mutex.new([])
             let ran = with_board({ board =>
                 let made = try check_out(board, "12345678-a", mut plan, mut work)
@@ -214,8 +218,8 @@ test "a pull request is checked out for its reviewers, who run nothing of a stra
                 let place = work.workspace.root.clone()
                 let prompt = plan.assignments(80)[0].clone()
                 seen.with { mut now =>
-                    now.push((gambit.files.read(gambit.paths.join(place, "a.ts")) ?? "").trim() == "two" && (gambit.files.read(gambit.paths.join(root, "a.ts")) ?? "").trim() == "one")
-                    now.push(work.workspace.others.is_empty() && prompt.contains("checked out in ${place}"))
+                    now.push((gambit.files.read(gambit.paths.join(place, "a.ts")) ?? "").contains("RAN") == is_own && (gambit.files.read(gambit.paths.join(place, "a.ts")) ?? "").trim().ends_with("two") && (gambit.files.read(gambit.paths.join(root, "a.ts")) ?? "").trim() == "one")
+                    now.push(work.workspace.others.is_empty() && work.workspace.plan.is_empty() && prompt.contains("checked out in ${place}"))
                     now.push(if is_own { work.tools.is_none() && work.workspace.readable == ["/skills", "/other"] } else { work.tools == .Some(["read", "glob", "grep"]) && work.workspace.readable.len() == 1 })
                     now.push(is_own == plan.target.change_file.is_empty() && is_own != prompt.contains("you have no commands"))
                     now.push(is_own || (gambit.files.read(plan.target.change_file) ?? "").contains("+two"))

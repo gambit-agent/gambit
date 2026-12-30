@@ -243,7 +243,7 @@ fn pull_target(root: str, named: Named, git: gambit.sandbox.Git, may_fetch: bool
     let pull = "refs/pull/${named.number}/head"
     let told = ask_github(top, remote, named.number, git)
     let heads: Vec<(str, str)> = []
-    for line in ask_remote(top, remote, ["ls-remote", "--quiet", remote.name.clone(), pull.clone(), "refs/heads/*"], git)?.lines() {
+    for line in ask_remote(top, remote, ["ls-remote", "--quiet", "--symref", remote.name.clone(), "HEAD", pull.clone(), "refs/heads/*"], git)?.lines() {
         let at = line.find("\t") ?? continue
         heads.push((line[at + 1..].clone(), line[0..at].clone()))
     }
@@ -251,9 +251,9 @@ fn pull_target(root: str, named: Named, git: gambit.sandbox.Git, may_fetch: bool
     if head.is_empty() {
         return .Not { text: "${if remote.repository.is_empty() { "The remote ${remote.name}" } else { remote.repository.clone() }} has no pull request #${named.number}.", is_error: true }
     }
-    let default = default_branch(top, git)?
-    let slash = if default.contains("/") { (default.find("/") ?? 0) + 1 } else { 0 }
-    let branch = if told is .Some(known) { known.base_branch.clone() } else { default[slash..].clone() }
+    // "ref: refs/heads/main", for the HEAD of the remote.
+    let default = heads.find_index { one => one.0 == "HEAD" && one.1.starts_with("ref: refs/heads/") }
+    let branch = if told is .Some(known) { known.base_branch.clone() } else if default is .Some(at) { heads[at].1[16..].clone() } else { "main" }
     let tip = tip_of(heads, "refs/heads/${branch}")
     let wanted: Vec<str> = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", remote.name.clone(), pull]
     if !tip.is_empty() {
@@ -271,19 +271,20 @@ fn pull_target(root: str, named: Named, git: gambit.sandbox.Git, may_fetch: bool
     let is_merged = ask_git(top, ["merge-base", "--is-ancestor", head.clone(), base.clone()], git)?.is_some()
     let before = if is_merged { before_merge(top, head, base, git)? } else { "" }
     if !before.is_empty() {
-        base = before
+        base = before.clone()
     } else if told is .Some(known) && !known.is_open && commit_of(top, known.base, git)?.is_some() {
         base = known.base.clone()
     }
-    // Before its own change of them, also when that was merged long ago.
-    let rules_from = base.clone()
-    let from = ask_git(top, ["merge-base", base, head.clone()], git)? ?? ""
+    let from = ask_git(top, ["merge-base", base.clone(), head.clone()], git)? ?? ""
     if from.is_empty() {
         return .Not { text: "Pull request #${named.number} has no commit in common with ${branch}.", is_error: true }
     }
     if from == head {
         return nothing(" for pull request #${named.number}: all of it is in ${branch}, and git does not tell since when. With GitHub's program gh installed and signed in, Gambit can ask.")
     }
+    // Without its own change of them, also when that was merged. When nobody says whether it was, such as
+    // by squashing it, the rules are those it began with.
+    let rules_from = if told.is_some() || !before.is_empty() { base } else { from.clone() }
     let change = read_change(top, .Some([from.clone(), head.clone()]), "", false, git)?
     if change.files.is_empty() {
         return nothing(" for pull request #${named.number}: it has no file changes.")
@@ -292,11 +293,13 @@ fn pull_target(root: str, named: Named, git: gambit.sandbox.Git, may_fetch: bool
     // it safe to run as it was, and when nobody can tell, it counts as a stranger's.
     let is_own = if told is .Some(known) { known.is_own } else { heads.any({ one => one.0.starts_with("refs/heads/") && one.1 == head }) }
     let name = "pull request #${named.number}${if remote.repository.is_empty() { "" } else { " of ${remote.repository}" }}"
-    let label = if is_own { name } else { "${name}, ${if told.is_some() { "by someone who cannot push there" } else { "perhaps by someone who cannot push there" }}, so it was only read and nothing of it was run" }
-    let found = make_target(top, change, label, "git diff ${from} ${head}", "", false, .Some(marked_heads(top, head, change.files, git)?))
+    let label = if is_own { name } else { "${name}, ${if told.is_some() { "from a fork" } else { "perhaps from a fork" }}, so it was only read and nothing of it was run" }
+    let is_here = is_own && is_top && is_checked_out(top, head, git)?
+    // With what is changed there from now on, such as by fixes.
+    let found = make_target(top, change, label, if is_here { "git diff ${from}" } else { "git diff ${from} ${head}" }, "", false, .Some(marked_heads(top, head, change.files, git)?))
     match found {
         .Ready { target, .. } => {
-            let source = Pull { number: named.number, from, head: head.clone(), is_own, is_here: is_own && is_top && is_checked_out(top, head, git)? }
+            let source = Pull { number: named.number, from, head: head.clone(), is_own, is_here }
             .Ready { target: Target { pull: .Some(source), ..target.clone() }, rules: rules_at(top, RulesPlace { commit: rules_from, name: branch }, target, git)? }
         }
         .Not { .. } => found,

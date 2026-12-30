@@ -23,14 +23,14 @@ When a word could be a ref and a path, the report says how it was understood. A 
 
 ## Pull requests
 
-`/review` with the address or the number of a pull request reviews it without changing your files or your branch. Git fetches its commits, the reviewers get a checkout of their own in `~/.gambit/worktrees`, and that is removed afterwards. It also works for one that is merged or closed.
+`/review` with the address or the number of a pull request reviews it without changing your files or your branch. Git fetches its commits, the reviewers get a checkout of their own in `~/.gambit/worktrees`, and that is removed afterwards. Only one of the repository itself that you have checked out already is reviewed where it is. It also works for one that is merged or closed.
 
 - Open Gambit in a clone of the repository the pull request belongs to. A number alone means the remote `upstream`, or else `origin`.
 - The folder has to be trusted, because git runs what the settings of the repository say when it fetches. With `gambit -p`, use `--trust`.
-- **Of a pull request by someone who cannot push to the repository, nothing is run.** Its reviewers can only read and search its files, without commands and without the web, because its code could be made to do harm. The result says so. That goes for merged ones, too, and for those where Gambit cannot tell who wrote them. To have commands run as well, check it out yourself and use `/review <branch it goes into>`.
+- **Of a pull request from a fork, nothing is run.** Its reviewers can only read and search its files, without commands and without the web, because its code could be made to do harm. The result says so. That goes for merged ones, too, and for those where Gambit cannot tell where they come from. To have commands run as well, check it out yourself and use `/review <branch it goes into>`.
 - Of others, reviewers can run commands as in any review. Installed dependencies are missing in their checkout, so some tests may not run there.
 - When GitHub's program `gh` is installed and signed in, Gambit asks it which branch the pull request goes into. Without it, that is taken to be the default branch.
-- `/review fix #12` needs the pull request to be checked out in the folder where Gambit is open, the top folder of the repository, without uncommitted changes. `gh pr checkout 12` does that. It does not work for those by someone who cannot push: look at the change first, check it out, and use `/review fix` without a number.
+- `/review fix #12` needs the pull request to be checked out in the folder where Gambit is open, the top folder of the repository, without uncommitted changes. `gh pr checkout 12` does that. It does not work for those from a fork: look at the change first, check it out, and use `/review fix` without a number.
 - Nothing is posted on GitHub. For comments on every pull request, see [Reviewing pull requests](pull-request-reviews.md).
 
 ## What reviewers look for
