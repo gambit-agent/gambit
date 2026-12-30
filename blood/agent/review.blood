@@ -112,10 +112,10 @@ fn numbered(word: str, count: u64) -> Vec<str> {
 fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan, config: AgentConfig) -> gambit.review.Result needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let root = config.workspace.root.clone()
     let before = gambit.review.snapshot(root, config.git)
-    let prompts = plan.assignments()
+    let limited = AgentConfig { max_steps: std.num.min(config.max_steps, plan.steps()), ..config.clone() }
+    let prompts = plan.assignments(limited.max_steps)
     let share = share_of(config, std.perf.now_ns(), cost_so_far(config, .Some(board), 0.0), LOOKING)
     board.note_progress(number, if prompts.len() == 1 { "A reviewer looks for problems" } else { "${prompts.len()} reviewers look for problems" })
-    let limited = AgentConfig { max_steps: std.num.min(config.max_steps, plan.steps()), ..config.clone() }
     let looked = run_helpers(board, number, task, limited, numbered("Reviewer", prompts.len()), prompts, answer_def<gambit.review.ReviewerArgs>(), share)
     let answers: Vec<gambit.review.Answer> = looked.map { helped => gambit.review.read_answer(helped.name, helped.answer) }
     let is_cut_short = looked.any { helped => helped.hurried == .Some(.Limit) }
@@ -127,7 +127,7 @@ fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan
         let all_ids: Vec<Vec<str>> = groups.map { group => group.map { at => gambit.review.finding_id(at) } }
         let asked: Vec<str> = []
         for i in 0..groups.len() {
-            asked.push(plan.check_prompt(groups[i].map({ at => findings[at].clone() }), all_ids[i]))
+            asked.push(plan.check_prompt(groups[i].map({ at => findings[at].clone() }), all_ids[i], limited.max_steps))
         }
         let rest = share_of(config, std.perf.now_ns(), cost_so_far(config, .Some(board), 0.0), CHECKING)
         let checked = run_helpers(board, number, task, limited, numbered("Checker", groups.len()), asked, answer_def<gambit.review.CheckerArgs>(), rest)
@@ -136,12 +136,8 @@ fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan
             checks.add(all_ids[i], checked[i].answer)
         }
     }
-    let interrupted = if board.is_stopped(number) { "The review was interrupted before it finished." } else if is_cut_short { "The time or the money for the review was used up before everything was looked at." } else { "" }
-    let result = gambit.review.conclude(plan, answers, findings, checks, gambit.review.changed_since(root, before, config.git), interrupted)
-    if looked.any({ helped => helped.hurried == .Some(.Steps) }) {
-        result.notLookedAt.push("what a reviewer had left when its ${limited.max_steps} steps were used up")
-    }
-    result
+    let interrupted = if board.is_stopped(number) { "The review was interrupted before it finished." } else if is_cut_short { "The time or the money for the review was used up before everything was looked at." } else if looked.any({ helped => helped.hurried == .Some(.Steps) }) { "A reviewer used up its ${limited.max_steps} steps before it had looked at everything." } else { "" }
+    gambit.review.conclude(plan, answers, findings, checks, gambit.review.changed_since(root, before, config.git), interrupted)
 }
 
 /// Runs a review that is on the board, or the check of its fixes.
@@ -270,11 +266,23 @@ pub fn run_turn(
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
     let text = prompt
+    let report: Option<str> = .None
     if review is .Some(plan) {
         messages.push(gambit.providers.user_message(std.mem.take(mut text)))
-        messages.append_move(call_review(cfg, board, plan, []))
+        let made = call_review(cfg, board, plan, [])
+        if !plan.fix && result_of(made[made.len() - 1].content ?? "") is .Some(result) {
+            report = .Some(result.text())
+        }
+        messages.append_move(made)
     }
     let outcome = run_prompt(cfg, .Some(board), messages, text)
+    // Nobody can ask for it again after this turn, so what was found comes without the model's words.
+    if cfg.ends_with_turn && outcome.error is .Some(why) && outcome.text.is_empty() && report is .Some(found) {
+        let said = "${found}\n\nThis is the plain result, because the report could not be written: ${why}."
+        Frontend.show(Event.Text { text: said.clone() })
+        Frontend.show(Event.Said { text: said.clone() })
+        return RunOutcome { text: said, error: .None, ..outcome }
+    }
     if outcome.error.is_some() || outcome.interrupted || board.has_mail(cfg.me) {
         return outcome
     }

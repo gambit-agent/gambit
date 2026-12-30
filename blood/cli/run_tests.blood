@@ -117,3 +117,123 @@ test "what an agent did keeps its id when the agent is gone" {
         assert said.trim().lines().len() == 1 && said.contains("\"agent_id\":\"a1\",\"agent\":\"a1\"")
     }
 }
+
+priv fn called(count: u64, name: str, arguments: str) -> str { "{\"tool_calls\":[{\"index\":0,\"id\":\"c${count}\",\"type\":\"function\",\"function\":{\"name\":\"${name}\",\"arguments\":${std.json.encode(arguments)}}}]}" }
+
+/// Answers by what it is asked, until it is told to quit. Reviewers and checkers run commands until
+/// they have to answer. `checker_cost` is that of a checker's answer.
+priv fn be_reviewers(listener: std.os.Fd, checker_cost: str) needs { std.sys.Net } {
+    let count: u64 = 0
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        let asked = std.bytes.Bytes.new()
+        loop {
+            let text = std.text.from_utf8_lossy(asked)
+            let end = text.find("\r\n\r\n") ?? 0
+            let head = text[0..end].lower()
+            let at = head.find("content-length: ") ?? head.len()
+            let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+            let size = std.num.parse_u64(rest[0..rest.find("\r\n") ?? rest.len()]) ?? 0
+            if end > 0 && asked.len() >= end + 4 + size || (std.sys.Net.recv(fd, mut asked) ?? 0) == 0 {
+                break
+            }
+        }
+        let text = std.text.from_utf8_lossy(asked)
+        if text.starts_with("QUIT") {
+            return std.sys.Net.close_quiet(move fd)
+        }
+        count += 1
+        let must_answer = text.contains("There is nothing left for more")
+        let body = if !text.starts_with("POST") {
+            "{\"data\":[]}"
+        } else if text.contains("You are checking findings") {
+            if must_answer { chunk(called(count, "structured_output", "{\"verdicts\":[{\"id\":\"F1\",\"verdict\":\"confirmed\",\"reason\":\"seen\"}]}"), "tool_calls", 10, checker_cost) } else { chunk(called(count, "bash", "{\"command\":\"echo hi\"}"), "tool_calls", 10, "0.01") }
+        } else if text.contains("You are reviewing a change") {
+            if must_answer { chunk(called(count, "structured_output", "{\"findings\":[{\"file\":\"a.txt\",\"line\":1,\"kind\":\"important\",\"security\":false,\"problem\":\"it breaks\",\"input\":\"all\",\"proof\":\"read\"}]}"), "tool_calls", 10, "0.01") } else { chunk(called(count, "bash", "{\"command\":\"echo hi\"}"), "tool_calls", 10, "0.01") }
+        } else {
+            chunk("{\"content\":\"written up\"}", "stop", 10, "0.01")
+        }
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: ${if text.starts_with("POST") { "text/event-stream" } else { "application/json" }}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// The last line of a review of one commit, with these options.
+priv fn review_with(options: Vec<str>, checker_cost: str) -> std.json.Value needs {
+    crypto.Crypto,
+    http.Client,
+    gambit.agent.Archive,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
+} fails { std.sys.IoError, std.json.Bad, gambit.tools.ToolError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("gambit-limit")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.sys.Fs.resolve(dir.path())?
+    let work = gambit.paths.join(root, "work")
+    std.sys.Fs.make_dir_all(work)?
+    let place = gambit.tools.Workspace { root: work.clone(), bash: gambit.paths.bash_program() }
+    let made = gambit.tools.run_quietly(place, "git init -q -b main . && git config user.name t && git config user.email t@example.com && echo a > a.txt && git add . && git commit -qm a && echo b > a.txt && git commit -qam b", 30_000_000_000, { => false })?
+    assert made.code == 0
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let variables: Vec<(str, str)> = std.sys.Env.vars().filter { one => !one.0.starts_with("GAMBIT") && !one.0.starts_with("OPENROUTER") && one.0 != "HOME" && one.0 != "USERPROFILE" }
+    variables.append_move([
+        ("HOME", root.clone()), ("USERPROFILE", root.clone()), ("GAMBIT_DATA_HOME", gambit.paths.join(root, "data")), ("WORKSPACE_ROOT", work.clone()),
+        ("OPENROUTER_API_KEY", "k"), ("OPENROUTER_BASE_URL", "http://127.0.0.1:${port}/v1"),
+    ])
+    let map = std.sys.EnvMap.from(variables)?
+    let args: Vec<str> = ["-p", "/review HEAD~1..HEAD", "--model", "m", "--output-format", "json"]
+    args.append_move(options.clone())
+    provide { std.sys.Env.Fixed(move map), std.sys.Stdio.Capture } {
+        let output = scope {
+            let provider = fork { be_reviewers(listener, checker_cost) }
+            let _ = run(args)
+            match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+                .Ok(bye) => {
+                    std.sys.Net.send(bye, std.bytes.of_str("QUIT / HTTP/1.1\r\n\r\n")) ?? ()
+                    std.sys.Net.close_quiet(move bye)
+                }
+                .Err(_) => (),
+            }
+            std.tasks.Task.join_ok(move provider)
+            std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        }
+        let lines = output.trim().lines()
+        std.json.Value.parse(lines[lines.len() - 1])?
+    }
+}
+
+priv fn text_in(value: std.json.Value, name: str) -> str { if value.get_view(name) is .Some(found) { found.as_str() ?? found.encode() } else { "" } }
+
+test "a review that runs out of money hands in what it has, and is written up" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let done = review_with(["--max-cost", "0.30"], "0.01")?
+        assert text_in(done, "is_error") == "false" && text_in(done, "result") == "written up"
+        let cost = std.num.parse_f64(text_in(done, "total_cost_usd")) ?? 9.0
+        assert cost > 0.15 && cost < 0.30
+    }
+}
+
+test "a review that cannot be written up comes as it is, and is never called complete" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        // The answer of the checker costs all that was left for the report.
+        let done = review_with(["--max-cost", "0.30"], "0.50")?
+        let said = text_in(done, "result")
+        assert text_in(done, "is_error") == "false" && said.contains("incomplete") && said.contains("it breaks (a.txt:1)") && said.contains("could not be written: spending limit")
+        // Without another limit it is the steps that end it.
+        let long = text_in(review_with(["--max-steps", "8", "--max-cost", "5"], "6")?, "result")
+        assert long.contains("used up its 8 steps") && long.contains("it breaks (a.txt:1)")
+    }
+}
