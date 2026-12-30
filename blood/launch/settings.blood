@@ -103,7 +103,7 @@ pub fn read_agent_models(value: Option<std.json.Value>) -> Vec<gambit.roles.Mode
                 host: if host.is_empty() { .None } else { .Some(host) },
             }
         }
-        if !choice.model.is_empty() || choice.effort.is_some() {
+        if !choice.model.is_empty() || choice.effort.is_some() || choice.host.is_some() {
             out.push(choice)
         }
     }
@@ -142,15 +142,23 @@ pub fn setting_rows(data_dir: str) -> Vec<SettingRow> needs { std.sys.Fs } {
 /// What holds, in words.
 pub fn SettingRow.text(row: SettingRow) -> str {
     if !row.value.is_empty() {
-        // An effort alone.
-        let is_effort = row.setting.kind is .Model(_) && gambit.roles.EFFORTS.any({ known => known == row.value })
-        return if is_effort { "same as the conversation, ${row.value}" } else { row.value.clone() }
+        // An effort or a host alone.
+        let has_no_model = row.setting.kind is .Model(_) && row.choice().model.is_empty()
+        return if has_no_model { "same as the conversation, ${row.value}" } else { row.value.clone() }
     }
     match row.setting.kind {
         .OneOf(values) => values[0].clone(),
         .Model(_) => if row.setting.name == CONVERSATION { "not chosen" } else { "same as the conversation" },
         .Theme => "dark-blood",
         .Amount => "none",
+    }
+}
+
+/// The model, effort and host that were chosen, each empty when it was not.
+pub fn SettingRow.choice(row: SettingRow) -> gambit.roles.ModelChoice {
+    match read_choice(row.setting.name, row.value.split_whitespace()) {
+        .Ok(choice) => choice.clone(),
+        .Err(_) => gambit.roles.ModelChoice { role: row.setting.name.clone(), model: "" },
     }
 }
 
@@ -265,14 +273,14 @@ pub fn change_setting(ready: Ready, name: str, words: str) -> Result<str, str> n
         .Theme => gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(.Str(value.lower())) })
         .Amount => {
             let amount = std.num.parse_f64(if value.starts_with(DOLLAR_SIGN) { value[1..].clone() } else { value.clone() }) ?? 0.0
-            if !is_back && (amount.is_nan() || amount <= 0.0) {
+            if !is_back && (amount.is_nan() || amount.is_infinite() || amount <= 0.0) {
                 return .Err("${setting.name} is an amount in US dollars, such as 5, or default for none.")
             }
             gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(std.json.Value.from_f64(amount)) })
         }
     }
     if !is_saved {
-        return .Err("Could not save this in config.json.")
+        return .Err("Could not save \"${setting.title}\" in config.json.")
     }
     let rows = setting_rows(dir)
     .Ok("${setting.title}${if setting.kind is .Model(_) { " (model)" } else { "" }}: ${rows[at].text()}.${later}")
@@ -310,6 +318,27 @@ pub fn answer_settings(ready: Ready, argument: str) -> (str, bool) needs { std.s
     }
 }
 
+/// The setting that `/settings` with this argument changes, or nothing when it only asks.
+pub fn changed_setting(argument: str) -> str {
+    let (name, value) = split_word(argument.trim())
+    if value.is_empty() {
+        return ""
+    }
+    let known = settings()
+    if known.find_index({ one => one.name.lower() == name.lower() }) is .Some(at) { known[at].name.clone() } else { "" }
+}
+
+/// Has a change of the settings of auto-review count at once, also in a turn that runs. `changed` is the
+/// setting that was saved.
+pub fn settle_review(data_dir: str, review: gambit.guardian.Watch, changed: str) needs { std.sys.Fs } {
+    if changed == "autoReview" {
+        review.set_enabled(gambit.config.read_setting(data_dir, changed) is .Some(.Bool(true)))
+    } else if changed == "autoReviewModel" {
+        let model: Option<str> = if gambit.config.read_setting(data_dir, changed) is .Some(value) { gambit.config.clean(value.as_str()) } else { .None }
+        review.set_model(model)
+    }
+}
+
 /// Takes what is in `config.json` now, so that a change of it counts from the next turn on, whoever made
 /// it. A file that cannot be read changes nothing.
 pub fn Ready.take_settings(mut ready: Ready) needs { std.sys.Fs } {
@@ -322,7 +351,7 @@ pub fn Ready.take_settings(mut ready: Ready) needs { std.sys.Fs } {
     }
     let user = gambit.config.parse_user_config(.Some(text))
     ready.agent.agent_models = read_agent_models(gambit.config.read_setting(ready.data_dir, "agentModels"))
-    ready.agent.compaction_model = user.compactionModel
+    ready.agent.compaction_model = gambit.config.clean(user.compactionModel)
     ready.agent.keep_cache = keep_of(gambit.config.cache_choice(user.keepCacheWarm))
 }
 

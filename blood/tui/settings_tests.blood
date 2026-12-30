@@ -10,7 +10,7 @@ priv fn with_settings() -> AppState needs { std.sys.Fs } {
         gambit.providers.ModelInfo { id: "zai:glm-4.6", name: "GLM 4.6" },
     ]
     open_picker(mut s, .Settings)
-    apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), note: "", ok: true })
+    apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true })
     s
 }
 
@@ -92,7 +92,7 @@ test "the conversation changes its model as with /model, and others are turned w
         picker_key(mut s, .Settings, key(terminal.KEY_LEFT))
         assert s.chores[2] == .ChangeSetting { name: "keepCacheWarm", value: "off" }
         // What was not saved is told, and shown as it is.
-        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), note: "Could not save this in config.json.", ok: false })
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "Could not save this in config.json.", ok: false })
         find_setting(mut s, "")
         assert screen(mut s, 100, 50).contains("Could not save this") && (row_named(s, "keepCacheWarm") ?? { assert false; return }).value.is_empty()
         find_setting(mut s, "spending")
@@ -102,5 +102,80 @@ test "the conversation changes its model as with /model, and others are turned w
         let _ = run_command(mut s, "/model")
         picker_key(mut s, .Model, key(terminal.KEY_ESCAPE))
         assert s.picker.is_none()
+    }
+}
+
+/// What comes back after a change that was saved.
+priv fn saved(mut s: AppState, name: str, value: Option<std.json.Value>) needs { std.sys.Fs } {
+    assert gambit.config.write_setting("/data", name, value)
+    apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: name.clone(), note: "", ok: true })
+}
+
+test "a theme counts at once, however it is chosen, and Del goes back to the usual one" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        find_setting(mut s, "colours")
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        s.chores.clear()
+        choose(mut s, .Theme, "dracula")
+        // What is read for the dialog comes before the change, so that the last answer has it.
+        assert s.jobs.is_empty() && s.chores == [Chore.ListSettings, Chore.ChangeSetting { name: "theme", value: "dracula" }]
+        assert s.themes[s.theme].id == "dracula" && (row_named(s, "theme") ?? { assert false; return }).value == "dracula"
+        find_setting(mut s, "colours")
+        picker_key(mut s, .Settings, key(terminal.KEY_DELETE))
+        assert s.themes[s.theme].id == "dark-blood" && s.theme == 0 && s.look.colors == s.themes[0].look().colors
+        picker_key(mut s, .Settings, key(terminal.KEY_ESCAPE))
+        s.chores.clear()
+        let _ = run_command(mut s, "/settings Theme Nord")
+        assert s.themes[s.theme].id == "nord" && s.chores == [Chore.AnswerSettings { argument: "Theme Nord" }]
+        s.chores.clear()
+        let _ = run_command(mut s, "/settings theme atlantis")
+        assert s.themes[s.theme].id == "nord" && s.chores.is_empty() && screen(mut s, 100, 50).contains("There is no theme")
+        // Without the dialog, what was not saved is told in the conversation.
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "Could not save it.", ok: false })
+        assert screen(mut s, 100, 50).contains("Could not save it.")
+    }
+}
+
+test "the conversation takes a model that was typed, and thinking hides again" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        assert gambit.config.write_model_selection("/data", "anthropic:claude-sonnet-5-6", .Some("high"), .None)
+        // Only reading them changes nothing: this conversation may have another model on purpose.
+        let before = s.model.clone()
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true })
+        assert s.model == before && s.jobs.is_empty()
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: gambit.launch.CONVERSATION.clone(), note: "", ok: true })
+        assert s.model == "anthropic:claude-sonnet-5-6" && s.effort == .Some("high") && s.jobs == [Job.SetModel { id: "anthropic:claude-sonnet-5-6", effort: .Some("high"), host: .None }]
+        assert (row_named(s, "conversation") ?? { assert false; return }).value == "anthropic:claude-sonnet-5-6 high"
+        // Shown for another reason than the setting.
+        s.show_thinking = true
+        saved(mut s, "sidebar", .Some(.Bool(false)))
+        assert s.show_thinking && !s.sidebar
+        saved(mut s, "showThinking", .Some(.Bool(true)))
+        assert s.show_thinking
+        saved(mut s, "showThinking", .None)
+        assert !s.show_thinking
+    }
+}
+
+test "the list for a kind of agent begins with what that kind has" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        let other = gambit.providers.ModelInfo { id: "a/think", name: "Think", efforts: ["low", "high"], usual_effort: "low" }
+        s.models.push(other)
+        s.model = "anthropic:claude-sonnet-5-6"
+        assert gambit.config.write_setting("/data", "agentModels", .Some(std.json.Value.parse("{\"reviewer\":{\"model\":\"a/think\",\"effort\":\"high\",\"host\":\"fast\"}}")?))
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true })
+        find_setting(mut s, "reviewer /review")
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        let is_current = s.picker_items.filter({ item => item.detail.contains("current") })
+        assert is_current.len() == 1 && is_current[0].id == "a/think" && is_current[0].detail.contains("current, effort high, provider fast")
+        choose(mut s, .Model, "a/think")
+        apply_msg(mut s, .Hosts { model: "a/think", hosts: .Some([gambit.providers.Host { id: "slow", name: "Slow" }, gambit.providers.Host { id: "fast", name: "Fast" }]) })
+        assert s.picker_items[s.picker_index].id == "high"
+        s.chores.clear()
+        picker_key(mut s, .Options, key(terminal.KEY_ENTER))
+        assert s.chores.contains(.ChangeSetting { name: "reviewer", value: "a/think high host=fast" })
     }
 }

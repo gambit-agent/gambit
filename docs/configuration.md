@@ -101,7 +101,7 @@ This is new, and has only been tried with a server made for the tests, not with 
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
 
-They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once in the dialog. The others count after a restart:
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -152,7 +152,7 @@ Agents run on the model of the conversation, and think as hard, unless you choos
 | Worker | `worker` | Changing files and running commands, also in teams and swarms |
 | General agent | `default` | Agents without a kind |
 
-- `effort` alone keeps the model of the conversation. `host` is the only host OpenRouter may use, and a model there can end in `:nitro` for the fastest one.
+- `effort` or `host` alone keeps the model of the conversation. `host` is the only host OpenRouter may use, and a model there can end in `:nitro` for the fastest one.
 - A name of [your own agents](agents.md#custom-agents) works in the file as well, and comes before the `model` in the agent's own file. A workflow that names a model for an agent comes before both.
 - Teams and swarms are led by the conversation, so their lead has its model.
 - Agents that run already keep theirs.

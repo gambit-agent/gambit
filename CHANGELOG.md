@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A change of `compactionModel` or `keepCacheWarm` in `config.json` counts from the next message on, without a restart.
 
+### Fixed
+- A theme or the sidebar that is changed while Gambit works is saved at once, not only when the turn ends.
+
 ## [0.31.0] — 2026-12-30
 
 ### Added

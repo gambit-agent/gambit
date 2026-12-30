@@ -69,3 +69,45 @@ test "the guide and the skill name every setting" {
         assert missing.is_empty()
     }
 }
+
+test "a host alone counts for the model of the conversation, and no amount removes the limit" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = at_data("/w")
+        let (told, ok) = answer_settings(ready, "reviewer host=groq")
+        assert ok && told.contains("same as the conversation, host=groq")
+        ready.take_settings()
+        assert ready.agent.agent_models == [gambit.roles.ModelChoice { role: "reviewer", model: "", host: .Some("groq") }]
+        assert answer_settings(ready, "spendingLimit 5").1
+        for amount in ["inf", "infinity", "1e999", "nan"] {
+            assert !answer_settings(ready, "spendingLimit ${amount}").1
+        }
+        assert gambit.config.read_setting("/data", "spendingLimit") is .Some(limit) && limit.as_f64() == .Some(5.0)
+        // An empty name is no model.
+        gambit.files.save("/data/config.json", "{\"compactionModel\":\"  \"}")?
+        ready.take_settings()
+        assert ready.agent.compaction_model.is_none()
+    }
+}
+
+test "auto-review follows its settings at once, and only those" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = at_data("/w")
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(false, .None))
+        let review = gambit.guardian.Watch { state: slot }
+        for argument in ["autoreview on", "autoReviewModel zai:glm-4.6", "sidebar off", "autoReview", ""] {
+            assert answer_settings(ready, argument).1
+            settle_review("/data", review, changed_setting(argument))
+            assert review.enabled()
+        }
+        assert review.model() == .Some("zai:glm-4.6")
+        for argument in ["autoReviewModel default", "autoReview default"] {
+            assert answer_settings(ready, argument).1
+            settle_review("/data", review, changed_setting(argument))
+        }
+        assert !review.enabled() && review.model().is_none()
+        assert changed_setting("AUTOREVIEW on") == "autoReview" && changed_setting("autoReview").is_empty() && changed_setting("nothing on").is_empty()
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
