@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A custom provider**: any OpenAI-compatible server — a gateway, a proxy, a local server — can be connected by its address with `/connect custom`, with a key when it wants one and without when it does not. Gambit fetches its list of models and takes the window, prices, images, tool calls and reasoning levels from it, so spending limits count; what a model thought is given back to it between tool calls. An unencrypted address away from this computer needs `allowHttp` in your own settings. See [docs/configuration.md](docs/configuration.md#custom-provider). (#95)
 - **Gambit tells you about a new release** when you open it, with a notice in the top right corner that goes away after a few seconds or when you type. `Ctrl+N` or a click installs it while you work on, and the next start uses it. `Esc` skips that release. With Homebrew, Scoop or a package manager it says how to update there. `"updateCheck": false` in `config.json` turns it off.
 - `gambit -p` with `--output-format stream-json --verbose` prints the tool calls of agents too. They have `agent_id` and `agent`, the title of the agent.
 - The workflow that reviews pull requests says so on the pull request when a review takes longer than 25 minutes. Its log shows what Gambit is doing, and with versions after 0.30.0 also what its agents do.

@@ -38,7 +38,7 @@ fn form_of(provider: Provider) -> Form {
     match provider {
         .OpenAI | .ChatGPT | .Codex => .Responses,
         .Anthropic => .Messages,
-        .OpenRouter | .LMStudio | .ZAI => .Chat,
+        .OpenRouter | .LMStudio | .ZAI | .Custom => .Chat,
         .Ollama => .Ollama,
         .Bedrock => .Bedrock,
     }
@@ -118,19 +118,21 @@ fn is_loopback(host: str) -> bool {
 
 /// Only what stays on this machine may go without encryption, and what goes to LM Studio or Ollama. Those
 /// can be in the user's network; that is not checked, but only the user can set their addresses.
-fn is_own_server(provider: Provider, base_url: str) -> bool { provider == Provider.LMStudio || provider == Provider.Ollama || is_this_computer(base_url) }
-
-/// Why nothing may be sent to `base_url`, or `.None`. The settings say so, so that trying again does not help.
-pub fn unfit(provider: Provider, base_url: str) -> Option<str> {
-    let url = http.parse_url(base_url) catch { http.BadUrl { .. } => return .Some("The base URL of ${definition(provider).name} is not an address that can be used. It has to look like https://example.com/v1, without a user name or password.") }
-    if url.scheme is .Https || is_own_server(provider, base_url) {
-        return .None
-    }
-    .Some("${base_url} is not encrypted. Use an address that starts with https://; only a server on this computer can do without.")
+fn is_own_server(provider: Provider, base_url: str, allow_http: bool = false) -> bool {
+    provider == Provider.LMStudio || provider == Provider.Ollama || is_this_computer(base_url) || (provider == Provider.Custom && allow_http)
 }
 
-fn transport(provider: Provider, base_url: str) -> http.StreamConfig {
-    let is_own = is_own_server(provider, base_url)
+/// Why nothing may be sent to `base_url`, or `.None`. The settings say so, so that trying again does not help.
+pub fn unfit(provider: Provider, base_url: str, allow_http: bool = false) -> Option<str> {
+    let url = http.parse_url(base_url) catch { http.BadUrl { .. } => return .Some("The base URL of ${definition(provider).name} is not an address that can be used. It has to look like https://example.com/v1, without a user name or password.") }
+    if url.scheme is .Https || is_own_server(provider, base_url, allow_http) {
+        return .None
+    }
+    .Some("${base_url} is not encrypted. Use an address that starts with https://; only a server on this computer can do without${if provider == Provider.Custom { ", or set allowHttp for the custom provider in your own config.json" } else { "" }}.")
+}
+
+fn transport(provider: Provider, access: Access) -> http.StreamConfig {
+    let is_own = is_own_server(provider, access.base_url, access.allow_http)
     http.StreamConfig { allow_http: is_own, allow_private_ips: is_own }
 }
 
@@ -344,7 +346,7 @@ fn attempt(
     on_event: |Event| -> bool,
     stopped: || -> bool,
 ) -> Turn needs { crypto.Crypto, http.Client, std.sys.Clock } fails { ChatError } {
-    if unfit(model.provider, access.base_url) is .Some(why) {
+    if unfit(model.provider, access.base_url, access.allow_http) is .Some(why) {
         fail ChatError.Refused { detail: why.clone() }
     }
     let ready = build_request(access, request, model)?
