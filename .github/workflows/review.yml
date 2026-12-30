@@ -34,7 +34,8 @@ jobs:
     # changes by people who can push here; for a fork, run /review on your computer.
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Much longer than MINUTES below, or nobody would hear that a review took too long.
+    timeout-minutes: 40
     permissions:
       contents: read
     outputs:
@@ -83,25 +84,60 @@ jobs:
           BASE: ${{ github.event.pull_request.base.ref }}
           SHA: ${{ github.event.pull_request.head.sha }}
           FILES: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha }}
+          LOG: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MINUTES: 25
         run: |
           note="Your answer is posted as a comment on the pull request, where nobody can answer you. Write it for the author. Link every location like [src/a.ts:12]($FILES/src/a.ts#L12). List minor and existing findings that are not shown in one line each at the end, inside <details><summary>Minor and existing findings</summary>. Leave out counts that are zero."
-          gambit -p "/review origin/$BASE" --append-system-prompt "$note" --max-cost "$MAX_COST" --output-format json > result.json || true
-          if ! jq -e '.is_error == false and (.result | length > 0)' result.json > /dev/null; then
-            echo "::error title=Gambit review::$(jq -r '.error // "No result."' result.json 2>/dev/null | head -c 500 | tr '\n' ' ')"
+          give() {
+            end="end-$(openssl rand -hex 16)"
+            printf 'comment<<%s\n%s\n%s\n' "$end" "$1" "$end" >> "$GITHUB_OUTPUT"
+          }
+          # Not in the checkout, where the review would find them.
+          events="$RUNNER_TEMP/events.jsonl"
+          result="$RUNNER_TEMP/result.json"
+          : > "$events"
+          timeout --kill-after=30 "${MINUTES}m" gambit -p "/review origin/$BASE" --append-system-prompt "$note" --max-cost "$MAX_COST" --output-format stream-json --verbose > "$events" &
+          run=$!
+          began=$SECONDS
+          # Says what Gambit and its agents do while they do it: ">" is a tool that begins, "<" one
+          # that has ended. Several work at once, so the end of its id says which.
+          # The key is taken out before the text is cut, because GitHub does not hide a part of it.
+          tail -n +1 -f --pid="$run" "$events" | jq -Rr --unbuffered '
+            def short: tostring | gsub("[^A-Za-z0-9]"; "") | .[-6:];
+            def clean: split($ENV.OPENROUTER_API_KEY) | join("[key]");
+            def whose: if .agent then (.agent | clean | .[0:80] | tojson) + " " else "" end;
+            fromjson? | if .type == "tool_use" then
+              "> \(.id | short) " + whose + ({(.name): .input} | tojson | clean | .[0:300])
+            elif .type == "tool_result" then
+              "< \(.tool_use_id | short) " + if .is_error then "failed" else "done" end
+            else empty end
+          ' || true
+          status=0
+          wait "$run" || status=$?
+          jq -Rc 'fromjson? | select(.type == "result")' "$events" | tail -n 1 > "$result"
+          if ! jq -e '.is_error == false and (.result | length > 0)' "$result" > /dev/null; then
+            # Not told by the status: 137 is also that of a Gambit that ran out of memory.
+            if (( SECONDS - began >= MINUTES * 60 )); then
+              echo "::error title=Gambit review::Gambit did not finish within $MINUTES minutes."
+              give "**No review of ${SHA:0:7}:** Gambit did not finish within $MINUTES minutes. See [the log]($LOG). Run the job again to try once more."
+              exit 1
+            fi
+            why=$(jq -r '.error // empty | tostring | split($ENV.OPENROUTER_API_KEY) | join("[key]") | gsub("\\s+"; " ") | .[0:500]' "$result") || why=
+            echo "::error title=Gambit review::${why:-No result. Gambit ended with status $status.}"
             exit 1
           fi
           # The key must not get out, whatever a command printed, and nobody gets notified by an "@".
           comment=$(jq -r --arg sha "${SHA:0:7}" '
             (.result | split($ENV.OPENROUTER_API_KEY) | join("[key]") | gsub("@(?=[A-Za-z0-9])"; "@\u200b") | .[0:20000])
             + "\n\n<sub>Gambit looked at \($sha) for $\(.total_cost_usd * 100 | ceil / 100). It can be wrong, and it does not block anything.</sub>"
-          ' result.json)
-          end="end-$(openssl rand -hex 16)"
-          printf 'comment<<%s\n%s\n%s\n' "$end" "$comment" "$end" >> "$GITHUB_OUTPUT"
+          ' "$result")
+          give "$comment"
 
   comment:
     # Apart from the review: this job may write, so it runs nothing of the change.
     needs: review
-    if: needs.review.outputs.comment != ''
+    # Also after a review that took too long, which fails but has something to say.
+    if: ${{ !cancelled() && needs.review.outputs.comment != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -2,7 +2,8 @@
 ///
 /// Each server has a link. A program behind one is started and listened to by a task of its own,
 /// which `keep_links` begins; whoever calls a tool leaves the request there and waits for the
-/// reply. Servers on the network are asked directly, once their link knows how.
+/// reply. Servers on the network are asked directly, once their link knows how. Either way the
+/// link's client writes the messages and reads them, so any number of requests can be underway.
 namespace gambit.mcp
 
 /// How long a server may take to begin, and how long the first turn waits for it.
@@ -18,7 +19,6 @@ const COOL_DOWN_MS: u64 = 60_000
 const LIST_AGAIN_MS: u64 = 300_000
 const LOOK_NS: u64 = 25_000_000
 const MAX_ROUNDS: u64 = 10
-const MAX_PAGES: u64 = 64
 
 @derive(std.Eq, std.Show)
 enum State {
@@ -29,17 +29,12 @@ enum State {
     Failed { why: str },
 }
 
-struct Outgoing {
-    ticket: u64,
-    line: str,
-}
-
 struct Link {
     number: u64,
     server: Server,
     key: str,
     state: State = .Starting,
-    era: Era = .Legacy,
+    client: mcp.client.Client,
     /// Session of an older server on the network.
     session: str = "",
     tools: Vec<RemoteTool> = [],
@@ -47,8 +42,9 @@ struct Link {
     hidden: Vec<str> = [],
     /// Milliseconds on the clock that only goes forward.
     since: u64,
-    outbox: Vec<Outgoing> = [],
-    replies: Vec<(u64, Result<str, McpError>)> = [],
+    replies: Vec<(mcp.client.CallId, Result<mcp.client.Response, McpError>)> = [],
+    /// Its tools are others than those last listed.
+    has_changed: bool = false,
 }
 
 pub struct HubState {
@@ -62,6 +58,8 @@ pub struct HubState {
     closing: bool = false,
     /// For the user.
     warnings: Vec<str> = [],
+    /// What was said about tools that were left out. Lists are read again and again.
+    told: Vec<str> = [],
     /// Where Gambit keeps tokens of MCP sign-ins.
     data_dir: str = "",
 }
@@ -84,16 +82,9 @@ fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 
 fn find_link(state: HubState, number: u64) -> Option<u64> { state.links.find_index({ link => link.number == number }) }
 
-fn new_ticket(hub: Hub) -> u64 {
-    hub.state.with { mut state =>
-        state.next += 1
-        state.next
-    }
-}
-
 /// The link to a server as it is configured now. Begins one when there is none, when the
 /// configuration has changed, or when the last one failed a while ago.
-fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 needs { std.sys.Fs } {
+fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 needs { std.sys.Fs } fails { McpError } {
     let key = server.key()
     let now = now_ms()
     // A server that waits for the user may have been signed in to from another Gambit meanwhile.
@@ -120,7 +111,7 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 needs { std.sys.Fs 
             state.links.retain { link => link.number != old }
         }
         state.next += 1
-        state.links.push(Link { number: state.next, server: server.clone(), key: key.clone(), since: now })
+        state.links.push(Link { number: state.next, server: server.clone(), key: key.clone(), client: new_client()?, since: now })
         (state.next, true)
     }
     if is_new {
@@ -219,38 +210,108 @@ fn Hub.set_state(hub: Hub, number: u64, new: State) {
     hub.changed.ring()
 }
 
-/// Leaves a reply for whoever waits for it.
-fn Hub.deliver(hub: Hub, number: u64, ticket: u64, reply: Result<str, McpError>) {
+fn gone() -> McpError { failed("the connection was closed") }
+
+/// Leaves a question with the client of a link, for whoever sends its messages.
+fn Hub.put(hub: Hub, number: u64, question: Question) -> mcp.client.CallId fails { McpError } {
     hub.state.with { mut state =>
-        if find_link(state, number) is .Some(i) {
-            state.links[i].replies.push((ticket, reply.clone()))
-            // Of replies that nobody waits for any more, only some are kept.
-            let extra = state.links[i].replies.len() - std.num.min(state.links[i].replies.len(), 64)
-            if extra > 0 {
-                state.links[i].replies = state.links[i].replies.slice(extra, extra + 64)
-            }
+        let .Some(i) = find_link(state, number) else { fail gone() }
+        question.put(mut state.links[i].client)?
+    }
+}
+
+/// The same, and takes its message along to send it at once. Nobody else gets hold of it.
+fn Hub.put_and_take(hub: Hub, number: u64, question: Question) -> (mcp.client.CallId, Vec<mcp.client.Outbound>) fails { McpError } {
+    hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { fail gone() }
+        let call = question.put(mut state.links[i].client)?
+        (call, state.links[i].client.take_outbound())
+    }
+}
+
+/// Has a link find out which generation its server is of, unless it knows.
+fn Hub.greet(hub: Hub, number: u64) fails { McpError } {
+    hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { fail gone() }
+        start(mut state.links[i].client)?
+    }
+}
+
+fn Hub.phase(hub: Hub, number: u64) -> mcp.client.Phase {
+    hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].client.phase().to_owned() } else { mcp.client.Phase.Closed { reason: "the connection was closed" } } }
+}
+
+/// The messages that a link has to send.
+fn Hub.take_outbound(hub: Hub, number: u64) -> Vec<mcp.client.Outbound> {
+    hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].client.take_outbound() } else { [] } }
+}
+
+/// Takes in what a server said.
+fn Hub.hear(hub: Hub, number: u64, message: str) {
+    hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { return }
+        match hear(mut state.links[i].client, message) {
+            .Some(.Response { call, response }) => state.links[i].replies.push((call, Result<mcp.client.Response, McpError>.Ok(response))),
+            .Some(.Failed { call, error }) => state.links[i].replies.push((call, Result<mcp.client.Response, McpError>.Err(client_error(error)))),
+            .Some(.ListChanged { kind }) => if kind is .Tools {
+                state.links[i].has_changed = true
+            },
+            _ => (),
         }
     }
     hub.changed.ring()
 }
 
-/// How a link stands: its state, the generation of its server, and its session.
-fn Hub.look(hub: Hub, number: u64) -> (State, Era, str) {
+/// The reply to a request, once it is there.
+fn Hub.take_reply(hub: Hub, number: u64, call: mcp.client.CallId) -> Option<Result<mcp.client.Response, McpError>> {
     hub.state.with { mut state =>
-        match find_link(state, number) {
-            .Some(i) => (state.links[i].state.clone(), state.links[i].era, state.links[i].session.clone()),
-            .None => (State.Failed("the connection was closed"), Era.Legacy, ""),
+        let .Some(i) = find_link(state, number) else { return .Some(Result<mcp.client.Response, McpError>.Err(gone())) }
+        let .Some(at) = state.links[i].replies.find_index({ one => one.0 == call }) else { return .None }
+        let (_, reply) = state.links[i].replies.remove(at) ?? return .None
+        .Some(reply)
+    }
+}
+
+/// Nobody waits for a reply any more. `tell` lets the server know that it need not go on.
+fn Hub.give_up(hub: Hub, number: u64, call: mcp.client.CallId, tell: bool) {
+    hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { return }
+        if tell {
+            let _ = state.links[i].client.cancel(call)
+        } else {
+            let _ = state.links[i].client.stream_ended(call)
+        }
+        state.links[i].replies.retain { one => one.0 != call }
+    }
+    hub.changed.ring()
+}
+
+/// Has a link greet its server as older ones want it, unless it is one of now and has answered.
+fn Hub.greet_old(hub: Hub, number: u64) -> Option<mcp.client.CallId> fails { McpError } {
+    match hub.phase(number) {
+        .Ready { .. } => .None,
+        .Initializing { call } => .Some(call),
+        _ => {
+            let call = hub.state.with { mut state =>
+                let .Some(i) = find_link(state, number) else { fail gone() }
+                greet_old(mut state.links[i].client)?
+            }
+            .Some(call)
         }
     }
 }
 
+/// How a link stands.
+fn Hub.look(hub: Hub, number: u64) -> State {
+    hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].state.clone() } else { State.Failed("the connection was closed") } }
+}
+
 /// Waits until a link is ready.
-fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || -> bool) -> (Era, str) fails { McpError } {
+fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || -> bool) fails { McpError } {
     let end = now_ms() + limit_ms
     loop {
-        let (state, era, session) = hub.look(number)
-        match state {
-            .Ready => return (era, session),
+        match hub.look(number) {
+            .Ready => return,
             .NeedsSignIn { why } => fail failed("MCP server '${name}' needs sign-in${if why.is_empty() { "" } else { " (${why})" }}. Run /mcp login ${name}."),
             .Failed(why) => fail failed("MCP server '${name}': ${why}"),
             .Starting => (),
@@ -266,51 +327,28 @@ fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || 
 }
 
 /// Leaves a request for the task that listens to a program, and waits for the reply.
-fn Hub.ask_program(hub: Hub, number: u64, method: str, params: str, limit_ms: u64, stopped: || -> bool) -> str fails { McpError } {
-    let ticket = new_ticket(hub)
-    let line = request_line(ticket, method, params)
-    hub.state.with { mut state =>
-        if find_link(state, number) is .Some(i) {
-            state.links[i].outbox.push(Outgoing { ticket, line: line.clone() })
-        }
-    }
+fn Hub.ask_program(hub: Hub, number: u64, question: Question, limit_ms: u64, stopped: || -> bool) -> mcp.client.Response fails { McpError } {
+    let call = hub.put(number, question)?
     hub.changed.ring()
     let end = now_ms() + limit_ms
     loop {
-        let reply: Option<Result<str, McpError>> = hub.state.with { mut state =>
-            let .Some(i) = find_link(state, number) else { return .Some(Result<str, McpError>.Err(failed("the connection was closed"))) }
-            for at in 0..state.links[i].replies.len() {
-                if state.links[i].replies[at].0 == ticket {
-                    let found = state.links[i].replies[at].1.clone()
-                    state.links[i].replies.retain { one => one.0 != ticket }
-                    return .Some(found)
-                }
-            }
-            if state.links[i].state is .Failed(_) {
-                return .Some(Result<str, McpError>.Err(failed("the server ended before it answered")))
-            }
-            .None
+        if hub.take_reply(number, call) is .Some(reply) {
+            return reply.clone()?
         }
-        if reply is .Some(done) {
-            return done.clone()?
+        if hub.look(number) is .Failed(_) {
+            fail failed("the server ended before it answered")
         }
         let is_late = now_ms() >= end
         if is_late || stopped() {
-            // It need not go on with it.
-            let note = notice_line("notifications/cancelled", .Some("{\"requestId\":${ticket}}"))
-            hub.state.with { mut state =>
-                if find_link(state, number) is .Some(i) {
-                    state.links[i].outbox.push(Outgoing { ticket: 0, line: note.clone() })
-                }
-            }
+            hub.give_up(number, call, true)
             fail failed(if is_late { "no answer within ${limit_ms / 1_000} seconds" } else { "[tool cancelled before completion]" })
         }
         hub.changed.wait(LOOK_NS)
     }
 }
 
-/// Asks a server and answers with the result as JSON.
-fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, limit_ms: u64, stopped: || -> bool) -> str needs {
+/// Sends a request to a server on the network. Nothing when the server does not take the token.
+fn Hub.ask_remote(hub: Hub, number: u64, server: Server, question: Question, token: Option<str>, limit_ms: u64, stopped: || -> bool) -> Option<Answered> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -318,13 +356,53 @@ fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, li
     http.HostLookup,
     std.sys.Fs,
 } fails { McpError } {
-    let number = hub.link_to(server, true)
+    let (call, letters) = hub.put_and_take(number, question)?
+    let session = hub.session(number)
+    let out: Option<Answered> = .None
+    for letter in letters {
+        match try post_with(hub, server, Posted { letter: letter.clone(), session: session.clone() }, token, limit_ms, stopped) {
+            .Ok(.Some(.Done { answer, .. })) => {
+                hub.hear(number, answer)
+                out = .Some(.Done { reply: hub.take_reply(number, call) ?? Result<mcp.client.Response, McpError>.Err(failed("the server did not answer the request")) })
+            }
+            .Ok(.Some(.NeedsSignIn { why })) => out = .Some(.NeedsSignIn { why }),
+            .Ok(.None) => (),
+            .Err(error) => {
+                hub.give_up(number, call, false)
+                fail error
+            }
+        }
+    }
+    hub.give_up(number, call, false)
+    out
+}
+
+/// What a request to a server on the network came to.
+enum Answered {
+    Done { reply: Result<mcp.client.Response, McpError> },
+    NeedsSignIn { why: str },
+}
+
+fn Hub.session(hub: Hub, number: u64) -> str {
+    hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].session.clone() } else { "" } }
+}
+
+/// Asks a server.
+fn Hub.request(hub: Hub, server: Server, question: Question, limit_ms: u64, stopped: || -> bool) -> mcp.client.Response needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { McpError } {
+    let number = hub.link_to(server, true)?
     // Once to renew a token that is about to run out, once after the server refused one.
     let renewals_left: u64 = 2
     loop {
-        let (era, session) = hub.await_ready(number, server.name, START_MS, stopped)?
+        hub.await_ready(number, server.name, START_MS, stopped)?
         if server.is_local() {
-            return hub.ask_program(number, method, dress(params, era), limit_ms, stopped)?
+            return hub.ask_program(number, question, limit_ms, stopped)?
         }
         // It may be reached with other headers than the file has.
         let reached = hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].server.clone() } else { server.clone() } }
@@ -335,9 +413,8 @@ fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, li
             hub.begin_again(number)
             continue
         }
-        let line = request_line(new_ticket(hub), method, dress(params, era))
-        match post_with(hub, reached, Posted { line, method: method.clone(), era, session, subject: subject_of(method, params) }, token, limit_ms, stopped)? {
-            .Some(.Done { answer, .. }) => return answer.clone(),
+        match hub.ask_remote(number, reached, question, token, limit_ms, stopped)? {
+            .Some(.Done { reply }) => return reply.clone()?,
             .Some(.NeedsSignIn { why }) => hub.set_state(number, .NeedsSignIn { why: why.clone() }),
             .None => {
                 note_refused(hub.data_dir(), canonical_resource(url), token ?? "")?
@@ -350,28 +427,27 @@ fn Hub.request(hub: Hub, server: Server, method: str, params: std.json.Value, li
             }
         }
         // Says how to sign in.
-        let _ = hub.await_ready(number, server.name, START_MS, stopped)?
+        hub.await_ready(number, server.name, START_MS, stopped)?
     }
 }
 
-@derive(std.Json)
-struct Progress {
-    resultType: Option<str> = .None,
-    requestState: Option<str> = .None,
-    inputRequests: Option<std.json.Value> = .None,
-    taskId: Option<str> = .None,
-    status: Option<str> = .None,
-    statusMessage: Option<str> = .None,
-    pollIntervalMs: Option<u64> = .None,
-    result: Option<std.json.Value> = .None,
-    error: Option<TaskFailure> = .None,
+/// Asks a server and answers with the result as JSON.
+fn Hub.request_any(hub: Hub, server: Server, method: str, params: std.json.Value, note: Option<str>, limit_ms: u64, stopped: || -> bool) -> str needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} fails { McpError } {
+    match hub.request(server, .Any { method: method.clone(), params: params.clone(), note: note.clone() }, limit_ms, stopped)? {
+        .Raw { value } => value.as_str().to_owned(),
+        _ => fail failed("the server did not answer the request"),
+    }
 }
 
-@derive(std.Json)
-struct TaskFailure {
-    code: Option<i64> = .None,
-    message: str = "it gave no reason",
-}
+/// How long to wait before a task is looked at again.
+const TASK_PAUSE: mcp.tasks.PollPolicy = mcp.tasks.PollPolicy { poll_interval_floor: std.time.millis(10), max_poll_interval: std.time.seconds(10) }
 
 fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() }) }
 
@@ -385,22 +461,25 @@ fn Hub.request_done(hub: Hub, server: Server, method: str, params: std.json.Valu
     http.HostLookup,
     std.sys.Fs,
 } fails { McpError } {
-    let asked = params.clone()
+    let note: Option<str> = .None
     for round in 0..MAX_ROUNDS {
-        let result = hub.request(server, method, asked, limit_ms, stopped)?
-        let progress = std.json.decode<Progress>(result) ?? Progress {}
-        match progress.resultType ?? "complete" {
+        let result = hub.request_any(server, method, params, note, limit_ms, stopped)?
+        let kind: Option<str> = std.json.Cursor.new(result).opt_str("resultType") ?? .None
+        match kind ?? "complete" {
             "input_required" => {
-                if progress.inputRequests is .Some(wanted) && wanted.len() > 0 {
+                let object = mcp.JsonObject.parse(result) catch { error => fail failed(error.message) }
+                let wanted = mcp.decode_input_required(object) catch { _ => fail failed("The server asks for something without saying what.") }
+                if !wanted.input_requests.is_empty() {
                     fail failed("The server asks for input that Gambit cannot give.")
                 }
-                let .Some(note) = progress.requestState else { fail failed("The server asks for something without saying what.") }
-                asked = with_entries(params, [("requestState", .Some(text_value(note)))])
+                note = wanted.request_state
                 nap(std.num.min(100 * (round + 1), 1_000))
             }
             "task" => {
-                let .Some(id) = progress.taskId else { fail failed("The server started a task without a name.") }
-                return hub.follow_task(server, id, progress.pollIntervalMs ?? 1_000, limit_ms, stopped)?
+                let object = mcp.JsonObject.parse(result) catch { error => fail failed(error.message) }
+                let started = mcp.tasks.decode_call_outcome(.Other { result_type: "task", raw: object }) catch { error => fail failed(error.message) }
+                let .Some(task) = started else { fail failed("The server started a task without a name.") }
+                return hub.follow_task(server, task, limit_ms, stopped)?
             }
             _ => return result,
         }
@@ -409,7 +488,7 @@ fn Hub.request_done(hub: Hub, server: Server, method: str, params: std.json.Valu
 }
 
 /// Tells the server to stop a task. Whether it hears of it makes no difference here.
-fn Hub.cancel_task(hub: Hub, server: Server, about: std.json.Value) needs {
+fn Hub.cancel_task(hub: Hub, server: Server, id: str) needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -417,10 +496,10 @@ fn Hub.cancel_task(hub: Hub, server: Server, about: std.json.Value) needs {
     http.HostLookup,
     std.sys.Fs,
 } {
-    let _: str = hub.request(server, "tasks/cancel", about, 2_000, { => false }) ?? ""
+    let _ = hub.request(server, .CancelTask { id: id.clone() }, 2_000, { => false }) catch { McpError { .. } => return }
 }
 
-fn Hub.follow_task(hub: Hub, server: Server, id: str, pause_ms: u64, limit_ms: u64, stopped: || -> bool) -> str needs {
+fn Hub.follow_task(hub: Hub, server: Server, task: mcp.tasks.Task, limit_ms: u64, stopped: || -> bool) -> str needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -428,33 +507,32 @@ fn Hub.follow_task(hub: Hub, server: Server, id: str, pause_ms: u64, limit_ms: u
     http.HostLookup,
     std.sys.Fs,
 } fails { McpError } {
-    let about = with_entries(empty_object(), [("taskId", .Some(text_value(id)))])
     let end = now_ms() + limit_ms
+    let wanted_ms = task.poll_interval_ms
     loop {
+        let pause = (TASK_PAUSE.clamp_poll_interval(wanted_ms) ?? TASK_PAUSE.fallback_interval).ns.to_u64() / 1_000_000
         let waited: u64 = 0
-        let pause = std.num.min(std.num.max(pause_ms, 10), 10_000)
         while waited < pause && !stopped() {
             nap(std.num.min(pause - waited, 100))
             waited += 100
         }
         let why = if stopped() { "[tool cancelled before completion]" } else if now_ms() >= end { "the task did not end within ${limit_ms / 1_000} seconds" } else { "" }
         if !why.is_empty() {
-            hub.cancel_task(server, about)
+            hub.cancel_task(server, task.task_id)
             fail failed(why)
         }
-        let progress = std.json.decode<Progress>(hub.request(server, "tasks/get", about, LIST_MS, stopped)?) ?? Progress {}
-        match progress.status ?? "working" {
-            "completed" => return (progress.result ?? empty_object()).encode(),
-            "failed" => {
-                let error = progress.error ?? TaskFailure {}
-                fail failed("The server's task failed: ${error.message}")
-            }
-            "cancelled" => fail failed("The server cancelled its task${if progress.statusMessage is .Some(text) { ": ${text}" } else { "." }}"),
-            "input_required" => {
-                hub.cancel_task(server, about)
+        let .Raw { value } = hub.request(server, .Task { id: task.task_id.clone() }, LIST_MS, stopped)? else { fail failed("the server did not answer the request") }
+        let now = mcp.tasks.decode_get(value) catch { error => fail failed(error.message) }
+        wanted_ms = now.poll_interval_ms
+        match now.state {
+            .Completed { result } => return result.as_str().to_owned(),
+            .Failed { error } => fail failed("The server's task failed: ${error.message}"),
+            .Cancelled => fail failed("The server cancelled its task${if now.status_message is .Some(text) { ": ${text}" } else { "." }}"),
+            .InputRequired { .. } => {
+                hub.cancel_task(server, task.task_id)
                 fail failed("The server's task asks for input that Gambit cannot give. It was cancelled.")
             }
-            _ => (),
+            .Working => (),
         }
     }
 }
@@ -467,12 +545,12 @@ pub fn Hub.tools(hub: Hub, file: str, stopped: || -> bool) -> Vec<RemoteTool> ne
     let numbers: Vec<u64> = []
     for server in servers {
         if server.is_enabled() {
-            numbers.push(hub.link_to(server, false))
+            numbers.push(hub.link_to(server, false) ?? continue)
         }
     }
     let end = now_ms() + FIRST_WAIT_MS
     loop {
-        let waiting = numbers.any { number => hub.look(number).0 is .Starting }
+        let waiting = numbers.any { number => hub.look(number) is .Starting }
         if !waiting || stopped() || now_ms() >= end {
             break
         }

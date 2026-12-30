@@ -145,7 +145,7 @@ pub fn client_config() -> http.ClientReactorConfig {
     }
 }
 
-fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock } fails { ChatError } {
+fn build_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { crypto.Crypto, std.sys.Clock } fails { ChatError } {
     let (path, body) = match form_of(model.provider) {
         .Responses => ("responses", responses_body(request, model)),
         .Messages => ("messages", messages_body(request, model)),
@@ -200,11 +200,10 @@ fn read_error(body: str) -> (str, Option<str>) {
 /// Nobody waits longer than a day, whatever a server says.
 const LONGEST_WISH_MS: u64 = 86_400_000
 
-fn wait_wish(milliseconds: Option<str>, seconds: Option<str>) -> Option<u64> {
-    if milliseconds is .Some(text) {
-        return .Some(std.num.min(std.num.parse_u64(text.trim()) ?? return .None, LONGEST_WISH_MS))
-    }
-    .Some(std.num.min(std.num.parse_u64((seconds ?? "").trim()) ?? return .None, LONGEST_WISH_MS / 1_000) * 1_000)
+/// What `retry-after-ms` or `Retry-After` ask for, in milliseconds. The latter can be a date.
+fn wait_wish(milliseconds: Option<str>, after: Option<str>) -> Option<u64> needs { std.sys.Clock } {
+    let wish = if milliseconds is .Some(text) { std.num.parse_u64(text.trim()) ?? return .None } else { (http.parse_retry_after_ns(after ?? "") ?? return .None) / 1_000_000 }
+    .Some(std.num.min(wish, LONGEST_WISH_MS))
 }
 
 /// Reads the whole of an error, which is short.
@@ -346,7 +345,7 @@ fn attempt(
     mut draft: Draft,
     on_event: |Event| -> bool,
     stopped: || -> bool,
-) -> Turn needs { http.Client, std.sys.Clock } fails { ChatError } {
+) -> Turn needs { crypto.Crypto, http.Client, std.sys.Clock } fails { ChatError } {
     if unfit(model.provider, access.base_url, access.allow_http) is .Some(why) {
         fail ChatError.Refused { detail: why.clone() }
     }
@@ -428,6 +427,7 @@ fn wait(delay_ns: u64, stopped: || -> bool) needs { std.sys.Clock } {
 /// Asks a model. `on_event` sees text and thinking as they arrive; when it answers false, or
 /// `stopped` true, the turn ends with what there is.
 pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bool, stopped: || -> bool) -> Turn needs {
+    crypto.Crypto,
     http.Client,
     std.sys.Clock,
 } fails { ChatError } {

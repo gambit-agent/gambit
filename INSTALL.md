@@ -116,7 +116,7 @@ Supported release targets:
 
 ## Install From Source
 
-This needs [Blood](https://github.com/anomalyco/blood) 0.0.26.
+This needs [Blood](https://github.com/anomalyco/blood) 0.0.27.
 
 ```bash
 git clone https://github.com/gambit-agent/gambit.git

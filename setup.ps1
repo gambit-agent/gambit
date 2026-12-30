@@ -5,8 +5,8 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $blood = if (Get-Command blood -ErrorAction SilentlyContinue) { blood -V } else { "" }
-if ("$blood" -notmatch "^blood 0\.0\.26\b") {
-  Write-Error "Blood 0.0.26 is required. Install it from https://github.com/anomalyco/blood, then run setup.ps1 again."
+if ("$blood" -notmatch "^blood 0\.0\.27\b") {
+  Write-Error "Blood 0.0.27 is required. Install it from https://github.com/anomalyco/blood, then run setup.ps1 again."
   exit 1
 }
 

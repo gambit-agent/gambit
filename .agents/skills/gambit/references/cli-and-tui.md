@@ -31,7 +31,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 | `-p`, `--prompt`, `--print TEXT` | The prompt |
 | `--output-format text\|json\|stream-json` | `text` is the default; `json` prints one result line, `stream-json` one line per event |
 | `--events` | Same as `--output-format stream-json` |
-| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls |
+| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls, those of agents too |
 | `--include-partial-messages` | With `--verbose` and `stream-json`, text as it arrives |
 | `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)` |
 | `--image PATH` | Attach an image; may be repeated |
@@ -45,7 +45,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The mode is Auto-accept unless `--permission-mode` says otherwise. What would have to be asked is denied.
 - A model must be chosen (`--model`, an earlier `/model`, or `GAMBIT_MODEL`) and its provider connected.
 - The run waits for background agents and goes on with their results.
-- `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose`, `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`. The last two are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
+- `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose` (those of agents have `agent_id` and `agent`, its title), `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`. The last two are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
 - The exit code is 0 when it worked, otherwise not 0.
 - `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only lists), `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 

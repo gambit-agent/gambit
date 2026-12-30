@@ -1,7 +1,7 @@
 # Gambit in Blood: plan and parity checklist
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
-repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.26. The
+repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.27. The
 TypeScript version was removed on 2026-12-28, when branch `blood/rewrite` was merged into `main`. Its
 last state is commit `1fbb91b`. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
@@ -9,7 +9,8 @@ last state is commit `1fbb91b`. History and reasons are in [`blood-migration.md`
 
 1. **Build on Blood's packages.** Before porting a module, look in `std` and the first-party
    packages (`rg -i WORD` in the installed skill's `pkg.sig`). Write code only for what is Gambit's
-   own, and note here when a package was looked at and does not fit.
+   own, and note here when a package was looked at and does not fit. With each release of Blood, go
+   through its new packages and through these notes again: what Blood has now replaces what is here.
 2. **Keep the files.** Conversations, settings, rules and trusted folders that version 0.25 wrote to
    `~/.gambit` stay readable.
 3. **Everything outside a package is a service**, so that tests run without network, disk or
@@ -194,6 +195,18 @@ See [Next](#next).
   as changed. It also ignores the global ignore file and refuses some clones.
 - `yaml` refuses headers such as `description: Use when: ...`, which skills often have. Those are
   read line by line instead.
+- `mcp.client` and `mcp.tasks` write and read the messages for MCP servers. Their runners `mcp.http` and
+  `mcp.process` are not used: both hold the client for as long as a call takes, so agents could not
+  call one server side by side, and a call could not be stopped. `gambit.pipes` also starts the
+  scripts that programs such as `npx` are on Windows, and serves language servers too.
+- `mcp.oauth` builds the requests of a sign-in and checks challenges and the redirect. The answers of
+  authorization servers are read by Gambit: the package refuses a whole document for a `null` or for a
+  number in quotes, and metadata of a server that is only named by the start of its address.
+- `image.crop` is not used for sixel images: it needs an `Image` of its own, a copy of every pixel for
+  each part that is shown.
+- `crypto` signs requests to Amazon Bedrock. Which implementation does it is chosen once, in
+  `gambit.app`, like the one for TLS. Checksums of what is no secret stay with `std.crypto`.
+- `semver` reads and orders versions for `gambit update`. What it allows behind a plus is refused.
 - `schedule` (the package) is about retries and cron. Loops keep to an interval from their start and to
   the user's clock, so they have their own arithmetic.
 - No package reads shell commands, so `gambit.permissions` has a small reader of its own.

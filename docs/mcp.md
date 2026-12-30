@@ -162,14 +162,14 @@ Eleven tools let the model manage servers and look around in them:
 
 ## Protocol support
 
-Gambit is a client for revision **2026-07-28** of the specification and also works with older servers. It asks a server with `server/discover` which it knows, and falls back to the `initialize` handshake of 2025.
+Gambit is a client for revision **2026-07-28** of the specification and also works with older servers. It asks a server with `server/discover` which it knows, and falls back to the `initialize` handshake of the versions `2024-11-05` to `2025-11-25`.
 
 | | 2026-07-28 | Older |
 |---|---|---|
 | Beginning | `server/discover` | `initialize` |
 | Sessions | none, each request has a `_meta` envelope | one for each connection |
 | Tools, resources, templates, prompts | yes | yes |
-| Lists in pages | up to 64 pages | the same |
+| Lists in pages | up to 1,000 pages and 10,000 entries | the same |
 | Changes of the tools | `subscriptions/listen` | `notifications/tools/list_changed` |
 | Tasks (`io.modelcontextprotocol/tasks`) | yes | no |
 | Several rounds (`requestState`) | yes | no |

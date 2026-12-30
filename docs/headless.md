@@ -16,7 +16,7 @@ Flags:
 | `-p`, `--prompt`, `--print TEXT` | The prompt |
 | `--output-format text\|json\|stream-json` | `text` is the default; `json` prints one result line, `stream-json` one line per event |
 | `--events` | Same as `--output-format stream-json` |
-| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls |
+| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls. Those of agents have `agent_id` and `agent`, the title of the agent |
 | `--include-partial-messages` | With `--verbose` and `stream-json`, text as it arrives |
 | `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)` |
 | `--image PATH` | Attach an [image](guide.md#images); may be repeated |
