@@ -58,7 +58,7 @@ priv fn serve(listener: std.os.Fd, answers: Vec<(str, str)>) -> Vec<str> needs {
 }
 
 test "signing in waits for the user, and a login is renewed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let issuer = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -91,7 +91,7 @@ test "signing in waits for the user, and a login is renewed" {
 }
 
 test "the login of codex is read from its own file" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-codex")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = gambit.paths.join(dir.path(), "auth.json")
@@ -142,7 +142,7 @@ test "remembered lists say whether a model takes images" {
 }
 
 test "windows and prices of direct models come from OpenRouter's list" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-catalog")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let mine = Keys { data_dir: dir.path().clone(), variables: [("GAMBIT_LMSTUDIO_CONTEXT_LENGTH", "9000")] }
@@ -157,5 +157,34 @@ test "windows and prices of direct models come from OpenRouter's list" {
         assert mine.cost("anthropic:claude-opus-4-5", usage) == 7.0 && mine.cost("zai:glm-5", usage) == 0.0 && mine.cost("openai:unknown", usage) == 0.0
         assert mine.cost("anthropic/claude-opus-4.5", gambit.providers.Usage { cost: 0.5, ..usage }) == 0.5
         assert plain_name("openai/gpt-5.5-2026-01-02") == "openai/gpt-5-5" && plain_name("x-latest") == "x" && plain_name("glm") == "glm"
+    }
+}
+
+test "a custom provider needs an address, not a key, and its list prices its models" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-custom")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/config.json", "{\"providers\":{\"custom\":{\"baseURL\":\"https://api.kilo.ai/api/gateway/\",\"apiKey\":\"saved\",\"allowHttp\":true}}}")?
+        let mine = Keys { data_dir: dir.path().clone(), home: "/home/u", variables: [("GAMBIT_CUSTOM_API_KEY", "outside")] }
+        assert mine.is_connected(.Custom)
+        let access = access_with(.Custom, mine.credential(.Custom) ?? Credential {})
+        assert access.base_url == "https://api.kilo.ai/api/gateway" && access.key == "saved" && access.allow_http
+        // Typing a new address keeps the key and the word about encryption.
+        let typed = mine.typed_credential(.Custom, " https://example.com/v1 ")
+        assert typed.baseURL == .Some("https://example.com/v1") && typed.apiKey == .Some("saved") && typed.allowHttp == .Some(true)
+        // The environment alone connects it, with no key at all.
+        let outside = keys([("GAMBIT_CUSTOM_BASE_URL", "https://api.kilo.ai/api/gateway")])
+        assert outside.is_connected(.Custom) && outside.is_from_outside(.Custom)
+        assert (outside.credential(.Custom) ?? Credential {}).apiKey.is_none()
+        assert keys([]).missing("custom:kilo-auto/free") == .Some("Custom provider is not connected. Use /connect custom, or set GAMBIT_CUSTOM_BASE_URL.")
+        let wished = keys([("GAMBIT_CUSTOM_BASE_URL", "http://box:8000/v1"), ("GAMBIT_CUSTOM_ALLOW_HTTP", "true")])
+        assert access_with(.Custom, wished.credential(.Custom) ?? Credential {}).allow_http
+        // Its own list says the window and the price, so a spending limit counts.
+        let price = gambit.providers.Price { input: 2.0, output: 3.0 }
+        mine.save_list(.Custom, SavedList { at: wall_ms(), models: [gambit.providers.ModelInfo { id: "custom:vendor/model", name: "M", context_length: 12_345, prices: [price] }] })
+        assert mine.window("custom:vendor/model") == 12_345
+        let usage = gambit.providers.Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 }
+        assert mine.cost("custom:vendor/model", usage) == 7.0 && mine.cost("custom:unknown", usage) == 0.0
+        assert mine.cost("custom:vendor/model", gambit.providers.Usage { cost: 0.5, ..usage }) == 0.5
     }
 }

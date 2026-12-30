@@ -4,14 +4,14 @@
 
 <img width="1760" alt="Gambit in a terminal: the start screen, a question and its answer, the model list and /context" src="docs/images/demo.webp" />
 
-[![Blood](https://img.shields.io/badge/Blood-0.0.26-8a0303?labelColor=14151a)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.27-8a0303?labelColor=14151a)](https://github.com/anomalyco/blood)
 [![License](https://img.shields.io/github/license/gambit-agent/gambit?labelColor=14151a)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/gambit-agent/gambit?labelColor=14151a)](https://github.com/gambit-agent/gambit/releases/latest)
 ![Linux, macOS and Windows](https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS%20%7C%20Windows-14151a?labelColor=14151a)
 
 Gambit reads and edits your code, runs commands, and hands work to other agents, with the model you choose. It is one program of less than 20 MB.
 
-- **Any model.** OpenRouter, TrustedRouter, OpenAI, Anthropic, ChatGPT Plus/Pro, Z.AI Coding Plan, Amazon Bedrock, or your own computer with LM Studio or Ollama.
+- **Any model.** OpenRouter, TrustedRouter, OpenAI, Anthropic, ChatGPT Plus/Pro, Z.AI Coding Plan, Amazon Bedrock, any OpenAI-compatible server you name, or your own computer with LM Studio or Ollama.
 - **Many agents.** Start one on the side, a team that shares a list of tasks, or one for each of up to 1,000 files. You can go on talking to Gambit meanwhile.
 - **You decide what it may do.** From asking about everything to asking about nothing, with rules for single commands and files. A second model can judge the doubtful calls first, and on Linux a sandbox can confine commands to your project.
 - **Undo that includes files.** `Esc Esc` takes back your last message and what Gambit changed because of it.
@@ -130,11 +130,11 @@ You can also ask Gambit. It knows its own manual: "how do I stop you from pushin
 
 - Version 0.27 is a rewrite of the TypeScript version, 0.25. `gambit update` brings you from there to here. Conversations, settings, rules and memories in `~/.gambit` go on working. Plugins and workflow scripts in JavaScript do not: both are Lua now. The [changelog](CHANGELOG.md) lists everything.
 - Blood is a young language, and nobody has audited its encryption code, which protects your API keys on their way to the provider.
-- New and little tried: the sandbox on macOS, Ollama and Amazon Bedrock, and [sharp images](docs/guide.md#images). Tell us [how they work for you](https://github.com/gambit-agent/gambit/issues).
+- New and little tried: the sandbox on macOS, Ollama, Amazon Bedrock and [custom providers](docs/configuration.md#custom-provider), and [sharp images](docs/guide.md#images). Tell us [how they work for you](https://github.com/gambit-agent/gambit/issues).
 
 ## Development
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.26.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.27.
 
 ```bash
 blood run gambit.app.main          # run from source

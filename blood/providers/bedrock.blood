@@ -321,12 +321,12 @@ pub fn region_problem(zone: str) -> Option<str> {
 }
 
 /// A request to ConverseStream, signed with the API key or SigV4.
-fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock } fails { ChatError } {
+fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> http.ClientRequest needs { std.sys.Clock, crypto.Crypto } fails { ChatError } {
     // With a key, the region is only in the address.
     if (access.key.is_empty() || !access.aws_region.is_empty()) && region_problem(access.aws_region) is .Some(why) {
         fail ChatError.Refused { detail: why.clone() }
     }
-    let encoded = encode_aws(model.name, false)
+    let encoded = encode_aws(model.name)
     let url = "${trim_slash(access.base_url)}/model/${encoded}/converse-stream"
     let body = bedrock_body(request, model)
     let request_out = with_header(http.ClientRequest.post(url), "User-Agent", "gambit")?
@@ -339,7 +339,7 @@ fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> ht
         }
         let date = amz_date(std.sys.Clock.wall())
         let signed = request_out
-        for (name, value) in sigv4_headers("POST", url, body, access, BEDROCK_SERVICE, date) {
+        for (name, value) in sigv4_headers("POST", url, body, access, BEDROCK_SERVICE, date)? {
             signed = with_header(signed, name, value)?
         }
         signed
@@ -612,6 +612,7 @@ struct BedrockProfileList {
 }
 
 fn bedrock_get(url: str, access: Access, date: str) -> (u16, str) needs {
+    crypto.Crypto,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -627,13 +628,13 @@ fn bedrock_get(url: str, access: Access, date: str) -> (u16, str) needs {
             fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
         }
         let signed = request
-        for (name, value) in sigv4_headers("GET", url, "", access, BEDROCK_SERVICE, date) {
+        for (name, value) in sigv4_headers("GET", url, "", access, BEDROCK_SERVICE, date)? {
             signed = with_header(signed, name, value)?
         }
         signed
     }
     request.timeout = http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 30_000 }
-    let stream = http.HttpStream.open(request, transport(.Bedrock, url)) catch { error => fail ChatError.Http { detail: error.describe() } }
+    let stream = http.HttpStream.open(request, transport(.Bedrock, Access { base_url: url.clone() })) catch { error => fail ChatError.Http { detail: error.describe() } }
     let status = stream.status()
     let body = try stream.read_all_text()
     http.HttpStream.close(move stream)
@@ -645,6 +646,7 @@ fn bedrock_get(url: str, access: Access, date: str) -> (u16, str) needs {
 
 /// Models the account may use: foundation models that stream text, and inference profiles.
 fn bedrock_list_models(access: Access) -> Vec<ModelInfo> needs {
+    crypto.Crypto,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,

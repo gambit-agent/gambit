@@ -6,6 +6,11 @@ const REVIEW_WIDTH: u64 = 5
 /// How long a review that is stopped may take to put together what it has.
 const LAST_WORDS_NS: u64 = 5_000_000_000
 
+/// How many percent of the time and the money that are left go to looking for problems, and then to checking them. The
+/// rest is for the report.
+const LOOKING: u64 = 60
+const CHECKING: u64 = 60
+
 const STILL_RUNNING: str = "The review is still running in the background. Its result will be reported when it finishes."
 
 /// The tool an agent gives its answer with, when a program reads it.
@@ -18,6 +23,8 @@ struct Helped {
     name: str,
     answer: str,
     error: str,
+    /// Why it had to answer, or was stopped, before it was done.
+    hurried: Option<Hurry> = .None,
 }
 
 fn Board.change_review(board: Board, number: u64, edit: |mut ReviewWork| -> ()) {
@@ -30,8 +37,33 @@ fn Board.change_review(board: Board, number: u64, edit: |mut ReviewWork| -> ()) 
     }
 }
 
+/// What the helpers of one part of a review may use up before they have to answer. 0 for no limit.
+@derive(Copy)
+struct Share {
+    answer_by: u64 = 0,
+    /// They are stopped then, if they have not answered.
+    stop_by: u64 = 0,
+    cost: f64 = 0.0,
+}
+
+/// `percent` of the time and the money that are left. What is not used goes to the parts that follow.
+fn share_of(config: AgentConfig, now: u64, spent: f64, percent: u64) -> Share {
+    let share = Share {}
+    if config.ends_at > 0 {
+        let left = config.ends_at - std.num.min(now, config.ends_at)
+        share.answer_by = std.num.max(now + left * percent / 100, 1)
+        // A model can still be thinking when it should answer.
+        share.stop_by = share.answer_by + left / 10
+    }
+    if config.max_cost is .Some(most) {
+        // Never 0, which would be no limit.
+        share.cost = std.num.max(spent + (most - spent) * percent.to_f64() / 100.0, 0.000_001)
+    }
+    share
+}
+
 /// Has an agent work on each prompt, and waits for all of them.
-fn run_helpers(board: Board, number: u64, task: Task, config: AgentConfig, names: Vec<str>, prompts: Vec<str>, answer: gambit.providers.ToolDef) -> Vec<Helped> needs { std.sys.Fs, std.sys.Random } {
+fn run_helpers(board: Board, number: u64, task: Task, config: AgentConfig, names: Vec<str>, prompts: Vec<str>, answer: gambit.providers.ToolDef, share: Share) -> Vec<Helped> needs { std.sys.Fs, std.sys.Random } {
     let ids: Vec<str> = []
     let out: Vec<Helped> = []
     let cfg = AgentConfig { me: task.id.clone(), ends_with_turn: false, ..config.clone() }
@@ -40,7 +72,7 @@ fn run_helpers(board: Board, number: u64, task: Task, config: AgentConfig, names
         match try prepare_agent(cfg, [], args, false, "${task.id}/${names[i][0..1]}", REVIEW_WIDTH) {
             .Ok((helper, work)) => {
                 ids.push(helper.id.clone())
-                board.add(helper, Work.Agent(AgentWork { config: AgentConfig { answer: .Some(answer.clone()), ..work.config.clone() }, ..work }))
+                board.add(helper, Work.Agent(AgentWork { config: AgentConfig { answer: .Some(answer.clone()), answer_by: share.answer_by, answer_at_cost: share.cost, ..work.config.clone() }, ..work }))
             }
             .Err(error) => {
                 ids.push("")
@@ -48,9 +80,11 @@ fn run_helpers(board: Board, number: u64, task: Task, config: AgentConfig, names
             }
         }
     }
+    let is_cut = false
     while ids.any({ id => if board.task(id) is .Some(helper) { !helper.status.is_over() } else { false } }) {
         board.pause()
-        if board.is_stopped(number) {
+        is_cut = share.stop_by > 0 && std.perf.now_ns() >= share.stop_by
+        if is_cut || board.is_stopped(number) {
             for id in ids {
                 board.stop(id)
             }
@@ -60,7 +94,7 @@ fn run_helpers(board: Board, number: u64, task: Task, config: AgentConfig, names
         if board.task(ids[i]) is .Some(helper) {
             let is_done = helper.status is .Completed
             let error = if is_done { "" } else if helper.error.is_empty() { "it was stopped" } else { helper.error.clone() }
-            out.push(Helped { name: names[i].clone(), answer: if is_done { board.output(ids[i]) } else { "" }, error })
+            out.push(Helped { name: names[i].clone(), answer: if is_done { board.output(ids[i]) } else { "" }, error, hurried: if !is_done && is_cut { .Some(.Limit) } else { helper.hurried } })
         }
     }
     out
@@ -74,13 +108,29 @@ fn numbered(word: str, count: u64) -> Vec<str> {
     out
 }
 
+/// Why a review is not complete, or empty. `is_over` when the time of the run is up.
+priv fn why_incomplete(is_stopped: bool, is_over: bool, helped: Vec<Helped>) -> str {
+    if (is_stopped && is_over) || helped.any({ one => one.hurried == .Some(.Limit) }) {
+        "The time or the money for the review was used up before everything was looked at."
+    } else if is_stopped {
+        "The review was interrupted before it finished."
+    } else if helped.any({ one => one.hurried == .Some(.Steps) }) {
+        "An agent had used up its steps, and had to answer before it was done."
+    } else {
+        ""
+    }
+}
+
 /// Looks for problems, has them checked, and answers with the result.
 fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan, config: AgentConfig) -> gambit.review.Result needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let root = config.workspace.root.clone()
     let before = gambit.review.snapshot(root, config.git)
-    let prompts = plan.assignments()
+    let limited = AgentConfig { max_steps: std.num.min(config.max_steps, plan.steps()), ..config.clone() }
+    let prompts = plan.assignments(limited.max_steps)
+    let share = share_of(config, std.perf.now_ns(), cost_so_far(config, .Some(board), 0.0), LOOKING)
     board.note_progress(number, if prompts.len() == 1 { "A reviewer looks for problems" } else { "${prompts.len()} reviewers look for problems" })
-    let answers: Vec<gambit.review.Answer> = run_helpers(board, number, task, config, numbered("Reviewer", prompts.len()), prompts, answer_def<gambit.review.ReviewerArgs>()).map { helped => gambit.review.read_answer(helped.name, helped.answer) }
+    let helped = run_helpers(board, number, task, limited, numbered("Reviewer", prompts.len()), prompts, answer_def<gambit.review.ReviewerArgs>(), share)
+    let answers: Vec<gambit.review.Answer> = helped.map { one => gambit.review.read_answer(one.name, one.answer) }
     let findings = gambit.review.merge_answers(answers)
     let checks = gambit.review.Checks {}
     if !findings.is_empty() && !board.is_stopped(number) {
@@ -89,14 +139,16 @@ fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan
         let all_ids: Vec<Vec<str>> = groups.map { group => group.map { at => gambit.review.finding_id(at) } }
         let asked: Vec<str> = []
         for i in 0..groups.len() {
-            asked.push(plan.check_prompt(groups[i].map({ at => findings[at].clone() }), all_ids[i]))
+            asked.push(plan.check_prompt(groups[i].map({ at => findings[at].clone() }), all_ids[i], limited.max_steps))
         }
-        let checked = run_helpers(board, number, task, config, numbered("Checker", groups.len()), asked, answer_def<gambit.review.CheckerArgs>())
+        let rest = share_of(config, std.perf.now_ns(), cost_so_far(config, .Some(board), 0.0), CHECKING)
+        let checked = run_helpers(board, number, task, limited, numbered("Checker", groups.len()), asked, answer_def<gambit.review.CheckerArgs>(), rest)
         for i in 0..checked.len() {
             checks.add(all_ids[i], checked[i].answer)
         }
+        helped.append_move(checked)
     }
-    let interrupted = if board.is_stopped(number) { "The review was interrupted before it finished." } else { "" }
+    let interrupted = why_incomplete(board.is_stopped(number), config.is_late(), helped)
     gambit.review.conclude(plan, answers, findings, checks, gambit.review.changed_since(root, before, config.git), interrupted)
 }
 
@@ -108,8 +160,14 @@ fn carry_review(board: Board, number: u64, task: Task, work: ReviewWork) needs {
         return board.finish(number, .Completed, std.json.encode(result), "", std.sys.Clock.now())
     }
     board.note_progress(number, "Looking whether the fixes are in place")
-    let helped = run_helpers(board, number, task, work.config, ["Verify fixes"], [gambit.review.verify_prompt(work.plan.target, work.fixed)], answer_def<gambit.review.VerifyArgs>())
+    let limited = AgentConfig { max_steps: std.num.min(work.config.max_steps, work.plan.steps()), ..work.config.clone() }
+    let helped = run_helpers(board, number, task, limited, ["Verify fixes"], [gambit.review.verify_prompt(work.plan.target, work.fixed, limited.max_steps)], answer_def<gambit.review.VerifyArgs>(), share_of(work.config, std.perf.now_ns(), cost_so_far(work.config, .Some(board), 0.0), LOOKING))
     let verification = gambit.review.read_verification(work.fixed, helped[0].answer, helped[0].error)
+    let why = why_incomplete(board.is_stopped(number), work.config.is_late(), helped)
+    if verification.complete && !why.is_empty() {
+        verification.complete = false
+        verification.incompleteReason = why
+    }
     board.finish(number, .Completed, std.json.encode(verification), "", std.sys.Clock.now())
 }
 
@@ -226,11 +284,23 @@ pub fn run_turn(
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
     let text = prompt
+    let report: Option<str> = .None
     if review is .Some(plan) {
         messages.push(gambit.providers.user_message(std.mem.take(mut text)))
-        messages.append_move(call_review(cfg, board, plan, []))
+        let made = call_review(cfg, board, plan, [])
+        if !plan.fix && result_of(made[made.len() - 1].content ?? "") is .Some(result) {
+            report = .Some(result.text())
+        }
+        messages.append_move(made)
     }
     let outcome = run_prompt(cfg, .Some(board), messages, text)
+    // Nobody can ask for it again after this turn, so what was found comes without the model's words.
+    if cfg.ends_with_turn && outcome.error is .Some(why) && report is .Some(found) {
+        let said = "${found}\n\nThis is the plain result, because the report could not be written: ${why}."
+        Frontend.show(Event.Text { text: said.clone() })
+        Frontend.show(Event.Said { text: said.clone() })
+        return RunOutcome { text: said, error: .None, ..outcome }
+    }
     if outcome.error.is_some() || outcome.interrupted || board.has_mail(cfg.me) {
         return outcome
     }

@@ -16,17 +16,17 @@ All pictures show the same conversation.
 
 ## Dark
 
-### Gambit Dark
-
-`gambit-dark`. The one Gambit starts with.
-
-![The same conversation in Gambit Dark](images/theme-gambit-dark.png)
-
 ### Dark Blood
 
-`dark-blood`. Near black with one red, after the website of the language Gambit is written in. Most pictures in these guides use it.
+`dark-blood`. The one Gambit starts with. Near black with one red, after the website of the language Gambit is written in. Most pictures in these guides use it.
 
 ![The same conversation in Dark Blood](images/theme-dark-blood.png)
+
+### Gambit Dark
+
+`gambit-dark`
+
+![The same conversation in Gambit Dark](images/theme-gambit-dark.png)
 
 ### GitHub Dark
 

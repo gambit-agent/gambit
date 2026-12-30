@@ -6,11 +6,12 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 
 | Entry | Default | Meaning |
 |---|---|---|
-| `theme` | `"gambit-dark"` | `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `dark-blood` |
+| `theme` | `"dark-blood"` | `dark-blood`, `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha` |
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use the language servers that are installed |
+| `updateCheck` | `true` | Look for a newer release when the terminal UI starts, by asking GitHub |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
@@ -19,7 +20,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `imageProtocol` | `"blocks"` | How images are drawn: `blocks`, `auto`, `kitty` or `sixel` |
 | `providers` | `{}` | Keys and logins, see below |
 
-`maxDepth` and `animations` of earlier versions have no effect in this one.
+`maxDepth` and `animations` of earlier versions have no effect in this one. `skippedUpdate` is written by Gambit: the release the user skipped. Take it out to be told about that one again.
 
 ```json
 {
@@ -27,12 +28,13 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
   "spendingLimit": 5,
   "providers": {
     "openrouter": { "apiKey": "...", "baseURL": null },
-    "lmstudio": { "apiKey": null, "baseURL": "http://localhost:1234/v1" }
+    "lmstudio": { "apiKey": null, "baseURL": "http://localhost:1234/v1" },
+    "custom": { "baseURL": "https://api.kilo.ai/api/gateway", "apiKey": null }
   }
 }
 ```
 
-A key or address in `providers` comes before the environment. Bedrock also needs a region, from `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile. The entries are read for every request, so a change applies at once. `chatgpt` also has `accessToken`, `refreshToken`, `expiresAt` and `accountId`; do not write those by hand, use `/connect chatgpt`.
+A key or address in `providers` comes before the environment. Bedrock also needs a region, from `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile. The entries are read for every request, so a change applies at once. `chatgpt` also has `accessToken`, `refreshToken`, `expiresAt` and `accountId`; do not write those by hand, use `/connect chatgpt`. `custom` is any OpenAI-compatible server: `baseURL` connects it, `apiKey` is optional, and `"allowHttp": true` lets its address go without encryption away from this computer. Its models, windows and prices come from `GET <baseURL>/models`.
 
 | Provider | Model ids | From the environment |
 |---|---|---|
@@ -45,6 +47,7 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 | `lmstudio` | `lmstudio:<model>` | `LMSTUDIO_BASE_URL` |
 | `ollama` | `ollama:<model>` | `OLLAMA_HOST` |
 | `bedrock` | `bedrock:<model or profile id>` | `AWS_BEARER_TOKEN_BEDROCK`; `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; or `AWS_PROFILE` |
+| `custom` | `custom:<model>` | `GAMBIT_CUSTOM_BASE_URL`; `GAMBIT_CUSTOM_API_KEY` when the server wants one; `GAMBIT_CUSTOM_ALLOW_HTTP` |
 
 `codex/<model>` uses the login of the `codex` program: `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_ACCESS_TOKEN`, or the file in `CODEX_AUTH_FILE` (`~/.codex/auth.json`).
 
@@ -58,7 +61,7 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `TRUSTEDROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `TRUSTEDROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `GAMBIT_CUSTOM_BASE_URL`, `GAMBIT_CUSTOM_API_KEY`, `GAMBIT_CUSTOM_ALLOW_HTTP`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
 
 | Variable | Meaning |
 |---|---|

@@ -1,5 +1,9 @@
 /// Signing in to MCP servers with OAuth: discovery, client registration, PKCE, the loopback
 /// redirect, and exchanging the code for tokens. The specification is MCP 2026-07-28.
+///
+/// Requests, challenges and the redirect are written and checked by Blood's `mcp.oauth`. What
+/// authorization servers answer is read here: they send `null` for what they do not have, or
+/// numbers as text, and `mcp.oauth` takes no such document.
 namespace gambit.mcp
 
 /// How long a sign-in waits for the browser or for a pasted address.
@@ -277,204 +281,54 @@ pub fn canonical_resource(url: str) -> str {
     "${parts.scheme}://${authority}${path}${query}"
 }
 
-fn origin_of(parts: UrlParts) -> str { "${parts.scheme}://${parts.authority}" }
-
-fn form_encode(value: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, value, .Form)
-    out
+/// `mcp.oauth` takes HTTP only for `localhost`, `127.0.0.1` and `[::1]`. An address with another name of
+/// this computer, such as `app.localhost`, is shown to it as HTTPS. What it makes of it goes back to
+/// HTTP then: see `like` and `with_resource_like`.
+fn for_oauth(url: str) -> str {
+    let is_taken = (try mcp.oauth.canonical_resource_uri(url)).is_ok()
+    if !is_taken && url_is_loopback(url) && std.text.lower(url).starts_with("http://") { "https${url[4..]}" } else { url.clone() }
 }
 
-fn query_encode(value: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, value, .Component)
-    out
-}
+fn like(url: str, made: str) -> str { if for_oauth(url) != url { "http${made[5..]}" } else { made.clone() } }
 
-fn form_body(fields: Vec<(str, str)>) -> http.ClientBody {
-    let out = ""
-    for (name, value) in fields {
-        if !out.is_empty() {
-            out.push("&")
-        }
-        out.push("${form_encode(name)}=${form_encode(value)}")
-    }
-    .Text { data: out }
-}
+/// The same for the address of the server within a form or a query.
+fn with_resource_like(resource: str, made: str) -> str { if for_oauth(resource) != resource { made.replace("&resource=https%3A", "&resource=http%3A") } else { made.clone() } }
 
-fn with_query(endpoint: str, params: Vec<(str, str)>) -> str {
-    let out = endpoint.clone()
-    let sep = if out.contains("?") { "&" } else { "?" }
-    out.push(sep)
-    for i in 0..params.len() {
-        if i > 0 {
-            out.push("&")
-        }
-        let (name, value) = params[i].clone()
-        out.push("${query_encode(name)}=${query_encode(value)}")
-    }
-    out
-}
+/// Where the sign-in information of a server can be.
+fn resource_metadata_urls(server_url: str) -> Vec<str> { (mcp.oauth.protected_resource_metadata_urls(for_oauth(server_url)) ?? []).map { one => like(server_url, one) } }
 
-/// The parameters of a query string, or of a full redirect address. Values are decoded as a web
-/// form decodes them.
-fn query_params(address: str) -> Vec<(str, str)> {
-    let marked: Option<u64> = try { Option<u64>.Some(address.find("?")?) } catch { std.NotFound { .. } => Option<u64>.None }
-    let trimmed = address.trim().clone()
-    let is_query = marked.is_none() && trimmed.contains("=")
-    let mark = match marked {
-        .Some(found) => found,
-        .None => if is_query { address.len() } else { return [] },
-    }
-    let after: view str = if is_query { trimmed } else { address[mark + 1..] }
-    let hash = after.find("#") ?? after.len()
-    let query = after[0..hash].clone()
-    let start = if query.starts_with("?") { 1 } else { 0 }
-    let tail = query[start..].clone()
-    let out: Vec<(str, str)> = []
-    for part in tail.split("&") {
-        if part.is_empty() {
-            continue
-        }
-        let eq = part.find("=") ?? part.len()
-        let raw_name = part[0..eq].clone()
-        let raw_value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
-        let name = ""
-        let ok_name = try { std.enc.push_percent_decode_form(mut name, raw_name)?; true } catch { std.Malformed { .. } => false }
-        let value = ""
-        let ok_value = try { std.enc.push_percent_decode_form(mut value, raw_value)?; true } catch { std.Malformed { .. } => false }
-        out.push((if ok_name { name } else { raw_name.clone() }, if ok_value { value } else { raw_value.clone() }))
-    }
-    out
-}
+/// Where the metadata of an authorization server can be.
+fn server_metadata_urls(issuer: str) -> Vec<str> { (mcp.oauth.auth_server_metadata_urls(for_oauth(issuer)) ?? []).map { one => like(issuer, one) } }
 
-fn param_of(params: Vec<(str, str)>, name: str) -> Option<str> {
-    for (key, value) in params {
-        if key == name {
-            return .Some(value.clone())
-        }
-    }
-    .None
-}
+fn oauth_error(error: mcp.oauth.Error) -> McpError { failed("the sign-in cannot go on: ${error.message}.") }
 
-/// The pieces of a `WWW-Authenticate` header: one for each challenge, split at commas that are
-/// not inside quotes.
-fn challenge_pieces(header: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let quoted = false
-    let start = 0
-    for i in 0..header.len() {
-        let c = header.byte(i)
-        if c == '"' && (i == 0 || header.byte(i - 1) != '\\') {
-            quoted = !quoted
-        }
-        if c == ',' && !quoted {
-            out.push(header[start..i].trim().clone())
-            start = i + 1
-        }
-    }
-    let last = header[start..header.len()].trim()
-    if !last.is_empty() {
-        out.push(last)
-    }
-    out
-}
-
-/// The parameters after the scheme of one challenge.
-fn challenge_values(text: str) -> Challenge {
-    let out = Challenge {}
-    let bytes = std.bytes.Bytes.new()
-    let i = 0
-    while i < text.len() {
-        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
-            i += 1
-        }
-        if i >= text.len() {
-            break
-        }
-        let name_start = i
-        while i < text.len() {
-            let c = text.byte(i)
-            if c == '=' || c == ',' || c == ' ' || c == '\t' {
-                break
-            }
-            i += 1
-        }
-        let plain = std.text.lower(text[name_start..i].clone())
-        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
-            i += 1
-        }
-        if i >= text.len() || text.byte(i) != '=' {
-            while i < text.len() && text.byte(i) != ',' {
-                i += 1
-            }
-            i += 1
-            continue
-        }
-        i += 1
-        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
-            i += 1
-        }
-        bytes.clear()
-        if i < text.len() && text.byte(i) == '"' {
-            i += 1
-            while i < text.len() && text.byte(i) != '"' {
-                if text.byte(i) == '\\' && i + 1 < text.len() {
-                    i += 1
-                }
-                bytes.push_byte(text.byte(i))
-                i += 1
-            }
-            if i < text.len() {
-                i += 1
-            }
-        } else {
-            let value_start = i
-            while i < text.len() && text.byte(i) != ',' && text.byte(i) != ' ' && text.byte(i) != '\t' {
-                i += 1
-            }
-            bytes.push_str(text[value_start..i])
-        }
-        let value = std.text.from_utf8_lossy(bytes)
-        match plain {
-            "resource_metadata" => out.resource_metadata = .Some(value),
-            "scope" => out.scope = value,
-            "error" => out.error = value,
-            _ => (),
-        }
-        while i < text.len() && text.byte(i) != ',' {
-            i += 1
-        }
-        i += 1
-    }
-    out
-}
-
-/// The parameters of the `Bearer` challenges of a `WWW-Authenticate` header. Challenges and
-/// their parameters are both separated by commas; what tells them apart is that a challenge
-/// begins with a scheme. A word inside the quoted value of another scheme is not a scheme.
+/// The `Bearer` challenges of one `WWW-Authenticate` header. One that cannot be read says nothing:
+/// then the well-known addresses are tried.
 fn parse_challenge(header: str) -> Challenge {
-    let values = ""
-    let scheme = ""
-    for piece in challenge_pieces(header) {
-        let space: Option<u64> = try { Option<u64>.Some(piece.find(" ")?) } catch { std.NotFound { .. } => Option<u64>.None }
-        let equals: Option<u64> = try { Option<u64>.Some(piece.find("=")?) } catch { std.NotFound { .. } => Option<u64>.None }
-        let starts_scheme = equals.is_none() || (space is .Some(at) && at < (equals ?? 0))
-        let rest = if starts_scheme {
-            let name_end = space ?? piece.len()
-            scheme = std.text.lower(piece[0..name_end].trim().clone())
-            piece[name_end..].trim().clone()
-        } else {
-            piece.clone()
-        }
-        if scheme == "bearer" && !rest.is_empty() {
-            if !values.is_empty() {
-                values.push(",")
+    // One address that `mcp.oauth` does not take would cost the whole header.
+    let parts = header.split("\"")
+    let named: Vec<str> = parts.filter { part => for_oauth(part) != part }
+    let shown = std.text.join(parts.map { part => for_oauth(part) }, "\"")
+    let out = Challenge {}
+    for one in mcp.oauth.parse_www_authenticate(shown) ?? [] {
+        let where = one.resource_metadata.clone()
+        for url in named {
+            if where == .Some(for_oauth(url)) {
+                where = .Some(url.clone())
             }
-            values.push(rest)
         }
+        out = out.or(Challenge { resource_metadata: where, scope: (one.scope ?? "").clone(), error: (one.error ?? "").clone() })
     }
-    challenge_values(values)
+    out
+}
+
+/// Both together. What the first says counts.
+fn Challenge.or(first: Challenge, second: Challenge) -> Challenge {
+    Challenge {
+        resource_metadata: if first.resource_metadata.is_some() { first.resource_metadata.clone() } else { second.resource_metadata.clone() },
+        scope: if first.scope.is_empty() { second.scope.clone() } else { first.scope.clone() },
+        error: if first.error.is_empty() { second.error.clone() } else { first.error.clone() },
+    }
 }
 
 /// What a request that runs in a task of its own answered, or nothing once `stopped` says so: that
@@ -497,11 +351,10 @@ fn probe_challenge(server: Server, stopped: || -> bool) -> Challenge needs {
     std.sys.Clock,
     http.HostLookup,
 } {
-    let line = request_line(1, "server/discover", dress(empty_object(), .Modern))
     // What the server answers is only a hint: without a challenge, the well-known addresses are tried.
     let answers = std.sync.Channel.new<Challenge>(1)
     let found = scope {
-        let asking = fork { let _ = answers.send(ask_challenge(server, line)) }
+        let asking = fork { let _ = answers.send(ask_challenge(server)) }
         let found = await_answer(answers, stopped)
         std.tasks.Task.cancel(move asking)
         found
@@ -510,15 +363,23 @@ fn probe_challenge(server: Server, stopped: || -> bool) -> Challenge needs {
     found ?? Challenge {}
 }
 
-fn ask_challenge(server: Server, line: str) -> Challenge needs {
+/// The first message to a server.
+fn first_post() -> Posted fails { McpError } {
+    let client = new_client()?
+    start(mut client)?
+    let letters = client.take_outbound()
+    let letter = letters.pop() catch { _ => fail failed("there is nothing to ask the server") }
+    Posted { letter }
+}
+
+fn ask_challenge(server: Server) -> Challenge needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
 } {
-    let reply = send(server, Posted { line: line.clone(), method: "server/discover", era: .Modern }, .None, START_MS, { => false }) catch { McpError { .. } => return Challenge {} }
-    parse_challenge(reply.challenge)
+    try { send(server, first_post()?, .None, START_MS, { => false })?.challenge } catch { McpError { .. } => Challenge {} }
 }
 
 /// One request to the authorization server. Only a loopback address may use HTTP.
@@ -624,35 +485,20 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
     http.HostLookup,
 } {
     let candidates: Vec<str> = []
-    if challenge.resource_metadata is .Some(where) {
-        if !endpoint_allowed(where, allow_loopback) {
+    if challenge.resource_metadata is .Some(named) {
+        if !endpoint_allowed(named, allow_loopback) {
             return .Err(failed("the server points at sign-in information that is not allowed."))
         }
-        candidates.push(where.clone())
-    } else if split_url(server_url) is .Some(parts) {
-        let base = origin_of(parts)
-        let path = if parts.path.is_empty() || parts.path == "/" { "" } else { parts.path.clone() }
-        if !path.is_empty() {
-            candidates.push("${base}/.well-known/oauth-protected-resource${path}")
+        candidates.push(named.clone())
+    }
+    // A challenge names one address; when that one has no metadata, the well-known ones are tried.
+    for one in resource_metadata_urls(server_url) {
+        if !candidates.contains(one) {
+            candidates.push(one.clone())
         }
-        candidates.push("${base}/.well-known/oauth-protected-resource")
     }
     if candidates.is_empty() {
         return .Err(failed("the server's address cannot be used to find its sign-in information."))
-    }
-    // A challenge names one address; when that one has no metadata, the well-known ones are tried.
-    if challenge.resource_metadata is .Some(named) {
-        if split_url(server_url) is .Some(server_parts) {
-            let root_metadata = "${origin_of(server_parts)}/.well-known/oauth-protected-resource"
-            let base = origin_of(server_parts)
-            if named != root_metadata {
-                let path = if server_parts.path.is_empty() || server_parts.path == "/" { "" } else { server_parts.path.clone() }
-                if !path.is_empty() {
-                    candidates.push("${base}/.well-known/oauth-protected-resource${path}")
-                }
-                candidates.push(root_metadata)
-            }
-        }
     }
     let found: Option<ResourceInfo> = .None
     for where in candidates {
@@ -694,29 +540,6 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
     .Ok(info)
 }
 
-/// The metadata URLs to try for an issuer, in the order of the specification.
-fn metadata_urls(issuer: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let .Some(parts) = split_url(issuer) else { return out }
-    let base = origin_of(parts)
-    let path = if parts.path.is_empty() || parts.path == "/" {
-        ""
-    } else if parts.path.ends_with("/") {
-        parts.path[0..parts.path.len() - 1].clone()
-    } else {
-        parts.path.clone()
-    }
-    if path.is_empty() {
-        out.push("${base}/.well-known/oauth-authorization-server")
-        out.push("${base}/.well-known/openid-configuration")
-    } else {
-        out.push("${base}/.well-known/oauth-authorization-server${path}")
-        out.push("${base}/.well-known/openid-configuration${path}")
-        out.push("${base}${path}/.well-known/openid-configuration")
-    }
-    out
-}
-
 /// Authorization server metadata, from OAuth or OpenID discovery, with its issuer checked and
 /// PKCE required.
 fn server_info(issuer: str, allow_loopback: bool, stopped: || -> bool) -> Result<ServerInfo, McpError> needs {
@@ -733,7 +556,7 @@ fn server_info(issuer: str, allow_loopback: bool, stopped: || -> bool) -> Result
     if !endpoint_allowed(issuer, allow_loopback) {
         return .Err(failed("the authorization server's issuer is not allowed."))
     }
-    let urls = metadata_urls(issuer)
+    let urls = server_metadata_urls(issuer)
     if urls.is_empty() {
         return .Err(failed("the authorization server's issuer cannot be used."))
     }
@@ -806,16 +629,6 @@ fn client_metadata_url(server: Server) -> Option<str> {
     .None
 }
 
-@derive(std.Json)
-struct ClientDocument {
-    client_name: str,
-    redirect_uris: Vec<str>,
-    grant_types: Vec<str>,
-    response_types: Vec<str>,
-    token_endpoint_auth_method: str,
-    application_type: str,
-}
-
 /// The client to sign in with, in the order the specification gives: the client id in the server's
 /// settings, a Client ID Metadata Document, a registration saved before, or dynamic registration. A new
 /// registration is saved with the sign-in: one that is given up must not touch the login there is.
@@ -840,15 +653,8 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
     let .Some(register) = info.registration_endpoint else {
         return .Err(failed("the authorization server has no way to register Gambit. Set auth.clientId in mcp-servers.json."))
     }
-    let doc = ClientDocument {
-        client_name: "Gambit",
-        redirect_uris: [redirect_uri.clone()],
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-        application_type: "native",
-    }
-    let body: http.ClientBody = .Json { data: std.json.encode(doc) }
+    let doc = mcp.oauth.encode_dcr_request(mcp.oauth.DcrRequest { client_name: "Gambit", redirect_uris: [redirect_uri.clone()] }) catch { error => return .Err(oauth_error(error)) }
+    let body: http.ClientBody = .Json { data: doc }
     let answer = match web_call(true, register, [("Content-Type", "application/json")], .Some(body), allow_loopback, stopped) {
         .Ok(got) => got,
         .Err(error) => return .Err(error),
@@ -865,17 +671,13 @@ fn choose_client(dir: str, server: Server, info: ServerInfo, resource: str, redi
 }
 
 /// A random code verifier and its S256 challenge.
-struct Verifier {
-    verifier: str,
-    challenge: str,
-}
-
-fn make_verifier() -> Result<Verifier, McpError> needs { std.sys.Random } {
+fn make_verifier() -> Result<mcp.oauth.Pkce, McpError> needs { std.sys.Random } {
     let bytes = std.sys.Random.bytes(32) catch { _ => return .Err(failed("the sign-in could not be started: there are no random numbers.")) }
-    let verifier = std.enc.base64_str(bytes, .UrlNoPad)
-    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
-    let challenge = std.enc.base64_str(digest, .UrlNoPad)
-    .Ok(Verifier { verifier, challenge })
+    let entropy: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        entropy[i] = bytes[i]
+    }
+    .Ok(mcp.oauth.Pkce.from_entropy(entropy))
 }
 
 fn make_state() -> Result<str, McpError> needs { std.sys.Random } {
@@ -893,20 +695,17 @@ fn scope_to_ask(challenge: Challenge, info: ResourceInfo, saved: Option<TokenEnt
     }
 }
 
-fn build_authorize_url(info: ServerInfo, client: ClientInfo, redirect_uri: str, verifier: Verifier, state: str, resource: str, scope: str) -> str {
-    let params: Vec<(str, str)> = [
-        ("response_type", "code"),
-        ("client_id", client.client_id.clone()),
-        ("redirect_uri", redirect_uri.clone()),
-        ("code_challenge", verifier.challenge.clone()),
-        ("code_challenge_method", "S256"),
-        ("state", state.clone()),
-        ("resource", resource.clone()),
-    ]
-    if !scope.is_empty() {
-        params.push(("scope", scope.clone()))
-    }
-    with_query(info.authorization_endpoint, params)
+fn build_authorize_url(info: ServerInfo, client: ClientInfo, redirect_uri: str, verifier: mcp.oauth.Pkce, state: str, resource: str, scope: str) -> str fails { mcp.oauth.Error } {
+    let made = mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+        authorization_endpoint: for_oauth(info.authorization_endpoint),
+        client_id: client.client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        code_challenge: verifier.challenge.clone(),
+        state: state.clone(),
+        resource: for_oauth(resource),
+        scope: .Some(scope.clone()),
+    })?
+    with_resource_like(resource, like(info.authorization_endpoint, made))
 }
 
 /// Starts a sign-in: finds the authorization server, registers a client, opens the loopback
@@ -1014,7 +813,7 @@ fn prepare_login(dir: str, server: Server, url: str, resource: str, state: str, 
     }
     let scope = if same_issuer { scope_to_ask(challenge, info, saved) } else { scope_to_ask(challenge, info, .None) }
     let audience = info.resource.clone()
-    let made_url = build_authorize_url(meta, client, redirect_uri, verifier, state, audience, scope)
+    let made_url = build_authorize_url(meta, client, redirect_uri, verifier, state, audience, scope) catch { error => fail oauth_error(error) }
     let pending = Pending {
         name: server.name.clone(),
         resource: resource.clone(),
@@ -1155,10 +954,10 @@ pub fn Login.poll(login: Login, dir: str) -> LoginPoll needs {
         answer_page(move client, .NotHere)
         return .Waiting
     }
-    let params = query_params(target)
-    let state = param_of(params, "state") ?? ""
-    if state != login.pending.state {
-        answer_page(move client, .Mistaken)
+    // Any page can call this address. Only one that knows the state may end the sign-in.
+    if (try login.pending.read_redirect(target)) is .Err(error) && (error.kind is .StateMismatch || error.kind is .InvalidCallback) {
+        let why = if error.kind is .StateMismatch { "it does not belong to the sign-in that Gambit is waiting for (wrong state)" } else { error.message.clone() }
+        answer_page(move client, .Mistaken { why })
         return .Waiting
     }
     match complete_from(dir, login.resource, login.pending, target) {
@@ -1246,6 +1045,14 @@ pub fn finish_login(dir: str, resource: str, address: str) -> Result<str, McpErr
     complete_from(dir, resource, pending, address)
 }
 
+fn Pending.read_redirect(pending: Pending, address: str) -> mcp.oauth.CallbackResponse fails { mcp.oauth.Error } { mcp.oauth.validate_callback(address.trim(), pending.state, pending.issuer, pending.wants_iss)? }
+
+/// How a client says who it is.
+fn credentials(client_id: str, secret: Option<str>) -> mcp.oauth.ClientCredentials {
+    let has_secret = !(secret ?? "").is_empty()
+    mcp.oauth.ClientCredentials { client_id: client_id.clone(), client_secret: secret.clone(), auth_method: if has_secret { .ClientSecretPost } else { .Public } }
+}
+
 /// The token exchange and its checks. The lock of this server makes sure that one code is exchanged
 /// once; the store's lock is held only around the writing.
 fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Result<str, McpError> needs {
@@ -1257,28 +1064,17 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
     http.HostLookup,
     std.sys.Fs,
 } {
-    let params = query_params(address)
-    // RFC 9207: validate `iss` before touching any error the response may hold.
-    let iss = param_of(params, "iss")
-    if pending.wants_iss && iss.is_none() {
-        return .Err(failed("The authorization server did not say who issued this sign-in."))
+    let response = pending.read_redirect(address) catch {
+        error => return .Err(failed(match error.kind {
+            .MissingIssuer => "The authorization server did not say who issued this sign-in.",
+            .IssuerMismatch => "The sign-in came from a different authorization server than expected.",
+            .StateMismatch => "The sign-in response does not match this request (wrong state).",
+            _ => "The sign-in response cannot be used: ${error.message}.",
+        }))
     }
-    if iss is .Some(given) && given != pending.issuer {
-        return .Err(failed("The sign-in came from a different authorization server than expected."))
-    }
-    let state = param_of(params, "state") ?? ""
-    if state != pending.state {
-        return .Err(failed("The sign-in response does not match this request (wrong state)."))
-    }
-    if param_of(params, "error") is .Some(error) {
-        let shown = error.trim().clone()
-        return .Err(failed("The sign-in was refused${if shown.is_empty() { "" } else { " (${shown})" }}."))
-    }
-    let .Some(code) = param_of(params, "code") else {
-        return .Err(failed("The sign-in response has no code."))
-    }
-    if code.is_empty() {
-        return .Err(failed("The sign-in response has no code."))
+    let code = match response {
+        .Authorized { code, .. } => code,
+        .Denied { error, .. } => return .Err(failed("The sign-in was refused (${error.error}).")),
     }
     let exchange = lock_renewal(dir, resource, { => false })
     defer unlock_renewal(move exchange)
@@ -1289,22 +1085,18 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
         return .Err(failed("The sign-in response does not match this request (wrong state)."))
     }
     let audience = if current.audience.is_empty() { resource.clone() } else { current.audience.clone() }
-    let fields: Vec<(str, str)> = [
-        ("grant_type", "authorization_code"),
-        ("code", code.clone()),
-        ("redirect_uri", current.redirect_uri.clone()),
-        ("client_id", current.client_id.clone()),
-        ("code_verifier", current.verifier.clone()),
-        ("resource", audience.clone()),
-    ]
-    if current.client_secret is .Some(secret) {
-        fields.push(("client_secret", secret.clone()))
-    }
+    let form = mcp.oauth.encode_code_exchange_form(mcp.oauth.CodeExchangeRequest {
+        code,
+        redirect_uri: current.redirect_uri.clone(),
+        code_verifier: current.verifier.clone(),
+        resource: for_oauth(audience),
+        client: credentials(current.client_id, current.client_secret),
+    }) catch { error => return .Err(oauth_error(error)) }
     let allow_loopback = url_is_loopback(resource)
     if !endpoint_allowed(current.token_endpoint, allow_loopback) {
         return .Err(failed("the authorization server's token endpoint is not allowed."))
     }
-    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), allow_loopback, { => !is_pending(dir, resource, current.state) }) {
+    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(.Text { data: with_resource_like(audience, form) }), allow_loopback, { => !is_pending(dir, resource, current.state) }) {
         .Ok(got) => got,
         .Err(error) => return .Err(if is_pending(dir, resource, current.state) { error } else { failed("The sign-in was stopped before it finished.") }),
     }
@@ -1398,16 +1190,12 @@ fn refresh_entry(entry: TokenEntry, resource: str, stopped: || -> bool) -> Renew
         return .Refused
     }
     let audience = if entry.resource.is_empty() { resource.clone() } else { entry.resource.clone() }
-    let fields: Vec<(str, str)> = [
-        ("grant_type", "refresh_token"),
-        ("refresh_token", entry.refresh_token.clone()),
-        ("client_id", entry.client_id.clone()),
-        ("resource", audience.clone()),
-    ]
-    if entry.client_secret is .Some(secret) {
-        fields.push(("client_secret", secret.clone()))
-    }
-    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(form_body(fields)), url_is_loopback(resource), stopped) {
+    let form = mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest {
+        refresh_token: entry.refresh_token.clone(),
+        resource: for_oauth(audience),
+        client: credentials(entry.client_id, entry.client_secret),
+    }) catch { error => return .Failed(oauth_error(error)) }
+    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(.Text { data: with_resource_like(audience, form) }), url_is_loopback(resource), stopped) {
         .Ok(got) => got,
         .Err(error) => return .Failed(error),
     }

@@ -1,4 +1,4 @@
-/// Chat completions, the form most providers understand: OpenRouter, TrustedRouter, LM Studio and Z.AI.
+/// Chat completions, the form most providers understand: OpenRouter, TrustedRouter, LM Studio, Z.AI and a custom provider.
 namespace gambit.providers
 
 @derive(std.Json)
@@ -59,6 +59,9 @@ struct ChatMessage {
     reasoning_details: Option<std.json.Value> = .None,
     @std.Json(omit_empty)
     reasoning_content: Option<str> = .None,
+    /// The same thinking under the name gateways such as Kilo use.
+    @std.Json(omit_empty)
+    reasoning: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -87,7 +90,8 @@ struct PlainThinking { reasoning_content: str }
 /// Whether an answer may go back in its own words to the model that is asked now.
 fn fits(original: Original, model: ModelName) -> bool {
     let from = model_name(original.model)
-    from.provider == model.provider && (!model.provider.is_router() || without_routes(from.name) == without_routes(model.name))
+    // A custom server may hold many models that want their own thinking back, not another's.
+    from.provider == model.provider && ((!model.provider.is_router() && model.provider != Provider.Custom) || without_routes(from.name) == without_routes(model.name))
 }
 
 /// The last two messages that are not the model's own. Up to there the provider keeps what it read,
@@ -130,6 +134,9 @@ fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelN
             out.reasoning_details = if (try std.json.Value.parse(original.items)) is .Ok(value) { .Some(value.clone()) } else { .None }
         } else if (try std.json.decode<Vec<PlainThinking>>(original.items)) is .Ok(notes) && !notes.is_empty() {
             out.reasoning_content = .Some(notes[0].reasoning_content.clone())
+            if model.provider == Provider.Custom {
+                out.reasoning = .Some(notes[0].reasoning_content.clone())
+            }
         }
     }
     std.json.encode(out)
@@ -291,6 +298,15 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
                 }
             }
         }
+        .Custom => {
+            body.stream_options = .Some(StreamOptions {})
+            // Gateways in the OpenRouter form take `reasoning`; plain OpenAI-compatible
+            // servers take `reasoning_effort`. Sending both is what their lists advertise.
+            if effort is .Some(chosen) {
+                body.reasoning = .Some(Reasoning { effort: chosen.clone() })
+                body.reasoning_effort = .Some(chosen.clone())
+            }
+        }
         _ => {
             body.stream_options = .Some(StreamOptions {})
             // A saved choice may name an effort for a model that does not say what it knows.
@@ -442,7 +458,7 @@ fn ChatReader.take(mut reader: ChatReader, mut draft: Draft, data: str, on_event
 fn ChatReader.finish(reader: ChatReader, mut draft: Draft, model: ModelName) {
     match model.provider {
         .OpenRouter | .TrustedRouter => draft.items = reader.details.map { detail => std.json.encode(detail) },
-        .ZAI => if !draft.reasoning.is_empty() {
+        .ZAI | .Custom => if !draft.reasoning.is_empty() {
             draft.items = [std.json.encode(PlainThinking { reasoning_content: draft.reasoning.clone() })]
         },
         // Local models make nothing of it.

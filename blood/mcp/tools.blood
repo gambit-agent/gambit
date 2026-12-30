@@ -132,19 +132,22 @@ fn Hub.list(hub: Hub, server: Server, method: str, key: str, stopped: || -> bool
     std.sys.Fs,
 } fails { McpError } {
     let out: Vec<std.json.Value> = []
+    let pages = mcp.client.PageCursorTracker.new() catch { error => fail client_error(error) }
     let params = empty_object()
-    for _ in 0..MAX_PAGES {
-        let result = hub.request(server, method, params, LIST_MS, stopped)?
+    loop {
+        let result = hub.request_any(server, method, params, .None, LIST_MS, stopped)?
         let doc = std.json.Value.parse(result) ?? break
+        let count: u64 = 0
         if doc.get_view(key) is .Some(entries) {
-            for i in 0..entries.len() {
+            count = entries.len()
+            for i in 0..count {
                 if entries.at_view(i) is .Some(entry) {
                     out.push(entry.to_owned())
                 }
             }
         }
         let cursor: Option<str> = if doc.get_view("nextCursor") is .Some(next) { next.as_str() } else { .None }
-        let .Some(next) = cursor else { break }
+        let .Some(next) = next_page(mut pages, count, cursor)? else { break }
         params = with_entries(empty_object(), [("cursor", .Some(text_value(next)))])
     }
     out
@@ -187,7 +190,7 @@ pub fn Hub.call(hub: Hub, file: str, name: str, tool: str, arguments: std.json.V
 } fails { McpError } {
     let server = hub.enabled_server(file, name)?
     // Only a server that is there has told which tools it has.
-    let _ = hub.await_ready(hub.link_to(server, true), name, START_MS, stopped)?
+    hub.await_ready(hub.link_to(server, true)?, name, START_MS, stopped)?
     if hub.hides(name, tool) {
         fail failed("A hook of the user does not allow the tool ${tool} of ${name}.")
     }

@@ -31,6 +31,11 @@ pub struct ModelInfo {
     /// Whether it takes images. `.None` when no list says.
     @std.Json(omit_empty)
     pub images: Option<bool> = .None,
+    /// Most tokens it answers with; 0 when unknown.
+    pub max_output: u64 = 0,
+    /// Whether it can call tools. `.None` when no list says.
+    @std.Json(omit_empty)
+    pub tools: Option<bool> = .None,
 }
 
 /// What a list tells about a model, under the id that was asked for. `a/b:nitro` is in no list, but
@@ -163,6 +168,16 @@ struct ModelEntry {
     architecture: Option<Architecture> = .None,
     reasoning: Option<EffortEntry> = .None,
     capabilities: Option<Capabilities> = .None,
+    top_provider: Option<TopProvider> = .None,
+    max_completion_tokens: Option<u64> = .None,
+    max_output_tokens: Option<u64> = .None,
+}
+
+/// What the host behind a gateway allows, when the entry itself does not say.
+@derive(std.Json, Copy)
+struct TopProvider {
+    context_length: Option<u64> = .None,
+    max_completion_tokens: Option<u64> = .None,
 }
 
 /// Whether the list says the model takes images.
@@ -197,9 +212,13 @@ fn ModelEntry.efforts(entry: ModelEntry, model: ModelName) -> Efforts {
         let levels = thinking.supported_efforts ?? []
         return Efforts { known: in_order(levels), usual: (thinking.default_effort ?? "").clone() }
     }
-    if model.provider.is_router() {
-        let parameters = entry.supported_parameters ?? []
-        return if parameters.contains("reasoning") || parameters.contains("include_reasoning") { routed_efforts() } else { Efforts {} }
+    if model.provider.is_router() || model.provider == Provider.Custom {
+        // A list that names no parameters says nothing; one that names them and leaves reasoning
+        // out says the model cannot be told to think.
+        let .Some(parameters) = entry.supported_parameters else {
+            return if model.provider == Provider.Custom { routed_efforts() } else { Efforts {} }
+        }
+        return if parameters.contains("reasoning") || parameters.contains("include_reasoning") || parameters.contains("reasoning_effort") { routed_efforts() } else { Efforts {} }
     }
     let own: Vec<str> = []
     for level in entry.supported_reasoning_levels ?? [] {
@@ -248,14 +267,22 @@ pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
         }
         let model = ModelName { provider, name: name.clone() }
         let efforts = entry.efforts(model)
+        let top = entry.top_provider ?? TopProvider {}
+        let tools: Option<bool> = match entry.supported_parameters {
+            .Some(parameters) => .Some(parameters.contains("tools") || parameters.contains("tool_choice")),
+            .None => .None,
+        }
         found.push((entry.priority ?? 0, ModelInfo {
             id: model.id(),
             name: (entry.display_name ?? entry.name ?? name).clone(),
-            context_length: entry.context_length ?? entry.context_window ?? entry.max_input_tokens ?? 0,
+            context_length: entry.context_length ?? entry.context_window ?? entry.max_input_tokens ?? top.context_length ?? 0,
             prices: prices_from(entry.pricing),
             efforts: efforts.known.clone(),
             usual_effort: efforts.usual.clone(),
+            warning: if tools == .Some(false) { "its list says it cannot call tools" } else { "" },
             images: images_of(entry),
+            max_output: entry.max_completion_tokens ?? entry.max_output_tokens ?? top.max_completion_tokens ?? 0,
+            tools,
         }))
     }
     let is_ranked = provider == Provider.ChatGPT || provider == Provider.Codex
@@ -305,7 +332,7 @@ fn fetch(url: str, provider: Provider, access: Access) -> str needs {
 } fails { ChatError } {
     let request = with_access(http.ClientRequest.get(url), provider, access)?
     request.timeout = http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 30_000 }
-    let stream = http.HttpStream.open(request, transport(provider, access.base_url)) catch { error => fail ChatError.Http { detail: error.describe() } }
+    let stream = http.HttpStream.open(request, transport(provider, access)) catch { error => fail ChatError.Http { detail: error.describe() } }
     let status = stream.status()
     let body = try stream.read_all_text()
     http.HttpStream.close(move stream)
@@ -322,6 +349,7 @@ fn fetch(url: str, provider: Provider, access: Access) -> str needs {
 
 /// The provider's own list. Fails when the key is no good, except with Z.AI, which has no list.
 pub fn list_models(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
+    crypto.Crypto,
     http.Client,
     http.Tls,
     std.sys.Net,
@@ -334,6 +362,7 @@ pub fn list_models(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
 
 /// The same without `http.Client`. Models of Ollama come without what they can do.
 pub fn list_models_plain(provider: Provider, access: Access) -> Vec<ModelInfo> needs {
+    crypto.Crypto,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -347,7 +376,7 @@ pub fn list_models_plain(provider: Provider, access: Access) -> Vec<ModelInfo> n
         // Versions of the codex program are meant; older ones get an empty list.
         .ChatGPT | .Codex => "${access.base_url}/models?client_version=1.0.0",
         .Anthropic => "${access.base_url}/models?limit=1000",
-        .OpenRouter | .TrustedRouter | .OpenAI | .LMStudio => "${access.base_url}/models",
+        .OpenRouter | .TrustedRouter | .OpenAI | .LMStudio | .Custom => "${access.base_url}/models",
     }
     // Routers show their list to everybody, so it says nothing about the key.
     let models = parse_models(provider, fetch(url, provider, access)?)
@@ -356,6 +385,7 @@ pub fn list_models_plain(provider: Provider, access: Access) -> Vec<ModelInfo> n
 
 /// Whether a key is good. `.None` when it is, or when there is no way to tell.
 pub fn check(provider: Provider, access: Access) -> Option<ChatError> needs {
+    crypto.Crypto,
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -473,7 +503,7 @@ pub fn post_json(provider: Provider, access: Access, path: str, move body: str) 
     let request = with_access(http.ClientRequest.post("${access.base_url}/${path}"), provider, access)?
     request.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 45_000, idle_ms: 45_000, total_ms: 45_000 }
     request.body = .Json { data: body }
-    let stream = http.HttpStream.open(request, transport(provider, access.base_url)) catch { error => fail ChatError.Http { detail: error.describe() } }
+    let stream = http.HttpStream.open(request, transport(provider, access)) catch { error => fail ChatError.Http { detail: error.describe() } }
     let status = stream.status()
     let text = try stream.read_all_text()
     http.HttpStream.close(move stream)

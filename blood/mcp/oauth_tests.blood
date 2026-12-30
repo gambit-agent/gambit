@@ -42,6 +42,13 @@ struct Fake {
     /// The same for the metadata of the authorization server.
     metadata_waits_for: str = "",
     metadata_arrived: str = "",
+    /// A server of 2025 with sessions, which needs no token.
+    is_old: bool = false,
+    /// The older server has as many sessions behind it as this file has characters.
+    sessions: str = "",
+    /// It holds back calls that say `wait`, like the token endpoint above.
+    call_waits_for: str = "",
+    call_arrived: str = "",
 }
 
 fn header_of(ask: Ask, name: str) -> str {
@@ -145,6 +152,9 @@ fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sy
     let q = ask.target.find("?") ?? ask.target.len()
     let path = ask.target[0..q].clone()
     let base = "http://127.0.0.1:${cfg.port}"
+    if path == "/mcp" && cfg.is_old {
+        return answer_old(ask, cfg)
+    }
     if path == "/mcp" {
         if cfg.reject_status != 0 {
             return (cfg.reject_status, [("Content-Type", "application/json")], cfg.reject_body.clone())
@@ -166,13 +176,23 @@ fn answer_for(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sy
             let challenge = "Bearer resource_metadata=\"${base}/.well-known/oauth-protected-resource/mcp\", scope=\"${cfg.scope_challenge}\""
             return (401, [("WWW-Authenticate", challenge), ("Content-Type", "application/json")], "{}")
         }
+        let doc = std.json.Cursor.new(ask.body)
+        let id: Option<u64> = doc.opt_u64("id") ?? .None
+        // The headers have to say what the message says.
+        let method: Option<str> = doc.opt_str("method") ?? .None
+        let params: Option<std.json.Cursor> = doc.opt_field("params") ?? .None
+        let subject: Option<str> = if params is .Some(given) { given.opt_str("name") ?? .None } else { .None }
+        if header_of(ask, "MCP-Protocol-Version") != "2026-07-28" || header_of(ask, "Mcp-Method") != (method ?? "") || header_of(ask, "Mcp-Name") != (subject ?? "") {
+            return (400, [("Content-Type", "application/json")], "{}")
+        }
+        let head = "{\"jsonrpc\":\"2.0\",\"id\":${id ?? 0}"
         if ask.body.contains("tools/list") {
-            return (200, [("Content-Type", "application/json")], "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}")
+            return (200, [("Content-Type", "application/json")], "${head},\"result\":{\"tools\":[]}}")
         }
         if ask.body.contains("tools/call") {
-            return (200, [("Content-Type", "application/json")], "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}")
+            return (200, [("Content-Type", "application/json")], "${head},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}")
         }
-        return (200, [("Content-Type", "application/json")], "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"resultType\":\"complete\"}}")
+        return (200, [("Content-Type", "application/json")], "${head},\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"resultType\":\"complete\"}}")
     }
     if path == "/.well-known/oauth-protected-resource/mcp" || path == "/.well-known/oauth-protected-resource" {
         let resource = if cfg.resource_in_metadata.is_empty() { cfg.resource.clone() } else { cfg.resource_in_metadata.clone() }
@@ -277,7 +297,7 @@ fn browser_call(port: u16, target: str) -> str needs { std.sys.Net, std.sys.Cloc
 }
 
 test "signing in discovers, registers, uses PKCE and keeps the token" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
@@ -362,7 +382,7 @@ test "signing in discovers, registers, uses PKCE and keeps the token" {
 }
 
 test "a pasted redirect address finishes a sign-in that began elsewhere" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -419,7 +439,7 @@ test "a pasted redirect address finishes a sign-in that began elsewhere" {
 }
 
 test "loopback waits past idle and unrelated requests and a wrong state" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -454,8 +474,11 @@ test "loopback waits past idle and unrelated requests and a wrong state" {
             let browsers = fork {
                 let favicon = browser_call(callback_port, "/favicon.ico")
                 let bad = browser_call(callback_port, "/callback?code=code-1&state=wrong&iss=${base}")
+                // Neither may one that knows the state, but names it or the code twice.
+                let twice = browser_call(callback_port, "/callback?code=code-1&state=${state}&state=${state}&iss=${base}")
+                let codes = browser_call(callback_port, "/callback?code=other&code=code-1&state=${state}&iss=${base}")
                 let good = browser_call(callback_port, "/callback?code=code-1&state=${state}&iss=${base}")
-                (favicon, bad, good)
+                (favicon, bad, good, twice, codes)
             }
             let result = login.wait(dir.path().clone(), 8_000, { => false })
             std.sys.Net.close_quiet(move idle_client)
@@ -467,6 +490,7 @@ test "loopback waits past idle and unrelated requests and a wrong state" {
             assert said == "Signed in to remote."
             assert answered.0.contains("404 Not Found") && answered.0.contains("Not here")
             assert answered.1.contains("400 Bad Request") && answered.1.contains("wrong state")
+            assert answered.3.contains("400 Bad Request") && answered.4.contains("400 Bad Request")
             assert answered.2.contains("200 OK") && answered.2.contains("Signed in to remote.")
             assert (get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}).access_token == "secret-access"
             std.sys.write_text(stop_path, "1") ?? ()
@@ -476,7 +500,7 @@ test "loopback waits past idle and unrelated requests and a wrong state" {
 }
 
 test "a sign-in refuses wrong metadata, missing PKCE, other endpoints and no registration" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let scenarios: Vec<(Fake, str)> = [
@@ -526,7 +550,7 @@ test "a sign-in refuses wrong metadata, missing PKCE, other endpoints and no reg
 }
 
 test "a client id in the settings or a metadata document is used before dynamic registration" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let stop_path = gambit.paths.join(dir.path().clone(), "stop-server.txt")
@@ -586,7 +610,7 @@ test "a client id in the settings or a metadata document is used before dynamic 
 }
 
 test "sign-in responses with a wrong state, a wrong issuer or an error are refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -650,4 +674,45 @@ test "sign-in responses with a wrong state, a wrong issuer or an error are refus
         let saved = get_oauth_entry(dir.path().clone(), resource) ?? TokenEntry {}
         assert saved.access_token.is_empty() && saved.refresh_token.is_empty()
     }
+}
+
+/// The parameters of a query string, or of a full redirect address. Values are decoded as a web
+/// form decodes them.
+priv fn query_params(address: str) -> Vec<(str, str)> {
+    let marked: Option<u64> = try { Option<u64>.Some(address.find("?")?) } catch { std.NotFound { .. } => Option<u64>.None }
+    let trimmed = address.trim().clone()
+    let is_query = marked.is_none() && trimmed.contains("=")
+    let mark = match marked {
+        .Some(found) => found,
+        .None => if is_query { address.len() } else { return [] },
+    }
+    let after: view str = if is_query { trimmed } else { address[mark + 1..] }
+    let hash = after.find("#") ?? after.len()
+    let query = after[0..hash].clone()
+    let start = if query.starts_with("?") { 1 } else { 0 }
+    let tail = query[start..].clone()
+    let out: Vec<(str, str)> = []
+    for part in tail.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let eq = part.find("=") ?? part.len()
+        let raw_name = part[0..eq].clone()
+        let raw_value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
+        let name = ""
+        let ok_name = try { std.enc.push_percent_decode_form(mut name, raw_name)?; true } catch { std.Malformed { .. } => false }
+        let value = ""
+        let ok_value = try { std.enc.push_percent_decode_form(mut value, raw_value)?; true } catch { std.Malformed { .. } => false }
+        out.push((if ok_name { name } else { raw_name.clone() }, if ok_value { value } else { raw_value.clone() }))
+    }
+    out
+}
+
+priv fn param_of(params: Vec<(str, str)>, name: str) -> Option<str> {
+    for (key, value) in params {
+        if key == name {
+            return .Some(value.clone())
+        }
+    }
+    .None
 }

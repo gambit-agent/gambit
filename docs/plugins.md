@@ -159,7 +159,7 @@ plugin.theme {
 }
 ```
 
-`/themes` lists it with the others. `base` is one of Gambit's themes, `gambit-dark` without it, and `colors` are those that differ. There are:
+`/themes` lists it with the others. `base` is one of Gambit's themes, `dark-blood` without it, and `colors` are those that differ. There are:
 
 - **Areas:** `background`, `panel`, `header`, `border`, `input_border`, `divider`, `user_ground`, `selected_ground`, `error_ground`, `success_ground`
 - **Text:** `body`, `strong`, `heading`, `user`, `reasoning`, `muted`, `status`, `description`, `selected`, `line_number`, `link`, `link_address`, `bullet`, `quote_border`

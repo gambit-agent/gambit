@@ -86,7 +86,11 @@ $env:GAMBIT_BIN_DIR = "$HOME\bin"; .\install.ps1
 
 ## Update
 
-Once Gambit is installed, update to the latest release with:
+Gambit looks for a newer release when you open it, and says so in the top right corner for a few seconds, or until you type. **Ctrl+N** installs it while you work on, also after the notice went away, and the next start uses it. **Esc** skips that release, and you hear of the next one. `"updateCheck": false` in [`config.json`](docs/configuration.md#settings) turns this off.
+
+![The notice about a new release in the top right corner](docs/images/update.png)
+
+Or update from the shell:
 
 ```bash
 gambit update
@@ -116,7 +120,7 @@ Supported release targets:
 
 ## Install From Source
 
-This needs [Blood](https://github.com/anomalyco/blood) 0.0.26.
+This needs [Blood](https://github.com/anomalyco/blood) 0.0.27.
 
 ```bash
 git clone https://github.com/gambit-agent/gambit.git

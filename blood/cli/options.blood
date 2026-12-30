@@ -24,11 +24,13 @@ pub struct Options {
     pub agent: Option<str>,
     @cli.Command(short: "m", last_wins: true, value_name: "ID", help: "Model to use instead of the saved choice")
     pub model: Option<str>,
+    @cli.Command(last_wins: true, value_name: "LEVEL", help: "How hard the model thinks: none, minimal, low, medium, high, xhigh, max or ultra")
+    pub effort: Option<str>,
     @cli.Command(last_wins: true, value_name: "FORMAT", default: "text", help: "text, json (one result line) or stream-json (one line per event)")
     pub output_format: str,
     @cli.Command(help: "Same as --output-format stream-json")
     pub events: bool,
-    @cli.Command(help: "Show thinking and token usage; with stream-json, also tool calls")
+    @cli.Command(help: "Show thinking and token usage; with stream-json, also tool calls, those of agents too")
     pub verbose: bool,
     @cli.Command(help: "With --verbose and stream-json, show text as it arrives")
     pub include_partial_messages: bool,
@@ -46,6 +48,8 @@ pub struct Options {
     pub append_system_prompt_file: Vec<str>,
     @cli.Command(last_wins: true, value_name: "USD", help: "Stop when the run has cost this much")
     pub max_cost: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "Stop after this many minutes. A review reports what it has by then")
+    pub max_minutes: Option<u64>,
     @cli.Command(last_wins: true, value_name: "N", help: "Most model steps for the prompt (default 200)")
     pub max_steps: Option<u64>,
     @cli.Command(last_wins: true, value_name: "PATH", help: "MCP servers from this file instead of ~/.gambit/mcp-servers.json")
@@ -96,6 +100,34 @@ pub fn Options.spending_limit(options: Options) -> Option<f64> fails { BadOption
         fail BadOption { message: "--max-cost requires an amount in US dollars, such as 0.50." }
     }
     .Some(amount)
+}
+
+/// `--effort`, or `.None` for what was chosen before.
+pub fn Options.thinking(options: Options) -> Option<str> fails { BadOption } {
+    let .Some(text) = options.effort else { return .None }
+    let level = text.trim().lower()
+    for known in gambit.roles.EFFORTS {
+        if known == level {
+            return .Some(known.clone())
+        }
+    }
+    fail BadOption { message: "--effort must be one of ${std.text.join(gambit.roles.EFFORTS.to_vec(), ", ")}." }
+}
+
+/// `--max-minutes` as a moment on the clock that only goes forward, or 0.
+pub fn Options.end(options: Options, now: u64) -> u64 fails { BadOption } {
+    let .Some(minutes) = options.max_minutes else { return 0 }
+    if minutes == 0 || minutes > 10_000 {
+        fail BadOption { message: "--max-minutes must be a number from 1 to 10000." }
+    }
+    now + minutes * 60_000_000_000
+}
+
+/// Sets how much a run may take: steps, money and time.
+fn Options.limit(options: Options, mut agent: gambit.agent.AgentConfig, now: u64) fails { BadOption } {
+    agent.max_steps = options.max_steps ?? gambit.agent.DEFAULT_MAX_STEPS
+    agent.max_cost = options.spending_limit()?
+    agent.ends_at = options.end(now)?
 }
 
 pub fn Options.text(options: Options) -> str fails { BadOption } {

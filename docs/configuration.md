@@ -17,6 +17,7 @@ Type `/connect` and pick one. `/model` then lists its models. `/connect <provide
 | [LM Studio](#models-on-your-own-computer) | Its address, no key | `lmstudio:<model>` | `LMSTUDIO_BASE_URL` |
 | [Ollama](#models-on-your-own-computer) | Its address, no key | `ollama:<model>` | `OLLAMA_HOST` |
 | [Amazon Bedrock](#amazon-bedrock) | A Bedrock API key | `bedrock:<model or profile id>` | `AWS_BEARER_TOKEN_BEDROCK` |
+| [Custom provider](#custom-provider) | Its address; a key when it wants one | `custom:<model>` | `GAMBIT_CUSTOM_BASE_URL` |
 
 Models without a provider in front are OpenRouter's. `codex/<model>` uses the login of OpenAI's `codex` program, when you have that.
 
@@ -42,6 +43,31 @@ Start [LM Studio](https://lmstudio.ai/docs/local-server) or [Ollama](https://oll
 
 Ollama support is new, and has only been tried with a server made for the tests, not with Ollama itself.
 
+### Custom provider
+
+Any server that speaks the OpenAI form — a gateway such as [Kilo](https://kilo.ai), a proxy, a local server — can be connected by its address: `/connect custom`, then type the base URL, for example `https://api.kilo.ai/api/gateway`. Its models are called `custom:<model>`, with the model's own name after the colon, slashes and all: `custom:kilo-auto/free`.
+
+Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window, prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too. Gambit then goes by the name for the window, and assumes 128,000 tokens when that says nothing. When your model takes in less, use `/compact` before it is full. A model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
+
+The key is optional — some gateways answer without one. When yours wants one, put it in `~/.gambit/config.json` or the environment:
+
+```json
+{
+  "providers": {
+    "custom": { "baseURL": "https://api.kilo.ai/api/gateway", "apiKey": "..." }
+  }
+}
+```
+
+```bash
+export GAMBIT_CUSTOM_BASE_URL=https://api.kilo.ai/api/gateway
+export GAMBIT_CUSTOM_API_KEY=...        # only when the server wants one
+```
+
+A conversation costs what the server itself reports, or else what the prices in its list make of it, so `spendingLimit` and `--max-cost` count. When the server reports nothing and its list has no price, or one that depends on the model behind it, **the requests add nothing to the total, so no limit stops them.** `/cost` lists them as without a known price, and those of free models as well. The window and the prices cannot be set by hand yet.
+
+An address has to start with `https://`, unless the server is on this computer. When yours is on another computer and has no encryption, say so in your own settings — `"allowHttp": true` beside `baseURL`, or `GAMBIT_CUSTOM_ALLOW_HTTP=true`. A project cannot say it for you: neither the address, the key nor `allowHttp` count in a `.env` file. Without encryption, anybody on the way can read the conversation and the key.
+
 ### Amazon Bedrock
 
 Bedrock needs a **region** and a way to sign in:
@@ -64,11 +90,12 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 
 | Entry | Default | Meaning |
 |---|---|---|
-| `theme` | `"gambit-dark"` | The colours. [Themes](themes.md) has all names, with a picture of each |
+| `theme` | `"dark-blood"` | The colours. [Themes](themes.md) has all names, with a picture of each |
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
+| `updateCheck` | `true` | Look for a [newer release](../INSTALL.md#update) when the terminal UI starts, by asking GitHub |
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
@@ -87,7 +114,7 @@ For example:
 }
 ```
 
-`providers` has the keys that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
+`providers` has the keys that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more. `skippedUpdate` is the release you skipped.
 
 ## Environment variables
 
@@ -111,6 +138,8 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `LMSTUDIO_BASE_URL` ¹ | Address of LM Studio (`http://localhost:1234/v1`) |
 | `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host`. Without a port it is 11434, or the usual one with `https://` |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH`, `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window of the models there, in tokens |
+| `GAMBIT_CUSTOM_BASE_URL` ¹, `GAMBIT_CUSTOM_API_KEY` ¹ | Address and key of a [custom provider](#custom-provider); the key may be left out |
+| `GAMBIT_CUSTOM_ALLOW_HTTP` ¹ | `true` lets the custom address go without encryption, away from this computer |
 | `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_ACCESS_TOKEN`, `CODEX_AUTH_FILE` ¹ | Login of the `codex` program (`~/.codex/auth.json`) |
 | **Amazon Bedrock** | |
 | `AWS_BEARER_TOKEN_BEDROCK` ¹ | Bedrock API key |

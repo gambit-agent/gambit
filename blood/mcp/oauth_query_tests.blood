@@ -2,7 +2,7 @@
 namespace gambit.mcp
 
 test "a token for one query is not offered to another, and the query is sent as resource" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-oauth-query")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
@@ -66,4 +66,25 @@ test "the canonical identity keeps the query, and metadata without it is a prefi
     let c4 = resource_covers("https://host.example.com/mc", "https://host.example.com/mcp?tenant=a")
     dbg("covers: ${c1} ${c2} ${c3} ${c4}")
     assert c1 && c2 && !c3 && !c4
+}
+
+test "a server under any name of this computer can be signed in to over HTTP" {
+    for host in ["localhost:3000", "app.localhost:3000", "127.0.0.2:3000", "[::1]:3000"] {
+        let base = "http://${host}"
+        let resource = "${base}/mcp"
+        assert resource_metadata_urls(resource) == ["${base}/.well-known/oauth-protected-resource/mcp", "${base}/.well-known/oauth-protected-resource"]
+        assert server_metadata_urls(base)[0] == "${base}/.well-known/oauth-authorization-server"
+        let info = ServerInfo { issuer: base.clone(), authorization_endpoint: "${base}/authorize", token_endpoint: "${base}/token" }
+        let url = build_authorize_url(info, ClientInfo { client_id: "c" }, "http://127.0.0.1:1/callback", mcp.oauth.Pkce.from_entropy([7; 32]), "s", resource, "")?
+        assert url.starts_with("${base}/authorize?") && param_of(query_params(url), "resource") == .Some(resource)
+    }
+    // What a server there asks for counts too, with the address as it was named.
+    for base in ["http://localhost:3000", "http://app.localhost:3000", "http://127.0.0.2:3000", "https://a.example"] {
+        let asked = parse_challenge("Bearer error=\"insufficient_scope\", resource_metadata=\"${base}/meta\", scope=\"files:write\"")
+        assert asked == Challenge { resource_metadata: .Some("${base}/meta"), scope: "files:write", error: "insufficient_scope" }
+    }
+    assert parse_challenge("Bearer resource_metadata=\"http://example.com/meta\"").resource_metadata.is_none()
+    // Elsewhere HTTP stays forbidden.
+    assert for_oauth("http://example.com/mcp") == "http://example.com/mcp" && resource_metadata_urls("http://example.com/mcp").is_empty()
+    assert with_resource_like("http://app.localhost/mcp", "a=1&resource=https%3A%2F%2Fapp.localhost%2Fmcp") == "a=1&resource=http%3A%2F%2Fapp.localhost%2Fmcp"
 }
