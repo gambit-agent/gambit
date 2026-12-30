@@ -2,6 +2,10 @@
 /// end belongs to it, so the dispatcher runs them. Nobody but the script sees them on the board.
 namespace gambit.agent
 
+/// Calls of one `call_all` that run at the same time. The others wait for their turn: a server would only
+/// refuse a thousand requests at once.
+const MAX_BESIDE: u64 = 64
+
 struct Errand {
     number: u64,
     call: gambit.providers.ToolCall,
@@ -55,48 +59,94 @@ fn outside_result(call: gambit.providers.ToolCall, result: Option<gambit.tools.T
     if result is .Some(done) { gambit.tools.plain_result_of(done) } else { gambit.tools.plain_failure("There is no tool ${call.function.name} now.") }
 }
 
-/// Runs calls side by side and waits for all. The results come in their order.
-fn Board.run_beside(board: Board, cfg: AgentConfig, calls: Vec<gambit.providers.ToolCall>) -> Vec<gambit.tools.PlainResult> needs { Frontend } {
-    let numbers: Vec<u64> = board.state.with { mut state =>
-        let out: Vec<u64> = []
-        for call in calls {
-            out.push(state.next)
-            state.errands.push(Errand { number: state.next, call: call.clone(), config: cfg.clone() })
-            state.next += 1
-        }
-        out
+/// What the calls of one script have come to.
+struct Bill {
+    calls: u64 = 0,
+    /// US dollars, in the books already.
+    cost: f64 = 0.0,
+    /// Why nothing more may be spent. The user is asked only once.
+    refused: Option<str> = .None,
+}
+
+/// What came of a call, or why it did not begin.
+enum Ran {
+    Yes(gambit.tools.PlainResult),
+    No(str),
+}
+
+/// Why a call that costs money must not begin, or `.None`.
+fn bill_refuses(cfg: AgentConfig, board: Option<Board>, bill: std.sync.Mutex<Bill>, call: gambit.providers.ToolCall) -> Option<str> needs { Frontend, std.sys.Fs } {
+    if call.function.name != "webSearch" {
+        return .None
     }
-    for number in numbers {
-        if board.queue.try_send(number).is_err() {
-            board.settle_errand(number, gambit.tools.plain_failure("Gambit is being closed."))
-        }
+    let (spent, refused) = bill.with { mut now => (now.cost, now.refused.clone()) }
+    if refused.is_some() {
+        return refused
     }
+    let why = out_of_money(cfg, board, spent)
+    bill.with { mut now => now.refused = why.clone() }
+    why
+}
+
+/// Puts what a call has cost into the books at once, so that the limit holds for the next one.
+fn charge(cfg: AgentConfig, board: Option<Board>, bill: std.sync.Mutex<Bill>, call: gambit.providers.ToolCall, result: gambit.tools.PlainResult) needs { Frontend, std.sys.Fs, std.sys.Clock } {
+    if result.cost > 0.0 {
+        bill.with { mut now => now.cost += result.cost }
+        spend(cfg, board, .Search, call.function.name, gambit.providers.Usage { cost: result.cost }, 0)
+    }
+}
+
+/// Runs calls side by side and waits for all. The next one begins as soon as another is done, and none
+/// after a stop. The results come in the order of the calls.
+fn Board.run_beside(board: Board, cfg: AgentConfig, calls: Vec<gambit.providers.ToolCall>, bill: std.sync.Mutex<Bill>) -> Vec<Ran> needs { Frontend, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Ran> = calls.map { _ => Ran.No("It did not run.") }
+    // The place of each call that runs, and the number of its errand.
+    let running: Vec<(u64, u64)> = []
+    let next: u64 = 0
     loop {
         let seen = board.changed.count()
         let stopped = Frontend.stopped() || cfg.is_late()
-        let done = board.state.with { mut state =>
-            let left = false
-            for i in 0..state.errands.len() {
-                if numbers.contains(state.errands[i].number) {
+        while !stopped && next < calls.len() && running.len() < MAX_BESIDE {
+            let place = next
+            next += 1
+            if bill_refuses(cfg, .Some(board), bill, calls[place]) is .Some(why) {
+                out[place] = Ran.No(why.clone())
+                continue
+            }
+            let number = board.state.with { mut state =>
+                let number = state.next
+                state.next += 1
+                state.errands.push(Errand { number, call: calls[place].clone(), config: cfg.clone() })
+                number
+            }
+            if board.queue.try_send(number).is_err() {
+                board.settle_errand(number, gambit.tools.plain_failure("Gambit is being closed."))
+            }
+            running.push((place, number))
+        }
+        let done: Vec<(u64, gambit.tools.PlainResult)> = board.state.with { mut state =>
+            let found: Vec<(u64, gambit.tools.PlainResult)> = []
+            for (place, number) in running {
+                if state.errands.find_index({ one => one.number == number }) is .Some(i) {
                     state.errands[i].stop = state.errands[i].stop || stopped
-                    left = left || state.errands[i].result.is_none()
+                    if state.errands[i].result is .Some(result) {
+                        found.push((place, result.clone()))
+                    }
                 }
             }
-            !left
+            state.errands.retain { one => one.result.is_none() || !running.any({ mine => mine.1 == one.number }) }
+            found
         }
-        if done {
-            break
+        for (place, result) in done {
+            charge(cfg, .Some(board), bill, calls[place], result)
+            out[place] = Ran.Yes(result.clone())
+            running.retain { one => one.0 != place }
         }
-        board.pause_since(seen)
-    }
-    board.state.with { mut state =>
-        let out: Vec<gambit.tools.PlainResult> = []
-        for number in numbers {
-            if state.errands.find_index({ one => one.number == number }) is .Some(i) {
-                out.push(state.errands[i].result.clone() ?? gambit.tools.plain_failure("It did not run."))
-            }
+        if running.is_empty() && (stopped || next == calls.len()) {
+            return out
         }
-        state.errands.retain { one => !numbers.contains(one.number) }
-        out
+        if done.is_empty() {
+            board.pause_since(seen)
+        }
     }
 }
