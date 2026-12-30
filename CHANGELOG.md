@@ -7,20 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-30
+
 ### Added
 - **`/settings` shows everything you can choose**, and changes it: models, the spending limit, the theme, the sandbox and more. It works while Gambit does, and as text with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. You can also tell Gambit what you want. See [docs/configuration.md](docs/configuration.md#settings).
 - **A model for each kind of agent**: reviewers, explorers, workers and general agents can have a model and an effort of their own, instead of those of the conversation. See [docs/configuration.md](docs/configuration.md#models-for-agents).
 - **`/review` takes a pull request on GitHub**, by its address or its number: `/review https://github.com/owner/name/pull/12` or `/review #12`. The reviewers get a checkout of their own, so your files and your branch stay as they are. Of a pull request from a fork, or where that is not clear, nothing is run. See [docs/review.md](docs/review.md#pull-requests).
-
-### Changed
-- A change of `compactionModel` or `keepCacheWarm` in `config.json` counts from the next message on, without a restart.
-
-### Fixed
-- A theme or the sidebar that is changed while Gambit works is saved at once, not only when the turn ends.
-
-## [0.31.0] — 2026-12-30
-
-### Added
 - `gambit -p --max-minutes N` ends a run after so many minutes, and `--effort LEVEL` says how hard the model thinks.
 - **A custom provider**: any OpenAI-compatible server — a gateway, a proxy, a local server — can be connected by its address with `/connect custom`, with a key when it wants one and without when it does not. Gambit fetches its list of models and takes the window, prices, images, tool calls and reasoning levels from it, so spending limits count where the server says a price; what a model thought is given back to it between tool calls. An unencrypted address away from this computer needs `allowHttp` in your own settings. See [docs/configuration.md](docs/configuration.md#custom-provider). (#95)
 - **Gambit tells you about a new release** when you open it, with a notice in the top right corner that goes away after a few seconds or when you type. `Ctrl+N` or a click installs it while you work on, and the next start uses it. `Esc` skips that release. With Homebrew, Scoop or a package manager it says how to update there. `"updateCheck": false` in `config.json` turns it off.
@@ -32,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agents of a workflow can be given fewer tools: `ask(prompt, { tools = { "Read", "mcp__docs" } })`. With `tools = {}` an agent has none and is told nothing about the project. That suits summing up, sorting and rewriting, and takes a few hundred characters of instructions instead of tens of thousands. `maxTurns` stops an agent after so many model turns. (#92)
 
 ### Changed
+- A change of `compactionModel` or `keepCacheWarm` in `config.json` counts from the next message on, without a restart.
 - **Calls that the model makes together run at the same time**: commands, web pages, searches, tools of MCP servers and agents. Three commands of 3 seconds take 3 seconds instead of 9. Changes of files, commands that change git and questions to you still come one after the other, and results stay in the order of the calls.
 - **Gambit starts with the theme Dark Blood.** Whoever has chosen a theme keeps it, and `/themes` has the old one, `gambit-dark`. Themes of plugins that name no base start from Dark Blood, too.
 - `edit` makes several changes of a file in one call, all or none of them, so that the model needs fewer steps. Hooks that look at `old_string` and `new_string` see the text of all changes there.
@@ -55,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit update` only takes versions that follow Semantic Versioning: no underscores, and no zeros in front of a number.
 
 ### Fixed
+- A theme or the sidebar that is changed while Gambit works is saved at once, not only when the turn ends.
 - A review no longer says that scripts with the line ends of Windows changed while it ran, when nobody has touched them.
 - OpenRouter models offer the reasoning efforts their list gives them — `max` among them for `deepseek/deepseek-v4.1-flash-1214` — and the effort chosen there is sent as it is instead of being brought down to `xhigh`. An effort left from another model is brought to the nearest one the list names, and the terminal and editors show the one that is sent. A model whose list names no efforts can only be turned on and off, and one that always thinks is not offered `none`.
 - A wish to think only a little, `minimal` or `low`, no longer turns thinking off with models that do not know that level, such as `glm-4.6`.
