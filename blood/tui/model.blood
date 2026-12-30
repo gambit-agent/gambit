@@ -108,6 +108,8 @@ pub enum Job {
 pub enum Chore {
     /// Put text on the clipboard.
     Copy { text: str },
+    /// Show a page in the browser.
+    OpenPage { url: str },
     /// Put what is on the clipboard into the message.
     ReadClipboard,
     /// A file that was dropped on the terminal: attach or mention it, or paste the text.
@@ -227,8 +229,10 @@ pub enum Msg {
     Connected { name: str },
     Disconnected { name: str },
     ConnectFailed { reason: str },
-    /// Where to sign in, and with what code.
-    SignInCode { page: str, code: str },
+    /// Where to sign in, and with what code, which is good for `life_ms`.
+    SignInCode { page: str, code: str, life_ms: u64 },
+    /// No browser could be started.
+    PageFailed,
     Sessions { items: Vec<Choice> },
     /// Another conversation is open now.
     Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str, used: gambit.providers.Usage, title: str },
@@ -254,6 +258,10 @@ pub enum Msg {
     Insert { text: str },
     /// Text the terminal has to put on the clipboard.
     HandOver { text: str },
+    /// This is on the clipboard now.
+    Copied { text: str },
+    /// Nothing here can put text on the clipboard.
+    CopyFailed,
     /// Command files, and the agents that a message can name.
     Known { commands: Vec<SlashCommand>, agents: Vec<(str, str)> },
     /// What was sent in earlier sessions, oldest first.
@@ -321,6 +329,8 @@ pub struct AppState {
     pub only_connects: bool = false,
     /// A provider was connected here.
     pub has_connected: bool = false,
+    /// The user sits at another computer, so a browser opened here is of no use to them.
+    pub is_remote: bool = false,
     pub input: tui.TextInputState,
     pub model: str,
     pub effort: Option<str>,
@@ -749,15 +759,17 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.connect = .None
             s.has_connected = true
             notice(mut s, "Connected to ${name}.")
-            s.chores.push(.ListModels(false))
+            if s.model.is_empty() && !s.only_connects {
+                // Nothing works without one, so it is the next thing to do. This asks for the models, too.
+                open_picker(mut s, .Model)
+            } else {
+                s.chores.push(.ListModels(false))
+            }
         }
         .Disconnected(name) => notice(mut s, "Disconnected ${name}."),
         .ConnectFailed(reason) => connect_failed(mut s, reason),
-        .SignInCode { page, code } => {
-            if s.connect.clone() is .Some(connect) && connect.page == ConnectPage.SignIn {
-                s.connect = .Some(Connect { address: page.clone(), code: code.clone(), ..connect })
-            }
-        }
+        .SignInCode { page, code, life_ms } => take_code(mut s, page, code, life_ms),
+        .PageFailed => connect_trouble(mut s, "No browser could be opened. Open the address yourself."),
         .NoModels(reason) => {
             // Only of interest to someone who is choosing one.
             if s.picker == .Some(PickerKind.Model) && s.models.is_empty() {
@@ -816,7 +828,12 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         }
         .Attach { picture, small } => attach(mut s, picture, small),
         .Insert(text) => insert_paste(mut s, text),
-        .HandOver(text) => s.handed_over = .Some(text),
+        .HandOver(text) => {
+            note_copied(mut s, text)
+            s.handed_over = .Some(text)
+        }
+        .Copied(text) => note_copied(mut s, text),
+        .CopyFailed => connect_trouble(mut s, "Could not copy the text: no program for the clipboard was found."),
         .Known { commands, agents } => {
             s.commands = commands.clone()
             s.agents = agents.clone()

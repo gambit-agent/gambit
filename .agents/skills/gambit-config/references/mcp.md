@@ -41,7 +41,7 @@ Use the tools: `add-mcp-server` (adds or replaces), `remove-mcp-server`, `toggle
 
 ## Signing in
 
-A server that wants a sign-in is shown as `needs sign-in`. `/mcp login <name>` opens the browser; over SSH, open the address by hand and finish with `/mcp login <name> <address the browser was sent to>`. It waits three minutes. A server with a fixed key or header is not signed in to. `/mcp logout <name>` forgets the login or stops a sign-in. Logins are in `~/.gambit/mcp-oauth.json`: never show or edit that file.
+A server that wants a sign-in is shown as `needs sign-in`. `/mcp login <name>` opens the browser; over SSH, open the address by hand (it is copied, if the terminal allows that) and finish with `/mcp login <name> <address the browser was sent to>`. It waits three minutes. A server with a fixed key or header is not signed in to. `/mcp logout <name>` forgets the login or stops a sign-in. Logins are in `~/.gambit/mcp-oauth.json`: never show or edit that file.
 
 ## Tools of servers
 
