@@ -19,6 +19,9 @@ struct ChatBody {
     reasoning: Option<Reasoning> = .None,
     @std.Json(omit_empty)
     provider: Option<Routing> = .None,
+    /// OpenRouter sends requests with the same one to the same host, which has the cache.
+    @std.Json(omit_empty)
+    session_id: Option<str> = .None,
     /// LM Studio's setting, and Z.AI's for newer models.
     @std.Json(omit_empty)
     reasoning_effort: Option<str> = .None,
@@ -94,15 +97,21 @@ fn fits(original: Original, model: ModelName) -> bool {
     from.provider == model.provider && ((model.provider != Provider.OpenRouter && model.provider != Provider.Custom) || without_routes(from.name) == without_routes(model.name))
 }
 
-/// The last two messages that are not the model's own. Up to there the provider keeps what it read,
-/// and the next request finds it.
+/// Where this request ends, and where the one before it did: the last message before each answer of
+/// the model. The provider keeps what it read up to there, and finds what it kept for the request
+/// before. All results of parallel calls count as one: with both marks among them, the end of the
+/// request before could be too far back to be found.
 fn cache_points(messages: Vec<Message>) -> Vec<u64> {
     let out: Vec<u64> = []
+    let is_marked = false
     for i in 0..messages.len() {
         let at = messages.len() - 1 - i
         let role = messages[at].role
-        if (role == "user" || role == "tool") && !(messages[at].content ?? "").is_empty() && out.len() < 2 {
+        if role == "assistant" {
+            is_marked = false
+        } else if role != "system" && !is_marked && out.len() < 2 && !(messages[at].content ?? "").trim().is_empty() {
             out.push(at)
+            is_marked = true
         }
     }
     out
@@ -146,7 +155,28 @@ fn pictures_line(name: str, id: str) -> str {
     if name.is_empty() { "Images from tool call ${id}:" } else { "Images from tool call ${name} (${id}):" }
 }
 
-/// Most marks Claude takes in one request.
+/// Models besides Claude that keep nothing without marks, going by "Prompt caching" in OpenRouter's
+/// guides (openrouter.ai/docs/guides/best-practices/prompt-caching). Alibaba runs them, and takes no
+/// marks for dated versions of its models.
+const MARKED_MODELS: [str; 6] = [
+    "deepseek/deepseek-v3.2", "qwen/qwen3-max", "qwen/qwen-plus", "qwen/qwen3.6-plus", "qwen/qwen3-coder-plus", "qwen/qwen3-coder-flash",
+]
+
+/// Whether OpenRouter has to be told what to keep for a model. For all others it goes by itself.
+fn wants_marks(name: str) -> bool {
+    let plain = without_routes(name)
+    for known in MARKED_MODELS {
+        if known == plain {
+            return true
+        }
+    }
+    name.contains("claude")
+}
+
+/// Longest `session_id` OpenRouter takes.
+const MAX_SESSION_ID: u64 = 256
+
+/// Most marks Claude takes in one request, and Alibaba.
 const MAX_MARKS: u64 = 4
 
 /// The notes that get a mark: the latest, as far as the prompt and the `points` of `cache_points`
@@ -183,37 +213,35 @@ fn picture_points(messages: Vec<Message>, free: u64) -> Vec<u64> {
             start -= 1
         }
         let last: Option<u64> = .None
-        let texts: u64 = 0
+        let has_text = false
         for i in start..end {
             if !messages[i].pictures.is_empty() {
                 last = .Some(i)
             }
-            if !(messages[i].content ?? "").is_empty() {
-                texts += 1
-            }
+            has_text = has_text || !(messages[i].content ?? "").trim().is_empty()
         }
         if last is .Some(at) {
             out.push(at)
             after += 1
         }
-        after += texts
+        after += if has_text { 1 } else { 0 }
         end = start
     }
     out
 }
 
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
-    // Only Claude has to be told what to keep.
-    let is_claude = model.provider == Provider.OpenRouter && model.name.contains("claude")
-    let points: Vec<u64> = if is_claude { cache_points(request.messages) } else { [] }
-    let notes: Vec<u64> = if is_claude { note_points(request.messages, points, !request.system.is_empty()) } else { [] }
+    let is_marked = model.provider == Provider.OpenRouter && wants_marks(model.name)
+    let points: Vec<u64> = if is_marked { cache_points(request.messages) } else { [] }
+    let notes: Vec<u64> = if is_marked { note_points(request.messages, points, !request.system.is_empty()) } else { [] }
     let used = points.len() + notes.len() + (if request.system.is_empty() { 0 } else { 1 })
-    let shown: Vec<u64> = if is_claude { picture_points(request.messages, MAX_MARKS - used) } else { [] }
+    // Only Claude is known to take marks on pictures.
+    let shown: Vec<u64> = if is_marked && model.name.contains("claude") { picture_points(request.messages, MAX_MARKS - used) } else { [] }
     let deferred = Deferred {}
     let messages = "["
     let count: u64 = 0
     if !request.system.is_empty() {
-        messages.push(chat_message(mut deferred, system_message(request.system.clone()), 0, model, is_claude))
+        messages.push(chat_message(mut deferred, system_message(request.system.clone()), 0, model, is_marked))
         count += 1
     }
     let i: u64 = 0
@@ -280,6 +308,9 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             }
             if request.host is .Some(host) {
                 body.provider = .Some(Routing { order: [host.clone()] })
+            }
+            if !request.conversation.is_empty() && request.conversation.len() <= MAX_SESSION_ID {
+                body.session_id = .Some(request.conversation.clone())
             }
         }
         .ZAI => {
@@ -413,6 +444,11 @@ fn ChatReader.take(mut reader: ChatReader, mut draft: Draft, data: str, on_event
     let doc = std.json.Cursor.new(data)
     if doc.opt_str("model")? is .Some(model) {
         draft.model = .Some(model.clone())
+    }
+    // Only OpenRouter says it. What another server means by it must not end the answer.
+    let host: Option<str> = doc.opt_str("provider") ?? .None
+    if host is .Some(name) && !name.is_empty() {
+        draft.host = .Some(name.clone())
     }
     if doc.opt_field("error")? is .Some(error) {
         draft.failure = .Some(.BadStream(error.opt_str("message")? ?? "the provider reported an error"))

@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A review with `--max-cost` or `--max-minutes` hands in what it has found before the money or the time is used up. Before, all of it was lost.
 - Reviews are quicker. A reviewer has 80 steps (200 with `deep`) and then hands in what it has: one that wandered off used to hold up the whole review. Reviewers also stay in the repository, instead of searching the disk for what is missing or downloading it.
+- **More of a conversation comes from the provider's cache**, which costs less:
+  - OpenRouter is told which requests belong together, so that it stays with one host, which has the conversation cached. `usage.jsonl` says which host answered.
+  - OpenAI gets the instructions as the first message. Since GPT-6.2 it never caches them in their old place.
+  - Qwen models and DeepSeek V3.2 on OpenRouter, which only cache what is marked, get marks.
+  - With Claude, the end of the request before is always marked, also after many tool calls at once. This matters most on Amazon Bedrock.
 - `/model` warns about models that cannot call tools, which Gambit needs for its work. This goes by the provider's list, also that of OpenRouter.
 - Gambit is built with Blood 0.0.27. MCP connections now use Blood's own MCP client, which checks more strictly what servers send: tools without an input schema are left out with a warning, and older servers must name a version of the protocol from `2024-11-05` to `2025-11-25`.
 - Older MCP servers on the network are told the version of the protocol that was agreed on, instead of always `2025-11-25`.
