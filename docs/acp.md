@@ -133,7 +133,7 @@ Gambit tells the editor which commands there are when a session is opened or res
 | `/help` | Lists the commands. |
 | `/model [model-id]` | Shows or changes the model. |
 | `/clear` | Forgets the conversation so far. The session stays the same. |
-| `/compact`, `/context`, `/cost`, `/recap`, `/rename`, `/export`, `/tree`, `/memory`, `/permissions`, `/auto-review`, `/approve`, `/sandbox`, `/agents`, `/hooks`, `/mcp`, `/lsp`, `/plugins` | Work as in the [terminal UI](guide.md#commands) and answer with text. |
+| `/compact`, `/context`, `/cost`, `/recap`, `/rename`, `/export`, `/tree`, `/memory`, `/permissions`, `/auto-review`, `/approve`, `/sandbox`, `/settings`, `/agents`, `/hooks`, `/mcp`, `/lsp`, `/plugins` | Work as in the [terminal UI](guide.md#commands) and answer with text. |
 | `/import` | Only lists what could be [taken from Claude Code](import.md). |
 | `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and your own commands | Start a turn. |
 | `/loop` | Repeats a prompt or a command, lists loops or ends them. Only in version 2. |

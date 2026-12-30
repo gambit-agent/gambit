@@ -1,6 +1,6 @@
 ---
 name: gambit-config
-description: "Changes, explains or repairs Gambit's own setup: model, theme, spending limit, sidebar, permission rules, trusted folders, hooks, MCP servers, own agents, slash commands, prompt templates, skills, memory, and provider keys. Use when the user wants to inspect or change any of these. Has file locations, formats, defaults, and how to edit safely."
+description: "Changes, explains or repairs Gambit's own setup: model, models for reviewers and other agents, theme, spending limit, sidebar, permission rules, trusted folders, hooks, MCP servers, own agents, slash commands, prompt templates, skills, memory, and provider keys. Use when the user wants to inspect or change any of these. Has file locations, formats, defaults, and how to edit safely."
 license: MIT
 ---
 
@@ -21,9 +21,12 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 
 | What | File | Applies | Easier way |
 |---|---|---|---|
+| Every setting in one dialog | `config.json` | See the rows below | `/settings`, `/settings <name> <value>` |
+| Models for reviewers, explorers, workers and other agents | `config.json`, `agentModels` | With the next message | `/settings reviewer <model> <effort>` |
 | Theme, sidebar | `~/.gambit/config.json` | After a restart | `/themes`, `/sidebar` |
 | Spending limit for all conversations | `config.json`, `spendingLimit` | At once | `/cost limit <amount> everywhere` |
-| Thinking, next steps, model for summaries, sandbox, images | `config.json` | After a restart | |
+| Model for summaries, keeping Claude's cache | `config.json` | With the next message | `/settings` |
+| Thinking, next steps, sandbox, images | `config.json` | After a restart | `/settings` |
 | Auto-review | `config.json`, `autoReview` | At once with the command | `/auto-review on\|off` |
 | Provider keys | `config.json`, `providers` | At once | `/connect [provider]` |
 | Model, how hard it thinks, host | `~/.gambit/model-selection.json` | After a restart | `/model` |

@@ -93,7 +93,13 @@ This is new, and has only been tried with a server made for the tests, not with 
 
 ## Settings
 
-Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/connect`, `/themes`, `/sidebar`, `/auto-review` and `/cost limit … everywhere` write to it. Every entry is optional. What you change by hand counts after a restart, `providers` and `spendingLimit` at once:
+`/settings` shows everything you can choose, and changes it:
+
+- `Up` and `Down` move, and typing searches. `Enter` changes the chosen setting: it opens the list of models or themes, or takes the next choice. `Left` and `Right` go through the choices, and `Del` takes yours back.
+- `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
+- Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
+
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once in the dialog. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -106,6 +112,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
+| `agentModels` | `{}` | [Models for kinds of agents](#models-for-agents) |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
@@ -121,6 +128,32 @@ For example:
   "sandbox": true
 }
 ```
+
+### Models for agents
+
+Agents run on the model of the conversation, and think as hard, unless you choose something else for their kind. For example, a fast model for searching, and a careful one for reviews:
+
+```json
+{
+  "agentModels": {
+    "reviewer": { "model": "anthropic:claude-opus-5-6", "effort": "high" },
+    "explorer": { "model": "zai:glm-4.5-air" },
+    "worker": { "effort": "low" }
+  }
+}
+```
+
+| `/settings` | Entry | For |
+|---|---|---|
+| Reviewer | `reviewer` | [`/review`](review.md): the agents that look for problems, and those that check what was found |
+| Explorer | `explorer` | Searching and reading |
+| Worker | `worker` | Changing files and running commands, also in teams and swarms |
+| General agent | `default` | Agents without a kind |
+
+- `effort` alone keeps the model of the conversation. `host` is the only host OpenRouter may use, and a model there can end in `:nitro` for the fastest one.
+- A name of [your own agents](agents.md#custom-agents) works in the file as well, and comes before the `model` in the agent's own file. A workflow that names a model for an agent comes before both.
+- Teams and swarms are led by the conversation, so their lead has its model.
+- Agents that run already keep theirs.
 
 ### Keeping the cache
 

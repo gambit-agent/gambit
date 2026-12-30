@@ -51,6 +51,8 @@ When a word could be a ref and a path, the report says how it was understood. A 
 
 Reviewers can read and run commands, but have no tools to edit files. If files change during the review, the result names them.
 
+Reviewers run on the model of the conversation. `/settings` gives them one of their own, and says how hard they think: see [Models for agents](configuration.md#models-for-agents).
+
 ## The report
 
 | Finding | Meaning | Listed |
