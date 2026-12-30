@@ -75,15 +75,15 @@ test "a review reports when nobody waits, and its fixes are checked once" {
     }
 }
 
-/// Never answers by itself: it wants to run one command after the other. That of `quick` ends at once. What it is told last is kept.
+/// Never answers by itself: it wants to run one command after the other. That of `quick` ends at once, and `deaf` does not even answer when it can do nothing else. What it is told last is kept.
 layer Model.Busy(seen: view std.sync.Mutex<Vec<str>>): Model {
     fn step(
         request: gambit.providers.ChatRequest,
         shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
-        let only_answer = request.tools.len() == 1 && request.tools[0].function.name == ANSWER_TOOL
+        let only_answer = request.model != "deaf" && request.tools.len() == 1 && request.tools[0].function.name == ANSWER_TOOL
         seen.with { mut all => all.push((request.messages[request.messages.len() - 1].content ?? "").clone()) }
-        let function = if only_answer { gambit.providers.FunctionCall { name: ANSWER_TOOL, arguments: "{\"findings\":[]}" } } else { gambit.providers.FunctionCall { name: "bash", arguments: if request.model == "quick" { "{\"command\":\"echo hi\"}" } else { "{\"command\":\"sleep 20\"}" } } }
+        let function = if only_answer { gambit.providers.FunctionCall { name: ANSWER_TOOL, arguments: "{\"findings\":[]}" } } else { gambit.providers.FunctionCall { name: "bash", arguments: if request.model == "quick" || request.model == "deaf" { "{\"command\":\"echo hi\"}" } else { "{\"command\":\"sleep 20\"}" } } }
         gambit.providers.Turn { message: gambit.providers.assistant_message(.None, [gambit.providers.ToolCall { id: "1", kind: "function", function }]), usage: gambit.providers.Usage { cost: 0.2 }, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
@@ -98,16 +98,19 @@ test "an agent hands in its answer when the time or the money is used up, and it
         let base = AgentConfig { answer: .Some(answer_def<gambit.review.ReviewerArgs>()), workspace: gambit.tools.Workspace { root, bash: gambit.paths.bash_program() }, model: "m" }
         provide { Model.Busy(seen) } {
             let began = std.perf.now_ns()
-            let late = run_prompt(AgentConfig { answer_by: began + 500_000_000, ..base.clone() }, .None, [], "review")
+            let late = run_prompt(AgentConfig { answer_by: began + 3_000_000_000, ..base.clone() }, .None, [], "review")
             // One command, one refused, and the answer.
             assert late.text == "{\"findings\":[]}" && late.error.is_none() && late.steps == 3 && late.hurried == .Some(.Limit)
-            assert std.perf.now_ns() - began < 15_000_000_000
+            assert std.perf.now_ns() - began < 18_000_000_000
             // Each step costs 0.2.
             let poor = run_prompt(AgentConfig { model: "quick", answer_at_cost: 0.3, max_cost: .Some(5.0), ..base.clone() }, .None, [], "review")
             assert poor.text == "{\"findings\":[]}" && poor.steps == 4
             // The last steps are for the answer, or all that was found would be lost.
             let long = run_prompt(AgentConfig { model: "quick", max_steps: 10, ..base.clone() }, .None, [], "review")
             assert long.text == "{\"findings\":[]}" && long.steps == 9 && !long.cut_off && long.hurried == .Some(.Steps)
+            // It does not go on for ever with what is left for the others.
+            let deaf = run_prompt(AgentConfig { model: "deaf", answer_at_cost: 0.1, ..base.clone() }, .None, [], "review")
+            assert (deaf.error ?? "").contains("gave no answer") && deaf.steps == 5
             // A run that is over does not begin another step.
             let over = run_prompt(AgentConfig { ends_at: 1, ..base.clone() }, .None, [], "review")
             assert over.error == .Some("time limit reached") && over.steps == 0
@@ -141,4 +144,15 @@ test "nobody waits for work beyond the end of the time" {
         })
         assert ran
     }
+}
+
+test "a review is only complete when every agent was done" {
+    let done = Helped { name: "Reviewer 1", answer: "{}", error: "" }
+    let tired = Helped { hurried: .Some(.Steps), ..done.clone() }
+    let late = Helped { hurried: .Some(.Limit), ..done.clone() }
+    assert why_incomplete(false, false, [done.clone()]).is_empty()
+    // Whether it looked for problems or checked them.
+    assert why_incomplete(false, false, [done.clone(), tired.clone()]).contains("used up its steps")
+    assert why_incomplete(false, false, [tired, late]).contains("time or the money")
+    assert why_incomplete(true, false, [done.clone()]).contains("interrupted") && why_incomplete(true, true, [done]).contains("time or the money")
 }
