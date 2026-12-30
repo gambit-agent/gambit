@@ -22,6 +22,9 @@ const LEAD_TRIES: u64 = 100
 const LONGEST_PAUSE_MIN: u64 = 30
 
 /// Minutes to wait before try `tries`, counted from 0. Twice as long each time.
+/// Whether a run that ends at `ends_at`, or never when that is 0, can wait so long.
+fn has_time_for(ends_at: u64, now: u64, minutes: u64) -> bool { ends_at == 0 || now + minutes * 60_000_000_000 < ends_at }
+
 fn pause_before(tries: u64) -> u64 {
     let minutes: u64 = 1
     for _ in 0..tries {
@@ -101,8 +104,7 @@ fn run_turns(
                     outcome.error = .None
                 } else if had_team && !outcome.interrupted && gambit.teams.can_pass(why) && tries < LEAD_TRIES {
                     let minutes = pause_before(tries)
-                    let ends_at = ready.agent.ends_at
-                    if ends_at > 0 && std.perf.now_ns() + minutes * 60_000_000_000 >= ends_at {
+                    if !has_time_for(ready.agent.ends_at, std.perf.now_ns(), minutes) {
                         break
                     }
                     tries += 1
@@ -130,7 +132,7 @@ fn run_turns(
             if running == 0 && !board.has_mail("") && !board.has_team(session.id) {
                 break
             }
-            if ready.agent.ends_at > 0 && std.perf.now_ns() >= ready.agent.ends_at {
+            if !has_time_for(ready.agent.ends_at, std.perf.now_ns(), 0) {
                 // The agents are stopped with the board.
                 outcome.error = .Some("time limit reached")
                 break
@@ -242,7 +244,7 @@ fn run_with_agents(
 }
 
 /// Runs the prompt. Failures come back as the message to print.
-fn execute(options: Options) -> u8 needs {
+fn execute(options: Options, began: u64) -> u8 needs {
     crypto.Crypto,
     http.Client,
     gambit.agent.Archive,
@@ -281,7 +283,7 @@ fn execute(options: Options) -> u8 needs {
     if options.mcp_config is .Some(path) {
         ready.agent.mcp_file = gambit.paths.resolve(gambit.paths.working_dir(), path)
     }
-    options.limit(mut ready.agent, std.perf.now_ns())?
+    options.limit(mut ready.agent, began)?
     if !options.allowed_tools.is_empty() {
         ready.agent.tools = .Some(gambit.permissions.listed_tools(options.allowed_tools))
         // A run that is limited keeps its changes in its folder.
@@ -453,10 +455,31 @@ pub fn run(args: Vec<str>) -> u8 needs {
     pty.PtySys,
     std.os.Libc,
     std.sys.ProcSys,
+} { run_since(args, std.perf.now_ns()) }
+
+/// `run`, for a run that began at `began`. Its time counts from there.
+fn run_since(args: Vec<str>, began: u64) -> u8 needs {
+    crypto.Crypto,
+    http.Client,
+    gambit.agent.Archive,
+    std.tasks.Tasks,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Tls,
+    http.HostLookup,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.ProcSys,
 } {
     try {
         let options = cli.parse<Options>(if wants_help(args) { ["--help"] } else { args.clone() })?
-        execute(options)?
+        execute(options, began)?
     } catch {
         BadOption { message } => complain(message),
         gambit.launch.LaunchError { message } => complain(message),

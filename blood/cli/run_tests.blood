@@ -120,9 +120,12 @@ test "what an agent did keeps its id when the agent is gone" {
 
 priv fn called(count: u64, name: str, arguments: str) -> str { "{\"tool_calls\":[{\"index\":0,\"id\":\"c${count}\",\"type\":\"function\",\"function\":{\"name\":\"${name}\",\"arguments\":${std.json.encode(arguments)}}}]}" }
 
-/// Answers by what it is asked, until it is told to quit. Reviewers and checkers run commands until
-/// they have to answer. `checker_cost` is that of a checker's answer.
-priv fn be_reviewers(listener: std.os.Fd, checker_cost: str) needs { std.sys.Net } {
+const A_TEAM: str = "{\"name\":\"billing\",\"goal\":\"Add billing\",\"members\":[{\"name\":\"api\",\"role\":\"worker\",\"prompt\":\"The API.\"},{\"name\":\"page\",\"role\":\"worker\",\"prompt\":\"The page.\"}],\"tasks\":[{\"title\":\"schema\",\"assignee\":\"api\"},{\"title\":\"form\",\"dependsOn\":[1],\"assignee\":\"page\"}]}"
+
+/// Answers by what it is asked, until it is told to quit. Reviewers and checkers run `command` until
+/// they have to answer. `checker_cost` is that of a checker's answer. When it is asked for a team, it
+/// starts one in which one member runs `command` and the other waits.
+priv fn be_model(listener: std.os.Fd, command: str, checker_cost: str) needs { std.sys.Net } {
     let count: u64 = 0
     loop {
         let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
@@ -147,9 +150,15 @@ priv fn be_reviewers(listener: std.os.Fd, checker_cost: str) needs { std.sys.Net
         let body = if !text.starts_with("POST") {
             "{\"data\":[]}"
         } else if text.contains("You are checking findings") {
-            if must_answer { chunk(called(count, "structured_output", "{\"verdicts\":[{\"id\":\"F1\",\"verdict\":\"confirmed\",\"reason\":\"seen\"}]}"), "tool_calls", 10, checker_cost) } else { chunk(called(count, "bash", "{\"command\":\"echo hi\"}"), "tool_calls", 10, "0.01") }
+            if must_answer { chunk(called(count, "structured_output", "{\"verdicts\":[{\"id\":\"F1\",\"verdict\":\"confirmed\",\"reason\":\"seen\"}]}"), "tool_calls", 10, checker_cost) } else { chunk(called(count, "bash", "{\"command\":\"${command}\"}"), "tool_calls", 10, "0.01") }
         } else if text.contains("You are reviewing a change") {
-            if must_answer { chunk(called(count, "structured_output", "{\"findings\":[{\"file\":\"a.txt\",\"line\":1,\"kind\":\"important\",\"security\":false,\"problem\":\"it breaks\",\"input\":\"all\",\"proof\":\"read\"}]}"), "tool_calls", 10, "0.01") } else { chunk(called(count, "bash", "{\"command\":\"echo hi\"}"), "tool_calls", 10, "0.01") }
+            if must_answer { chunk(called(count, "structured_output", "{\"findings\":[{\"file\":\"a.txt\",\"line\":1,\"kind\":\"important\",\"security\":false,\"problem\":\"it breaks\",\"input\":\"all\",\"proof\":\"read\"}]}"), "tool_calls", 10, "0.01") } else { chunk(called(count, "bash", "{\"command\":\"${command}\"}"), "tool_calls", 10, "0.01") }
+        } else if text.contains("You are \\\"api\\\"") {
+            chunk(called(count, "bash", "{\"command\":\"${command}\"}"), "tool_calls", 10, "0.01")
+        } else if text.contains("You are \\\"page\\\"") {
+            chunk("{\"content\":\"I wait\"}", "stop", 10, "0.01")
+        } else if text.contains("make a team") && !text.contains("Add billing") {
+            chunk(called(count, "startTeam", A_TEAM), "tool_calls", 10, "0.01")
         } else {
             chunk("{\"content\":\"written up${if text.contains("\"effort\":\"low\"") { " quickly" } else { "" }}\"}", "stop", 10, "0.01")
         }
@@ -158,8 +167,9 @@ priv fn be_reviewers(listener: std.os.Fd, checker_cost: str) needs { std.sys.Net
     }
 }
 
-/// The last line of a review of one commit, with these options.
-priv fn review_with(options: Vec<str>, checker_cost: str) -> std.json.Value needs {
+/// The last line of a run in a repository with two commits. `gone_ns` is how long it has been running
+/// already, so that a test need not wait for a whole minute.
+priv fn run_with(prompt: str, options: Vec<str>, command: str, checker_cost: str, gone_ns: u64 = 0) -> std.json.Value needs {
     crypto.Crypto,
     http.Client,
     gambit.agent.Archive,
@@ -194,12 +204,12 @@ priv fn review_with(options: Vec<str>, checker_cost: str) -> std.json.Value need
         ("OPENROUTER_API_KEY", "k"), ("OPENROUTER_BASE_URL", "http://127.0.0.1:${port}/v1"),
     ])
     let map = std.sys.EnvMap.from(variables)?
-    let args: Vec<str> = ["-p", "/review HEAD~1..HEAD", "--model", "m", "--output-format", "json"]
+    let args: Vec<str> = ["-p", prompt.clone(), "--model", "m", "--output-format", "json"]
     args.append_move(options.clone())
     provide { std.sys.Env.Fixed(move map), std.sys.Stdio.Capture } {
         let output = scope {
-            let provider = fork { be_reviewers(listener, checker_cost) }
-            let _ = run(args)
+            let provider = fork { be_model(listener, command, checker_cost) }
+            let _ = run_since(args, std.perf.now_ns() - gone_ns)
             match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
                 .Ok(bye) => {
                     std.sys.Net.send(bye, std.bytes.of_str("QUIT / HTTP/1.1\r\n\r\n")) ?? ()
@@ -215,11 +225,13 @@ priv fn review_with(options: Vec<str>, checker_cost: str) -> std.json.Value need
     }
 }
 
+const LAST_COMMIT: str = "/review HEAD~1..HEAD"
+
 priv fn text_in(value: std.json.Value, name: str) -> str { if value.get_view(name) is .Some(found) { found.as_str() ?? found.encode() } else { "" } }
 
 test "a review that runs out of money hands in what it has, and is written up" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
-        let done = review_with(["--max-cost", "0.30", "--effort", "low"], "0.01")?
+        let done = run_with(LAST_COMMIT, ["--max-cost", "0.30", "--effort", "low"], "echo hi", "0.01")?
         assert text_in(done, "is_error") == "false" && text_in(done, "result") == "written up quickly"
         let cost = std.num.parse_f64(text_in(done, "total_cost_usd")) ?? 9.0
         assert cost > 0.15 && cost < 0.30
@@ -229,11 +241,43 @@ test "a review that runs out of money hands in what it has, and is written up" {
 test "a review that cannot be written up comes as it is, and is never called complete" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
         // The answer of the checker costs all that was left for the report.
-        let done = review_with(["--max-cost", "0.30"], "0.50")?
+        let done = run_with(LAST_COMMIT, ["--max-cost", "0.30"], "echo hi", "0.50")?
         let said = text_in(done, "result")
         assert text_in(done, "is_error") == "false" && said.contains("incomplete") && said.contains("it breaks (a.txt:1)") && said.contains("could not be written: spending limit")
         // Without another limit it is the steps that end it.
-        let long = text_in(review_with(["--max-steps", "8", "--max-cost", "5"], "6")?, "result")
+        let long = text_in(run_with(LAST_COMMIT, ["--max-steps", "8", "--max-cost", "5"], "echo hi", "6")?, "result")
         assert long.contains("had used up its steps") && !long.contains("No problems") && long.contains("it breaks (a.txt:1)")
+    }
+}
+
+test "findings that were to be fixed are told when fixing them ends early" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let done = run_with("/review fix HEAD~1..HEAD", ["--max-cost", "0.30"], "echo hi", "0.50")?
+        let said = text_in(done, "result")
+        assert text_in(done, "is_error") == "true" && text_in(done, "error").contains("spending limit")
+        assert said.contains("it breaks (a.txt:1)") && said.contains("Fixing it ended early")
+    }
+}
+
+/// Leaves eight seconds of a minute. Every command would take longer than that.
+const NEARLY_OVER: u64 = 52_000_000_000
+
+test "a whole review ends with its time" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let began = std.perf.now_ns()
+        let review = run_with(LAST_COMMIT, ["--max-minutes", "1"], "sleep 90", "0.01", NEARLY_OVER)?
+        // It is written up when there is time for that, or comes as it is.
+        let said = text_in(review, "result")
+        assert text_in(review, "is_error") == "false" && (said == "written up" || said.contains("it breaks (a.txt:1)"))
+        assert std.perf.now_ns() - began < 28_000_000_000
+    }
+}
+
+test "a team ends with the time of its run" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let began = std.perf.now_ns()
+        let team = run_with("make a team", ["--max-minutes", "1"], "sleep 90", "0.01", NEARLY_OVER)?
+        assert text_in(team, "error") == "time limit reached" && text_in(team, "result").contains("written up")
+        assert std.perf.now_ns() - began < 28_000_000_000
     }
 }
