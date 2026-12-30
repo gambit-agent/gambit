@@ -10,7 +10,7 @@ Developers who live in the terminal. They use Neovim, tmux, helix, lazygit, and 
 
 ## Product Purpose
 
-Gambit CLI is a terminal-first AI agent development environment that can also run as an ACP external agent inside compatible editors. It keeps the AI coding workflow — conversation, tool execution, file editing, delegation, agent teams, planning, memory — in the developer's chosen interface while sharing one Gambit runtime and permission model. It is one program written in Blood; OpenRouter is the default provider, and `/connect` adds direct OpenAI, ChatGPT Plus/Pro, Anthropic, Z.AI Coding Plan, Amazon Bedrock, LM Studio and Ollama connections. It supports MCP for extensibility, ships Agent Skills with progressive disclosure, and exposes ACP v1 over stdio for editor integrations such as Zed.
+Gambit CLI is a terminal-first AI agent development environment that can also run as an ACP external agent inside compatible editors. It keeps the AI coding workflow — conversation, tool execution, file editing, delegation, agent teams, planning, memory — in the developer's chosen interface while sharing one Gambit runtime and permission model. It is one program written in Blood; OpenRouter is the default provider, and `/connect` adds direct OpenAI, ChatGPT Plus/Pro, Anthropic, Z.AI Coding Plan, Amazon Bedrock, LM Studio and Ollama connections, and any OpenAI-compatible server by its address. It supports MCP for extensibility, ships Agent Skills with progressive disclosure, and exposes ACP v1 over stdio for editor integrations such as Zed.
 
 ## Brand Personality
 

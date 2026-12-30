@@ -46,7 +46,7 @@ Ollama support is new, and has only been tried with a server made for the tests,
 
 Any server that speaks the OpenAI form — a gateway such as [Kilo](https://kilo.ai), a proxy, a local server — can be connected by its address: `/connect custom`, then type the base URL, for example `https://api.kilo.ai/api/gateway`. Its models are called `custom:<model>`, with the model's own name after the colon, slashes and all: `custom:kilo-auto/free`.
 
-Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window, the most it answers with, prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too; what it does not say stays unknown, and a model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
+Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window, prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too. Gambit then goes by the name for the window, and assumes 128,000 tokens when that says nothing. When your model takes in less, use `/compact` before it is full. A model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
 
 The key is optional — some gateways answer without one. When yours wants one, put it in `~/.gambit/config.json` or the environment:
 
@@ -63,7 +63,7 @@ export GAMBIT_CUSTOM_BASE_URL=https://api.kilo.ai/api/gateway
 export GAMBIT_CUSTOM_API_KEY=...        # only when the server wants one
 ```
 
-What a conversation costs is worked out from the prices in the server's list, or from the cost the server itself reports, so `spendingLimit` and `--max-cost` count. A price the list does not give, or gives as depending on the model behind it, counts as unknown, not as free.
+A conversation costs what the server itself reports, or else what the prices in its list make of it, so `spendingLimit` and `--max-cost` count. When the server reports nothing and its list has no price, or one that depends on the model behind it, **the requests add nothing to the total, so no limit stops them.** `/cost` lists them as without a known price, and those of free models as well. The window and the prices cannot be set by hand yet.
 
 An address has to start with `https://`, unless the server is on this computer. When yours is on another computer and has no encryption, say so in your own settings — `"allowHttp": true` beside `baseURL`, or `GAMBIT_CUSTOM_ALLOW_HTTP=true`. A project cannot say it for you: neither the address, the key nor `allowHttp` count in a `.env` file. Without encryption, anybody on the way can read the conversation and the key.
 

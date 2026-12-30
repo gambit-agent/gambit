@@ -130,7 +130,7 @@ You can also ask Gambit. It knows its own manual: "how do I stop you from pushin
 
 - Version 0.27 is a rewrite of the TypeScript version, 0.25. `gambit update` brings you from there to here. Conversations, settings, rules and memories in `~/.gambit` go on working. Plugins and workflow scripts in JavaScript do not: both are Lua now. The [changelog](CHANGELOG.md) lists everything.
 - Blood is a young language, and nobody has audited its encryption code, which protects your API keys on their way to the provider.
-- New and little tried: the sandbox on macOS, Ollama and Amazon Bedrock, and [sharp images](docs/guide.md#images). Tell us [how they work for you](https://github.com/gambit-agent/gambit/issues).
+- New and little tried: the sandbox on macOS, Ollama, Amazon Bedrock and [custom providers](docs/configuration.md#custom-provider), and [sharp images](docs/guide.md#images). Tell us [how they work for you](https://github.com/gambit-agent/gambit/issues).
 
 ## Development
 
