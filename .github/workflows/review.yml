@@ -18,6 +18,9 @@ on:
     secrets:
       OPENROUTER_API_KEY:
         required: true
+      GAMBIT_APP_PRIVATE_KEY:
+        description: Of the GitHub App in the variable GAMBIT_APP_CLIENT_ID, which then writes the comment.
+        required: false
 
 permissions: {}
 
@@ -103,16 +106,28 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+    env:
+      HAS_APP: ${{ vars.GAMBIT_APP_CLIENT_ID != '' && secrets.GAMBIT_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Sign in as the GitHub App
+        id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GAMBIT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GAMBIT_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
       - name: Post or update the comment
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Without an app, the comment comes from github-actions.
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          AUTHOR: ${{ steps.app.outputs.app-slug || 'github-actions' }}[bot]
           COMMENT: ${{ needs.review.outputs.comment }}
           COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
           REPOSITORY: ${{ github.repository }}
         run: |
           marker='<!-- gambit-review -->'
-          id=$(gh api --paginate "$COMMENTS" --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          id=$(gh api --paginate "$COMMENTS" --jq ".[] | select(.user.login == \"$AUTHOR\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
           printf '%s\n%s' "$marker" "$COMMENT" | jq -Rs '{body: .}' > body.json
           if [ -n "$id" ]; then
             gh api --method PATCH "repos/$REPOSITORY/issues/comments/$id" --input body.json --silent
