@@ -50,6 +50,7 @@ Type `/` for the list.
 | `/auto-review [on\|off]`, `/approve` | [Have a model judge calls](permissions.md#auto-review) before you are asked; allow the one it denied last |
 | `/sandbox` | Show whether commands run in a [sandbox](sandbox.md) |
 | **Setup** | |
+| `/settings [name] [value]` | [Everything you can choose](configuration.md#settings), with a model for each kind of agent |
 | `/connect [provider]`, `/model [id]`, `/themes` | Choose a [provider](configuration.md#providers), a [model](configuration.md#choosing-a-model) and how hard it thinks, the [colours](themes.md) |
 | `/cost`, `/cost limit` | Show what the conversation cost, or [set a limit](#costs) |
 | `/memory`, `/memory forget <name>` | Show saved [memories](#memory), or forget one |

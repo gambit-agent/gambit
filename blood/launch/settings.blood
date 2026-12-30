@@ -1,0 +1,335 @@
+/// `/settings`: everything a user can choose, described once. The dialog of the terminal UI, the text for
+/// editors and `gambit -p`, and what may be written all come from here.
+namespace gambit.launch
+
+pub const SETTINGS_USAGE: str = "Usage: /settings [<name> [<value>|default]], for example /settings reviewer anthropic:claude-sonnet-5-6 medium."
+
+@derive(std.Eq, std.Show)
+pub enum SettingKind {
+    /// One of some words. The first is what holds without a choice.
+    OneOf { values: Vec<str> },
+    /// A model, and with `has_effort` how hard it thinks.
+    Model { has_effort: bool },
+    /// A name from the list of themes.
+    Theme,
+    /// US dollars.
+    Amount,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Setting {
+    /// What one types, and what it is called in `config.json` unless it is a kind of agent.
+    pub name: str,
+    pub group: str,
+    pub title: str,
+    pub about: str,
+    pub kind: SettingKind,
+    /// Counts only when Gambit is started again.
+    pub needs_restart: bool = false,
+}
+
+/// A setting with what is chosen.
+@derive(std.Eq, std.Show)
+pub struct SettingRow {
+    pub setting: Setting,
+    /// As it is typed. Empty when nothing was chosen.
+    pub value: str = "",
+}
+
+/// The model of the conversation, which has a file of its own.
+pub const CONVERSATION: str = "conversation"
+/// Kinds of agents that are built in, in the order they are shown.
+const KINDS: [(str, str, str); 4] = [
+    ("reviewer", "Reviewer", "Agents of /review: those that look for problems, and those that check what was found."),
+    ("explorer", "Explorer", "Agents that search and read, and change nothing."),
+    ("worker", "Worker", "Agents that change files and run commands, also as members of teams and swarms."),
+    ("default", "General agent", "Agents that are started without a kind."),
+]
+
+/// On or off, with what holds without a choice first.
+fn switched(is_on: bool) -> SettingKind { .OneOf(if is_on { ["on", "off"] } else { ["off", "on"] }) }
+
+pub fn settings() -> Vec<Setting> {
+    let out: Vec<Setting> = [Setting { name: CONVERSATION.clone(), group: "Models", title: "Conversation", about: "The model you talk to. It also leads teams and swarms, because those are led by the conversation.", kind: .Model(true) }]
+    for (name, title, about) in KINDS {
+        out.push(Setting { name: name.clone(), group: "Models", title: title.clone(), about: about.clone(), kind: .Model(true) })
+    }
+    out.append_move([
+        Setting { name: "compactionModel", group: "Models", title: "Summaries", about: "Sums up older messages when a conversation gets long.", kind: .Model(false) },
+        Setting { name: "autoReviewModel", group: "Models", title: "Auto-review", about: "Judges risky calls when auto-review is on.", kind: .Model(false) },
+        Setting { name: "autoReview", group: "Work", title: "Auto-review", about: "Have a model judge risky calls before you are asked.", kind: switched(false) },
+        Setting { name: "keepCacheWarm", group: "Work", title: "Keep Claude's cache", about: "Ask again before Claude forgets what it has cached: while Gambit works, always (also for half an hour after an answer), or never.", kind: .OneOf(["working", "always", "off"]) },
+        Setting { name: "spendingLimit", group: "Work", title: "Spending limit", about: "US dollars a conversation may cost before you are asked.", kind: .Amount },
+        Setting { name: "nextSteps", group: "Work", title: "Next steps", about: "End answers with what could come next.", kind: switched(true), needs_restart: true },
+        Setting { name: "theme", group: "Look", title: "Theme", about: "The colours.", kind: .Theme },
+        Setting { name: "sidebar", group: "Look", title: "Sidebar", about: "Show the sidebar when there is room.", kind: switched(true) },
+        Setting { name: "showThinking", group: "Look", title: "Show thinking", about: "Show what the model thinks.", kind: switched(false) },
+        Setting { name: "imageProtocol", group: "Look", title: "Images", about: "How images are drawn: with blocks, or sharp where the terminal can.", kind: .OneOf(["blocks", "auto", "kitty", "sixel"]), needs_restart: true },
+        Setting { name: "sandbox", group: "System", title: "Command sandbox", about: "Confine the commands Gambit runs. /sandbox tells whether this computer can.", kind: switched(false), needs_restart: true },
+        Setting { name: "lsp", group: "System", title: "Language servers", about: "Use those that are installed, to find errors after a change.", kind: switched(true), needs_restart: true },
+        Setting { name: "updateCheck", group: "System", title: "Look for updates", about: "Ask GitHub for a newer release when Gambit starts.", kind: switched(true), needs_restart: true },
+    ])
+    out
+}
+
+fn is_kind(name: str) -> bool { KINDS.any { one => one.0 == name } }
+
+fn choice_text(choice: gambit.roles.ModelChoice) -> str {
+    let parts: Vec<str> = []
+    for part in [choice.model.clone(), (choice.effort ?? "").clone(), if choice.host is .Some(host) { "host=${host}" } else { "" }] {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+fn word_in(value: std.json.Value, name: str) -> str { if value.get_view(name) is .Some(found) { (found.as_str() ?? "").trim().clone() } else { "" } }
+
+/// What the entry `agentModels` of `config.json` says. An entry that cannot be read is left out.
+pub fn read_agent_models(value: Option<std.json.Value>) -> Vec<gambit.roles.ModelChoice> {
+    let .Some(.Object { keys, values }) = value else { return [] }
+    let out: Vec<gambit.roles.ModelChoice> = []
+    for i in 0..keys.len() {
+        let one = values.get(i)
+        // The name of a model alone will do.
+        let choice = if one.as_str() is .Some(model) {
+            gambit.roles.ModelChoice { role: keys.get(i).clone(), model: model.trim().clone() }
+        } else {
+            let (effort, host) = (word_in(one, "effort"), word_in(one, "host"))
+            gambit.roles.ModelChoice {
+                role: keys.get(i).clone(), model: word_in(one, "model"),
+                effort: if gambit.roles.EFFORTS.any({ known => known == effort }) { .Some(effort) } else { .None },
+                host: if host.is_empty() { .None } else { .Some(host) },
+            }
+        }
+        if !choice.model.is_empty() || choice.effort.is_some() {
+            out.push(choice)
+        }
+    }
+    out
+}
+
+fn shown_value(value: std.json.Value) -> str {
+    if value.as_bool() is .Some(is_on) {
+        return if is_on { "on" } else { "off" }
+    }
+    // `sandbox` can have settings of its own.
+    if value.get_view("enabled") is .Some(enabled) {
+        return if enabled.as_bool() ?? false { "on" } else { "off" }
+    }
+    if value.as_str() is .Some(text) { text.trim().clone() } else if value.is_null() { "" } else { value.encode() }
+}
+
+/// All settings with what is chosen, as it is in the files now.
+pub fn setting_rows(data_dir: str) -> Vec<SettingRow> needs { std.sys.Fs } {
+    let models = read_agent_models(gambit.config.read_setting(data_dir, "agentModels"))
+    settings().map { setting =>
+        let value = if setting.name == CONVERSATION {
+            let chosen = gambit.config.read_selection(data_dir)
+            choice_text(gambit.roles.ModelChoice { role: "", model: chosen.modelId ?? "", effort: chosen.reasoningEffort, host: chosen.providerSlug })
+        } else if is_kind(setting.name) {
+            if models.find_index({ one => one.role == setting.name }) is .Some(at) { choice_text(models[at]) } else { "" }
+        } else if gambit.config.read_setting(data_dir, setting.name) is .Some(value) {
+            shown_value(value)
+        } else {
+            ""
+        }
+        SettingRow { setting: setting.clone(), value }
+    }
+}
+
+/// What holds, in words.
+pub fn SettingRow.text(row: SettingRow) -> str {
+    if !row.value.is_empty() {
+        // An effort alone.
+        let is_effort = row.setting.kind is .Model(_) && gambit.roles.EFFORTS.any({ known => known == row.value })
+        return if is_effort { "same as the conversation, ${row.value}" } else { row.value.clone() }
+    }
+    match row.setting.kind {
+        .OneOf(values) => values[0].clone(),
+        .Model(_) => if row.setting.name == CONVERSATION { "not chosen" } else { "same as the conversation" },
+        .Theme => "dark-blood",
+        .Amount => "none",
+    }
+}
+
+/// Reads `anthropic:claude-opus-5-6 high`, or an effort alone.
+fn read_choice(role: str, words: Vec<str>) -> Result<gambit.roles.ModelChoice, str> {
+    let out = gambit.roles.ModelChoice { role: role.clone(), model: "" }
+    for word in words {
+        if word.starts_with("host=") && word.len() > 5 {
+            out.host = .Some(word[5..].clone())
+        } else if gambit.roles.EFFORTS.any({ known => known == word.lower() }) {
+            out.effort = .Some(word.lower())
+        } else if out.model.is_empty() {
+            out.model = word.clone()
+        } else {
+            return .Err("\"${word}\" is neither a model nor an effort. Efforts are ${std.text.join(gambit.roles.EFFORTS.to_vec(), ", ")}.")
+        }
+    }
+    .Ok(out)
+}
+
+fn json_of(choice: gambit.roles.ModelChoice) -> std.json.Value {
+    let out = std.json.object()
+    if !choice.model.is_empty() {
+        out.push("model", .Str(choice.model.clone()))
+    }
+    if choice.effort is .Some(effort) {
+        out.push("effort", .Str(effort.clone()))
+    }
+    if choice.host is .Some(host) {
+        out.push("host", .Str(host.clone()))
+    }
+    out.finish()
+}
+
+/// Saves the model for a kind of agent, or takes it out, and leaves those of others as they are.
+fn write_agent_model(data_dir: str, name: str, choice: Option<gambit.roles.ModelChoice>) -> bool needs { std.sys.Fs } {
+    let out = std.json.object()
+    let is_empty = true
+    if gambit.config.read_setting(data_dir, "agentModels") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys.get(i) != name {
+                out.push(keys.get(i), values.get(i).clone())
+                is_empty = false
+            }
+        }
+    }
+    if choice is .Some(new) {
+        out.push(name, json_of(new))
+        is_empty = false
+    }
+    gambit.config.write_setting(data_dir, "agentModels", if is_empty { .None } else { .Some(out.finish()) })
+}
+
+/// Changes one setting. `words` are as they are typed; `default` takes the choice back. Answers with what
+/// the user should know, or why it was not done.
+pub fn change_setting(ready: Ready, name: str, words: str) -> Result<str, str> needs { std.sys.Fs } {
+    let known = settings()
+    let at = known.find_index({ one => one.name.lower() == name.trim().lower() }) ?? return .Err("There is no setting \"${name.trim()}\". /settings lists them.")
+    let setting = known[at].clone()
+    let value = words.trim().clone()
+    if value.is_empty() {
+        return .Err("What should ${setting.name} be? ${SETTINGS_USAGE}")
+    }
+    let is_back = value.lower() == "default"
+    let dir = ready.data_dir
+    let later = if setting.needs_restart { " It counts when Gambit is started again." } else { "" }
+    let is_saved = match setting.kind {
+        .Model { has_effort } => {
+            let choice = match read_choice(setting.name, value.split_whitespace()) {
+                .Ok(choice) => choice.clone(),
+                .Err(why) => return .Err(why.clone()),
+            }
+            if !is_back && !has_effort && (choice.model.is_empty() || choice.effort.is_some()) {
+                return .Err("${setting.name} takes a model and nothing else.")
+            }
+            if setting.name == CONVERSATION {
+                if is_back || choice.model.is_empty() {
+                    return .Err("The conversation needs a model.")
+                }
+            }
+            if !is_back && !choice.model.is_empty() && ready.agent.keys.missing(choice.model) is .Some(why) {
+                later = " But it cannot be asked yet: ${why}"
+            }
+            if setting.name == CONVERSATION {
+                gambit.config.write_model_selection(dir, choice.model, choice.effort, choice.host)
+            } else if has_effort {
+                write_agent_model(dir, setting.name, if is_back { .None } else { .Some(choice) })
+            } else {
+                gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(.Str(choice.model.clone())) })
+            }
+        }
+        .OneOf { values } => {
+            let word = value.lower()
+            if !is_back && !values.contains(word) {
+                return .Err("${setting.name} can be ${std.text.join(values, ", ")}.")
+            }
+            let is_switch = values.contains("on")
+            let new: std.json.Value = if is_switch { .Bool(word == "on") } else { .Str(word.clone()) }
+            // What else it says about the sandbox stays.
+            if setting.name == "sandbox" && !is_back && gambit.config.read_setting(dir, "sandbox") is .Some(.Object { keys, values: old }) {
+                let out = std.json.object()
+                for i in 0..keys.len() {
+                    if keys.get(i) != "enabled" {
+                        out.push(keys.get(i), old.get(i).clone())
+                    }
+                }
+                out.push("enabled", new)
+                new = out.finish()
+            }
+            gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(new) })
+        }
+        .Theme => gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(.Str(value.lower())) })
+        .Amount => {
+            let amount = std.num.parse_f64(if value.starts_with(DOLLAR_SIGN) { value[1..].clone() } else { value.clone() }) ?? 0.0
+            if !is_back && (amount.is_nan() || amount <= 0.0) {
+                return .Err("${setting.name} is an amount in US dollars, such as 5, or default for none.")
+            }
+            gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(std.json.Value.from_f64(amount)) })
+        }
+    }
+    if !is_saved {
+        return .Err("Could not save this in config.json.")
+    }
+    let rows = setting_rows(dir)
+    .Ok("${setting.title}${if setting.kind is .Model(_) { " (model)" } else { "" }}: ${rows[at].text()}.${later}")
+}
+
+const DOLLAR_SIGN: str = "$"
+
+/// The settings as text, for where there is no dialog.
+pub fn describe_settings(rows: Vec<SettingRow>) -> str {
+    let lines: Vec<str> = []
+    let group = ""
+    for row in rows {
+        if row.setting.group != group {
+            group = row.setting.group.clone()
+            lines.push("${if lines.is_empty() { "" } else { "\n" }}${group}")
+        }
+        lines.push("  ${row.setting.name}  ${row.text()}${if row.value.is_empty() { "" } else { "  (chosen)" }}\n    ${row.setting.about}${if row.setting.needs_restart { " Counts after a restart." } else { "" }}")
+    }
+    "${std.text.join(lines, "\n")}\n\n${SETTINGS_USAGE}"
+}
+
+/// `/settings` as text: all, one, or a change of one.
+pub fn answer_settings(ready: Ready, argument: str) -> (str, bool) needs { std.sys.Fs } {
+    let (name, value) = split_word(argument.trim())
+    if name.is_empty() {
+        return (describe_settings(setting_rows(ready.data_dir)), true)
+    }
+    if value.is_empty() {
+        let rows = setting_rows(ready.data_dir).filter { row => row.setting.name.lower() == name.lower() }
+        return if rows.is_empty() { ("There is no setting \"${name}\". /settings lists them.", false) } else { (describe_settings(rows), true) }
+    }
+    match change_setting(ready, name, value) {
+        .Ok(text) => (text.clone(), true),
+        .Err(text) => (text.clone(), false),
+    }
+}
+
+/// Takes what is in `config.json` now, so that a change of it counts from the next turn on, whoever made
+/// it. A file that cannot be read changes nothing.
+pub fn Ready.take_settings(mut ready: Ready) needs { std.sys.Fs } {
+    if ready.data_dir.is_empty() {
+        return
+    }
+    let text = gambit.files.read(gambit.paths.join(ready.data_dir, "config.json")) ?? return
+    if !(std.json.Value.parse(text) ?? return).is_object() {
+        return
+    }
+    let user = gambit.config.parse_user_config(.Some(text))
+    ready.agent.agent_models = read_agent_models(gambit.config.read_setting(ready.data_dir, "agentModels"))
+    ready.agent.compaction_model = user.compactionModel
+    ready.agent.keep_cache = keep_of(gambit.config.cache_choice(user.keepCacheWarm))
+}
+
+fn keep_of(word: str) -> gambit.providers.Keep {
+    match word {
+        "always" => .Always,
+        "working" => .Working,
+        _ => .Not,
+    }
+}

@@ -1,0 +1,172 @@
+/// The dialog of `/settings`. What can be chosen is described in `gambit.launch`; saving is a chore, so it
+/// also works while a turn runs.
+namespace gambit.tui
+
+/// Cells for the name of a setting.
+const NAME_CELLS: u64 = 24
+
+fn row_named(s: AppState, name: str) -> Option<gambit.launch.SettingRow> { if s.settings.find_index({ row => row.setting.name == name }) is .Some(at) { .Some(s.settings[at].clone()) } else { .None } }
+
+/// What the dialog searches: the name, what is chosen and what it is for.
+fn setting_choices(s: AppState) -> Vec<Choice> { s.settings.map { row => Choice { id: row.setting.name.clone(), label: row.setting.title.clone(), detail: "${row.setting.group} ${row.text()} ${row.setting.name} ${row.setting.about}" } } }
+
+fn take_settings(mut s: AppState, rows: Vec<gambit.launch.SettingRow>, note: str, ok: bool) {
+    s.settings = rows.clone()
+    // The conversation can have another model than what is saved for the next one.
+    if s.settings.find_index({ row => row.setting.name == gambit.launch.CONVERSATION }) is .Some(at) && !s.model.is_empty() {
+        let effort = if sent_effort(s) is .Some(level) { " ${level}" } else { "" }
+        s.settings[at].value = "${s.model}${effort}"
+    }
+    if !note.is_empty() {
+        s.settings_note = note.clone()
+        s.settings_failed = !ok
+    }
+    if row_named(s, "sidebar") is .Some(row) {
+        s.sidebar = row.text() == "on"
+    }
+    if row_named(s, "showThinking") is .Some(row) && !row.value.is_empty() {
+        s.show_thinking = row.value == "on"
+    }
+    if s.picker == .Some(PickerKind.Settings) {
+        s.picker_loading = false
+        s.picker_items = setting_choices(s)
+    }
+}
+
+/// Goes back to the dialog from a list that was opened in it.
+fn back_to_settings(mut s: AppState) {
+    s.setting_for = ""
+    s.from_settings = false
+    open_picker(mut s, .Settings)
+}
+
+fn change_setting(mut s: AppState, name: str, value: str) {
+    s.settings_note = ""
+    s.chores.push(.ChangeSetting { name: name.clone(), value: value.clone() })
+    // Shown at once. What comes back says what was saved.
+    if s.settings.find_index({ row => row.setting.name == name }) is .Some(at) {
+        s.settings[at].value = if value == "default" { "" } else { value.clone() }
+    }
+}
+
+/// The next word of a setting that has some, or the one before.
+fn turn_setting(mut s: AppState, row: gambit.launch.SettingRow, forward: bool) {
+    let .OneOf { values } = row.setting.kind else { return }
+    let now = values.find_index({ value => value == row.text() }) ?? 0
+    let next = if forward { (now + 1) % values.len() } else { (now + values.len() - 1) % values.len() }
+    change_setting(mut s, row.setting.name, values[next])
+}
+
+fn act_on(mut s: AppState, row: gambit.launch.SettingRow) {
+    match row.setting.kind {
+        .OneOf(_) => turn_setting(mut s, row, true),
+        .Model(_) => {
+            s.from_settings = true
+            s.setting_for = if row.setting.name == gambit.launch.CONVERSATION { "" } else { row.setting.name.clone() }
+            open_picker(mut s, .Model)
+        }
+        .Theme => {
+            s.from_settings = true
+            open_picker(mut s, .Theme)
+        }
+        .Amount => {
+            s.picker = .None
+            s.input.set_text("/settings ${row.setting.name} ")
+        }
+    }
+}
+
+fn settings_key(mut s: AppState, ev: tui.KeyEvent) {
+    let rows = picker_rows(s)
+    let down = ev.code == terminal.KEY_DOWN || is_ctrl(ev, 'n')
+    let up = ev.code == terminal.KEY_UP || is_ctrl(ev, 'p')
+    let chosen: Option<gambit.launch.SettingRow> = if rows.is_empty() { .None } else { row_named(s, rows[s.picker_index % rows.len()].id) }
+    if ev.code == terminal.KEY_ESCAPE {
+        s.picker = .None
+        return
+    }
+    if down || up {
+        if !rows.is_empty() {
+            s.picker_index = moved(s.picker_index, rows.len(), down)
+        }
+    } else if ev.code == terminal.KEY_ENTER {
+        if chosen is .Some(row) {
+            remember_place(mut s)
+            act_on(mut s, row)
+        }
+    } else if ev.code == terminal.KEY_LEFT || ev.code == terminal.KEY_RIGHT {
+        if chosen is .Some(row) {
+            turn_setting(mut s, row, ev.code == terminal.KEY_RIGHT)
+        }
+    } else if ev.code == terminal.KEY_DELETE {
+        if chosen is .Some(row) && row.setting.name != gambit.launch.CONVERSATION {
+            change_setting(mut s, row.setting.name, "default")
+        }
+    } else if s.picker_query.handle_key(ev) is .Changed {
+        s.picker_index = 0
+    }
+    remember_place(mut s)
+}
+
+/// Where the dialog opens again.
+fn remember_place(mut s: AppState) {
+    if s.picker == .Some(PickerKind.Settings) && s.picker_query.text().is_empty() {
+        s.setting_index = s.picker_index
+    }
+}
+
+/// The lines of the list, each with the entry it belongs to. Groups are named as long as nothing is
+/// searched for.
+fn setting_lines(s: AppState, rows: Vec<Choice>, selected: u64, cols: u64) -> Vec<(Row, Option<u64>)> {
+    let out: Vec<(Row, Option<u64>)> = []
+    let is_whole = s.picker_query.text().trim().is_empty()
+    let group = ""
+    for i in 0..rows.len() {
+        let .Some(row) = row_named(s, rows[i].id) else { continue }
+        if is_whole && row.setting.group != group {
+            if !out.is_empty() {
+                out.push((Row {}, .None))
+            }
+            group = row.setting.group.clone()
+            out.push((Row { pieces: fit([Piece { text: "   ${group}", ink: .Accent, dim: true }], cols) }, .None))
+        }
+        let here = i == selected
+        let title = row.setting.title.clone()
+        let width = gambit.markdown.width_of(title)
+        let gap = " ".repeat(NAME_CELLS - std.num.min(width, NAME_CELLS - 1))
+        out.push((Row {
+            pieces: fit([
+                Piece { text: "${if here { " ▶ " } else { "   " }}${title}${gap}", ink: if here { .Selected } else { .User } },
+                Piece { text: row.text(), ink: if here { .Selected } else if row.value.is_empty() { .Status } else { .Accent }, dim: row.value.is_empty() && !here },
+            ], cols),
+            ground: if here { .Some(.SelectedGround) } else { .None },
+        }, .Some(i)))
+    }
+    out
+}
+
+/// Draws the list in at most `room` rows, what the selected entry is for, and what came of a change.
+fn draw_settings(s: AppState, mut v: tui.View<Msg>, rows: Vec<Choice>, selected: u64, cols: u64, room: u64) {
+    let theme = s.look.clone()
+    let lines = setting_lines(s, rows, selected, cols)
+    let at = lines.find_index({ line => line.1 == .Some(selected) }) ?? 0
+    let most = std.num.max(3, std.num.min(room, lines.len()))
+    // The name of the group stays in view with its first entry.
+    let first = if at + 1 > most { std.num.min(at + 1 - most, lines.len() - most) } else { 0 }
+    v.col(tui.Box { width: .Fill, height: .Hug, padding: .x(1) }) { mut v =>
+        for i in first..std.num.min(first + most, lines.len()) {
+            draw_row(mut v, theme, lines[i].0)
+            if lines[i].1 is .Some(index) {
+                v.on_click(Msg.Click { hit: .Entry(index) })
+            }
+        }
+    }
+    draw_row(mut v, theme, Row {})
+    let about = if rows.is_empty() { "" } else if row_named(s, rows[selected].id) is .Some(row) { "${row.setting.about}${if row.setting.needs_restart { " Counts when Gambit is started again." } else { "" }}" } else { "" }
+    let told = gambit.markdown.wrap_text(about, if cols > 8 { cols - 6 } else { 1 })
+    // Always as high, so that the dialog does not jump.
+    for i in 0..2u64 {
+        draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${if i < told.len() { told[i].clone() } else { "" }}", ink: .Description }] })
+    }
+    draw_row(mut v, theme, Row { pieces: fit([Piece { text: "    ${s.settings_note}", ink: if s.settings_failed { .Error } else { .Status } }], cols) })
+}

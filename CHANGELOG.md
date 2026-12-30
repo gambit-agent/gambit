@@ -8,7 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`/settings` shows everything you can choose**, and changes it: models, the spending limit, the theme, the sandbox and more. It works while Gambit does, and as text with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. You can also tell Gambit what you want. See [docs/configuration.md](docs/configuration.md#settings).
+- **A model for each kind of agent**: reviewers, explorers, workers and general agents can have a model and an effort of their own, instead of those of the conversation. See [docs/configuration.md](docs/configuration.md#models-for-agents).
 - **`/review` takes a pull request on GitHub**, by its address or its number: `/review https://github.com/owner/name/pull/12` or `/review #12`. The reviewers get a checkout of their own, so your files and your branch stay as they are. Of a pull request from a fork, or where that is not clear, nothing is run. See [docs/review.md](docs/review.md#pull-requests).
+
+### Changed
+- A change of `compactionModel` or `keepCacheWarm` in `config.json` counts from the next message on, without a restart.
 
 ## [0.31.0] — 2026-12-30
 

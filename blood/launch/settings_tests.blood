@@ -1,0 +1,71 @@
+namespace gambit.launch
+
+priv fn at_data(root: str) -> Ready needs { std.sys.Fs, std.sys.Env } { Ready { data_dir: "/data", ..ready_in(root) } }
+
+test "settings are changed one by one, and everything else in the file stays" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        gambit.files.save("/data/config.json", "{\"providers\":{\"zai\":{\"apiKey\":\"k\"}},\"mine\":1,\"sandbox\":{\"enabled\":false,\"network\":true},\"agentModels\":{\"auditor\":\"zai:glm-4.5\"}}")?
+        let ready = at_data("/w")
+        ready.agent.keys = gambit.accounts.Keys { data_dir: "/data" }
+        for (name, value, told) in [
+            ("reviewer", "zai:glm-4.6 High", "Reviewer (model): zai:glm-4.6 high."),
+            ("worker", "low", "Worker (model): same as the conversation, low."),
+            ("explorer", "anthropic:claude-haiku-5-5", "cannot be asked yet"),
+            ("compactionmodel", "zai:glm-4.5-air", "Summaries (model): zai:glm-4.5-air."),
+            ("sandbox", "on", "started again"),
+            ("keepCacheWarm", "always", "always."),
+            ("spendingLimit", "5", "Spending limit: 5"),
+            ("sidebar", "off", "Sidebar: off."),
+        ] {
+            let .Ok(said) = change_setting(ready, name, value) else { assert name == "refused"; return }
+            if !said.contains(told) {
+                assert said == told
+            }
+        }
+        let now = std.json.Value.parse(std.sys.Fs.read_text("/data/config.json")?)?.encode()
+        for part in ["\"apiKey\":\"k\"", "\"mine\":1", "\"network\":true", "\"enabled\":true", "\"auditor\":\"zai:glm-4.5\"", "\"reviewer\":{\"model\":\"zai:glm-4.6\",\"effort\":\"high\"}", "\"worker\":{\"effort\":\"low\"}", "\"sidebar\":false", "\"spendingLimit\":5"] {
+            if !now.contains(part) {
+                assert now == part
+            }
+        }
+        for (name, value, why) in [("reviewer", "a:b c:d", "neither a model nor an effort"), ("compactionModel", "zai:x low", "a model and nothing else"), ("sidebar", "maybe", "can be on, off"), ("spendingLimit", "-1", "an amount"), ("nothing", "on", "no setting"), ("reviewer", "", "What should"), ("conversation", "default", "needs a model")] {
+            let .Err(said) = change_setting(ready, name, value) else { assert name == "taken"; return }
+            assert said.contains(why)
+        }
+        // It counts from the next turn on, also when somebody else has changed the file.
+        ready.take_settings()
+        assert ready.agent.keep_cache is .Always && ready.agent.compaction_model == .Some("zai:glm-4.5-air") && ready.agent.agent_models.len() == 4
+        gambit.files.save("/data/config.json", "{ broken")?
+        ready.take_settings()
+        assert ready.agent.agent_models.len() == 4
+        gambit.files.save("/data/config.json", "{\"agentModels\":{\"reviewer\":{\"model\":\"zai:glm-4.6\"},\"worker\":7,\"explorer\":{\"effort\":\"huge\"}}}")?
+        ready.take_settings()
+        assert ready.agent.agent_models == [gambit.roles.ModelChoice { role: "reviewer", model: "zai:glm-4.6" }]
+        // The last one takes the entry with it.
+        assert change_setting(ready, "reviewer", "default").is_ok() && change_setting(ready, "worker", "default").is_ok() && change_setting(ready, "explorer", "default").is_ok()
+        assert gambit.config.read_setting("/data", "agentModels").is_none()
+    }
+}
+
+test "as text the settings say what holds and how to change them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = at_data("/w")
+        let (all, ok) = answer_settings(ready, "")
+        assert ok && all.contains("Models\n  conversation  not chosen") && all.contains("reviewer  same as the conversation") && all.contains(SETTINGS_USAGE)
+        assert answer_settings(ready, "sidebar off") == ("Sidebar: off.", true) && answer_settings(ready, "sidebar").0.contains("sidebar  off  (chosen)")
+        assert !answer_settings(ready, "nothing").1 && !answer_settings(ready, "sidebar maybe").1
+    }
+}
+
+test "the guide and the skill name every setting" {
+    provide { std.sys.Host } {
+        let missing: Vec<str> = []
+        for file in ["docs/configuration.md", ".agents/skills/gambit-config/references/config-json.md"] {
+            let text = gambit.files.read(file) ?? ""
+            missing.append_move(settings().filter({ setting => setting.name != CONVERSATION && !text.contains("`${setting.name}`") }).map { setting => "${file}: ${setting.name}" })
+        }
+        assert missing.is_empty()
+    }
+}

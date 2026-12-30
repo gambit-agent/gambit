@@ -1,0 +1,106 @@
+namespace gambit.tui
+
+priv fn key(code: u32) -> tui.KeyEvent { tui.KeyEvent { code } }
+
+/// A state with the settings as they are without any choice, and two models to choose from.
+priv fn with_settings() -> AppState needs { std.sys.Fs } {
+    let s = state()
+    s.models = [
+        gambit.providers.ModelInfo { id: "anthropic:claude-sonnet-5-6", name: "Claude Sonnet 5.6", efforts: ["low", "medium", "high"], usual_effort: "medium" },
+        gambit.providers.ModelInfo { id: "zai:glm-4.6", name: "GLM 4.6" },
+    ]
+    open_picker(mut s, .Settings)
+    apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), note: "", ok: true })
+    s
+}
+
+/// Moves to a setting by searching for it.
+priv fn find_setting(mut s: AppState, text: str) {
+    s.picker_query.set_text(text.clone())
+    s.picker_index = 0
+}
+
+test "the dialog shows every setting, what holds, and what the chosen one is for" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        let shown = screen(mut s, 100, 50)
+        for text in ["Settings", "Models", "Reviewer", "same as the conversation", "Keep Claude's cache", "Theme", "Command sandbox", "The model you talk to.", "Del"] {
+            if !shown.contains(text) {
+                assert shown == text
+            }
+        }
+        for row in s.settings {
+            assert shown.contains(row.setting.title)
+        }
+        // A small window shows the part around the chosen one.
+        for _ in 0..17u64 {
+            picker_key(mut s, .Settings, key(terminal.KEY_DOWN))
+        }
+        let small = screen(mut s, 80, 24)
+        assert small.contains("▶ Look for updates") && !small.contains("Reviewer") && small.contains("is started again.")
+        find_setting(mut s, "summ")
+        let found = screen(mut s, 100, 50)
+        assert found.contains("Summaries") && !found.contains("Reviewer")
+    }
+}
+
+test "a kind of agent gets a model and an effort, and gives them back" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        find_setting(mut s, "reviewer /review")
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        assert s.picker == .Some(PickerKind.Model) && s.setting_for == "reviewer" && s.picker_items[0].label == "Same as the conversation"
+        s.chores.clear()
+        choose(mut s, .Model, "anthropic:claude-sonnet-5-6")
+        assert s.picker == .Some(PickerKind.Options)
+        picker_key(mut s, .Options, key(terminal.KEY_RIGHT))
+        picker_key(mut s, .Options, key(terminal.KEY_ENTER))
+        // Back where one came from, and the conversation keeps its model.
+        assert s.picker == .Some(PickerKind.Settings) && s.jobs.is_empty() && s.chores.contains(.ChangeSetting { name: "reviewer", value: "anthropic:claude-sonnet-5-6 high" })
+        assert (row_named(s, "reviewer") ?? { assert false; return }).value == "anthropic:claude-sonnet-5-6 high"
+        find_setting(mut s, "reviewer /review")
+        picker_key(mut s, .Settings, key(terminal.KEY_DELETE))
+        assert s.chores[s.chores.len() - 1] == .ChangeSetting { name: "reviewer", value: "default" } && (row_named(s, "reviewer") ?? { assert false; return }).value.is_empty()
+        // One that takes only a model is not asked how hard it should think.
+        find_setting(mut s, "summaries")
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        choose(mut s, .Model, "anthropic:claude-sonnet-5-6")
+        assert s.picker == .Some(PickerKind.Settings) && s.chores[s.chores.len() - 1] == .ChangeSetting { name: "compactionModel", value: "anthropic:claude-sonnet-5-6" }
+        // Without a choice nothing changes.
+        find_setting(mut s, "worker members")
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        s.chores.clear()
+        picker_key(mut s, .Model, key(terminal.KEY_ESCAPE))
+        assert s.picker == .Some(PickerKind.Settings) && s.setting_for.is_empty() && !s.chores.any({ chore => chore is .ChangeSetting { .. } })
+        picker_key(mut s, .Settings, key(terminal.KEY_ESCAPE))
+        assert s.picker.is_none()
+    }
+}
+
+test "the conversation changes its model as with /model, and others are turned with the arrows" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        assert s.picker == .Some(PickerKind.Model) && s.setting_for.is_empty() && s.picker_items[0].id == "anthropic:claude-sonnet-5-6"
+        choose(mut s, .Model, "zai:glm-4.6")
+        assert s.model == "zai:glm-4.6" && s.jobs.len() == 1 && s.picker == .Some(PickerKind.Settings)
+        find_setting(mut s, "keep claude")
+        s.chores.clear()
+        picker_key(mut s, .Settings, key(terminal.KEY_RIGHT))
+        assert s.chores[0] == .ChangeSetting { name: "keepCacheWarm", value: "always" }
+        picker_key(mut s, .Settings, key(terminal.KEY_LEFT))
+        picker_key(mut s, .Settings, key(terminal.KEY_LEFT))
+        assert s.chores[2] == .ChangeSetting { name: "keepCacheWarm", value: "off" }
+        // What was not saved is told, and shown as it is.
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), note: "Could not save this in config.json.", ok: false })
+        find_setting(mut s, "")
+        assert screen(mut s, 100, 50).contains("Could not save this") && (row_named(s, "keepCacheWarm") ?? { assert false; return }).value.is_empty()
+        find_setting(mut s, "spending")
+        picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
+        assert s.picker.is_none() && s.input.text() == "/settings spendingLimit "
+        // /model itself ends where it always has.
+        let _ = run_command(mut s, "/model")
+        picker_key(mut s, .Model, key(terminal.KEY_ESCAPE))
+        assert s.picker.is_none()
+    }
+}

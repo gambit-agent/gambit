@@ -37,7 +37,7 @@ A model has to be chosen: with `--model`, with an earlier `/model` in the termin
 
 ## Commands
 
-The prompt can also be a command, such as `gambit -p "/review"`, `gambit -p "/swarm ..."` or `gambit -c -p "/export"`. Those that work here are `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only the list), `/lsp`, `/mcp` with `login` and `logout`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow` and [your own](guide.md#your-own-commands). `!command` and `# note` work, too.
+The prompt can also be a command, such as `gambit -p "/review"`, `gambit -p "/swarm ..."` or `gambit -c -p "/export"`. Those that work here are `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only the list), `/lsp`, `/mcp` with `login` and `logout`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/settings`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow` and [your own](guide.md#your-own-commands). `!command` and `# note` work, too.
 
 In Git Bash on Windows, a prompt that begins with `/` can turn into a path such as `C:/Program Files/Git/review`. Gambit turns it back.
 
