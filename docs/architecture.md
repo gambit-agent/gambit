@@ -46,7 +46,7 @@ network.
 | `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
-| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages, Ollama's chat, Bedrock's Converse | `http`, `schedule`, `std.Json` |
+| `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages, Ollama's chat, Bedrock's Converse | `http`, `crypto`, `schedule`, `std.Json` |
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
 | `gambit.web` | Loading web pages as text, and searching the web | `http`, `html`, `std.url` |
@@ -55,7 +55,7 @@ network.
 | `gambit.mcp` | Client for MCP servers, with signing in: the connections of all agents, on top of Blood's client | `mcp.client`, `mcp.tasks`, `mcp.oauth`, `http` |
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
-| `gambit.skills` | Installed and built-in skills and their instructions | |
+| `gambit.skills` | Installed and built-in skills and their instructions | `html` |
 | `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
@@ -82,7 +82,7 @@ network.
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `mermaid`, `ui.tokens` |
 | `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
-| `gambit.update` | `gambit update` | `http`, `cli` derive |
+| `gambit.update` | `gambit update` | `http`, `semver`, `cli` derive |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI | `tui`, `fuzzy`, `diff`, `git` |
 
