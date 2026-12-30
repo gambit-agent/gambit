@@ -312,7 +312,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `viewImage` | Open an [image](#images) and see it. Only for models that can see images |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
-| `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
+| `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
 | `writeStdin` | Type into such a program, and read what it has printed since |
 | `runScript` | Run a small Lua script that calls other tools |
