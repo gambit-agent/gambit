@@ -1,21 +1,20 @@
-## Description
+## Problem
 
-Briefly describe what this PR does and why.
+<!-- What is wrong or missing, and for whom? One problem per pull request. -->
 
-Fixes #(issue)
+Fixes #
 
-## Type of change
+## Change
 
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Breaking change
-- [ ] Documentation update
-- [ ] Refactor
+<!-- How does this solve it? Name what a reviewer should look at closely. -->
+
+## Verification
+
+<!-- What did you try, and what did you see? Add screenshots for changes of the UI. Say what you could not check. -->
 
 ## Checklist
 
-- [ ] `make build` passes (type-check + tests).
+- [ ] `make check` and `make build` pass.
 - [ ] New or changed logic has tests.
-- [ ] JSDoc comments added for new public APIs.
-- [ ] Documentation updated if user-facing behavior changed.
-- [ ] Commit messages follow Conventional Commits.
+- [ ] The README, the docs and the built-in skills fit what users see now.
+- [ ] Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/).
