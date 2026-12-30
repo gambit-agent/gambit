@@ -98,7 +98,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `moved_read_param` | moving out of a read parameter | write `move` on the parameter, or copy it |
 | `invalid_repr` | a `@repr` the type cannot take | match the shape `@repr` requires |
 | `jump_out_of_defer` | a jump out of a `defer` action, including early return via `Option` or `Result` `?` | let the body fall through |
-| `effect_kind_mismatch` | a `needs` entry that names something that is not a service | name a service or a service bundle (never a layer, value or plain fn) |
+| `effect_kind_mismatch` | a `needs` entry that names something that is not a service | name a service or composite layer (never a concrete layer, value or plain fn) |
 | `loop_move_capture` | a closure in a loop captures a value the loop moves | copy it, or restructure the capture |
 | `block_expand` | a `provide`, `defer` or `scope` block whose expansion was refused | read the inner fault |
 | `missing_runtime` | the program calls into the runtime and the link found none of it | write the definition as a fn, or move it to a .blood file the build loads |
@@ -109,7 +109,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `orphan_impl` | an `impl` defines neither the trait nor an uncovered local head type in this package | move the `impl` into the trait's or type's package, or wrap the foreign type in a local struct |
 | `overlapping_impl` | two `impl` blocks of the same trait have unifiable `Self` types | remove or narrow one `impl` so their `Self` types are disjoint |
 | `invalid_pattern_guard` | a `match` guard assigns, mutates, moves, defers, fails or calls a function with `needs` | keep the guard pure and read-only; move the effect into the arm body |
-| `test_engine_unavailable` | the selected engine cannot run this test | drop `--engine` to let the runner choose, or use `--engine vm` for fibers, width-bearing tapes, taped `--replay`, `--fuzz` and `--trace` |
+| `test_engine_unavailable` | the selected engine cannot run this test | drop `--engine` to let the runner choose, or use `--engine vm` (dropping native-only `--release`, `--guard`, `--update`, `--show-output`, `--asan`, `--tsan`, `--ubsan`) for fibers, extra-param tapes, taped `--replay`, `--fuzz` and `--trace` |
 | `blanket_impl` | a blanket `impl<T> Trait for T` (bounded or not) is declared; it would overlap every other impl of the trait | write a helper `fn Trait.helper<T: Bound>(x: T)` or a default trait method; `impl<T> Trait for Vec<T>` keeps a head and is fine |
 | `privacy_violation` | code outside a type's package, namespace or realm constructs, matches or calls a `priv` or `linear` sealed member | use a `pub` constructor or helper in the type's own home namespace |
 | `sealed_field_read` | a private field read without the declaring package's authority or the std/compiler bridge | read it through a `pub` method in the type's namespace |
