@@ -7,7 +7,10 @@ namespace gambit.providers
 @derive(std.Json)
 struct ResponsesBody {
     model: str,
-    instructions: str,
+    /// Only for subscriptions, which insist on it. Since GPT-6.2, OpenAI puts it behind the input and
+    /// never caches it.
+    @std.Json(omit_empty)
+    instructions: Option<str> = .None,
     /// A list of messages, calls and their results.
     @std.Json(raw: true)
     input: str,
@@ -169,7 +172,12 @@ fn responses_input(mut deferred: Deferred, messages: Vec<Message>, model: ModelN
         let message = messages[i]
         let text = message.content ?? ""
         match message.role {
-            "system" => instructions.push(text.clone()),
+            // Where it was said, so that all before it stays cached.
+            "system" => if model.provider == Provider.OpenAI {
+                input.push(std.json.encode(Said { role: "developer", content: text.clone() }))
+            } else {
+                instructions.push(text.clone())
+            },
             "tool" => input.push(std.json.encode(CallResult { call_id: (message.tool_call_id ?? "").clone(), output: call_output(mut deferred, i, text, message.pictures) })),
             "assistant" => {
                 let items = original_items(message, model)
@@ -204,12 +212,17 @@ fn responses_input(mut deferred: Deferred, messages: Vec<Message>, model: ModelN
 fn responses_body(request: ChatRequest, model: ModelName) -> str {
     let deferred = Deferred {}
     let (more, input) = responses_input(mut deferred, request.messages, model)
-    let instructions = if request.system.is_empty() { more } else if more.is_empty() { request.system.clone() } else { "${request.system}\n\n${more}" }
     let is_plan = model.provider != Provider.OpenAI
+    if !is_plan && !request.system.is_empty() {
+        let first: Vec<str> = [std.json.encode(Said { role: "developer", content: request.system.clone() })]
+        first.append_move(input)
+        input = first
+    }
+    let instructions = if request.system.is_empty() { more } else if more.is_empty() { request.system.clone() } else { "${request.system}\n\n${more}" }
     let efforts = efforts_of(model)
     let body = ResponsesBody {
         model: model.name.clone(),
-        instructions: if instructions.is_empty() { "You are a helpful assistant." } else { instructions },
+        instructions: if !is_plan { .None } else if instructions.is_empty() { .Some("You are a helpful assistant.") } else { .Some(instructions) },
         input: json_list(input),
         tools: request.tools.map { tool => ResponsesTool { name: tool.function.name.clone(), description: tool.function.description.clone(), parameters: tool.function.parameters.clone() } },
     }
