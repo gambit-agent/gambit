@@ -164,7 +164,7 @@ fn carry_review(board: Board, number: u64, task: Task, work: ReviewWork) needs {
     let helped = run_helpers(board, number, task, limited, ["Verify fixes"], [gambit.review.verify_prompt(work.plan.target, work.fixed, limited.max_steps)], answer_def<gambit.review.VerifyArgs>(), share_of(work.config, std.perf.now_ns(), cost_so_far(work.config, .Some(board), 0.0), LOOKING))
     let verification = gambit.review.read_verification(work.fixed, helped[0].answer, helped[0].error)
     let why = why_incomplete(board.is_stopped(number), work.config.is_late(), helped)
-    if verification.complete && !why.is_empty() {
+    if !why.is_empty() {
         verification.complete = false
         verification.incompleteReason = why
     }
@@ -273,6 +273,14 @@ fn join_outcomes(first: RunOutcome, next: RunOutcome) -> RunOutcome {
     }
 }
 
+/// What was found, without the model's words, when the turn after a review failed. A turn that was to
+/// fix the findings has failed all the same.
+fn plain_outcome(outcome: RunOutcome, found: str, has_fixes: bool) -> RunOutcome {
+    let why = outcome.error ?? ""
+    let note = if has_fixes { "This is the plain result of the review. Fixing it ended early: ${why}. Look at what has been changed so far." } else { "This is the plain result, because the report could not be written: ${why}." }
+    RunOutcome { text: "${found}\n\n${note}", error: if has_fixes { outcome.error.clone() } else { .None }, ..outcome.clone() }
+}
+
 /// Runs a turn like `run_prompt`, with the review it starts with, if any, before the model gets to
 /// it, and a check of the fixes after the model has made them.
 pub fn run_turn(
@@ -284,22 +292,22 @@ pub fn run_turn(
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
     let text = prompt
-    let report: Option<str> = .None
+    let report: Option<(str, bool)> = .None
     if review is .Some(plan) {
         messages.push(gambit.providers.user_message(std.mem.take(mut text)))
         let made = call_review(cfg, board, plan, [])
-        if !plan.fix && result_of(made[made.len() - 1].content ?? "") is .Some(result) {
-            report = .Some(result.text())
+        if result_of(made[made.len() - 1].content ?? "") is .Some(result) {
+            report = .Some((result.text(), plan.fix))
         }
         messages.append_move(made)
     }
     let outcome = run_prompt(cfg, .Some(board), messages, text)
-    // Nobody can ask for it again after this turn, so what was found comes without the model's words.
-    if cfg.ends_with_turn && outcome.error is .Some(why) && report is .Some(found) {
-        let said = "${found}\n\nThis is the plain result, because the report could not be written: ${why}."
-        Frontend.show(Event.Text { text: said.clone() })
-        Frontend.show(Event.Said { text: said.clone() })
-        return RunOutcome { text: said, error: .None, ..outcome }
+    // Nobody can ask for it again after this turn.
+    if cfg.ends_with_turn && report is .Some((found, has_fixes)) && outcome.error.is_some() {
+        let plain = plain_outcome(outcome, found, has_fixes)
+        Frontend.show(Event.Text { text: plain.text.clone() })
+        Frontend.show(Event.Said { text: plain.text.clone() })
+        return plain
     }
     if outcome.error.is_some() || outcome.interrupted || board.has_mail(cfg.me) {
         return outcome

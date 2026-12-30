@@ -137,7 +137,7 @@ Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.ga
 
 - Its limits also apply to agents it starts. Commands you type yourself with `!` are not limited.
 - An agent without a `tools` list gets every tool, including MCP ones. One with a list gets MCP tools only if the list names them, such as `mcp__github`.
-- `/model` still changes the model. `isolation` has no effect.
+- `--model` and, with `-p`, `--effort` come before the agent's own. `/model` still changes the model. `isolation` has no effect.
 - The choice is not saved with the conversation. Pass `--agent` again when you resume it.
 
 ### Claude Code agents

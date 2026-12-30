@@ -24,7 +24,7 @@ Flags:
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |
 | `--effort LEVEL` | How hard the model thinks, agents included: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. A model that does not know a level gets the nearest one |
 | `--max-cost USD` | Stop when the run has cost this much |
-| `--max-minutes N` | Stop after this many minutes: running commands end, and no new step begins. A [review](review.md) reports what it has by then |
+| `--max-minutes N` | Stop after this many minutes: running commands end, and no new step begins, also for agents and teams. A [review](review.md) reports what it has by then |
 | `--max-steps N` | Most model steps, 200 unless set |
 | `--mcp-config PATH` | [MCP servers](mcp.md) from this file instead of your own |
 | `--trust` | [Trust the folder](permissions.md#trusted-folders) for this run |

@@ -698,6 +698,9 @@ pub fn run_prompt(
     let reminders: u64 = 0
     let hurried: Option<Hurry> = .None
     let hurried_steps: u64 = 0
+    // With very few steps, all but the last are for the work.
+    let kept_steps: u64 = if cfg.max_steps > STEPS_TO_ANSWER { STEPS_TO_ANSWER } else { std.num.min(cfg.max_steps, 1) }
+    let last_cost: f64 = 0.0
     let limits = SkillLimits {}
     // The results the user has just got, while the model is asked whether there is more to do.
     let delivered: Option<str> = .None
@@ -784,7 +787,7 @@ pub fn run_prompt(
             if hurried.is_none() {
                 hurried = if cfg.is_late() || (cfg.answer_at_cost > 0.0 && cost_so_far(cfg, board, usage.cost) >= cfg.answer_at_cost) {
                     .Some(.Limit)
-                } else if cfg.max_steps > STEPS_TO_ANSWER && steps - first_step > cfg.max_steps - STEPS_TO_ANSWER {
+                } else if steps - first_step > cfg.max_steps - kept_steps {
                     .Some(.Steps)
                 } else {
                     .None
@@ -801,8 +804,11 @@ pub fn run_prompt(
             }
             if hurried_steps == 1 {
                 messages.push(gambit.providers.user_message(HURRY.clone()))
-            } else {
-                // Not at once: with other tools, all that the provider has cached would cost again.
+            }
+            // Not at once: with other tools, all that the provider has cached would cost again. Unless
+            // there may be no second try, because the steps or the money end with this one.
+            let is_last_try = steps - first_step >= cfg.max_steps || (cfg.max_cost is .Some(most) && cost_so_far(cfg, board, usage.cost) + 2.0 * last_cost >= most)
+            if hurried_steps > 1 || is_last_try {
                 step_tools = [wanted.clone()]
             }
         }
@@ -849,6 +855,7 @@ pub fn run_prompt(
             }
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
+        last_cost = turn.usage.cost
         context_tokens = turn.usage.total_tokens
         spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens, turn.host)
         let said = (turn.message.content ?? "").clone()
@@ -981,7 +988,7 @@ pub fn run_prompt(
                 continue
             }
             if board is .Some(shared) && !cfg.team.is_empty() {
-                match shared.next_for_member(cfg.me, said) {
+                match shared.next_for_member(cfg, said) {
                     .Read => continue,
                     .Work(text) => {
                         // Each piece of work may take as many steps as an agent of its own.
@@ -991,7 +998,7 @@ pub fn run_prompt(
                         messages.push(gambit.providers.user_message(letter_text(letter)))
                         continue
                     }
-                    .Leave => if Frontend.stopped() {
+                    .Leave => if Frontend.stopped() || cfg.is_late() {
                         break
                     },
                 }

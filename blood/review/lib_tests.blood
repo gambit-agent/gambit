@@ -136,3 +136,37 @@ test "the change is found in a real repository" {
         assert changed_since(root, before) == ["b.ts", "src/new.ts"]
     }
 }
+
+/// Git as the user runs it, which follows `.gitattributes`.
+priv fn own_git(root: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, root)
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+test "a script with the line ends of Windows has not changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-ends")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let script = gambit.paths.join(root, "a.cmd")
+        git(root, ["init", "-q", "-b", "main"])?
+        // As on Linux and macOS. Git for Windows would turn the line ends by itself.
+        git(root, ["config", "core.autocrlf", "false"])?
+        std.sys.write_text(gambit.paths.join(root, ".gitattributes"), "*.cmd text eol=crlf\n")?
+        std.sys.write_text(script, "one\r\ntwo\r\n")?
+        own_git(root, ["add", "."])?
+        git(root, ["commit", "-qm", "first"])?
+        // Written again as it was, git has to look into it.
+        std.sys.Fs.remove(script)?
+        std.sys.write_text(script, "one\r\ntwo\r\n")?
+        assert read_git(root, ["status", "--porcelain=v1"])?.contains("a.cmd")
+        let before = snapshot(root)
+        assert before is .Some(state) && state.files.is_empty()
+        std.sys.write_text(script, "one\r\nthree\r\n")?
+        assert changed_since(root, before) == ["a.cmd"]
+    }
+}
