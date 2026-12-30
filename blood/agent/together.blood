@@ -1,0 +1,118 @@
+/// Calls of one step that run at the same time. The model makes calls together when none needs the
+/// result of another, and most of the time of a step is spent waiting for programs and the network.
+///
+/// They begin together and are finished in their order, so that the conversation, its file and the cache
+/// of the provider see them as if they had run one by one.
+namespace gambit.agent
+
+/// What was begun for a call.
+enum Begun {
+    /// A command on the board, and its text.
+    Command { id: str, text: str },
+    Agent { id: str },
+    Errand { number: u64 },
+    /// It may not run, or did not get to work.
+    Over { result: gambit.tools.ToolResult, status: ToolStatus },
+}
+
+/// A call that has begun and waits for its turn to be finished.
+struct Ahead {
+    /// Which call of the step it is.
+    place: u64,
+    ready: ClearedCall,
+    begun: Begun,
+}
+
+/// How a call goes with others of its step.
+@derive(std.Eq, std.Show, Copy)
+enum Manner {
+    /// Begins with the others.
+    Together,
+    /// Only looks at files. It takes no time worth saving, so it runs when it is its turn, and sees what
+    /// the calls before it have done.
+    InTurn,
+    /// Nothing after it begins before it is done.
+    Alone,
+}
+
+/// Whether a command changes something of git, which allows only one such command at a time.
+fn changes_git(command: str) -> bool { command.split_whitespace().any({ word => word == "git" || word.ends_with("/git") }) && !gambit.permissions.is_read_only(command) }
+
+fn manner_of(call: gambit.providers.ToolCall) -> Manner {
+    let name = gambit.tools.canonical_id(call.function.name)
+    match name {
+        "bash" => {
+            let args = gambit.tools.parse_args<gambit.tools.BashArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return .Alone }
+            if (args.background ?? false) || changes_git(args.command) { .Alone } else { .Together }
+        }
+        "spawnAgent" => {
+            let args = gambit.tools.parse_args<SpawnAgentArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return .Alone }
+            if args.background ?? false { .Alone } else { .Together }
+        }
+        "read" | "glob" | "grep" => .InTurn,
+        _ => if can_run_beside(name) { .Together } else { .Alone },
+    }
+}
+
+/// The places of the calls that can begin with the one at `from`. Empty when it is alone in that.
+fn places_together(calls: Vec<gambit.providers.ToolCall>, from: u64, waiting: Vec<gambit.providers.ToolDef>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in from..calls.len() {
+        let real = unwrap_call(waiting, calls[at]) catch { gambit.tools.ToolError { .. } => break }
+        match manner_of(real) {
+            .Together => out.push(at),
+            .InTurn => if at == from { break },
+            .Alone => break,
+        }
+    }
+    if out.len() < 2 { [] } else { out }
+}
+
+/// Asks whether a call may run, and begins it.
+fn begin_call(cfg: AgentConfig, board: Board, active: Vec<gambit.tools.Active>, place: u64, asked: gambit.providers.ToolCall) -> Ahead needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let ready = match clear_call(cfg, .Some(board), active, asked) {
+        .Ok(cleared) => cleared.clone(),
+        .Err((result, status)) => return Ahead { place, ready: ClearedCall { call: asked.clone(), about: gambit.hooks.Occasion { event: "" }, notes: [] }, begun: .Over { result: result.clone(), status } },
+    }
+    let arguments = ready.call.function.arguments
+    let begun: Begun = try {
+        match gambit.tools.canonical_id(ready.call.function.name) {
+            "bash" => {
+                let (id, text) = start_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?
+                // Its end is not to be reported: this step waits for it.
+                board.await_task(id, true)
+                .Command { id, text }
+            }
+            "spawnAgent" => {
+                let args = gambit.tools.parse_args<SpawnAgentArgs>(arguments)?
+                let _ = board.places_for(cfg, 1)?
+                let id = start_agent(cfg, board, active, AgentArgs { role: args.role.clone(), prompt: args.prompt.clone(), description: args.description.clone(), isolation: args.isolation }, false, "", 0)?
+                board.await_task(id, true)
+                .Agent { id }
+            }
+            _ => .Errand { number: board.send_errand(cfg, ready.call) },
+        }
+    } catch {
+        gambit.tools.ToolError { message } => .Over { result: plain_result(message, false), status: .Failed }
+    }
+    Ahead { place, ready, begun }
+}
+
+/// Waits for a call that has begun, and runs the hooks after it.
+fn finish_ahead(cfg: AgentConfig, board: Board, one: Ahead, messages: Vec<gambit.providers.Message>, upto: u64) -> (gambit.tools.ToolResult, ToolStatus) needs { Frontend, Outside, std.sys.Fs, std.sys.Process } {
+    let result = match one.begun {
+        .Over { result, status } => return (result.clone(), status),
+        .Command { id, text } => text_result(try shell_answer(cfg, board, id, text, messages, upto, .Already)),
+        .Agent { id } => text_result(try agent_answer(cfg, board, id, finished_heading(id), .Already)),
+        .Errand { number } => board.await_errand(cfg, number, { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }).whole(),
+    }
+    let (told, status, _) = close_call(cfg, one.ready, result)
+    (told, status)
+}
+
+fn text_result(said: Result<str, gambit.tools.ToolError>) -> gambit.tools.ToolResult {
+    match said {
+        .Ok(text) => plain_result(text, true),
+        .Err(error) => plain_result(error.message, false),
+    }
+}

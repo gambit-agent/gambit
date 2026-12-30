@@ -108,6 +108,8 @@ allow), then the permission mode. Where these leave the decision to the user, au
 answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox
 (`gambit.sandbox`) when that is on. Then `PostToolUse` hooks and plugins, which can replace the result.
 
+- Calls of one step that wait for programs or the network begin together and are finished in their order
+  (`blood/agent/together.blood`). What changes files or git, and all that is quick, runs in its turn.
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
 - What tools change is noted in `gambit.changes`, for the change viewer and for undo.

@@ -162,9 +162,30 @@ fn hook_input(arguments: str) -> std.json.Value {
     for (name, alias) in ALIASES {
         if field(given, name) is .Some(value) && field(given, alias).is_none() {
             out.push(alias, value)
+        } else if joined_edits(given, name) is .Some(all) && field(given, alias).is_none() {
+            out.push(alias, all)
         }
     }
     out.finish()
+}
+
+/// What all changes of an `edit` say under `name`, one after the other: a hook that looks at the new text
+/// of an edit has to see all of it, also when it does not know of the list. Nothing for other calls.
+fn joined_edits(given: std.json.Value, name: str) -> Option<std.json.Value> {
+    if name == "path" || field(given, name).is_some() {
+        return .None
+    }
+    let list = field(given, "edits") ?? return .None
+    if !list.is_array() {
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(one) && field(one.to_owned(), name) is .Some(text) && text.as_str() is .Some(said) {
+            out.push(said.clone())
+        }
+    }
+    .Some(text_value(std.text.join(out, "\n")))
 }
 
 /// The reverse, for arguments a hook has changed under either name.
@@ -178,7 +199,7 @@ fn tool_input(changed: std.json.Value, arguments: str) -> str {
         let is_alias = false
         for (name, alias) in ALIASES {
             let was_added = field(before, name).is_some() && field(before, alias).is_none()
-            is_alias = is_alias || (was_added && key == alias)
+            is_alias = is_alias || (key == alias && (was_added || (joined_edits(before, name).is_some() && field(before, alias).is_none())))
             // Whichever of the two the hook changed counts.
             if was_added && key == name && field(changed, alias) is .Some(other) && field(before, name) is .Some(old) && other != old {
                 value = other

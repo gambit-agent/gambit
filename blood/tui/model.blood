@@ -200,7 +200,8 @@ pub enum Msg {
     TextDelta { text: str },
     ReasoningDelta { text: str },
     ToolStart { call: Call },
-    ToolEnd { output: str, status: gambit.agent.ToolStatus },
+    /// `id` as in the call, or empty for the one that began last.
+    ToolEnd { id: str, output: str, status: gambit.agent.ToolStatus },
     /// `context` is 0 when the model was not asked.
     TurnDone { context: u64, cost: f64, error: Option<str>, interrupted: bool },
     Ask { question: Question },
@@ -611,12 +612,12 @@ fn start_call(mut blocks: Vec<Block>, call: Call) {
     blocks.push(Block { kind: .Tool, call: .Some(call.clone()) })
 }
 
-/// Ends the call that runs, and answers with it.
-fn end_call(mut blocks: Vec<Block>, output: str, status: gambit.agent.ToolStatus) -> Option<Call> {
+/// Ends the call `id`, and answers with it.
+fn end_call(mut blocks: Vec<Block>, id: str, output: str, status: gambit.agent.ToolStatus) -> Option<Call> {
     // Usually the last one. Calls of a script come after it and end before it.
     for back in 1..=blocks.len() {
         let at = blocks.len() - back
-        if blocks[at].call is .Some(call) && call.status.is_none() {
+        if blocks[at].call is .Some(call) && call.status.is_none() && (id.is_empty() || call.id.is_empty() || call.id == id) {
             let ended = Call { output: output.clone(), status: .Some(status), ..call.clone() }
             blocks[at].call = .Some(ended.clone())
             return .Some(ended)
@@ -668,7 +669,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         .TextDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Assistant, text) }),
         .ReasoningDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Reasoning, text) }),
         .ToolStart(call) => change(mut s, "", { mut blocks => start_call(mut blocks, call) }),
-        .ToolEnd { output, status } => finish_call(mut s, "", output, status),
+        .ToolEnd { id, output, status } => finish_call(mut s, "", id, output, status),
         .Agent { id, event } => apply_agent_event(mut s, id, event),
         .AgentRead { id, blocks } => change(mut s, id, { mut kept =>
             // It may have gone on meanwhile.

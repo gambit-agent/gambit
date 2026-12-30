@@ -253,31 +253,73 @@ fn write_file(ws: Workspace, args: WriteArgs) -> str needs { Drafts, std.sys.Fs 
     }
 }
 
-/// Matches like the exact text would, but forgives typographic quotes and trailing spaces, and
-/// keeps the file's line endings.
+/// The text of a file after the changes a call asks for. Matches like the exact text would, but forgives
+/// typographic quotes and trailing spaces, and keeps the file's line endings.
+fn edited_text(target: Target, content: str, args: EditArgs) -> str fails { ToolError } {
+    if !(args.oldString ?? "").is_empty() && args.newString.is_none() {
+        fail ToolError { message: "newString is missing. To take the text out, give an empty one." }
+    }
+    let parts = args.parts()
+    let all = args.replaceAll ?? false
+    if all && parts.len() > 1 {
+        fail ToolError { message: "replaceAll goes with oldString and newString, not with a list of edits. Make that change in a call of its own." }
+    }
+    // Where each one is in the file as it was, and what comes there.
+    let places: Vec<(u64, u64, str, u64)> = []
+    for i in 0..parts.len() {
+        let (old, new) = (parts[i].oldString.clone(), parts[i].newString.clone())
+        let which = if parts.len() == 1 { "" } else { " of edit ${i + 1}" }
+        let nothing = if parts.len() == 1 { "" } else { " Nothing was changed." }
+        if old.is_empty() {
+            fail ToolError { message: "oldString${which} must not be empty.${nothing} Use write for full-file creation or replacement." }
+        }
+        if old == new {
+            fail ToolError { message: "No changes to apply: oldString and newString${which} are identical.${nothing}" }
+        }
+        let spans = diff.edit_matches(content, old).spans
+        if spans.len() == 0 {
+            fail ToolError { message: "Could not find oldString${which} in the file.${nothing} Re-read the file and provide exact text." }
+        }
+        if spans.len() > 1 && !all {
+            fail ToolError { message: "Found multiple matches for oldString${which}.${nothing} Provide more surrounding context${if parts.len() == 1 { " or set replaceAll" } else { "" }}." }
+        }
+        let updated = diff.edit_apply(content, old, new, all).to_str() catch {
+            std.Malformed { .. } => fail ToolError { message: "Cannot edit ${target.display}: the result is not valid UTF-8" }
+        }
+        if parts.len() == 1 {
+            return updated
+        }
+        if old.replace("\r", "") == new.replace("\r", "") {
+            fail ToolError { message: "Edit ${i + 1} only changes line ends. Nothing was changed. Make that change in a call of its own." }
+        }
+        // Before and after the place nothing has changed, so what is between is what comes there.
+        let (from, to) = (spans[0].start, spans[0].end)
+        places.push((from, to, updated[from..updated.len() - (content.len() - to)].clone(), i + 1))
+    }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    let out = ""
+    let at: u64 = 0
+    for i in 0..places.len() {
+        let (from, to, text, number) = places[i].clone()
+        if from < at {
+            fail ToolError { message: "Edits ${places[i - 1].3} and ${number} overlap. Nothing was changed. Make one edit of them." }
+        }
+        out.push(content[at..from])
+        out.push(text)
+        at = to
+    }
+    out.push(content[at..])
+    out
+}
+
 fn edit_file(ws: Workspace, args: EditArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
-    if args.oldString == args.newString {
-        fail ToolError { message: "No changes to apply: oldString and newString are identical." }
-    }
-    if args.oldString.is_empty() {
-        fail ToolError { message: "oldString must not be empty. Use write for full-file creation or replacement." }
-    }
     let target = changeable(ws, args.path)?
     let claimed: Vec<str> = [target.real.clone()]
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let content = latest_text(target)?
-    let all = args.replaceAll ?? false
-    let found = diff.edit_matches(content, args.oldString).spans.len()
-    if found == 0 {
-        fail ToolError { message: "Could not find oldString in the file. Re-read the file and provide exact text." }
-    }
-    if found > 1 && !all {
-        fail ToolError { message: "Found multiple matches for oldString. Provide more surrounding context or set replaceAll." }
-    }
-    let updated = diff.edit_apply(content, args.oldString, args.newString, all).to_str() catch {
-        std.Malformed { .. } => fail ToolError { message: "Cannot edit ${target.display}: the result is not valid UTF-8" }
-    }
+    let updated = edited_text(target, content, args)?
     save(ws, target, .Some(content.clone()), updated)?
-    with_change("Edited ${target.display}.", target, content, updated)
+    let count = args.parts().len()
+    with_change(if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }, target, content, updated)
 }
