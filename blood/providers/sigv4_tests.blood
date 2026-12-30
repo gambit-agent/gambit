@@ -120,8 +120,6 @@ test "Bedrock model ids with a colon or slash are one encoded path segment" {
         assert arn_auth.ends_with("Signature=54a10a3707d82034d8ca4f68e9e703b6f6aeb6c94c14dbd299f73f83763fa8fa")
         // Dates and URLs as production signs them.
         assert amz_date(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?) == "20150830T123600Z"
-        assert split_url("http://127.0.0.1:11434/model/x/converse-stream") == ("127.0.0.1:11434", "/model/x/converse-stream", "")
-        assert split_url("https://bedrock.us-east-1.amazonaws.com/foundation-models?byOutputModality=TEXT") == ("bedrock.us-east-1.amazonaws.com", "/foundation-models", "byOutputModality=TEXT")
         let unsigned = Access { base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", session_token: "SESSIONTOKEN", aws_region: "us-east-1" }
         let signed = sigv4_headers("GET", "https://bedrock.us-east-1.amazonaws.com/foundation-models", "", unsigned, "bedrock", "20261229T120000Z")?
         assert signed.any({ pair => pair.0 == "X-Amz-Date" && pair.1 == "20261229T120000Z" }) && signed.any({ pair => pair.0 == "X-Amz-Security-Token" && pair.1 == "SESSIONTOKEN" }) && signed.any({ pair => pair.0 == "Authorization" && pair.1.starts_with("AWS4-HMAC-SHA256 Credential=AKIDBEDROCKEXAMPLE/20261229/us-east-1/bedrock/aws4_request") })
@@ -134,4 +132,23 @@ test "Bedrock model ids with a colon or slash are one encoded path segment" {
 test "SigV4 signs header values that are not ASCII as the bytes that are sent" {
     let (block, _) = canonical_headers([("X-Name", "  J\u{00F6}rg \t \u{1F600}\r\n x ")])
     assert block == "x-name:J\u{00F6}rg \u{1F600} x\n"
+}
+
+test "SigV4 signs the host as the client sends it, and the query apart from the path" {
+    provide { crypto.Unaudited } {
+        let access = Access { base_url: "https://proxy.example.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", aws_region: "us-east-1" }
+        let date = "20261229T120000Z"
+        let plain = sigv4_headers("GET", "https://proxy.example.com/foundation-models?byOutputModality=TEXT", "", access, "bedrock", date)?
+        // The client leaves the usual port out of `Host`, so it must not be signed.
+        assert sigv4_headers("GET", "https://proxy.example.com:443/foundation-models?byOutputModality=TEXT", "", access, "bedrock", date)? == plain
+        assert sigv4_headers("GET", "https://proxy.example.com:8443/foundation-models?byOutputModality=TEXT", "", access, "bedrock", date)? != plain
+        let signing = AwsSigning { access_key: access.access_key.clone(), secret_key: access.secret_key.clone(), region_name: "us-east-1", service: "bedrock" }
+        for (url, host, path, query) in [
+            ("https://proxy.example.com/foundation-models?byOutputModality=TEXT", "proxy.example.com", "/foundation-models", "byOutputModality=TEXT"),
+            ("http://127.0.0.1:11434/model/x/converse-stream", "127.0.0.1:11434", "/model/x/converse-stream", ""),
+        ] {
+            let wanted = sign_v4("GET", path, query, [("host", host.clone()), ("x-amz-date", date.clone())], "", signing, date)?
+            assert sigv4_headers("GET", url, "", access, "bedrock", date)?.contains(("Authorization", wanted))
+        }
+    }
 }

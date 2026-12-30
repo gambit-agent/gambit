@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Gambit is built with Blood 0.0.28.
+
+### Fixed
+- Requests to Amazon Bedrock are signed correctly when the address in `AWS_ENDPOINT_URL` names the usual port, as in `https://proxy.example.com:443`. They were refused before.
+
 ## [0.31.0] — 2026-12-30
 
 ### Added
