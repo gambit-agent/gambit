@@ -177,8 +177,9 @@ pub struct Snapshot {
 const MAX_CONVERTED: u64 = 200
 
 /// Those of `files` that git only calls changed because Gambit has it ignore `.gitattributes`: it says
-/// that they get the line ends of Windows in the working tree, and they differ in nothing else.
-fn with_line_ends_only(root: str, files: Vec<str>, git: gambit.sandbox.Git) -> Vec<str> needs { std.sys.Process } fails { GitTrouble } {
+/// that they get the line ends of Windows in the working tree, and they differ in nothing else. None
+/// when git cannot tell: then they rather count as changed.
+fn with_line_ends_only(root: str, files: Vec<str>, git: gambit.sandbox.Git) -> Vec<str> needs { std.sys.Process } {
     if files.is_empty() || files.len() > MAX_CONVERTED {
         return []
     }
@@ -190,14 +191,24 @@ fn with_line_ends_only(root: str, files: Vec<str>, git: gambit.sandbox.Git) -> V
     if !shown.error.is_empty() || shown.code != 0 {
         return []
     }
-    let compare: Vec<str> = ["diff", "--numstat", "-z", "--no-renames", "--ignore-cr-at-eol", "--"]
+    let compare: Vec<str> = ["diff", "--no-relative", "--numstat", "-z", "--no-renames", "--ignore-cr-at-eol", "--"]
     compare.append_move(paths)
-    let changed = read_git(root, compare, git)?.split("\0")
+    let compared = try read_git(root, compare, git)
+    let .Ok(differences) = compared else { return [] }
+    let changed = differences.split("\0")
+    // What a file gets that is only marked as text.
+    let usual = (try ask_git(root, ["config", "--get", "core.eol"], git)).ok() ?? .None
+    let is_usual = match usual ?? "native" {
+        "crlf" => true,
+        "lf" => false,
+        _ => std.os.target() is .Windows,
+    }
     let out: Vec<str> = []
     for line in shown.stdout.split("\0") {
         let at = line.find("\t") ?? continue
         let (about, file) = (line[0..at].clone(), line[at + 1..].clone())
-        if about.contains("w/crlf") && about.contains("eol=crlf") && !changed.any({ one => one.ends_with("\t${file}") }) {
+        let is_wanted = about.contains("eol=crlf") || (is_usual && about.contains("attr/text") && !about.contains("eol=lf"))
+        if about.contains("w/crlf") && is_wanted && !changed.any({ one => one.ends_with("\t${file}") }) {
             out.push(file)
         }
     }
@@ -221,7 +232,7 @@ pub fn snapshot(root: str, git: gambit.sandbox.Git = gambit.sandbox.Git {}) -> O
                 files.push((file, std.hash.fnv1a(std.bytes.of_str(text))))
             }
         }
-        let same = with_line_ends_only(root, converted, git)?
+        let same = with_line_ends_only(root, converted, git)
         files.retain { file => !same.contains(file.0) }
         .Some(Snapshot { head: ask_git(root, ["rev-parse", "HEAD"], git)? ?? "", files })
     } catch {
