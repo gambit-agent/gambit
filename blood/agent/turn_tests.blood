@@ -935,3 +935,30 @@ test "the oldest pictures of tools stay out of a request that has too many, seve
         ]
     }
 }
+
+/// Notes the model and the effort of each request.
+layer Model.Told(seen: view std.sync.Mutex<Vec<(str, Option<str>)>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push((request.model.clone(), request.effort.clone())) }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "a request asks for an effort the model's list names, also when a hook changes the model" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        gambit.files.save("/g/cache/models-openrouter.json", "{\"at\":0,\"models\":[{\"id\":\"m\",\"name\":\"m\",\"efforts\":[\"none\",\"low\",\"high\",\"max\"]},{\"id\":\"n\",\"name\":\"n\",\"efforts\":[\"medium\",\"high\"]}]}")?
+        let .Ok(plugin) = gambit.plugins.read("switch", "switch.lua", "plugin.on('PreModel', function(event) return { model = 'n' } end)") else { assert false; return }
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, reasoning_effort: .Some("medium"), ..config("m") }
+        let seen: std.sync.Mutex<Vec<(str, Option<str>)>> = std.sync.Mutex.new([])
+        provide { Model.Told(seen) } {
+            run_prompt(cfg, .None, [], "look")
+            // The other model knows the wish itself, so it is not sent what the first one would get.
+            run_prompt(AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin.clone()], data_dir: "/d" }, ..cfg.clone() }, .None, [], "look")
+        }
+        assert std.sync.Mutex.into_inner(move seen) == [("m", .Some("low")), ("n", .Some("medium"))]
+    }
+}
