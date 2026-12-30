@@ -41,7 +41,7 @@ With `-p`, Gambit waits for background agents and lets the model act on their re
 3. **Grow.** For work in many pieces it describes a kind of agent, and Gambit starts one for each task that is ready. After five tasks a fresh one takes over. Agents add the tasks they discover, so one that maps out a part of the system calls in others to go into depth, and findings bring in agents that try to refute them.
 4. **Check.** The lead puts the parts together. Then agents that built none of it review them and run the tests. What they find is fixed and checked again.
 
-**There is no limit to the number of agents.** How many work at the same time depends on the computer: about 160 with 32 processor threads, and 70 with 16 or fewer. The others follow as places become free. Agents run as many commands at once as there are processor threads. With a simulated model, a swarm of 10,000 agents and 50,000 tasks took 350 MB of memory.
+**There is no limit to the number of agents.** How many work at the same time depends on the computer: about 160 with 32 processor threads, and 70 with 16 or fewer. The others follow as places become free. Agents run as many commands at once as there are processor threads. With a simulated model, a swarm of 10,000 agents and 50,000 tasks took 194 MB of memory on Linux, with 160 agents at work at once.
 
 **It costs as much as all its agents**, and a large one can run for hours or days. `--max-cost` or a [spending limit](guide.md#costs) ends it when enough is spent.
 
