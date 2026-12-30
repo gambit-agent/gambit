@@ -6,7 +6,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 
 | Entry | Default | Meaning |
 |---|---|---|
-| `theme` | `"gambit-dark"` | `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `dark-blood` |
+| `theme` | `"dark-blood"` | `dark-blood`, `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha` |
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
