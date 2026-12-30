@@ -139,4 +139,6 @@ Gambit runs `git` for `/review`, `/diff` and to tell the model what has changed.
 - In a partial clone (`git clone --filter`), `/review` of older commits can fail with `could not fetch ... from promisor remote`. Look at them once with your own git, which fetches what is missing.
 - Making the worktree of an agent is the exception: `git worktree add` and `git add` follow your filters, or files of Git LFS would arrive as pointers. Hooks and monitors stay off there, too.
 
+- `/review` of a pull request is the other one: `git ls-remote` and `git fetch` have to connect, with the programs and logins your settings name. That only happens when you ask for it, in a folder you trust. Hooks stay off, and nobody is asked for a password. When GitHub's `gh` is installed, it is asked about the pull request, unless it lies inside of the repository.
+
 Your own git, in `!` commands, hooks and the commands of the model, is not changed.

@@ -17,3 +17,43 @@ test "/review explains itself, and refuses what cannot be" {
         assert requests_in(session.records()?) == "make it fast"
     }
 }
+
+priv fn in_git(root: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    all.append_move(args.clone())
+    gambit.sandbox.run_git_with_filters(root, all, "", gambit.sandbox.Git {}).stdout.trim().clone()
+}
+
+test "a pull request is only fetched in a trusted folder, and fixed only where it is checked out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-pull-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.sys.Fs.resolve(dir.path())?
+        let (hub, root) = (gambit.paths.join(base, "hub"), gambit.paths.join(base, "mine"))
+        std.sys.Fs.make_dir_all(hub)?
+        let _ = in_git(hub, ["init", "-q", "-b", "main"])
+        for (branch, file) in [("main", "a"), ("own", "b"), ("theirs", "c")] {
+            let _ = in_git(hub, ["checkout", "-q", "-B", branch.clone()])
+            gambit.files.save(gambit.paths.join(hub, file), "x\n")?
+            let _ = in_git(hub, ["add", "."])
+            let _ = in_git(hub, ["commit", "-qm", branch.clone()])
+        }
+        let _ = in_git(hub, ["update-ref", "refs/pull/1/head", "own"])
+        let _ = in_git(hub, ["update-ref", "refs/pull/2/head", "theirs"])
+        let _ = in_git(hub, ["checkout", "-q", "main"])
+        let _ = in_git(hub, ["branch", "-D", "theirs"])
+        let _ = in_git(base, ["clone", "-q", hub, root.clone()])
+        let ready = ready_in(root)
+        let session = gambit.session.start(base, root)?
+        ready.judge.store.trusted = false
+        assert start_review(ready, session, "#1", .Normal) is .Say { text: untrusted, is_error: true } && untrusted.contains("a folder you trust")
+        ready.judge.store.trusted = true
+        session.add_user("something else")?
+        assert start_review(ready, session, "#1", .Normal) is .Turn { start } && start.review is .Some(plan) && plan.request.is_empty() && plan.target.files == ["b"]
+        assert start_review(ready, session, "fix #1", .Normal) is .Say { text: away, is_error: true } && away.contains("gh pr checkout 1,")
+        // Checking it out would not help here, so that is not the advice.
+        assert start_review(ready, session, "fix #2", .Normal) is .Say { text: theirs, is_error: true } && theirs.contains("without its number")
+        let _ = in_git(root, ["checkout", "-q", "origin/own"])
+        assert start_review(ready, session, "fix #1", .Normal) is .Turn { start: here } && here.review is .Some(fixing) && fixing.fix
+    }
+}

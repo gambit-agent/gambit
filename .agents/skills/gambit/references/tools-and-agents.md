@@ -124,7 +124,7 @@ return checked
 `/review [fix] [deep] [all] [target]` has fresh `reviewer` agents check a change and other agents try to refute what they found.
 
 - Target: nothing (what is not in the default branch yet, with uncommitted changes), `uncommitted`, a branch, a commit, a range or a path.
-- A target can be a pull request on GitHub: `/review https://github.com/owner/name/pull/12` or `/review #12`, in a trusted clone of that repository. Its reviewers get a checkout of their own, and the files of the user stay as they are. Of one by someone who cannot push to the repository, nothing is run. `/review fix` needs it checked out. Nothing is posted on GitHub.
+- A target can be a pull request on GitHub: `/review https://github.com/owner/name/pull/12` or `/review #12`, in a trusted clone of that repository. Its reviewers get a checkout of their own, and the files of the user stay as they are. Of one by someone who cannot push to the repository, nothing is run. `/review fix` needs it checked out, and does not work for those. Nothing is posted on GitHub.
 - `fix` also has the confirmed important problems fixed and checked again. `deep` uses more reviewers. `all` lists minor problems, too.
 - Reviewers go by `AGENTS.md` and `REVIEW.md` of the default branch. Lock files and generated code are left out. More than about 8,000 changed lines are refused with the advice to choose a smaller target.
 - Plan mode allows `/review`, but not `/review fix`. An own command called `review` takes its place.
