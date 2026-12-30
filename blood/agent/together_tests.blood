@@ -1,0 +1,37 @@
+namespace gambit.agent
+
+priv fn step_of(calls: Vec<(str, str)>) -> Vec<gambit.providers.ToolCall> {
+    let out: Vec<gambit.providers.ToolCall> = []
+    for (name, arguments) in calls {
+        out.push(gambit.providers.ToolCall { id: "${out.len()}", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } })
+    }
+    out
+}
+
+priv fn shell(command: str) -> (str, str) { ("bash", std.json.encode(gambit.tools.BashArgs { command: command.clone() })) }
+
+test "calls that wait for something begin together, and what changes files or git holds the others up" {
+    let page = ("webFetch", "{\"url\":\"https://a.b\"}")
+    let look = ("read", "{\"path\":\"a\"}")
+    let edit = ("edit", "{\"path\":\"a\",\"oldString\":\"a\",\"newString\":\"b\"}")
+    let cases: Vec<(Vec<(str, str)>, Vec<u64>)> = [
+        ([shell("npm test"), shell("npm run lint"), page.clone()], [0, 1, 2]),
+        // Files are looked at in their turn, and do not keep others from beginning.
+        ([shell("make"), look.clone(), shell("ls")], [0, 2]),
+        ([look.clone(), shell("make"), shell("ls")], []),
+        ([shell("make"), edit.clone(), shell("ls"), page.clone()], []),
+        ([edit.clone(), shell("ls"), page.clone()], []),
+        ([shell("git status"), shell("git diff")], [0, 1]),
+        ([shell("ls"), shell("git add ."), shell("git commit -m x")], []),
+        ([shell("make"), ("bash", "{\"command\":\"serve\",\"background\":true}")], []),
+        ([("spawnAgent", "{\"prompt\":\"a\"}"), ("spawnAgent", "{\"prompt\":\"b\"}"), ("spawnAgent", "{\"prompt\":\"c\",\"background\":true}")], [0, 1]),
+        ([("mcp__a__b", "{}"), ("mcp__a__c", "{}"), ("add-mcp-server", "{}")], [0, 1]),
+        ([shell("ls"), ("bash", "{")], []),
+        ([shell("ls")], []),
+    ]
+    for (calls, wanted) in cases {
+        assert places_together(step_of(calls), 0, []) == wanted
+    }
+    // After what held them up.
+    assert places_together(step_of([edit, shell("ls"), page]), 1, []) == [1, 2]
+}

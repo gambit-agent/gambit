@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agents of a workflow can be given fewer tools: `ask(prompt, { tools = { "Read", "mcp__docs" } })`. With `tools = {}` an agent has none and is told nothing about the project. That suits summing up, sorting and rewriting, and takes a few hundred characters of instructions instead of tens of thousands. `maxTurns` stops an agent after so many model turns. (#92)
 
 ### Changed
+- **Calls that the model makes together run at the same time**: commands, web pages, searches, tools of MCP servers and agents. Three commands of 3 seconds take 3 seconds instead of 9. Changes of files, commands that change git and questions to you still come one after the other, and results stay in the order of the calls.
 - **Agents are only told about the tools they have.** Before, each one got the instructions for all of Gambit, so an `explorer` read about editing files and leading teams. What Gambit sends for an `explorer` is about a third shorter, and less than half as long for an agent that only has `Read`. The same goes for a conversation with `--agent` or `--allowed-tools`. (#92)
 - **Scripts, workflows and plugins can make any number of tool calls**, not just 64. `call_all` runs 64 at the same time and begins the next when one is done. (#92)
 - `--max-cost` and `/cost limit` stop the web searches of a script while it runs. Before, they only counted when it was over.

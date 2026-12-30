@@ -902,7 +902,12 @@ pub fn run_prompt(
         }
         let shows_thinking = cfg.show_reasoning && !turn.reasoning.trim().is_empty()
         let preamble = extract_tool_preamble(said, shows_thinking)
-        for call in calls {
+        // Calls that have begun together with an earlier one, and up to where that was looked for.
+        let ahead: Vec<Ahead> = []
+        let looked: u64 = 0
+        for at in 0..calls.len() {
+            let call = calls[at].clone()
+            let has_begun = ahead.any { one => one.place == at }
             if cfg.answer is .Some(wanted) && call.function.name == ANSWER_TOOL && (try std.json.Value.parse(call.function.arguments)) is .Ok(answer) {
                 let missing = missing_fields(wanted, answer)
                 if missing.is_empty() || reminders >= 2 {
@@ -914,7 +919,7 @@ pub fn run_prompt(
                 }
                 continue
             }
-            if cfg.answer.is_some() && (hurried.is_some() || cfg.is_late()) {
+            if !has_begun && cfg.answer.is_some() && (hurried.is_some() || cfg.is_late()) {
                 messages.push(gambit.providers.tool_message(call.id.clone(), "There is nothing left for this."))
                 continue
             }
@@ -927,8 +932,24 @@ pub fn run_prompt(
                     continue
                 }
             }
-            Frontend.show(Event.ToolStart { call: real.clone(), preamble: preamble.clone() })
-            let (result, status) = if real.function.name == FIND_TOOLS {
+            if !has_begun {
+                Frontend.show(Event.ToolStart { call: real.clone(), preamble: preamble.clone() })
+            }
+            if at >= looked && board is .Some(shared) {
+                let places = places_together(calls, at, waiting)
+                let active: Vec<gambit.tools.Active> = if limits.lifted { [] } else { limits.active.clone() }
+                for place in places {
+                    let other = unwrap_call(waiting, calls[place]) catch { gambit.tools.ToolError { .. } => break }
+                    if place != at {
+                        Frontend.show(Event.ToolStart { call: other.clone(), preamble: .None })
+                    }
+                    ahead.push(begin_call(cfg, shared, active, place, other))
+                    looked = place + 1
+                }
+            }
+            let (result, status) = if ahead.find_index({ one => one.place == at }) is .Some(i) && board is .Some(shared) {
+                finish_ahead(cfg, shared, ahead[i], messages, last_request_len)
+            } else if real.function.name == FIND_TOOLS {
                 match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
                     .Ok(args) => (plain_result(find_tools(waiting, args), true), ToolStatus.Completed),
                     .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),

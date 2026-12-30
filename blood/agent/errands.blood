@@ -11,7 +11,29 @@ struct Errand {
     call: gambit.providers.ToolCall,
     config: AgentConfig,
     stop: bool = false,
-    result: Option<gambit.tools.PlainResult> = .None,
+    result: Option<Came> = .None,
+}
+
+/// What an errand came to.
+enum Came {
+    /// A command, as a script reads it.
+    Plain(gambit.tools.PlainResult),
+    /// Something from outside, as the model gets it.
+    Whole(gambit.tools.ToolResult),
+}
+
+fn Came.plain(came: Came) -> gambit.tools.PlainResult {
+    match came {
+        .Plain(result) => result.clone(),
+        .Whole(result) => gambit.tools.plain_result_of(result),
+    }
+}
+
+fn Came.whole(came: Came) -> gambit.tools.ToolResult {
+    match came {
+        .Plain(result) => gambit.tools.ToolResult { text: result.text.clone(), ok: result.ok, cost: result.cost },
+        .Whole(result) => result.clone(),
+    }
 }
 
 /// Whether a call can run beside others: commands, and what waits for the network.
@@ -21,7 +43,7 @@ fn Board.errand(board: Board, number: u64) -> Option<Errand> {
     board.state.with { mut state => if state.errands.find_index({ one => one.number == number }) is .Some(i) { .Some(state.errands[i].clone()) } else { .None } }
 }
 
-fn Board.settle_errand(board: Board, number: u64, result: gambit.tools.PlainResult) {
+fn Board.settle_errand(board: Board, number: u64, result: Came) {
     board.state.with { mut state =>
         if state.errands.find_index({ one => one.number == number }) is .Some(i) {
             state.errands[i].result = .Some(result.clone())
@@ -32,6 +54,42 @@ fn Board.settle_errand(board: Board, number: u64, result: gambit.tools.PlainResu
 
 fn Board.is_errand_stopped(board: Board, number: u64) -> bool {
     board.state.with { mut state => if state.errands.find_index({ one => one.number == number }) is .Some(i) { state.errands[i].stop } else { true } }
+}
+
+/// Has the dispatcher run a call, and answers with its number.
+fn Board.send_errand(board: Board, cfg: AgentConfig, call: gambit.providers.ToolCall) -> u64 {
+    let number = board.state.with { mut state =>
+        let number = state.next
+        state.next += 1
+        state.errands.push(Errand { number, call: call.clone(), config: cfg.clone() })
+        number
+    }
+    if board.queue.try_send(number).is_err() {
+        board.settle_errand(number, .Whole(plain_result("Gambit is being closed.", false)))
+    }
+    number
+}
+
+/// Waits for an errand and takes its result.
+fn Board.await_errand(board: Board, cfg: AgentConfig, number: u64, offer: || -> ()) -> Came needs { Frontend } {
+    loop {
+        let seen = board.changed.count()
+        let stopped = Frontend.stopped() || cfg.is_late()
+        let done: Option<Came> = board.state.with { mut state =>
+            let .Some(i) = state.errands.find_index({ one => one.number == number }) else { return .Some(.Whole(plain_result("It did not run.", false))) }
+            state.errands[i].stop = state.errands[i].stop || stopped
+            let result = state.errands[i].result.clone()
+            if result.is_some() {
+                state.errands.retain { one => one.number != number }
+            }
+            result
+        }
+        if done is .Some(came) {
+            return came.clone()
+        }
+        offer()
+        board.pause_since(seen)
+    }
 }
 
 /// Runs an errand, in a task of the dispatcher.
@@ -48,9 +106,10 @@ fn run_errand(board: Board, errand: Errand) needs {
     let result = if errand.call.function.name == "bash" {
         board.take_core({ => board.is_errand_stopped(number) })
         defer board.give_back_core()
-        gambit.tools.run_bash_plain(errand.config.workspace, errand.call.function.arguments, { => board.is_errand_stopped(number) })
+        Came.Plain(gambit.tools.run_bash_plain(errand.config.workspace, errand.call.function.arguments, { => board.is_errand_stopped(number) }))
     } else {
-        outside_result(errand.call, reach_out(reach_of(errand.config, board), errand.call, { => board.is_errand_stopped(number) }, { _, _ => true }))
+        let done = reach_out(reach_of(errand.config, board), errand.call, { => board.is_errand_stopped(number) }, { _, _ => true })
+        Came.Whole(done ?? plain_result("There is no tool ${errand.call.function.name} now.", false))
     }
     board.settle_errand(number, result)
 }
@@ -113,16 +172,7 @@ fn Board.run_beside(board: Board, cfg: AgentConfig, calls: Vec<gambit.providers.
                 out[place] = Ran.No(why.clone())
                 continue
             }
-            let number = board.state.with { mut state =>
-                let number = state.next
-                state.next += 1
-                state.errands.push(Errand { number, call: calls[place].clone(), config: cfg.clone() })
-                number
-            }
-            if board.queue.try_send(number).is_err() {
-                board.settle_errand(number, gambit.tools.plain_failure("Gambit is being closed."))
-            }
-            running.push((place, number))
+            running.push((place, board.send_errand(cfg, calls[place])))
         }
         let done: Vec<(u64, gambit.tools.PlainResult)> = board.state.with { mut state =>
             let found: Vec<(u64, gambit.tools.PlainResult)> = []
@@ -130,7 +180,7 @@ fn Board.run_beside(board: Board, cfg: AgentConfig, calls: Vec<gambit.providers.
                 if state.errands.find_index({ one => one.number == number }) is .Some(i) {
                     state.errands[i].stop = state.errands[i].stop || stopped
                     if state.errands[i].result is .Some(result) {
-                        found.push((place, result.clone()))
+                        found.push((place, result.plain()))
                     }
                 }
             }
