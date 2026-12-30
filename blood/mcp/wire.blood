@@ -1,95 +1,117 @@
-/// Messages of the protocol, for both of its generations.
+/// What Gambit says to servers and hears from them, in terms of Blood's client.
 ///
-/// Since 2026-07-28 every request says for itself who asks and what they can do, and there are no
-/// sessions. Servers from before begin with `initialize`. Which one it is, is found out by asking.
+/// `mcp.client` knows both generations of the protocol: since 2026-07-28 every request says for
+/// itself who asks and what they can do; servers from before begin with `initialize`.
 namespace gambit.mcp
 
-const MODERN: str = "2026-07-28"
-const LEGACY: str = "2025-11-25"
-const TASKS: str = "io.modelcontextprotocol/tasks"
-
-@derive(std.Eq, std.Show, Copy)
-enum Era {
-    Modern,
-    Legacy,
-}
+/// Longest message of a server.
+const MAX_ANSWER: u64 = 32 * 1024 * 1024
+/// Most requests to one server that wait for their answers.
+const MAX_WAITING: u64 = 1_024
 
 fn text_value(text: str) -> std.json.Value { .Str(text.clone()) }
 
 fn empty_object() -> std.json.Value { std.json.object().finish() }
 
-fn client_info() -> std.json.Value { with_entries(empty_object(), [("name", .Some(text_value("gambit-agent"))), ("version", .Some(text_value("0.30.0")))]) }
-
-/// What a request has to say about itself for modern servers.
-fn envelope() -> std.json.Value {
-    let extensions = with_entries(empty_object(), [(TASKS.clone(), .Some(empty_object()))])
-    with_entries(empty_object(), [
-        ("io.modelcontextprotocol/protocolVersion", .Some(text_value(MODERN))),
-        ("io.modelcontextprotocol/clientInfo", .Some(client_info())),
-        ("io.modelcontextprotocol/clientCapabilities", .Some(with_entries(empty_object(), [("extensions", .Some(extensions))]))),
-    ])
+fn client_error(error: mcp.client.Error) -> McpError {
+    match error.kind {
+        .Protocol { code, .. } => failed("${error.message} (${code})"),
+        _ => failed(error.message),
+    }
 }
 
-fn dress(params: std.json.Value, era: Era) -> str {
-    if era == Era.Modern { with_entries(params, [("_meta", .Some(envelope()))]).encode() } else { params.encode() }
+fn new_client() -> mcp.client.Client fails { McpError } {
+    mcp.client.Client.new(mcp.client.Client.Config {
+        client: mcp.Implementation { name: "gambit-agent", version: "0.30.0" },
+        max_message_bytes: MAX_ANSWER,
+        max_in_flight: MAX_WAITING,
+        max_outbound_messages: MAX_WAITING,
+    }) catch { error => fail client_error(error) }
 }
 
-fn hello() -> std.json.Value {
-    with_entries(empty_object(), [("protocolVersion", .Some(text_value(LEGACY))), ("capabilities", .Some(empty_object())), ("clientInfo", .Some(client_info()))])
+/// Has the client find out which generation its server is of. Nothing, when it knows.
+fn start(mut client: mcp.client.Client) fails { McpError } {
+    let _ = client.start() catch { error => fail client_error(error) }
 }
 
-/// One request as a line. `params` is JSON.
-fn request_line(id: u64, method: str, params: str) -> str {
-    let out = std.bytes.Bytes.new()
-    jsonrpc.encode_request_raw_into(.Int(id.to_i64()), method, .Some(params.clone()), mut out) ?? return ""
-    std.text.from_utf8_lossy(out)
+/// Has the client say hello as servers from before 2026-07-28 want it, whatever became of its first
+/// question.
+fn greet_old(mut client: mcp.client.Client) -> mcp.client.CallId fails { McpError } {
+    // It only gives up a question that is open, so it gets one that is never sent.
+    if client.phase() is .Idle {
+        start(mut client)?
+    }
+    let call = client.probe_timed_out() catch { error => fail client_error(error) }
+    let .Some(asked) = call else { fail failed("the server cannot be greeted now") }
+    asked
 }
 
-fn notice_line(method: str, params: Option<str>) -> str {
-    let out = std.bytes.Bytes.new()
-    jsonrpc.encode_notification_raw_into(method, params, mut out) ?? return ""
-    std.text.from_utf8_lossy(out)
+/// Gives the client a message of its server.
+fn hear(mut client: mcp.client.Client, message: str) -> Option<mcp.client.Event> {
+    let heard = client.feed(message)
+    if heard is .Some(.InvalidMessage { .. }) {
+        // Servers in JavaScript send halves of characters when they cut a text. The client takes no
+        // such message, so they are replaced first.
+        let mended = std.json.Value.parse(message) ?? return .None
+        return client.feed(mended.encode())
+    }
+    heard
 }
 
-/// Something a server sent.
-@derive(std.Eq, std.Show)
-enum Heard {
-    /// `reply` is the result as JSON, or what went wrong.
-    Answer { id: u64, reply: Result<str, McpError> },
-    /// Its tools have changed.
-    ToolsChanged,
-    /// It wants something of us. `answer` is what it is told.
-    Asked { answer: str },
-    Nothing,
-}
-
-fn read_message(line: str) -> Heard {
-    let doc = std.json.Cursor.new(line)
+/// Whether a message is the reply to a request of ours.
+fn is_reply(message: str) -> bool {
+    let doc = std.json.Cursor.new(message)
     let method: Option<str> = doc.opt_str("method") ?? .None
-    let id_field: Option<std.json.Cursor> = doc.opt_field("id") ?? .None
-    if method is .Some(name) {
-        let .Some(id) = id_field else {
-            return if name == "notifications/tools/list_changed" { .ToolsChanged } else { .Nothing }
+    let id: Option<u64> = doc.opt_u64("id") ?? .None
+    method.is_none() && id.is_some()
+}
+
+/// What a server is asked.
+@derive(std.Eq, std.Show)
+enum Question {
+    /// Any request. The result stays as the server wrote it: what is not quite as specified is
+    /// shown to the model too. `note` is what the server gave to say with the request the next time.
+    Any { method: str, params: std.json.Value, note: Option<str> },
+    Tools { cursor: Option<str> },
+    /// To tell when its tools change.
+    Changes,
+    Task { id: str },
+    CancelTask { id: str },
+}
+
+/// The entry of the parameters that modern servers want in a header.
+fn subject_of(method: str, params: std.json.Value) -> Option<str> {
+    let name = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        _ => return .None,
+    }
+    if params.get_view(name) is .Some(value) { value.as_str() } else { .None }
+}
+
+/// Leaves the request with the client, to be sent.
+fn Question.put(question: Question, mut client: mcp.client.Client) -> mcp.client.CallId fails { McpError } {
+    try {
+        // Only modern servers are told that Gambit can follow tasks.
+        let options = mcp.client.RequestOptions { capabilities: .Some(mcp.tasks.client_capability()?) }
+        match question {
+            .Any { method, params, note } => {
+                options.mcp_name = subject_of(method, params)
+                if note is .Some(state) {
+                    options.input = .Some(mcp.InputContinuation { request_state: .Some(state.clone()) })
+                }
+                client.request(method, .Some(mcp.JsonObject.from_value(params)?), move options)?
+            }
+            .Tools { cursor } => client.list_tools_page(cursor, move options)?,
+            .Changes => client.listen_subscriptions(mcp.SubscriptionFilter { tools_list_changed: true }, move options)?,
+            .Task { id } => mcp.tasks.get(mut client, id, move options)?,
+            .CancelTask { id } => mcp.tasks.cancel(mut client, id, move options)?,
         }
-        let raw = std.text.from_utf8_lossy(id.raw() ?? return .Nothing)
-        // Nothing but a sign of life is offered to servers.
-        return .Asked(if name == "ping" {
-            "{\"jsonrpc\":\"2.0\",\"id\":${raw},\"result\":{}}"
-        } else {
-            "{\"jsonrpc\":\"2.0\",\"id\":${raw},\"error\":{\"code\":-32601,\"message\":\"Gambit does not support this request\"}}"
-        })
+    } catch {
+        mcp.client.Error { kind, execution, message, retry_after } => fail client_error(mcp.client.Error { kind, execution, message, retry_after }),
+        mcp.tasks.Error { message, .. } => fail failed(message),
+        mcp.Error { message, .. } => fail failed(message),
     }
-    let .Some(id) = id_field else { return .Nothing }
-    let number = id.as_u64() ?? return .Nothing
-    let error: Option<std.json.Cursor> = doc.opt_field("error") ?? .None
-    if error is .Some(what) {
-        let code = what.i64_or("code", 0) ?? 0
-        let message = what.str_or("message", "it gave no reason") ?? "it gave no reason"
-        return .Answer { id: number, reply: Result<str, McpError>.Err(failed("${message} (${code})")) }
-    }
-    let result: Option<std.json.Cursor> = doc.opt_field("result") ?? .None
-    let .Some(value) = result else { return .Nothing }
-    .Answer { id: number, reply: Result<str, McpError>.Ok(std.text.from_utf8_lossy(value.raw() ?? return .Nothing)) }
 }
 
 /// A tool of a server.
@@ -121,31 +143,17 @@ pub fn tool_id(server: str, tool: str) -> str { "mcp__${plain_id(server)}__${pla
 
 pub fn RemoteTool.id(tool: RemoteTool) -> str { tool_id(tool.server, tool.name) }
 
-@derive(std.Json)
-struct ToolEntry {
-    name: str,
-    description: Option<str> = .None,
-    inputSchema: Option<std.json.Value> = .None,
-}
-
-/// One page of a server's tools, and where the next one begins.
-fn read_tools(server: str, result: str) -> (Vec<RemoteTool>, Option<str>) {
-    let out: Vec<RemoteTool> = []
-    let doc = std.json.Cursor.new(result)
-    let list: Option<std.json.Cursor> = doc.opt_field("tools") ?? .None
-    if list is .Some(tools) {
-        let rest = tools
-        loop {
-            let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
-            let .Some(element) = next else { break }
-            let entry = element.decode<ToolEntry>() ?? continue
-            let given = entry.inputSchema ?? empty_object()
-            // Every provider wants an object. Which dialect it is in, none wants to know.
-            let schema = with_entries(given, [("$$schema", .None), ("type", .Some(text_value("object")))])
-            out.push(RemoteTool { server: server.clone(), name: entry.name.clone(), description: entry.description ?? "", schema: schema.encode() })
-        }
+/// Adds a page of a server's tools, and answers where the next one begins. Entries without a name
+/// or a schema are left out.
+fn add_tools(mut tools: Vec<RemoteTool>, server: str, response: mcp.client.Response, mut pages: mcp.client.PageCursorTracker) -> Option<str> fails { McpError } {
+    let .Tools { page } = response else { fail failed("the server did not answer with its tools") }
+    for tool in page.tools {
+        // Every provider wants an object. Which dialect it is in, none wants to know.
+        let given = std.json.Value.parse(tool.input_schema.as_str()) ?? empty_object()
+        let schema = with_entries(given, [("$$schema", .None), ("type", .Some(text_value("object")))])
+        tools.push(RemoteTool { server: server.clone(), name: tool.name.clone(), description: (tool.description ?? "").clone(), schema: schema.encode() })
     }
-    (out, doc.opt_str("nextCursor") ?? .None)
+    pages.record(page.tools.len(), page.next_cursor) catch { error => fail client_error(error) }
 }
 
 pub fn RemoteTool.def(tool: RemoteTool) -> gambit.providers.ToolDef {

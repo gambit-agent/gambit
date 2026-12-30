@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - The workflow that reviews pull requests can post as a GitHub App of your own instead of `github-actions`. See [docs/pull-request-reviews.md](docs/pull-request-reviews.md#post-as-your-own-app).
 
+### Changed
+- Gambit is built with Blood 0.0.27. MCP connections now use Blood's own MCP client, which checks more strictly what servers send: tools without an input schema are left out, and older servers must name a version of the protocol from `2024-11-05` to `2025-11-25`.
+- Older MCP servers on the network are told the version of the protocol that was agreed on, instead of always `2025-11-25`.
+- When a provider says with a date how long to wait, Gambit waits until then. Before, it only understood seconds.
+- MCP servers over HTTP must answer with the id of the request, and a list of tools that repeats a page is an error.
+- `gambit update` only takes versions that follow Semantic Versioning: no underscores, and no zeros in front of a number.
+
+### Security
+- The page that ends an MCP sign-in ignores addresses that name the state or the code twice.
+
 ## [0.30.0] — 2026-12-29
 
 ### Security
