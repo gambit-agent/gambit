@@ -6,6 +6,14 @@
 
 Type `/connect` and pick one. `/model` then lists its models. `/connect <provider>` on one that is connected disconnects it.
 
+- **To get a key**, press `Ctrl+O` or click the address in the dialog. The page with your keys opens in the browser.
+- **To sign in to ChatGPT**, press `Enter` to open the page, and paste the code there: Gambit has already copied it. `C` copies it again, `L` copies the address. The dialog says how long the code is good, and closes by itself when you are done.
+- **Over SSH** the browser is on your own computer, so Gambit copies the address instead of opening it, if your terminal allows that (OSC 52).
+
+![Signing in to ChatGPT: the code is copied, and Enter opens the page](images/sign-in.png)
+
+Without a model so far, `/model` opens right after you connect.
+
 | Provider | It asks for | Models are called | Or set |
 |---|---|---|---|
 | OpenRouter | An API key | `anthropic/claude-sonnet-5.6` | `OPENROUTER_API_KEY` |

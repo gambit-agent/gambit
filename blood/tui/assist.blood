@@ -258,7 +258,12 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
         }
         match chore {
             .Copy(text) => if clipboard is .Terminal || !copy_text(text) {
-                tell(line, if clipboard is .Programs { Msg.Fault { text: "Could not copy the text: no program for the clipboard was found." } } else { Msg.HandOver { text: text.clone() } })
+                tell(line, if clipboard is .Programs { Msg.CopyFailed } else { Msg.HandOver { text: text.clone() } })
+            } else {
+                tell(line, Msg.Copied { text: text.clone() })
+            },
+            .OpenPage(url) => if !gambit.mcp.open_browser(url) {
+                tell(line, Msg.PageFailed)
             },
             .ReadClipboard => match read_clipboard(gambit.paths.join(ready.data_dir, "tmp")) {
                 .Picture(picture) => tell_picture(line, picture),
@@ -329,7 +334,12 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 let wanted = name.clone()
                 match provide { gambit.launch.PageOpener.Desktop } { gambit.launch.mcp_begin(ready, .Some(hub), move wanted, { => is_sign_in_over(chores, mut ahead, name) }) } {
                     .Ok(started) => {
-                        tell(line, Msg.Note { text: "${started.note}\n\nStop the wait with /mcp logout ${started.name}." })
+                        // The browser is on the computer of the user, where Gambit cannot open it.
+                        let is_far = clipboard is .Terminal
+                        if is_far {
+                            tell(line, Msg.HandOver { text: started.login.url.clone() })
+                        }
+                        tell(line, Msg.Note { text: "${started.note}${if is_far { "\n\nThe address to open is on your clipboard, if your terminal allows that." } else { "" }}\n\nStop the wait with /mcp logout ${started.name}." })
                         let gambit.launch.Started { login, .. } = move started
                         let replaced = std.mem.replace(mut mcp_login, .Some(login))
                         match replaced {
@@ -380,7 +390,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
             },
             .SignIn(_) => match try gambit.accounts.begin_sign_in() {
                 .Ok(sign_in) => {
-                    tell(line, Msg.SignInCode { page: sign_in.page.clone(), code: sign_in.code.clone() })
+                    tell(line, Msg.SignInCode { page: sign_in.page.clone(), code: sign_in.code.clone(), life_ms: sign_in.life_ms })
                     signing = .Some(sign_in)
                 }
                 .Err(error) => tell(line, Msg.ConnectFailed { reason: error.text() }),

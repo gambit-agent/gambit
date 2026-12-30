@@ -40,6 +40,12 @@ pub struct Connect {
     /// Where to sign in, and the code to type there.
     pub address: str = "",
     pub code: str = "",
+    /// When the code stops being good, on the clock of `AppState.now`.
+    pub code_ends: u64 = 0,
+    /// What of this was copied last.
+    pub copied: str = "",
+    /// Why the browser or the clipboard did not do its part. The user can go on without.
+    pub trouble: str = "",
 }
 
 /// `/connect [provider]`
@@ -85,12 +91,72 @@ fn enter_provider(mut s: AppState, move connect: Connect) {
         connect.page = .SignIn
         connect.address = ""
         connect.code = ""
+        connect.copied = ""
+        connect.trouble = ""
         s.chores.push(.SignIn(row.id.clone()))
     } else {
         connect.page = .Typing
         s.connect_input.set_text(row.address)
     }
     s.connect = .Some(connect)
+}
+
+/// The code to sign in with has come. It is copied at once, as the page asks for nothing else.
+fn take_code(mut s: AppState, page: str, code: str, life_ms: u64) {
+    let .Some(connect) = s.connect.clone() else { return }
+    if connect.page != ConnectPage.SignIn {
+        return
+    }
+    s.connect = .Some(Connect { address: page.clone(), code: code.clone(), code_ends: s.now + life_ms * 1_000_000, ..connect })
+    copy_shown(mut s, code)
+}
+
+/// The page that the dialog tells of, or nothing.
+fn page_shown(s: AppState) -> str {
+    let .Some(connect) = s.connect else { return "" }
+    match connect.page {
+        .SignIn => connect.address.clone(),
+        .Typing => if connect.row() is .Some(row) { row.page.clone() } else { "" },
+        .List | .Disconnect => "",
+    }
+}
+
+/// Copies something that the dialog shows.
+fn copy_shown(mut s: AppState, text: str) {
+    let .Some(connect) = s.connect.clone() else { return }
+    if text.is_empty() {
+        return
+    }
+    connect.trouble = ""
+    s.connect = .Some(connect)
+    s.chores.push(.Copy(text.clone()))
+}
+
+/// Opens the page of the dialog. To someone at another computer it gives the address instead.
+fn open_page(mut s: AppState) {
+    let page = page_shown(s)
+    if s.is_remote {
+        return copy_shown(mut s, page)
+    }
+    let .Some(connect) = s.connect.clone() else { return }
+    if page.is_empty() {
+        return
+    }
+    connect.trouble = ""
+    s.connect = .Some(connect)
+    s.chores.push(.OpenPage(page))
+}
+
+fn note_copied(mut s: AppState, text: str) {
+    if s.connect.clone() is .Some(connect) && (text == connect.code || text == page_shown(s)) {
+        s.connect = .Some(Connect { copied: text.clone(), trouble: "", ..connect })
+    }
+}
+
+/// Tells of something that went wrong on the side, in the dialog when there is one.
+fn connect_trouble(mut s: AppState, text: str) {
+    let .Some(connect) = s.connect.clone() else { return fault(mut s, text) }
+    s.connect = .Some(Connect { trouble: text.clone(), ..connect })
 }
 
 fn connect_failed(mut s: AppState, reason: str) {
@@ -156,15 +222,28 @@ fn connect_key(mut s: AppState, ev: tui.KeyEvent) {
             if ev.code == terminal.KEY_ENTER {
                 return send_typed(mut s, connect, row)
             }
+            if is_ctrl(ev, 'o') {
+                return open_page(mut s)
+            }
             if s.connect_input.handle_key(ev) is .Changed {
                 connect.error = ""
                 connect.testing = false
                 s.connect = .Some(connect)
             }
         }
-        .SignIn => if ev.code == terminal.KEY_ENTER && !connect.error.is_empty() {
-            enter_provider(mut s, connect)
-        },
+        .SignIn => {
+            if !connect.error.is_empty() {
+                if ev.code == terminal.KEY_ENTER {
+                    enter_provider(mut s, connect)
+                }
+            } else if ev.code == terminal.KEY_ENTER {
+                open_page(mut s)
+            } else if ev.code == 'c' || ev.code == 'C' {
+                copy_shown(mut s, connect.code)
+            } else if ev.code == 'l' || ev.code == 'L' {
+                copy_shown(mut s, connect.address)
+            }
+        }
         .Disconnect => if ev.code == terminal.KEY_ENTER {
             if row.from_outside {
                 return leave_page(mut s, connect)
@@ -196,6 +275,64 @@ fn draw_provider_rows(theme: Look, connect: Connect, mut v: tui.View<Msg>) {
 fn draw_words(mut v: tui.View<Msg>, theme: Look, cols: u64, text: str, ink: Ink) {
     for line in gambit.markdown.wrap_text(text, if cols > 8 { cols - 8 } else { 1 }) {
         draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${line}", ink, dim: ink == Ink.Status }] })
+    }
+}
+
+/// An address that opens with a click. Terminals that know links also open it their own way, which
+/// works over SSH.
+fn draw_link(mut v: tui.View<Msg>, theme: Look, cols: u64, label: str, url: str, copied: bool) {
+    let room = if cols > 8 { cols - 8 } else { 1 }
+    let lines = gambit.markdown.wrap_text("${label}${url}", room)
+    let mark = "  copied"
+    let fits = copied && !lines.is_empty() && gambit.markdown.width_of(lines[lines.len() - 1]) + mark.len() <= room
+    for i in 0..lines.len() {
+        let named = if i == 0 && lines[0].starts_with(label) { label.len() } else { 0 }
+        v.row(tui.Box { width: .Fill, height: .fixed(1), clip: true }) { mut v =>
+            v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+                v.span("    ${lines[i][0..named]}", style_of(theme, Piece { text: "", ink: .Status, dim: true }))
+                v.link_span(safe(lines[i][named..lines[i].len()].clone()), url, style_of(theme, Piece { text: "", ink: .User }))
+                if fits && i + 1 == lines.len() {
+                    v.span(mark, style_of(theme, Piece { text: "", ink: .Success }))
+                }
+            }
+        }
+        v.on_click(Msg.Click { hit: .Page })
+    }
+    if copied && !fits {
+        draw_words(mut v, theme, cols, "copied", .Success)
+    }
+}
+
+/// How long the code is still good.
+fn life_text(connect: Connect, now: u64) -> str {
+    let left = if connect.code_ends > now { connect.code_ends - now } else { 0 }
+    let minutes = (left + 59_999_999_999) / 60_000_000_000
+    if left <= 60_000_000_000 { "The code runs out in less than a minute." } else { "The code is good for ${minutes} more minutes." }
+}
+
+fn draw_button(mut v: tui.View<Msg>, theme: Look, key: str, action: str, hit: Hit) {
+    draw_pieces(mut v, theme, [
+        Piece { text: " ${key}", ink: .Tool, ground: .Some(.SelectedGround), bold: true }, Piece { text: " ${action} ", ink: .User, ground: .Some(.SelectedGround) },
+    ])
+    v.on_click(Msg.Click { hit: hit.clone() })
+}
+
+/// Buttons in a row, or below each other where there is no room for that.
+fn draw_buttons(mut v: tui.View<Msg>, theme: Look, cols: u64, buttons: Vec<(str, str, Hit)>) {
+    let wide: u64 = 8
+    for (key, action, _) in buttons {
+        wide += key.len() + action.len() + 5
+    }
+    if wide <= cols {
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4), gap: 2 }) { mut v =>
+            for (key, action, hit) in buttons {
+                draw_button(mut v, theme, key, action, hit)
+            }
+        }
+        return
+    }
+    for (key, action, hit) in buttons {
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(4) }) { mut v => draw_button(mut v, theme, key, action, hit) }
     }
 }
 
@@ -250,9 +387,12 @@ fn draw_connect(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) 
                 } else if !connect.error.is_empty() {
                     draw_words(mut v, theme, popup, connect.error, .Warning)
                 }
-                draw_words(mut v, theme, popup, "${if is_key { "Get a key" } else { "How to start it" }}: ${one.page}", .Status)
+                if !connect.trouble.is_empty() {
+                    draw_words(mut v, theme, popup, connect.trouble, .Warning)
+                }
+                draw_link(mut v, theme, popup, if is_key { "Get a key: " } else { "How to start it: " }, one.page, connect.copied == one.page)
                 draw_row(mut v, theme, Row {})
-                ([("Enter", if connect.failed.is_some() && !connect.error.is_empty() { "save anyway" } else { "connect" })], "back")
+                ([("Enter", if connect.failed.is_some() && !connect.error.is_empty() { "save anyway" } else { "connect" }), ("Ctrl+O", if s.is_remote { "copy link" } else { "open page" })], "back")
             }
             .SignIn => {
                 if row is .Some(one) {
@@ -260,16 +400,34 @@ fn draw_connect(mut s: AppState, mut v: tui.View<Msg>, width: u64, height: u64) 
                 }
                 draw_row(mut v, theme, Row {})
                 if !connect.code.is_empty() {
-                    draw_row(mut v, theme, Row { pieces: [Piece { text: "    URL  ", ink: .Status, dim: true }, Piece { text: connect.address.clone(), ink: .User }] })
-                    draw_row(mut v, theme, Row { pieces: [Piece { text: "    Code ", ink: .Status, dim: true }, Piece { text: connect.code.clone(), ink: .Accent, bold: true }] })
+                    draw_link(mut v, theme, popup, "URL  ", connect.address, connect.copied == connect.address)
+                    let code: Vec<Piece> = [Piece { text: "    Code ", ink: .Status, dim: true }, Piece { text: connect.code.clone(), ink: .Accent, bold: true }]
+                    if connect.copied == connect.code {
+                        code.push(Piece { text: "  copied", ink: .Success })
+                    }
+                    draw_row(mut v, theme, Row { pieces: code })
+                    v.on_click(Msg.Click { hit: .CopyCode })
                     draw_row(mut v, theme, Row {})
+                    if connect.error.is_empty() {
+                        let buttons: Vec<(str, str, Hit)> = if s.is_remote {
+                            [("Enter", "Copy link", .CopyLink), ("C", "Copy code", .CopyCode)]
+                        } else {
+                            [("Enter", "Open in browser", .Page), ("C", "Copy code", .CopyCode), ("L", "Copy link", .CopyLink)]
+                        }
+                        draw_buttons(mut v, theme, popup, buttons)
+                        draw_row(mut v, theme, Row {})
+                    }
+                }
+                if !connect.trouble.is_empty() {
+                    draw_words(mut v, theme, popup, connect.trouble, .Warning)
                 }
                 if !connect.error.is_empty() {
                     draw_words(mut v, theme, popup, connect.error, .Warning)
                 } else if connect.code.is_empty() {
                     draw_words(mut v, theme, popup, "Starting ChatGPT authorization…", .Status)
                 } else {
-                    draw_words(mut v, theme, popup, "Open the URL and enter the code. Waiting for approval…", .Status)
+                    draw_words(mut v, theme, popup, "${if s.is_remote { "Open the URL on your computer" } else { "Open the page" }} and ${if connect.copied == connect.code { "paste" } else { "enter" }} the code. Waiting for approval…", .Status)
+                    draw_words(mut v, theme, popup, life_text(connect, s.now), .Status)
                 }
                 draw_row(mut v, theme, Row {})
                 (if connect.error.is_empty() { [] } else { [("Enter", "retry")] }, "cancel")
