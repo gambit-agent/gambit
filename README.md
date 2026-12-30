@@ -121,7 +121,8 @@ For code you do not trust, use a container or a separate account.
 | [Reviewing pull requests](docs/pull-request-reviews.md) | The GitHub Actions workflow |
 | [Editors](docs/acp.md) | `gambit acp` for Zed, T3 Code and others |
 | [Moving from Claude Code](docs/import.md) | What `/import` brings along |
-| [Configuration](docs/configuration.md) | Providers, settings, variables, where files are |
+| [Themes](docs/themes.md) | All 14, with a picture of each |
+| [Configuration](docs/configuration.md) | Providers, models, settings, variables, where files are |
 
 You can also ask Gambit. It knows its own manual: "how do I stop you from pushing?"
 

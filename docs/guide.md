@@ -12,6 +12,10 @@ gambit -r <conversation-id>  # resume a specific conversation
 gambit --agent <name>        # run the conversation as an agent
 ```
 
+![The list of saved conversations, newest first](images/resume.png)
+
+`gambit -r` and `/resume` show this list. Type to search it.
+
 Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit install [--install-dir PATH] [--no-modify-path]` copies the running binary into the user bin directory, and `gambit update [latest|VERSION]` updates from GitHub Releases. If you have Gambit from Homebrew or Scoop, it tells you how to [update it there](../INSTALL.md#package-managers).
 
 ## Commands
@@ -46,7 +50,7 @@ Type `/` for the list.
 | `/auto-review [on\|off]`, `/approve` | [Have a model judge calls](permissions.md#auto-review) before you are asked; allow the one it denied last |
 | `/sandbox` | Show whether commands run in a [sandbox](sandbox.md) |
 | **Setup** | |
-| `/connect [provider]`, `/model [id]`, `/themes` | Choose a [provider](configuration.md#providers), a model, the colours |
+| `/connect [provider]`, `/model [id]`, `/themes` | Choose a [provider](configuration.md#providers), a [model](configuration.md#choosing-a-model) and how hard it thinks, the [colours](themes.md) |
 | `/cost`, `/cost limit` | Show what the conversation cost, or [set a limit](#costs) |
 | `/memory`, `/memory forget <name>` | Show saved [memories](#memory), or forget one |
 | `/import [setup\|memory\|chats]` | [Bring your things from Claude Code](import.md). Shows a list and asks first |
@@ -88,6 +92,8 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 | `!npm test` | Run a command yourself. The model sees it and its output. Neither rules nor the sandbox apply |
 | `# Write commits in Spanish` | Save a [memory](#memory) |
 
+![Files that fit what was typed after the @](images/mention.png)
+
 ## Keys
 
 | Key | Action |
@@ -123,6 +129,8 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 - **Changes.** `Ctrl+G` or `/diff` opens a full-screen view of every file changed in this conversation. `G` in there switches to everything that is not committed, `S` to two versions side by side. When Gambit asks before an edit, the prompt shows what would change.
 
   ![The view of all changes, with one file open](images/changes.png)
+
+  ![The same change with both versions side by side](images/changes-side-by-side.png)
 
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it.
 - **Files.** A file of the project that you drop on the terminal is mentioned with `@`, an image is attached. See [Images](#images).
