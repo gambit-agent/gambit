@@ -1,0 +1,62 @@
+namespace gambit.providers
+
+test "a custom model keeps its whole name, and is told to think in both spellings" {
+    let body = body_of(ask("custom:kilo-auto/free"))
+    assert at(body, "model") == "\"kilo-auto/free\"" && at(body, "stream_options") == "{\"include_usage\":true}"
+    assert at(body, "reasoning") == "{\"enabled\":true,\"effort\":\"high\"}" && at(body, "reasoning_effort") == "\"high\""
+    assert model_name("custom:kilo-auto/free") == ModelName { provider: .Custom, name: "kilo-auto/free" }
+    assert model_name("custom:vendor/model:free").id() == "custom:vendor/model:free"
+    assert model_name("custom:x").routed_id().is_none() && !Provider.Custom.is_included()
+    assert find_definition("custom").is_some()
+}
+
+test "a custom catalogue is read with all it says about a model" {
+    // The shape Kilo Gateway answers with, trimmed to one free and one routed model.
+    let text = "{\"data\":[{\"id\":\"kilo-auto/free\",\"name\":\"Auto Free\",\"context_length\":256000,\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\",\"input_cache_read\":\"0\"},\"top_provider\":{\"context_length\":256000,\"max_completion_tokens\":32768},\"supported_parameters\":[\"tools\",\"tool_choice\",\"reasoning\",\"include_reasoning\"]},{\"id\":\"kilo-auto/efficient\",\"context_length\":1000000,\"architecture\":{\"input_modalities\":[\"text\",\"image\"]},\"pricing\":{\"prompt\":\"-1\",\"completion\":\"-1\"},\"top_provider\":{\"max_completion_tokens\":65536},\"supported_parameters\":[\"tools\",\"reasoning\"]},{\"id\":\"plain/chat\",\"supported_parameters\":[\"temperature\"]},{\"id\":\"bare\"}]}"
+    let models = parse_models(.Custom, text)
+    assert models.len() == 4
+    let free = find_listed(models, "custom:kilo-auto/free") ?? ModelInfo { id: "", name: "" }
+    assert free.name == "Auto Free" && free.context_length == 256_000 && free.max_output == 32_768
+    assert free.tools == .Some(true) && free.images == .Some(false) && free.efforts.len() == 6 && free.warning.is_empty()
+    assert free.prices.len() == 1 && free.prices[0].input == 0.0 && free.prices[0].output == 0.0
+    let routed = find_listed(models, "custom:kilo-auto/efficient") ?? ModelInfo { id: "", name: "" }
+    assert routed.context_length == 1_000_000 && routed.max_output == 65_536 && routed.images == .Some(true)
+    // A price of -1 is the gateway saying it depends; it is not a price.
+    assert routed.prices.is_empty()
+    let plain = find_listed(models, "custom:plain/chat") ?? ModelInfo { id: "", name: "" }
+    assert plain.tools == .Some(false) && plain.warning.contains("cannot call tools") && plain.efforts.is_empty()
+    // A list that says nothing but names still works, and says nothing it does not know.
+    let bare = find_listed(models, "custom:bare") ?? ModelInfo { id: "", name: "" }
+    assert bare.context_length == 0 && bare.max_output == 0 && bare.tools.is_none() && bare.images.is_none() && bare.prices.is_empty()
+    assert parse_models(.Custom, "{\"data\":[{\"id\":\"only\"}]}").len() == 1
+    assert parse_models(.Custom, "oops").is_empty() && usual_models(.Custom).is_empty()
+}
+
+test "what a custom model thought goes back to it, and only to it" {
+    let (turn, shown) = hear("custom:kilo-auto/free", [
+        "{\"choices\":[{\"delta\":{\"reasoning\":\"Hm\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":54,\"completion_tokens\":13,\"total_tokens\":67,\"cost\":0}}",
+    ])?
+    assert shown == "(Hm)" && turn.reasoning == "Hm" && turn.usage.cost == 0.0
+    let again = ChatRequest { model: "custom:kilo-auto/free", messages: [user_message("x"), turn.message.clone(), tool_message("c1", "contents")] }
+    let body = body_of(again)
+    assert at(body, "messages.1.reasoning_content") == "\"Hm\"" && at(body, "messages.1.reasoning") == "\"Hm\""
+    assert at(body_of(ChatRequest { model: "custom:other/model", ..again }), "messages.1.reasoning_content") == "null"
+    // The DeepSeek spelling is heard too.
+    let (deep, _) = hear("custom:deepseek-chat", ["{\"choices\":[{\"delta\":{\"reasoning_content\":\"Ah\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"Yes\"}}]}"])?
+    let sent = body_of(ChatRequest { model: "custom:deepseek-chat", messages: [deep.message.clone()] })
+    assert at(sent, "messages.0.reasoning_content") == "\"Ah\"" && at(sent, "messages.0.content") == "\"Yes\""
+}
+
+test "a custom address without encryption needs the user's own word" {
+    assert unfit(.Custom, "https://api.kilo.ai/api/gateway").is_none()
+    assert unfit(.Custom, "http://localhost:8000/v1").is_none()
+    assert unfit(.Custom, "http://127.0.0.1:8000/v1").is_none()
+    let refused = unfit(.Custom, "http://example.com/v1") ?? ""
+    assert refused.contains("allowHttp")
+    assert unfit(.Custom, "http://example.com/v1", true).is_none()
+    // The word is the custom provider's alone; it does not open OpenRouter.
+    assert unfit(.OpenRouter, "http://example.com/v1", true).is_some()
+    assert unfit(.Custom, "not an address").is_some() && unfit(.Custom, "").is_some()
+}
+
