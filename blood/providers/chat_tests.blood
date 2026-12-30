@@ -146,6 +146,26 @@ test "models know their provider, and what they can be told" {
     assert usual("anthropic:claude-sonnet-5-6") == "medium" && usual("anthropic:claude-sonnet-5-5") == "high" && usual("anthropic:claude-fable-5-2") == "high" && usual("anthropic:claude-haiku-5-5") == "medium"
 }
 
+test "the effort shown is the one a direct provider is sent" {
+    for (id, wish, sent) in [
+        ("anthropic:claude-opus-4-6", "xhigh", "high"), ("anthropic:claude-sonnet-4-5", "minimal", "low"), ("anthropic:claude-sonnet-4-5", "none", "none"),
+        ("openai:gpt-5.5", "max", "xhigh"), ("openai:gpt-5.5", "minimal", "low"), ("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0", "max", "high"),
+        ("zai:glm-5.3", "medium", "high"), ("zai:glm-5.3", "xhigh", "max"), ("zai:glm-5.3", "none", "low"), ("zai:glm-4.6", "low", "high"), ("zai:glm-4.6", "none", "none"),
+        ("lmstudio:qwen/qwen3", "max", "high"), ("ollama:gpt-oss:20b", "xhigh", "high"), ("ollama:gpt-oss:20b", "none", "none"), ("ollama:unlisted", "low", "low"),
+    ] {
+        assert effort_in([], id, .Some(wish.clone())) == .Some(sent.clone())
+    }
+    // Models that cannot be told are sent nothing.
+    assert effort_in([], "openai:gpt-4o", .Some("high")).is_none() && effort_in([], "zai:glm-4", .Some("high")).is_none() && effort_in([], "zai:glm-5.3", .None).is_none()
+    assert effort_in([ModelInfo { id: "ollama:q", name: "Q", efforts: ["none", "medium"] }], "ollama:q", .Some("low")) == .Some("medium")
+    // The bodies say the same.
+    for (id, wish, path) in [("zai:glm-5.3", "medium", "reasoning_effort"), ("zai:glm-5.3", "xhigh", "reasoning_effort"), ("lmstudio:qwen/qwen3", "max", "reasoning_effort"), ("anthropic:claude-opus-4-6", "xhigh", "output_config.effort"), ("openai:gpt-5.5", "minimal", "reasoning.effort")] {
+        assert at(body_of(ChatRequest { effort: .Some(wish.clone()), ..ask(id) }), path) == "\"${effort_in([], id, .Some(wish.clone())) ?? ""}\""
+    }
+    // A little thinking is not none.
+    assert at(body_of(ChatRequest { effort: .Some("low"), ..ask("zai:glm-4.6") }), "thinking") == "{\"type\":\"enabled\"}"
+}
+
 test "a way to find a host does not make another model" {
     assert without_routes("a/b:nitro") == "a/b" && without_routes("a/b:free:nitro") == "a/b:free" && without_routes("a/b:floor:nitro:free") == "a/b:free" && without_routes("a/b:batch") == "a/b:batch"
     // With other providers the colon means something else.
@@ -205,7 +225,7 @@ test "a routed model offers the efforts its list names" {
     assert switches[1].efforts.is_empty() && switches[2].efforts == ["none", "medium"] && switches[2].usual_effort == "none"
     // Without a word about it, all are offered; without the parameter, none.
     assert switches[3].efforts == routed_efforts().known && switches[4].efforts.is_empty()
-    assert effort_in(switches, "a/always", .Some("high")).is_none() && effort_in(switches, "zai:glm-5.3", .Some("medium")) == .Some("medium")
+    assert effort_in(switches, "a/always", .Some("high")).is_none() && effort_in(switches, "zai:glm-5.3", .Some("medium")) == .Some("high")
     // The effort picked from the list goes out as it is, not brought down to xhigh.
     let maxed = at(body_of(ChatRequest { model: "deepseek/deepseek-v4.1-flash-1214", messages: [user_message("hi")], effort: .Some("max") }), "reasoning.effort")
     assert maxed == "\"max\""

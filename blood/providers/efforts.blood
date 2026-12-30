@@ -32,7 +32,8 @@ fn rank(effort: str) -> Option<u64> {
     .None
 }
 
-/// The strongest effort the model knows that is not above the wish, or its weakest.
+/// The strongest effort the model knows that is not above the wish, or its weakest. A wish to think,
+/// however little, is only brought to `none` when the model knows nothing else.
 pub fn Efforts.nearest(efforts: Efforts, wished: Option<str>) -> Option<str> {
     let wish = (wished ?? "").trim().clone()
     if efforts.known.contains(wish) {
@@ -42,23 +43,11 @@ pub fn Efforts.nearest(efforts: Efforts, wished: Option<str>) -> Option<str> {
     let best: Option<str> = .None
     for i in 0..EFFORT_ORDER.len() {
         let one = EFFORT_ORDER[i]
-        if efforts.known.contains(one) && (i <= most || best.is_none()) {
+        if efforts.known.contains(one) && (i <= most || (best ?? "none") == "none") {
             best = .Some(one.clone())
         }
     }
     best
-}
-
-/// The nearest effort for a model whose list says what it knows. A wish to think, however little, is
-/// only brought to `none` when there is nothing else.
-pub fn Efforts.nearest_listed(efforts: Efforts, wished: Option<str>) -> Option<str> {
-    if (wished ?? "").trim() != "none" {
-        let thinking = Efforts { known: efforts.known.filter { effort => effort != "none" } }
-        if !thinking.known.is_empty() {
-            return thinking.nearest(wished)
-        }
-    }
-    efforts.nearest(wished)
 }
 
 /// `claude-opus-5-6` taken apart.
@@ -174,10 +163,35 @@ pub fn efforts_in(models: Vec<ModelInfo>, id: str) -> Efforts {
     efforts_of(model)
 }
 
-/// The effort a request goes out with, as far as lists decide that. For other providers it is the
-/// wish itself, which is brought to what their model knows when the request is written.
+/// The effort a request goes out with, for showing it. `.None` when it says nothing about thinking.
 pub fn effort_in(models: Vec<ModelInfo>, id: str, wished: Option<str>) -> Option<str> {
-    if model_name(id).provider.lists_efforts() { efforts_in(models, id).nearest_listed(wished) } else { wished.clone() }
+    let model = model_name(id)
+    if model.provider.lists_efforts() {
+        return efforts_in(models, id).nearest(wished)
+    }
+    if model.provider == Provider.Ollama {
+        // It is asked in its own way, where thinking can always be turned off. Most models only have
+        // on and off, which their list calls `medium` and `none`.
+        let known = if find_listed(models, id) is .Some(found) { found.efforts.clone() } else { efforts_of(model).known }
+        let best = Efforts { known }.nearest(wished)
+        return if wished == .Some("none") || best.is_none() { wished.clone() } else { best }
+    }
+    direct_effort(model, wished)
+}
+
+/// The effort a request to a model carries when no list has to be asked. Not for Ollama.
+fn direct_effort(model: ModelName, wished: Option<str>) -> Option<str> {
+    match model.provider {
+        .ZAI => {
+            let wish = (wished ?? "").trim().clone()
+            // Between low and high there is nothing, nor between high and max, so these go up.
+            let raised = if glm_takes_effort(model.name) != .Some(true) { wish } else if wish == "medium" { "high" } else if wish == "xhigh" { "max" } else { wish }
+            efforts_of(model).nearest(.Some(raised))
+        }
+        // A saved choice may name an effort for a model that does not say what it knows.
+        .LMStudio => Efforts { known: ["none", "low", "medium", "high"] }.nearest(wished),
+        _ => efforts_of(model).nearest(wished),
+    }
 }
 
 /// What a model directly from its provider can be told. For routed ones see `efforts_in`.
