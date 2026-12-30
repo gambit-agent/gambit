@@ -150,6 +150,10 @@ pub enum Chore {
     /// The user does not want to sign in any more.
     StopSignIn,
     Disconnect { provider: str },
+    /// Install the release that is offered.
+    Upgrade,
+    /// Do not offer this release again.
+    SkipUpgrade { version: str },
 }
 
 /// The user's answer to what was asked.
@@ -265,6 +269,11 @@ pub enum Msg {
     /// An answer to a command, as Markdown.
     Page { text: str, chart: Option<gambit.launch.Breakdown> },
     Fault { text: str },
+    /// There is a newer release. `by_hand` says how to get it when Gambit cannot install it.
+    UpgradeFound { version: str, by_hand: Option<str> },
+    UpgradeProgress { percent: u64 },
+    UpgradeDone,
+    UpgradeFailed { reason: str },
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -484,6 +493,8 @@ pub struct AppState {
     pub counting_changes: bool = false,
     pub changes_stale: bool = false,
     pub viewer: Option<Viewer> = .None,
+    /// A newer release, until the user turns it down.
+    pub upgrade: Option<Upgrade> = .None,
     /// The team at work.
     pub team: Option<gambit.teams.Glance> = .None,
     /// What agents have cost that are done and no longer in `tasks`.
@@ -849,6 +860,18 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.follow = true
         }
         .Fault(text) => fault(mut s, text),
+        .UpgradeFound { version, by_hand } => s.upgrade = .Some(Upgrade { version: version.clone(), by_hand: by_hand.clone() }),
+        .UpgradeProgress(percent) => if s.upgrade.clone() is .Some(upgrade) {
+            s.upgrade = .Some(Upgrade { stage: .Running(percent), ..upgrade })
+        },
+        .UpgradeDone => set_stage(mut s, .Done),
+        .UpgradeFailed(reason) => {
+            // The notice would cover the reason.
+            if s.upgrade.clone() is .Some(upgrade) {
+                s.upgrade = .Some(Upgrade { stage: .Offered, hidden: true, ..upgrade })
+            }
+            fault(mut s, "The update failed, your Gambit is unchanged. ${reason} Ctrl+N tries again.")
+        }
     }
 }
 

@@ -242,6 +242,15 @@ The input box. The primary interaction surface — must feel tactile and invitin
 - **Textarea:** User Foreground (`#FFFFFF`) text. Placeholder in Ash. Cursor color in Blossom.
 - **States:** Focused background stays Ink (no color shift on focus — the cursor and border already signal focus). Slash completion and file mention overlays appear inline above the textarea when triggered.
 
+### Update Notice
+
+A small box in the top right corner, below the header, while there is news about a newer release. It never takes the keyboard or dims what is behind it.
+
+- **Shape:** Rounded border in Blossom, on Panel. Three rows at most.
+- **Text:** What happened in BOLD Blossom, one more line in Fog.
+- **Buttons:** `Ctrl+N update` and `Esc skip`, BOLD on the selected ground, for the key and the mouse. None during the download, which shows its percentage.
+- **Time:** Goes away after 8 seconds, or when the user types. It waits while something else is open, while a message is being written, and while the terminal is not in front.
+
 ### Messages
 
 Conversation messages, color-coded by role. Each role has a distinct background/foreground pair.

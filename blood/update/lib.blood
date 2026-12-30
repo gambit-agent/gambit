@@ -249,6 +249,31 @@ fn find_next(setting: Setting) -> Release needs { http.Tls, std.sys.Net, std.sys
     if newest_in(std.text.from_utf8_lossy(bytes), setting.current) is .Some(version) { find_release(setting, .Exactly(version))? } else { latest }
 }
 
+/// Downloads a release and puts it in the place of the program. Answers with where that is, and how
+/// many bytes it has. `seen` hears how much is there, and of how much.
+fn put_in_place(setting: Setting, release: Release, seen: |u64, u64| -> ()) -> (str, u64) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} fails { UpdateError } {
+    let ending = if setting.platform.starts_with("windows") { ".exe" } else { "" }
+    // Not `latest`, which can become another one meanwhile.
+    let url = "${setting.releases}/download/v${release.version}/gambit-${setting.platform}${ending}"
+    let .Some(program) = download(url, setting.transport, seen)? else {
+        fail UpdateError { message: "The release ${release.version} has no program for ${setting.platform}." }
+    }
+    let sum = std.enc.hex_str(std.crypto.sha256(program))
+    if sum != release.checksum {
+        fail UpdateError { message: "The download is damaged and was not installed (checksum ${sum}, expected ${release.checksum}). Try again." }
+    }
+    let size = program.len()
+    (replace_program(setting.folder, program)?, size)
+}
+
 /// Installs a release. Answers with what to tell the user.
 pub fn install(setting: Setting, wish: Wish) -> str needs {
     std.sys.Stdio,
@@ -268,32 +293,21 @@ pub fn install(setting: Setting, wish: Wish) -> str needs {
     std.sys.Stdio.write_out("Changing Gambit ${setting.current} to ${release.version}\n") ?? ()
     let shows = std.sys.Stdio.is_tty(1)
     let last: u64 = 0
-    let ending = if setting.platform.starts_with("windows") { ".exe" } else { "" }
-    // Not `latest`, which can become another one meanwhile.
-    let url = "${setting.releases}/download/v${release.version}/gambit-${setting.platform}${ending}"
-    let .Some(program) = download(url, setting.transport, { done, total =>
+    let (place, size) = put_in_place(setting, release, { done, total =>
         if shows && (done >= last + 500_000 || done == total) {
             last = done
             std.sys.Stdio.write_out("\r${megabytes(done)} of ${megabytes(total)} MB ") ?? ()
+            if done == total {
+                std.sys.Stdio.write_out("\n") ?? ()
+            }
         }
-    })? else {
-        fail UpdateError { message: "The release ${release.version} has no program for ${setting.platform}." }
-    }
-    if shows {
-        std.sys.Stdio.write_out("\n") ?? ()
-    }
-    let sum = std.enc.hex_str(std.crypto.sha256(program))
-    if sum != release.checksum {
-        fail UpdateError { message: "The download is damaged and was not installed (checksum ${sum}, expected ${release.checksum}). Try again." }
-    }
-    let size = program.len()
-    let place = replace_program(setting.folder, program)?
+    })?
     "Installed Gambit ${release.version} in ${place} (${megabytes(size)} MB).\nGambit windows that are open keep their version until you start them again."
 }
 
 /// Where Gambit is installed, or is to be.
-fn find_folder(options: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let wishes: Vec<str> = [(options.install_dir ?? "").clone(), std.sys.Env.var("GAMBIT_BIN_DIR") ?? ""]
+fn find_folder(install_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let wishes: Vec<str> = [install_dir.clone(), std.sys.Env.var("GAMBIT_BIN_DIR") ?? ""]
     for given in wishes {
         if !given.trim().is_empty() {
             return gambit.paths.resolve(gambit.paths.working_dir(), given.trim())
@@ -356,6 +370,106 @@ fn refer(by: Keeper, current: str, found: str, wish: Wish) -> str fails { Update
     "Gambit ${found} is out, and you have ${current}. ${name} installed it, so ${how}\n\nA new release can take some hours to get there."
 }
 
+/// How to get a new release from there, in the few words there is room for in the terminal UI.
+fn Keeper.hint(by: Keeper) -> str {
+    match by {
+        .Homebrew => "brew upgrade gambit-agent",
+        .Scoop => "close Gambit, then scoop update gambit",
+        .System => "update it with your package manager",
+    }
+}
+
+/// What the environment says about this installation. A task beside the main one cannot read that
+/// itself, so it is read before.
+@derive(std.Eq, std.Show)
+pub struct Installation {
+    repository: str,
+    folder: str,
+    /// The user named the folder.
+    is_placed: bool,
+}
+
+/// `install_dir` is the folder the user named with an option, or empty.
+pub fn Installation.find(install_dir: str) -> Installation needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Installation {
+        repository: (std.sys.Env.var("GAMBIT_REPO") ?? REPOSITORY).trim().clone(),
+        folder: find_folder(install_dir),
+        is_placed: !install_dir.trim().is_empty() || !(std.sys.Env.var("GAMBIT_BIN_DIR") ?? "").trim().is_empty(),
+    }
+}
+
+/// What an update has to know about this program, and the package manager that has to make it, if
+/// there is one.
+fn own_setting(own: Installation, current: str) -> (Setting, Option<Keeper>) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let repository = own.repository.clone()
+    let setting = Setting { releases: "https://github.com/${repository}/releases", list: "https://api.github.com/repos/${repository}/releases?per_page=10", current: current.clone(), platform: find_platform()?, folder: own.folder.clone() }
+    // Whoever names a folder knows what they do.
+    if own.is_placed {
+        return (setting, .None)
+    }
+    let me = std.sys.Process.self_path() ?? ""
+    let place = std.sys.Fs.resolve(me) ?? me
+    let folder = std.path.parent_in(std.path.host_flavor(), place) ?? ""
+    let has_records = ["install.json", "manifest.json"].all { name => std.sys.Fs.exists(gambit.paths.join(folder, name)) ?? false }
+    (setting, keeper(place, has_records))
+}
+
+/// A release that is newer than this program.
+@derive(std.Eq, std.Show)
+pub struct Newer {
+    pub version: str,
+    /// What the user has to do, when a package manager installed Gambit and `install` must not.
+    pub by_hand: Option<str> = .None,
+    release: Release,
+    setting: Setting,
+}
+
+fn newer_in(setting: Setting, by: Option<Keeper>) -> Option<Newer> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { UpdateError } {
+    // Nobody waits for the answer, so one attempt has to do.
+    let release = find_next(Setting { transport: Transport { attempts: 1, ..setting.transport }, ..setting.clone() })?
+    if choose(setting.current, release.version, .Next, true) is .Stay(_) {
+        return .None
+    }
+    let by_hand: Option<str> = if by is .Some(one) { .Some(one.hint()) } else { .None }
+    .Some(Newer { version: release.version.clone(), by_hand, release, setting: setting.clone() })
+}
+
+/// Looks for a release that `gambit update` would install. Also `.None` when that cannot be found
+/// out, such as without a network.
+pub fn look(own: Installation, current: str) -> Option<Newer> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} {
+    try {
+        let (setting, by) = own_setting(own, current)?
+        newer_in(setting, by)?
+    } catch {
+        UpdateError { .. } => .None,
+    }
+}
+
+/// Puts the release in the place of this program, without a word on the terminal. `seen` hears how
+/// much of it is there, and of how much.
+pub fn Newer.install(newer: Newer, seen: |u64, u64| -> ()) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.Tls,
+    http.HostLookup,
+} fails { UpdateError } {
+    if newer.by_hand is .Some(how) {
+        fail UpdateError { message: "A package manager installed Gambit: ${how}." }
+    }
+    let _ = put_in_place(newer.setting, newer.release, seen)?
+}
+
 fn update(options: Options, current: str) -> str needs {
     std.sys.Stdio,
     std.sys.Env,
@@ -373,19 +487,10 @@ fn update(options: Options, current: str) -> str needs {
         fail UpdateError { message: "The version must look like 1.2.3, v1.2.3 or latest." }
     }
     let wish: Wish = if asked.is_empty() { .Next } else if !is_named { .Latest } else { .Exactly(if asked.starts_with("v") { asked[1..].clone() } else { asked }) }
-    let repository = (std.sys.Env.var("GAMBIT_REPO") ?? REPOSITORY).trim().clone()
-    let setting = Setting { releases: "https://github.com/${repository}/releases", list: "https://api.github.com/repos/${repository}/releases?per_page=10", current: current.clone(), platform: find_platform()?, folder: find_folder(options) }
-    // Whoever names a folder knows what they do.
-    let is_placed = !(options.install_dir ?? "").trim().is_empty() || !(std.sys.Env.var("GAMBIT_BIN_DIR") ?? "").trim().is_empty()
-    if !is_placed {
-        let me = std.sys.Process.self_path() ?? ""
-        let place = std.sys.Fs.resolve(me) ?? me
-        let folder = std.path.parent_in(std.path.host_flavor(), place) ?? ""
-        let has_records = ["install.json", "manifest.json"].all { name => std.sys.Fs.exists(gambit.paths.join(folder, name)) ?? false }
-        if keeper(place, has_records) is .Some(by) {
-            let release = if wish is .Next { find_next(setting)? } else { find_release(setting, wish)? }
-            return refer(by, current, release.version, wish)?
-        }
+    let (setting, kept) = own_setting(Installation.find(options.install_dir ?? ""), current)?
+    if kept is .Some(by) {
+        let release = if wish is .Next { find_next(setting)? } else { find_release(setting, wish)? }
+        return refer(by, current, release.version, wish)?
     }
     install(setting, wish)?
 }

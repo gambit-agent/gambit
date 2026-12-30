@@ -59,6 +59,41 @@ test "the next pre-release is found in the list, unless there is a full release"
     }
 }
 
+test "the terminal UI hears of a newer release, and installs it without a word" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-newer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let program = "the new program"
+        let sum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(program)))
+        let manifest = "{\"version\":\"9.0.0\",\"platforms\":{\"linux-x64\":{\"checksum\":\"${sum}\"}}}"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let setting = Setting { releases: "http://127.0.0.1:${port}/r", current: "1.0.0", platform: "linux-x64", folder: root.clone(), transport: Transport { is_local: true, idle_ms: 2_000 } }
+        let found = reply("200 OK", manifest.len(), manifest)
+        // The download breaks once. Looking for a release is not tried a second time.
+        let answers: Vec<str> = [found.clone(), reply("200 OK", program.len(), program[0..6]), reply("206 Partial Content", program.len() - 6, program[6..]), found.clone(), found, reply("503 Busy", 0, "")]
+        let (heard, seen, same, brewed, broken, asked) = scope {
+            let server = fork { serve(listener, answers) }
+            let heard: Option<Newer> = newer_in(setting, .None) catch { UpdateError { .. } => .None }
+            let seen: Vec<(u64, u64)> = []
+            if heard is .Some(newer) {
+                let _ = try newer.install({ done, total => seen.push((done, total)) })
+            }
+            let same = try newer_in(Setting { current: "9.0.0", ..setting.clone() }, .None)
+            let brewed: Option<Newer> = newer_in(setting, .Some(.Homebrew)) catch { UpdateError { .. } => .None }
+            let broken = try newer_in(setting, .None)
+            (heard, seen, same, brewed, broken, std.tasks.Task.join_ok(move server))
+        }
+        assert heard is .Some(newer) && newer.version == "9.0.0" && newer.by_hand.is_none()
+        assert std.sys.Fs.read_text(gambit.paths.join(root, program_name()))? == program && seen[seen.len() - 1] == (program.len(), program.len())
+        assert same is .Ok(.None) && broken.is_err() && asked.len() == 6
+        // What a package manager looks after is left to it.
+        assert brewed is .Some(other) && other.by_hand == .Some("brew upgrade gambit-agent") && (try other.install({ _, _ => () })).is_err()
+    }
+}
+
 test "a connection that crawls is given up for a new one, but not forever" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

@@ -55,7 +55,9 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 
 `gambit update` installs the latest release from GitHub, checks its SHA-256 and replaces the program where it is, also while Gambit runs. Open windows keep their version until they are started again. A pre-release is updated to the next pre-release until there is a newer full release. `gambit update VERSION` goes to a certain one. `--install-dir PATH` or `GAMBIT_BIN_DIR` says where, `GAMBIT_REPO` from which repository (default `gambit-agent/gambit`).
 
-Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) and Scoop (`scoop bucket add gambit https://github.com/gambit-agent/scoop-bucket`, then `scoop install gambit/gambit`). `gambit update` does not change a program from there or in `/usr/bin`. It says whether there is a new release and how to get it: `brew upgrade gambit-agent`, or `scoop update gambit` with Gambit closed.
+When the terminal UI starts, it looks for a newer release and says so in the top right corner. The notice goes away after 8 seconds or when the user types, and comes again with the next start. `Ctrl+N`, also later, or a click installs the release in the background, and it is used from the next start on. `Esc` or a click on it skips that release. `"updateCheck": false` in `config.json` turns this off.
+
+Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) and Scoop (`scoop bucket add gambit https://github.com/gambit-agent/scoop-bucket`, then `scoop install gambit/gambit`). `gambit update` does not change a program from there or in `/usr/bin`. It says whether there is a new release and how to get it, and so does the terminal UI: `brew upgrade gambit-agent`, or `scoop update gambit` with Gambit closed.
 
 ## Providers and models
 
@@ -144,6 +146,7 @@ PNG, JPEG, GIF, WebP and BMP up to 20 MB work, AVIF does not. Images are drawn i
 | `Ctrl+O` | Show or fold what tools did |
 | `Ctrl+B` | Activity: agents, commands, loops |
 | `Ctrl+G` | Changes |
+| `Ctrl+N` | Install the newer release that the notice in the top right corner is about, also after it went away. `Esc` skips that release while the notice is there |
 | `Ctrl+T` | In a side conversation: put its last answer into the composer |
 | `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll |
 | Drag | Copy text |

@@ -1,0 +1,135 @@
+namespace gambit.tui
+
+priv fn offered(move by_hand: Option<str>) -> AppState {
+    let s = new_state(Setup { model: "a/b" })
+    apply_msg(mut s, .UpgradeFound { version: "99.0.0", by_hand })
+    s
+}
+
+priv fn escape_at(mut s: AppState, ms: u64) {
+    s.now = ms * 1_000_000
+    let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_ESCAPE })
+}
+
+priv fn ctrl_n(mut s: AppState) { let _ = handle_key(mut s, tui.KeyEvent { code: 'n', mods: terminal.MOD_CTRL }) }
+
+/// The screen at a time.
+priv fn view_at(mut s: AppState, ms: u64) -> str {
+    let app = tui.TestApp.new<Msg>(90, 34)
+    app.now_ns = ms * 1_000_000
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+test "a newer release is announced in the top right corner, and a key installs it" {
+    let s = offered(.None)
+    let lines = view_at(mut s, 1_000).lines()
+    // Below the header, in line with the message field.
+    assert lines[3].trim_end().ends_with("╮") && lines[4].contains("│ Gambit 99.0.0 is out ") && lines[5].contains("You have ${gambit.launch.VERSION}")
+    assert lines[6].contains("Ctrl+N update") && lines[6].contains("Esc skip") && gambit.markdown.width_of(lines[3].trim_end()) == 89
+    ctrl_n(mut s)
+    // Once is enough.
+    ctrl_n(mut s)
+    assert s.chores == [Chore.Upgrade] && view_at(mut s, 2_000).contains("Getting Gambit 99.0.0")
+    apply_msg(mut s, .UpgradeProgress(42))
+    assert view_at(mut s, 3_000).contains("42%") && !view_at(mut s, 3_000).contains("Ctrl+N")
+    apply_msg(mut s, .UpgradeDone)
+    assert view_at(mut s, 4_000).contains("Gambit 99.0.0 is installed") && view_at(mut s, 4_000).contains("Start Gambit again to use it")
+    escape_at(mut s, 5_000)
+    assert !view_at(mut s, 5_000).contains("99.0.0") && s.chores == [Chore.Upgrade]
+}
+
+test "the notice goes away after a while, and what comes next is shown again" {
+    let s = offered(.None)
+    assert view_at(mut s, 1_000).contains("99.0.0") && view_at(mut s, 8_900).contains("99.0.0")
+    assert !view_at(mut s, 9_100).contains("99.0.0") && s.chores.is_empty()
+    // Esc is its old self again, and the key still works.
+    escape_at(mut s, 9_200)
+    assert s.upgrade.is_some() && s.chores.is_empty()
+    ctrl_n(mut s)
+    assert view_at(mut s, 9_300).contains("Getting Gambit") && !view_at(mut s, 18_000).contains("Getting Gambit")
+    apply_msg(mut s, .UpgradeDone)
+    assert view_at(mut s, 60_000).contains("is installed") && !view_at(mut s, 69_000).contains("is installed")
+}
+
+test "the notice waits for whoever looks at another window" {
+    let s = offered(.None)
+    s.focused = false
+    assert view_at(mut s, 1_000).contains("99.0.0") && view_at(mut s, 60_000).contains("99.0.0")
+    s.focused = true
+    assert view_at(mut s, 67_000).contains("99.0.0") && !view_at(mut s, 69_000).contains("99.0.0")
+}
+
+test "typing takes the notice away, and it does not interrupt a draft" {
+    let s = offered(.None)
+    let _ = view_at(mut s, 1_000)
+    let _ = handle_key(mut s, tui.KeyEvent { code: 'h' })
+    assert s.input.text() == "h" && !view_at(mut s, 1_100).contains("99.0.0")
+    let pasted = offered(.None)
+    let _ = view_at(mut pasted, 1_000)
+    paste(mut pasted, "text")
+    assert !view_at(mut pasted, 1_100).contains("99.0.0")
+    // Found while someone writes: it comes when that is sent.
+    let writing = new_state(Setup { model: "a/b" })
+    writing.input.set_text("dra")
+    apply_msg(mut writing, .UpgradeFound { version: "99.0.0", by_hand: .None })
+    assert !view_at(mut writing, 1_000).contains("99.0.0")
+    let _ = handle_key(mut writing, tui.KeyEvent { code: 'f' })
+    writing.input.clear()
+    assert view_at(mut writing, 30_000).contains("99.0.0")
+}
+
+test "Esc turns a release down, but keeps its other uses" {
+    let s = offered(.None)
+    let _ = view_at(mut s, 900)
+    s.busy = true
+    escape_at(mut s, 1_000)
+    assert s.stopping && s.upgrade.is_some()
+    // The second of two is not about the notice either.
+    s.busy = false
+    escape_at(mut s, 1_200)
+    assert s.upgrade.is_some() && s.chores.is_empty()
+    escape_at(mut s, 3_000)
+    assert s.upgrade.is_none() && s.chores == [Chore.SkipUpgrade { version: "99.0.0" }]
+}
+
+test "the buttons of the notice can be clicked" {
+    let s = offered(.None)
+    click_on(mut s, "Ctrl+N update")?
+    assert s.chores == [Chore.Upgrade]
+    let other = offered(.None)
+    click_on(mut other, "Esc skip")?
+    assert other.upgrade.is_none() && other.chores == [Chore.SkipUpgrade { version: "99.0.0" }]
+}
+
+test "the conversation can be clicked beside the notice, and dialogs come first" {
+    let s = offered(.None)
+    let app = tui.TestApp.new<Msg>(90, 34)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.click(5, 12).is_none()
+    let _ = handle_mouse(mut s, terminal.MOUSE_PRESS, 0, 5, 12)
+    assert view_of(mut s).contains("99.0.0")
+    open_picker(mut s, .Theme)
+    assert !view_of(mut s).contains("99.0.0")
+}
+
+test "an update that failed can be tried again" {
+    let s = offered(.None)
+    ctrl_n(mut s)
+    apply_msg(mut s, .UpgradeFailed("The download is damaged."))
+    assert s.blocks[0].kind == BlockKind.Failure && s.blocks[0].text == "The update failed, your Gambit is unchanged. The download is damaged. Ctrl+N tries again."
+    // Nothing covers the reason.
+    assert view_of(mut s).contains("The download is damaged.") && !view_of(mut s).contains("is out")
+    ctrl_n(mut s)
+    assert s.chores == [Chore.Upgrade, Chore.Upgrade]
+}
+
+test "with a package manager the notice only says how" {
+    let s = offered(.Some("close Gambit, then scoop update gambit"))
+    let text = view_of(mut s)
+    assert text.contains("Gambit 99.0.0 is out") && text.contains("close Gambit, then scoop update gambit") && !text.contains("Ctrl+N")
+    // Also on a narrow screen.
+    assert view_of(mut s, 30).contains("Gambit 99.0.0 is out")
+    ctrl_n(mut s)
+    assert s.chores.is_empty() && s.upgrade.is_some()
+}

@@ -1,0 +1,196 @@
+/// The notice about a newer release in the top right corner, and the task that looks for one and
+/// installs it.
+namespace gambit.tui
+
+/// How long the notice stays when nobody types.
+const NOTICE_NS: u64 = 8_000_000_000
+
+@derive(std.Eq, std.Show, Copy)
+pub enum UpgradeStage {
+    Offered,
+    Running { percent: u64 },
+    /// It is in place, and used from the next start on.
+    Done,
+}
+
+/// A newer release than the one that runs.
+@derive(std.Eq, std.Show)
+pub struct Upgrade {
+    pub version: str,
+    /// What the user has to do when Gambit cannot install it by itself.
+    pub by_hand: Option<str> = .None,
+    pub stage: UpgradeStage = .Offered,
+    /// Since when the notice has been on the screen, or `.None` while it still waits for its turn.
+    pub seen_at: Option<u64> = .None,
+    /// The notice went away. The release can still be installed.
+    pub hidden: bool = false,
+}
+
+/// Whether the notice is on the screen. It waits until nothing is open and nobody is writing, so that
+/// it is not gone before it was seen.
+fn notice_up(s: AppState) -> bool {
+    let .Some(upgrade) = s.upgrade else { return false }
+    let is_covered = s.zoom.is_some() || is_asked(s) || s.picker.is_some() || s.connect.is_some() || s.peek.is_some() || s.viewer.is_some() || s.drawer.is_some()
+    !upgrade.hidden && !is_covered && (upgrade.seen_at.is_some() || s.input.is_empty())
+}
+
+/// Shows the notice for a while from now on, also to someone who is writing.
+fn show_notice(mut s: AppState) {
+    if s.upgrade.clone() is .Some(upgrade) {
+        s.upgrade = .Some(Upgrade { seen_at: .Some(s.now), hidden: false, ..upgrade })
+    }
+}
+
+/// Takes the notice away, until there is something new to say or Ctrl+N brings it back.
+fn hide_notice(mut s: AppState) {
+    if notice_up(s) && s.upgrade.clone() is .Some(upgrade) {
+        s.upgrade = .Some(Upgrade { hidden: true, ..upgrade })
+    }
+}
+
+/// Goes on to the next stage, which the user has not seen yet.
+fn set_stage(mut s: AppState, stage: UpgradeStage) {
+    if s.upgrade.clone() is .Some(upgrade) {
+        s.upgrade = .Some(Upgrade { stage, seen_at: .None, hidden: false, ..upgrade })
+    }
+}
+
+/// Installs the release that is offered. Otherwise only shows how it stands.
+fn begin_upgrade(mut s: AppState) {
+    if s.upgrade is .Some(upgrade) && upgrade.stage is .Offered && upgrade.by_hand.is_none() {
+        set_stage(mut s, .Running(0))
+        s.chores.push(.Upgrade)
+    }
+    show_notice(mut s)
+}
+
+/// A release that was turned down is not offered again, the next one is.
+fn skip_upgrade(mut s: AppState) {
+    if s.upgrade.clone() is .Some(upgrade) && upgrade.stage is .Offered {
+        s.chores.push(.SkipUpgrade { version: upgrade.version.clone() })
+        s.upgrade = .None
+    }
+}
+
+/// A key while there is a newer release. False when it is not about that. Esc keeps what it does
+/// during a turn, and right after another Esc.
+fn upgrade_key(mut s: AppState, ev: tui.KeyEvent) -> bool {
+    if s.upgrade.is_none() || s.zoom.is_some() {
+        return false
+    }
+    if is_ctrl(ev, 'n') {
+        begin_upgrade(mut s)
+        return true
+    }
+    if ev.code != terminal.KEY_ESCAPE || !notice_up(s) || s.busy || is_second_escape(s) {
+        return false
+    }
+    // Only an offer can be turned down.
+    skip_upgrade(mut s)
+    hide_notice(mut s)
+    true
+}
+
+/// What the notice says: what happened, more about it, and its buttons.
+fn notice_parts(s: AppState, upgrade: Upgrade) -> (str, str, Vec<(str, Hit)>) {
+    let skip = (if s.busy { " Skip " } else { " Esc skip " }, Hit.SkipUpgrade)
+    match upgrade.stage {
+        .Offered => if upgrade.by_hand is .Some(how) {
+            ("Gambit ${upgrade.version} is out", how.clone(), [skip])
+        } else {
+            ("Gambit ${upgrade.version} is out", "You have ${gambit.launch.VERSION}", [(" Ctrl+N update ", Hit.Upgrade), skip])
+        },
+        .Running(percent) => ("Getting Gambit ${upgrade.version}", "${percent}% · you can work on", []),
+        .Done => ("Gambit ${upgrade.version} is installed", "Start Gambit again to use it", []),
+    }
+}
+
+/// Draws the notice below the header, over the conversation, and takes it away when its time is over.
+fn draw_notice(mut s: AppState, mut v: tui.View<Msg>, width: u64) {
+    if !notice_up(s) {
+        return
+    }
+    let .Some(upgrade) = s.upgrade.clone() else { return }
+    // It waits for whoever looks at another window.
+    let since = if s.focused { upgrade.seen_at ?? s.now } else { s.now }
+    if s.now >= since + NOTICE_NS {
+        hide_notice(mut s)
+        return
+    }
+    s.upgrade = .Some(Upgrade { seen_at: .Some(since), ..upgrade.clone() })
+    let theme = s.look.clone()
+    let (title, more, buttons) = notice_parts(s, upgrade)
+    let cols: u64 = 0
+    for (label, _) in buttons {
+        cols += gambit.markdown.width_of(label) + 1
+    }
+    cols = std.num.max(cols, std.num.max(gambit.markdown.width_of(title), gambit.markdown.width_of(more)))
+    // The border and a cell on each side.
+    let room = if width > 6 { width - 6 } else { 1 }
+    cols = std.num.min(cols, room)
+    let ground = color(theme, .Panel)
+    v.overlay("upgrade", tui.Overlay {
+        width: .fixed((cols + 4).to_u16()),
+        anchor: .TopRight,
+        // In line with the message field.
+        offset_x: 1,
+        offset_y: HEADER_ROWS.to_i16(),
+        background: ground,
+        border: .Rounded,
+        border_color: color(theme, .Accent),
+        padding: .x(1),
+        // The composer keeps the keyboard, and the conversation the mouse.
+        backdrop: false,
+        trap_focus: false,
+    }) { mut v =>
+        draw_row(mut v, theme, Row { pieces: fit([Piece { text: title, ink: .Accent, bold: true }], cols), ground: .Some(.Panel) })
+        draw_row(mut v, theme, Row { pieces: fit([Piece { text: more, ink: .Muted }], cols), ground: .Some(.Panel) })
+        if !buttons.is_empty() {
+            v.row(tui.Box { width: .Fill, height: .fixed(1), clip: true }) { mut v =>
+                for (label, hit) in buttons {
+                    draw_pieces(mut v, theme, [Piece { text: label.clone(), ink: .Tool, ground: .Some(.SelectedGround), bold: true }])
+                    v.on_click(Msg.Click { hit: hit.clone() })
+                    draw_pieces(mut v, theme, [Piece { text: " ", ground: .Some(.Panel) }])
+                }
+            }
+        }
+    }
+}
+
+/// Looks for a newer release once, and installs it when the user wants that. A task of its own,
+/// because the download takes a while.
+fn keep_current(wishes: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, own: gambit.update.Installation, data_dir: str) needs {
+    terminal.TermWakeSys,
+    http.Tls,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let line = Line { inbox, waker }
+    let .Some(newer) = gambit.update.look(own, gambit.launch.VERSION) else { return }
+    if gambit.config.read_skipped_update(data_dir) == .Some(newer.version.clone()) {
+        return
+    }
+    tell(line, Msg.UpgradeFound { version: newer.version.clone(), by_hand: newer.by_hand.clone() })
+    loop {
+        let _ = wishes.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let last: u64 = 0
+        let result = try newer.install({ done, total =>
+            let percent = if total > 0 { done * 100 / total } else { 0 }
+            if percent != last {
+                last = percent
+                tell(line, Msg.UpgradeProgress { percent })
+            }
+        })
+        match result {
+            .Ok(_) => {
+                tell(line, Msg.UpgradeDone)
+                return
+            }
+            .Err(error) => tell(line, Msg.UpgradeFailed { reason: error.message.clone() }),
+        }
+    }
+}
