@@ -49,6 +49,9 @@ fn send(server: Server, message: Posted, token: Option<str>, limit_ms: u64, stop
     let about = message.letter.context
     let version = about.protocol_version ?? ""
     let method = about.method ?? ""
+    // A session begins with the answer to `initialize`. Some servers already name one when they
+    // refuse the question before it, and take no `initialize` that comes with it.
+    let session_before = if method == "initialize" { "" } else { message.session.clone() }
     // The version is only agreed on with the answer to `initialize`.
     if !version.is_empty() && method != "initialize" {
         headers.push((mcp.client.HEADER_PROTOCOL_VERSION.clone(), version.clone()))
@@ -58,8 +61,8 @@ fn send(server: Server, message: Posted, token: Option<str>, limit_ms: u64, stop
         if about.mcp_name is .Some(subject) && !subject.is_empty() {
             headers.push((mcp.client.HEADER_MCP_NAME.clone(), header_text(subject)))
         }
-    } else if !message.session.is_empty() {
-        headers.push((mcp.client.HEADER_SESSION_ID.clone(), message.session.clone()))
+    } else if !session_before.is_empty() {
+        headers.push((mcp.client.HEADER_SESSION_ID.clone(), session_before.clone()))
     }
     let request = http.ClientRequest.post(url)
     for (name, value) in headers {
@@ -69,7 +72,7 @@ fn send(server: Server, message: Posted, token: Option<str>, limit_ms: u64, stop
     request.body = .Json { data: std.text.from_utf8_lossy(message.letter.bytes) }
     let stream = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true }) catch { error => fail failed(error.describe()) }
     let status = stream.status()
-    let session = (stream.header(mcp.client.HEADER_SESSION_ID) ?? message.session).clone()
+    let session = (stream.header(mcp.client.HEADER_SESSION_ID) ?? session_before).clone()
     let challenge = Challenge {}
     for one in stream.headers().get_all("WWW-Authenticate") {
         challenge = challenge.or(parse_challenge(one))
@@ -280,6 +283,7 @@ fn begin_remote(hub: Hub, number: u64, server: Server) needs {
         return
     }
     let tools: Vec<RemoteTool> = []
+    let left_out: Vec<str> = []
     let pages = mcp.client.PageCursorTracker.new() catch { error => fail client_error(error) }
     let cursor: Option<str> = .None
     loop {
@@ -290,11 +294,12 @@ fn begin_remote(hub: Hub, number: u64, server: Server) needs {
             return
         }
         let reply = hub.take_reply(number, call) ?? Result<mcp.client.Response, McpError>.Err(failed("the server did not answer with its tools"))
-        cursor = add_tools(mut tools, server.name, reply?, mut pages)?
+        cursor = add_tools(mut tools, mut left_out, server.name, reply?, mut pages)?
         if cursor.is_none() {
             break
         }
     }
+    hub.tell_left_out(server.name, left_out)
     hub.admit_tools(number, server, tools)
     hub.set_state(number, .Ready)
 }

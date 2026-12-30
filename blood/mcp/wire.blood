@@ -143,9 +143,16 @@ pub fn tool_id(server: str, tool: str) -> str { "mcp__${plain_id(server)}__${pla
 
 pub fn RemoteTool.id(tool: RemoteTool) -> str { tool_id(tool.server, tool.name) }
 
-/// Adds a page of a server's tools, and answers where the next one begins. Entries without a name
-/// or a schema are left out.
-fn add_tools(mut tools: Vec<RemoteTool>, server: str, response: mcp.client.Response, mut pages: mcp.client.PageCursorTracker) -> Option<str> fails { McpError } {
+/// Counts a page of a list, and answers where the next one begins. Some servers end a list with an
+/// empty cursor instead of none.
+fn next_page(mut pages: mcp.client.PageCursorTracker, count: u64, cursor: Option<str>) -> Option<str> fails { McpError } {
+    let next: Option<str> = if cursor is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+    pages.record(count, next) catch { error => fail client_error(error) }
+}
+
+/// Adds a page of a server's tools, and answers where the next one begins. For entries that cannot
+/// be used, such as those without a name or a schema, `left_out` gets the reason.
+fn add_tools(mut tools: Vec<RemoteTool>, mut left_out: Vec<str>, server: str, response: mcp.client.Response, mut pages: mcp.client.PageCursorTracker) -> Option<str> fails { McpError } {
     let .Tools { page } = response else { fail failed("the server did not answer with its tools") }
     for tool in page.tools {
         // Every provider wants an object. Which dialect it is in, none wants to know.
@@ -153,7 +160,10 @@ fn add_tools(mut tools: Vec<RemoteTool>, server: str, response: mcp.client.Respo
         let schema = with_entries(given, [("$$schema", .None), ("type", .Some(text_value("object")))])
         tools.push(RemoteTool { server: server.clone(), name: tool.name.clone(), description: (tool.description ?? "").clone(), schema: schema.encode() })
     }
-    pages.record(page.tools.len(), page.next_cursor) catch { error => fail client_error(error) }
+    for one in page.skipped {
+        left_out.push(one.reason.clone())
+    }
+    next_page(mut pages, page.tools.len(), page.next_cursor)?
 }
 
 pub fn RemoteTool.def(tool: RemoteTool) -> gambit.providers.ToolDef {
