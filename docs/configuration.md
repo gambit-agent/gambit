@@ -19,6 +19,17 @@ Type `/connect` and pick one. `/model` then lists its models. `/connect <provide
 
 Models without a provider in front are OpenRouter's. `codex/<model>` uses the login of OpenAI's `codex` program, when you have that.
 
+### Choosing a model
+
+`/model` lists the models of all connected providers. Type to search, and `Enter` picks one. `/model <id>` takes one directly. For many models, a second dialog follows:
+
+![The options of a model: how hard it thinks, and who runs it](images/model.png)
+
+- **Reasoning effort**, with `Left` and `Right`: how hard the model thinks before it answers. More takes longer and costs more. Only the levels that the model knows are shown.
+- **Provider**, with `Up` and `Down`, for models of OpenRouter: which company runs the model. `Auto routing` leaves that to OpenRouter. `Fastest (nitro)` takes the one with the most tokens per second, which can cost more; `:nitro` after the id does the same.
+
+The choice is kept for later sessions. `-m <id>` sets the model for one start, and an [agent](agents.md#custom-agents) can have a model and an effort of its own.
+
 ### Models on your own computer
 
 Start [LM Studio](https://lmstudio.ai/docs/local-server) or [Ollama](https://ollama.com/download), get a model there, and use `/connect ollama` or `/connect lmstudio`. The address that Gambit offers is right when it runs on the same computer. It costs nothing, and the conversation stays on your computer. Web pages, MCP servers and commands still use the network.
@@ -52,7 +63,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 
 | Entry | Default | Meaning |
 |---|---|---|
-| `theme` | `"gambit-dark"` | `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `dark-blood` |
+| `theme` | `"gambit-dark"` | The colours. [Themes](themes.md) has all names, with a picture of each |
 | `sidebar` | `true` | Show the sidebar when there is room |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
@@ -76,8 +87,6 @@ For example:
 ```
 
 `providers` has the keys that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more.
-
-![The list of themes](images/themes.png)
 
 ## Environment variables
 

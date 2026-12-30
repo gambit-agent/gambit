@@ -59,6 +59,8 @@ A team is for work whose parts depend on each other: a feature with an API, a pa
 /team add billing: one for the API, one for the page, one who tests both
 ```
 
+![A team at work. The sidebar shows its tasks, who has which, and who is running](images/team.png)
+
 - The sidebar shows the tasks and who does them. **Ctrl+B** shows the members, and you can write to each one there, or stop it. Its tasks go to the others.
 - You can go on working with Gambit meanwhile, and ask it how the team is doing, to add tasks, or to stop it. One report comes at the end. Members only write to the conversation in between when you have to know something.
 - Members can be built-in or [custom agents](#custom-agents) and ask for permission like any agent. Give each its own files, or its own git worktree.
