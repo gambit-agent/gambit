@@ -95,6 +95,8 @@ This is new, and has only been tried with a server made for the tests, not with 
 
 `/settings` shows everything you can choose, and changes it:
 
+![The settings: a model for each kind of agent, and how Gambit works and looks](images/settings.png)
+
 - `Up` and `Down` move, and typing searches. `Enter` changes the chosen setting: it opens the list of models or themes, or takes the next choice. `Left` and `Right` go through the choices, and `Del` takes yours back.
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
