@@ -175,19 +175,6 @@ fn is_sign_in_over(chores: std.sync.Channel<Chore>, mut ahead: std.VecDeque<Chor
     false
 }
 
-/// The settings as they are now. Those of auto-review count at once, also in a turn that runs.
-fn settle_settings(ready: gambit.launch.Ready, review: gambit.guardian.Watch) -> Vec<gambit.launch.SettingRow> needs { std.sys.Fs } {
-    let rows = gambit.launch.setting_rows(ready.data_dir)
-    for row in rows {
-        if row.setting.name == "autoReview" {
-            review.set_enabled(row.text() == "on")
-        } else if row.setting.name == "autoReviewModel" {
-            review.set_model(if row.value.is_empty() { .None } else { .Some(row.value.clone()) })
-        }
-    }
-    rows
-}
-
 /// Does chores until the UI closes the channel. While someone signs in, it asks now and then
 /// whether they are done.
 pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard, review: gambit.guardian.Watch) needs {
@@ -323,17 +310,21 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 let (text, ok) = gambit.launch.answer_rules(ready, argument)
                 tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
             }
-            .ListSettings => tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), note: "", ok: true }),
+            .ListSettings => tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), changed: "", note: "", ok: true }),
             .ChangeSetting { name, value } => {
                 let (note, ok): (str, bool) = match gambit.launch.change_setting(ready, name, value) {
                     .Ok(text) => (text.clone(), true),
                     .Err(text) => (text.clone(), false),
                 }
-                tell(line, Msg.Settings { rows: settle_settings(ready, review), note, ok })
+                let changed = if ok { name.clone() } else { "" }
+                gambit.launch.settle_review(ready.data_dir, review, changed)
+                tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), changed, note, ok })
             }
             .AnswerSettings { argument } => {
                 let (text, ok) = gambit.launch.answer_settings(ready, argument)
-                tell(line, Msg.Settings { rows: settle_settings(ready, review), note: "", ok })
+                let changed = if ok { gambit.launch.changed_setting(argument) } else { "" }
+                gambit.launch.settle_review(ready.data_dir, review, changed)
+                tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), changed, note: "", ok: true })
                 tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
             }
             .AutoReview { argument } => {

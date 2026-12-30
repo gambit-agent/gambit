@@ -41,7 +41,7 @@ Those the editor names are connected for its session, next to those in `~/.gambi
 
 ## Commands
 
-- Answer with text: `/help`, `/model [id]`, `/clear`, `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`, `/lsp`, `/plugins`, `/sandbox`, `/auto-review`, `/approve`, `/export`, `/rename`, `/recap`, `/import` (only lists).
+- Answer with text: `/help`, `/model [id]`, `/clear`, `/compact`, `/context`, `/cost`, `/tree`, `/memory`, `/agents`, `/permissions`, `/hooks`, `/mcp`, `/lsp`, `/plugins`, `/sandbox`, `/settings`, `/auto-review`, `/approve`, `/export`, `/rename`, `/recap`, `/import` (only lists).
 - Start a turn: `/goal`, `/review`, `/skill`, `/swarm`, `/team`, `/workflow` and commands from files.
 - `/loop`: only in version 2.
 - Only in the terminal UI: `/connect`, `/side`, `/btw`, `/resume`, `/themes`, `/fork`, `/mode`, `/diff`, `/redo`, `/tasks`, `/sidebar`. Typed anyway, they say what to use instead.

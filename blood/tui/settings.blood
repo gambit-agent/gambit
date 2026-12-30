@@ -10,8 +10,13 @@ fn row_named(s: AppState, name: str) -> Option<gambit.launch.SettingRow> { if s.
 /// What the dialog searches: the name, what is chosen and what it is for.
 fn setting_choices(s: AppState) -> Vec<Choice> { s.settings.map { row => Choice { id: row.setting.name.clone(), label: row.setting.title.clone(), detail: "${row.setting.group} ${row.text()} ${row.setting.name} ${row.setting.about}" } } }
 
-fn take_settings(mut s: AppState, rows: Vec<gambit.launch.SettingRow>, note: str, ok: bool) {
+fn take_settings(mut s: AppState, rows: Vec<gambit.launch.SettingRow>, changed: str, note: str, ok: bool) {
     s.settings = rows.clone()
+    if changed == gambit.launch.CONVERSATION && row_named(s, changed) is .Some(row) {
+        // Typed as text. From here on it is as with /model.
+        let choice = row.choice()
+        set_conversation(mut s, choice.model, choice.effort, choice.host)
+    }
     // The conversation can have another model than what is saved for the next one.
     if s.settings.find_index({ row => row.setting.name == gambit.launch.CONVERSATION }) is .Some(at) && !s.model.is_empty() {
         let effort = if sent_effort(s) is .Some(level) { " ${level}" } else { "" }
@@ -24,13 +29,35 @@ fn take_settings(mut s: AppState, rows: Vec<gambit.launch.SettingRow>, note: str
     if row_named(s, "sidebar") is .Some(row) {
         s.sidebar = row.text() == "on"
     }
-    if row_named(s, "showThinking") is .Some(row) && !row.value.is_empty() {
-        s.show_thinking = row.value == "on"
+    if row_named(s, "showThinking") is .Some(row) && (!row.value.is_empty() || changed == "showThinking") {
+        // Without a choice it can also be on for another reason, such as a variable.
+        s.show_thinking = row.text() == "on"
     }
     if s.picker == .Some(PickerKind.Settings) {
         s.picker_loading = false
         s.picker_items = setting_choices(s)
+    } else if !ok && !note.is_empty() {
+        // Nobody sees the line in the dialog.
+        fault(mut s, note)
     }
+}
+
+/// `/settings` with an argument. The themes there are, with those of plugins, are only known here.
+fn answer_settings(mut s: AppState, argument: str) {
+    if gambit.launch.changed_setting(argument) == "theme" {
+        let id = gambit.launch.split_word(argument).1.trim().lower()
+        if id != "default" && !s.themes.any({ theme => theme.id == id }) {
+            return fault(mut s, "There is no theme \"${id}\". /themes lists them.")
+        }
+        show_theme(mut s, id)
+    }
+    s.chores.push(.AnswerSettings { argument: argument.clone() })
+}
+
+/// Paints with a theme, or with the usual one for `default`.
+fn show_theme(mut s: AppState, id: str) {
+    let index = theme_index(s.themes, if id == "default" { "" } else { id })
+    set_theme(mut s, index)
 }
 
 /// Goes back to the dialog from a list that was opened in it.
@@ -43,6 +70,9 @@ fn back_to_settings(mut s: AppState) {
 fn change_setting(mut s: AppState, name: str, value: str) {
     s.settings_note = ""
     s.chores.push(.ChangeSetting { name: name.clone(), value: value.clone() })
+    if name == "theme" {
+        show_theme(mut s, value)
+    }
     // Shown at once. What comes back says what was saved.
     if s.settings.find_index({ row => row.setting.name == name }) is .Some(at) {
         s.settings[at].value = if value == "default" { "" } else { value.clone() }
