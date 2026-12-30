@@ -10,16 +10,30 @@ const HARMLESS: [str; 41] = [
     "whoami",
 ]
 
-/// Programs that are harmless without these arguments. One that ends in `=` or is a single letter
-/// also matches with its value attached, as in `-ofile`.
-const HARMFUL_ARGUMENTS: [(str, [str; 10]); 6] = [
-    ("date", ["-s", "--set", "--set=", "", "", "", "", "", "", ""]),
-    ("file", ["-C", "--compile", "", "", "", "", "", "", "", ""]),
-    ("find", ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf", ""]),
-    ("rg", ["--pre", "--pre=", "--pre-glob", "--pre-glob=", "--hostname-bin", "--hostname-bin=", "-z", "--search-zip", "", ""]),
-    ("sort", ["-o", "--output", "--output=", "--compress-program", "--compress-program=", "-T", "--temporary-directory", "--temporary-directory=", "", ""]),
-    ("tree", ["-o", "-R", "", "", "", "", "", "", "", ""]),
+/// A program that is harmless without some of its options.
+struct Care {
+    program: str,
+    /// Harmful options of one letter.
+    letters: str = "",
+    /// Letters that take the rest of their word as a value: `-k1o` sorts by a key.
+    valued: str = "",
+    /// Harmful options with a name, separated by spaces.
+    names: str,
+}
+
+const WITH_CARE: [Care; 6] = [
+    Care { program: "date", letters: "s", valued: "Idfr", names: "--set" },
+    Care { program: "file", letters: "C", valued: "FPefm", names: "--compile" },
+    Care { program: "find", names: "-delete -exec -execdir -ok -okdir -fls -fprint -fprint0 -fprintf" },
+    Care { program: "rg", letters: "z", valued: "ABCEMTdefgjmrt", names: "--pre --pre-glob --hostname-bin --search-zip" },
+    Care { program: "sort", letters: "oT", valued: "Skt", names: "--output --compress-program --temporary-directory" },
+    Care { program: "tree", letters: "oR", names: "" },
 ]
+
+const GIT_CARE: Care = Care { program: "git", names: "--output --ext-diff --textconv --open-files-in-pager" }
+
+/// `-O` opens what was found in a program. Elsewhere in git it names a file to read.
+const GIT_GREP_CARE: Care = Care { program: "git grep", letters: "O", valued: "ABCefm", names: "" }
 
 const GIT_READS: [str; 24] = [
     "blame", "cat-file", "check-attr", "check-ignore", "cherry", "count-objects", "describe", "diff", "diff-files", "diff-index",
@@ -45,16 +59,58 @@ fn one_of(word: str, list: [str]) -> bool {
     false
 }
 
-fn has_argument(args: [str], harmful: [str]) -> bool {
+fn has_byte(text: str, wanted: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the shell may turn a word into an option that cannot be seen: `{-o,out}`, `--outpu{t,}`.
+fn hides_option(arg: str) -> bool {
+    if !arg.starts_with("{") && !(arg.starts_with("-") && arg.split("=")[0].contains("{")) {
+        return false
+    }
+    arg.contains(",") || arg.contains("..")
+}
+
+/// Whether an argument is an option that `care` names, in any of its spellings: `-ofile`, `-ro file`,
+/// `--output=file` or, as most programs allow, a shortened `--outp file`.
+fn is_harmful(arg: str, care: Care) -> bool {
+    if hides_option(arg) {
+        return true
+    }
+    if !arg.starts_with("-") {
+        return false
+    }
+    let name = arg.split("=")[0].clone()
+    for harmful in care.names.split(" ") {
+        // `--text` is an option of git, and not a short `--textconv`.
+        let is_short_for = name.len() > 2 && harmful.starts_with("--") && harmful.starts_with(name) && name != "--text"
+        if name == harmful || is_short_for {
+            return true
+        }
+    }
+    if arg.starts_with("--") {
+        return false
+    }
+    for i in 1..arg.len() {
+        if has_byte(care.letters, arg.byte(i)) {
+            return true
+        }
+        if has_byte(care.valued, arg.byte(i)) {
+            return false
+        }
+    }
+    false
+}
+
+fn has_harmful(args: [str], care: Care) -> bool {
     for arg in args {
-        for bad in harmful {
-            if bad.is_empty() {
-                continue
-            }
-            let takes_attached = bad.ends_with("=") || bad.len() == 2
-            if arg == bad || (takes_attached && arg.starts_with(bad)) {
-                return true
-            }
+        if is_harmful(arg, care) {
+            return true
         }
     }
     false
@@ -84,7 +140,7 @@ fn only_lists(args: [str]) -> bool {
 }
 
 fn git_reads(args: [str]) -> bool {
-    if args.is_empty() || has_argument(args, ["--output", "--output=", "--ext-diff", "--textconv", "--open-files-in-pager", "--open-files-in-pager=", "-O"]) {
+    if args.is_empty() || has_harmful(args, GIT_CARE) || (args[0] == "grep" && has_harmful(args, GIT_GREP_CARE)) {
         return false
     }
     let rest = args[1..]
@@ -113,7 +169,7 @@ fn sed_prints(args: [str]) -> bool {
         }
     }
     for arg in args[2..] {
-        if arg.starts_with("-") {
+        if arg.starts_with("-") || hides_option(arg) {
             return false
         }
     }
@@ -126,16 +182,17 @@ fn command_reads(words: [str]) -> bool {
     if one_of(program, HARMLESS) {
         return true
     }
-    for (name, harmful) in HARMFUL_ARGUMENTS {
-        if name == program {
-            return !has_argument(args, harmful)
+    for care in WITH_CARE {
+        if care.program == program {
+            return !has_harmful(args, care)
         }
     }
     match program {
         "git" => git_reads(args),
         "sed" => sed_prints(args),
-        // With a second name, `uniq` writes to it, and `hostname` sets it.
-        "uniq" => args.len() <= 1,
+        // With a second name, `uniq` writes to it, and `hostname` sets it. The shell can make two
+        // names of a pattern.
+        "uniq" => args.is_empty() || (args.len() == 1 && !args[0].contains("{") && !args[0].contains("*") && !args[0].contains("?") && !args[0].contains("[")),
         "hostname" => args.is_empty(),
         _ => false,
     }

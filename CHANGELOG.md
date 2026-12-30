@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Comments in a command can no longer hide other commands. A quote in a comment, as in `ls # it's`, made Gambit overlook the lines after it, so that Plan mode and allow rules let them run, and deny and ask rules missed them.
+- Deny and ask rules find commands that come after a `$(…)` in quotes, such as `echo "$(date)"; git push`, or after a heredoc with a single quote in its text.
+- Plan mode recognizes options that write a file in every spelling, such as `sort -ro out in`, `sort --outp=out in` and `sort {-o,out} in`.
+
 ### Added
 - **T3 Code can do with Gambit what it can do with other agents**: sign in and out, set providers, import, copy and delete conversations, plan, work in several folders, use skills with `$`, take models that are not in the list, and write titles and commit messages. See [docs/acp.md](docs/acp.md#configure-t3-code).
 - **Agents are threads of their own in T3 Code**, with their task, their work and their answer. `gambit acp` speaks version 2 of the Agent Client Protocol for this, and version 1 with editors that ask for it. Version 2 is a preview; `GAMBIT_ACP_VERSION=1` turns it off. See [docs/acp.md](docs/acp.md#agents-and-background-work).
