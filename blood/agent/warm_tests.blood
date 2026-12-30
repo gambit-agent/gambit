@@ -1,0 +1,110 @@
+namespace gambit.agent
+
+/// Dollars per token, as Claude Opus has them: reading costs a twenty-fifth of writing.
+priv fn prices() -> Vec<gambit.providers.Price> { [gambit.providers.Price { input: 0.000004, output: 0.00002, cache_read: .Some(0.0000002), cache_write: .Some(0.000005) }] }
+
+priv const SECOND: i64 = 1_000_000_000
+
+priv fn asked(keep: gambit.providers.Keep, model: str = "anthropic:claude-opus-5-6") -> gambit.providers.ChatRequest {
+    gambit.providers.ChatRequest { model: model.clone(), messages: [gambit.providers.user_message("hi")], conversation: "s1", crowd: "c", snapshot_source: true, keep }
+}
+
+priv fn care_at(keep: gambit.providers.Keep, tokens: u64, seconds: i64, goes_on: bool, since: i64 = 0) -> Care {
+    let (refresh, loss) = prices_of(tokens, prices())
+    Warm { request: .Some(asked(keep)), access: gambit.providers.Access { base_url: "" }, model: "m", prices: prices(), session: "s1", used: 0, since: since * SECOND, refresh, loss }.care(seconds * SECOND, goes_on)
+}
+
+test "a cache is kept while work goes on, and only when that is cheaper" {
+    let cases: Vec<(Care, Care)> = [
+        (care_at(.Working, 100_000, 200, true), .Wait), (care_at(.Working, 100_000, 280, true), .Refresh),
+        // Nobody waits for the next request.
+        (care_at(.Working, 100_000, 280, false), .LetGo),
+        // Nothing worth saving.
+        (care_at(.Working, 5_000, 280, true), .LetGo),
+        // The computer slept, and the cache is gone.
+        (care_at(.Always, 200_000, 400, true), .LetGo),
+        // The user may come back: a bet that pays only for a long conversation.
+        (care_at(.Always, 200_000, 280, false), .Refresh), (care_at(.Always, 50_000, 280, false), .LetGo),
+        // Not for ever.
+        (care_at(.Always, 200_000, 280, false, -1_700), .LetGo), (care_at(.Working, 200_000, 280, true, -1_700), .Refresh), (care_at(.Working, 200_000, 280, true, -3_400), .LetGo),
+    ]
+    for (is, wanted) in cases {
+        assert is == wanted
+    }
+}
+
+priv fn answered(read: u64) -> Result<gambit.providers.Turn, gambit.providers.ChatError> { .Ok(gambit.providers.Turn { message: gambit.providers.assistant_message(.None, []), usage: gambit.providers.Usage { prompt_tokens: 100_000, cache_read: read, cache_write: 100_000 - read, completion_tokens: 1 }, finish_reason: .None, model: .None, reasoning: "" }) }
+
+/// The refreshes that are on their way.
+priv fn on_the_way(board: Board) -> Vec<u64> { board.state.with { mut state => state.wires.map { one => one.number } } }
+
+priv fn remember(board: Board, cfg: AgentConfig, request: gambit.providers.ChatRequest, at: i64) {
+    board.keep_cache(gambit.providers.Access { base_url: "" }, request, at * SECOND, gambit.providers.Usage { prompt_tokens: 100_000 }, prices())
+    board.note_cache(cfg, true)
+}
+
+test "the last request is sent again in time, goes into the books, and stops when the cache is lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = AgentConfig { data_dir: "/data", session: "s1", ..config("anthropic:claude-opus-5-6") }
+        let ran = with_board({ board =>
+            remember(board, cfg, asked(.Working), 0)
+            board.tend_caches(200 * SECOND)
+            assert on_the_way(board).is_empty()
+            board.tend_caches(271 * SECOND)
+            let sent = on_the_way(board)
+            assert sent.len() == 1
+            let again = board.state.with { mut state => (state.wires[0].request ?? asked(.Not)).clone() }
+            assert again.max_tokens == .Some(1) && again.messages == asked(.Working).messages && !again.snapshot_source && again.crowd.is_empty()
+            // One at a time.
+            board.tend_caches(272 * SECOND)
+            assert on_the_way(board) == sent
+            board.state.with { mut state => state.wires[0].result = .Some(answered(99_000)) }
+            board.tend_caches(273 * SECOND)
+            assert on_the_way(board).is_empty()
+            let entries = book_of(cfg).entries()
+            assert entries.len() == 1 && entries[0].source == "cache" && entries[0].costUsd > 0.02 && entries[0].costUsd < 0.03
+            // Five minutes count from there.
+            board.tend_caches(500 * SECOND)
+            assert on_the_way(board).is_empty()
+            board.tend_caches(545 * SECOND)
+            assert on_the_way(board).len() == 1
+            board.state.with { mut state => state.wires[0].result = .Some(answered(0)) }
+            board.tend_caches(546 * SECOND)
+            assert board.state.with({ mut state => state.warm.is_empty() }) && book_of(cfg).entries().len() == 2
+        })
+        assert ran
+    }
+}
+
+test "no cache is kept without need, over a limit, or for a conversation that is closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = AgentConfig { data_dir: "/data", session: "s1", ..config("m") }
+        let ran = with_board({ board =>
+            // Others keep it longer, or nobody pays for it.
+            for model in ["openai:gpt-6", "openrouter/x", "anthropic:claude-opus-4-5"] {
+                remember(board, cfg, asked(.Working, model), 0)
+                assert board.state.with { mut state => state.warm.is_empty() }
+            }
+            // The turn is over, and no agent is at work.
+            remember(board, cfg, asked(.Working), 0)
+            board.note_cache(cfg, false)
+            board.tend_caches(271 * SECOND)
+            assert on_the_way(board).is_empty() && board.state.with { mut state => state.warm.is_empty() }
+            // An agent that is at work wakes the conversation when it is done.
+            remember(board, cfg, asked(.Working), 0)
+            board.note_cache(cfg, false)
+            board.add(Task { kind: .Agent, session: "s1", ..task("a1", "", true) }, work("", 0))
+            board.tend_caches(271 * SECOND)
+            assert on_the_way(board).len() == 1
+            // What is on its way still counts, also when the conversation is closed.
+            board.open("s2")
+            board.state.with { mut state => state.wires[0].result = .Some(answered(99_000)) }
+            board.tend_caches(272 * SECOND)
+            assert book_of(cfg).entries().len() == 1 && book_of(cfg).entries()[0].modelId == "anthropic:claude-opus-5-6" && board.state.with { mut state => state.warm.is_empty() }
+            remember(board, AgentConfig { max_cost: .Some(0.03), ..cfg.clone() }, asked(.Working), 0)
+            board.tend_caches(271 * SECOND)
+            assert on_the_way(board).is_empty() && board.state.with { mut state => state.warm.is_empty() }
+        })
+        assert ran
+    }
+}

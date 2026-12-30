@@ -109,6 +109,7 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
+| `keepCacheWarm` | `"working"` | Keep [what the provider has cached](#keeping-the-cache): `working`, `always` or `off` |
 | `providers` | `{}` | Keys and logins, see below |
 
 For example:
@@ -120,6 +121,16 @@ For example:
   "sandbox": true
 }
 ```
+
+### Keeping the cache
+
+Claude forgets what it has cached of a conversation five minutes after it was used last, and the next request then costs many times as much. While Gambit waits for a long command or for agents, it therefore sends its last request again shortly before that, with an answer of one token. It does so only when that saves at least five cents, for an hour at most, and never past a spending limit.
+
+- `working` does this while a turn or agents of the conversation are at work.
+- `always` goes on for up to half an hour after an answer, in case you write again. That is a bet: in a long conversation it can cost some cents for each pause and saves more when you do come back in time.
+- `off` never does it.
+
+This is for Claude models since 4.6, connected directly or over Amazon Bedrock. Others keep their cache longer, or cost nothing by the token. It is left out when a hook for `PreModel` decides about requests. `/cost` shows it as "Keeping the cache".
 
 `providers` has the keys that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more. `skippedUpdate` is the release you skipped.
 

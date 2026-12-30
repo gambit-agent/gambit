@@ -1,0 +1,221 @@
+/// Keeps what a provider has cached of the conversation for a little longer. Claude's cache is gone five
+/// minutes after the last request that used it, and writing it again costs many times what reading it
+/// does. So while agents or a long command are at work, the last request is sent again shortly before
+/// that, with an answer of one token.
+namespace gambit.agent
+
+const MINUTE_NS: i64 = 60_000_000_000
+/// How long the cache is kept, and when it is used again. What is left between the two is for the way.
+const CACHE_LIFE_NS: i64 = 300_000_000_000
+const REFRESH_AFTER_NS: i64 = 270_000_000_000
+/// Nobody knows any more what comes after so long.
+const LONGEST_WORK_NS: i64 = 60 * MINUTE_NS
+const LONGEST_REST_NS: i64 = 30 * MINUTE_NS
+/// How likely the user goes on before the cache is gone, once Gambit has answered. A careful guess.
+const GOES_ON: f64 = 0.15
+/// US dollars it has to save, or it is not worth a request.
+const LEAST_SAVED: f64 = 0.05
+
+/// The last request of a conversation, whose cache is kept.
+struct Warm {
+    /// `.None` once it is not needed any more, but a refresh is still on its way.
+    request: Option<gambit.providers.ChatRequest>,
+    access: gambit.providers.Access,
+    model: str,
+    prices: Vec<gambit.providers.Price>,
+    session: str,
+    /// Wall clock: when the cache was used last, and since when nothing new was said.
+    used: i64,
+    since: i64,
+    /// US dollars: one refresh, and what the next request costs more without the cache.
+    refresh: f64,
+    loss: f64,
+    /// A turn is at work, which will ask again.
+    is_working: bool = true,
+    /// Where the costs go and which limits hold. Without it nothing is sent.
+    cfg: Option<Payer> = .None,
+    /// The refresh on its way, and when it was sent.
+    wire: Option<(u64, i64)> = .None,
+}
+
+struct Payer {
+    book: gambit.usage.Book,
+    max_cost: Option<f64>,
+    spent_before: f64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+enum Care {
+    Wait,
+    Refresh,
+    LetGo,
+}
+
+/// What a request that was answered costs again, with what it has cached and without.
+fn prices_of(tokens: u64, prices: Vec<gambit.providers.Price>) -> (f64, f64) {
+    let read = gambit.providers.cost_of(gambit.providers.Usage { prompt_tokens: tokens, cache_read: tokens }, prices)
+    let write = gambit.providers.cost_of(gambit.providers.Usage { prompt_tokens: tokens, cache_write: tokens }, prices)
+    (read, std.num.max(write - read, 0.0))
+}
+
+fn is_worth_it(refresh: f64, loss: f64, likely: f64) -> bool { likely * loss - refresh >= LEAST_SAVED }
+
+/// What to do about a cache at `now`. `goes_on` when work is under way that ends in another request.
+fn Warm.care(one: Warm, now: i64, goes_on: bool) -> Care {
+    let idle = now - one.used
+    if idle < REFRESH_AFTER_NS {
+        return .Wait
+    }
+    let is_always = if one.request is .Some(request) { request.keep is .Always } else { false }
+    let likely = if goes_on { 1.0 } else if is_always { GOES_ON } else { 0.0 }
+    let is_too_long = now - one.since > (if goes_on { LONGEST_WORK_NS } else { LONGEST_REST_NS })
+    // The computer may have slept. Then it is gone, and this would only write it for nobody.
+    if idle >= CACHE_LIFE_NS || is_too_long || !is_worth_it(one.refresh, one.loss, likely) { .LetGo } else { .Refresh }
+}
+
+/// A request is about to use the cache of a conversation.
+fn Board.use_cache(board: Board, conversation: str, now: i64) {
+    board.state.with { mut state =>
+        for i in 0..state.warm.len() {
+            if state.warm[i].session == conversation {
+                state.warm[i].used = now
+            }
+        }
+    }
+}
+
+/// Remembers a request that was answered, in place of the one before it. `now` is when it was sent.
+fn Board.keep_cache(board: Board, access: gambit.providers.Access, request: gambit.providers.ChatRequest, now: i64, usage: gambit.providers.Usage, prices: Vec<gambit.providers.Price>) {
+    let (refresh, loss) = prices_of(usage.prompt_tokens, prices)
+    // Copied only when it can pay off: a long conversation takes many megabytes.
+    let kept: Option<gambit.providers.ChatRequest> = if gambit.providers.caches_briefly(request.model) && is_worth_it(refresh, loss, 1.0) {
+        .Some(gambit.providers.ChatRequest { max_tokens: .Some(1), crowd: "", snapshot_source: false, ..request.clone() })
+    } else {
+        .None
+    }
+    board.state.with { mut state =>
+        let wire: Option<(u64, i64)> = .None
+        let cfg: Option<Payer> = .None
+        if state.warm.find_index({ one => one.session == request.conversation }) is .Some(i) {
+            wire = state.warm[i].wire
+            cfg = state.warm[i].cfg.clone()
+        }
+        state.warm.retain { one => one.session != request.conversation }
+        if kept.is_some() || wire.is_some() {
+            state.warm.push(Warm { request: kept.clone(), access: access.clone(), model: request.model.clone(), prices: prices.clone(), session: request.conversation.clone(), used: now, since: now, refresh, loss, cfg, wire })
+        }
+    }
+}
+
+/// Says who pays, and whether a turn is at work.
+fn Board.note_cache(board: Board, cfg: AgentConfig, is_working: bool) {
+    if !cfg.me.is_empty() || cfg.side {
+        return
+    }
+    board.state.with { mut state =>
+        for i in 0..state.warm.len() {
+            if state.warm[i].session == cfg.session {
+                state.warm[i].is_working = is_working
+                state.warm[i].cfg = .Some(Payer { book: book_of(cfg), max_cost: cfg.max_cost, spent_before: cfg.spent_before })
+            }
+        }
+    }
+}
+
+/// Lets go of the caches of all conversations for which `is_over` is true.
+fn let_caches_go(mut state: BoardState, is_over: |str| -> bool) {
+    for i in 0..state.warm.len() {
+        if is_over(state.warm[i].session) {
+            state.warm[i].request = .None
+        }
+    }
+    // One on its way still has to go into the books.
+    state.warm.retain { one => one.request.is_some() || one.wire.is_some() }
+}
+
+/// Whether agents of a conversation are at work, whose end wakes it.
+fn has_work(state: BoardState, session: str) -> bool { state.entries.any { entry => entry.task.session == session && entry.task.kind.has_agents() && !entry.task.status.is_over() } }
+
+/// Looks after the caches. Called again and again by whoever watches the clock.
+fn Board.tend_caches(board: Board, now: i64) needs { std.sys.Fs, std.sys.Clock } {
+    if board.state.with({ mut state => state.warm.is_empty() }) {
+        return
+    }
+    board.collect_refreshes(now)
+    let due: Vec<(str, gambit.providers.Access, gambit.providers.ChatRequest, Payer, f64)> = board.state.with { mut state =>
+        let out: Vec<(str, gambit.providers.Access, gambit.providers.ChatRequest, Payer, f64)> = []
+        for i in 0..state.warm.len() {
+            if state.warm[i].wire.is_some() {
+                continue
+            }
+            match state.warm[i].care(now, state.warm[i].is_working || has_work(state, state.warm[i].session)) {
+                .Wait => (),
+                .LetGo => state.warm[i].request = .None,
+                .Refresh => if state.warm[i].request is .Some(request) && state.warm[i].cfg is .Some(payer) {
+                    out.push((state.warm[i].session.clone(), state.warm[i].access.clone(), request.clone(), payer.clone(), state.warm[i].refresh))
+                },
+            }
+        }
+        state.warm.retain { one => one.request.is_some() || one.wire.is_some() }
+        out
+    }
+    for (session, access, request, payer, cost) in due {
+        // The user would have to be asked for more, and nobody is, for this.
+        let may_spend = board.tally.with { mut tally =>
+            let is_over = if payer.max_cost is .Some(most) { tally.spent(payer.book) - payer.spent_before + cost >= most } else { false }
+            !is_over && tally.reached(payer.book).is_none()
+        }
+        let number: Option<u64> = if may_spend { board.post_request(access, request, .None) } else { .None }
+        board.state.with { mut state =>
+            for i in 0..state.warm.len() {
+                if state.warm[i].session == session {
+                    if number is .Some(sent) {
+                        state.warm[i].wire = .Some((sent, now))
+                    } else {
+                        state.warm[i].request = .None
+                    }
+                }
+            }
+            state.warm.retain { one => one.request.is_some() || one.wire.is_some() }
+        }
+    }
+}
+
+/// Puts refreshes that were answered into the books.
+fn Board.collect_refreshes(board: Board, now: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let done: Vec<(Payer, str, gambit.providers.Usage, Option<str>)> = board.state.with { mut state =>
+        let out: Vec<(Payer, str, gambit.providers.Usage, Option<str>)> = []
+        for i in 0..state.warm.len() {
+            let .Some((number, sent)) = state.warm[i].wire else { continue }
+            let at = wire_at(state, number)
+            if at is .Some(k) && state.wires[k].result.is_none() {
+                // Too late: it would write the cache instead of using it.
+                state.wires[k].stop = now - state.warm[i].used >= CACHE_LIFE_NS
+                continue
+            }
+            state.warm[i].wire = .None
+            let is_there = false
+            if at is .Some(k) && state.wires[k].result is .Some(.Ok(turn)) && state.warm[i].cfg is .Some(payer) {
+                let usage = turn.usage
+                if usage.cost <= 0.0 {
+                    usage.cost = gambit.providers.cost_of(usage, state.warm[i].prices)
+                }
+                is_there = usage.cache_read * 2 > usage.prompt_tokens
+                out.push((payer.clone(), state.warm[i].model.clone(), usage, turn.host.clone()))
+            }
+            state.wires.retain { one => one.number != number }
+            if is_there {
+                state.warm[i].used = std.num.max(state.warm[i].used, sent)
+            } else if state.warm[i].used <= sent {
+                // Unless the conversation has gone on meanwhile.
+                state.warm[i].request = .None
+            }
+        }
+        state.warm.retain { one => one.request.is_some() || one.wire.is_some() }
+        out
+    }
+    for (payer, model, usage, host) in done {
+        let _ = board.tally.with { mut tally => tally.record(payer.book, gambit.usage.entry_of(.Cache, "", model, usage, host)) }
+        tell_news(board, "", Event.Spent { usage, context: 0 })
+    }
+}

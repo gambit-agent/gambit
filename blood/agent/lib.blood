@@ -96,6 +96,11 @@ pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model 
 } {
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let access = keys.access(gambit.providers.model_name(request.model).provider)?
+        let is_kept = !(request.keep is .Not) && gambit.providers.caches_briefly(request.model)
+        let sent = std.sys.Clock.wall().ns
+        if is_kept {
+            board.use_cache(request.conversation, sent)
+        }
         let turn = board.ask_model(access, request, { event =>
             if shown {
                 match event {
@@ -106,6 +111,9 @@ pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model 
             }
         }, { => Frontend.stopped() })?
         turn.usage.cost = keys.cost(request.model, turn.usage)
+        if is_kept {
+            board.keep_cache(access, request, sent, turn.usage, keys.prices(request.model))
+        }
         turn
     }
 
@@ -160,6 +168,8 @@ pub struct AgentConfig {
     pub auto_review: bool = false,
     /// Model for that judge, if not the one in use.
     pub auto_review_model: Option<str> = .None,
+    /// Whether the cache of the conversation is kept by asking again.
+    pub keep_cache: gambit.providers.Keep = .Not,
     /// What came with the prompt. Nobody that this run starts gets it.
     pub given: Given = Given {},
     /// The conversation all this is about.
@@ -836,6 +846,8 @@ pub fn run_prompt(
             crowd: if cfg.batch.is_empty() { "" } else { "${cfg.batch} ${plan.model} ${plan.effort ?? ""}" },
             window: step_window,
             snapshot_source: !cfg.side && cfg.me.is_empty(),
+            // A hook that decides about requests would not hear of these.
+            keep: if cfg.me.is_empty() && !cfg.side && !cfg.hooks.has("PreModel") { cfg.keep_cache } else { .Not },
         }
         let asked = std.perf.now_ns()
         let answer = try Model.step(request, delivered.is_none())
@@ -865,6 +877,9 @@ pub fn run_prompt(
                 failure = .Provider(problem.clone())
                 break
             }
+        }
+        if board is .Some(shared) {
+            shared.note_cache(cfg, true)
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         last_cost = turn.usage.cost
@@ -1062,6 +1077,9 @@ pub fn run_prompt(
         tell_failure(cfg, if Frontend.stopped() { .Interrupted } else { failure }, why, answers)
     } else if Frontend.stopped() {
         tell_failure(cfg, .Interrupted, "", answers)
+    }
+    if board is .Some(shared) {
+        shared.note_cache(cfg, false)
     }
     // The end of a step is a complete point too.
     offer_snapshot(cfg, board, messages)

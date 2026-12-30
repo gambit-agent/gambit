@@ -18,6 +18,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `autoReviewModel` | none | Model for that, instead of the one in use |
 | `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}`. Not on Windows: there is none, and commands would be refused |
 | `imageProtocol` | `"blocks"` | How images are drawn: `blocks`, `auto`, `kitty` or `sixel` |
+| `keepCacheWarm` | `"working"` | Send the last request again before Claude forgets what it has cached: `working` (while a turn or agents are at work), `always` (also for half an hour after an answer) or `off` |
 | `providers` | `{}` | Keys and logins, see below |
 
 `maxDepth` and `animations` of earlier versions have no effect in this one. `skippedUpdate` is written by Gambit: the release the user skipped. Take it out to be told about that one again.
