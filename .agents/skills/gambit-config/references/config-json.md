@@ -11,6 +11,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use the language servers that are installed |
+| `updateCheck` | `true` | Look for a newer release when the terminal UI starts, by asking GitHub |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
@@ -19,7 +20,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `imageProtocol` | `"blocks"` | How images are drawn: `blocks`, `auto`, `kitty` or `sixel` |
 | `providers` | `{}` | Keys and logins, see below |
 
-`maxDepth` and `animations` of earlier versions have no effect in this one.
+`maxDepth` and `animations` of earlier versions have no effect in this one. `skippedUpdate` is written by Gambit: the release the user skipped. Take it out to be told about that one again.
 
 ```json
 {
