@@ -37,7 +37,7 @@ Models without a provider in front are OpenRouter's. `codex/<model>` uses the lo
 - **Reasoning effort**, with `Left` and `Right`: how hard the model thinks before it answers. More takes longer and costs more. Only the levels that the model knows are shown.
 - **Provider**, with `Up` and `Down`, for models of OpenRouter: which company runs the model. `Auto routing` leaves that to OpenRouter. `Fastest (nitro)` takes the one with the most tokens per second, which can cost more; `:nitro` after the id does the same.
 
-The choice is kept for later sessions. `-m <id>` sets the model for one start, and an [agent](agents.md#custom-agents) can have a model and an effort of its own.
+The choice is kept for later sessions. `-m <id>` sets the model for one start. Agents take the model of the conversation, unless you choose another one [for their kind](#models-for-agents) or in the file of a [custom agent](agents.md#custom-agents).
 
 ### Models on your own computer
 
