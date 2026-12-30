@@ -63,7 +63,7 @@ export GAMBIT_CUSTOM_BASE_URL=https://api.kilo.ai/api/gateway
 export GAMBIT_CUSTOM_API_KEY=...        # only when the server wants one
 ```
 
-What a conversation costs is worked out from the prices in the server's list, or from the cost the server itself reports, so `spendingLimit` and `--max-cost` count. When neither says a price, or the list says that it depends on the model behind it, `/cost` shows the requests as without a known price. **They add nothing to the total, so no limit stops them.** The window and the prices cannot be set by hand yet.
+A conversation costs what the server itself reports, or else what the prices in its list make of it, so `spendingLimit` and `--max-cost` count. When the server reports nothing and its list has no price, or one that depends on the model behind it, **the requests add nothing to the total, so no limit stops them.** `/cost` lists them as without a known price, and those of free models as well. The window and the prices cannot be set by hand yet.
 
 An address has to start with `https://`, unless the server is on this computer. When yours is on another computer and has no encryption, say so in your own settings — `"allowHttp": true` beside `baseURL`, or `GAMBIT_CUSTOM_ALLOW_HTTP=true`. A project cannot say it for you: neither the address, the key nor `allowHttp` count in a `.env` file. Without encryption, anybody on the way can read the conversation and the key.
 
