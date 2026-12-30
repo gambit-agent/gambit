@@ -74,3 +74,69 @@ test "a review reports when nobody waits, and its fixes are checked once" {
         assert again
     }
 }
+
+/// Never answers by itself: it wants to run one command after the other. That of `quick` ends at once. What it is told last is kept.
+layer Model.Busy(seen: view std.sync.Mutex<Vec<str>>): Model {
+    fn step(
+        request: gambit.providers.ChatRequest,
+        shown: bool,
+    ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let only_answer = request.tools.len() == 1 && request.tools[0].function.name == ANSWER_TOOL
+        seen.with { mut all => all.push((request.messages[request.messages.len() - 1].content ?? "").clone()) }
+        let function = if only_answer { gambit.providers.FunctionCall { name: ANSWER_TOOL, arguments: "{\"findings\":[]}" } } else { gambit.providers.FunctionCall { name: "bash", arguments: if request.model == "quick" { "{\"command\":\"echo hi\"}" } else { "{\"command\":\"sleep 20\"}" } } }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.None, [gambit.providers.ToolCall { id: "1", kind: "function", function }]), usage: gambit.providers.Usage { cost: 0.2 }, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "an agent hands in its answer when the time or the money is used up, and its command ends" {
+    provide { std.sys.Host, Outside.Nothing, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-late")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let seen = std.sync.Mutex.new(Vec<str>.new())
+        let base = AgentConfig { answer: .Some(answer_def<gambit.review.ReviewerArgs>()), workspace: gambit.tools.Workspace { root, bash: gambit.paths.bash_program() }, model: "m" }
+        provide { Model.Busy(seen) } {
+            let began = std.perf.now_ns()
+            let late = run_prompt(AgentConfig { answer_by: began + 500_000_000, ..base.clone() }, .None, [], "review")
+            // One command, one refused, and the answer.
+            assert late.text == "{\"findings\":[]}" && late.error.is_none() && late.steps == 3 && late.hurried == .Some(.Limit)
+            assert std.perf.now_ns() - began < 15_000_000_000
+            // Each step costs 0.2.
+            let poor = run_prompt(AgentConfig { model: "quick", answer_at_cost: 0.3, max_cost: .Some(5.0), ..base.clone() }, .None, [], "review")
+            assert poor.text == "{\"findings\":[]}" && poor.steps == 4
+            // The last steps are for the answer, or all that was found would be lost.
+            let long = run_prompt(AgentConfig { model: "quick", max_steps: 10, ..base.clone() }, .None, [], "review")
+            assert long.text == "{\"findings\":[]}" && long.steps == 9 && !long.cut_off && long.hurried == .Some(.Steps)
+            // A run that is over does not begin another step.
+            let over = run_prompt(AgentConfig { ends_at: 1, ..base.clone() }, .None, [], "review")
+            assert over.error == .Some("time limit reached") && over.steps == 0
+        }
+        let told = std.sync.Mutex.into_inner(move seen)
+        assert told[1].starts_with("There is nothing left for more") && told[2] == "There is nothing left for this."
+    }
+}
+
+test "a review divides its time and its money" {
+    let free = share_of(lead(), 100, 0.0, 60)
+    assert free.answer_by == 0 && free.stop_by == 0 && free.cost == 0.0
+    let share = share_of(AgentConfig { ends_at: 1_100, max_cost: .Some(1.0), ..lead() }, 100, 0.5, 60)
+    assert share.answer_by == 700 && share.stop_by == 800 && share.cost > 0.79 && share.cost < 0.81
+    // With nothing left there is still a limit.
+    let none = share_of(AgentConfig { ends_at: 50, max_cost: .Some(1.0), ..lead() }, 100, 2.0, 60)
+    assert none.answer_by == 100 && none.cost > 0.0
+}
+
+test "nobody waits for work beyond the end of the time" {
+    provide { Frontend.Free } {
+        let ran = with_board({ board =>
+            board.add(task("slow", "", false), work("", 0))
+            let cfg = AgentConfig { me: "x", answer: .Some(answer_def<gambit.review.ReviewerArgs>()), answer_by: 1, ..lead() }
+            assert wait_for(cfg, board, ["slow"], false, .None, { => () }) is .Stopped
+            assert wait_for(AgentConfig { ends_at: 1, ..lead() }, board, ["slow"], false, .None, { => () }) is .Stopped
+            // Without a limit it waits, here for a moment.
+            assert wait_for(lead(), board, ["slow"], false, .Some(50_000_000), { => () }) is .TimedOut
+        })
+        assert ran
+    }
+}
