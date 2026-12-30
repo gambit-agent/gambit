@@ -250,7 +250,7 @@ When a conversation fills 85% of the model's context window, Gambit replaces the
 
 The footer, or the sidebar when it is open, shows what the conversation has cost: every request of the conversation and its agents, side conversations, web searches, summaries, recaps and [auto-review](permissions.md#auto-review). `/cost` breaks it down by purpose, agent and model, with the totals of today and the last 30 days.
 
-With OpenRouter, these are the amounts it charged. For Anthropic, OpenAI and Amazon Bedrock, Gambit works them out from the list prices in OpenRouter's public model catalog and marks them with `~`; discounts and taxes are not in there. Requests you interrupt are estimated as well. ChatGPT Plus/Pro, Z.AI Coding Plan, LM Studio and Ollama count as $0.00.
+With OpenRouter, these are the amounts it charged. For Anthropic, OpenAI and Amazon Bedrock, Gambit works them out from the list prices in OpenRouter's public model catalog and marks them with `~`; discounts and taxes are not in there. For a [custom provider](configuration.md#custom-provider) the amounts come from the prices in its own list, or from the server, and have a `~` too. Requests without a known price are not in the total and do not count for a limit; `/cost` says how many there are. Requests you interrupt are estimated as well. ChatGPT Plus/Pro, Z.AI Coding Plan, LM Studio and Ollama count as $0.00.
 
 | Command | Does |
 |---|---|
