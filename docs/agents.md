@@ -95,6 +95,9 @@ return pipeline(args.claims,
 ```
 
 - A workflow can have 1,000 agents, 16 at work at the same time unless told otherwise and 64 at most. It costs as much as all of them.
+- A script can make any number of tool calls. `call_all` runs 64 of them at the same time and begins the next when one is done. `--max-cost` and `--max-minutes` hold for scripts, too, and you can stop one at any time.
+- `maxTurns` stops an agent after so many model turns: `ask(prompt, { maxTurns = 10 })`.
+- `tools` leaves an agent only some of the tools of its role: `ask(prompt, { tools = { "Read", "mcp__docs" } })`. With `tools = {}` it has none and is told nothing about the project. Use that to sum up, sort or rewrite what is in the prompt: it costs far less.
 - In Normal mode Gambit shows the script and asks once. Everything a script or its agents do goes through your rules, hooks and mode.
 - Lua has no access to files, programs or the network except through tools, and there are limits on steps and memory.
 - `Ctrl+B` shows a workflow with its agents. `x` or `/workflow stop` stops it, and `/workflow edit <change>` changes the last script and runs it again.
@@ -135,6 +138,7 @@ Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.ga
 
 `gambit --agent auditor` runs the whole conversation as that agent, with its instructions, tools, model, effort, skills and turn limit. The footer shows its name. It works with `-p`, `-c` and `-r`, and with the built-in agents: `gambit --agent explorer` cannot change files or run commands, and `gambit --agent reviewer` can read and run commands but cannot edit files.
 
+- It is only told about the tools it has.
 - Its limits also apply to agents it starts. Commands you type yourself with `!` are not limited.
 - An agent without a `tools` list gets every tool, including MCP ones. One with a list gets MCP tools only if the list names them, such as `mcp__github`.
 - `--model` and, with `-p`, `--effort` come before the agent's own. `/model` still changes the model. `isolation` has no effect.

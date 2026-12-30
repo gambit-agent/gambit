@@ -716,7 +716,10 @@ pub fn run_prompt(
     if cfg.given.active is .Some(active) {
         limits.add(active)
     }
-    let room = Room { window: cfg.window, overhead: overhead_of(cfg, tools) }
+    // Agents always have a list of tools, and so has a conversation that is limited. One without a list
+    // keeps every word, and so does a side conversation of it: both have to begin alike for the cache.
+    let system = if cfg.tools.is_none() { cfg.system_prompt.clone() } else { gambit.prompt.fit(cfg.system_prompt, offered) }
+    let room = Room { window: cfg.window, overhead: overhead_of(system, tools) }
     // Settled once for each model this run really asks.
     let checked_model = ""
     let model_checked = false
@@ -824,7 +827,7 @@ pub fn run_prompt(
         // Lent to the request instead of copied: a long conversation takes many megabytes.
         let request = gambit.providers.ChatRequest {
             model: plan.model.clone(),
-            system: cfg.system_prompt.clone(),
+            system: system.clone(),
             messages: std.mem.take(mut messages),
             tools: step_tools,
             effort: plan.effort.clone(),
@@ -948,7 +951,10 @@ pub fn run_prompt(
             if result.cost > 0.0 {
                 let extra = gambit.providers.Usage { cost: result.cost }
                 usage = gambit.providers.usage_add(usage, extra)
-                spend(cfg, board, .Search, real.function.name, extra, context_tokens)
+                // Those of a script are in the books already.
+                if real.function.name != RUN_SCRIPT && !real.function.name.starts_with(gambit.plugins.TOOL_PREFIX) {
+                    spend(cfg, board, .Search, real.function.name, extra, context_tokens)
+                }
             }
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
@@ -1072,7 +1078,7 @@ pub fn request_overhead(cfg: AgentConfig) -> u64 needs { std.sys.Fs } {
         tools.retain { tool => tool.function.name != "viewImage" }
     }
     tools.append_move(plugin_defs(cfg))
-    overhead_of(cfg, tools)
+    overhead_of(cfg.system_prompt, tools)
 }
 
-fn overhead_of(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>) -> u64 { (cfg.system_prompt.len() + std.json.encode(tools).len()) / 4 }
+fn overhead_of(system: str, tools: Vec<gambit.providers.ToolDef>) -> u64 { (system.len() + std.json.encode(tools).len()) / 4 }

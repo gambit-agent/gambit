@@ -276,7 +276,8 @@ fn prepare_agent(
     width: u64,
 ) -> (Task, AgentWork) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } { prepare_with(cfg, gambit.roles.custom(cfg.roles), limits, args, background, batch, width)? }
 
-/// `prepare_agent` for many agents: `roles` are the custom ones, which are read from files.
+/// `prepare_agent` for many agents: `roles` are the custom ones, which are read from files. `only` leaves
+/// the role less than it has, and `most_turns` stops it earlier.
 fn prepare_with(
     cfg: AgentConfig,
     roles: Vec<gambit.roles.Role>,
@@ -285,6 +286,8 @@ fn prepare_with(
     background: bool,
     batch: str,
     width: u64,
+    only: Option<Vec<str>> = .None,
+    most_turns: Option<u64> = .None,
 ) -> (Task, AgentWork) needs { std.sys.Random } fails { gambit.tools.ToolError } {
     if cfg.depth >= cfg.max_depth {
         fail gambit.tools.ToolError { message: "Maximum delegation depth reached (${cfg.max_depth})." }
@@ -297,6 +300,15 @@ fn prepare_with(
         .Ok(role) => role,
         .Err(why) => fail gambit.tools.ToolError { message: why.clone() },
     }
+    if only is .Some(tools) {
+        role = match role.only(tools) {
+            .Ok(less) => less.clone(),
+            .Err(why) => fail gambit.tools.ToolError { message: why.clone() },
+        }
+    }
+    if most_turns is .Some(turns) {
+        role.max_turns = .Some(std.num.min(role.max_turns ?? turns, turns))
+    }
     let id = new_id()?
     let model = (role.model ?? cfg.model).clone()
     let bounds = cfg.bounds.clone()
@@ -306,6 +318,9 @@ fn prepare_with(
     }
     if !role.rules.is_empty() {
         bounds.push([gambit.tools.Active { source: "agent \"${role.name}\"", allowed: role.rules.clone() }])
+    }
+    if !role.narrower.is_empty() {
+        bounds.push([gambit.tools.Active { source: "the workflow", allowed: role.narrower.clone() }])
     }
     let config = AgentConfig {
         me: id.clone(),

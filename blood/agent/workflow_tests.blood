@@ -1,0 +1,116 @@
+namespace gambit.agent
+
+test "tools of an agent are a list of names, and an empty table is an empty list" {
+    let cases: Vec<(str, Option<Vec<str>>)> = [("{}", .Some([])), ("[]", .Some([])), ("[\"Read\",\"mcp__docs\"]", .Some(["Read", "mcp__docs"])), ("{\"a\":1}", .None), ("[1]", .None), ("\"Read\"", .None)]
+    for (text, wanted) in cases {
+        assert names_in(std.json.Value.parse(text)?) == wanted
+    }
+}
+
+test "an agent without tools is told nothing about the project" {
+    provide { std.sys.MemFs } {
+        let role = gambit.roles.Role { name: "default", description: "", tools: [] }
+        let work = AgentWork { role, prompt: "p", first: "p", isolated: false, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", tools: .Some([]), agent_prompt: "GUIDE" } }
+        assert agent_prompt(work).starts_with("You are an agent of Gambit with the role default")
+        let reads = AgentWork { config: AgentConfig { tools: .Some(["read"]), ..work.config.clone() }, ..work.clone() }
+        assert agent_prompt(reads).starts_with("GUIDE\n\n")
+    }
+}
+
+priv fn calls_of(tool: str, count: u64) -> Vec<gambit.providers.ToolCall> {
+    let out: Vec<gambit.providers.ToolCall> = []
+    for i in 0..count {
+        out.push(gambit.providers.ToolCall { id: "${i}", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: "{}" } })
+    }
+    out
+}
+
+/// Does what the dispatcher does with calls that run beside others, without a network. Each costs a
+/// dollar. Answers with the most that waited at once.
+priv fn settle_all(board: Board) -> u64 {
+    let most: u64 = 0
+    loop {
+        let number = board.queue.recv() catch { std.sync.ChannelClosed { .. } => return most }
+        most = std.num.max(most, board.state.with { mut state => state.errands.len() })
+        let .Some(errand) = board.errand(number) else { continue }
+        board.settle_errand(number, gambit.tools.PlainResult { cost: 1.0, ..gambit.tools.plain_failure(errand.call.id) })
+    }
+}
+
+/// Runs calls side by side. Answers with how many ran, the most at once, and why the last one did not.
+priv fn run_many(cfg: AgentConfig, tool: str, count: u64) -> (u64, u64, str) needs { Frontend, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let came: std.sync.Mutex<(u64, u64, str)> = std.sync.Mutex.new((0, 0, ""))
+    let ran = with_board({ board =>
+        let bill = std.sync.Mutex.new(Bill {})
+        let (done, most) = scope {
+            let dispatcher = fork { settle_all(board) }
+            let done = board.run_beside(cfg, calls_of(tool, count), bill)
+            std.sync.Channel.close(board.queue)
+            (done, std.tasks.Task.join_ok(move dispatcher))
+        }
+        let _ = std.sync.Mutex.into_inner(move bill)
+        let (finished, why): (u64, str) = (0, "")
+        for i in 0..done.len() {
+            match done[i] {
+                .Yes(result) => {
+                    // The results are in the order of the calls.
+                    assert result.text.contains("${i}")
+                    finished += 1
+                }
+                .No(text) => why = text.clone(),
+            }
+        }
+        assert board.state.with { mut state => state.errands.is_empty() }
+        came.with { mut now => now = (finished, most, why.clone()) }
+    })
+    assert ran
+    std.sync.Mutex.into_inner(move came)
+}
+
+test "any number of calls runs, some at a time, and only money stops searches" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Frontend.Print } {
+        let (all, most, _) = run_many(config("m"), "webFetch", 1_000)
+        assert all == 1_000 && most <= MAX_BESIDE
+        let limited = AgentConfig { max_cost: .Some(10.0), ..config("m") }
+        let (some, _, why) = run_many(limited, "webSearch", 1_000)
+        assert some >= 10 && some <= 10 + MAX_BESIDE && why.contains("spending limit of")
+        // Pages cost nothing.
+        assert run_many(limited, "webFetch", 100).0 == 100
+        let late = AgentConfig { ends_at: 1, ..config("m") }
+        assert run_many(late, "webFetch", 100).0 == 0
+    }
+}
+
+test "an agent of a workflow can be given fewer turns, and never more than its role" {
+    provide { std.sys.Random.Live } {
+        let role = gambit.roles.Role { name: "short", description: "d", tools: ["read"], max_turns: .Some(5) }
+        for (asked, wanted) in [(3u64, 3u64), (9u64, 5u64)] {
+            let (_, work) = prepare_with(AgentConfig { max_steps: 99, ..config("m") }, [role.clone()], [], AgentArgs { role: .Some("short"), prompt: "p" }, false, "", 0, .None, .Some(asked))?
+            assert work.config.max_steps == wanted && work.role.max_turns == .Some(wanted)
+        }
+    }
+}
+
+/// Answers with the system prompt it was sent.
+layer Model.Repeats: Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(request.system.clone()), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "whoever is limited reads less, and a side conversation the same as the main one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Model.Repeats, Outside.Nothing, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        let own = gambit.prompt.BUILTIN.trim().clone()
+        let main = AgentConfig { system_prompt: own.clone(), tools: .None, ..config("m") }
+        assert run_prompt(main, .None, [], "q").text.trim() == own
+        let (_, side) = side_work(main, "s", [], "q")
+        assert run_prompt(side.config, .None, [], "q").text.trim() == own
+        // An agent, and a conversation with --agent or --allowed-tools.
+        for me in ["", "a1"] {
+            let said = run_prompt(AgentConfig { tools: .Some(["read"]), me: me.clone(), ..main.clone() }, .None, [], "q").text
+            assert said.contains("- `read` — ") && !said.contains("startTeam") && !said.contains("- `edit`")
+        }
+    }
+}

@@ -45,7 +45,7 @@ return missing
 ```
 
 - `call(name, arguments)` runs one tool, `call_all({ { name, arguments }, ... })` several at the same time. `lines`, `from_json` and `to_json` help with the results.
-- Scripts can call `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, the tools that follow up on background work, and those of MCP servers, as far as the agent has them. 64 calls at most.
+- Scripts can call `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, the tools that follow up on background work, and those of MCP servers, as far as the agent has them. There is no limit to the number of calls; a stop, `--max-cost` and `--max-minutes` end a script.
 - Each call goes through hooks, rules and the permission mode like any other, and is shown in the conversation. Starting a script asks nothing by itself.
 - With `call_all`, commands, web pages and MCP tools run side by side. Questions to the user and changes of files come one after the other.
 - Lua has no access to files, programs or the network except through these calls, and there are limits on steps and memory. Only workflows can have agents work. There are no JavaScript scripts.
@@ -93,7 +93,7 @@ return checked
 ```
 
 - The script is Lua with the functions of scripts, and `agent` (one, waits), `agents` (several at once), `pipeline` (each item goes through all steps by itself; a step returns `ask(...)`, and `steps` of an item has what each step came to), `phase`, `log`, `args` and `spent`.
-- An agent can have a `label`, `role`, `model`, `effort`, a `schema` for its answer, and `worktree = true`.
+- An agent can have a `label`, `role`, `model`, `effort`, a `schema` for its answer, `worktree = true`, `maxTurns`, and `tools`: a list that leaves it only some of the tools of its role. `tools = {}` leaves none, for work that is only thinking about the prompt, and costs far less.
 - 16 agents work at the same time unless told otherwise, 64 at most; 1,000 in one workflow. `tokenBudget` keeps more from starting once so many tokens are used, and the spending limit counts too.
 - In Normal mode Gambit asks once, with the whole script. What the agents do is judged by the same mode and rules.
 - `Ctrl+B` shows the workflow and its agents. `Enter` opens either. `x` or `/workflow stop` stops it with all its agents. A message sent meanwhile puts it into the background, and the result is reported.
