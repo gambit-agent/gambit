@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-29
+
 ### Security
 - Comments in a command can no longer hide other commands. A quote in a comment, as in `ls # it's`, made Gambit overlook the lines after it, so that Plan mode and allow rules let them run, and deny and ask rules missed them.
 - Deny and ask rules find commands that come after a `$(…)` in quotes, such as `echo "$(date)"; git push`, or after a heredoc with a single quote in its text.
