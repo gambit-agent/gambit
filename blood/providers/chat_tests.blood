@@ -172,13 +172,32 @@ test "lists of models are read whoever they are from" {
     let text = "{\"data\":[{\"id\":\"z/plain\"},{\"id\":7},{\"id\":\"a/think\",\"name\":\"Think\",\"context_length\":1000000,\"pricing\":{\"prompt\":\"0.000004\",\"completion\":0.00002,\"overrides\":[{\"min_prompt_tokens\":200000,\"prompt\":\"0.000008\",\"completion\":\"0.00004\"}]},\"supported_parameters\":[\"tools\",\"reasoning\"]}]}"
     let routed = parse_models(.OpenRouter, text)
     assert routed.len() == 2 && routed[1] == ModelInfo { id: "z/plain", name: "z/plain" }
-    assert routed[0].name == "Think" && routed[0].context_length == 1_000_000 && routed[0].efforts.len() == 6 && routed[0].prices[1].from_tokens == 200_000 && routed[0].prices[0].input == 0.000004
+    assert routed[0].name == "Think" && routed[0].context_length == 1_000_000 && routed[0].efforts.len() == 7 && routed[0].prices[1].from_tokens == 200_000 && routed[0].prices[0].input == 0.000004
     assert parse_models(.OpenAI, "{\"data\":[{\"id\":\"gpt-5.5\"},{\"id\":\"text-embedding-3\"},{\"id\":\"gpt-4o\"}]}").map({ model => model.id.clone() }) == ["openai:gpt-4o", "openai:gpt-5.5"]
     let claude = parse_models(.Anthropic, "{\"data\":[{\"type\":\"model\",\"id\":\"claude-opus-5-6\",\"display_name\":\"Claude Opus 5.6\",\"max_input_tokens\":1000000,\"capabilities\":{}}],\"has_more\":false}")
     assert claude[0].name == "Claude Opus 5.6" && claude[0].context_length == 1_000_000 && claude[0].usual_effort == "medium"
     let plan = parse_models(.ChatGPT, "{\"models\":[{\"slug\":\"b\",\"priority\":1},{\"slug\":\"hidden\",\"visibility\":\"hide\"},{\"slug\":\"a\",\"priority\":5,\"visibility\":\"list\",\"default_reasoning_level\":\"low\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}")
     assert plan.map({ model => model.id.clone() }) == ["chatgpt:a", "chatgpt:b"] && plan[0].efforts == ["low", "high"] && plan[0].usual_effort == "low"
     assert parse_models(.OpenRouter, "oops").is_empty() && usual_models(.LMStudio).is_empty() && usual_models(.ZAI)[0].id == "zai:glm-4.6"
+}
+
+test "a routed model offers the efforts its list names" {
+    let text = "{\"data\":[{\"id\":\"deepseek/deepseek-v4.1-flash-1214\",\"supported_parameters\":[\"reasoning\",\"reasoning_effort\"],\"reasoning\":{\"mandatory\":false,\"default_enabled\":true,\"supported_efforts\":[\"max\",\"high\",\"low\",\"none\"],\"default_effort\":\"high\"}},{\"id\":\"a/bare\",\"supported_parameters\":[\"reasoning\"],\"reasoning\":{\"mandatory\":false}},{\"id\":\"a/odd\",\"supported_parameters\":[\"reasoning\"],\"reasoning\":{\"supported_efforts\":[\"max\",\"odd\",\"low\"],\"default_effort\":\"max\"}}]}"
+    let routed = parse_models(.OpenRouter, text)
+    let deep = find_listed(routed, "deepseek/deepseek-v4.1-flash-1214") ?? ModelInfo { id: "", name: "" }
+    assert deep.efforts == ["none", "low", "high", "max"] && deep.usual_effort == "high"
+    // Names Gambit does not know are left out, and the list comes least to most.
+    let odd = find_listed(routed, "a/odd") ?? ModelInfo { id: "", name: "" }
+    assert odd.efforts == ["low", "max"] && odd.usual_effort == "max"
+    // Without efforts of its own a routed model takes what every one takes.
+    let bare = find_listed(routed, "a/bare") ?? ModelInfo { id: "", name: "" }
+    assert bare.efforts == ["none", "minimal", "low", "medium", "high", "xhigh", "max"] && bare.usual_effort == "medium"
+    // The effort picked from the list goes out as it is, not brought down to xhigh.
+    let maxed = at(body_of(ChatRequest { model: "deepseek/deepseek-v4.1-flash-1214", messages: [user_message("hi")], effort: .Some("max") }), "reasoning.effort")
+    assert maxed == "\"max\"" && efforts_of(model_name("deepseek/deepseek-v4.1-flash-1214")).nearest(.Some("max")) == .Some("max")
+    // A gateway in OpenRouter's shape says the same.
+    let custom = parse_models(.Custom, "{\"data\":[{\"id\":\"a/think\",\"supported_parameters\":[\"reasoning\"],\"reasoning\":{\"supported_efforts\":[\"high\",\"low\"],\"default_effort\":\"high\"}}]}")
+    assert custom[0].efforts == ["low", "high"] && custom[0].usual_effort == "high"
 }
 
 test "the hosts of a model are told apart" {
