@@ -112,6 +112,7 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 | `Ctrl+O` | Show or fold what tools did |
 | `Ctrl+B` | Activity: agents, commands, loops |
 | `Ctrl+G` | Changes |
+| `Ctrl+N` | Install the newer release that the notice in the top right corner is about, also after it went away. `Esc` skips that release while the notice is there |
 | `Ctrl+T` | In a [side conversation](#side-conversations): put its last answer into the composer |
 | `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll |
 | Drag | Copy text |
@@ -131,6 +132,7 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
   ![The view of all changes, with one file open](images/changes.png)
 
   ![The same change with both versions side by side](images/changes-side-by-side.png)
+- **New releases.** A notice in the top right corner says when there is one, for a few seconds or until you type. `Ctrl+N` installs it. See [Update](../INSTALL.md#update).
 
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it.
 - **Files.** A file of the project that you drop on the terminal is mentioned with `@`, an image is attached. See [Images](#images).
