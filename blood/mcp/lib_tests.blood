@@ -34,11 +34,11 @@ test "servers that were given come first and are not in the file" {
         assert (try hub.toggle(FILE, "a", true)) == .Err(failed("MCP server 'a' comes from the editor and can only be changed there.")) && (try hub.toggle(FILE, "b", false)).is_ok()
         assert (try save_new(hub, FILE, AddArgs { name: "a", type: .stdio, command: .Some("z") })).is_err() && !(std.sys.Fs.read_text(FILE) ?? "secret").contains("secret")
         // New keys make a new connection, and a server that is gone loses its own.
-        let first = hub.link_to(mine, false)
-        assert hub.link_to(mine, false) == first
+        let first = hub.link_to(mine, false) ?? 0
+        assert (hub.link_to(mine, false) ?? 0) == first
         hub.give([given_program("a", "x", ["-v"], "/w", [("KEY", "other")])])
-        assert hub.link_to(hub.enabled_server(FILE, "a") ?? Server {}, false) != first
-        let own = hub.link_to(hub.enabled_server(FILE, "b") ?? Server {}, false)
+        assert (hub.link_to(hub.enabled_server(FILE, "a") ?? Server {}, false) ?? 0) != first
+        let own = hub.link_to(hub.enabled_server(FILE, "b") ?? Server {}, false) ?? 0
         hub.give([])
         assert !hub.is_stopped(own) && hub.state.with({ mut state => state.links.len() }) == 1 && (try hub.enabled_server(FILE, "a")).is_err()
         std.sync.Channel.close(queue)
@@ -47,21 +47,85 @@ test "servers that were given come first and are not in the file" {
     }
 }
 
+/// A client that has greeted a server of now, or one from before.
+priv fn greeted(is_old: bool) -> mcp.client.Client fails { McpError } {
+    let client = new_client()?
+    start(mut client)?
+    if is_old {
+        let _ = greet_old(mut client)?
+    }
+    let first = client.take_outbound()
+    let about = "\"capabilities\":{},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}"
+    let id: u64 = if is_old { 2 } else { 1 }
+    assert first.len() == 1
+    let _ = hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{${if is_old { "\"protocolVersion\":\"2025-06-18\"" } else { "\"supportedVersions\":[\"2026-07-28\"]" }},${about}}}")
+    assert client.phase() is .Ready { .. }
+    client
+}
+
+priv fn sent(mut client: mcp.client.Client) -> str { std.text.join(client.take_outbound().map({ letter => std.text.from_utf8_lossy(letter.bytes) }), "\n") }
+
+test "requests are written for the generation of the server" {
+    let ask = Question.Any { method: "tools/call", params: with_entries(empty_object(), [("name", .Some(text_value("a")))]), note: .None }
+    let modern = greeted(false)?
+    let _ = ask.put(mut modern)?
+    let line = sent(mut modern)
+    assert line.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") && line.contains("\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}") && line.contains("\"gambit-agent\"")
+    let again = Question.Any { method: "tools/call", params: empty_object(), note: .Some("n1") }
+    let _ = again.put(mut modern)?
+    assert sent(mut modern).contains("\"requestState\":\"n1\"")
+    let old = greeted(true)?
+    assert sent(mut old).contains("notifications/initialized")
+    let _ = ask.put(mut old)?
+    assert sent(mut old).ends_with("\"params\":{\"name\":\"a\"},\"id\":3}") && (try again.put(mut old)).is_err() && (try Question.Task { id: "t" }.put(mut old)).is_err()
+}
+
+test "servers are greeted the old way after any failure" {
+    let client = new_client()?
+    start(mut client)?
+    let _ = client.take_outbound()
+    let _ = hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"not initialized\"}}")
+    assert client.phase() is .Idle
+    let _ = greet_old(mut client)?
+    let line = sent(mut client)
+    assert line.contains("\"initialize\"") && !line.contains("server/discover")
+}
+
 test "messages are read, and requests of servers get an answer" {
-    assert read_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"a\":[1]}}") == Heard.Answer { id: 4, reply: Result<str, McpError>.Ok("{\"a\":[1]}") }
-    assert read_message("{\"id\":4,\"error\":{\"code\":-5,\"message\":\"no\"}}") == Heard.Answer { id: 4, reply: Result<str, McpError>.Err(failed("no (-5)")) }
-    assert read_message("{\"method\":\"notifications/tools/list_changed\"}") == Heard.ToolsChanged && read_message("log line") == Heard.Nothing && read_message("{\"method\":\"notifications/message\"}") == Heard.Nothing
-    assert read_message("{\"id\":\"x\",\"method\":\"ping\"}") == Heard.Asked("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}")
-    assert read_message("{\"id\":2,\"method\":\"roots/list\"}") is .Asked(text) && text.contains("-32601")
-    let modern = request_line(7, "tools/list", dress(empty_object(), .Modern))
-    assert modern.starts_with("{\"jsonrpc\":\"2.0\"") && modern.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") && request_line(7, "tools/list", dress(empty_object(), .Legacy)).contains("\"params\":{}")
+    let client = greeted(true)?
+    let _ = client.take_outbound()
+    let _ = hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"ping\"}")
+    let _ = hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"roots/list\"}")
+    let answers = sent(mut client)
+    assert answers.contains("\"result\":{}") && answers.contains("-32601")
+    assert hear(mut client, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}") is .Some(.ListChanged { .. }) && !(hear(mut client, "log line") is .Some(.Response { .. }))
+    let call = Question.Any { method: "tools/call", params: empty_object(), note: .None }.put(mut client)?
+    let _ = client.take_outbound()
+    // Half a character, as JavaScript cuts a text.
+    let heard = hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":${call.wire_id()},\"result\":{\"a\":\"x\\ud83d\"}}")
+    assert heard is .Some(.Response { response, .. }) && response is .Raw { value } && value.as_str().starts_with("{\"a\":\"x")
+    let bad = Question.Any { method: "tools/call", params: empty_object(), note: .None }.put(mut client)?
+    let _ = client.take_outbound()
+    assert hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":${bad.wire_id()},\"error\":{\"code\":-5,\"message\":\"no\"}}") is .Some(.Failed { error, .. }) && client_error(error) == failed("no (-5)")
+    assert is_reply("{\"id\":4,\"result\":{}}") && !is_reply("{\"id\":null,\"error\":{}}") && !is_reply("{\"id\":4,\"method\":\"ping\"}") && !is_reply("log line")
 }
 
 test "tools get names every provider takes" {
-    let (tools, next) = read_tools("my server", "{\"tools\":[{\"name\":\"do.it\",\"description\":\"Does\",\"inputSchema\":{\"$$schema\":\"x\",\"properties\":{\"a\":{}}}},{\"x\":1},{\"name\":\"bare\"}],\"nextCursor\":\"2\"}")
+    let client = greeted(false)?
+    let call = Question.Tools { cursor: .None }.put(mut client)?
+    let _ = client.take_outbound()
+    let heard = hear(mut client, "{\"jsonrpc\":\"2.0\",\"id\":${call.wire_id()},\"result\":{\"tools\":[{\"name\":\"do.it\",\"description\":\"Does\",\"inputSchema\":{\"$$schema\":\"x\",\"properties\":{\"a\":{}}}},{\"x\":1},{\"name\":\"bare\",\"inputSchema\":{}}],\"nextCursor\":\"2\"}}")
+    let .Some(.Response { response, .. }) = heard else { fail failed("no answer") }
+    let tools: Vec<RemoteTool> = []
+    let pages = mcp.client.PageCursorTracker.new() catch { error => fail client_error(error) }
+    let left_out: Vec<str> = []
+    let next = add_tools(mut tools, mut left_out, "my server", response, mut pages)?
+    assert left_out == ["tool missing string name"]
     assert tools.len() == 2 && next == .Some("2") && tools[0].id() == "mcp__my_server__do_it"
     assert tools[0].schema == "{\"properties\":{\"a\":{}},\"type\":\"object\"}" && tools[1].schema == "{\"type\":\"object\"}"
     assert tools[0].def().function.description.starts_with("[MCP my server] Does") && tools[1].def().function.description.starts_with("Call the 'bare' tool")
+    // A server that names the same page again would never end.
+    assert (try add_tools(mut tools, mut left_out, "my server", response, mut pages)).is_err()
 }
 
 test "results become text" {
@@ -108,7 +172,7 @@ priv fn program(name: str, script: str, kind: str) -> std.json.Value needs { std
 }
 
 test "both generations of servers are started, asked and ended" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-mcp")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = gambit.paths.join(dir.path(), "servers.json")

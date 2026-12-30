@@ -1,0 +1,106 @@
+/// Servers on the network from before 2026-07-28.
+namespace gambit.mcp
+
+/// Answers as a server with sessions does: nothing goes on without the one it gave. It already names
+/// one when it refuses the first question, but takes none with `initialize`.
+fn answer_old(ask: Ask) -> (u16, Vec<(str, str)>, str) {
+    let json: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let doc = std.json.Cursor.new(ask.body)
+    let id: Option<u64> = doc.opt_u64("id") ?? .None
+    let method: Option<str> = doc.opt_str("method") ?? .None
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":${id ?? 0}"
+    if method == .Some("server/discover") {
+        json.push(("Mcp-Session-Id", "early"))
+        return (200, json, "${head},\"error\":{\"code\":-32601,\"message\":\"no such method\"}}")
+    }
+    if method == .Some("initialize") && !header_of(ask, "Mcp-Session-Id").is_empty() {
+        return (400, json, "${head},\"error\":{\"code\":-32600,\"message\":\"no such session\"}}")
+    }
+    if method == .Some("initialize") {
+        json.push(("Mcp-Session-Id", "s-1"))
+        return (200, json, "${head},\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"old\",\"version\":\"1\"}}}")
+    }
+    if header_of(ask, "Mcp-Session-Id") != "s-1" || header_of(ask, "MCP-Protocol-Version") != "2025-06-18" {
+        return (400, json, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Server not initialized\"}}")
+    }
+    match method ?? "" {
+        "notifications/initialized" => (202, [], ""),
+        "tools/list" => (200, json, "${head},\"result\":{\"tools\":[{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"b\\u001bad\"}],\"nextCursor\":\"\"}}"),
+        // News come first, with a character that was cut in half.
+        "tools/call" => (200, [("Content-Type", "text/event-stream")], "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\ndata: ${head},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"fine\"},{\"type\":\"text\",\"text\":\"\\ud83d\"}]}}\n\n"),
+        _ => (200, json, "${head},\"error\":{\"code\":-32601,\"message\":\"no such method\"}}"),
+    }
+}
+
+test "an older server on the network is greeted, keeps its session and answers in a stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-mcp-old")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        write_server(file, "old", .Some(std.json.Value.parse("{\"name\":\"old\",\"type\":\"streamable-http\",\"url\":\"http://127.0.0.1:${port}/mcp\"}")?))?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let (names, called, listed, warned) = scope {
+            let server = fork { serve_fake(listener, Fake { port, is_old: true }, stop_path) }
+            let keeper = fork { provide { Gate.Open } { keep_links(state, queue, changed, []) } }
+            let hub = Hub { state, queue, changed }
+            let names: Vec<str> = hub.tools(file, { => false }).map { tool => tool.id() }
+            let called = hub.call(file, "old", "x", empty_object(), { => false }) catch { McpError { message } => text_answer("! ${message}") }
+            let listed: str = match try hub.manage(file, "list-mcp-prompts", "{\"serverName\":\"old\"}", { => false }) {
+                .Ok(_) => "",
+                .Err(error) => error.message.clone(),
+            }
+            // The list is read again, and the warning is not repeated.
+            hub.drop_link("old")
+            let _ = hub.tools(file, { => false })
+            let warned = hub.take_warnings()
+            hub.close()
+            std.sync.Channel.close(queue)
+            std.tasks.Task.join_ok(move keeper)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            (names, called.text, listed, warned)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert warned == ["MCP server 'old' has tools that cannot be used: tool 'bad' missing inputSchema"]
+        assert names == ["mcp__old__x"] && called.starts_with("fine\n") && listed == "no such method (-32601)"
+    }
+}
+
+test "a server of today is told in headers what a message is about" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-mcp-headers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let client = greeted(false)?
+        let params = with_entries(empty_object(), [("name", .Some(text_value("find"))), ("arguments", .Some(empty_object()))])
+        let _ = Question.Any { method: "tools/call", params, note: .None }.put(mut client)?
+        let _ = Question.Tools { cursor: .None }.put(mut client)?
+        let letters = client.take_outbound()
+        let said = scope {
+            let server = fork { serve_fake(listener, Fake { port, required_token: .Some("t") }, stop_path) }
+            let there = Server { name: "new", type: "streamable-http", url: .Some("http://127.0.0.1:${port}/mcp") }
+            let said: Vec<u16> = []
+            for letter in letters {
+                // The fake server refuses headers that do not fit the message.
+                let reply = try send(there, Posted { letter: letter.clone(), session: "s-1" }, .Some("t"), 5_000, { => false })
+                said.push(match reply { .Ok(received) => received.status, .Err(_) => 0 })
+            }
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            said
+        }
+        assert said == [200, 200]
+    }
+}

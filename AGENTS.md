@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-Gambit is a coding agent for the terminal, written in Blood 0.0.26 (https://github.com/anomalyco/blood). Read Blood's skill in `.agents/skills/blood` before you write code in it: the language is young and changes.
+Gambit is a coding agent for the terminal, written in Blood 0.0.27 (https://github.com/anomalyco/blood). Read Blood's skill in `.agents/skills/blood` before you write code in it: the language is young and changes.
 
 ## Project Structure
 

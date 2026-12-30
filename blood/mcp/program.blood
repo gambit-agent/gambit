@@ -1,16 +1,15 @@
 /// Servers that are programs, spoken to over their standard input and output, a message a line.
 namespace gambit.mcp
 
-struct Pipe {
-    program: gambit.pipes.Pipe,
-    /// Its tools are others than those last listed.
-    has_changed: bool = false,
+/// Sends what the link has to send, and takes in what comes within a moment.
+fn pass_on(mut program: gambit.pipes.Pipe, hub: Hub, number: u64) {
+    for letter in hub.take_outbound(number) {
+        program.send(std.text.from_utf8_lossy(letter.bytes))
+    }
+    for line in program.hear(LOOK_NS) {
+        hub.hear(number, line)
+    }
 }
-
-fn Pipe.send(mut pipe: Pipe, line: str) { pipe.program.send(line) }
-
-/// Reads what comes within a moment.
-fn Pipe.hear(mut pipe: Pipe, wait_ns: u64) -> Vec<Heard> { pipe.program.hear(wait_ns).map { line => read_message(line) } }
 
 /// How the program is started.
 fn program_of(server: Server) -> gambit.pipes.Program fails { McpError } {
@@ -21,54 +20,56 @@ fn program_of(server: Server) -> gambit.pipes.Program fails { McpError } {
     gambit.pipes.Program { name, args: (server.args ?? []).clone(), folder: (server.cwd ?? "").clone(), env: texts_in(server.env) }
 }
 
-/// Asks something of its own. Replies to others that come meanwhile are passed on.
-fn Pipe.ask(mut pipe: Pipe, hub: Hub, number: u64, method: str, params: str, limit_ms: u64) -> Result<str, McpError> {
-    let ticket = new_ticket(hub)
-    pipe.send(request_line(ticket, method, params))
+/// Asks something for the link itself. Replies to others that come meanwhile are left for them.
+fn ask_own(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, question: Question, limit_ms: u64) -> mcp.client.Response fails { McpError } {
+    let call = hub.put(number, question)?
     let end = now_ms() + limit_ms
-    let answer: Option<Result<str, McpError>> = .None
-    while answer.is_none() && pipe.program.is_open && now_ms() < end && !hub.is_stopped(number) {
-        for heard in pipe.hear(LOOK_NS) {
-            match heard {
-                .Answer { id, reply } => if id == ticket {
-                    answer = .Some(reply.clone())
-                } else {
-                    hub.deliver(number, id, reply)
-                },
-                .Asked(said) => pipe.send(said),
-                .ToolsChanged => pipe.has_changed = true,
-                .Nothing => (),
-            }
+    while program.is_open && now_ms() < end {
+        pass_on(mut program, hub, number)
+        if hub.take_reply(number, call) is .Some(reply) {
+            return reply.clone()?
         }
     }
-    if answer is .Some(reply) {
-        return reply.clone()
+    hub.give_up(number, call, true)
+    fail failed(if program.is_open { "it did not answer within ${limit_ms / 1_000} seconds" } else { program.last_words() })
+}
+
+/// Passes messages on until the greeting has gone a step further.
+fn await_step(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, limit_ms: u64) {
+    let asked = hub.phase(number)
+    let end = now_ms() + limit_ms
+    while program.is_open && now_ms() < end && hub.phase(number) == asked {
+        pass_on(mut program, hub, number)
     }
-    Result<str, McpError>.Err(failed(if pipe.program.is_open { "it did not answer '${method}' within ${limit_ms / 1_000} seconds" } else { pipe.program.last_words() }))
 }
 
 /// Finds out which generation the server is of, and says hello.
-fn Pipe.greet(mut pipe: Pipe, hub: Hub, number: u64) -> Era fails { McpError } {
-    let known = pipe.ask(hub, number, "server/discover", dress(empty_object(), .Modern), PROBE_MS)
-    if known is .Ok(answer) && answer.contains(MODERN) {
-        return .Modern
+fn greet(mut program: gambit.pipes.Pipe, hub: Hub, number: u64) fails { McpError } {
+    hub.greet(number)?
+    await_step(mut program, hub, number, PROBE_MS)
+    let .Some(call) = hub.greet_old(number)? else { return }
+    await_step(mut program, hub, number, START_MS)
+    if hub.phase(number) is .Ready { .. } {
+        return
     }
-    let _ = pipe.ask(hub, number, "initialize", hello().encode(), START_MS)?
-    pipe.send(notice_line("notifications/initialized", .None))
-    .Legacy
+    if program.is_open && hub.take_reply(number, call) is .Some(.Err(error)) {
+        fail error.clone()
+    }
+    fail failed(if program.is_open { "it did not say hello within ${START_MS / 1_000} seconds" } else { program.last_words() })
 }
 
-fn Pipe.list_tools(mut pipe: Pipe, hub: Hub, number: u64, name: str, era: Era) -> Vec<RemoteTool> fails { McpError } {
+fn list_tools(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, name: str) -> Vec<RemoteTool> fails { McpError } {
     let out: Vec<RemoteTool> = []
-    let params = empty_object()
-    for _ in 0..MAX_PAGES {
-        let page = pipe.ask(hub, number, "tools/list", dress(params, era), LIST_MS)?
-        let (tools, next) = read_tools(name, page)
-        out.append_move(tools)
-        let .Some(cursor) = next else { return out }
-        params = with_entries(empty_object(), [("cursor", .Some(text_value(cursor)))])
+    let left_out: Vec<str> = []
+    let pages = mcp.client.PageCursorTracker.new() catch { error => fail client_error(error) }
+    let cursor: Option<str> = .None
+    loop {
+        cursor = add_tools(mut out, mut left_out, name, ask_own(mut program, hub, number, .Tools { cursor }, LIST_MS)?, mut pages)?
+        if cursor.is_none() {
+            hub.tell_left_out(name, left_out)
+            return out
+        }
     }
-    out
 }
 
 /// Starts a program and passes messages on until it ends or is no longer wanted.
@@ -80,55 +81,34 @@ fn keep_program(hub: Hub, number: u64, server: Server, variables: Vec<(str, str)
         gambit.pipes.PipeError { message } => return hub.lose(number, server, message)
     }
     hub.state.with { mut state => state.programs += 1 }
-    let pipe = Pipe { program }
-    match try begin_program(mut pipe, hub, number, server) {
-        .Ok(era) => pass_messages(mut pipe, hub, number, server, era),
+    match try begin_program(mut program, hub, number, server) {
+        .Ok(_) => pass_messages(mut program, hub, number, server),
         .Err(error) => hub.lose(number, server, error.message),
     }
-    let Pipe { program, .. } = move pipe
     gambit.pipes.Pipe.end(move program)
     hub.state.with { mut state => state.programs -= 1 }
     hub.changed.ring()
 }
 
-fn begin_program(mut pipe: Pipe, hub: Hub, number: u64, server: Server) -> Era needs { Gate } fails { McpError } {
-    let era = pipe.greet(hub, number)?
-    hub.admit_tools(number, server, pipe.list_tools(hub, number, server.name, era)?)
-    if era == Era.Modern {
-        // Older servers tell of changes without being asked. There is no reply to this.
-        pipe.send(request_line(new_ticket(hub), "subscriptions/listen", dress(with_entries(empty_object(), [("notifications", .Some(with_entries(empty_object(), [("toolsListChanged", .Some(.Bool(true)))])))]), era)))
-    }
-    hub.state.with { mut state =>
-        if find_link(state, number) is .Some(i) {
-            state.links[i].era = era
-        }
+fn begin_program(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, server: Server) needs { Gate } fails { McpError } {
+    greet(mut program, hub, number)?
+    hub.admit_tools(number, server, list_tools(mut program, hub, number, server.name)?)
+    if hub.phase(number) is .Ready { era: .Modern, .. } {
+        // Older servers tell of changes without being asked. The reply only comes at the end.
+        let _ = hub.put(number, .Changes)?
     }
     hub.set_state(number, .Ready)
-    era
 }
 
-fn pass_messages(mut pipe: Pipe, hub: Hub, number: u64, server: Server, era: Era) needs { Gate } {
-    while pipe.program.is_open && !hub.is_stopped(number) {
-        let letters: Vec<Outgoing> = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.take(mut state.links[i].outbox) } else { [] } }
-        for letter in letters {
-            pipe.send(letter.line)
-        }
-        for heard in pipe.hear(LOOK_NS) {
-            match heard {
-                .Answer { id, reply } => hub.deliver(number, id, reply),
-                .Asked(answer) => pipe.send(answer),
-                .ToolsChanged => pipe.has_changed = true,
-                .Nothing => (),
-            }
-        }
-        if pipe.has_changed {
-            pipe.has_changed = false
-            if (try pipe.list_tools(hub, number, server.name, era)) is .Ok(tools) {
-                hub.admit_tools(number, server, tools)
-            }
+fn pass_messages(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, server: Server) needs { Gate } {
+    while program.is_open && !hub.is_stopped(number) {
+        pass_on(mut program, hub, number)
+        let has_changed = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.replace(mut state.links[i].has_changed, false) } else { false } }
+        if has_changed && (try list_tools(mut program, hub, number, server.name)) is .Ok(tools) {
+            hub.admit_tools(number, server, tools)
         }
     }
-    if !pipe.program.is_open {
-        hub.lose(number, server, pipe.program.last_words())
+    if !program.is_open {
+        hub.lose(number, server, program.last_words())
     }
 }

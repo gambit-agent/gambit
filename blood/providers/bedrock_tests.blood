@@ -138,33 +138,35 @@ test "Bedrock exceptions map to retries that schedule knows, and names it carrie
 }
 
 test "Bedrock requests are signed with SigV4 or a bearer key, and model ids are one path segment" {
-    provide { std.sys.Clock.Fixed } {
-        let access = Access {
-            base_url: "http://127.0.0.1:9",
-            access_key: "AKIDBEDROCKEXAMPLE",
-            secret_key: "bedrockSecretEXAMPLEKEY1234567890",
-            aws_region: "us-east-1",
+    provide { crypto.Unaudited } {
+        provide { std.sys.Clock.Fixed } {
+            let access = Access {
+                base_url: "http://127.0.0.1:9",
+                access_key: "AKIDBEDROCKEXAMPLE",
+                secret_key: "bedrockSecretEXAMPLEKEY1234567890",
+                aws_region: "us-east-1",
+            }
+            let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+            let request = ChatRequest { model: model.id(), messages: [user_message("hi")] }
+            let ready = bedrock_request(access, request, model)?
+            assert ready.url == "http://127.0.0.1:9/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream"
+            let body = match ready.body {
+                .Json { data } => data.clone(),
+                _ => "",
+            }
+            let auth = ready.headers.get("authorization") ?? ""
+            let signing = AwsSigning { access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", region_name: "us-east-1", service: "bedrock" }
+            let expected = sign_v4("POST", "/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream", "", [("host", "127.0.0.1:9"), ("x-amz-date", "19700101T000000Z")], body, signing, "19700101T000000Z")?
+            assert auth == expected && auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDBEDROCKEXAMPLE/19700101/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-date, Signature=")
+            // A Bedrock API key goes in the Authorization header, with no signing.
+            let bearer = Access { base_url: "http://127.0.0.1:9", key: "bedrock-api-key", aws_region: "us-east-1" }
+            let sent = bedrock_request(bearer, request, model)?
+            assert sent.headers.get("authorization") == .Some("Bearer bedrock-api-key") && sent.headers.get("x-amz-date").is_none()
+            // An ARN with slashes and colons stays one segment in both the URL and the signature.
+            let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+            let arn_request = bedrock_request(Access { base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", aws_region: "us-east-1" }, ChatRequest { model: "bedrock:${arn}", messages: [user_message("hi")] }, model_name("bedrock:${arn}"))?
+            assert arn_request.url.contains("/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream")
         }
-        let model = model_name("bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0")
-        let request = ChatRequest { model: model.id(), messages: [user_message("hi")] }
-        let ready = bedrock_request(access, request, model)?
-        assert ready.url == "http://127.0.0.1:9/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream"
-        let body = match ready.body {
-            .Json { data } => data.clone(),
-            _ => "",
-        }
-        let auth = ready.headers.get("authorization") ?? ""
-        let signing = AwsSigning { access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", region_name: "us-east-1", service: "bedrock" }
-        let expected = sign_v4("POST", "/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream", "", [("host", "127.0.0.1:9"), ("x-amz-date", "19700101T000000Z")], body, signing, "19700101T000000Z")
-        assert auth == expected && auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDBEDROCKEXAMPLE/19700101/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-date, Signature=")
-        // A Bedrock API key goes in the Authorization header, with no signing.
-        let bearer = Access { base_url: "http://127.0.0.1:9", key: "bedrock-api-key", aws_region: "us-east-1" }
-        let sent = bedrock_request(bearer, request, model)?
-        assert sent.headers.get("authorization") == .Some("Bearer bedrock-api-key") && sent.headers.get("x-amz-date").is_none()
-        // An ARN with slashes and colons stays one segment in both the URL and the signature.
-        let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-        let arn_request = bedrock_request(Access { base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", aws_region: "us-east-1" }, ChatRequest { model: "bedrock:${arn}", messages: [user_message("hi")] }, model_name("bedrock:${arn}"))?
-        assert arn_request.url.contains("/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream")
     }
 }
 
@@ -216,7 +218,7 @@ priv fn bedrock_frames(events: Vec<(str, str)>) -> Vec<u8> {
 }
 
 test "Bedrock streams through event frames cut across reads, with tool calls in pieces" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let stream_bytes = bedrock_frames([
@@ -255,7 +257,7 @@ test "Bedrock streams through event frames cut across reads, with tool calls in 
 }
 
 test "a busy Bedrock answer is tried again, and an exception in the middle ends the answer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let access = Access {
@@ -313,7 +315,7 @@ test "a busy Bedrock answer is tried again, and an exception in the middle ends 
 }
 
 test "Bedrock lists foundation models and inference profiles what the account may use" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -364,7 +366,7 @@ test "Bedrock lists foundation models and inference profiles what the account ma
 }
 
 test "a Bedrock answer that ends without messageStop is an error, not a turn" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", key: "bedrock-api-key", aws_region: "us-east-1" }
@@ -407,7 +409,7 @@ test "Bedrock refuses a region that could change its host name" {
     for bad in ["", "us-east-1.evil.com", "us/east", "us east", "us-east-1#", "us-\u{00E9}ast-1"] {
         assert region_problem(bad).is_some()
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live } {
         let bad = Access { base_url: "http://127.0.0.1:1", key: "bedrock-api-key", aws_region: "bad.region", control_url: "http://127.0.0.1:1" }
         let listed = try bedrock_list_models(bad)
         assert listed.is_err() && listed.err() is .Some(.Refused { detail, .. }) && detail.contains("not valid")
