@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit update` only takes versions that follow Semantic Versioning: no underscores, and no zeros in front of a number.
 
 ### Fixed
-- OpenRouter models offer the reasoning efforts their list gives them — `max` among them for `deepseek/deepseek-v4.1-flash-1214` — and the effort chosen there is sent as it is instead of being brought down to `xhigh`. An effort left from another model is brought to the nearest one the list names, and editors show the one that is sent.
+- OpenRouter models offer the reasoning efforts their list gives them — `max` among them for `deepseek/deepseek-v4.1-flash-1214` — and the effort chosen there is sent as it is instead of being brought down to `xhigh`. An effort left from another model is brought to the nearest one the list names, and the terminal and editors show the one that is sent. A model whose list names no efforts can only be turned on and off, and one that always thinks is not offered `none`.
 
 ### Security
 - The page that ends an MCP sign-in ignores addresses that name the state or the code twice.
