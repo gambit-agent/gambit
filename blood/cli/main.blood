@@ -175,8 +175,10 @@ fn run_with_agents(
     let tally = std.sync.Mutex.new(gambit.usage.Tally.new())
     let news = std.sync.Channel.new<gambit.agent.News>(0)
     let asks = std.sync.Channel.new<gambit.agent.Ask>(0)
-    // Nobody watches the agents here.
-    std.sync.Channel.close(news)
+    let is_followed = settings.format is .Stream && settings.verbose
+    if !is_followed {
+        std.sync.Channel.close(news)
+    }
     let links = std.sync.Mutex.new(gambit.mcp.HubState.in_dir(ready.data_dir))
     let calls = std.sync.Channel.new<u64>(0)
     let linked = gambit.bell.Bell.new()
@@ -192,6 +194,7 @@ fn run_with_agents(
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
         let clerk = fork { answer_agents(settings, ready.judge, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }, watching) }
+        let printer = fork { if is_followed { print_events(settings, session.id, gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }) } }
         let board = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }
         ready.open_board(board, session)
         // The prompt says it already.
@@ -211,6 +214,8 @@ fn run_with_agents(
         std.tasks.Task.join_ok(move clerk)
         std.tasks.Task.join_ok(move keeper)
         std.tasks.Task.join_ok(move linguist)
+        std.sync.Channel.close(news)
+        std.tasks.Task.join_ok(move printer)
         outcome
     }
     let _ = std.sync.Mutex.into_inner(move state)

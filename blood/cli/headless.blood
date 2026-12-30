@@ -140,7 +140,13 @@ pub layer Headless(
         }
         match settings.format {
             .Text => show_text(settings.verbose, event),
-            .Stream => show_stream(settings, session.id, event),
+            .Stream => if settings.verbose {
+                // `print_events` prints this too, or parts of lines could get mixed up.
+                let is_taken = board is .Some(shared) && shared.news.try_send(gambit.agent.News { id: "", event: event.clone() }).is_ok()
+                if !is_taken {
+                    show_stream(settings, session.id, .None, event)
+                }
+            },
             .Json => (),
         }
     }
@@ -169,12 +175,20 @@ fn show_text(verbose: bool, event: gambit.agent.Event) needs { std.sys.Stdio } {
     }
 }
 
-fn show_stream(settings: RunSettings, session_id: str, event: gambit.agent.Event) needs { std.sys.Stdio } {
-    if !settings.verbose {
-        return
+/// Prints what the conversation and its agents do, until the news end.
+fn print_events(settings: RunSettings, session_id: str, board: gambit.agent.Board) needs { std.sys.Stdio } {
+    loop {
+        let news = board.news.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let agent: Option<gambit.agent.Task> = if news.id.is_empty() { .None } else { board.task(news.id) }
+        show_stream(settings, session_id, agent, news.event)
     }
+}
+
+/// `agent` did it, or the conversation itself.
+fn show_stream(settings: RunSettings, session_id: str, agent: Option<gambit.agent.Task>, event: gambit.agent.Event) needs { std.sys.Stdio } {
+    let (agent_id, title): (Option<str>, Option<str>) = if agent is .Some(task) { (.Some(task.id.clone()), .Some(task.title.clone())) } else { (.None, .None) }
     match event {
-        .Text(text) => if settings.partial {
+        .Text(text) => if settings.partial && agent.is_none() {
             print_line(DeltaEvent { session_id: session_id.clone(), message_id: session_id.clone(), event: DeltaBody { delta: TextDelta { text: text.clone() } } })
         },
         .ToolStart { call, .. } => print_line(ToolUseEvent {
@@ -182,12 +196,16 @@ fn show_stream(settings: RunSettings, session_id: str, event: gambit.agent.Event
             id: call.id.clone(),
             name: call.function.name.clone(),
             input: std.json.Value.parse(call.function.arguments) ?? std.json.object().finish(),
+            agent_id,
+            agent: title,
         }),
         .ToolEnd { call, output, status, .. } => print_line(ToolResultEvent {
             session_id: session_id.clone(),
             tool_use_id: call.id.clone(),
             is_error: status != gambit.agent.ToolStatus.Completed,
             content: output.clone(),
+            agent_id,
+            agent: title,
         }),
         _ => (),
     }

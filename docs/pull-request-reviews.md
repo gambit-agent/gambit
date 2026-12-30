@@ -2,7 +2,7 @@
 
 [review.yml](../.github/workflows/review.yml) runs `/review` on a pull request in GitHub Actions and posts the result as one comment. It updates that comment when new commits are pushed. It never approves, blocks, merges or changes anything.
 
-A review that takes longer than 25 minutes is ended: the job fails, and the comment says so. The log of the job shows every tool that Gambit used, with `>` when it began and `<` when it ended.
+A review that takes longer than 25 minutes is ended: the job fails, and the comment says so. The log of the job shows every tool that Gambit and its agents use, with `>` when it begins and `<` when it ends. Gambit 0.30.0 and older only tell of `review` itself, and not of what its agents do.
 
 ## Set it up
 
