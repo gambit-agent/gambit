@@ -31,7 +31,7 @@ To decide yourself when it changes, put a commit in place of `main` **and** set 
       gambit-version: 0.30.0
 ```
 
-Without the secret, nothing is reviewed and no check fails.
+Without the secret `OPENROUTER_API_KEY`, nothing is reviewed and no check fails.
 
 | Input | Repository variable | Default |
 | --- | --- | --- |
@@ -41,6 +41,29 @@ Without the secret, nothing is reviewed and no check fails.
 
 It needs a Gambit release that has `/review`. What to look for belongs in `AGENTS.md`, or in `REVIEW.md` for rules that only concern reviews. Both are read from the default branch, so a pull request cannot change the rules it is reviewed by.
 
+## Post as your own app
+
+The comment comes from `github-actions`. For a name and picture of its own, let a GitHub App write it. In Gambit's repository that is `gambit-agent`.
+
+1. Make a GitHub App under Settings, Developer settings. It needs the repository permission **Pull requests: Read and write**, and no webhook.
+2. Install it on the repository. Do this first: with a key but without the installation, the comment fails.
+3. Generate a private key on the page of the app, save both, and delete the file:
+
+```bash
+gh variable set GAMBIT_APP_CLIENT_ID --body "<client ID>"
+gh secret set GAMBIT_APP_PRIVATE_KEY < your-key.pem
+```
+
+In PowerShell, the last line is `Get-Content -Raw your-key.pem | gh secret set GAMBIT_APP_PRIVATE_KEY`.
+
+In another repository than Gambit's, pass the key on in `gambit-review.yml` as well, below `OPENROUTER_API_KEY`:
+
+```yaml
+      GAMBIT_APP_PRIVATE_KEY: ${{ secrets.GAMBIT_APP_PRIVATE_KEY }}
+```
+
+A pull request that already has a comment from `github-actions` gets one new comment from the app. The old one stays as it is.
+
 ## What it does not review
 
 - **Drafts**, until they are ready.
@@ -48,7 +71,7 @@ It needs a Gambit release that has `/review`. What to look for belongs in `AGENT
 
 ## Why it is built this way
 
-The job that reviews can read the repository and nothing else, and git keeps no token there. The job that writes the comment runs nothing of the change. The key is removed from the comment in case a command printed it. Whoever can push a branch to the repository can also change its workflows, so the key is as safe as the people who can push: that is why it should have its own credit limit.
+The job that reviews can read the repository and nothing else, and git keeps no token there. The job that writes the comment runs nothing of the change, and only that job gets the key of the app. The OpenRouter key is removed from the comment in case a command printed it. Whoever can push a branch to the repository can also change its workflows, so both keys are as safe as the people who can push: that is why the OpenRouter key should have its own credit limit, and the app no more than the one permission.
 
 ## Without GitHub Actions
 
