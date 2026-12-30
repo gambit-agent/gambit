@@ -1,0 +1,294 @@
+/// Pull requests: finding one, and getting its commits. Nothing of it touches the user's files or
+/// branches: the reviewers get a checkout of their own.
+namespace gambit.review
+
+const FETCH_LIMIT_NS: u64 = 120_000_000_000
+const ASK_LIMIT_NS: u64 = 20_000_000_000
+/// More files than this would not fit into a command.
+const MAX_ASKED: u64 = 200
+
+/// A pull request as the user names it.
+@derive(std.Eq, std.Show)
+struct Named {
+    /// Empty when only a number was given.
+    host: str = "",
+    /// `owner/name`, or empty.
+    repository: str = "",
+    number: u64,
+}
+
+fn number_in(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' {
+            return .None
+        }
+    }
+    let number = std.num.parse_u64(text) ?? return .None
+    if number == 0 { .None } else { .Some(number) }
+}
+
+/// Reads `https://github.com/owner/name/pull/12`, also with what follows it in a browser, and `#12`.
+fn read_named(text: str) -> Option<Named> {
+    let word = text.trim()
+    if word.starts_with("#") {
+        return .Some(Named { number: number_in(word[1..]) ?? return .None })
+    }
+    let at = if word.starts_with("https://") { 8 } else if word.starts_with("http://") { 7 } else { return .None }
+    let rest = word[at..].clone()
+    for mark in ["?", "#"] {
+        rest = rest[0..rest.find(mark) ?? rest.len()].clone()
+    }
+    let parts = rest.split("/")
+    if parts.len() < 5 || parts[3] != "pull" || !is_name(parts[1]) || !is_name(parts[2]) || parts[0].is_empty() {
+        return .None
+    }
+    .Some(Named { host: parts[0].lower(), repository: "${parts[1]}/${parts[2]}", number: number_in(parts[4]) ?? return .None })
+}
+
+/// Whether GitHub allows it as the name of an owner or a repository. It becomes part of an address.
+fn is_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' {
+            return false
+        }
+    }
+    !text.is_empty() && text != "." && text != ".."
+}
+
+/// Host and `owner/name` of the address of a remote, such as `git@github.com:owner/name.git`.
+fn read_address(address: str) -> Option<(str, str)> {
+    let rest = address.trim().clone()
+    if rest.contains("://") {
+        rest = rest[(rest.find("://") ?? 0) + 3..].clone()
+    } else {
+        let colon = rest.find(":") ?? return .None
+        if rest[0..colon].contains("/") {
+            return .None
+        }
+        rest = "${rest[0..colon]}/${rest[colon + 1..]}"
+    }
+    if rest.ends_with("/") {
+        rest = rest[0..rest.len() - 1].clone()
+    }
+    let first = rest.find("/") ?? return .None
+    if rest[0..first].contains("@") {
+        rest = rest[(rest.find("@") ?? 0) + 1..].clone()
+    }
+    let parts = rest.split("/")
+    if parts.len() != 3 {
+        return .None
+    }
+    let host = parts[0][0..parts[0].find(":") ?? parts[0].len()].lower()
+    let name = if parts[2].ends_with(".git") { parts[2][0..parts[2].len() - 4].clone() } else { parts[2].clone() }
+    if host.is_empty() || !is_name(parts[1]) || !is_name(name) { .None } else { .Some((host, "${parts[1]}/${name}")) }
+}
+
+/// A remote of the repository.
+struct Remote {
+    name: str,
+    host: str,
+    repository: str,
+}
+
+fn remotes_of(root: str, git: gambit.sandbox.Git) -> Vec<Remote> needs { std.sys.Process } fails { GitTrouble } {
+    let out: Vec<Remote> = []
+    for line in read_git(root, ["remote", "-v"], git)?.lines() {
+        let at = line.find("\t") ?? continue
+        let address = line[at + 1..]
+        if !address.ends_with(" (fetch)") {
+            continue
+        }
+        let (host, repository) = read_address(address[0..address.len() - 8]) ?? ("", "")
+        out.push(Remote { name: line[0..at].clone(), host, repository })
+    }
+    out
+}
+
+/// The remote a pull request is in. Of a number alone, the one that pull requests go to as a rule.
+fn remote_for(remotes: Vec<Remote>, named: Named) -> Option<Remote> {
+    if named.repository.is_empty() {
+        for name in ["upstream", "origin"] {
+            if remotes.find_index({ one => one.name == name }) is .Some(at) {
+                return .Some(remotes[at].clone())
+            }
+        }
+        return if remotes.len() == 1 { .Some(remotes[0].clone()) } else { .None }
+    }
+    let at = remotes.find_index({ one => one.host == named.host && one.repository.lower() == named.repository.lower() }) ?? return .None
+    .Some(remotes[at].clone())
+}
+
+/// What GitHub says about a pull request.
+@derive(std.Eq, std.Show)
+struct Told {
+    head: str,
+    base_branch: str,
+    base: str,
+    is_open: bool,
+    /// Whoever wrote it can push to the repository itself.
+    is_own: bool,
+}
+
+fn text_in(value: std.json.Value, path: [str]) -> str {
+    let at = value.clone()
+    for name in path {
+        at = (at.get_view(name) ?? return "").to_owned()
+    }
+    (at.as_str() ?? "").clone()
+}
+
+fn read_told(answer: str) -> Option<Told> {
+    let value = std.json.Value.parse(answer) ?? return .None
+    let told = Told {
+        head: text_in(value, ["head", "sha"]), base_branch: text_in(value, ["base", "ref"]), base: text_in(value, ["base", "sha"]),
+        is_open: text_in(value, ["state"]) == "open",
+        // The repository of a fork can be gone.
+        is_own: !text_in(value, ["base", "repo", "full_name"]).is_empty() && text_in(value, ["head", "repo", "full_name"]) == text_in(value, ["base", "repo", "full_name"]),
+    }
+    if told.head.is_empty() || told.base_branch.is_empty() { .None } else { .Some(told) }
+}
+
+/// Asks GitHub through its own program, when that is installed and signed in. Without it, git alone
+/// tells enough for most pull requests.
+fn ask_github(remote: Remote, number: u64, git: gambit.sandbox.Git) -> Option<Told> needs { std.sys.Fs, std.sys.Process } {
+    if remote.repository.is_empty() || git.variables.is_empty() {
+        return .None
+    }
+    let program = gambit.pipes.find_program("gh", git.variables) ?? return .None
+    if program.lower().ends_with(".cmd") || program.lower().ends_with(".bat") {
+        return .None
+    }
+    let cmd = std.sys.command(program)
+    for arg in ["api", "--hostname", remote.host.clone(), "repos/${remote.repository}/pulls/${number}"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let env: Vec<str> = git.variables.map { pair => "${pair.0}=${pair.1}" }
+    env.push("GH_PROMPT_DISABLED=1")
+    env.push("NO_COLOR=1")
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, ASK_LIMIT_NS)
+    let done = (try std.sys.Process.run_status(cmd)).ok() ?? return .None
+    if done.timed_out || !(done.status is .Code(0)) { .None } else { read_told(done.stdout) }
+}
+
+/// A git command that asks the remote.
+fn ask_remote(root: str, remote: Remote, args: Vec<str>, git: gambit.sandbox.Git) -> str needs { std.sys.Process } fails { GitTrouble } {
+    let run = gambit.sandbox.run_git_online(root, args, FETCH_LIMIT_NS, git)
+    let where = "the remote ${remote.name}"
+    if !run.error.is_empty() {
+        fail GitTrouble { message: "git: ${run.error}" }
+    }
+    if run.timed_out {
+        fail GitTrouble { message: "${where} did not answer in time." }
+    }
+    if run.code != 0 {
+        let lines = run.stderr.trim().lines()
+        fail GitTrouble { message: "${where} said: ${if lines.is_empty() { "nothing" } else { lines[lines.len() - 1].clone() }}" }
+    }
+    run.stdout
+}
+
+/// The branch as it was before `head` was merged into it, or empty when there is no merge that says so.
+fn before_merge(root: str, head: str, tip: str, git: gambit.sandbox.Git) -> str needs { std.sys.Process } fails { GitTrouble } {
+    // The oldest commit that joins the two.
+    let merges = read_git(root, ["log", "--ancestry-path", "--merges", "--topo-order", "--reverse", "--format=%P", "${head}..${tip}"], git)?.lines()
+    if merges.is_empty() { "" } else { merges[0].split(" ")[0].clone() }
+}
+
+/// The first lines of those of `files` that may be generated code, as they are in a commit.
+fn marked_heads(root: str, commit: str, files: Vec<str>, git: gambit.sandbox.Git) -> Vec<(str, str)> needs { std.sys.Process } fails { GitTrouble } {
+    if files.is_empty() || files.len() > MAX_ASKED {
+        return []
+    }
+    let args: Vec<str> = ["grep", "-l", "-i", "-E", "-e", "generated", commit.clone(), "--"]
+    for file in files {
+        args.push(":(literal)${file}")
+    }
+    let out: Vec<(str, str)> = []
+    for line in (ask_git(root, args, git)? ?? "").lines() {
+        let file = line[std.num.min(line.len(), commit.len() + 1)..].clone()
+        let text = ask_git(root, ["show", "${commit}:${file}"], git)? ?? ""
+        out.push((file, text[0..text.floor_char_boundary(std.num.min(MAX_HEAD, text.len()))].clone()))
+    }
+    out
+}
+
+/// Whether the commit is what is in the working tree, with nothing changed.
+fn is_checked_out(root: str, commit: str, git: gambit.sandbox.Git) -> bool needs { std.sys.Process } fails { GitTrouble } { ask_git(root, ["rev-parse", "HEAD"], git)? == .Some(commit.clone()) && ask_git(root, ["status", "--porcelain", "--untracked-files=no"], git)? == .Some("") }
+
+/// What a remote says a name stands for, or empty.
+fn tip_of(heads: Vec<(str, str)>, name: str) -> str { if heads.find_index({ one => one.0 == name }) is .Some(at) { heads[at].1.clone() } else { "" } }
+
+fn pull_target(root: str, named: Named, git: gambit.sandbox.Git) -> Found needs { std.sys.Fs, std.sys.Process } fails { GitTrouble } {
+    let remotes = remotes_of(root, git)?
+    let .Some(remote) = remote_for(remotes, named) else {
+        let known: Vec<str> = remotes.filter({ one => !one.repository.is_empty() }).map { one => one.repository.clone() }
+        return .Not {
+            text: if named.repository.is_empty() { "#${named.number} needs a remote called origin or upstream. Give the address of the pull request instead." } else { "This pull request belongs to ${named.repository}, but this folder ${if known.is_empty() { "has no remote on GitHub" } else { "belongs to ${std.text.join(known, ", ")}" }}. Open Gambit in a clone of ${named.repository}." },
+            is_error: true,
+        }
+    }
+    // All of it, wherever in the repository Gambit was opened.
+    let top = read_git(root, ["rev-parse", "--show-toplevel"], git)?.trim().clone()
+    let pull = "refs/pull/${named.number}/head"
+    let told = ask_github(remote, named.number, git)
+    let heads: Vec<(str, str)> = []
+    for line in ask_remote(top, remote, ["ls-remote", "--quiet", remote.name.clone(), pull.clone(), "refs/heads/*"], git)?.lines() {
+        let at = line.find("\t") ?? continue
+        heads.push((line[at + 1..].clone(), line[0..at].clone()))
+    }
+    let head = tip_of(heads, pull)
+    if head.is_empty() {
+        return .Not { text: "${if remote.repository.is_empty() { "The remote ${remote.name}" } else { remote.repository.clone() }} has no pull request #${named.number}.", is_error: true }
+    }
+    let default = default_branch(top, git)?
+    let slash = if default.contains("/") { (default.find("/") ?? 0) + 1 } else { 0 }
+    let branch = if told is .Some(known) { known.base_branch.clone() } else { default[slash..].clone() }
+    let tip = tip_of(heads, "refs/heads/${branch}")
+    let wanted: Vec<str> = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", remote.name.clone(), pull]
+    if !tip.is_empty() {
+        wanted.push("refs/heads/${branch}")
+    }
+    let _ = ask_remote(top, remote, wanted, git)?
+    // A branch it went into can be gone. GitHub still knows the commit.
+    let base = if tip.is_empty() { if told is .Some(known) { known.base.clone() } else { "" } } else { tip.clone() }
+    if commit_of(top, head, git)?.is_none() || base.is_empty() || commit_of(top, base, git)?.is_none() {
+        return .Not { text: "Could not get the commits of pull request #${named.number}, or of the branch it goes into. Try again, or check it out and use /review <branch>.", is_error: true }
+    }
+    let rules_from = base.clone()
+    // What was merged differs from the branch it went into in nothing any more.
+    let is_merged = ask_git(top, ["merge-base", "--is-ancestor", head.clone(), base.clone()], git)?.is_some()
+    let before = if is_merged { before_merge(top, head, base, git)? } else { "" }
+    if !before.is_empty() {
+        base = before
+    } else if told is .Some(known) && !known.is_open && commit_of(top, known.base, git)?.is_some() {
+        base = known.base.clone()
+    }
+    let from = ask_git(top, ["merge-base", base, head.clone()], git)? ?? ""
+    if from.is_empty() {
+        return .Not { text: "Pull request #${named.number} has no commit in common with ${branch}.", is_error: true }
+    }
+    if from == head {
+        return nothing(" for pull request #${named.number}: all of it is in ${branch}, and git does not tell since when. With GitHub's program gh installed and signed in, Gambit can ask.")
+    }
+    let change = read_change(top, .Some([from.clone(), head.clone()]), "", false, git)?
+    if change.files.is_empty() {
+        return nothing(" for pull request #${named.number}: it has no file changes.")
+    }
+    // Only people who can push get a branch of the repository, and what was merged was accepted by them.
+    let is_own = is_merged || (if told is .Some(known) { known.is_own } else { heads.any({ one => one.0.starts_with("refs/heads/") && one.1 == head }) })
+    let name = "pull request #${named.number}${if remote.repository.is_empty() { "" } else { " of ${remote.repository}" }}"
+    let label = if is_own { name } else { "${name}, by someone who cannot push there, so it was only read and nothing of it was run" }
+    let found = make_target(top, change, label, "git diff ${from} ${head}", "", false, .Some(marked_heads(top, head, change.files, git)?))
+    match found {
+        .Ready { target, .. } => {
+            let source = Pull { number: named.number, from, head: head.clone(), is_own, is_here: is_own && is_checked_out(top, head, git)? }
+            .Ready { target: Target { pull: .Some(source), ..target.clone() }, rules: rules_at(top, RulesPlace { commit: rules_from, name: branch }, target, git)? }
+        }
+        .Not { .. } => found,
+    }
+}
+
+/// Whether the target of a review is a pull request, which has to be fetched.
+pub fn names_pull(wanted: str) -> bool { read_named(wanted).is_some() || number_in(wanted.trim()).is_some() }

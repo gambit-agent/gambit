@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`/review` takes a pull request on GitHub**, by its address or its number: `/review https://github.com/owner/name/pull/12` or `/review #12`. The reviewers get a checkout of their own, so your files and your branch stay as they are. Of a pull request by someone who cannot push to the repository, nothing is run. See [docs/review.md](docs/review.md#pull-requests).
+
 ## [0.31.0] — 2026-12-30
 
 ### Added

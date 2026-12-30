@@ -13,12 +13,25 @@
 | `/review main` | The commits of this branch that are not in that ref |
 | `/review <commit>`, `/review abc123..HEAD` | One commit; a range |
 | `/review src/teams` | A path |
+| `/review https://github.com/owner/name/pull/12`, `/review #12` | [A pull request](#pull-requests) on GitHub |
 | `/review all [target]` | Also lists minor and existing findings |
 | `/review deep [target]` | Five reviewers that look further |
 | `/review fix [target]` | Reviews, then fixes the confirmed important findings. A fresh agent checks each one once |
 | `/review help` | Explains this |
 
 When a word could be a ref and a path, the report says how it was understood. A command of your own named `review` wins over the built-in one.
+
+## Pull requests
+
+`/review` with the address or the number of a pull request reviews it without changing your files or your branch. Git fetches its commits, the reviewers get a checkout of their own in `~/.gambit/worktrees`, and that is removed afterwards. It also works for one that is merged or closed.
+
+- Open Gambit in a clone of the repository the pull request belongs to. A number alone means the remote `upstream`, or else `origin`.
+- The folder has to be trusted, because git runs what the settings of the repository say when it fetches. With `gambit -p`, use `--trust`.
+- **Of a pull request by someone who cannot push to the repository, nothing is run.** Its reviewers can only read and search its files, without commands and without the web, because its code could be made to do harm. The result says so. To have commands run as well, check it out yourself and use `/review <branch it goes into>`.
+- Of others, reviewers can run commands as in any review. Installed dependencies are missing in their checkout, so some tests may not run there.
+- When GitHub's program `gh` is installed and signed in, Gambit asks it which branch the pull request goes into. Without it, that is taken to be the default branch.
+- `/review fix` needs the pull request to be checked out, for example with `gh pr checkout 12`.
+- Nothing is posted on GitHub. For comments on every pull request, see [Reviewing pull requests](pull-request-reviews.md).
 
 ## What reviewers look for
 

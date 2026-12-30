@@ -1169,7 +1169,7 @@ pub fn git_command(root: str, args: Vec<str>) -> std.sys.Command { git_command_i
 /// because the repository says which program connects. With `set`, and with `settings` added to those
 /// that the user gives git through the environment. Names of drivers and hooks may hold a `=`, which
 /// `-c` would cut in two.
-fn child_env(git: Git, set: Vec<(str, str)>, settings: Vec<(str, str)>) -> Option<Vec<str>> {
+fn child_env(git: Git, set: Vec<(str, str)>, settings: Vec<(str, str)>, protocols: str = "none") -> Option<Vec<str>> {
     if git.variables.is_empty() {
         return .None
     }
@@ -1182,7 +1182,7 @@ fn child_env(git: Git, set: Vec<(str, str)>, settings: Vec<(str, str)>) -> Optio
             env.push("${key}=${value}")
         }
     }
-    env.push("GIT_ALLOW_PROTOCOL=none")
+    env.push("GIT_ALLOW_PROTOCOL=${protocols}")
     for (key, value) in set {
         env.push("${key}=${value}")
     }
@@ -1324,6 +1324,24 @@ pub fn run_git_with_filters(root: str, args: Vec<str>, common_dir: str, git: Git
     let off: Vec<(str, str)> = names_in(root, "hook", git, set).map { name => ("hook.${name}.enabled", "false") }
     let cmd = git_build(root, [], args, .Real, git.program)
     cmd.env = child_env(git, set, off)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(output) => output_to_run(output),
+        .Err(failed) => GitRun { error: "${std.text.show(failed.kind)}" },
+    }
+}
+
+/// Runs a git command that asks a remote, because the user has asked for something from there. The
+/// settings of the repository say which program connects, so this is only for a folder the user
+/// trusts. Nobody is asked for a password: the terminal belongs to Gambit.
+pub fn run_git_online(root: str, args: Vec<str>, limit_ns: u64, git: Git) -> GitRun needs { std.sys.Process } {
+    let set: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")]
+    let has_own = git.variables.any({ pair => pair.0 == "GIT_SSH_COMMAND" || pair.0 == "GIT_SSH" }) || run_git_in(root, [], ["config", "--get", "core.sshCommand"], limit_ns, git).code == 0
+    if !has_own {
+        set.push(("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"))
+    }
+    let cmd = git_build(root, [], args, .Real, git.program)
+    cmd.env = child_env(git, set, [], "https:http:ssh:file")
+    std.sys.timeout(mut cmd, limit_ns)
     match try std.sys.Process.run_status(cmd) {
         .Ok(output) => output_to_run(output),
         .Err(failed) => GitRun { error: "${std.text.show(failed.kind)}" },
