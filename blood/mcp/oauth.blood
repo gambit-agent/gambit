@@ -281,14 +281,43 @@ pub fn canonical_resource(url: str) -> str {
     "${parts.scheme}://${authority}${path}${query}"
 }
 
+/// `mcp.oauth` takes HTTP only for `localhost`, `127.0.0.1` and `[::1]`. An address with another name of
+/// this computer, such as `app.localhost`, is shown to it as HTTPS. What it makes of it goes back to
+/// HTTP then: see `like` and `with_resource_like`.
+fn for_oauth(url: str) -> str {
+    let is_taken = (try mcp.oauth.canonical_resource_uri(url)).is_ok()
+    if !is_taken && url_is_loopback(url) && std.text.lower(url).starts_with("http://") { "https${url[4..]}" } else { url.clone() }
+}
+
+fn like(url: str, made: str) -> str { if for_oauth(url) != url { "http${made[5..]}" } else { made.clone() } }
+
+/// The same for the address of the server within a form or a query.
+fn with_resource_like(resource: str, made: str) -> str { if for_oauth(resource) != resource { made.replace("&resource=https%3A", "&resource=http%3A") } else { made.clone() } }
+
+/// Where the sign-in information of a server can be.
+fn resource_metadata_urls(server_url: str) -> Vec<str> { (mcp.oauth.protected_resource_metadata_urls(for_oauth(server_url)) ?? []).map { one => like(server_url, one) } }
+
+/// Where the metadata of an authorization server can be.
+fn server_metadata_urls(issuer: str) -> Vec<str> { (mcp.oauth.auth_server_metadata_urls(for_oauth(issuer)) ?? []).map { one => like(issuer, one) } }
+
 fn oauth_error(error: mcp.oauth.Error) -> McpError { failed("the sign-in cannot go on: ${error.message}.") }
 
 /// The `Bearer` challenges of one `WWW-Authenticate` header. One that cannot be read says nothing:
 /// then the well-known addresses are tried.
 fn parse_challenge(header: str) -> Challenge {
+    // One address that `mcp.oauth` does not take would cost the whole header.
+    let parts = header.split("\"")
+    let named: Vec<str> = parts.filter { part => for_oauth(part) != part }
+    let shown = std.text.join(parts.map { part => for_oauth(part) }, "\"")
     let out = Challenge {}
-    for one in mcp.oauth.parse_www_authenticate(header) ?? [] {
-        out = out.or(Challenge { resource_metadata: one.resource_metadata.clone(), scope: (one.scope ?? "").clone(), error: (one.error ?? "").clone() })
+    for one in mcp.oauth.parse_www_authenticate(shown) ?? [] {
+        let where = one.resource_metadata.clone()
+        for url in named {
+            if where == .Some(for_oauth(url)) {
+                where = .Some(url.clone())
+            }
+        }
+        out = out.or(Challenge { resource_metadata: where, scope: (one.scope ?? "").clone(), error: (one.error ?? "").clone() })
     }
     out
 }
@@ -463,7 +492,7 @@ fn protected_resource(server_url: str, resource: str, challenge: Challenge, allo
         candidates.push(named.clone())
     }
     // A challenge names one address; when that one has no metadata, the well-known ones are tried.
-    for one in mcp.oauth.protected_resource_metadata_urls(server_url) ?? [] {
+    for one in resource_metadata_urls(server_url) {
         if !candidates.contains(one) {
             candidates.push(one.clone())
         }
@@ -527,7 +556,7 @@ fn server_info(issuer: str, allow_loopback: bool, stopped: || -> bool) -> Result
     if !endpoint_allowed(issuer, allow_loopback) {
         return .Err(failed("the authorization server's issuer is not allowed."))
     }
-    let urls = mcp.oauth.auth_server_metadata_urls(issuer) ?? []
+    let urls = server_metadata_urls(issuer)
     if urls.is_empty() {
         return .Err(failed("the authorization server's issuer cannot be used."))
     }
@@ -667,15 +696,16 @@ fn scope_to_ask(challenge: Challenge, info: ResourceInfo, saved: Option<TokenEnt
 }
 
 fn build_authorize_url(info: ServerInfo, client: ClientInfo, redirect_uri: str, verifier: mcp.oauth.Pkce, state: str, resource: str, scope: str) -> str fails { mcp.oauth.Error } {
-    mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
-        authorization_endpoint: info.authorization_endpoint.clone(),
+    let made = mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+        authorization_endpoint: for_oauth(info.authorization_endpoint),
         client_id: client.client_id.clone(),
         redirect_uri: redirect_uri.clone(),
         code_challenge: verifier.challenge.clone(),
         state: state.clone(),
-        resource: resource.clone(),
+        resource: for_oauth(resource),
         scope: .Some(scope.clone()),
     })?
+    with_resource_like(resource, like(info.authorization_endpoint, made))
 }
 
 /// Starts a sign-in: finds the authorization server, registers a client, opens the loopback
@@ -926,7 +956,8 @@ pub fn Login.poll(login: Login, dir: str) -> LoginPoll needs {
     }
     // Any page can call this address. Only one that knows the state may end the sign-in.
     if (try login.pending.read_redirect(target)) is .Err(error) && (error.kind is .StateMismatch || error.kind is .InvalidCallback) {
-        answer_page(move client, .Mistaken)
+        let why = if error.kind is .StateMismatch { "it does not belong to the sign-in that Gambit is waiting for (wrong state)" } else { error.message.clone() }
+        answer_page(move client, .Mistaken { why })
         return .Waiting
     }
     match complete_from(dir, login.resource, login.pending, target) {
@@ -1058,14 +1089,14 @@ fn complete_from(dir: str, resource: str, pending: Pending, address: str) -> Res
         code,
         redirect_uri: current.redirect_uri.clone(),
         code_verifier: current.verifier.clone(),
-        resource: audience.clone(),
+        resource: for_oauth(audience),
         client: credentials(current.client_id, current.client_secret),
     }) catch { error => return .Err(oauth_error(error)) }
     let allow_loopback = url_is_loopback(resource)
     if !endpoint_allowed(current.token_endpoint, allow_loopback) {
         return .Err(failed("the authorization server's token endpoint is not allowed."))
     }
-    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(.Text { data: form }), allow_loopback, { => !is_pending(dir, resource, current.state) }) {
+    let answer = match web_call(true, current.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(.Text { data: with_resource_like(audience, form) }), allow_loopback, { => !is_pending(dir, resource, current.state) }) {
         .Ok(got) => got,
         .Err(error) => return .Err(if is_pending(dir, resource, current.state) { error } else { failed("The sign-in was stopped before it finished.") }),
     }
@@ -1161,10 +1192,10 @@ fn refresh_entry(entry: TokenEntry, resource: str, stopped: || -> bool) -> Renew
     let audience = if entry.resource.is_empty() { resource.clone() } else { entry.resource.clone() }
     let form = mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest {
         refresh_token: entry.refresh_token.clone(),
-        resource: audience.clone(),
+        resource: for_oauth(audience),
         client: credentials(entry.client_id, entry.client_secret),
     }) catch { error => return .Failed(oauth_error(error)) }
-    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(.Text { data: form }), url_is_loopback(resource), stopped) {
+    let answer = match web_call(true, entry.token_endpoint, [("Content-Type", "application/x-www-form-urlencoded")], .Some(.Text { data: with_resource_like(audience, form) }), url_is_loopback(resource), stopped) {
         .Ok(got) => got,
         .Err(error) => return .Failed(error),
     }

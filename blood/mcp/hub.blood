@@ -122,8 +122,10 @@ fn Hub.link_to(hub: Hub, server: Server, again: bool) -> u64 needs { std.sys.Fs 
 }
 
 /// Has a link begin anew, with the token renewed first. A task of the link does that, and not the
-/// call that needs it: the call only waits, and can be stopped.
-fn Hub.begin_again(hub: Hub, number: u64) {
+/// call that needs it: the call only waits, and can be stopped. The server is greeted again: an older
+/// one may have ended the session with the token.
+fn Hub.begin_again(hub: Hub, number: u64) fails { McpError } {
+    let client = new_client()?
     let is_mine = hub.state.with { mut state =>
         let .Some(i) = find_link(state, number) else { return false }
         if !(state.links[i].state is .Ready) {
@@ -131,6 +133,9 @@ fn Hub.begin_again(hub: Hub, number: u64) {
         }
         state.links[i].state = .Starting
         state.links[i].since = now_ms()
+        state.links[i].client = client.clone()
+        state.links[i].session = ""
+        state.links[i].replies = []
         true
     }
     if is_mine {
@@ -347,7 +352,8 @@ fn Hub.ask_program(hub: Hub, number: u64, question: Question, limit_ms: u64, sto
     }
 }
 
-/// Sends a request to a server on the network. Nothing when the server does not take the token.
+/// Sends a request to a server on the network, and answers with its result as the server wrote it.
+/// Nothing when the server does not take the token.
 fn Hub.ask_remote(hub: Hub, number: u64, server: Server, question: Question, token: Option<str>, limit_ms: u64, stopped: || -> bool) -> Option<Answered> needs {
     http.Tls,
     std.sys.Net,
@@ -356,24 +362,26 @@ fn Hub.ask_remote(hub: Hub, number: u64, server: Server, question: Question, tok
     http.HostLookup,
     std.sys.Fs,
 } fails { McpError } {
-    let (call, letters) = hub.put_and_take(number, question)?
-    let session = hub.session(number)
+    let taken: Option<(mcp.client.CallId, Vec<mcp.client.Outbound>, str)> = hub.state.with { mut state =>
+        let .Some(i) = find_link(state, number) else { fail gone() }
+        if !(state.links[i].state is .Ready) {
+            return .None
+        }
+        let call = question.put(mut state.links[i].client)?
+        let letters = state.links[i].client.take_outbound()
+        // The link need not wait for the answer: it can begin again or be replaced before that comes.
+        let _ = state.links[i].client.stream_ended(call)
+        .Some((call, letters, state.links[i].session.clone()))
+    }
+    let .Some((call, letters, session)) = taken else { return .Some(.NotReady) }
     let out: Option<Answered> = .None
     for letter in letters {
-        match try post_with(hub, server, Posted { letter: letter.clone(), session: session.clone() }, token, limit_ms, stopped) {
-            .Ok(.Some(.Done { answer, .. })) => {
-                hub.hear(number, answer)
-                out = .Some(.Done { reply: hub.take_reply(number, call) ?? Result<mcp.client.Response, McpError>.Err(failed("the server did not answer the request")) })
-            }
-            .Ok(.Some(.NeedsSignIn { why })) => out = .Some(.NeedsSignIn { why }),
-            .Ok(.None) => (),
-            .Err(error) => {
-                hub.give_up(number, call, false)
-                fail error
-            }
+        match post_with(hub, server, Posted { letter: letter.clone(), session: session.clone() }, token, limit_ms, stopped)? {
+            .Some(.Done { answer, .. }) => out = .Some(.Done { reply: try read_reply(call, answer) }),
+            .Some(.NeedsSignIn { why }) => out = .Some(.NeedsSignIn { why }),
+            .None => (),
         }
     }
-    hub.give_up(number, call, false)
     out
 }
 
@@ -381,6 +389,8 @@ fn Hub.ask_remote(hub: Hub, number: u64, server: Server, question: Question, tok
 enum Answered {
     Done { reply: Result<mcp.client.Response, McpError> },
     NeedsSignIn { why: str },
+    /// Nothing was sent: the link has just begun again.
+    NotReady,
 }
 
 fn Hub.session(hub: Hub, number: u64) -> str {
@@ -410,17 +420,18 @@ fn Hub.request(hub: Hub, server: Server, question: Question, limit_ms: u64, stop
         let (token, is_due): (Option<str>, bool) = if reached.headers().is_empty() { saved_token(hub.data_dir(), url) } else { (.None, false) }
         if is_due && renewals_left > 0 {
             renewals_left -= 1
-            hub.begin_again(number)
+            hub.begin_again(number)?
             continue
         }
         match hub.ask_remote(number, reached, question, token, limit_ms, stopped)? {
             .Some(.Done { reply }) => return reply.clone()?,
             .Some(.NeedsSignIn { why }) => hub.set_state(number, .NeedsSignIn { why: why.clone() }),
+            .Some(.NotReady) => continue,
             .None => {
                 note_refused(hub.data_dir(), canonical_resource(url), token ?? "")?
                 if renewals_left > 0 {
                     renewals_left = 0
-                    hub.begin_again(number)
+                    hub.begin_again(number)?
                     continue
                 }
                 hub.set_state(number, .NeedsSignIn { why: "sign-in required" })
@@ -467,12 +478,7 @@ fn Hub.request_done(hub: Hub, server: Server, method: str, params: std.json.Valu
         let kind: Option<str> = std.json.Cursor.new(result).opt_str("resultType") ?? .None
         match kind ?? "complete" {
             "input_required" => {
-                let object = mcp.JsonObject.parse(result) catch { error => fail failed(error.message) }
-                let wanted = mcp.decode_input_required(object) catch { _ => fail failed("The server asks for something without saying what.") }
-                if !wanted.input_requests.is_empty() {
-                    fail failed("The server asks for input that Gambit cannot give.")
-                }
-                note = wanted.request_state
+                note = .Some(note_in(result)?)
                 nap(std.num.min(100 * (round + 1), 1_000))
             }
             "task" => {

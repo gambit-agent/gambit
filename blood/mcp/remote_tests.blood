@@ -3,7 +3,8 @@ namespace gambit.mcp
 
 /// Answers as a server with sessions does: nothing goes on without the one it gave. It already names
 /// one when it refuses the first question, but takes none with `initialize`.
-fn answer_old(ask: Ask) -> (u16, Vec<(str, str)>, str) {
+fn answer_old(ask: Ask, cfg: Fake) -> (u16, Vec<(str, str)>, str) needs { std.sys.Fs, std.sys.Clock } {
+    let so_far = if cfg.sessions.is_empty() { "1" } else { std.sys.Fs.read_text(cfg.sessions) ?? "" }
     let json: Vec<(str, str)> = [("Content-Type", "application/json")]
     let doc = std.json.Cursor.new(ask.body)
     let id: Option<u64> = doc.opt_u64("id") ?? .None
@@ -17,11 +18,18 @@ fn answer_old(ask: Ask) -> (u16, Vec<(str, str)>, str) {
         return (400, json, "${head},\"error\":{\"code\":-32600,\"message\":\"no such session\"}}")
     }
     if method == .Some("initialize") {
-        json.push(("Mcp-Session-Id", "s-1"))
+        if !cfg.sessions.is_empty() {
+            so_far.push("1")
+            std.sys.write_text(cfg.sessions, so_far) ?? ()
+        }
+        json.push(("Mcp-Session-Id", "s-${so_far.len()}"))
         return (200, json, "${head},\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"old\",\"version\":\"1\"}}}")
     }
-    if header_of(ask, "Mcp-Session-Id") != "s-1" || header_of(ask, "MCP-Protocol-Version") != "2025-06-18" {
+    if header_of(ask, "Mcp-Session-Id") != "s-${so_far.len()}" || header_of(ask, "MCP-Protocol-Version") != "2025-06-18" {
         return (400, json, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Server not initialized\"}}")
+    }
+    if ask.body.contains("\"wait\"") {
+        hold_answer(cfg.call_waits_for, cfg.call_arrived)
     }
     match method ?? "" {
         "notifications/initialized" => (202, [], ""),
@@ -102,5 +110,60 @@ test "a server of today is told in headers what a message is about" {
             said
         }
         assert said == [200, 200]
+    }
+}
+
+test "a link that begins again greets an older server anew, and calls outlive their link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-mcp-again")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop_path = gambit.paths.join(dir.path(), "stop-server.txt")
+        let (sessions, release, arrived) = (gambit.paths.join(dir.path(), "sessions.txt"), gambit.paths.join(dir.path(), "release.txt"), gambit.paths.join(dir.path(), "arrived.txt"))
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let file = gambit.paths.join(dir.path(), "servers.json")
+        write_server(file, "old", .Some(std.json.Value.parse("{\"name\":\"old\",\"type\":\"streamable-http\",\"url\":\"http://127.0.0.1:${port}/mcp\"}")?))?
+        let state = std.sync.Mutex.new(HubState.in_dir(dir.path()))
+        let queue = std.sync.Channel.new<u64>(0)
+        let changed = gambit.bell.Bell.new()
+        let (first, renewed, slow) = scope {
+            let server = fork { serve_fake(listener, Fake { port, is_old: true, sessions: sessions.clone(), call_waits_for: release.clone(), call_arrived: arrived.clone() }, stop_path) }
+            let keeper = fork { provide { Gate.Open } { keep_links(state, queue, changed, []) } }
+            let hub = Hub { state, queue, changed }
+            let first = hub.call(file, "old", "x", empty_object(), { => false }) catch { McpError { message } => text_answer("! ${message}") }
+            // The server ends the session with the token it was made for.
+            std.sys.write_text(sessions, "11") ?? ()
+            let number = hub.state.with { mut state => state.links[0].number }
+            hub.begin_again(number) ?? ()
+            // This link, and not one that takes its place when it fails.
+            let again = try hub.await_ready(number, "old", START_MS, { => false })
+            let renewed = hub.call(file, "old", "x", empty_object(), { => false }) catch { McpError { message } => text_answer("! ${message}") }
+            if again is .Err(error) {
+                renewed = text_answer("! ${error.message}")
+            }
+            // Another agent has the link replaced while the server still works on a call.
+            let calling = fork { hub.call(file, "old", "x", with_entries(empty_object(), [("wait", .Some(.Bool(true)))]), { => false }) catch { McpError { message } => text_answer("! ${message}") } }
+            let waited: u64 = 0
+            while !(std.sys.Fs.exists(arrived) ?? false) && waited < 1_000 {
+                nap(5)
+                waited += 1
+            }
+            hub.drop_link("old")
+            std.sys.write_text(release, "1") ?? ()
+            let slow = std.tasks.Task.join_ok(move calling)
+            hub.close()
+            std.sync.Channel.close(queue)
+            std.tasks.Task.join_ok(move keeper)
+            std.sys.write_text(stop_path, "1") ?? ()
+            let _ = std.tasks.Task.join_ok(move server)
+            (first.text, renewed.text, slow.text)
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move queue)
+        assert first.starts_with("fine")
+        assert renewed.starts_with("fine")
+        assert slow.starts_with("fine")
     }
 }
