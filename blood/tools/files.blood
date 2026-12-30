@@ -29,7 +29,27 @@ fn inside(dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// The file `path` names, when the workspace holds it, its other folders included.
+/// Where `full` really is, when the repository around the workspace holds it. An agent that works
+/// elsewhere, such as in a worktree, has nothing to do with that repository.
+fn in_repository(ws: Workspace, full: str) -> Option<str> needs { std.sys.Fs } {
+    if ws.repository.is_empty() || !gambit.paths.contains(ws.repository, ws.root) { .None } else { inside(ws.repository, full) }
+}
+
+/// Lets the repository around the workspace only be read, not changed.
+pub fn Workspace.only_reads_repository(mut ws: Workspace) {
+    let top = std.mem.take(mut ws.repository)
+    if !top.is_empty() && !ws.readable.contains(top) {
+        ws.readable.push(top)
+    }
+}
+
+/// What the file tools reach, for a model that tried something else: it should not try the next one.
+fn reach_text(ws: Workspace) -> str {
+    if ws.repository.is_empty() || !gambit.paths.contains(ws.repository, ws.root) { "the workspace ${gambit.paths.to_slash(ws.root)}" } else { "the workspace ${gambit.paths.to_slash(ws.root)} and its repository ${gambit.paths.to_slash(ws.repository)}" }
+}
+
+/// The file `path` names, when the workspace holds it, its other folders included. Not the rest of
+/// the repository; see `editable`.
 pub fn writable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
     let name = gambit.paths.clean(path)
     if name.is_empty() {
@@ -46,16 +66,47 @@ pub fn writable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
         }
     }
     let .Some(real) = found else {
-        fail ToolError { message: "Access denied: path escapes workspace root." }
+        fail ToolError { message: "Access denied: ${gambit.paths.to_slash(full)} is outside of ${reach_text(ws)}. No other file tool can change it either. If the task needs that, tell the user." }
     }
     Target { display: gambit.paths.display(ws.root, full), path: full, real }
 }
 
-/// Like `writable`, for the tools that change files. Never what belongs to git: its settings and hooks
+/// Like `writable`, with the repository around the workspace.
+fn editable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
+    let full = gambit.paths.resolve(ws.root, gambit.paths.clean(path))
+    writable(ws, path) catch {
+        ToolError { message } => {
+            // Without a name, `full` is the workspace itself.
+            let found: Option<str> = if gambit.paths.clean(path).is_empty() { .None } else { in_repository(ws, full) }
+            let .Some(real) = found else { fail ToolError { message: message.clone() } }
+            Target { display: gambit.paths.display(ws.root, full), path: full, real }
+        }
+    }
+}
+
+/// Whether a call changes a file that is in the repository, but not in the folder the user opened.
+/// They expect changes there less, so permissions treat it like a command that leaves the folder.
+pub fn changes_beyond(ws: Workspace, name: str, arguments: str) -> bool needs { std.sys.Fs } {
+    if ws.repository.is_empty() {
+        return false
+    }
+    let facts = call_facts(name, arguments)
+    if facts.tool != "write" && facts.tool != "edit" && facts.tool != "patchFile" {
+        return false
+    }
+    for path in facts.paths {
+        if (try writable(ws, path)).is_err() && (try editable(ws, path)).is_ok() {
+            return true
+        }
+    }
+    false
+}
+
+/// Like `editable`, for the tools that change files. Never what belongs to git: its settings and hooks
 /// name programs that git starts, also when Gambit itself calls it, outside the sandbox and without a
 /// question.
 fn changeable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
-    let target = writable(ws, path)?
+    let target = editable(ws, path)?
     if is_plan(ws, target.path) {
         return target
     }
@@ -66,7 +117,7 @@ fn changeable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { T
     target
 }
 
-/// Like `writable`, but also allows the folders that may only be read.
+/// Like `editable`, but also allows the folders that may only be read.
 pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
     let name = gambit.paths.clean(path)
     if name.is_empty() {
@@ -78,8 +129,8 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
             return Target { display: gambit.paths.to_slash(full), path: full, real }
         }
     }
-    writable(ws, path) catch {
-        ToolError { .. } => fail ToolError { message: "Access denied: path escapes workspace root, installed skill directories, and saved memories." }
+    editable(ws, path) catch {
+        ToolError { .. } => fail ToolError { message: "Access denied: ${gambit.paths.to_slash(full)} is outside of ${reach_text(ws)}, installed skills and saved memories. No other file tool can read it either. Only commands reach further, where the user permits them." }
     }
 }
 

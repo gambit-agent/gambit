@@ -1,0 +1,60 @@
+namespace gambit.launch
+
+/// The host may write the path in its own way.
+priv fn is_repo(path: str) -> bool { gambit.paths.same(path, "/repo") }
+
+test "the file tools reach the repository once the user trusts it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/app")?
+        std.sys.Fs.make_dir_all("/plain/app")?
+        let ready = prepare_in("/repo/app", .None, false)?
+        assert ready.agent.workspace.repository.is_empty() && !ready.agent.workspace.readable.any({ dir => is_repo(dir) })
+        ready.trust()
+        assert ready.agent.workspace.root == "/repo/app" && is_repo(ready.agent.workspace.repository)
+        gambit.permissions.trust("/home/u/.gambit", "/repo/app")?
+        assert is_repo(prepare_in("/repo/app", .None, false)?.agent.workspace.repository)
+        // At the top, and without a repository, there is nothing around the folder.
+        for folder in ["/repo", "/plain/app"] {
+            gambit.permissions.trust("/home/u/.gambit", folder)?
+            assert prepare_in(folder, .None, false)?.agent.workspace.repository.is_empty()
+        }
+    }
+}
+
+test "a repository that holds the home folder or Gambit's data stays closed" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/home/u/.git")?
+        std.sys.Fs.make_dir_all("/home/u/notes")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/app")?
+        std.sys.Fs.make_dir_all("/repo/data")?
+        assert repository_around("/home/u/notes", "/data").is_none()
+        assert repository_around("/repo/app", "/repo/data").is_none() && is_repo(repository_around("/repo/app", "/data") ?? "")
+        // The data can be there by another name.
+        std.sys.Fs.symlink("/repo/data", "/linked")?
+        assert repository_around("/repo/app", "/linked").is_none()
+        // A link into another repository is not part of the one around it.
+        std.sys.Fs.make_dir_all("/other/.git")?
+        std.sys.Fs.make_dir_all("/other/deep")?
+        std.sys.Fs.symlink("/other/deep", "/repo/away")?
+        assert repository_around("/repo/away", "/data").is_none()
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/app")?
+        // Nobody can tell what else it holds.
+        assert repository_around("/repo/app", "/data").is_none()
+    }
+}
+
+test "with the sandbox on, the repository is only read" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/app")?
+        let gate = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .None, reason: "test" } }
+        let workspace = gambit.tools.Workspace { root: "/repo/app", sandbox: .Some(gate) }
+        open_repository(mut workspace, "/data")
+        assert workspace.repository.is_empty() && workspace.readable.len() == 1 && is_repo(workspace.readable[0])
+    }
+}

@@ -101,3 +101,14 @@ The first time you open a repository, Gambit asks whether you trust it. Until yo
 - An `AGENTS.md` or `system.prompt.md` that is a link to a file outside of the project is not read.
 
 The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to trust the folder for that run. Editors using `gambit acp` follow the stored answer.
+
+### Folders inside a repository
+
+Start Gambit in a folder of a repository you trust, such as `packages/web`, and its file tools also reach the rest of that repository. Searches still begin in your folder. For changes outside of it:
+
+- Only Auto makes them without asking. Accept edits, and rules that allow edits, count for your folder alone.
+- Auto asks as well where commands are not free: for an agent or a skill without `Bash`, or with a rule that denies or asks about all commands.
+- With the [sandbox](sandbox.md) on, or with `--allowed-tools`, the rest of the repository is only read.
+- `deny` and `ask` rules hold everywhere in the repository.
+
+The rest stays closed when you do not trust the repository, and when it contains your home folder or Gambit's own data.

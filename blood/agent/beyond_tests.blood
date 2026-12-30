@@ -1,0 +1,66 @@
+namespace gambit.agent
+
+/// Answers as a front end does in `mode`, for a user who says no to every question.
+layer Frontend.InMode(mode: gambit.permissions.Mode, judge: view gambit.permissions.Judge): Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
+        let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+        match gambit.permissions.decide(mode, gambit.permissions.heed(judge.ruling(facts), advice), facts) {
+            .Allow => .Allow,
+            .Deny(reason) => .Deny(reason.clone()),
+            .Ask { because, .. } => .Deny("asked: ${because ?? ""}"),
+        }
+    }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+/// What becomes of a change of `path` when Gambit was started in `/repo/app`: "runs", or why not.
+priv fn tried(mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>, active: Vec<gambit.tools.Active>, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    std.sys.Fs.make_dir_all("/repo/app")?
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.write_text("/data/permission-rules.json", "{\"everywhere\":${rules}}")?
+    let judge = gambit.permissions.Judge.new("/data", "/repo/app")
+    let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/repo/app", repository: "/repo" }, model: "m", tools: tools.clone(), judge: .Some(judge.clone()) }
+    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "write", arguments: "{\"path\":\"${path}\",\"content\":\"x\"}" } }
+    provide { Frontend.InMode(mode, judge) } {
+        match clear_call(cfg, .None, active, call) {
+            .Ok(_) => "runs",
+            .Err((result, _)) => result.text.clone(),
+        }
+    }
+}
+
+const FAR: str = "../lib/a.txt"
+
+test "file tools leave the folder without a question only where commands may" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        let asked = "asked: ${gambit.permissions.LEAVING}"
+        assert tried(.AutoAccept, "{}", .None, [], FAR)? == "runs"
+        // Accept edits, and rules that allow edits, are about the folder.
+        assert tried(.AcceptEdits, "{}", .None, [], "a.txt")? == "runs" && tried(.AcceptEdits, "{}", .None, [], FAR)? == asked
+        assert tried(.Normal, "{\"allow\":[\"Edit\"]}", .None, [], "a.txt")? == "runs" && tried(.Normal, "{\"allow\":[\"Edit\"]}", .None, [], FAR)? == asked
+        assert tried(.Normal, "{\"allow\":[\"Edit(*.txt)\"]}", .None, [], FAR)? == asked
+        assert tried(.Plan, "{}", .None, [], FAR)?.starts_with("Permission denied for write.")
+        // Also in Auto, whoever has no free commands was kept in the folder.
+        assert tried(.AutoAccept, "{}", .Some(["read", "write"]), [], FAR)? == asked && tried(.AutoAccept, "{}", .Some(["read", "write"]), [], "a.txt")? == "runs"
+        let limited = gambit.tools.Active { source: "skill \"x\"", allowed: ["Write", "Bash(git add:*)"] }
+        assert tried(.AutoAccept, "{}", .None, [limited], FAR)? == asked
+        for rules in ["{\"deny\":[\"Bash\"]}", "{\"ask\":[\"Bash(*)\"]}"] {
+            assert tried(.AutoAccept, rules, .None, [], FAR)? == asked && tried(.AutoAccept, rules, .None, [], "a.txt")? == "runs"
+        }
+        assert tried(.AutoAccept, "{\"deny\":[\"Bash(rm:*)\"]}", .None, [], FAR)? == "runs"
+    }
+}
+
+test "rules hold in the rest of the repository" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        assert tried(.AutoAccept, "{\"deny\":[\"Edit(lib/**)\"]}", .None, [], FAR)?.starts_with("Permission denied for write by the rule")
+        assert tried(.AutoAccept, "{\"ask\":[\"Edit(lib/**)\"]}", .None, [], FAR)? == "asked: Edit(lib/**)"
+        for name in ["hooks.json", "permissions.json", "plugins/x.lua"] {
+            assert tried(.AutoAccept, "{}", .None, [], "../.gambit/${name}")? == "asked: changes to permission rules, hooks and plugins"
+        }
+    }
+}

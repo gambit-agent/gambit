@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Signing in takes fewer steps.** `/connect chatgpt` copies the code by itself and opens the page with `Enter` or a click, and says how long the code is good. Where a key is asked for, `Ctrl+O` or a click opens the page to get one. Over SSH the address is copied for the browser of your own computer, also with `/mcp login`. Whoever has no model yet gets the list of models right after connecting.
 
 ### Changed
+- **Started in a folder of a repository you trust, the file tools reach the rest of it.** Before, `read`, `grep` and `edit` were refused there, and Gambit went on with shell commands, whose changes cannot be undone. Only Auto changes files outside of the folder without asking; with the sandbox on, or with `--allowed-tools`, they are only read. See [docs/permissions.md](docs/permissions.md#folders-inside-a-repository).
+- A file tool that may not reach a path says what it can reach, so that the model does not try the next one.
 - A review with `--max-cost` or `--max-minutes` hands in what it has found before the money or the time is used up. Before, all of it was lost.
 - Reviews are quicker. A reviewer has 80 steps (200 with `deep`) and then hands in what it has: one that wandered off used to hold up the whole review. Reviewers also stay in the repository, instead of searching the disk for what is missing or downloading it.
 - **More of a conversation comes from the provider's cache**, which costs less:
