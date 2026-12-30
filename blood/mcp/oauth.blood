@@ -126,59 +126,6 @@ struct WebAnswer {
     text: str,
 }
 
-/// The parts of an absolute URL.
-struct UrlParts {
-    scheme: str,
-    authority: str,
-    path: str,
-    query: str,
-    fragment: str,
-}
-
-fn split_url(url: str) -> Option<UrlParts> {
-    let at = url.find("://") ?? return .None
-    let scheme = std.text.lower(url[0..at].clone())
-    let rest: view str = url[at + 3..]
-    let end = rest.len()
-    for i in 0..rest.len() {
-        let c = rest.byte(i)
-        if c == '/' || c == '?' || c == '#' {
-            end = i
-            break
-        }
-    }
-    let authority: view str = rest[0..end]
-    let tail: view str = rest[end..]
-    let path_end = tail.len()
-    for i in 0..tail.len() {
-        let c = tail.byte(i)
-        if c == '?' || c == '#' {
-            path_end = i
-            break
-        }
-    }
-    let path: view str = tail[0..path_end]
-    let after_path: view str = tail[path_end..]
-    let fragment_start = after_path.find("#") ?? after_path.len()
-    let query: view str = if after_path.starts_with("?") {
-        after_path[1..fragment_start]
-    } else {
-        after_path[0..0]
-    }
-    let fragment: view str = if fragment_start < after_path.len() {
-        after_path[fragment_start + 1..]
-    } else {
-        after_path[0..0]
-    }
-    .Some(UrlParts {
-        scheme,
-        authority: authority.to_owned(),
-        path: path.to_owned(),
-        query: query.to_owned(),
-        fragment: fragment.to_owned(),
-    })
-}
-
 /// The address as Blood's own URL parser reads it: the host the connection goes to. Nothing for
 /// what is not an address, names a user, or has a fragment.
 fn plain_url(url: str) -> Option<std.url.Url> {
@@ -254,31 +201,28 @@ fn page_allowed(url: str, allow_loopback: bool) -> bool needs { http.HostLookup 
 /// Whether a token may be asked for and sent to this server address: HTTPS, or HTTP on loopback.
 fn token_url_allowed(url: str) -> bool { endpoint_allowed(url, url_is_loopback(url)) }
 
-fn strip_default_port(authority: str, scheme: str) -> str {
-    if scheme == "http" && authority.ends_with(":80") {
-        return authority[0..authority.len() - 3].clone()
-    }
-    if scheme == "https" && authority.ends_with(":443") {
-        return authority[0..authority.len() - 4].clone()
-    }
-    authority.clone()
-}
-
 /// The canonical URI of a server (RFC 8707, section 2): lowercase scheme and host, no default port,
 /// no fragment, and no trailing slash unless it is the root. The query stays: it is part of which
 /// server this is, and tokens are kept under this name.
 pub fn canonical_resource(url: str) -> str {
-    let .Some(parts) = split_url(url) else { return url.trim().clone() }
-    let authority = strip_default_port(std.text.lower(parts.authority), parts.scheme)
+    let parts = std.url.parse_view(url) catch { std.Malformed { .. } => return url.trim().clone() }
+    let scheme = std.text.lower(parts.scheme)
+    let user = if parts.userinfo.is_empty() { "" } else { "${parts.userinfo}@" }
+    let port = match parts.port {
+        .Some(80) if scheme == "http" => "",
+        .Some(443) if scheme == "https" => "",
+        .Some(other) => ":${other}",
+        .None => "",
+    }
     let path = if parts.path == "/" {
         ""
     } else if parts.path.len() > 1 && parts.path.ends_with("/") {
         parts.path[0..parts.path.len() - 1].clone()
     } else {
-        parts.path.clone()
+        parts.path.to_owned()
     }
-    let query = if parts.query.is_empty() { "" } else { "?${parts.query}" }
-    "${parts.scheme}://${authority}${path}${query}"
+    let query = parts.query ?? ""
+    "${scheme}://${std.text.lower("${user}${parts.host}")}${port}${path}${if query.is_empty() { "" } else { "?${query}" }}"
 }
 
 /// `mcp.oauth` takes HTTP only for `localhost`, `127.0.0.1` and `[::1]`. An address with another name of
@@ -453,26 +397,17 @@ fn resource_covers(claimed: str, server: str) -> bool {
     if claimed == server {
         return true
     }
-    let .Some(c) = split_url(claimed) else { return false }
-    let .Some(s) = split_url(server) else { return false }
-    if c.scheme != s.scheme || c.authority != s.authority {
+    let c = std.url.parse_view(claimed) catch { std.Malformed { .. } => return false }
+    let s = std.url.parse_view(server) catch { std.Malformed { .. } => return false }
+    if c.scheme != s.scheme || c.userinfo != s.userinfo || c.host != s.host || c.port != s.port {
         return false
     }
     // A query the metadata names must be the server's own; without one it speaks for every query.
-    if !c.query.is_empty() && c.query != s.query {
+    let query = c.query ?? ""
+    if !query.is_empty() && query != (s.query ?? "") {
         return false
     }
-    let cpath = c.path.clone()
-    if cpath.is_empty() || cpath == "/" {
-        return true
-    }
-    if s.path == cpath {
-        return true
-    }
-    if s.path.len() > cpath.len() && s.path.starts_with(cpath) {
-        return s.path.byte(cpath.len()) == '/'
-    }
-    false
+    c.path == "/" || s.path == c.path || s.path.starts_with("${c.path}/")
 }
 
 /// Protected resource metadata, from the URL in `WWW-Authenticate` or from the well-known addresses.
@@ -550,7 +485,7 @@ fn server_info(issuer: str, allow_loopback: bool, stopped: || -> bool) -> Result
     std.sys.Clock,
     http.HostLookup,
 } {
-    let .Some(_) = split_url(issuer) else {
+    if (try std.url.parse_view(issuer)).is_err() {
         return .Err(failed("the authorization server's issuer is not a URL."))
     }
     if !endpoint_allowed(issuer, allow_loopback) {
@@ -620,8 +555,8 @@ struct ClientInfo {
 fn client_metadata_url(server: Server) -> Option<str> {
     if server.auth is .Some(auth) && auth.clientMetadataUrl is .Some(url) {
         let trimmed = url.trim().clone()
-        let .Some(parts) = split_url(trimmed) else { return .None }
-        if parts.scheme != "https" || parts.path.is_empty() || parts.path == "/" || !parts.fragment.is_empty() {
+        let parts = std.url.parse_view(trimmed) catch { std.Malformed { .. } => return .None }
+        if std.text.lower(parts.scheme) != "https" || parts.path == "/" || parts.fragment is .Some(_) {
             return .None
         }
         return .Some(trimmed)
