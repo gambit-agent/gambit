@@ -68,3 +68,39 @@ test "the result of a run has what its agents took, but not what came before the
         }
     }
 }
+
+test "a verbose stream has the calls of agents, says whose they are, and ends with the result" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-stream")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let folder = dir.path().clone()
+        let map = std.sys.EnvMap.from([
+            ("HOME", folder.clone()), ("USERPROFILE", folder.clone()), ("GAMBIT_DATA_HOME", gambit.paths.join(folder, "data")),
+            ("OPENROUTER_API_KEY", "k"), ("OPENROUTER_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"),
+        ])?
+        let spawn = "{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"spawnAgent\",\"arguments\":\"{\\\"description\\\":\\\"look\\\",\\\"prompt\\\":\\\"look\\\"}\"}}]}"
+        let read = "{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"no-such-file\\\"}\"}}]}"
+        let answers: Vec<str> = [chunk(spawn, "tool_calls", 10, "0"), chunk(read, "tool_calls", 10, "0"), chunk("{\"content\":\"found\"}", "stop", 10, "0"), chunk("{\"content\":\"done\"}", "stop", 10, "0")]
+        provide { std.sys.Env.Fixed(move map), std.sys.Stdio.Capture } {
+            let output = scope {
+                let provider = fork { be_provider(listener, answers) }
+                let _ = run(["-p", "ask someone", "--model", "m", "--output-format", "stream-json", "--verbose"])
+                std.tasks.Task.join_ok(move provider)
+                std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+            }
+            let said: Vec<str> = []
+            for line in output.trim().lines() {
+                let doc = std.json.Cursor.new(line)
+                let agent: Option<str> = doc.opt_str("agent") ?? .None
+                let has_id = (doc.opt_str("agent_id") ?? Option<str>.None).is_some()
+                let id: Option<str> = doc.opt_str("id") ?? .None
+                let of: Option<str> = doc.opt_str("tool_use_id") ?? .None
+                assert has_id == agent.is_some()
+                said.push("${doc.str_or("type", "")?} ${id ?? of ?? "-"} ${agent ?? "-"}")
+            }
+            assert said == ["system - -", "user - -", "tool_use c1 -", "tool_use c2 look", "tool_result c2 look", "tool_result c1 -", "assistant - -", "result - -"]
+        }
+    }
+}
