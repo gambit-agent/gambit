@@ -146,6 +146,12 @@ pub struct AgentConfig {
     pub max_cost: Option<f64> = .None,
     /// What the conversation had cost before this run.
     pub spent_before: f64 = 0.0,
+    /// When the run has to end, on the clock that only goes forward. 0 when it may take as long as it likes.
+    pub ends_at: u64 = 0,
+    /// The same for an agent with an `answer`: it has to give it then, with what it knows.
+    pub answer_by: u64 = 0,
+    /// And when the run has cost this much, so that some is left for what comes after. 0 for no limit.
+    pub answer_at_cost: f64 = 0.0,
     /// Tokens the model takes in, or 0 to look it up when it matters.
     pub window: u64 = 0,
     /// Model that summarizes older messages, if not the one of the conversation.
@@ -194,6 +200,15 @@ pub struct AgentConfig {
     pub git: gambit.sandbox.Git = gambit.sandbox.Git {},
 }
 
+/// Whether the time is up, for the run or for the answer. Commands are stopped then.
+fn AgentConfig.is_late(cfg: AgentConfig) -> bool {
+    let now = std.perf.now_ns()
+    (cfg.ends_at > 0 && now >= cfg.ends_at) || (cfg.answer.is_some() && cfg.answer_by > 0 && now >= cfg.answer_by)
+}
+
+/// What the model is told of work that was ended. `what` is such as "command stopped".
+fn AgentConfig.why_stopped(cfg: AgentConfig, what: str) -> str { if cfg.is_late() { "[${what}: the time is up]" } else { "[${what} by the user]" } }
+
 /// The provider takes no more requests for now: too many came, or the account is empty.
 @derive(std.Eq, std.Show, Copy)
 pub struct UsedUp {
@@ -212,6 +227,8 @@ pub struct RunOutcome {
     pub error: Option<str>,
     /// Set when `error` is a limit of the provider.
     pub used_up: Option<UsedUp> = .None,
+    /// Why it had to give its answer early.
+    pub hurried: Option<Hurry> = .None,
     /// It ended because of `max_steps`.
     pub cut_off: bool = false,
     /// The user stopped the turn before the model finished.
@@ -517,7 +534,7 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
             call.function.arguments,
             { name, real => guard.allows(name, real) },
             { =>
-                if Frontend.stopped() {
+                if Frontend.stopped() || cfg.is_late() {
                     true
                 } else {
                     offer_snapshot_prefix(cfg, board, messages, upto)
@@ -637,6 +654,12 @@ fn offer_snapshot_prefix(cfg: AgentConfig, board: Option<Board>, messages: Vec<g
     shared.offer_snapshot_prefix(cfg.session, messages, upto)
 }
 
+/// Steps kept for the answer: one that is told, one that does not listen, and one without other tools.
+const STEPS_TO_ANSWER: u64 = 3
+
+/// For an agent that has to answer now.
+const HURRY: str = "There is nothing left for more: no steps, no time or no money. Give your answer by calling ${ANSWER_TOOL} now, with what you know so far. Leave out what you only suspect, and do not start anything else."
+
 /// Runs one user prompt until the model answers in text, the user stops it, or `max_steps` runs
 /// out. `history` is the conversation so far, without the system prompt. An empty prompt goes on
 /// with the letters on the board.
@@ -673,6 +696,8 @@ pub fn run_prompt(
     // What a hook made of an agent's answer.
     let changed: Option<str> = .None
     let reminders: u64 = 0
+    let hurried: Option<Hurry> = .None
+    let hurried_steps: u64 = 0
     let limits = SkillLimits {}
     // The results the user has just got, while the model is asked whether there is more to do.
     let delivered: Option<str> = .None
@@ -695,6 +720,10 @@ pub fn run_prompt(
         }
         if out_of_money(cfg, board, usage.cost) is .Some(why) {
             error = .Some(why.clone())
+            break
+        }
+        if cfg.ends_at > 0 && std.perf.now_ns() >= cfg.ends_at {
+            error = .Some("time limit reached")
             break
         }
         if Frontend.stopped() {
@@ -749,6 +778,32 @@ pub fn run_prompt(
                 if !offered.contains("viewImage") {
                     offered.push("viewImage")
                 }
+            }
+        }
+        if cfg.answer is .Some(wanted) {
+            if hurried.is_none() {
+                hurried = if cfg.is_late() || (cfg.answer_at_cost > 0.0 && cost_so_far(cfg, board, usage.cost) >= cfg.answer_at_cost) {
+                    .Some(.Limit)
+                } else if cfg.max_steps > STEPS_TO_ANSWER && steps - first_step > cfg.max_steps - STEPS_TO_ANSWER {
+                    .Some(.Steps)
+                } else {
+                    .None
+                }
+            }
+        }
+        if cfg.answer is .Some(wanted) && hurried.is_some() {
+            hurried_steps += 1
+            if hurried_steps > STEPS_TO_ANSWER {
+                // What it would use up from here on is meant for others.
+                error = .Some("it gave no answer when it had to")
+                failure = .Other
+                break
+            }
+            if hurried_steps == 1 {
+                messages.push(gambit.providers.user_message(HURRY.clone()))
+            } else {
+                // Not at once: with other tools, all that the provider has cached would cost again.
+                step_tools = [wanted.clone()]
             }
         }
         // Lent to the request instead of copied: a long conversation takes many megabytes.
@@ -838,6 +893,10 @@ pub fn run_prompt(
                     reminders += 1
                     messages.push(gambit.providers.tool_message(call.id.clone(), "Your answer has no ${std.text.join(missing, ", ")}. Call ${ANSWER_TOOL} again with all fields."))
                 }
+                continue
+            }
+            if cfg.answer.is_some() && (hurried.is_some() || cfg.is_late()) {
+                messages.push(gambit.providers.tool_message(call.id.clone(), "There is nothing left for this."))
                 continue
             }
             let real = unwrap_call(waiting, call) catch {
@@ -961,7 +1020,7 @@ pub fn run_prompt(
     // The end of a step is a complete point too.
     offer_snapshot(cfg, board, messages)
     let used_up: Option<UsedUp> = if error.is_some() { failure.used_up() } else { .None }
-    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, used_up, cut_off, interrupted: Frontend.stopped(), messages }
+    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
 /// Whether a member of a team is done with a task by this call.

@@ -52,6 +52,8 @@ Security problems are always listed. Where nobody can ask, such as in a comment 
 
 ## Limits
 
+- A reviewer has 80 steps, and 200 with `deep`. When they are used up, it has to answer with what it has, and the result says that the review is incomplete.
+- With `--max-cost` or `--max-minutes`, the reviewers get about 60% of the money and the time, and the agents that check them about 60% of the rest. Then they have to answer with what they have, and the result says that the review is incomplete.
 - Lock files, generated code and binary files are left out and named.
 - A change over about 8,000 lines is not reviewed in part. The largest files are named, and a smaller target is suggested.
 - In Normal mode it asks once for permission to start. In Plan mode it works, but `/review fix` does not.

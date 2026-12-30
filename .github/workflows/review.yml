@@ -9,6 +9,9 @@ on:
     inputs:
       model:
         type: string
+      effort:
+        description: How hard the model thinks, from none to ultra. Needs a Gambit after 0.30.0.
+        type: string
       max-cost:
         description: US dollars for one review.
         type: string
@@ -59,6 +62,17 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: git remote set-head origin "$DEFAULT_BRANCH"
+      - name: Install Blood
+        # Only for Gambit itself: without it, every reviewer searches the disk for Blood and downloads it.
+        if: env.HAS_KEY == 'true' && github.repository == 'gambit-agent/gambit'
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
       - name: Install Gambit
         if: env.HAS_KEY == 'true'
         env:
@@ -80,6 +94,7 @@ jobs:
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GAMBIT_MODEL: ${{ inputs.model || vars.GAMBIT_REVIEW_MODEL || 'deepseek/deepseek-v4.1-flash-1214' }}
+          EFFORT: ${{ inputs.effort || vars.GAMBIT_REVIEW_EFFORT }}
           MAX_COST: ${{ inputs.max-cost || vars.GAMBIT_REVIEW_MAX_COST || '0.50' }}
           BASE: ${{ github.event.pull_request.base.ref }}
           SHA: ${{ github.event.pull_request.head.sha }}
@@ -96,7 +111,12 @@ jobs:
           events="$RUNNER_TEMP/events.jsonl"
           result="$RUNNER_TEMP/result.json"
           : > "$events"
-          timeout --kill-after=30 "${MINUTES}m" gambit -p "/review origin/$BASE" --append-system-prompt "$note" --max-cost "$MAX_COST" --output-format stream-json --verbose > "$events" &
+          # Gambit 0.30.0 does not know these. With them, a review reports what it has when its time is up.
+          known=$(gambit -p --help 2>&1 || true)
+          options=()
+          if [[ "$known" == *--max-minutes* ]]; then options+=(--max-minutes "$((MINUTES - 5))"); fi
+          if [[ -n "$EFFORT" && "$known" == *--effort* ]]; then options+=(--effort "$EFFORT"); fi
+          timeout --kill-after=30 "${MINUTES}m" gambit -p "/review origin/$BASE" --append-system-prompt "$note" --max-cost "$MAX_COST" "${options[@]}" --output-format stream-json --verbose > "$events" &
           run=$!
           began=$SECONDS
           # Says what Gambit and its agents do while they do it: ">" is a tool that begins, "<" one
@@ -122,8 +142,10 @@ jobs:
               give "**No review of ${SHA:0:7}:** Gambit did not finish within $MINUTES minutes. See [the log]($LOG). Run the job again to try once more."
               exit 1
             fi
-            why=$(jq -r '.error // empty | tostring | split($ENV.OPENROUTER_API_KEY) | join("[key]") | gsub("\\s+"; " ") | .[0:500]' "$result") || why=
-            echo "::error title=Gambit review::${why:-No result. Gambit ended with status $status.}"
+            why=$(jq -r '.error // empty | tostring | split($ENV.OPENROUTER_API_KEY) | join("[key]") | gsub("\\s+"; " ") | gsub("@"; "@\u200b") | .[0:500]' "$result") || why=
+            why="${why:-No result. Gambit ended with status $status.}"
+            echo "::error title=Gambit review::$why"
+            give "**No review of ${SHA:0:7}:** $why See [the log]($LOG)."
             exit 1
           fi
           # The key must not get out, whatever a command printed, and nobody gets notified by an "@".
