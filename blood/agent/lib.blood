@@ -668,6 +668,28 @@ struct HookTask {
     description: str,
 }
 
+/// With less time than this, a run that has its answer is not asked anything more.
+const TIME_TO_ASK_NS: u64 = 60_000_000_000
+
+/// What a run or an agent that is about to end is told about commands it will not hear from. Only
+/// the conversation of the terminal UI and of editors goes on and gets their results later. Nothing when
+/// another step could cost it the answer it has.
+fn lost_work(cfg: AgentConfig, board: Option<Board>, spent: f64, steps_left: u64) -> Option<str> needs { Frontend, std.sys.Fs } {
+    let .Some(shared) = board else { return .None }
+    if (cfg.me.is_empty() && !cfg.ends_with_turn) || cfg.side || steps_left < 2 || cfg.time_left() < TIME_TO_ASK_NS {
+        return .None
+    }
+    if out_of_money(cfg, board, spent).is_some() {
+        return .None
+    }
+    let now = std.perf.now_ns()
+    let lines: Vec<str> = shared.left_running(cfg).map { task => "- task ${task.id}, running for ${(now - std.num.min(task.started, now)) / 1_000_000_000} s: ${task.title}" }
+    if lines.is_empty() {
+        return .None
+    }
+    .Some("[Gambit status notice, not written by the user]\nYou are about to finish, but this still runs, and its result would not reach you any more:\n${std.text.join(lines, "\n")}\nIf you need its result, wait for it now with waitForTasks. If not, such as for a server, answer only: Done. What you have said then stays your answer.")
+}
+
 /// The letters that wait for this turn, as messages.
 fn read_mail(cfg: AgentConfig, board: Option<Board>, mut messages: Vec<gambit.providers.Message>) -> bool needs { Frontend } {
     let .Some(shared) = board else { return false }
@@ -764,6 +786,8 @@ pub fn run_prompt(
     let cut_off = false
     let sent_back: u64 = 0
     let late_looks: u64 = 0
+    // How many answers there were, and at which step, when the model was told of work it would lose.
+    let told_at: Option<(u64, u64)> = .None
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
@@ -1120,6 +1144,15 @@ pub fn run_prompt(
                         break
                     },
                 }
+            }
+            if told_at is .Some((count, step)) && steps == step + 1 && is_nothing(said) {
+                answers.truncate(count)
+                said = if answers.is_empty() { "" } else { answers[answers.len() - 1].clone() }
+            }
+            if lost_work(cfg, board, usage.cost, cfg.max_steps - std.num.min(steps - first_step, cfg.max_steps)) is .Some(text) {
+                told_at = .Some((answers.len(), steps))
+                messages.push(hear_hook(text))
+                continue
             }
             let (wanted, instead) = left_to_do(cfg, board, said, sent_back)
             changed = instead

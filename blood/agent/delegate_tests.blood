@@ -248,6 +248,65 @@ test "commands keep their own clocks, and detach only while still running" {
     }
 }
 
+/// Says that it waits for `build`, and then "Done.", or waits when it is told that the command still runs.
+layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = (request.messages[request.messages.len() - 1].content ?? "").clone()
+        let step = seen.with { mut all =>
+            all.push(last.clone())
+            all.len()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step == 2 && waits {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "waitForTasks", arguments: "{\"taskIds\":[\"build\"],\"timeoutMs\":1}" } }]
+        } else {
+            []
+        }
+        let said = if step == 1 { "The answer." } else if step == 2 && calls.is_empty() { "Done." } else if step == 2 { "" } else { "It is built." }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said.clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Runs a prompt while `build` runs, which moved to the background by itself or not. Answers with
+/// the text of the run and what the model was told.
+priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool) -> (str, Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let text = ""
+    let ran = with_board({ board =>
+        board.add(Task { kind: .Command, session: "s", started_by: cfg.me.clone(), ..task("build", "make", !moved) }, work_command())
+        if moved {
+            assert (board.background_shell("build") ?? .None).is_some()
+        }
+        provide { Outside.Nothing, Model.Hasty(seen, waits) } {
+            text = run_prompt(cfg, .Some(board), [], "go").text
+            // Told once, also by a later turn.
+            assert seen.with({ mut all => all.len() }) == 1 || board.left_running(cfg).is_empty()
+        }
+    })
+    assert ran
+    (text, std.sync.Mutex.into_inner(move seen))
+}
+
+test "a run that ends is told once of a command it would not hear from" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let run = AgentConfig { ends_with_turn: true, ..lead() }
+        for cfg in [run.clone(), AgentConfig { me: "agent", ..lead() }] {
+            let (text, seen) = hasty(cfg, true, false)
+            assert text == "The answer." && seen.len() == 2 && seen[1].contains("task build") && seen[1].contains("waitForTasks")
+            let (text, seen) = hasty(cfg, true, true)
+            assert text == "The answer.\n\nIt is built." && seen.len() == 3
+        }
+        // The conversation hears from it later, and what was started in the background is meant to go on.
+        assert hasty(lead(), true, false).1.len() == 1 && hasty(run, false, false).1.len() == 1
+        // Nothing may cost a run the answer it has.
+        let soon = std.perf.now_ns() + 30_000_000_000
+        for cfg in [AgentConfig { ends_at: soon, ..run.clone() }, AgentConfig { max_steps: 1, ..run.clone() }, AgentConfig { max_steps: 2, ..run.clone() }] {
+            let (text, seen) = hasty(cfg, true, false)
+            assert text == "The answer." && seen.len() == 1
+        }
+    }
+}
+
 test "a server releases its core once, a stopped command stays on the board until cleanup" {
     let ran = with_board({ board =>
         for id in ["a", "b"] {
@@ -279,6 +338,8 @@ test "a report is not a user message" {
             let _ = board.take("")
             assert board.post("", Letter.User { text: "news" })
             assert (wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }) ?? "").contains("user sent")
+            // An agent ends with its answer, so it is reminded.
+            assert interrupt_note(AgentConfig { me: "a", ..lead() }, .Mate).contains("before you give your final answer") && !interrupt_note(lead(), .Mate).contains("final answer")
         })
         assert ran
     }

@@ -8,17 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- Long commands keep running in the background after a two-minute wait. The model gets recent output, a task ID and the reason the wait ended. Stream JSON and saved conversations give the command exit code separately from tool errors.
 - **Gambit is smaller and starts faster.** The program is about a fifth smaller. The start screen is there in a third of the time, with less than a third of the memory.
 - **The terminal UI rests when nothing happens.** It only draws what has changed, so a long conversation that is open takes almost no processor time. The picture on the start screen stands still a minute after the last key, and while another window is active.
 - Long answers, scrolling, the viewer of changes and conversations in which many files are changed take much less processor time.
 - `read` gets a page of a very large file in a fraction of the time and memory, and `--continue` finds the last conversation without reading all of them.
 - **Many agents at once take far less of the computer.** A workflow with a thousand agents needs 1.4 seconds of processor time where it needed 5, three thousand need 4.8 seconds instead of 17.7, and a team of ten thousand agents 48 seconds instead of 108, all measured on the same computer. An agent sleeps until its answer is complete and is woken only for what is meant for it, and agents no longer each make again what all of them share: the tools, the built-in skills, the settings and your environment.
 - **Agents take less memory**: a thousand of them 48 MB instead of 84, and three thousand 126 MB instead of 233. An agent that is finished keeps only what is its own, and what agents with the same settings share is there once.
+- **A long command no longer holds up the work.** After 2 minutes it goes on in the background, and the model gets what it has printed so far. Before, Gambit waited up to 10 minutes and then ended the command. `gambit -p` tells the model when it is about to finish without a result it was waiting for. See [docs/guide.md](docs/guide.md#several-jobs-at-once).
+- `gambit -p` with `--output-format stream-json` has the `exit_code` of a command beside `is_error`, which only says whether the call itself failed.
 - The state of a task is saved without waiting for the disk, which was most of what saving cost with many agents. After a power cut the last step of a task can be missing; its file is always whole. Settings, keys, plans and memories are saved as before.
 
 ### Fixed
 - **`viewImage` opens images outside of the project**, such as the screenshots and plots that commands leave in `/tmp`. Before, it refused them. Only Auto opens them without asking, and `deny` rules hold there, too. See [docs/permissions.md](docs/permissions.md#images-outside-of-the-folder).
+- The model was told that you had sent a message when a background job had reported.
 - Calls of the tools of an MCP server on your computer took 25 ms longer than they should, and so did questions to language servers.
 - Text pasted into a terminal that does not say what is pasted could take seconds to appear.
 

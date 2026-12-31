@@ -148,13 +148,13 @@ You can send something at any time and get an answer right away, whatever is goi
 
 Some things have to wait for the end of the turn: images, `!command`, `# memory`, and commands that begin work of their own, such as `/review` or `/compact`. Gambit then says so, and `Esc` stops the turn. Others work at any time, such as `/cost`, `/diff`, `/side`, `/mode` and `/permissions`. A few, such as `/import` and `/hooks`, answer as soon as the turn has ended.
 
-When a command takes longer than its foreground wait, the model gets its task ID and recent output. Calls started together count their waits from their own start. A zero command timeout uses the default. `waitForTasks` waits another 2 minutes by default, at most 10 per call. It never stops the work. Commands inside scripts and commands typed with `!` keep their own time limits.
+**A command that takes longer than 2 minutes goes on in the background**, and Gambit works on with what it has printed so far. The model can wait longer for a command, up to 10 minutes. Commands in scripts and those you type with `!` stop after 10 minutes instead.
 
-Long commands such as test runs, builds and servers can also start in the background. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
+Long commands such as test runs, builds and servers can also start in the background right away. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
 
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
-The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands. The model is warned when a command moves to the background. It must wait before answering if it needs the result. The same applies to agents. A late result goes to the conversation if it is still open.
+The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands. When a command that took too long still runs at the end, the model is told once, so that it can wait for the result.
 
 ## Side conversations
 

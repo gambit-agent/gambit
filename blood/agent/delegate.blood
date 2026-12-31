@@ -217,8 +217,9 @@ pub fn is_delegation(name: str) -> bool {
     }
 }
 
-fn interrupt_note(source: NewsFrom) -> str {
-    match source {
+/// Ends a result that is incomplete because something to read came.
+fn interrupt_note(cfg: AgentConfig, source: NewsFrom) -> str {
+    let why = match source {
         .User => "The user sent a message. Read it now.",
         .Starter => "The agent that started you sent a message.",
         .Report => "A background task reported its result.",
@@ -226,6 +227,7 @@ fn interrupt_note(source: NewsFrom) -> str {
         .Hook => "A hook has more instructions.",
         .Problems => "A language server reported errors.",
     }
+    if cfg.me.is_empty() { why } else { "${why} Your job is not done while work you still need is running: wait for it with waitForTasks before you give your final answer." }
 }
 
 const USUAL_WAIT_MS: u64 = 120_000
@@ -470,7 +472,7 @@ fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str, before: A
             fail gambit.tools.ToolError { message: cfg.why_stopped("the agent was stopped") }
         }
         .Interrupted(source) => if board.detach(id) {
-            return "The agent (task ${id}) keeps working in the background. Its result will be reported to you when it finishes.\n\n${interrupt_note(source)}"
+            return "The agent (task ${id}) keeps working in the background. Its result will be reported to you when it finishes.\n\n${interrupt_note(cfg, source)}"
         },
         _ => (),
     }
@@ -727,7 +729,7 @@ fn wait_for_batch(cfg: AgentConfig, board: Board, ids: Vec<str>) -> Option<str> 
             }
             let finished = if done.is_empty() { "" } else { "${batch_answer(board, done)}\n\n" }
             if !lines.is_empty() {
-                return .Some("${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(source)}")
+                return .Some("${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(cfg, source)}")
             }
         }
         _ => (),
@@ -847,7 +849,7 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
     let limit: Option<u64> = .Some(wait_ns(args.timeoutMs))
     let note = match wait_for(cfg, board, open, is_any, limit, { => () }) {
         .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
-        .Interrupted(source) => "${interrupt_note(source)} What is still running is reported to you when it finishes.\n\n",
+        .Interrupted(source) => "${interrupt_note(cfg, source)} What is still running is reported to you when it finishes.\n\n",
         .TimedOut => "The time is up for this wait. Unfinished tasks keep running.\n\n",
         .Done => "",
     }
@@ -942,7 +944,7 @@ fn shell_answer(cfg: AgentConfig, board: Board, shell: Shell, messages: Vec<gamb
         fail gambit.tools.ToolError { message: cfg.why_stopped("command stopped") }
     }
     if !(ended is .Done) && board.background_shell(id)? is .Some(tail) {
-        let why = if ended is .Interrupted(source) { interrupt_note(source) } else { "The foreground wait ended." }
+        let why = if ended is .Interrupted(source) { interrupt_note(cfg, source) } else { "The foreground wait ended." }
         let note = if cfg.me.is_empty() && !cfg.ends_with_turn {
             "You will hear when it finishes."
         } else {

@@ -252,6 +252,9 @@ pub struct BoardState {
     model_host: Option<str> = .None,
     /// Keys and logins, for requests beside the main one.
     keys: gambit.accounts.Keys = gambit.accounts.Keys {},
+    /// Commands that went on by themselves after their wait, until `Board.left_running` has told whoever
+    /// started them. A list of its own: thousands of agents end without having any.
+    moved: Vec<u64> = [],
     /// Work that was cut off when Gambit was closed, and the model does not know of yet.
     cut_off: Vec<u64> = [],
     /// `write_waiting` runs.
@@ -700,7 +703,9 @@ enum NewsFrom {
 }
 
 fn first_news(mail: Vec<Letter>) -> Option<NewsFrom> {
-    if mail.is_empty() { return .None }
+    if mail.is_empty() {
+        return .None
+    }
     .Some(match mail[0] {
         .User(_) => .User,
         .Starter(_) => .Starter,
@@ -713,7 +718,9 @@ fn first_news(mail: Vec<Letter>) -> Option<NewsFrom> {
 
 fn Board.news_from(board: Board, id: str) -> Option<NewsFrom> {
     board.state.with { mut state =>
-        if id.is_empty() { return first_news(state.mail) }
+        if id.is_empty() {
+            return first_news(state.mail)
+        }
         let i = find_entry(state, id) ?? return .None
         first_news(state.entries[i].mail)
     }
@@ -792,10 +799,15 @@ fn Board.detach(board: Board, id: str) -> bool {
 fn Board.background_shell(board: Board, id: str) -> Option<str> fails { gambit.tools.ToolError } {
     let output: Option<str> = board.state.with { mut state =>
         let i = find_entry(state, id) ?? return .None
-        if state.entries[i].task.status.is_over() { return .None }
-        if state.entries[i].stop { return .None }
+        if state.entries[i].task.status.is_over() {
+            return .None
+        }
+        if state.entries[i].stop {
+            return .None
+        }
         release_command(mut state, i)
         state.entries[i].task.background = true
+        state.moved.push(state.entries[i].number)
         let text = state.entries[i].output
         .Some(if text.len() > MAX_REPORT { "[last output]\n${text[text.floor_char_boundary(text.len() - MAX_REPORT)..]}" } else { text.clone() })
     }
@@ -805,6 +817,29 @@ fn Board.background_shell(board: Board, id: str) -> Option<str> fails { gambit.t
         fail gambit.tools.ToolError { message: "[command stopped]" }
     }
     output
+}
+
+/// Commands of `cfg` that went on by themselves after their wait and still run, each of them once.
+/// Whoever is about to end would miss their results without knowing.
+fn Board.left_running(board: Board, cfg: AgentConfig) -> Vec<Task> {
+    board.state.with { mut state =>
+        let out: Vec<Task> = []
+        let others: Vec<u64> = []
+        for number in std.mem.take(mut state.moved) {
+            let i = find_number(state, number) ?? continue
+            let task = state.entries[i].task
+            if task.status.is_over() {
+                continue
+            }
+            if task.session == cfg.session && task.started_by == cfg.me {
+                out.push(task.clone())
+            } else {
+                others.push(number)
+            }
+        }
+        state.moved = others
+        out
+    }
 }
 
 /// Takes a finished command off the board. Those someone waited for would only pile up.
