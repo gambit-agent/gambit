@@ -39,7 +39,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |
 | `--effort LEVEL` | How hard the model thinks: `none` to `ultra`. The nearest level the model knows is used |
 | `--max-cost USD` | Stop when the run has cost this much |
-| `--max-minutes N` | Stop after this many minutes. A review reports what it has by then |
+| `--max-minutes N` | Stop after this many minutes. A review reports what it has by then. The model sees the remaining time at the start and at step boundaries near halfway, one fifth left and the last minute |
 | `--max-steps N` | Most model steps, 200 unless set |
 | `--mcp-config PATH` | MCP servers from this file |
 | `--trust` | Trust the folder for this run |
@@ -47,7 +47,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The mode is Auto-accept unless `--permission-mode` says otherwise. What would have to be asked is denied.
 - A model must be chosen (`--model`, an earlier `/model`, or `GAMBIT_MODEL`) and its provider connected.
 - The run waits for background agents and goes on with their results.
-- `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose` (those of agents have `agent_id` and `agent`, its title), `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`. The last two are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
+- `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose` (those of agents have `agent_id` and `agent`, its title; the result of a command has its `exit_code`), `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`. The last two are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
 - The exit code is 0 when it worked, otherwise not 0.
 - `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only lists), `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/settings`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 

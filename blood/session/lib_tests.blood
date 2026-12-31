@@ -78,6 +78,37 @@ test "the list shows this project's conversations, latest first" {
     }
 }
 
+priv fn said(time: str, more: str) -> str { "{\"id\":\"1\",\"role\":\"user\",\"content\":\"hi\",\"timestamp\":\"${time}\"${more}}\n" }
+
+test "the latest conversation is the first of the list, whatever its last lines are" {
+    provide { Machine } {
+        assert latest("/data", "/repo").is_none()
+        let long = "{\"id\":\"2\",\"role\":\"tool\",\"content\":\" \",\"timestamp\":\"2026-02-01T00:00:00Z\",\"metadata\":{\"toolResult\":\"${"x".repeat(100_000)}\"}}\n"
+        let transcripts: Vec<(str, str, str)> = [
+            ("a", "/repo", said("2026-01-01T00:00:00Z", "")),
+            // What is hidden, empty, half written or of another kind does not count.
+            ("b", "/repo", "${said("2026-01-03T00:00:00Z", "")}${said("2026-01-09T00:00:00Z", ",\"hidden\":true")}{\"kind\":\"turn\",\"id\":\"t\"}\n${long}{\"id\":\"3\",\"role\":\"us"),
+            ("c", "/other", said("2026-01-08T00:00:00Z", "")),
+            ("d", "", said("2026-01-07T00:00:00Z", "")),
+            ("e", "/repo", "${said("2026-01-01T00:00:00Z", "")}${said("2026-01-02T00:00:00Z", "")}"),
+            ("f", "/repo", ""),
+            ("g", "/repo", "${long}\n\n"),
+        ]
+        for (id, project, text) in transcripts {
+            std.sys.Fs.make_dir_all("/data/conversations/${id}")?
+            std.sys.write_text("/data/conversations/${id}/meta.json", if project.is_empty() { "{}" } else { "{\"project\":\"${project}\"}" })?
+            std.sys.write_text("/data/conversations/${id}/transcript.jsonl", text)?
+            let all = list("/data", "/repo", false)
+            assert latest("/data", "/repo") == (if all.is_empty() { .None } else { .Some(all[0].id.clone()) })
+        }
+        assert latest("/data", "/repo") == .Some("b")
+        for tail in [1u64, 10, 90, 100_000, 1_000_000] {
+            assert last_said("/data/conversations/b/transcript.jsonl", tail)? == .Some("2026-01-03T00:00:00Z")
+            assert last_said("/data/conversations/g/transcript.jsonl", tail)?.is_none()
+        }
+    }
+}
+
 test "only ids open conversations" {
     provide { Machine } {
         std.sys.Fs.make_dir_all("/data/conversations")?

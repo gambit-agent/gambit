@@ -1,0 +1,170 @@
+/// Effective Linux limits, shared by the model's commands. Read once with the environment.
+/// CPU affinity already reflects cpusets. A group may inherit a tighter quota from any parent.
+namespace gambit.prompt
+
+@derive(Copy)
+struct Capacity {
+    cpus: f64 = 0.0,
+    memory: u64 = 0,
+    /// A group leaves less processor time than there are processors, which `nproc` does not show.
+    is_quota: bool = false,
+}
+
+fn Capacity.quota(mut capacity: Capacity, text: str) {
+    let (quota, period) = std.sys.parse_cgroup_cpu_max(text)
+    if quota > 0 && period > 0 {
+        let cores = quota.to_f64() / period.to_f64()
+        if capacity.cpus == 0.0 || cores < capacity.cpus {
+            capacity.cpus = cores
+            capacity.is_quota = true
+        }
+    }
+}
+
+fn Capacity.ram(mut capacity: Capacity, bytes: u64) {
+    // v1 uses a page-aligned LONG_MAX for unlimited.
+    if bytes > 0 && bytes < 9_223_372_036_854_771_712 && (capacity.memory == 0 || bytes < capacity.memory) {
+        capacity.memory = bytes
+    }
+}
+
+/// Cpus_allowed_list uses comma-separated numbers or inclusive ranges.
+fn allowed_cpus(list: str) -> u64 {
+    let count: u64 = 0
+    for item in list.trim().split(",") {
+        let pair = item.split("-")
+        if pair.is_empty() || pair.len() > 2 {
+            return 0
+        }
+        let first = std.num.parse_u64(pair[0]) ?? return 0
+        let last = std.num.parse_u64(pair[pair.len() - 1]) ?? return 0
+        if first > last || last > 1_048_576 || count > 1_048_576 {
+            return 0
+        }
+        count += last - first + 1
+    }
+    count
+}
+
+fn field(path: str, key: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return ""
+    for line in text.lines() {
+        if line.starts_with(key) {
+            return line[key.len()..].trim().clone()
+        }
+    }
+    ""
+}
+
+/// The folder in `mount` of the group this process is in, or `.None` when the mount shows another part
+/// of the tree, whose limits are not ours. `root` is what the mount shows. A `..` in it means that the
+/// mount was made outside of the namespace, further up, so its own limits hold.
+fn group_folder(root: str, mount: str, group: str) -> Option<str> {
+    if group == root || root.split("/").contains("..") {
+        return .Some(mount.clone())
+    }
+    if group.split("/").contains("..") {
+        return .None
+    }
+    let relative = group.strip_prefix(if root == "/" { "/" } else { "${root}/" }) ?? return .None
+    .Some(std.path.join(mount, relative))
+}
+
+/// A path as `mountinfo` writes it, which has spaces, tabs, line ends and backslashes as numbers.
+fn unescaped(path: str) -> str { path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\") }
+
+fn Capacity.hierarchy(mut capacity: Capacity, mount: str, folder: str, controller: str) needs { std.sys.Fs } {
+    let dir = folder.clone()
+    loop {
+        if controller.is_empty() {
+            capacity.quota(std.sys.Fs.read_text("${dir}/cpu.max") ?? "")
+            capacity.ram(std.sys.parse_cgroup_u64(std.sys.Fs.read_text("${dir}/memory.max") ?? ""))
+        } else if controller == "cpu" {
+            let quota = std.sys.Fs.read_text("${dir}/cpu.cfs_quota_us") ?? ""
+            let period = std.sys.Fs.read_text("${dir}/cpu.cfs_period_us") ?? ""
+            // Half of a limit says nothing.
+            if !period.trim().is_empty() && !quota.trim().is_empty() {
+                capacity.quota("${quota.trim()} ${period.trim()}")
+            }
+        } else {
+            capacity.ram(std.sys.parse_cgroup_u64(std.sys.Fs.read_text("${dir}/memory.limit_in_bytes") ?? ""))
+        }
+        if dir == mount {
+            break
+        }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir || !gambit.paths.contains(mount, parent) {
+            break
+        }
+        dir = parent
+    }
+}
+
+fn linux_capacity() -> Capacity needs { std.sys.Fs } {
+    let capacity = Capacity { cpus: allowed_cpus(field("/proc/self/status", "Cpus_allowed_list:")).to_f64() }
+    let memory = field("/proc/meminfo", "MemTotal:").split_whitespace()
+    if memory.len() == 2 && memory[1] == "kB" {
+        let kb = std.sys.parse_cgroup_u64(memory[0])
+        if kb <= std.u64.MAX / 1024 {
+            capacity.ram(kb * 1024)
+        }
+    }
+    let groups = (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").lines()
+    let mounts = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+    for line in mounts.lines() {
+        if !line.contains(" - cgroup") {
+            continue
+        }
+        let parts = line.split(" - ")
+        if parts.len() != 2 {
+            continue
+        }
+        let fields = parts[0].split_whitespace()
+        let fs = parts[1].split_whitespace()
+        if fields.len() < 5 || fs.len() < 3 {
+            continue
+        }
+        let mount = unescaped(fields[4])
+        let root = unescaped(fields[3])
+        let options = fs[2].split(",")
+        for row in groups {
+            let at = row.find(":") ?? continue
+            let end = row.find_from(":", at + 1) ?? continue
+            let controllers = row[at + 1..end].clone().split(",")
+            let folder = group_folder(root, mount, row[end + 1..]) ?? continue
+            if fs[0] == "cgroup2" && end == at + 1 {
+                capacity.hierarchy(mount, folder, "")
+            } else if fs[0] == "cgroup" {
+                for name in ["cpu", "memory"] {
+                    if controllers.contains(name) && options.contains(name) {
+                        capacity.hierarchy(mount, folder, name)
+                    }
+                }
+            }
+        }
+    }
+    capacity
+}
+
+/// The line for the environment, or nothing when nothing is known.
+fn Capacity.line(capacity: Capacity) -> str {
+    let parts: Vec<str> = []
+    if capacity.cpus > 0.0 {
+        let count = std.text.fmt_f64_fixed(std.num.max(capacity.cpus, 0.01), 2)
+        while count.ends_with("0") {
+            count = count[0..count.len() - 1].clone()
+        }
+        if count.ends_with(".") {
+            count = count[0..count.len() - 1].clone()
+        }
+        parts.push(if count == "1" { "1 CPU" } else { "${count} CPUs" })
+    }
+    if capacity.memory > 0 {
+        parts.push("${std.num.max(capacity.memory / 1_048_576, 1)} MiB of memory")
+    }
+    if parts.is_empty() {
+        return ""
+    }
+    let hint = if capacity.is_quota { " (nproc may show more)" } else { "" }
+    "\n- For all your commands together: ${std.text.join(parts, ", ")}${hint}"
+}

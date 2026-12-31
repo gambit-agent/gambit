@@ -148,11 +148,13 @@ You can send something at any time and get an answer right away, whatever is goi
 
 Some things have to wait for the end of the turn: images, `!command`, `# memory`, and commands that begin work of their own, such as `/review` or `/compact`. Gambit then says so, and `Esc` stops the turn. Others work at any time, such as `/cost`, `/diff`, `/side`, `/mode` and `/permissions`. A few, such as `/import` and `/hooks`, answer as soon as the turn has ended.
 
-Long commands such as test runs, builds and servers can also start in the background. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
+**A command that takes longer than 2 minutes goes on in the background**, and Gambit works on with what it has printed so far. The model can wait longer for a command, up to 10 minutes. Commands in scripts and those you type with `!` stop after 10 minutes instead, and a script waits for tasks until they end.
+
+Long commands such as test runs, builds and servers can also start in the background right away. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
 
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
-The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
+The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands. When a command that took too long still runs at the end, the model is told once, so that it can wait for the result.
 
 ## Side conversations
 
@@ -259,13 +261,13 @@ With OpenRouter and TrustedRouter, these are the amounts they charged. For Anthr
 | `/cost limit 5 everywhere` | The same for every conversation without a limit of its own |
 | `/cost limit off`, `/cost limit off everywhere` | Lift the limit |
 
-At the limit, everything waits before its next request, background agents included, until you raise it or stop. A request that is already on its way is finished, so the final amount can be a little higher. `gambit -p` has nobody to ask and stops; `--max-cost 0.50` limits a single run, and the JSON output has `total_cost_usd`.
+At the limit, everything waits before its next request, background agents included, until you raise it or stop. A request that is already on its way is finished, so the final amount can be a little higher. `gambit -p` has nobody to ask and stops; `--max-cost 0.50` limits a single run, and the JSON output has `total_cost_usd`. Refused or incomplete answers count when the provider reports usage.
 
 ## Images
 
 **Give Gambit an image** with `Ctrl+V`, or drop the file on the terminal. With `-p` it is `--image PATH`. `Ctrl+Y` shows attached images larger.
 
-**Gambit can open images itself**, in your project, with the tool `viewImage`: "look at `docs/logo.png` and describe it". It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
+**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image where `read` may not look, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
 
 PNG, JPEG, GIF, WebP and BMP work, up to 20 MB each. AVIF cannot be read yet, so convert it first.
 
@@ -314,7 +316,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
+| `bash` | Run a command from the workspace folder. Waits 2 minutes by default (`timeoutMs`, at most 10 minutes), then gives a task ID and keeps running. With `background: true` it returns at once and a positive timeout stops the command. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
 | `writeStdin` | Type into such a program, and read what it has printed since |
 | `runScript` | Run a small Lua script that calls other tools |
 | `updateTodos` | Show the steps of the work |
@@ -325,7 +327,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `askUserQuestion` | Ask 1 to 4 questions with choices. Only in the terminal UI |
 | `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. Only in the terminal UI |
 | `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
-| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
+| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work. A wait lasts 2 minutes by default and at most 10 |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
 | `workflow` | Run a script that has many agents work |
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
@@ -333,4 +335,10 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
-Tools read and change files only inside the workspace, and never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder), and never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+
+## Long output of commands
+
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
+
+These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.

@@ -57,7 +57,7 @@ network.
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | `html` |
-| `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
+| `gambit.pack` | Puts the built-in skills and the schemas of the tools into the source. Only for working on Gambit | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. `fit` leaves out what is about tools someone does not have | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
@@ -86,6 +86,36 @@ network.
 | `gambit.update` | `gambit update`, and the update offered in the terminal UI | `http`, `semver`, `cli` derive |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI | `tui`, `fuzzy`, `diff`, `git` |
+| `gambit.tune` | Has clang make the program small and still fast. Only for building Gambit | |
+
+## The program that is released
+
+`blood build` makes every function as fast as it can be, or with `--opt z` every one as small as it can
+be. The first takes a third more room, and with the second a search takes twice as long. So `make build`
+and the releases go through `gambit.tune`. Blood takes it for clang, and it hands the code on to clang
+with a wish for each function. `blood/tune/functions.txt` names the few where the time goes, which stay
+fast, and those that run at the start. These are put next to each other, so that the system loads 1 MB
+of code for the first screen and not 9. All others are made small. The program does the same either way,
+and a plain `blood build gambit.app.main` works as ever.
+
+The helper takes the clang on `PATH`, and on Windows also one that LLVM or Visual Studio has installed
+elsewhere, as Blood does. If it finds none, or you want another one, set `GAMBIT_CLANG` to its path.
+
+A list that is out of date only costs speed: a function it does not name is small. Make it again after
+larger changes, best before a release. `llvm-profdata` has to be as new as the clang that Blood uses.
+
+```sh
+blood build gambit.tune.main --release -o out/tune-clang
+export GAMBIT_DATA_HOME=/tmp/throwaway
+BLOOD_CC=$PWD/out/tune-clang blood build gambit.app.main --release --pgo generate=/tmp/runs -o out/counting
+LLVM_PROFILE_FILE=/tmp/runs/first-%p.profraw out/counting    # in a new folder: only quit
+LLVM_PROFILE_FILE=/tmp/runs/start-%p.profraw out/counting    # in a trusted folder: only quit
+LLVM_PROFILE_FILE=/tmp/runs/search-%p.profraw out/counting   # and so on, a name for each kind of work
+out/tune-clang record /tmp/runs
+```
+
+Give each kind of work a run of its own: a long answer while it comes in, scrolling, opening a long
+conversation, searches in many files, edits, scripts, images, many agents, a provider over TLS.
 
 ## A turn
 
@@ -97,6 +127,7 @@ network.
    without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
    reports of agents, checks the spending limit, and summarizes older messages when the window is 85%
    full (`gambit.compaction`).
+   With `--max-minutes` the turn appends a few time reminders to the messages. On Linux the environment reports CPU affinity and total memory, reduced by visible cgroup v1 and v2 limits. It is read with the rest of the environment and shared by agents.
 3. Every event is shown and saved at once, so nothing is lost when Gambit is closed.
 
 ## A tool call

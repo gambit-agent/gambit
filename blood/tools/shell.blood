@@ -46,6 +46,7 @@ fn exit_code(status: std.sys.Exit) -> i64 {
 struct Stream {
     kept: std.bytes.Bytes,
     open: bool = true,
+    keep_end: bool = false,
 }
 
 /// Notes how a read went. Answers whether anything came.
@@ -62,14 +63,24 @@ fn after_read(mut stream: Stream, read: Result<u64, std.sys.IoError>) -> bool {
         }
     }
     if stream.kept.len() > MAX_STREAM_BYTES {
-        stream.kept.truncate(MAX_STREAM_BYTES)
+        if stream.keep_end {
+            // Leave room for many more reads before moving the tail again.
+            let bytes = std.bytes.Bytes.new()
+            let half = MAX_STREAM_BYTES / 4
+            bytes.push_bytes(stream.kept.view_of()[..half])
+            bytes.push_str("\n[truncated]\n")
+            bytes.push_bytes(stream.kept.view_of()[stream.kept.len() - half..])
+            stream.kept = bytes
+        } else {
+            stream.kept.truncate(MAX_STREAM_BYTES)
+        }
     }
     count > 0
 }
 
 /// Runs a command to its end, its time limit, or until `stopped` says so. Stopping it stops what
 /// it started, too.
-fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> ()) -> ShellOutput needs {
+fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> (), keep_end: bool = false) -> ShellOutput needs {
     std.sys.Process,
 } fails { std.sys.IoError, ToolError } {
     let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
@@ -79,8 +90,8 @@ fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped:
         child.write_all(std.bytes.of_str(input)) ?? ()
         child.close_stdin()
     }
-    let stdout = Stream { kept: std.bytes.Bytes.new() }
-    let stderr = Stream { kept: std.bytes.Bytes.new() }
+    let stdout = Stream { kept: std.bytes.Bytes.new(), keep_end }
+    let stderr = Stream { kept: std.bytes.Bytes.new(), keep_end }
     let started = std.perf.now_ns()
     let exit: Option<std.sys.Exit> = .None
     let quiet: u64 = 0
@@ -130,8 +141,24 @@ fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped:
     }
 }
 
-fn section(label: str, bytes: std.bytes.Bytes) -> str {
-    if bytes.is_empty() { "${label}: <empty>" } else { "${label}:\n${clip(std.text.from_utf8_lossy(bytes), MAX_RESULT_CHARS)}" }
+fn section(label: str, bytes: std.bytes.Bytes, keep_end: bool) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    // By the length of the text: a byte that is none becomes a sign of three.
+    if keep_end && text.len() > MAX_RESULT_CHARS {
+        let half = MAX_RESULT_CHARS / 2
+        return "${label}:\n${text[0..text.floor_char_boundary(half)]}\n[truncated]\n${text[text.floor_char_boundary(text.len() - half)..]}"
+    }
+    if bytes.is_empty() { "${label}: <empty>" } else { "${label}:\n${clip(text, MAX_RESULT_CHARS)}" }
+}
+
+/// A tool can succeed at running a command that exits nonzero. Hooks may replace its result.
+pub fn reported_exit(tool: str, text: str) -> Option<i64> {
+    let prefix = "exit_code: "
+    if canonical_id(tool) != "bash" || !text.starts_with(prefix) {
+        return .None
+    }
+    let end = text.find("\n") ?? text.len()
+    try { .Some(std.num.parse_i64(text[prefix.len()..end].trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 /// A command to run, checked.
@@ -267,14 +294,14 @@ fn leave_sandbox(made: Prepared, move held: Option<std.sys.Fs.Lock>) -> str need
 
 /// Runs a command to its end. The answer is what the model reads, and the exit code: a command
 /// that ran is a result whatever its code. `heard` gets the output while it comes.
-pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: |[u8]| -> ()) -> (str, i64) needs {
+pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: |[u8]| -> (), keep_end: bool = false) -> (str, i64) needs {
     std.sys.Process,
     std.sys.Fs,
 } fails { ToolError } {
     let timeout_ms = command.timeout_ms
     let limit: Option<u64> = if timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     let (prepared, held) = prepared_command(ws, command)?
-    let out = run_watched(prepared.cmd, "", limit, stopped, heard) catch {
+    let out = run_watched(prepared.cmd, "", limit, stopped, heard, keep_end) catch {
         std.sys.IoError { kind, .. } => {
             let _ = leave_sandbox(prepared, move held)
             fail ToolError { message: "Cannot start ${prepared.program}: ${std.text.show(kind)}" }
@@ -289,7 +316,7 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
         out.stdout.push_str("\n(command timed out after ${timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
     }
     let note = if prepared.sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}${left}" } else { left }
-    ("exit_code: ${out.code}\n\n${section("stdout", out.stdout)}\n\n${section("stderr", out.stderr)}${note}", out.code)
+    ("exit_code: ${out.code}\n\n${section("stdout", out.stdout, keep_end)}\n\n${section("stderr", out.stderr, keep_end)}${note}", out.code)
 }
 
 fn run_bash(ws: Workspace, args: BashArgs, stopped: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {

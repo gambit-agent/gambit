@@ -218,3 +218,230 @@ test "what has ended once is not waited for again" {
         assert ran
     }
 }
+
+test "commands keep their own clocks, and detach only while still running" {
+    assert wait_ns(.None) == 120_000_000_000 && wait_ns(.Some(std.u64.MAX)) == 600_000_000_000
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let cfg = AgentConfig { ends_with_turn: true, ..lead() }
+            let args = gambit.tools.BashArgs { command: "build", timeoutMs: .Some(1) }
+            let first = start_shell(cfg, board, args) catch { _ => { assert false; return } }
+            let next = start_shell(cfg, board, args) catch { _ => { assert false; return } }
+            let .Some((_, .Command { command, .. })) = board.work_of(1) else { assert false; return }
+            assert command.timeout_ms.is_none()
+            // Neither runs yet, so nothing of the wait is gone.
+            assert board.wait_left(first.id, first.wait) == 1_000_000
+            for id in [first.id.clone(), next.id.clone()] {
+                board.state.with { mut state =>
+                    if find_entry(state, id) is .Some(i) {
+                        state.entries[i].task.started = 1
+                    }
+                }
+            }
+            board.add_output(1, "early")
+            let answer = shell_answer(cfg, board, first, [], 0) ?? ""
+            assert answer.contains("early") && answer.contains(first.id) && answer.contains("Do not start") && answer.contains("before your final answer")
+            // Finished by the time it is collected, even though its wait is up.
+            board.finish(2, .Failed, "exit_code: 3\n\nstdout: <empty>", "failed", 1)
+            assert (shell_answer(cfg, board, next, [], 0) ?? "").starts_with("exit_code: 3")
+            assert board.task(next.id).is_none() && !board.has_mail("")
+            board.finish(1, .Completed, "ok", "", 2)
+            assert board.news_from("") is .Some(.Report) && board.take("").len() == 1
+            let _ = start_shell(cfg, board, gambit.tools.BashArgs { background: .Some(true), ..args }) catch { _ => { assert false; return } }
+            let .Some((_, .Command { command: back, .. })) = board.work_of(3) else { assert false; return }
+            assert back.timeout_ms == .Some(1)
+        })
+        assert ran
+    }
+}
+
+/// Says that it waits for `build`, and then "Done.", or waits when it is told that the command still runs.
+layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool, fails: bool): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let last = (request.messages[request.messages.len() - 1].content ?? "").clone()
+        let step = seen.with { mut all =>
+            all.push(last.clone())
+            all.len()
+        }
+        if step == 2 && fails {
+            fail gambit.providers.ChatError.Http { detail: "the connection is gone" }
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step == 2 && waits {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "waitForTasks", arguments: "{\"taskIds\":[\"build\"],\"timeoutMs\":1}" } }]
+        } else {
+            []
+        }
+        let said = if step == 1 { "The answer." } else if step == 2 && calls.is_empty() { "Done." } else if step == 2 { "" } else { "It is built." }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said.clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Runs a prompt while `build` runs, which moved to the background by itself or not. Answers with
+/// the text of the run and what the model was told.
+priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool, fails: bool = false) -> (str, Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let text = ""
+    let ran = with_board({ board =>
+        board.add(Task { kind: .Command, session: "s", started_by: cfg.me.clone(), ..task("build", "make", !moved) }, work_command())
+        if moved {
+            assert (board.background_shell("build") ?? .None).is_some()
+        }
+        provide { Outside.Nothing, Model.Hasty(seen, waits, fails) } {
+            let outcome = run_prompt(cfg, .Some(board), [], "go")
+            assert outcome.error.is_none()
+            text = outcome.text.clone()
+            // Told once, also by a later turn.
+            assert seen.with({ mut all => all.len() }) == 1 || board.left_running(cfg).is_empty()
+        }
+    })
+    assert ran
+    (text, std.sync.Mutex.into_inner(move seen))
+}
+
+/// The first command ends while somebody waits: whoever waits asks whether to stop.
+priv layer Frontend.WhileWaiting(board: view Board): Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool {
+        board.finish(1, .Failed, "exit_code: 2 BROKEN", "it exited with code 2", 2)
+        false
+    }
+}
+
+test "waiting for a command answers with what it printed" {
+    provide { std.sys.Stdio.Capture } {
+        for is_script in [false, true] {
+            let ran = with_board({ board =>
+                for id in ["build", "early"] {
+                    board.add(Task { kind: .Command, session: "s", ..task(id, "", true) }, work_command())
+                }
+                board.finish(2, .Completed, "exit_code: 0 EARLY", "", 1)
+                let _ = board.take("")
+                assert (board.background_shell("build") ?? .None).is_some() && board.has_moved()
+                let answer = provide { Frontend.WhileWaiting(board) } { wait_for_tasks(lead(), board, WaitArgs { taskIds: ["build", "early"] }, is_script) ?? "" }
+                if is_script {
+                    // It reads the answer as JSON.
+                    assert (try std.json.Value.parse(answer)) is .Ok(_)
+                    return
+                }
+                // It ended, so there is nothing left to tell of it.
+                assert !board.has_moved()
+                // The other one was reported when it ended.
+                assert answer.contains("exit_code: 2 BROKEN") && !answer.contains("EARLY") && !board.has_mail("")
+            })
+            assert ran
+        }
+    }
+}
+
+test "a run that ends is told once of a command it would not hear from" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let run = AgentConfig { ends_with_turn: true, ..lead() }
+        for cfg in [run.clone(), AgentConfig { me: "agent", ..lead() }] {
+            let (text, seen) = hasty(cfg, true, false)
+            assert text == "The answer." && seen.len() == 2 && seen[1].contains("task build") && seen[1].contains("waitForTasks")
+            let (text, seen) = hasty(cfg, true, true)
+            assert text == "The answer.\n\nIt is built." && seen.len() == 3
+        }
+        // The answer was there before the question, so it does not matter that this one failed.
+        let (kept, asked) = hasty(run, true, false, true)
+        assert kept == "The answer." && asked.len() == 2
+        // The conversation hears from it later, and what was started in the background is meant to go on.
+        assert hasty(lead(), true, false).1.len() == 1 && hasty(run, false, false).1.len() == 1
+        // Nothing may cost a run the answer it has.
+        let soon = std.perf.now_ns() + 30_000_000_000
+        for cfg in [AgentConfig { ends_at: soon, ..run.clone() }, AgentConfig { max_steps: 1, ..run.clone() }, AgentConfig { max_steps: 2, ..run.clone() }] {
+            let (text, seen) = hasty(cfg, true, false)
+            assert text == "The answer." && seen.len() == 1
+        }
+    }
+}
+
+test "a command that queues for a core keeps its place, and its wait begins when it runs" {
+    let ran = with_board({ board =>
+        board.state.with { mut state => state.cores = 1 }
+        for id in ["a", "b"] {
+            board.add(Task { kind: .Command, ..task(id, "worker", false) }, work_command())
+        }
+        board.take_core({ => false }, .Some(1))
+        let looks: u64 = 0
+        // Asked whether it is stopped each time it looks for a core.
+        board.take_core({ =>
+            looks += 1
+            if looks == 2 {
+                assert board.wait_left("b", 1_000) == 1_000
+                // Moved to the background, it still does not run beside the other.
+                assert (board.background_shell("b") ?? .None).is_some()
+            } else if looks == 4 {
+                assert board.state.with { mut state => state.commands } == 1
+                board.finish(1, .Completed, "", "", 1)
+            }
+            false
+        }, .Some(2))
+        assert looks == 4 && board.state.with { mut state => state.commands } == 1 && seen(board, "b").started > 0
+        board.finish(2, .Completed, "", "", 1)
+        assert board.state.with { mut state => state.commands } == 0
+    })
+    assert ran
+}
+
+test "a server releases its core once, a stopped command stays on the board until cleanup" {
+    let ran = with_board({ board =>
+        for id in ["a", "b"] {
+            board.add(Task { kind: .Command, ..task(id, "worker ${id}", false) }, work_command())
+        }
+        board.take_core({ => false }, .Some(1))
+        board.take_core({ => false }, .Some(2))
+        assert board.state.with { mut state => state.commands } == 2
+        assert (board.background_shell("a") ?? .None).is_some()
+        assert board.state.with { mut state => state.commands } == 2
+        // It runs longer than anybody waits.
+        board.free_core(1)
+        board.free_core(1)
+        assert board.state.with { mut state => state.commands } == 1
+        board.stop("b")
+        assert (try board.background_shell("b")).is_err()
+        board.finish(1, .Completed, "", "", 1)
+        assert board.state.with { mut state => state.commands } == 1
+        board.finish(2, .Completed, "", "", 1)
+        assert board.state.with { mut state => state.commands } == 0
+        assert seen(board, "b").status is .Cancelled
+    })
+    assert ran
+}
+
+test "a script gets JSON also when its wait ends early" {
+    provide { std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.add(task("one", "", true), work("", 0))
+            let late = wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"], timeoutMs: .Some(1) }, true) ?? ""
+            assert board.post("", Letter.User { text: "news" })
+            let interrupted = wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }, true) ?? ""
+            for answer in [late, interrupted] {
+                assert (try std.json.Value.parse(answer)) is .Ok(_) && answer.contains("one")
+            }
+            assert (wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }) ?? "").contains("user sent")
+        })
+        assert ran
+    }
+}
+
+test "a report is not a user message" {
+    provide { std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.add(task("one", "", true), work("", 0))
+            assert board.post("", Letter.Report { title: "done", text: "ok", ok: true })
+            let note = wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }) ?? ""
+            assert note.contains("background task") && !note.contains("user")
+            let _ = board.take("")
+            assert board.post("", Letter.User { text: "news" })
+            assert (wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }) ?? "").contains("user sent")
+            // An agent ends with its answer, so it is reminded.
+            assert interrupt_note(AgentConfig { me: "a", ..lead() }, .Mate).contains("before you give your final answer") && !interrupt_note(lead(), .Mate).contains("final answer")
+        })
+        assert ran
+    }
+}

@@ -1,0 +1,102 @@
+namespace gambit.agent
+
+test "only consecutive whole identical lines fold and the final error remains" {
+    let block = "trace a\n trace b\n"
+    let text = "first\n${std.text.repeat(block, 120)}final exception"
+    let folded = fold_lines(text)
+    assert folded == "first\n${block}[previous block repeated 119 more times]\nfinal exception"
+    let distinct = "${std.text.repeat(block, 3)}trace a\ntrace b\n${block}last"
+    assert fold_lines(distinct) == distinct
+    let long = "first${std.text.repeat("💧x", 10000)}last"
+    for size in 0..400u64 {
+        let shown = excerpt(long, size)
+        assert shown.len() <= size
+        if size > 60 {
+            assert shown.starts_with("first") && shown.ends_with("last")
+        }
+    }
+}
+
+test "each command spills once, and read can open only a log of this conversation" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let folder = output_folder(cfg.data_dir, cfg.session)
+        let path = gambit.paths.join(folder, "${new_id()?}.txt")
+        let first = std.text.repeat("a\n", COMMAND_BYTES / 2)
+        let log = Capture { fd: .None, pending: std.bytes.Bytes.new() }
+        log.add(folder, path, first)
+        assert !(std.sys.Fs.exists(path) ?? true)
+        log.add(folder, path, std.text.repeat("b\n", 1000))
+        log.add(folder, path, "last")
+        let notice = Capture.finish(move log, path)
+        assert notice.contains("Full output") && std.sys.Fs.read_text(path)?.ends_with("b\nlast")
+        let call = step_of([("read", std.json.encode(gambit.tools.ReadArgs { path: path.clone(), offset: .Some(15000), limit: .Some(2) }))])[0]
+        let .Some(page) = saved_read(cfg, call) else { assert false; return }
+        assert page.ok && page.text.contains("15000: a\n15001: b") && page.text.contains("offset=15002")
+        assert saved_read(AgentConfig { session: "other", ..cfg.clone() }, call).is_none()
+        // A script gets the text itself.
+        let .Some(bare) = saved_plain(cfg, "read", call.function.arguments) else { assert false; return }
+        assert bare.ok && bare.text == "a\nb" && saved_plain(cfg, "grep", call.function.arguments).is_none()
+        // Nothing but a file of this folder, by its own name.
+        std.sys.write_text("/data/secret.txt", "s")?
+        let link = gambit.paths.join(folder, "${new_id()?}.txt")
+        std.sys.Fs.symlink("/data/secret.txt", link)?
+        for other in [link, "/data/secret.txt", gambit.paths.join(folder, "../../../secret.txt"), gambit.paths.join(folder, "notes.txt"), folder.clone()] {
+            let read = step_of([("read", std.json.encode(gambit.tools.ReadArgs { path: other.clone() }))])[0]
+            assert saved_read(cfg, read).is_none()
+        }
+        let shown = fit_result(cfg, first.clone(), 1024)
+        assert shown.len() <= 1024 && shown.contains("Full output")
+        assert !fit_result(AgentConfig { side: true, ..cfg }, first, 1024).contains("Full output")
+    }
+}
+
+test "what hooks add and the frame of a result do not make another file" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let call = step_of([("bash", "{\"command\":\"x\"}")])[0].clone()
+        let ready = ClearedCall { call, about: gambit.hooks.Occasion { event: "" }, notes: [std.text.repeat("note ", 2_000)] }
+        // As much as a command may print, with what Gambit writes around it.
+        let framed = "exit_code: 0\n\nstdout:\n${std.text.repeat("x", COMMAND_BYTES)}\n\nstderr: <empty>"
+        let (whole, _, _) = close_call(cfg, ready, gambit.tools.ToolResult { text: framed.clone(), ok: true }, STEP_BYTES)
+        assert whole.text.starts_with(framed) && whole.text.trim().ends_with("</hook_context>")
+        let path = gambit.paths.join(output_folder("/data", "s"), "${new_id()?}.txt")
+        gambit.files.save(path, "x")?
+        let spilled = preview_command("${framed}${framed}", saved_notice(path))
+        let (told, _, _) = close_call(cfg, ready, gambit.tools.ToolResult { text: spilled.clone(), ok: true }, 5_000)
+        assert fit_result(cfg, spilled.clone(), 100) == saved_notice(path)
+        assert told.text.split("[Full output: ").len() == 2 && told.text.contains(saved_notice(path)) && told.text.len() < 5_000 + 10_200
+        assert std.sys.Fs.list(output_folder("/data", "s"))?.len() == 1
+        // A command that prints such a line itself has saved nothing, so that is done now.
+        let printed = fit_result(cfg, "${framed}\n${saved_notice("/missing.txt")}", 5_000)
+        assert !printed.ends_with(saved_notice("/missing.txt")) && printed.contains("[Full output: ") && std.sys.Fs.list(output_folder("/data", "s"))?.len() == 2
+        // A script gets all of it.
+        assert close_call(cfg, ready, gambit.tools.ToolResult { text: "${framed}${framed}", ok: true }).0.text.len() > 2 * COMMAND_BYTES
+    }
+}
+
+test "a log that grew too long names what there is" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let log = Capture { fd: .None, pending: std.bytes.Bytes.new() }
+        log.add("/data/output", "/data/output/a.txt", std.text.repeat("x", COMMAND_BYTES + 1))
+        log.size = LOG_BYTES
+        log.add("/data/output", "/data/output/a.txt", "more")
+        let notice = Capture.finish(move log, "/data/output/a.txt")
+        assert notice.contains("First 64 MiB") && notice.contains("/data/output/a.txt")
+        // Short as bytes, and too long as text.
+        let odd = Capture { fd: .None, pending: std.bytes.Bytes.new() }
+        for part in ["MIDDLE", "END"] {
+            odd.add("/data/output", "/data/output/b.txt", Vec.filled<u8>(12_000, 0xff))
+            odd.add("/data/output", "/data/output/b.txt", part)
+        }
+        odd.settle("/data/output", "/data/output/b.txt")
+        assert Capture.finish(move odd, "/data/output/b.txt") == saved_notice("/data/output/b.txt")
+        assert std.sys.Fs.read("/data/output/b.txt")?.len() == 24_009
+    }
+}
+
+test "a command preview includes the failure after a long progress log" {
+    let text = "exit_code: 2\n\nstdout:\n${std.text.repeat("x", COMMAND_BYTES * 2)}\n\nstderr:\nlast error"
+    let shown = preview_command(text, saved_notice("/log"))
+    assert shown.len() <= COMMAND_BYTES && shown.starts_with("exit_code: 2") && shown.contains("last error") && shown.contains("/log")
+}

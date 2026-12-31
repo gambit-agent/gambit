@@ -51,13 +51,22 @@ pub struct Scene {
     pub columns: u64,
     pub rows: u64,
     pub cells: Vec<SceneCell>,
+    /// What is on the screen of them; see `settle`.
+    pub shown: Vec<SceneCell>,
+    /// How far each cell is from the text, and for which text that was found out.
+    clear: Vec<f32>,
+    clear_for: Option<Area> = .None,
     light: Vec<f32>,
     depth: Vec<f32>,
+    /// The point that is seen at each dot, by its number. Good where there is a depth.
+    seen: Vec<u32>,
     stars: Vec<Star>,
     points: Vec<SurfacePoint>,
     /// Height of the piece, in dots.
     size: f32,
     centre_x: f32,
+    /// Only the stars, because the piece takes a while.
+    pub is_rough: bool = false,
 }
 
 /// The same stars every time, without a pattern to see.
@@ -67,7 +76,7 @@ fn next_random(mut seed: u32) -> f32 {
     seed.to_f32() / 4_294_967_296.0
 }
 
-pub fn Scene.new(columns: u64, rows: u64, piece: ChessPiece) -> Scene {
+pub fn Scene.new(columns: u64, rows: u64, piece: ChessPiece, is_rough: bool = false) -> Scene {
     let dots = columns * 2 * rows * 4
     let seed: u32 = 20_261_226
     let stars: Vec<Star> = []
@@ -85,12 +94,16 @@ pub fn Scene.new(columns: u64, rows: u64, piece: ChessPiece) -> Scene {
         columns,
         rows,
         cells: Vec.filled<SceneCell>(columns * rows, SceneCell {}),
+        shown: Vec.filled<SceneCell>(columns * rows, SceneCell {}),
+        clear: Vec.filled<f32>(columns * rows, 0.0),
         light: Vec.filled<f32>(dots, 0.0),
         depth: Vec.filled<f32>(dots, NOTHING),
+        seen: Vec.filled<u32>(dots, 0),
         stars,
-        points: if fits { piece_points(piece, 0.8 / size) } else { [] },
+        points: if fits && !is_rough { piece_points(piece, 0.8 / size) } else { [] },
         size,
         centre_x: (columns * 2).to_f32() - std.num.max(room * 0.48, size * 0.2),
+        is_rough,
     }
 }
 
@@ -111,12 +124,12 @@ fn clearance(text: Area, x: u64, y: u64) -> f32 {
     smooth_step(std.f32.sqrt(across * across + down * down) - 0.12)
 }
 
-fn power(base: f32, exponent: u64) -> f32 {
-    let out: f32 = 1.0
-    for _ in 0..exponent {
-        out *= base
-    }
-    out
+/// `base` to the power of 26.
+fn sharpened(base: f32) -> f32 {
+    let two = base * base
+    let four = two * two
+    let eight = four * four
+    eight * eight * eight * two
 }
 
 fn draw_piece(mut s: Scene, seconds: f32) {
@@ -143,9 +156,9 @@ fn draw_piece(mut s: Scene, seconds: f32) {
     // Halfway between the light and the viewer, which is where it shines.
     let half = std.f32.sqrt(lx * lx + ly * ly + (lz + 1.0) * (lz + 1.0))
     let centre_y = height.to_f32() * 0.5
-    for p in s.points {
-        let facing = p.nx * zx + p.ny * zy + p.nz * zz
-        if facing <= 0.0 {
+    for i in 0..s.points.len() {
+        let p = s.points[i]
+        if p.nx * zx + p.ny * zy + p.nz * zz <= 0.0 {
             continue
         }
         let x = std.f32.round(s.centre_x + (p.x * xx + p.y * xy + p.z * xz) * s.size)
@@ -155,15 +168,24 @@ fn draw_piece(mut s: Scene, seconds: f32) {
         }
         let at = y.to_u64() * width + x.to_u64()
         let near = p.x * zx + p.y * zy + p.z * zz
-        if near <= s.depth[at] {
+        if near > s.depth[at] {
+            s.depth[at] = near
+            s.seen[at] = i.to_u32()
+        }
+    }
+    // Most points are behind others, so the light is only worked out for those that are seen.
+    for at in 0..s.depth.len() {
+        if s.depth[at] == NOTHING {
             continue
         }
-        s.depth[at] = near
+        let p = s.points[s.seen[at].to_u64()]
+        let facing = p.nx * zx + p.ny * zy + p.nz * zz
         let nx = p.nx * xx + p.ny * xy + p.nz * xz
         let ny = p.nx * yx + p.ny * yy + p.nz * yz
         let diffuse = std.num.max(0.0, nx * lx + ny * ly + facing * lz)
-        let shine = power(std.num.max(0.0, (nx * lx + ny * ly + facing * (lz + 1.0)) / half), 26)
-        s.light[at] = std.num.min(1.0, 0.05 + diffuse * diffuse * 0.42 + shine * 0.75 + power(1.0 - facing, 3) * 0.16)
+        let shine = sharpened(std.num.max(0.0, (nx * lx + ny * ly + facing * (lz + 1.0)) / half))
+        let edge = 1.0 - facing
+        s.light[at] = std.num.min(1.0, 0.05 + diffuse * diffuse * 0.42 + shine * 0.75 + edge * edge * edge * 0.16)
     }
 }
 
@@ -193,10 +215,18 @@ pub fn Scene.paint(mut s: Scene, seconds: f32, text: Area) {
     }
     draw_piece(mut s, seconds)
     draw_stars(mut s, seconds)
+    if s.clear_for != .Some(text) {
+        for row in 0..s.rows {
+            for column in 0..s.columns {
+                s.clear[row * s.columns + column] = clearance(text, column, row)
+            }
+        }
+        s.clear_for = .Some(text)
+    }
     let width = s.columns * 2
     for row in 0..s.rows {
         for column in 0..s.columns {
-            let clear = clearance(text, column, row)
+            let clear = s.clear[row * s.columns + column]
             let bits: u32 = 0
             let sum: f32 = 0.0
             let count: f32 = 0.0
@@ -223,6 +253,19 @@ pub fn Scene.paint(mut s: Scene, seconds: f32, text: Area) {
                 let level = std.num.min(1.0, sum / count) * LEVELS.to_f32()
                 SceneCell { char: FIRST_BRAILLE + bits, level: std.num.max(1, level.ceil().to_u8()) }
             }
+        }
+    }
+}
+
+/// Takes over what `paint` has drawn for the screen, but for what nobody would see: a cell with the same
+/// dots that is one of the `LEVELS` lighter or darker. The terminal is written to for each cell that is
+/// another one than before, ten times a second.
+pub fn Scene.settle(mut s: Scene) {
+    for i in 0..s.cells.len() {
+        let (old, new) = (s.shown[i], s.cells[i])
+        let is_alike = old.char == new.char && old.level > 0 && new.level > 0 && old.level <= new.level + 1 && new.level <= old.level + 1
+        if !is_alike {
+            s.shown[i] = new
         }
     }
 }

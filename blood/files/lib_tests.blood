@@ -36,3 +36,38 @@ test "saving creates folders and replaces" {
     }
     assert one_line(" a\n\n b\tc ") == "a b c" && shorten("abc", 3) == "abc" && shorten("abcd", 3) == "ab…"
 }
+
+test "saving fast creates folders, replaces, and leaves nothing else behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(std.path.join(dir.path(), "a"), "b")
+        let path = std.path.join(folder, "c.json")
+        save_fast(path, "one")?
+        save_fast(path, "two")?
+        assert read(path) == .Some("two")
+        // The file it wrote to first is gone.
+        assert std.sys.Fs.list(folder)?.map({ entry => entry.name.clone() }) == ["c.json"]
+    }
+}
+
+test "the header alone says the same as the header of the whole file" {
+    let texts: Vec<str> = [
+        "---\r\nname: \"a: b\"\r\ndescription: >\r\n  two\r\n  lines\r\nallowed-tools:\r\n  - Read\r\n  - Bash(git add:*)\r\nmetadata:\r\n  type: user\r\n---\r\n\r\n# Body\r\n",
+        "---\n# note\nname: x\ndescription: Use this when: the user asks\n  for it\nallowed-tools:\n  - Read\n  - \"Grep\"\n---\nbody\n---\nname: not this one\n---\n",
+        "---\nname: x\ndescription: ends with the header\n---",
+        "---\n---\nx",
+        "---  \nname: spaces after the marks\n  ---  \nbody",
+    ]
+    for text in texts {
+        let (whole, head) = (parse(text), parse_head(text))
+        assert whole.has_header && head.has_header && head.body.is_empty()
+        for name in ["name", "description", "allowed-tools", "type", "missing"] {
+            assert head.get(name) == whole.get(name)
+        }
+    }
+    // Without a header, or with one that never ends, there is none, as for the whole file.
+    for text in ["", "no header", "name: x\n---\n", "---", "---\nname: never closed\n", "--- x\nname: y\n---\n"] {
+        assert !parse(text).has_header && !parse_head(text).has_header && parse_head(text).get("name").is_empty() && parse_head(text).body.is_empty()
+    }
+}

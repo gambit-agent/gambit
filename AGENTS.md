@@ -19,8 +19,8 @@ The program starts in `blood/app/main.blood`. Runtime data (conversations, memor
 - `blood test` — all tests; `blood test gambit.review` for one package
 - `blood build gambit.app.main -o out/gambit` — build. `check` can pass where this fails, so run both
 - `blood run gambit.app.main` — run from source
-- `blood run gambit.pack.main` — after a change of the built-in skills
-- `make check`, `make build`, `make install` — the same for people
+- `blood run gambit.pack.main` — after a change of the built-in skills, or of the arguments of a tool
+- `make check`, `make build`, `make install` — the same for people. `make build` makes the program as it is released, [small and still fast](docs/architecture.md#the-program-that-is-released)
 
 Commands on one store cancel each other; use `blood --db DIR ...` to run several at once. Run Gambit itself only with `GAMBIT_DATA_HOME` set to a throwaway folder, so that it does not touch the user's data.
 

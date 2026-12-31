@@ -1,0 +1,201 @@
+/// One page of a file. A log can have hundreds of megabytes, and the model gets a few thousand lines of
+/// it: all of the file is looked at, because the page says how many lines there are and a file that is
+/// not text is refused, but only the page is kept.
+namespace gambit.tools
+
+/// As much as is read at once.
+const CHUNK: u64 = 262_144
+/// What is kept of a line: all that is shown, and enough to see that there is more.
+const KEPT_OF_LINE: u64 = MAX_LINE_CHARS + 8
+
+struct FilePage {
+    /// The lines as they are shown.
+    rows: Vec<str>,
+    /// How many lines the file has.
+    total: u64,
+}
+
+/// Counts lines like `str.lines`, and keeps those from `from` up to `until`.
+struct PageReader {
+    from: u64,
+    until: u64,
+    rows: Vec<str> = [],
+    /// Lines that have ended.
+    line: u64 = 0,
+    /// Something has come since the last one ended.
+    is_open: bool = false,
+    /// The beginning of a line of the page, how long that is so far, and whether it ends in `\r`, which
+    /// belongs to the line break.
+    head: std.bytes.Bytes,
+    length: u64 = 0,
+    has_return: bool = false,
+}
+
+fn PageReader.new(from: u64, until: u64) -> PageReader { PageReader { from, until, head: std.bytes.Bytes.new() } }
+
+fn PageReader.add(mut reader: PageReader, part: [u8]) {
+    if part.len() == 0 {
+        return
+    }
+    let room = KEPT_OF_LINE - std.num.min(reader.head.len(), KEPT_OF_LINE)
+    reader.head.push_bytes(part[..std.num.min(part.len(), room)])
+    reader.length += part.len()
+    reader.has_return = part[part.len() - 1] == '\r'
+}
+
+fn PageReader.end_line(mut reader: PageReader) {
+    if reader.line >= reader.from && reader.line < reader.until {
+        let length = reader.length - (if reader.has_return { 1 } else { 0 })
+        let head = reader.head.view_of()
+        let row = "${reader.line + 1}: "
+        if length <= MAX_LINE_CHARS {
+            row.push(std.bytes.to_str(head[..length]) ?? "")
+        } else {
+            row.push(std.bytes.to_str(head[..std.bytes.utf8_safe_prefix_len(head, MAX_LINE_CHARS)]) ?? "")
+            row.push(CUT_LINE)
+        }
+        reader.rows.push(row)
+        reader.head.clear()
+        reader.length = 0
+        reader.has_return = false
+    }
+    reader.line += 1
+    reader.is_open = false
+}
+
+/// Takes the next piece of the file. It has to end where a character ends.
+fn PageReader.feed(mut reader: PageReader, chunk: [u8]) {
+    let at: u64 = 0
+    while at < chunk.len() {
+        if reader.line < reader.from || reader.line >= reader.until {
+            let ends = std.bytes.count_byte(chunk[at..], '\n')
+            // The page does not begin in here, or it is over.
+            if reader.line >= reader.until || reader.line + ends < reader.from {
+                reader.line += ends
+                reader.is_open = chunk[chunk.len() - 1] != '\n'
+                return
+            }
+            while reader.line < reader.from {
+                at = std.bytes.find_byte(chunk, at, chunk.len(), '\n') + 1
+                reader.line += 1
+            }
+            reader.is_open = false
+            continue
+        }
+        let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        reader.add(chunk[at..end])
+        reader.is_open = true
+        if end < chunk.len() {
+            reader.end_line()
+        }
+        at = end + 1
+    }
+}
+
+/// The page of the file at `path`. Fails like `Fs.read_text`.
+fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK, wrap: bool = false) -> FilePage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let reader = PageReader.new(from, until)
+    let chunk = std.bytes.Bytes.with_capacity(size + 8)
+    let at: u64 = 0
+    loop {
+        // What is there already is the beginning of a character.
+        let got = std.sys.Fs.read_at(fd, at, size, mut chunk)?
+        at += got
+        let whole = if got == 0 { chunk.len() } else { std.bytes.utf8_rewind_incomplete(chunk.view_of(), chunk.len()) }
+        if wrap {
+            // A command prints what it likes, and half a letter of one stream can stand in the other.
+            reader.feed_log(std.bytes.of_str(std.text.from_utf8_lossy(chunk.view_of()[..whole])))
+        } else {
+            std.bytes.validate_utf8(chunk.view_of()[..whole])?
+            reader.feed(chunk.view_of()[..whole])
+        }
+        if got == 0 {
+            break
+        }
+        chunk.consume(whole)
+    }
+    if reader.is_open {
+        reader.end_line()
+    }
+    FilePage { rows: std.mem.take(mut reader.rows), total: reader.line }
+}
+
+/// The page of a text that is in memory already.
+fn page_of(text: str, from: u64, until: u64) -> FilePage {
+    let reader = PageReader.new(from, until)
+    reader.feed(text)
+    if reader.is_open {
+        reader.end_line()
+    }
+    FilePage { rows: std.mem.take(mut reader.rows), total: reader.line }
+}
+
+/// Saved logs can consist of a single line. Count its continuations as rows, so every byte
+/// can be reached by offset without changing the line numbers of ordinary source files.
+fn PageReader.feed_log(mut reader: PageReader, chunk: [u8]) {
+    let at: u64 = 0
+    while at < chunk.len() {
+        let stop = std.num.min(chunk.len(), at + MAX_LINE_CHARS - reader.length)
+        let end = std.bytes.find_byte(chunk, at, stop, '\n')
+        let next = if end == chunk.len() || chunk[end] == '\n' { end } else { at + std.bytes.utf8_safe_prefix_len(chunk[at..end], end - at) }
+        reader.add(chunk[at..next])
+        reader.is_open = true
+        at = next
+        if at < chunk.len() {
+            if chunk[at] == '\n' {
+                at += 1
+            }
+            reader.end_line()
+            reader.head.clear()
+            reader.length = 0
+            reader.has_return = false
+        }
+    }
+}
+
+/// Most of a saved log in one page.
+const LOG_PAGE: u64 = 30_000
+
+/// Reads a log already checked by the caller. Bound the page even if the requested limit is huge.
+pub fn read_log(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let first = std.num.max(args.offset ?? 1, 1) - 1
+    let count = std.num.clamp(args.limit ?? DEFAULT_READ_LIMIT, 1, DEFAULT_READ_LIMIT)
+    let until = first + std.num.min(count, std.u64.MAX - first)
+    let found = read_page(path, first, until, CHUNK, true) catch {
+        std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
+        std.Malformed { .. } => fail ToolError { message: "The saved output is not UTF-8 text." },
+    }
+    let out = ""
+    let next = first
+    for row in found.rows {
+        if out.len() + row.len() > LOG_PAGE {
+            break
+        }
+        out.push("${row}\n")
+        next += 1
+    }
+    if next < found.total {
+        out.push("[Use offset=${next + 1} to continue. Long lines wrap at 2000 bytes.]")
+    }
+    if out.is_empty() { "(End of output)" } else { out }
+}
+
+/// Most of a saved log that a script gets at once.
+const PLAIN_LOG: u64 = 4_000_000
+
+/// The lines a script asks for, without their numbers.
+pub fn read_log_plain(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let first = std.num.max(args.offset ?? 1, 1) - 1
+    let until = first + std.num.min(args.limit ?? std.u64.MAX, std.u64.MAX - first)
+    if (args.limit ?? std.u64.MAX) > PLAIN_LOG / MAX_LINE_CHARS && (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.len > PLAIN_LOG {
+        fail ToolError { message: "The saved output is larger than ${PLAIN_LOG / 1_000_000} MB. Read it with offset and a limit of up to ${PLAIN_LOG / MAX_LINE_CHARS} lines." }
+    }
+    let found = read_page(path, first, until, CHUNK, true) catch {
+        std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
+        std.Malformed { .. } => fail ToolError { message: "The saved output is not UTF-8 text." },
+    }
+    let lines: Vec<str> = found.rows.map { row => row[(row.find(": ") ?? 0) + 2..].clone() }
+    std.text.join(lines, "\n")
+}

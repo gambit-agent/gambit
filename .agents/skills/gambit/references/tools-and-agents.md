@@ -8,9 +8,9 @@
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a language server for definitions, uses, types, symbols and problems. Only when one is installed that is of use in the project |
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
+| `bash` | Run a command from the workspace folder. Waits 2 minutes by default (`timeoutMs`, at most 10 minutes), then gives a task ID and keeps running. With `background: true` it returns at once and a positive timeout stops the command. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
 | `writeStdin` | Type into such a command, and read what it says. Rules and the mode judge what is typed like a command |
-| `viewImage` | Open an image file and see it. Only for models that can see images |
+| `viewImage` | Open an image file and see it. It asks about an image that `read` may not open, such as one in `/tmp`, except in Auto-accept where commands are free. Only for models that can see images |
 | `runScript` | Run a small Lua script that calls other tools; see below |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |
@@ -20,13 +20,13 @@
 | `askUserQuestion` | Ask 1 to 4 questions with choices. In the terminal UI and in editors with forms |
 | `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. In the terminal UI and in editors with forms |
 | `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
-| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
+| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work. A wait lasts 2 minutes by default and at most 10 |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
 | `workflow` | Run a script that has many agents work; see below |
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace, and nothing in `.git`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters. Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+Tools change files only inside the workspace, and nothing in `.git`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters, that of a command as described under "Long output of commands". Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
 
 ## Language servers
 
@@ -128,3 +128,9 @@ return checked
 - `fix` also has the confirmed important problems fixed and checked again. `deep` uses more reviewers. `all` lists minor problems, too.
 - Reviewers go by `AGENTS.md` and `REVIEW.md` of the default branch. Lock files and generated code are left out. More than about 8,000 changed lines are refused with the advice to choose a smaller target.
 - Plan mode allows `/review`, but not `/review fix`. An own command called `review` takes its place.
+
+## Long output of commands
+
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
+
+These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.

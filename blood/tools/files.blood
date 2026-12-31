@@ -134,6 +134,41 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
     }
 }
 
+/// Like `readable`, for looking at a picture, which may be anywhere: commands leave screenshots and
+/// plots in folders such as `/tmp`, and a model has no other way to see one. Of what `readable`
+/// refuses, only the file that was permitted: a link that leads elsewhere since then does not count.
+fn viewable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
+    readable(ws, path) catch {
+        ToolError { message } => {
+            let full = gambit.paths.resolve(ws.root, gambit.paths.clean(path))
+            let real = std.sys.Fs.resolve(full) ?? full.clone()
+            if ws.picture.is_empty() {
+                fail ToolError { message: message.clone() }
+            }
+            if real != ws.picture {
+                fail ToolError { message: "Access denied: ${gambit.paths.display(ws.root, full)} is another file now than the one that was permitted. Call viewImage again to ask for it." }
+            }
+            Target { display: gambit.paths.display(ws.root, full), path: real.clone(), real }
+        }
+    }
+}
+
+/// Where the picture really is that a call looks at, when `read` would refuse it. Permissions treat
+/// that like a change outside of the folder, see `changes_beyond`: the picture goes to the provider
+/// of the model.
+pub fn picture_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
+    if canonical_id(name) != "viewImage" {
+        return .None
+    }
+    for path in call_facts(name, arguments).paths {
+        if !path.is_empty() && (try readable(ws, path)).is_err() {
+            let full = gambit.paths.resolve(ws.root, path)
+            return .Some(std.sys.Fs.resolve(full) ?? full)
+        }
+    }
+    .None
+}
+
 /// One page of `rows`, as `(from, to)` positions. Fails when it starts after the last one.
 fn page(total: u64, offset: Option<u64>, limit: Option<u64>, display: str, what: str) -> (u64, u64) fails { ToolError } {
     let first = std.num.max(offset ?? 1, 1)
@@ -165,11 +200,14 @@ fn list_folder(target: Target, args: ReadArgs) -> str needs { std.sys.Fs } fails
     "<path>${target.display}</path>\n<type>directory</type>\n<entries>\n${body}\n\n${footer}\n</entries>"
 }
 
+/// What stands in place of the rest of a long line.
+const CUT_LINE: str = "... (line truncated to 2000 chars)"
+
 fn clip_line(line: str) -> str {
     if line.len() <= MAX_LINE_CHARS {
         return line.clone()
     }
-    "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}... (line truncated to ${MAX_LINE_CHARS} chars)"
+    "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}${CUT_LINE}"
 }
 
 fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
@@ -183,13 +221,17 @@ fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } 
     if !(stat.kind is .File) {
         fail ToolError { message: "Path is not a regular file: ${target.display}" }
     }
-    let lines = latest_text(target)?.lines()
-    let total = lines.len()
-    let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
-    let rows: Vec<str> = []
-    for i in from..to {
-        rows.push("${i + 1}: ${clip_line(lines[i])}")
+    let first = std.num.max(args.offset ?? 1, 1) - 1
+    let size = std.num.max(args.limit ?? DEFAULT_READ_LIMIT, 1)
+    let until = if size < std.u64.MAX - first { first + size } else { std.u64.MAX }
+    let FilePage { rows, total } = match Drafts.recall(target.real) {
+        .Some(text) => page_of(text, first, until),
+        .None => try { read_page(target.path, first, until)? } catch {
+            std.sys.IoError { kind, .. } => fail unread(target, kind),
+            std.Malformed { .. } => fail not_text(target),
+        },
     }
+    let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
     let footer = if to < total {
         "(Showing lines ${from + 1}-${to} of ${total}. Use offset=${to + 1} to continue.)"
     } else {
@@ -199,13 +241,14 @@ fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } 
     clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>", MAX_RESULT_CHARS)
 }
 
+fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { message: "${if kind is .NotFound { "File not found" } else { "Cannot read file" }}: ${target.display}" } }
+
+fn not_text(target: Target) -> ToolError { ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" } }
+
 fn read_text(target: Target) -> str needs { std.sys.Fs } fails { ToolError } {
     std.sys.Fs.read_text(target.path) catch {
-        std.sys.IoError { kind, .. } => {
-            let why = if kind is .NotFound { "File not found" } else { "Cannot read file" }
-            fail ToolError { message: "${why}: ${target.display}" }
-        }
-        std.Malformed { .. } => fail ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" }
+        std.sys.IoError { kind, .. } => fail unread(target, kind)
+        std.Malformed { .. } => fail not_text(target)
     }
 }
 

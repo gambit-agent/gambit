@@ -1,0 +1,184 @@
+/// When the screen is drawn again although nothing has happened. While something is at work that is ten
+/// times a second, and otherwise only when something on it runs out or changes by itself, such as the
+/// clock. In between, nobody wakes up.
+///
+/// Whatever comes from outside, a key, a new size, or a message to the inbox, draws the screen by itself.
+/// So what is asked about here is only what nobody sends a message for: see `next_frame`.
+///
+/// Each time it is drawn, the screen looks at the board. As long as something there is not over, it does
+/// so by itself. While it rests, `watch_board` has it look when something on the board has changed.
+namespace gambit.tui
+
+/// There is no next frame.
+pub const NEVER: u64 = std.u64.MAX
+/// From one frame to the next while something moves.
+const FRAME_NS: u64 = 100_000_000
+/// Messages that come faster are drawn together. No terminal shows more, and a thousand agents or a fast
+/// answer send thousands a second.
+const LEAST_NS: u64 = 16_000_000
+/// Loops and queued work begin without telling the screen.
+const LOOK_NS: u64 = 250_000_000
+/// The time is looked at this often. It can jump when the computer has slept.
+const CLOCK_NS: u64 = 15_000_000_000
+/// The picture of the start screen turns for so long after a key, a click or the return to the window.
+const TURNING_NS: u64 = 60_000_000_000
+
+/// What the screen and its pacemaker share.
+pub struct Pace {
+    /// When the next frame is due.
+    due: std.sync.Atomic<u64>,
+    /// Until when the pacemaker sleeps.
+    until: std.sync.Atomic<u64>,
+    /// Whether the screen is gone.
+    is_over: std.sync.Atomic<bool>,
+}
+
+pub fn Pace.new() -> Pace { Pace { due: std.sync.Atomic.new(NEVER), until: std.sync.Atomic.new(0u64), is_over: std.sync.Atomic.new(false) } }
+
+/// Says when the next frame is due. A nudge wakes the pacemaker when it would sleep for longer, which is
+/// seldom: while something moves, it wakes up before the next frame anyway.
+pub fn Pace.set(pace: Pace, nudges: std.sync.Channel<u64>, due: u64) {
+    pace.due.store(due, .SeqCst)
+    if pace.until.load(.SeqCst) > due && pace.until.swap(due, .SeqCst) > due {
+        let _ = nudges.try_send(due)
+    }
+}
+
+/// Ends `watch_board`. The board's bell has to ring afterwards.
+pub fn Pace.end(pace: Pace) { pace.is_over.store(true, .SeqCst) }
+
+/// Has the screen look at the board when something there has changed while it rests, ten times a second
+/// at most. A screen that moves looks by itself, but it may have done so just before the change: so this
+/// waits until the screen rests, and has it look once more.
+pub fn watch_board(pace: Pace, board: gambit.agent.Board, inbox: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys, std.sys.Clock } {
+    let line = Line { inbox, waker }
+    let seen = board.shown()
+    while !pace.is_over.load(.SeqCst) {
+        if board.shown() == seen {
+            board.wait_shown(seen, CLOCK_NS)
+            continue
+        }
+        if pace.due.load(.SeqCst) > std.sys.Clock.now() + FRAME_NS {
+            // Before it looks: what changes from here on is news again.
+            seen = board.shown()
+            look_again(line)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: FRAME_NS.to_i64() })
+    }
+}
+
+/// Has the screen look at the board, also when it rests. This is the one way for others to do that.
+pub fn look_again(line: Line) needs { terminal.TermWakeSys } { tell(line, Msg.Tick) }
+
+/// Sleeps until a frame is due, and says so. Ends when `nudges` is closed.
+pub fn keep_pace(pace: Pace, nudges: std.sync.Channel<u64>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys, std.sys.Clock } {
+    let line = Line { inbox, waker }
+    loop {
+        let wanted = pace.due.load(.SeqCst)
+        let now = std.sys.Clock.now()
+        if wanted > now {
+            pace.until.store(wanted, .SeqCst)
+            // One that was set since `wanted` was read has seen the old `until`, and may not have nudged.
+            if pace.due.load(.SeqCst) < wanted {
+                continue
+            }
+            let is_closed = if wanted == NEVER { (try nudges.recv()).is_err() } else { nudges.recv_timeout(wanted - now) is .Err(.Closed) }
+            if is_closed {
+                return
+            }
+            continue
+        }
+        // The frame that this leads to sets the next one. Until then, one message is enough, however long
+        // the terminal takes.
+        let (_, is_mine) = pace.due.compare_exchange(wanted, NEVER, .SeqCst, .SeqCst)
+        if is_mine {
+            look_again(line)
+        }
+    }
+}
+
+/// When something that came at `now` is to be drawn: at once, or with others at the time given.
+pub fn drawn_later(s: AppState, now: u64) -> Option<u64> { if now >= s.drawn_at + LEAST_NS { .None } else { .Some(s.drawn_at + LEAST_NS) } }
+
+/// Whether a frame is due so soon that it will take along what is in the inbox. Then nobody has to wake the
+/// screen for a message: an answer or a thousand agents would do so thousands of times a second. Send
+/// first and ask then: `go_on` does it the other way round, so at least one of the two notices the other.
+pub fn Pace.is_soon(pace: Pace) -> bool { pace.due.load(.SeqCst) <= std.perf.now_ns() + LEAST_NS }
+
+/// Says after a frame, at `now`, that the next one is due at `next`, or soon when there is something in the
+/// inbox: whoever has sent that may have counted on the frame that was due before.
+pub fn Pace.go_on(pace: Pace, nudges: std.sync.Channel<u64>, inbox: std.sync.Channel<Msg>, next: u64, now: u64) {
+    pace.set(nudges, next)
+    if inbox.len() > 0 {
+        pace.set(nudges, std.num.min(next, now + LEAST_NS))
+    }
+}
+
+/// Whether an event is one of those that come in bursts: turns of the wheel, a moved mouse, and letters
+/// where a message is typed, as from a terminal that does not say what is pasted. What follows them does
+/// not depend on what was drawn in between, so they may be drawn together like messages.
+pub fn in_bursts(s: AppState, ev: terminal.Event) -> bool {
+    match ev {
+        .Mouse { kind, .. } => kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_DRAG,
+        .Key { code, mods, .. } => {
+            let is_letter = code >= 32 && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+            is_letter && !is_asked(s) && s.connect.is_none() && s.picker.is_none() && s.peek.is_none() && s.viewer.is_none() && s.drawer.is_none() && s.search.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether the picture of the start screen turns.
+fn is_turning(s: AppState) -> bool { s.blocks.is_empty() && s.zoom.is_none() && s.viewer.is_none() && s.focused && s.now < s.active_at + TURNING_NS }
+
+/// When the screen, as it was just drawn, has to be drawn again.
+pub fn next_frame(s: AppState) -> u64 {
+    if s.blocks.is_empty() && s.scene is .Some(scene) && scene.is_rough {
+        return s.now + LEAST_NS
+    }
+    // Spinners and running times. A team can be at work while none of its agents is.
+    if s.busy || s.is_moving || s.team.is_some() || s.tasks.any({ task => task.status is .Running }) || is_turning(s) {
+        return s.now + FRAME_NS
+    }
+    let next = s.clock_ends
+    let ends: Vec<u64> = []
+    if s.tasks.any({ task => !task.status.is_over() }) {
+        ends.push(s.now + LOOK_NS)
+    }
+    if s.copied_at is .Some(at) {
+        ends.push(at + COPIED_NS)
+    }
+    if s.ctrl_c_at is .Some(at) {
+        ends.push(at + QUIT_WINDOW_NS)
+    }
+    if notice_up(s) && s.focused && s.upgrade is .Some(upgrade) && upgrade.seen_at is .Some(at) {
+        ends.push(at + NOTICE_NS)
+    }
+    if s.connect is .Some(connect) && connect.code_ends > s.now {
+        // It says for how many more minutes its code is good.
+        let more = (connect.code_ends - s.now - 1) / 60_000_000_000
+        ends.push(connect.code_ends - more * 60_000_000_000)
+    }
+    for end in ends {
+        if end > s.now {
+            next = std.num.min(next, end)
+        }
+    }
+    next
+}
+
+/// Reads the clock for the header when it can have changed, and notes when that is next.
+fn read_clock(mut s: AppState, now: u64) needs { std.sys.Clock } {
+    // Not kept once it has run out: `next_frame` would say that a frame is due, again and again.
+    if !s.clock.is_empty() && now < s.clock_read + 1_000_000_000 && now < s.clock_ends {
+        return
+    }
+    let time = std.sys.Clock.wall()
+    let (date, clock) = local_time(time)
+    s.clock = date
+    s.time = clock
+    s.clock_read = now
+    // Time zones differ by whole minutes.
+    let minute: i64 = 60_000_000_000
+    s.clock_ends = now + std.num.min((minute - (time.ns % minute + minute) % minute).to_u64(), CLOCK_NS)
+}

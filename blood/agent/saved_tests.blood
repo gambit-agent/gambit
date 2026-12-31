@@ -63,8 +63,41 @@ test "agents and commands are there again after a restart" {
             let .Some((_, .Agent(work))) = board.work_of(2) else { assert false; return }
             assert work.asleep && work.first == "do it" && work.prompt.ends_with("go on") && work.config.keys.variables[0].1 == "secret-key"
             assert work.config.model == "small" && work.config.bounds.len() == 1 && work.config.me == "b" && work.config.agent_prompt == "guide"
+            // The board keeps its role and settings with those of the others, and whoever carries it
+            // out gets all of them back: it is written to after Gambit was closed, and goes on as before.
+            assert !work.role.tools.is_empty() && !work.config.workspace.root.is_empty() && work.config.tools.is_some()
+            let .Some(found) = board.assignment(2) else { assert false; return }
+            let .Some(.Agent(mine)) = found.work else { assert false; return }
+            assert mine.role == work.role && mine.config.workspace == work.config.workspace && mine.config.tools == work.config.tools && mine.config.keys == work.config.keys
+            assert mine.asleep && mine.prompt == work.prompt && mine.first == work.first && found.commons.guide == "guide"
+            assert board.state.with { mut state => !state.kits.is_empty() && state.kits.len() <= 2 && state.entries.all({ entry => !(entry.work is .Agent(kept)) || kit_at(state, kept.kit).is_some() }) }
         })
         assert again
         assert cut_off_in(root, "s1").len() == 1
+    }
+}
+
+test "what is written down already is not written again, and a new agent's cost is not old" {
+    provide { std.sys.Host, Archive.Nothing } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-saved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let file = gambit.paths.join(task_folder(root, "s1", "a"), "task.json")
+        let ran = with_board({ board =>
+            board.add(kept_task("a", 7), kept_work(root))
+            board.save(1)
+            assert gambit.files.exists(file)
+            // As after it has waited for a place: nothing about it has changed, so nothing is written.
+            std.sys.Fs.remove(file) ?? ()
+            board.save(1)
+            assert !gambit.files.exists(file)
+            let _ = board.begin(1, 5)
+            // It has used nothing yet, and that is what its file says.
+            assert !board.is_cost_old(1, std.perf.now_ns())
+            assert board.is_cost_old(1, std.perf.now_ns() + COST_NS + 1)
+            board.save(1)
+            assert (gambit.files.read(file) ?? "").contains("\"Running\"")
+        })
+        assert ran
     }
 }

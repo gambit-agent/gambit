@@ -1,0 +1,193 @@
+/// Blood can make a whole program small (`--opt z`) or fast, but not each function as it needs it.
+/// Most of Gambit runs rarely, and is better small: it takes less to load and to download. The few
+/// functions where the time goes have to be fast. `functions.txt` names those, and the ones that run at
+/// the start. These are put next to each other, or the start would touch hundreds of places all over the
+/// program.
+///
+/// So this goes through what Blood hands to clang for a fast program, and changes nothing but these two
+/// things. The list may be out of date: a function that is not in it is small, never wrong.
+namespace gambit.tune
+
+/// When a function runs first.
+@derive(std.Eq, std.Show, Copy)
+pub enum Stage {
+    Later,
+    /// Until the first screen, which may only ask whether to trust the folder.
+    First,
+    /// Until the start screen after it, and to quit from there.
+    Start,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Mark {
+    /// Is to be fast.
+    pub hot: bool = false,
+    /// Is hot, and called so often that the calls themselves take time.
+    pub inlined: bool = false,
+    pub stage: Stage = .Later,
+}
+
+/// What `functions.txt` says, a line for each function: `*` for a hot one, `!` for one that is also to be
+/// inlined, or `.`, then `1` for one until the first screen, `2` for one until the start screen or `.`, a
+/// space, and the name.
+pub fn read_marks(text: str) -> Map<str, Mark> {
+    let out: Map<str, Mark> = Map.new()
+    for line in text.lines() {
+        if line.len() < 4 || line.byte(2) != ' ' {
+            continue
+        }
+        let stage: Stage = match line[1..2] {
+            "1" => .First,
+            "2" => .Start,
+            _ => .Later,
+        }
+        let inlined = line.byte(0) == '!'
+        out.insert(line[3..].trim().clone(), Mark { hot: inlined || line.byte(0) == '*', inlined, stage })
+    }
+    out
+}
+
+fn is_hash(text: [u8], least: u64) -> bool {
+    if text.len() < least {
+        return false
+    }
+    for i in 0..text.len() {
+        let c = text[i]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// The name of a function without what Blood adds to tell versions and types apart. That changes with
+/// every change of the code.
+pub fn plain_name(name: [u8]) -> [u8] {
+    let end = name.len()
+    if std.bytes.rfind_byte(name, '$') is .Some(at) && is_hash(name[at + 1..], 20) {
+        end = at
+    }
+    if std.bytes.rfind_byte(name[..end], '_') is .Some(at) && is_hash(name[at + 1..end], 12) {
+        end = at
+    }
+    name[..end]
+}
+
+/// Where the functions of the first screen and those of the start screen go, as each system writes it.
+fn early_sections(ir: [u8]) -> (str, str) {
+    let at = std.bytes.find(ir, 0, ir.len(), b"target triple = \"")
+    let end = std.bytes.find_byte(ir, at, ir.len(), '\n')
+    let triple = ir[at..end]
+    if contains(triple, b"apple") {
+        ("__TEXT,__first,regular,pure_instructions", "__TEXT,__start,regular,pure_instructions")
+    } else if contains(triple, b"windows") {
+        // The linker sorts by what follows the dollar.
+        (".text$$a_first", ".text$$b_start")
+    } else {
+        (".text_first", ".text_start")
+    }
+}
+
+fn contains(text: [u8], part: [u8]) -> bool { std.bytes.find(text, 0, text.len(), part) < text.len() }
+
+/// The name in a line that begins a function, without quotes.
+fn defined_name(line: [u8]) -> Option<[u8]> {
+    let at = std.bytes.find_byte(line, 0, line.len(), '@')
+    if at + 1 >= line.len() {
+        return .None
+    }
+    if line[at + 1] == '"' {
+        let end = std.bytes.find_byte(line, at + 2, line.len(), '"')
+        return if end < line.len() { .Some(line[at + 2..end]) } else { .None }
+    }
+    let end = std.bytes.find_byte(line, at + 1, line.len(), '(')
+    if end < line.len() { .Some(line[at + 1..end]) } else { .None }
+}
+
+/// Where the number of the attributes of a function stands in the line that begins it: `#0`.
+fn attributes_at(line: [u8]) -> Option<(u64, u64)> {
+    let at = std.bytes.rfind(line, b" #") ?? return .None
+    let end = at + 2
+    while end < line.len() && line[end] >= '0' && line[end] <= '9' {
+        end += 1
+    }
+    if end > at + 2 && end < line.len() && line[end] == ' ' { .Some((at + 2, end)) } else { .None }
+}
+
+/// The first digits of the numbers for attributes with the wish to be small. Blood's own are far below.
+const SMALL: str = "77"
+
+/// The code of a module as clang is to read it.
+pub fn tune(ir: [u8], marks: Map<str, Mark>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(ir.len() + ir.len() / 64)
+    let (first, start) = early_sections(ir)
+    let used: Vec<str> = []
+    let from: u64 = 0
+    while from < ir.len() {
+        let end = std.num.min(std.bytes.find_byte(ir, from, ir.len(), '\n') + 1, ir.len())
+        let line = ir[from..end]
+        from = end
+        let place: Option<(u64, u64)> = if std.bytes.starts_with(line, b"define ") { attributes_at(line) } else { .None }
+        let .Some((from_digit, to_digit)) = place else {
+            out.push_bytes(line)
+            continue
+        }
+        let mark = mark_of(line, marks)
+        if mark.inlined {
+            out.push_bytes(line[..from_digit])
+        } else {
+            push_loosely(mut out, line[..from_digit])
+        }
+        if !mark.hot {
+            let number = std.bytes.to_str(line[from_digit..to_digit]) ?? ""
+            out.push_str(SMALL)
+            if !used.contains(number) {
+                used.push(number)
+            }
+        }
+        out.push_bytes(line[from_digit..to_digit])
+        // What is only there to be inlined goes nowhere.
+        if mark.stage != Stage.Later && !contains(line, b" available_externally ") && !contains(line, b" section \"") {
+            out.push_str(" section \"${if mark.stage == Stage.First { first } else { start }}\"")
+        }
+        out.push_bytes(line[to_digit..])
+    }
+    for number in used {
+        out.push_str("\nattributes #${SMALL}${number} = { minsize optsize")
+        out.push_str(attributes_of(ir, number))
+        out.push_str("}\n")
+    }
+    out
+}
+
+/// Adds the beginning of a function. Blood wants many small ones inlined wherever they are called. As a
+/// hint, that is still done in fast functions, and in small ones only where it takes no room.
+fn push_loosely(mut out: std.bytes.Bytes, head: [u8]) {
+    let must: [u8] = b" alwaysinline "
+    let at = std.bytes.find(head, 0, head.len(), must)
+    if at >= head.len() {
+        out.push_bytes(head)
+        return
+    }
+    out.push_bytes(head[..at])
+    out.push_str(" inlinehint ")
+    out.push_bytes(head[at + must.len()..])
+}
+
+fn mark_of(line: [u8], marks: Map<str, Mark>) -> Mark {
+    let name = defined_name(line) ?? return Mark {}
+    marks.lookup(std.bytes.to_str(plain_name(name)) ?? "") ?? Mark {}
+}
+
+/// What stands between the braces of `attributes #N = {…}`.
+fn attributes_of(ir: [u8], number: str) -> str {
+    let head = "\nattributes #${number} = {"
+    let at = std.bytes.find(ir, 0, ir.len(), std.bytes.of_str(head))
+    if at >= ir.len() {
+        return " "
+    }
+    let start = at + head.len()
+    let end = std.bytes.find_byte(ir, start, ir.len(), '\n')
+    let text = std.bytes.to_str(ir[start..end]) ?? ""
+    text[0..text.rfind("}") ?? text.len()].clone()
+}

@@ -65,6 +65,12 @@ fn Hub.is_idle(hub: Hub, number: u64) -> bool {
     }
 }
 
+/// Whether the server is likely to say something: it is at work, or it was needed a moment ago. Reports on
+/// a change come without being asked for.
+fn Hub.is_awaited(hub: Hub, number: u64) -> bool {
+    hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].busy > 0 || now_ms() - state.links[i].used < AWAITED_MS } else { false } }
+}
+
 fn keep_server(hub: Hub, number: u64) needs { std.sys.Fs, std.sys.Process } {
     let found = hub.state.with { mut state =>
         let known: Option<(Server, str, str, Vec<(str, str)>)> = if find_link(state, number) is .Some(i) { .Some((state.links[i].server.clone(), state.links[i].program.clone(), state.root.clone(), state.variables.clone())) } else { .None }
@@ -79,17 +85,24 @@ fn keep_server(hub: Hub, number: u64) needs { std.sys.Fs, std.sys.Process } {
     pipe.send(request(0, "initialize", hello(server, root)))
     let end = now_ms() + START_MS
     let is_ready = false
-    while pipe.is_open && !hub.is_stopped(number) && !hub.is_idle(number) {
+    let ear = gambit.pipes.Ear {}
+    loop {
+        // Before looking, so that nothing is missed in between.
+        let seen = hub.changed.count()
+        if !pipe.is_open || hub.is_stopped(number) || hub.is_idle(number) {
+            break
+        }
         if is_ready {
             let letters = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.take(mut state.links[i].outbox) } else { [] } }
             for letter in letters {
                 pipe.send(letter)
+                ear.prick()
             }
         } else if now_ms() > end {
             hub.set_state(number, .Failed("it did not start within ${START_MS / 1_000} seconds"))
             break
         }
-        for line in pipe.hear(LOOK_NS) {
+        for line in ear.listen(mut pipe, hub.changed, seen, !is_ready || hub.is_awaited(number)) {
             let heard = read_message(line, root)
             if heard is .Answer { id: 0, reply } {
                 if reply is .Err(why) {

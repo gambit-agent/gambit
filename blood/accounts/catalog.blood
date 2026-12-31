@@ -279,8 +279,65 @@ struct SeenEfforts {
 struct SeenCache {
     entries: Vec<Seen> = [],
     efforts: Vec<SeenEfforts> = [],
+    /// What `config.json` says about providers; see `Keys.saved`.
+    saved: Vec<SeenSaved> = [],
     /// Models that turned down images while the program ran, whatever a list says.
     refused: Vec<str> = [],
+}
+
+/// Which file `config.json` was when it was read: its size, its times and its number on the disk.
+/// Gambit replaces the file when it saves, so that one after the other never has all four alike.
+@derive(Copy, std.Eq, std.Show)
+struct FileMark {
+    len: u64 = 0,
+    modified: i64 = 0,
+    changed: i64 = 0,
+    inode: u64 = 0,
+}
+
+/// What the file said about one provider.
+struct SeenSaved {
+    id: str,
+    mark: FileMark,
+    value: Credential,
+}
+
+fn mark_of(path: str) -> FileMark needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        // Its own size and times say nothing about the file it leads to.
+        .Ok(stat) => if stat.kind is .Symlink { FileMark { len: stat.len + 1 } } else { FileMark { len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns, inode: stat.inode } },
+        .Err(_) => FileMark {},
+    }
+}
+
+/// Whether a file with this mark can be told from the one after it: not where files have no times, nor
+/// behind a link.
+fn FileMark.is_sure(mark: FileMark) -> bool { mark == FileMark {} || mark.modified != 0 }
+
+fn Keys.cached_saved(keys: Keys, id: str, mark: FileMark) -> Option<Credential> {
+    if keys.cache == 0 || !mark.is_sure() {
+        return .None
+    }
+    let got: Option<Option<Credential>> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for one in cache.saved {
+            if one.id == id && one.mark == mark {
+                return .Some(one.value.clone())
+            }
+        }
+        .None
+    })
+    got ?? .None
+}
+
+fn Keys.remember_saved(keys: Keys, id: str, mark: FileMark, value: Credential) {
+    if keys.cache == 0 || !mark.is_sure() {
+        return
+    }
+    let _ = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        // Of an older file nothing is kept.
+        cache.saved.retain { one => one.mark == mark && one.id != id }
+        cache.saved.push(SeenSaved { id: id.clone(), mark, value: value.clone() })
+    })
 }
 
 /// One in-memory cache for one set of keys; copies of the keys share it.
@@ -488,4 +545,12 @@ pub fn Keys.cost(keys: Keys, id: str, usage: gambit.providers.Usage) -> f64 need
         .Some(twin) => gambit.providers.cost_of(usage, twin.prices),
         .None => 0.0,
     }
+}
+
+/// Apply the same price to a partial or refused answer as to one that finished.
+pub fn Keys.priced_error(keys: Keys, model: str, error: gambit.providers.ChatError) -> gambit.providers.ChatError needs {
+    crypto.Crypto, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs,
+} {
+    let .Billed { detail, usage, host, refused } = error else { return error.clone() }
+    .Billed { detail: detail.clone(), usage: gambit.providers.Usage { cost: keys.cost(model, usage), ..usage }, host: host.clone(), refused }
 }

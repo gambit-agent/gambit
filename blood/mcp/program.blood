@@ -1,11 +1,18 @@
 /// Servers that are programs, spoken to over their standard input and output, a message a line.
 namespace gambit.mcp
 
-/// Sends what the link has to send, and takes in what comes within a moment.
-fn pass_on(mut program: gambit.pipes.Pipe, hub: Hub, number: u64) {
-    for letter in hub.take_outbound(number) {
+/// Sends what the link has to send. False when there was nothing.
+fn send_all(mut program: gambit.pipes.Pipe, hub: Hub, number: u64) -> bool {
+    let letters = hub.take_outbound(number)
+    for letter in letters {
         program.send(std.text.from_utf8_lossy(letter.bytes))
     }
+    !letters.is_empty()
+}
+
+/// Sends what the link has to send, and takes in what comes within a moment.
+fn pass_on(mut program: gambit.pipes.Pipe, hub: Hub, number: u64) {
+    let _ = send_all(mut program, hub, number)
     for line in program.hear(LOOK_NS) {
         hub.hear(number, line)
     }
@@ -101,8 +108,19 @@ fn begin_program(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, server: 
 }
 
 fn pass_messages(mut program: gambit.pipes.Pipe, hub: Hub, number: u64, server: Server) needs { Gate } {
-    while program.is_open && !hub.is_stopped(number) {
-        pass_on(mut program, hub, number)
+    let ear = gambit.pipes.Ear {}
+    loop {
+        // Before looking, so that nothing is missed in between.
+        let seen = hub.changed.count()
+        if !program.is_open || hub.is_stopped(number) {
+            break
+        }
+        if send_all(mut program, hub, number) {
+            ear.prick()
+        }
+        for line in ear.listen(mut program, hub.changed, seen, hub.is_awaited(number)) {
+            hub.hear(number, line)
+        }
         let has_changed = hub.state.with { mut state => if find_link(state, number) is .Some(i) { std.mem.replace(mut state.links[i].has_changed, false) } else { false } }
         if has_changed && (try list_tools(mut program, hub, number, server.name)) is .Ok(tools) {
             hub.admit_tools(number, server, tools)

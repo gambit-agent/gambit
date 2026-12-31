@@ -16,7 +16,7 @@ Flags:
 | `-p`, `--prompt`, `--print TEXT` | The prompt |
 | `--output-format text\|json\|stream-json` | `text` is the default; `json` prints one result line, `stream-json` one line per event |
 | `--events` | Same as `--output-format stream-json` |
-| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls. Those of agents have `agent_id` and `agent`, the title of the agent, or its id when the title is not known any more |
+| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls. The result of a command has its `exit_code`; `is_error` says that the call itself failed. Those of agents have `agent_id` and `agent`, the title of the agent, or its id when the title is not known any more |
 | `--include-partial-messages` | With `--verbose` and `stream-json`, text as it arrives |
 | `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)` |
 | `--image PATH` | Attach an [image](guide.md#images); may be repeated |
@@ -24,7 +24,7 @@ Flags:
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |
 | `--effort LEVEL` | How hard the model thinks, agents included: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. A model that does not know a level gets the nearest one |
 | `--max-cost USD` | Stop when the run has cost this much |
-| `--max-minutes N` | Stop after this many minutes: running commands end, and no new step begins, also for agents and teams. A [review](review.md) reports what it has by then |
+| `--max-minutes N` | Stop after this many minutes: running commands end, and no new step begins, also for agents and teams. A [review](review.md) reports what it has by then. The model sees the remaining time at the start and at step boundaries near halfway, one fifth left and the last minute |
 | `--max-steps N` | Most model steps, 200 unless set |
 | `--mcp-config PATH` | [MCP servers](mcp.md) from this file instead of your own |
 | `--trust` | [Trust the folder](permissions.md#trusted-folders) for this run |
