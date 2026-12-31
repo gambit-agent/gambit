@@ -256,7 +256,7 @@ test "commands keep their own clocks, and detach only while still running" {
 }
 
 /// Says that it waits for `build`, and then "Done.", or waits when it is told that the command still runs.
-layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool, fails: bool): Model {
+layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool, fails: bool, full: bool): Model {
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let last = (request.messages[request.messages.len() - 1].content ?? "").clone()
         let step = seen.with { mut all =>
@@ -272,14 +272,14 @@ layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool, fails: bool)
             []
         }
         let said = if step == 1 { "The answer." } else if step == 2 && calls.is_empty() { "Done." } else if step == 2 { "" } else { "It is built." }
-        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said.clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said.clone()), calls), usage: gambit.providers.Usage { total_tokens: if full { 39_000 } else { 0 } }, finish_reason: .None, model: .None, reasoning: "" }
     }
-    fn window(id: str) -> u64 { 0 }
+    fn window(id: str) -> u64 { if full { 40_000 } else { 0 } }
 }
 
 /// Runs a prompt while `build` runs, which moved to the background by itself or not. Answers with
-/// the text of the run and what the model was told.
-priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool, fails: bool = false) -> (str, Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+/// the text of the run and what the model was told. With `full`, its window has no room for more.
+priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool, fails: bool = false, full: bool = false) -> (str, Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let text = ""
     let ran = with_board({ board =>
@@ -287,8 +287,13 @@ priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool, fails: bool = false) -
         if moved {
             assert (board.background_shell("build") ?? .None).is_some()
         }
-        provide { Outside.Nothing, Model.Hasty(seen, waits, fails) } {
-            let outcome = run_prompt(cfg, .Some(board), [], "go")
+        provide { Outside.Nothing, Model.Hasty(seen, waits, fails, full) } {
+            let history: Vec<gambit.providers.Message> = []
+            for i in 0..(if full { 10u64 } else { 0 }) {
+                history.push(gambit.providers.user_message("question ${i} ${"q".repeat(2_000)}"))
+                history.push(gambit.providers.assistant_message(.Some("answer ${i} ${"a".repeat(2_000)}"), []))
+            }
+            let outcome = run_prompt(cfg, .Some(board), history, "go")
             assert outcome.error.is_none()
             text = outcome.text.clone()
             // Told once, also by a later turn.
@@ -353,6 +358,9 @@ test "a run that ends is told once of a command it would not hear from" {
         // The answer was there before the question, so it does not matter that this one failed.
         let (kept, asked) = hasty(run, true, false, true)
         assert kept == "The answer." && asked.len() == 2
+        // Nor does it have older messages summarized, which could use up the money.
+        let (kept, asked) = hasty(run, true, false, false, true)
+        assert kept == "The answer." && asked.len() == 2 && asked[1].contains("You are about to finish")
         // Nor that a hook held it back, or had something to say itself.
         for told in ["block = 'Enough.', context = 'Be brief.'", "context = 'Be brief.'"] {
             let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreModel', function(event) if event.step == 2 then return { ${told} } end end)") else { assert false; return }

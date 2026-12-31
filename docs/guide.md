@@ -343,4 +343,4 @@ The model gets up to 30,000 bytes of what a command prints, and about 100,000 fo
 
 These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.
 
-A command in a terminal of its own (`tty: true`) has no such file. The model gets up to 60,000 characters of it.
+A command in a terminal of its own (`tty: true`) has no such file. The model gets up to 60,000 bytes of it.
