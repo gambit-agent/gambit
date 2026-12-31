@@ -364,7 +364,9 @@ test "what all agents share is kept once, and one that begins gets it back" {
             board.add(task, Work.Agent(AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "p", first: "p", isolated: false, config: config.clone() }))
         }
         // On the board an agent has neither the long texts nor the user's environment.
-        let .Some((_, .Agent(kept))) = board.assignment(1) else { assert false; return }
+        let .Some(found) = board.assignment(1) else { assert false; return }
+        let .Some(.Agent(kept)) = found.work else { assert false; return }
+        assert found.task.id == "a" && found.commons.guide == "guide" && found.commons.variables == [("A", "1")]
         assert kept.config.agent_prompt.is_empty() && kept.config.review_prompt.is_empty() && kept.config.git.variables.is_empty()
         assert kept.config.hooks == gambit.hooks.Hooks {} && kept.config.git.program == "git2"
         let .Some((_, .Agent(whole))) = board.work_of(2) else { assert false; return }
@@ -474,10 +476,11 @@ test "every one of many that are stopped while they ask notices it" {
 test "whoever shows the board is told of what is shown, and whoever keeps the time is left alone by agents" {
     let ran = with_board({ board =>
         let (shown, few, all) = (board.shown(), board.changed.count_few(), board.changed.count())
+        // Nobody waits for an agent to be there or to begin: both are only shown.
         board.add(task("a", "", false), work("", 0))
-        assert board.shown() == shown + 1 && board.changed.count() == all + 1
+        assert board.shown() == shown + 1 && board.changed.count() == all
         assert board.begin(1, 5)
-        assert board.shown() == shown + 2 && board.changed.count() == all + 1
+        assert board.shown() == shown + 2 && board.changed.count() == all
         board.note_progress(1, "Thinking")
         board.note_progress(1, "Thinking")
         assert board.shown() == shown + 3
@@ -487,7 +490,7 @@ test "whoever shows the board is told of what is shown, and whoever keeps the ti
         tell_news(board, "a", Event.Notice { text: "n" })
         assert board.shown() == shown + 7
         board.finish(1, .Completed, "", "", 9)
-        assert board.shown() == shown + 8 && board.changed.count() == all + 2
+        assert board.shown() == shown + 8 && board.changed.count() == all + 1
         // None of that is for whoever keeps the time. A letter, a stop and other kinds of work are.
         assert board.changed.count_few() == few
         let _ = board.post("", Letter.User { text: "hi" })
@@ -500,4 +503,48 @@ test "whoever shows the board is told of what is shown, and whoever keeps the ti
         assert std.perf.now_ns() - started < 10_000_000_000
     })
     assert ran
+}
+
+/// What `run_job` does around the work `number`: says that it will run what the end of it calls,
+/// and takes that.
+priv fn handed_to(board: Board, number: u64, end: || -> ()) -> Vec<u64> {
+    board.state.with { mut state => state.helpers.push(number) }
+    end()
+    board.state.with { mut state =>
+        state.helpers.retain { one => one != number }
+        let called: Vec<u64> = state.handed.filter({ one => one.0 == number }).map { one => one.1 }
+        state.handed.retain { one => one.0 != number }
+        called
+    }
+}
+
+test "the job of an agent that ends is handed the next of its batch, and nobody else is called for it" {
+    assert with_board({ board =>
+        for id in ["a", "b", "c", "d"] {
+            board.add(task(id, "", false), work("x", 1))
+        }
+        while called(board) > 0 {}
+        assert begins(board, 1) == 1 && board.begin(1, 1)
+        // Its job is there to take the next one, so the dispatcher is not called.
+        assert handed_to(board, 1, { => board.finish(1, .Completed, "", "", 2) }) == [2] && called(board) == 0
+        assert begins(board, 2) == 2 && board.begin(2, 2)
+        // Without such a job the dispatcher is called, as when other work ends an agent.
+        board.finish(2, .Completed, "", "", 3)
+        assert called(board) == 3 && begins(board, 3) == 3 && board.begin(3, 3)
+        // Nobody is left out when the one that is handed over was stopped before its turn.
+        board.stop("d")
+        assert called(board) == 4
+        assert handed_to(board, 3, { => board.finish_agent(3, AgentWork { history: [gambit.providers.user_message("hi")], ..plain_work() }, .Some(.Steps), .Completed, "out", "", 4) }) == [4]
+        assert begins(board, 4) == 4 && !board.begin(4, 5)
+        assert handed_to(board, 4, { => board.finish(4, .Cancelled, "", "", 5) }).is_empty() && called(board) == 0
+        // The end of an agent keeps what it knew and why it hurried, with its end.
+        let .Some((ended, .Agent(kept))) = board.work_of(3) else { assert false; return }
+        assert ended.status == TaskStatus.Completed && ended.hurried == .Some(Hurry.Steps) && kept.history.len() == 1 && board.output("c") == "out"
+        assert board.state.with { mut state => state.helpers.is_empty() && state.handed.is_empty() }
+    })
+}
+
+priv fn plain_work() -> AgentWork {
+    let .Agent(found) = work("x", 1) else { return AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "", isolated: false, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m" } } }
+    found.clone()
 }

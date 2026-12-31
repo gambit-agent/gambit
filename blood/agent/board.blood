@@ -230,11 +230,22 @@ pub struct BoardState {
     wires: Vec<Wire> = [],
     /// Requests nobody waits for any more, but which have not ended.
     abandoned: Vec<u64> = [],
+    /// Tasks that have sent a request and wait for the next one, by the number of their first request;
+    /// see `next_request`. Each of them is either here or has a request in `given`.
+    resting: Vec<u64> = [],
+    /// Requests that were given to one of them and not taken yet: who, and which request.
+    given: Vec<(u64, u64)> = [],
+    /// Which request each of these tasks sends at this moment.
+    sending: Vec<(u64, u64)> = [],
     is_saving_teams: bool = false,
     /// How the teams were when Gambit ended while someone still wrote an older copy.
     kept_teams: Vec<(str, gambit.teams.Team)> = [],
     /// Jobs of the dispatcher that are about to end.
     ended: Vec<u64> = [],
+    /// Work whose job runs what its end calls next, and what was called so far: the work that ended
+    /// and the one that may begin. See `run_job`.
+    helpers: Vec<u64> = [],
+    handed: Vec<(u64, u64)> = [],
     /// Places for reviews that are taken; see `take_reviews`.
     reviews: u64 = 0,
     /// Tickets of calls whose agents wait for the answer.
@@ -423,9 +434,10 @@ pub fn Board.add(board: Board, task: Task, work: Work) {
         number
     }
     let _ = board.queue.try_send(number)
-    // Agents come by the thousand, and whoever keeps the time has nothing to do with a new one.
+    // Agents come by the thousand. Nobody waits for one to be there, and whoever keeps the time has
+    // nothing to do with a new one: only who shows the board is told.
     if task.kind is .Agent {
-        board.changed.ring_softly()
+        board.changed.ring_watcher()
     } else {
         board.changed.ring()
     }
@@ -855,17 +867,38 @@ fn report_of(task: Task, output: str, others: Vec<Task>) -> str {
 
 /// Ends work: notes the result, and reports it when nobody waits for it. Both at once, so that
 /// nobody finds it over without its report.
-fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, error: str, now: u64) {
+fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, error: str, now: u64) { board.end_work(number, status, output, error, now, .None) }
+
+/// The end of an agent. What it knows is kept for a later message, and why it had to hurry is
+/// noted, in the same look at the board as its end.
+fn Board.finish_agent(board: Board, number: u64, move work: AgentWork, hurried: Option<Hurry>, status: TaskStatus, output: str, error: str, now: u64) {
+    board.end_work(number, status, output, error, now, .Some((work, hurried)))
+}
+
+fn Board.end_work(board: Board, number: u64, status: TaskStatus, output: str, error: str, now: u64, move left: Option<(AgentWork, Option<Hurry>)>) {
     let is_plain = false
+    let is_handed = false
     let next: Option<u64> = board.state.with { mut state =>
+        if std.mem.take(mut left) is .Some((work, hurried)) {
+            if find_number(state, number) is .Some(i) {
+                state.entries[i].task.hurried = hurried
+            }
+            keep_knowledge(mut state, number, move work)
+        }
         let .Some(i) = find_number(state, number) else { return .None }
         let batch = if state.entries[i].work is .Agent(work) { work.batch.clone() } else { "" }
         is_plain = if state.entries[i].work is .Agent(work) { work.config.team.is_empty() } else { false }
         end_entry(mut state, i, status, output, error, now)
         close_stdin_state(mut state, number)
-        next_in_line(state, batch)
+        let next = next_in_line(state, batch)
+        // The job that ran this work is awake and done: it runs the next one itself, see `run_job`.
+        if next is .Some(waiting) && state.helpers.contains(number) {
+            state.handed.push((number, waiting))
+            is_handed = true
+        }
+        next
     }
-    if next is .Some(waiting) {
+    if next is .Some(waiting) && !is_handed {
         let _ = board.queue.try_send(waiting)
     }
     // Whoever keeps the time has to look at a team when one of its members ends, and at loops and
@@ -1294,23 +1327,64 @@ struct Commons {
 /// What `work` needs of it: reviewers are told something else than other agents, because the project's
 /// documents would let a change weaken its own review, and only hooks that run without a shell need
 /// the environment.
-fn Board.commons(board: Board, work: AgentWork) -> Commons {
-    let is_reviewer = work.role.name == "reviewer"
-    let with_env = work.config.hooks.wants_env()
-    board.state.with { mut state =>
-        Commons {
-            guide: if is_reviewer { state.review_guide.clone() } else { state.guide.clone() },
-            variables: state.git_variables.clone(),
-            env: if with_env { state.hook_env.clone() } else { [] },
-        }
+fn commons_for(state: BoardState, work: AgentWork) -> Commons {
+    Commons {
+        guide: if work.role.name == "reviewer" { state.review_guide.clone() } else { state.guide.clone() },
+        variables: state.git_variables.clone(),
+        env: if work.config.hooks.wants_env() { state.hook_env.clone() } else { [] },
     }
 }
 
-/// The work of an agent as the board keeps it: without what `stow` took out.
-fn Board.assignment(board: Board, number: u64) -> Option<(Task, Work)> {
+fn Board.commons(board: Board, work: AgentWork) -> Commons { board.state.with { mut state => commons_for(state, work) } }
+
+/// Work that is about to be carried out.
+struct Assigned {
+    task: Task,
+    /// As the board keeps it: without what `stow` took out. `.None` for a side conversation, whose work
+    /// only `take_side` hands out.
+    work: Option<Work>,
+    /// For an agent.
+    commons: Commons,
+}
+
+/// What a job needs to carry out work, in one look at the board.
+fn Board.assignment(board: Board, number: u64) -> Option<Assigned> {
     board.state.with { mut state =>
         let i = find_number(state, number) ?? return .None
-        .Some((state.entries[i].task.clone(), state.entries[i].work.clone()))
+        let task = state.entries[i].task.clone()
+        if task.kind is .Side {
+            return .Some(Assigned { task, work: .None, commons: Commons { guide: "", variables: [], env: [] } })
+        }
+        let commons = if state.entries[i].work is .Agent(agent) { commons_for(state, agent) } else { Commons { guide: "", variables: [], env: [] } }
+        .Some(Assigned { task, work: .Some(state.entries[i].work.clone()), commons })
+    }
+}
+
+/// What a number means that the dispatcher was called with.
+enum Called {
+    /// A request to a model.
+    Wire,
+    /// A call of a script.
+    Errand { errand: Errand },
+    Loop,
+    /// Any other work, or work that is gone.
+    Work,
+}
+
+/// Says what was called, and notes when work first started. One look at the board for all of it.
+fn Board.what_is(board: Board, number: u64, now: i64) -> Called {
+    board.state.with { mut state =>
+        if wire_at(state, number).is_some() || state.abandoned.contains(number) {
+            return .Wire
+        }
+        if state.errands.find_index({ one => one.number == number }) is .Some(i) {
+            return .Errand(state.errands[i].clone())
+        }
+        let .Some(i) = find_number(state, number) else { return .Work }
+        if state.entries[i].task.created == 0 {
+            state.entries[i].task.created = now
+        }
+        if state.entries[i].work is .Loop { .. } { .Loop } else { .Work }
     }
 }
 
@@ -1346,20 +1420,20 @@ fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {
 const AWAKE: u64 = 8
 
 /// Keeps what an agent knows, so that a later message can go on from it.
-fn Board.remember(board: Board, number: u64, work: AgentWork) {
-    board.state.with { mut state =>
-        if find_number(state, number) is .Some(i) {
-            state.entries[i].work = stow(mut state, .Agent(work.clone()))
-        }
-        let awake: u64 = 0
-        for k in 0..state.entries.len() {
-            let at = state.entries.len() - 1 - k
-            let task = state.entries[at].task
-            if state.entries[at].work is .Agent(old) && !old.history.is_empty() && task.status.is_over() && !home_of(old, task).is_empty() {
-                awake += 1
-                if awake > AWAKE {
-                    state.entries[at].work = .Agent(AgentWork { history: [], asleep: true, ..old.clone() })
-                }
+fn Board.remember(board: Board, number: u64, work: AgentWork) { board.state.with { mut state => keep_knowledge(mut state, number, work.clone()) } }
+
+fn keep_knowledge(mut state: BoardState, number: u64, move work: AgentWork) {
+    if find_number(state, number) is .Some(i) {
+        state.entries[i].work = stow(mut state, .Agent(work))
+    }
+    let awake: u64 = 0
+    for k in 0..state.entries.len() {
+        let at = state.entries.len() - 1 - k
+        let task = state.entries[at].task
+        if state.entries[at].work is .Agent(old) && !old.history.is_empty() && task.status.is_over() && !home_of(old, task).is_empty() {
+            awake += 1
+            if awake > AWAKE {
+                state.entries[at].work = .Agent(AgentWork { history: [], asleep: true, ..old.clone() })
             }
         }
     }

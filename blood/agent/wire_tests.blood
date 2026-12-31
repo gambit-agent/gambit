@@ -311,3 +311,69 @@ test "a quiet request that is stuck is sent again, and the first sign of either 
         }
     }
 }
+
+test "a task that has sent a request takes the next one, and the dispatcher is called only without one" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let got = std.sync.Atomic.new(0u64)
+            scope {
+                let sender = fork { got.store(board.next_request(7) ?? 0, .SeqCst) }
+                while board.state.with({ mut state => state.resting.is_empty() }) {
+                    let _ = std.perf.now_ns()
+                }
+                let number = board.post_request(an_access(), a_request(), .None) ?? 0
+                std.tasks.Task.join_ok(move sender)
+                assert number > 0 && got.load(.SeqCst) == number && called(board) == 0
+            }
+            // Nobody waits for a request now, so the dispatcher starts a task for the next.
+            let second = board.post_request(an_access(), a_request(), .None) ?? 0
+            assert second > 0 && called(board) == second
+            assert board.state.with { mut state => state.resting.is_empty() && state.given.is_empty() }
+            // One that waits when Gambit is closed ends, and no request is taken any more.
+            scope {
+                let sender = fork { got.store(if board.next_request(9).is_none() { 1 } else { 2 }, .SeqCst) }
+                while board.state.with({ mut state => state.resting.is_empty() }) {
+                    let _ = std.perf.now_ns()
+                }
+                std.sync.Channel.close(board.queue)
+                board.changed.ring_all()
+                std.tasks.Task.join_ok(move sender)
+            }
+            assert got.load(.SeqCst) == 1 && board.post_request(an_access(), a_request(), .None).is_none()
+            assert board.state.with { mut state => state.resting.is_empty() && state.wires.len() == 2 }
+        })
+    }
+}
+
+test "many requests that come at once each find a task, whether one waits or not" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let (many, resting): (u64, u64) = (48, 16)
+            let taken = std.sync.Atomic.new(0u64)
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for n in 0..resting {
+                    tasks.push_linear(fork {
+                        if board.next_request(1_000 + n).is_some() {
+                            let _ = taken.fetch_add(1, .SeqCst)
+                        }
+                    })
+                }
+                while board.state.with({ mut state => state.resting.len() < resting }) {
+                    let _ = std.perf.now_ns()
+                }
+                for _ in 0..many {
+                    tasks.push_linear(fork { let _ = board.post_request(an_access(), a_request(), .None) })
+                }
+                std.Vec.drain_with(move tasks, { move one => std.tasks.Task.join_ok(move one) })
+            }
+            // Each task that waited got one, and each request went to exactly one place.
+            let for_dispatcher: u64 = 0
+            while called(board) > 0 {
+                for_dispatcher += 1
+            }
+            assert taken.load(.SeqCst) == resting && for_dispatcher == many - resting
+            assert board.state.with { mut state => state.resting.is_empty() && state.given.is_empty() && state.wires.len() == many }
+        })
+    }
+}
