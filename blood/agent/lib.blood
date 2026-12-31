@@ -700,6 +700,17 @@ fn lost_work(cfg: AgentConfig, board: Option<Board>, spent: f64, steps_left: u64
     .Some("[Gambit status notice, not written by the user]\nYou are about to finish, but this still runs, and its result would not reach you any more:\n${std.text.join(lines, "\n")}\nIf you need its result, wait for it now with waitForTasks. If not, such as for a server, answer only: Done. What you have said then stays your answer.")
 }
 
+/// Stands for the answer to `lost_work` when the provider gave none, with what it billed.
+fn nothing_to_add(problem: gambit.providers.ChatError) -> gambit.providers.Turn {
+    let usage = gambit.providers.Usage {}
+    if problem is .Billed { usage: paid, .. } {
+        usage = paid
+        // It says nothing about how full the window is.
+        usage.total_tokens = 0
+    }
+    gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage, finish_reason: .None, model: .None, reasoning: "" }
+}
+
 /// The letters that wait for this turn, as messages.
 fn read_mail(cfg: AgentConfig, board: Option<Board>, mut messages: Vec<gambit.providers.Message>) -> bool needs { Frontend } {
     let .Some(shared) = board else { return false }
@@ -980,11 +991,14 @@ pub fn run_prompt(
         system = std.mem.take(mut request.system)
         restore_tool_pictures(mut messages, move held)
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
+        // The answer is there already, so whoever is not reached has nothing to add to it.
+        let stand_in: Option<gambit.providers.Turn> = if was_told && answer is .Err(problem) { .Some(nothing_to_add(problem)) } else { .None }
+        if stand_in is .Some(one) {
+            answer = .Ok(one.clone())
+        }
         let purpose: gambit.usage.Purpose = if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }
         let turn = match answer {
             .Ok(turn) => turn,
-            // The answer is there already, so whoever is not reached has nothing to add to it.
-            .Err(problem) if was_told => gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage: if problem is .Billed { usage: paid, .. } { gambit.providers.Usage { total_tokens: 0, ..paid } } else { gambit.providers.Usage {} }, finish_reason: .None, model: .None, reasoning: "" },
             .Err(problem) => {
                 if problem is .Billed { usage: paid, host, .. } {
                     usage = gambit.providers.usage_add(usage, paid)

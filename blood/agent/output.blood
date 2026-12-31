@@ -47,15 +47,33 @@ fn Capture.add(mut log: Capture, folder: str, path: str, bytes: [u8]) needs { st
         return
     }
     if log.fd.is_none() {
-        let file = open_output(folder, path) catch { std.sys.IoError { .. } => { log.failed = true; return } }
-        log.failed = (try std.sys.Fs.write_all(file, log.pending.view_of())).is_err()
-        if move std.mem.replace(mut log.fd, .Some(file)) is .Some(old) {
-            std.sys.Fs.close_quiet(move old)
-        }
-        log.pending.clear()
+        log.begin(folder, path)
     }
     if log.fd is .Some(file) && !log.failed {
         log.failed = (try std.sys.Fs.write_all(file, bytes)).is_err()
+    }
+}
+
+/// Opens the file with what has come until now.
+fn Capture.begin(mut log: Capture, folder: str, path: str) needs { std.sys.Fs } {
+    let file = open_output(folder, path) catch {
+        std.sys.IoError { .. } => {
+            log.failed = true
+            return
+        }
+    }
+    log.failed = (try std.sys.Fs.write_all(file, log.pending.view_of())).is_err()
+    if move std.mem.replace(mut log.fd, .Some(file)) is .Some(old) {
+        std.sys.Fs.close_quiet(move old)
+    }
+    log.pending.clear()
+}
+
+/// The end of the output, before `finish`. Bytes that are no text take three times the room in the
+/// result, so some output is only then too long for it.
+fn Capture.settle(mut log: Capture, folder: str, path: str) needs { std.sys.Fs } {
+    if log.fd.is_none() && !log.failed && !folder.is_empty() && std.text.from_utf8_lossy(log.pending).len() > COMMAND_BYTES {
+        log.begin(folder, path)
     }
 }
 
@@ -73,7 +91,7 @@ fn Capture.finish(move log: Capture, path: str) -> str needs { std.sys.Fs } {
     if failed {
         return "[could not save full output]"
     }
-    if size > COMMAND_BYTES { saved_notice(path) } else { "" }
+    if had_file { saved_notice(path) } else if size > COMMAND_BYTES { "[could not save full output]" } else { "" }
 }
 
 /// Ends the note about a file with the output, by which `fit_result` knows it.
@@ -160,15 +178,24 @@ fn save_result(cfg: AgentConfig, text: str) -> str needs { std.sys.Fs, std.sys.R
     if (try std.sys.Fs.close(move fd)).is_err() || wrote.is_err() { failed } else { saved_notice(path) }
 }
 
+/// The last line of a result when it names a file of this conversation that is there. A command can
+/// print such a line itself.
+fn link_in(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs } {
+    let link = text[text.rfind("\n") ?? 0..].trim().clone()
+    let folder = "${gambit.paths.to_slash(output_folder(cfg.data_dir, cfg.session))}/"
+    let at = link.find(folder) ?? return .None
+    let path = link[at..].strip_suffix(" ${HOW_TO_READ}]") ?? return .None
+    if saved_file(cfg, gambit.tools.ReadArgs { path }).is_some() { .Some(link) } else { .None }
+}
+
 /// The result of a command within `budget`. One whose output is in a file already keeps the link.
 fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.sys.Fs, std.sys.Random } {
     let limit = std.num.min(COMMAND_BYTES + FRAME_BYTES, budget)
     if text.len() <= limit {
         return text
     }
-    if text.ends_with("${HOW_TO_READ}]") {
+    if link_in(cfg, text) is .Some(link) {
         // With hundreds of commands in a step there is room for little else than where the output is.
-        let link = text[text.rfind("\n") ?? 0..].trim().clone()
         return if limit < 2 * link.len() + 100 { link } else { excerpt(text, limit) }
     }
     let note = save_result(cfg, text)
@@ -209,11 +236,12 @@ fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambi
     .Some(text_result(try gambit.tools.read_log(actual, args)))
 }
 
-/// The workspace for a call of a script, which reads saved output as the text it is.
-fn workspace_for(cfg: AgentConfig, name: str, arguments: str) -> gambit.tools.Workspace needs { std.sys.Fs } {
-    let out = cfg.workspace.clone()
-    if name == "read" && (try gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments)) is .Ok(args) && saved_file(cfg, args).is_some() {
-        out.readable.push(args.path.clone())
+/// The same for a script, which gets the text itself.
+fn saved_plain(cfg: AgentConfig, name: str, arguments: str) -> Option<gambit.tools.PlainResult> needs { std.sys.Fs } {
+    if name != "read" {
+        return .None
     }
-    out
+    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None
+    let actual = saved_file(cfg, args) ?? return .None
+    .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.read_log_plain(actual, args))))
 }
