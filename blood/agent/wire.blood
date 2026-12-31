@@ -369,8 +369,14 @@ pub fn Board.ask_model_until(
     board.ask_model_with(access, request, heard, stopped, give_up, .None)?
 }
 
-/// What was counted for a request that ended in an error, or nothing.
-fn billed_in(news: Heard) -> gambit.providers.Usage { if news.result is .Some(.Err(.Billed { usage, .. })) { usage } else { gambit.providers.Usage {} } }
+/// What was counted for a request, if it has ended and there was anything.
+fn billed_in(news: Heard) -> gambit.providers.Usage {
+    match news.result {
+        .Some(.Ok(turn)) => turn.usage,
+        .Some(.Err(.Billed { usage, .. })) => usage,
+        _ => gambit.providers.Usage {},
+    }
+}
 
 /// How a request ended, with what other copies of it have cost.
 fn with_beside(done: Result<gambit.providers.Turn, gambit.providers.ChatError>, beside: gambit.providers.Usage) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
@@ -379,8 +385,11 @@ fn with_beside(done: Result<gambit.providers.Turn, gambit.providers.ChatError>, 
     }
     match done {
         .Ok(turn) => gambit.providers.Turn { beside, ..turn.clone() },
-        .Err(.Billed { detail, usage, host, refused }) => fail gambit.providers.ChatError.Billed { detail: detail.clone(), usage: gambit.providers.usage_add(usage, beside), host: host.clone(), refused },
-        .Err(error) => fail gambit.providers.ChatError.Billed { detail: error.text(), usage: beside, host: .None, refused: false },
+        .Err(.Billed { detail, usage, host, refused, .. }) => fail gambit.providers.ChatError.Billed { detail: detail.clone(), usage, host: host.clone(), refused, beside },
+        // Which status it was decides what happens next, such as a rest after 429. That is worth more
+        // than the costs of the other copy.
+        .Err(.Status { .. }) => done.clone()?,
+        .Err(error) => fail gambit.providers.ChatError.Billed { detail: error.text(), usage: beside, host: .None, refused: false, beside: gambit.providers.Usage {} },
     }
 }
 
@@ -404,7 +413,7 @@ fn Board.ask_model_with(
     let (text, reasoning): (str, str) = ("", "")
     let stopped_at: Option<u64> = .None
     let may_repeat = !request.crowd.is_empty()
-    // What the provider counted for copies that broke off.
+    // What the provider counted for copies whose answer is not used.
     let beside = gambit.providers.Usage {}
     loop {
         if request.snapshot_source {
@@ -477,6 +486,14 @@ fn Board.ask_model_with(
                         beside = gambit.providers.usage_add(beside, billed_in(news[k]))
                     }
                 }
+                // Of two that failed at the same time, a status says more than an answer that broke off.
+                if done is .Err(problem) && !(problem is .Billed { refused: true, .. }) {
+                    for k in 0..news.len() {
+                        if news[k].result is .Some(.Err(.Status { status, detail, wait_ms })) {
+                            fail gambit.providers.ChatError.Status { status, detail: detail.clone(), wait_ms }
+                        }
+                    }
+                }
                 return with_beside(done, beside)?
             }
         }
@@ -498,7 +515,7 @@ fn Board.ask_model_with(
             }
             return gambit.providers.Turn {
                 message: gambit.providers.assistant_message(if text.is_empty() { .None } else { .Some(text) }, []),
-                usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning,
+                usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning, beside,
             }
         }
         if give_up() {
@@ -507,7 +524,7 @@ fn Board.ask_model_with(
                     abandon(mut state, one.0)
                 }
             }
-            fail gambit.providers.ChatError.Http { detail: "the request was given up" }
+            return with_beside(.Err(.Http { detail: "the request was given up" }), beside)?
         }
         if may_repeat && !is_answering && !is_stopped {
             let waited = std.perf.now_ns() - asked[0].1
