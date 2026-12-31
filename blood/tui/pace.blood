@@ -6,8 +6,7 @@
 /// So what is asked about here is only what nobody sends a message for: see `next_frame`.
 ///
 /// Each time it is drawn, the screen looks at the board. As long as something there is not over, it does
-/// so by itself, so it needs nobody to tell it that work has begun, gone on or ended. Whoever puts work on
-/// the board or a letter for the conversation while nothing else is at work there has to call `look_again`.
+/// so by itself. While it rests, `watch_board` has it look when something on the board has changed.
 namespace gambit.tui
 
 /// There is no next frame.
@@ -30,9 +29,11 @@ pub struct Pace {
     due: std.sync.Atomic<u64>,
     /// Until when the pacemaker sleeps.
     until: std.sync.Atomic<u64>,
+    /// Whether the screen is gone.
+    is_over: std.sync.Atomic<bool>,
 }
 
-pub fn Pace.new() -> Pace { Pace { due: std.sync.Atomic.new(NEVER), until: std.sync.Atomic.new(0u64) } }
+pub fn Pace.new() -> Pace { Pace { due: std.sync.Atomic.new(NEVER), until: std.sync.Atomic.new(0u64), is_over: std.sync.Atomic.new(false) } }
 
 /// Says when the next frame is due. A nudge wakes the pacemaker when it would sleep for longer, which is
 /// seldom: while something moves, it wakes up before the next frame anyway.
@@ -40,6 +41,29 @@ pub fn Pace.set(pace: Pace, nudges: std.sync.Channel<u64>, due: u64) {
     pace.due.store(due, .SeqCst)
     if pace.until.load(.SeqCst) > due && pace.until.swap(due, .SeqCst) > due {
         let _ = nudges.try_send(due)
+    }
+}
+
+/// Ends `watch_board`. The board's bell has to ring afterwards.
+pub fn Pace.end(pace: Pace) { pace.is_over.store(true, .SeqCst) }
+
+/// Has the screen look at the board when something there has changed while it rests, ten times a second
+/// at most. A screen that moves looks by itself, but it may have done so just before the change: so this
+/// waits until the screen rests, and has it look once more.
+pub fn watch_board(pace: Pace, board: gambit.agent.Board, inbox: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys, std.sys.Clock } {
+    let line = Line { inbox, waker }
+    let seen = board.shown()
+    while !pace.is_over.load(.SeqCst) {
+        if board.shown() == seen {
+            board.wait_shown(seen, CLOCK_NS)
+            continue
+        }
+        if pace.due.load(.SeqCst) > std.sys.Clock.now() + FRAME_NS {
+            // Before it looks: what changes from here on is news again.
+            seen = board.shown()
+            look_again(line)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: FRAME_NS.to_i64() })
     }
 }
 

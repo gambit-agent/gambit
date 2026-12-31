@@ -234,6 +234,42 @@ test "the end of a command, and the letter about it, are found by a screen that 
     })
 }
 
+test "a change on the board has a screen look that rests, and one that moves as soon as it rests" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(0)
+        let sink = inbox.sink()
+        let pace = Pace.new()
+        let done = side_with_board({ board =>
+            board.open("s")
+            scope {
+                let lookout = fork { watch_board(pace, board, sink, waker) }
+                // Nothing changes.
+                assert is_quiet_for(inbox, 50_000_000)
+                let _ = board.post("", gambit.agent.Letter.Report { title: "x", text: "It ended.", ok: true })
+                assert heard(inbox)
+                // One look is enough for it.
+                assert is_quiet_for(inbox, 250_000_000)
+                // While the screen moves it looks by itself, but maybe just before the change.
+                pace.due.store(std.sys.Clock.now(), .SeqCst)
+                let _ = board.post("", gambit.agent.Letter.Report { title: "y", text: "It ended.", ok: true })
+                assert is_quiet_for(inbox, 250_000_000)
+                pace.due.store(NEVER, .SeqCst)
+                assert heard(inbox)
+                pace.end()
+                board.changed.ring()
+                std.tasks.Task.join_ok(move lookout)
+            }
+        })
+        assert done
+        std.sync.Channel.close(inbox)
+        let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+        std.sync.Sink.release<Msg>(move sink)
+    }
+}
+
 test "what an agent does wakes a screen that rests" {
     provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
         let wake = terminal.WakeChannel.open()
