@@ -118,6 +118,7 @@ The rest stays closed when you do not trust the repository, and when it contains
 Commands often leave screenshots and plots in folders such as `/tmp`. `viewImage` can open images there, and anywhere else on the disk. An image it opens is sent to the provider of your model, so the same limits hold as for changes outside of the folder:
 
 - It asks about an image that `read` may not open. The folder, the rest of a repository you trust, installed skills and saved memories are free.
+- The question names the file that would be opened, also when the model names a link to it.
 - Only Auto opens the others without asking, and it asks as well where commands are not free. `gambit -p` refuses what it would have to ask about.
 - `deny` and `ask` rules hold everywhere: `/permissions deny Read(~/Pictures/**) everywhere`.
 
