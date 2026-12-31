@@ -1,33 +1,26 @@
 /// Chat completions, the form most providers understand: OpenRouter, LM Studio, Z.AI and a custom provider.
 namespace gambit.providers
 
-@derive(std.Json)
-struct ChatBody {
-    model: str,
-    /// A list, encoded message by message so that they are never all there twice.
-    @std.Json(raw: true)
-    messages: str,
-    stream: bool = true,
-    @std.Json(omit_empty)
+/// What a body says besides its model, messages and tools: each provider wants its own of these.
+/// `chat_body` writes them, and what is not set is left out.
+struct Settings {
     stream_options: Option<StreamOptions> = .None,
-    @std.Json(omit_empty)
-    tools: Vec<ToolDef> = [],
-    @std.Json(omit_empty)
-    max_tokens: Option<u64> = .None,
     /// OpenRouter's setting for models that think.
-    @std.Json(omit_empty)
     reasoning: Option<Reasoning> = .None,
-    @std.Json(omit_empty)
     provider: Option<Routing> = .None,
     /// OpenRouter sends requests with the same one to the same host, which has the cache.
-    @std.Json(omit_empty)
     session_id: Option<str> = .None,
     /// LM Studio's setting, and Z.AI's for newer models.
-    @std.Json(omit_empty)
     reasoning_effort: Option<str> = .None,
     /// Z.AI's setting for older models.
-    @std.Json(omit_empty)
     thinking: Option<Switch> = .None,
+}
+
+/// Writes `"name":value`, or nothing for a value that is not there.
+fn put<T: std.Json>(mut out: std.json.Writer, name: str, value: Option<T>) {
+    if value is .Some(inner) {
+        out.field(name, inner)
+    }
 }
 
 @derive(std.Json, Copy)
@@ -117,11 +110,13 @@ fn cache_points(messages: Vec<Message>) -> Vec<u64> {
     out
 }
 
-/// About how long the messages of a request get as JSON, so that the text they are written into is
-/// large enough from the start: one that grows is copied each time, and it is as long as the
-/// conversation.
+/// About how long the body of a request gets, so that the text it is written into is large enough
+/// from the start: one that grows is copied each time, and it is as long as the conversation.
 fn room_for(request: ChatRequest) -> u64 {
-    let sum = request.system.len() + 64
+    let sum = request.model.len() + request.system.len() + 512
+    for tool in request.tools {
+        sum += tool.function.name.len() + tool.function.description.len() + tool.function.parameters.len() + 96
+    }
     for message in request.messages {
         sum += (message.content ?? "").len() + 96
         for call in message.tool_calls {
@@ -267,12 +262,16 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude is known to take marks on pictures.
     let shown: Vec<u64> = if is_marked && model.name.contains("claude") { picture_points(request.messages, MAX_MARKS - used) } else { [] }
     let deferred = Deferred {}
-    // Each message is written straight into the list, and not made as a text of its own first:
-    // every copy of a message is a copy of the conversation.
-    let list = std.json.Writer.with_capacity(room_for(request))
-    list.begin_array()
+    // Everything is written straight into the body. A message that is made as a text of its own
+    // first, or a list of them that is put into a body afterwards, is a copy of the conversation
+    // and is read once more to see that it is JSON; and the tools would be copied to be sent.
+    let out = std.json.Writer.with_capacity(room_for(request))
+    out.begin_object()
+    out.field("model", model.name)
+    out.key("messages")
+    out.begin_array()
     if !request.system.is_empty() {
-        list.value(system_chat_message(request.system, is_marked))
+        out.value(system_chat_message(request.system, is_marked))
     }
     let i: u64 = 0
     while i < request.messages.len() {
@@ -284,7 +283,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             let names_known = false
             while i < request.messages.len() && request.messages[i].role == "tool" {
                 let one = request.messages[i]
-                list.value(chat_message(mut deferred, one, i, model, points.contains(i)))
+                out.value(chat_message(mut deferred, one, i, model, points.contains(i)))
                 if !one.pictures.is_empty() {
                     if !names_known {
                         if start > 0 && request.messages[start - 1].role == "assistant" {
@@ -309,53 +308,65 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             }
             // Chat completions allows only text in a tool message, so pictures follow all results.
             if !parts.is_empty() {
-                list.value(ChatMessage { role: "user", content: json_list(parts) })
+                out.value(ChatMessage { role: "user", content: json_list(parts) })
             }
             continue
         }
-        list.value(chat_message(mut deferred, message, i, model, notes.contains(i) || points.contains(i)))
+        out.value(chat_message(mut deferred, message, i, model, notes.contains(i) || points.contains(i)))
         i += 1
     }
-    list.end_array()
-    let body = ChatBody { model: model.name.clone(), messages: list.finish(), tools: request.tools.clone(), max_tokens: request.max_tokens }
+    out.end_array()
+    let says = Settings {}
     let effort = direct_effort(model, request.effort)
     match model.provider {
         .OpenRouter => {
             if effort is .Some(chosen) {
-                body.reasoning = .Some(Reasoning { effort: chosen.clone() })
+                says.reasoning = .Some(Reasoning { effort: chosen.clone() })
             }
             if request.host is .Some(host) {
-                body.provider = .Some(Routing { order: [host.clone()] })
+                says.provider = .Some(Routing { order: [host.clone()] })
             }
             if !request.conversation.is_empty() && request.conversation.len() <= MAX_SESSION_ID {
-                body.session_id = .Some(request.conversation.clone())
+                says.session_id = .Some(request.conversation.clone())
             }
         }
         .ZAI => {
-            body.stream_options = .Some(StreamOptions {})
+            says.stream_options = .Some(StreamOptions {})
             if effort is .Some(chosen) {
                 if glm_takes_effort(model.name) == .Some(true) {
-                    body.reasoning_effort = .Some(chosen.clone())
+                    says.reasoning_effort = .Some(chosen.clone())
                 } else {
-                    body.thinking = .Some(Switch { type: if chosen == "none" { "disabled" } else { "enabled" } })
+                    says.thinking = .Some(Switch { type: if chosen == "none" { "disabled" } else { "enabled" } })
                 }
             }
         }
         .Custom => {
-            body.stream_options = .Some(StreamOptions {})
+            says.stream_options = .Some(StreamOptions {})
             // Gateways in the OpenRouter form take `reasoning`; plain OpenAI-compatible
             // servers take `reasoning_effort`. Sending both is what their lists advertise.
             if effort is .Some(chosen) {
-                body.reasoning = .Some(Reasoning { effort: chosen.clone() })
-                body.reasoning_effort = .Some(chosen.clone())
+                says.reasoning = .Some(Reasoning { effort: chosen.clone() })
+                says.reasoning_effort = .Some(chosen.clone())
             }
         }
         _ => {
-            body.stream_options = .Some(StreamOptions {})
-            body.reasoning_effort = effort.clone()
+            says.stream_options = .Some(StreamOptions {})
+            says.reasoning_effort = effort.clone()
         }
     }
-    let encoded = std.json.encode(body)
+    out.field("stream", true)
+    put(mut out, "stream_options", says.stream_options)
+    if !request.tools.is_empty() {
+        out.field("tools", request.tools)
+    }
+    put(mut out, "max_tokens", request.max_tokens)
+    put(mut out, "reasoning", says.reasoning)
+    put(mut out, "provider", says.provider)
+    put(mut out, "session_id", says.session_id)
+    put(mut out, "reasoning_effort", says.reasoning_effort)
+    put(mut out, "thinking", says.thinking)
+    out.end_object()
+    let encoded = out.finish()
     if deferred.is_empty() { encoded } else { deferred.finish(encoded, request.messages) }
 }
 

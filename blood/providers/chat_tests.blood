@@ -375,7 +375,32 @@ test "the messages of a request are written into one text, and it says what each
         }
         let body = chat_body(request, model)
         assert body.contains("\"messages\":[${std.text.join(alone, ",")}],\"stream\":true")
-        // The room that is made for them is enough, so the text is made once.
-        assert room_for(request) >= std.text.join(alone, ",").len() + 2
+        // The room that is made for the body is enough, so the text is made once.
+        assert room_for(request) >= body.len()
+    }
+}
+
+test "a chat body has its parts in one order for every provider, and leaves out what is not set" {
+    let tool = "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}}"
+    let thought = "\"reasoning\":{\"enabled\":true,\"effort\":\"high\"}"
+    // The model, whether it is asked to count the tokens, and what it gets after the tools.
+    let cases: Vec<(str, bool, str)> = [
+        ("deepseek/deepseek-chat", false, ",${thought},\"provider\":{\"order\":[\"groq\"],\"allow_fallbacks\":false},\"session_id\":\"s1\""),
+        ("zai:glm-4.6", true, ",\"thinking\":{\"type\":\"enabled\"}"),
+        ("zai:glm-5.3", true, ",\"reasoning_effort\":\"high\""),
+        ("custom:a", true, ",${thought},\"reasoning_effort\":\"high\""),
+        ("lmstudio:a", true, ",\"reasoning_effort\":\"high\""),
+    ]
+    for (id, is_counting, after) in cases {
+        let model = model_name(id)
+        let before = if is_counting { ",\"stream_options\":{\"include_usage\":true}" } else { "" }
+        let request = ChatRequest { host: .Some("groq"), conversation: "s1", max_tokens: .Some(100), ..ask(id) }
+        let body = chat_body(request, model)
+        assert body.starts_with("{\"model\":\"${model.name}\",\"messages\":[{\"role\":\"system\",")
+        assert body.ends_with("\"tool_call_id\":\"call_1\"}],\"stream\":true${before},\"tools\":[${tool}],\"max_tokens\":100${after}}")
+        // It is written into one text, which is long enough from the start.
+        assert room_for(request) >= body.len()
+        let bare = chat_body(ChatRequest { model: id.clone(), messages: [user_message("hi")] }, model)
+        assert bare == "{\"model\":\"${model.name}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true${before}}"
     }
 }
