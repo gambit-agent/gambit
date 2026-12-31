@@ -88,3 +88,35 @@ test "rules hold in the rest of the repository" {
         }
     }
 }
+
+/// Allows everything, and lets the link lead somewhere else before it does.
+layer Frontend.Swapping: Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
+        std.sys.Fs.remove("/w/pic.png") ?? ()
+        std.sys.Fs.symlink("/out/private.png", "/w/pic.png") ?? ()
+        .Allow
+    }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+test "a picture outside of the folder reaches the model only as it was permitted" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), Outside.Nothing, Model.Viewer } {
+        let image = std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/shot.png", image)?
+        std.sys.Fs.write("/out/private.png", image)?
+        std.sys.Fs.symlink("/out/shot.png", "/w/pic.png")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, judge: .Some(judge.clone()), ..config("m") }
+        let free = provide { Frontend.InMode(.AutoAccept, judge) } { run_prompt(cfg.clone(), .None, [], "look") }
+        assert free.messages[2].pictures.len() == 1 && (free.messages[2].content ?? "").starts_with("Viewed image")
+        let asked = provide { Frontend.InMode(.Normal, judge) } { run_prompt(cfg.clone(), .None, [], "look") }
+        assert asked.messages[2].pictures.is_empty() && (asked.messages[2].content ?? "").contains(gambit.permissions.LOOKING)
+        let swapped = provide { Frontend.Swapping } { run_prompt(cfg, .None, [], "look") }
+        assert swapped.messages[2].pictures.is_empty() && (swapped.messages[2].content ?? "").starts_with("Access denied")
+    }
+}
