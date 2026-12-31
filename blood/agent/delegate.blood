@@ -861,13 +861,21 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
     // What a command printed comes along, as in a report, which nobody gets who waits: asking for it
     // would be another step.
     let results: Vec<str> = []
+    let more: u64 = 0
     for id in ids {
         if board.task(id) is .Some(task) {
             tasks.push(summary_of(task, std.perf.now_ns()))
-            if task.kind is .Command && task.status.is_over() && waited.contains(id) && results.len() < MAX_WAITED_RESULTS {
-                results.push(report_of(task, board.output(id), []))
+            if task.kind is .Command && task.status.is_over() && waited.contains(id) {
+                if results.len() < MAX_WAITED_RESULTS {
+                    results.push(report_of(task, board.output(id), []))
+                } else {
+                    more += 1
+                }
             }
         }
+    }
+    if more > 0 {
+        results.push("readTaskOutput has what the other ${more} printed.")
     }
     let said = if results.is_empty() { "" } else { "\n\n${std.text.join(results, "\n\n")}" }
     "${note}${std.json.encode(tasks)}${said}"
@@ -953,7 +961,8 @@ fn shell_answer(cfg: AgentConfig, board: Board, shell: Shell, messages: Vec<gamb
     while ended is .TimedOut && board.wait_left(id, shell.wait) > 0 {
         ended = wait_for(cfg, board, [id.clone()], false, .Some(board.wait_left(id, shell.wait)), { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) })
     }
-    if ended is .Stopped || Frontend.stopped() || cfg.is_late() {
+    // What it printed by then counts, also for an agent whose time is up: it still has to answer.
+    if ended is .Stopped || (!(ended is .Done) && (Frontend.stopped() || cfg.is_late())) {
         board.stop(id)
         fail gambit.tools.ToolError { message: cfg.why_stopped("command stopped") }
     }
