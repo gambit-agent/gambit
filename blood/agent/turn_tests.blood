@@ -962,3 +962,52 @@ test "a request asks for an effort the model's list names, also when a hook chan
         assert std.sync.Mutex.into_inner(move seen) == [("m", .Some("low")), ("n", .Some("medium"))]
     }
 }
+
+/// Reads a file, then answers, and notes what every request has as its system prompt and its tools.
+layer Model.Noting(seen: view std.sync.Mutex<Vec<(str, u64)>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        seen.with { mut all => all.push((request.system.clone(), request.tools.len())) }
+        let last = request.messages[request.messages.len() - 1]
+        let calls: Vec<gambit.providers.ToolCall> = if last.role == "user" {
+            [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }]
+        } else {
+            []
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("x"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "every step of a turn is asked with the whole system prompt, which is lent and not copied" {
+    let seen = std.sync.Mutex.new<Vec<(str, u64)>>([])
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Noting(seen), Frontend.Print } {
+        let _ = try std.sys.Fs.make_dir_all("/w")
+        let _ = try std.sys.write_text("/w/a.txt", "hello")
+        let cfg = AgentConfig { system_prompt: "You are careful.\n\nSecond part.", ..config("m") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.steps == 2 && outcome.error.is_none()
+    }
+    let all = seen.with { mut all => all.clone() }
+    assert all.len() == 2 && all[0].0 == "You are careful.\n\nSecond part." && all[1] == all[0] && all[0].1 > 5
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+test "the room the tools take is counted as their text is long, without the text" {
+    provide { std.sys.MemFs } {
+        let tools = gambit.tools.tool_defs(gambit.tools.Workspace { root: "/w" })
+        assert json_len<Vec<gambit.providers.ToolDef>>(tools) == std.json.encode(tools).len() && json_len<Vec<gambit.providers.ToolDef>>(tools) > 4_000
+        assert json_len<str>("a \"short\" one\n") == std.json.encode("a \"short\" one\n").len() && json_len<Vec<str>>([]) == 2
+        assert overhead_of("abcd", []) == 1 && overhead_of("system", tools) == (6 + std.json.encode(tools).len()) / 4
+    }
+}
+
+test "the system prompt of an agent leaves out what says nothing" {
+    provide { std.sys.MemFs } {
+        let role = gambit.roles.Role { name: "default", description: "", tools: [], instructions: "  \n" }
+        let work = AgentWork { role, prompt: "p", first: "p", isolated: false, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", tools: .Some(["read"]) } }
+        let last = "You are an agent of Gambit with the role default, running on the model `m`. Your final answer goes to the agent that started you, not to the user: make it complete and to the point."
+        assert agent_prompt(work, "GUIDE") == "GUIDE\n\n${last}" && agent_prompt(work, " \n ") == last
+        let told = AgentWork { role: gambit.roles.Role { instructions: "Be brief.", max_turns: .Some(3), ..work.role.clone() }, ..work.clone() }
+        assert agent_prompt(told, "GUIDE") == "GUIDE\n\nBe brief.\n\nYou are stopped after 3 model turns. A turn can hold several tool calls. Write your final answer before then.\n\n${last}"
+    }
+}
