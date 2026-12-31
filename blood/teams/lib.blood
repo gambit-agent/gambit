@@ -138,6 +138,10 @@ pub struct Team {
     done_before: u64 = 0,
     /// How many tasks have been completed.
     completions: u64 = 0,
+    /// So many tasks at the end of the list are as they were put there: open, with nobody at work on
+    /// them, and meant for no member by its name. Nobody who asks what members hold has to look at
+    /// them, and in a list of thousands these are nearly all. A file of an earlier Gambit has none.
+    untouched: u64 = 0,
     /// How many can work at the same time.
     pub room: u64 = 0,
     /// Agents that failed since the last one that did not, and why the last one did.
@@ -249,10 +253,17 @@ pub fn Team.add(mut team: Team, tasks: Vec<NewTask>) -> Vec<TeamTask> fails { Te
         added.push(TeamTask { id, title: task.title.trim().clone(), description: task.description.trim().clone(), assignee, depends_on: task.depends_on.clone() })
     }
     for task in added {
+        team.untouched = if task.assignee.is_empty() || team.kinds.any({ kind => kind.name == task.assignee }) { team.untouched + 1 } else { 0 }
         team.tasks.push(task.clone())
     }
     added
 }
+
+/// Where the tasks start that are as they were put on the list.
+fn Team.touched_end(team: Team) -> u64 { team.tasks.len() - std.num.min(team.untouched, team.tasks.len()) }
+
+/// A task is no longer as it was put on the list, and neither are those before it for whoever asks.
+fn Team.touch(mut team: Team, id: u64) { team.untouched = std.num.min(team.untouched, team.tasks.len() - id) }
 
 /// The tasks something still has to wait for.
 fn Team.open_needs(team: Team, id: u64) -> Vec<u64> { team.tasks[id - 1].depends_on.filter { other => !(team.tasks[other - 1].state is .Completed) } }
@@ -382,7 +393,7 @@ fn Team.find_next(team: Team, member: str) -> Option<u64> {
         if own && !kind.is_empty() {
             continue
         }
-        for i in team.done_before..team.tasks.len() {
+        for i in team.done_before..if own { team.touched_end() } else { team.tasks.len() } {
             let task = team.tasks[i]
             if (task.assignee == member || !own) && team.can_do(task.id, member, kind) {
                 return .Some(task.id)
@@ -393,6 +404,7 @@ fn Team.find_next(team: Team, member: str) -> Option<u64> {
 }
 
 fn Team.give(mut team: Team, id: u64, member: str) {
+    team.touch(id)
     team.tasks[id - 1].state = .InProgress
     team.tasks[id - 1].owner = member.clone()
 }
@@ -410,7 +422,7 @@ pub fn Team.claim_next(mut team: Team, member: str) -> Option<u64> {
 /// What a member still has in hand.
 pub fn Team.held(team: Team, member: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in team.done_before..team.tasks.len() {
+    for i in team.done_before..team.touched_end() {
         if team.tasks[i].state is .InProgress && team.tasks[i].owner == member {
             out.push(team.tasks[i].id)
         }
@@ -463,6 +475,8 @@ pub fn Team.task(team: Team, id: str) -> TeamTask fails { TeamError } { team.tas
 
 pub fn Team.complete(mut team: Team, id: u64, by: str, result: str) fails { TeamError } {
     let _ = team.begin_completion(id, by)?
+    // The lead completes one that nobody took.
+    team.touch(id)
     team.tasks[id - 1].state = .Completed
     team.tasks[id - 1].result = clip(result.trim(), MAX_KEPT)
     if (try team.member_at(by)) is .Ok(at) {
@@ -502,7 +516,7 @@ pub fn Team.release(mut team: Team, id: u64, by: str, reason: str) fails { TeamE
 pub fn Team.count_completed(team: Team) -> u64 {
     // Those before are, and asking for the others must not copy them.
     let count = team.done_before
-    for i in team.done_before..team.tasks.len() {
+    for i in team.done_before..team.touched_end() {
         if team.tasks[i].state is .Completed {
             count += 1
         }
@@ -544,6 +558,9 @@ pub fn Team.next_for(mut team: Team, name: str, said: str) -> Next {
     team.members[at].state = .Waiting
     .Wait
 }
+
+/// Whether a member has nothing to do and waits for a task or a message.
+pub fn Team.has_waiting(team: Team) -> bool { team.members.any({ member => member.state is .Waiting }) }
 
 /// A message for a member arrived.
 pub fn Team.wake(mut team: Team, name: str) {
@@ -612,7 +629,7 @@ pub fn Team.end_member(mut team: Team, name: str, state: MemberState, said: str,
     // stopped it stays with a named member, who comes back when the team goes on.
     let kind = team.members[at].kind.clone()
     if !team.is_over || !kind.is_empty() {
-        for i in team.done_before..team.tasks.len() {
+        for i in team.done_before..team.touched_end() {
             if !(team.tasks[i].state is .Completed) && team.tasks[i].assignee == name {
                 team.tasks[i].assignee = kind.clone()
             }
@@ -677,6 +694,11 @@ fn Team.is_to_blame(mut team: Team, id: u64) -> bool {
     team.tasks[id - 1].stumbles >= MAX_STUMBLES && team.failed_in_row < MAX_FAILURES
 }
 
+fn Team.is_untouched(team: Team, at: u64) -> bool {
+    let task = team.tasks[at]
+    task.state is .Pending && task.owner.is_empty() && (task.assignee.is_empty() || team.kinds.any({ kind => kind.name == task.assignee }))
+}
+
 /// Makes a team that was cut off ready to go on: what was being done is free again, and nobody is there.
 pub fn Team.revive(mut team: Team, room: u64) {
     for i in 0..team.tasks.len() {
@@ -697,6 +719,11 @@ pub fn Team.revive(mut team: Team, room: u64) {
             let is_named = team.members.any({ member => member.name == name && member.kind.is_empty() })
             team.tasks[i].assignee = if is_named { name } else { team.kind_of(name) }
         }
+    }
+    // Also for a list of an earlier Gambit, which did not count them.
+    team.untouched = 0
+    while team.untouched < team.tasks.len() && team.is_untouched(team.tasks.len() - 1 - team.untouched) {
+        team.untouched += 1
     }
     // Those that were named come back under their names.
     team.members.retain { member => member.kind.is_empty() }

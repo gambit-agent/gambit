@@ -876,7 +876,7 @@ fn Board.finish_agent(board: Board, number: u64, move work: AgentWork, hurried: 
 }
 
 fn Board.end_work(board: Board, number: u64, status: TaskStatus, output: str, error: str, now: u64, move left: Option<(AgentWork, Option<Hurry>)>) {
-    let is_plain = false
+    let is_quiet = false
     let is_handed = false
     let next: Option<u64> = board.state.with { mut state =>
         if std.mem.take(mut left) is .Some((work, hurried)) {
@@ -887,7 +887,10 @@ fn Board.end_work(board: Board, number: u64, status: TaskStatus, output: str, er
         }
         let .Some(i) = find_number(state, number) else { return .None }
         let batch = if state.entries[i].work is .Agent(work) { work.batch.clone() } else { "" }
-        is_plain = if state.entries[i].work is .Agent(work) { work.config.team.is_empty() } else { false }
+        // A member of a team that ends well leaves nothing to do either: its team has taken note in
+        // `leave_team`, and whoever ran it starts the next one.
+        let ends_well = status is .Completed && !state.entries[i].stop
+        is_quiet = if state.entries[i].work is .Agent(work) { work.config.team.is_empty() || ends_well } else { false }
         end_entry(mut state, i, status, output, error, now)
         close_stdin_state(mut state, number)
         let next = next_in_line(state, batch)
@@ -901,9 +904,10 @@ fn Board.end_work(board: Board, number: u64, status: TaskStatus, output: str, er
     if next is .Some(waiting) && !is_handed {
         let _ = board.queue.try_send(waiting)
     }
-    // Whoever keeps the time has to look at a team when one of its members ends, and at loops and
-    // other work. The end of a plain agent, of which there are thousands, is nothing to it.
-    if is_plain {
+    // Whoever keeps the time has to look at a team when one of its members fails or is stopped, for
+    // it may have to rest, and at loops and other work. The end of a plain agent, of which there are
+    // thousands, is nothing to it.
+    if is_quiet {
         board.changed.ring_softly()
     } else {
         board.changed.ring()
