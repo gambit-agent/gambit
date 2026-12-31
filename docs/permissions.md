@@ -13,7 +13,7 @@ Gambit starts in **Auto** in a folder you trust, and in **Normal** in any other.
 | Plan | No. Gambit looks around and hands you a plan first | Only those that just read, such as `git log` | `Plan` |
 | Auto | Without asking | Without asking | `Auto-accept` |
 
-Reading and searching files never asks. Loading web pages, searching the web and tools of MCP servers ask in every mode but Auto.
+Reading and searching files never asks, except for [images outside of the folder](#images-outside-of-the-folder). Loading web pages, searching the web and tools of MCP servers ask in every mode but Auto.
 
 ![In Normal mode Gambit shows a change and asks before it edits the file](images/permission.png)
 
@@ -112,3 +112,14 @@ Start Gambit in a folder of a repository you trust, such as `packages/web`, and 
 - `deny` and `ask` rules hold everywhere in the repository.
 
 The rest stays closed when you do not trust the repository, and when it contains your home folder or Gambit's own data.
+
+### Images outside of the folder
+
+Commands often leave screenshots and plots in folders such as `/tmp`. `viewImage` can open images there, and anywhere else on the disk. An image it opens is sent to the provider of your model, so the same limits hold as for changes outside of the folder:
+
+- It asks about an image that `read` may not open. The folder, the rest of a repository you trust, installed skills and saved memories are free.
+- The question names the file that would be opened, also when the model names a link to it.
+- Only Auto opens the others without asking, and it asks as well where commands are not free. `gambit -p` refuses what it would have to ask about.
+- `deny` and `ask` rules hold everywhere: `/permissions deny Read(~/Pictures/**) everywhere`.
+
+`read`, `glob` and `grep` still reach only what is free.

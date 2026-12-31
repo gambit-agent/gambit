@@ -73,7 +73,7 @@ Rules are guard rails, not a sandbox: a script can still do what a rule forbids 
 | Normal | asks | asks | asks | asks |
 | Plan | only the plan | yes | no | yes |
 
-Reading files, searching, skills, the todo list and following up on background work never ask. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
+Reading files, searching, skills, the todo list and following up on background work never ask, with one exception: `viewImage` asks about an image that `read` may not open, such as one in `/tmp`, unless the mode is Auto-accept and commands are free. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
 
 ## Trust
 

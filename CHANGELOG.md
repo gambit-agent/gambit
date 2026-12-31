@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The state of a task is saved without waiting for the disk, which was most of what saving cost with many agents. After a power cut the last step of a task can be missing; its file is always whole. Settings, keys, plans and memories are saved as before.
 
 ### Fixed
+- **`viewImage` opens images outside of the project**, such as the screenshots and plots that commands leave in `/tmp`. Before, it refused them. Only Auto opens them without asking, and `deny` rules hold there, too. See [docs/permissions.md](docs/permissions.md#images-outside-of-the-folder).
 - Calls of the tools of an MCP server on your computer took 25 ms longer than they should, and so did questions to language servers.
 - Text pasted into a terminal that does not say what is pasted could take seconds to appear.
 

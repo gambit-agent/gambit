@@ -265,7 +265,7 @@ At the limit, everything waits before its next request, background agents includ
 
 **Give Gambit an image** with `Ctrl+V`, or drop the file on the terminal. With `-p` it is `--image PATH`. `Ctrl+Y` shows attached images larger.
 
-**Gambit can open images itself**, in your project, with the tool `viewImage`: "look at `docs/logo.png` and describe it". It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
+**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image where `read` may not look, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
 
 PNG, JPEG, GIF, WebP and BMP work, up to 20 MB each. AVIF cannot be read yet, so convert it first.
 
@@ -333,4 +333,4 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
-Tools read and change files only inside the workspace, and never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder), and never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).

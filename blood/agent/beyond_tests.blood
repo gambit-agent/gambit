@@ -16,15 +16,15 @@ layer Frontend.InMode(mode: gambit.permissions.Mode, judge: view gambit.permissi
     fn stopped() -> bool { false }
 }
 
-/// What becomes of a change of `path` when Gambit was started in `/repo/app`: "runs", or why not.
-priv fn tried(mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>, active: Vec<gambit.tools.Active>, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+/// What becomes of a call with `path` when Gambit was started in `/repo/app`: "runs", or why not.
+priv fn outcome_of(name: str, mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>, active: Vec<gambit.tools.Active>, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/repo/.git")?
     std.sys.Fs.make_dir_all("/repo/app")?
     std.sys.Fs.make_dir_all("/data")?
     std.sys.write_text("/data/permission-rules.json", "{\"everywhere\":${rules}}")?
     let judge = gambit.permissions.Judge.new("/data", "/repo/app")
     let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/repo/app", repository: "/repo" }, model: "m", tools: tools.clone(), judge: .Some(judge.clone()) }
-    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "write", arguments: "{\"path\":\"${path}\",\"content\":\"x\"}" } }
+    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: "{\"path\":\"${path}\",\"content\":\"x\"}" } }
     provide { Frontend.InMode(mode, judge) } {
         match clear_call(cfg, .None, active, call) {
             .Ok(_) => "runs",
@@ -32,6 +32,9 @@ priv fn tried(mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>
         }
     }
 }
+
+/// The same for a change of `path`.
+priv fn tried(mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>, active: Vec<gambit.tools.Active>, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } { outcome_of("write", mode, rules, tools, active, path)? }
 
 const FAR: str = "../lib/a.txt"
 
@@ -55,6 +58,27 @@ test "file tools leave the folder without a question only where commands may" {
     }
 }
 
+test "pictures outside of the folder are opened without a question only where commands may" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        let far = "/tmp/shot.png"
+        let asked = "asked: ${gambit.permissions.looking_at(far)}"
+        assert outcome_of("viewImage", .AutoAccept, "{}", .None, [], far)? == "runs"
+        for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.Plan] {
+            assert outcome_of("viewImage", mode, "{}", .None, [], far)? == asked && outcome_of("viewImage", mode, "{}", .None, [], "a.png")? == "runs"
+        }
+        // The rest of the repository may be read without a question, so its pictures may be seen.
+        assert outcome_of("viewImage", .Normal, "{}", .None, [], "../lib/a.png")? == "runs"
+        assert outcome_of("viewImage", .Normal, "{\"allow\":[\"Read\"]}", .None, [], far)? == asked
+        // Whoever has no free commands was kept in the folder, also in Auto.
+        assert outcome_of("viewImage", .AutoAccept, "{}", .Some(["read", "viewImage"]), [], far)? == asked
+        let limited = gambit.tools.Active { source: "--allowed-tools", allowed: ["Read", "Bash(pwd)"] }
+        assert outcome_of("viewImage", .AutoAccept, "{}", .Some(["read", "viewImage", "bash"]), [limited], far)? == asked
+        assert outcome_of("viewImage", .AutoAccept, "{\"deny\":[\"Bash\"]}", .None, [], far)? == asked
+        assert outcome_of("viewImage", .AutoAccept, "{\"deny\":[\"Read(/tmp/**)\"]}", .None, [], far)?.starts_with("Permission denied for viewImage by the rule")
+        assert outcome_of("viewImage", .AutoAccept, "{\"ask\":[\"Read(/tmp/**)\"]}", .None, [], far)? == "asked: Read(/tmp/**); ${gambit.permissions.looking_at(far)}"
+    }
+}
+
 test "rules hold in the rest of the repository" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
         assert tried(.AutoAccept, "{\"deny\":[\"Edit(lib/**)\"]}", .None, [], FAR)?.starts_with("Permission denied for write by the rule")
@@ -62,5 +86,37 @@ test "rules hold in the rest of the repository" {
         for name in ["hooks.json", "permissions.json", "plugins/x.lua"] {
             assert tried(.AutoAccept, "{}", .None, [], "../.gambit/${name}")? == "asked: changes to permission rules, hooks and plugins"
         }
+    }
+}
+
+/// Allows everything, and lets the link lead somewhere else before it does.
+layer Frontend.Swapping: Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
+        std.sys.Fs.remove("/w/pic.png") ?? ()
+        std.sys.Fs.symlink("/out/private.png", "/w/pic.png") ?? ()
+        .Allow
+    }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+test "a picture outside of the folder reaches the model only as it was permitted" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), Outside.Nothing, Model.Viewer } {
+        let image = std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/shot.png", image)?
+        std.sys.Fs.write("/out/private.png", image)?
+        std.sys.Fs.symlink("/out/shot.png", "/w/pic.png")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, judge: .Some(judge.clone()), ..config("m") }
+        let free = provide { Frontend.InMode(.AutoAccept, judge) } { run_prompt(cfg.clone(), .None, [], "look") }
+        assert free.messages[2].pictures.len() == 1 && (free.messages[2].content ?? "").starts_with("Viewed image")
+        let asked = provide { Frontend.InMode(.Normal, judge) } { run_prompt(cfg.clone(), .None, [], "look") }
+        assert asked.messages[2].pictures.is_empty() && (asked.messages[2].content ?? "").contains(gambit.permissions.looking_at("/out/shot.png"))
+        let swapped = provide { Frontend.Swapping } { run_prompt(cfg, .None, [], "look") }
+        assert swapped.messages[2].pictures.is_empty() && (swapped.messages[2].content ?? "").starts_with("Access denied")
     }
 }
