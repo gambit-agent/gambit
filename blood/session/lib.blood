@@ -268,6 +268,18 @@ fn summarize(id: str, records: Vec<Record>) -> Option<Summary> {
     .Some(Summary { id: id.clone(), title: name, updated, messages: count })
 }
 
+/// What a conversation's folder says about it, when it belongs to `project`, or to none and
+/// `unassigned` is set.
+fn meta_in(place: str, project: str, unassigned: bool) -> Option<Meta> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(gambit.paths.join(place, "meta.json")) ?? "{}"
+    let meta = std.json.decode<Meta>(text) ?? Meta {}
+    let belongs = match meta.project {
+        .Some(folder) => gambit.paths.same(folder, project),
+        .None => unassigned,
+    }
+    if belongs { .Some(meta) } else { .None }
+}
+
 /// Conversations of the project `root` is in, latest first. `unassigned` adds old ones that do not
 /// say where they belong, for when the user picks one.
 pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { std.sys.Fs } {
@@ -280,15 +292,7 @@ pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { 
         }
         let place = gambit.paths.join(dir, entry.name)
         // The project is checked first: most transcripts then need not be read at all.
-        let text = std.sys.Fs.read_text(gambit.paths.join(place, "meta.json")) ?? "{}"
-        let meta = std.json.decode<Meta>(text) ?? Meta {}
-        let belongs = match meta.project {
-            .Some(folder) => gambit.paths.same(folder, project),
-            .None => unassigned,
-        }
-        if !belongs {
-            continue
-        }
+        let .Some(meta) = meta_in(place, project, unassigned) else { continue }
         let records = read_records(gambit.paths.join(place, "transcript.jsonl")) ?? []
         if summarize(entry.name, records) is .Some(summary) {
             out.push(Summary { parent: (meta.forkedFrom ?? "").clone(), imported: (meta.importedFrom ?? "").clone(), ..summary })
@@ -297,4 +301,64 @@ pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { 
     // RFC 3339 times in UTC sort as text.
     out.sort_by { a, b => b.updated.cmp(a.updated) }
     out
+}
+
+/// How much of the end of a transcript is looked at first. Nearly always something was said there.
+const TAIL: u64 = 32_768
+
+/// When something was last said in a transcript, like `Summary.updated`, or nothing.
+fn last_said(path: str, tail: u64 = TAIL) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let taken = std.num.min(tail, size)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        bytes.clear()
+        let _ = std.sys.Fs.read_at(fd, size - taken, taken, mut bytes)?
+        let all = bytes.view_of()
+        // The first line may have lost its beginning.
+        let first = if taken == size { 0 } else { std.num.min(std.bytes.find_byte(all, 0, all.len(), '\n') + 1, all.len()) }
+        let end = all.len()
+        while end > first {
+            let start = if std.bytes.rfind_byte(all[first..end], '\n') is .Some(at) { first + at + 1 } else { first }
+            if said_at(all[start..end]) is .Some(time) {
+                return .Some(time)
+            }
+            end = if start > first { start - 1 } else { first }
+        }
+        if taken == size {
+            return .None
+        }
+        taken = std.num.min(taken * 8, size)
+    }
+}
+
+/// The time of a line of a transcript that shows in the list, like in `summarize`.
+fn said_at(line: [u8]) -> Option<str> {
+    let record = try { std.json.decode_bytes<Record>(line)? } catch { std.json.Bad { .. } => return .None }
+    if record.kind == "turn" || record.role.is_empty() || record.content.trim().is_empty() || (record.hidden ?? false) { .None } else { .Some(record.timestamp.clone()) }
+}
+
+/// The first of `list` for this project, without reading all that was ever said in it.
+pub fn latest(data_dir: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let project = gambit.paths.project_root(root)
+    let dir = conversations_dir(data_dir)
+    let found: Option<(str, str)> = .None
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let place = gambit.paths.join(dir, entry.name)
+        if meta_in(place, project, false).is_none() {
+            continue
+        }
+        let said: Option<str> = last_said(gambit.paths.join(place, "transcript.jsonl")) ?? .None
+        let .Some(time) = said else { continue }
+        if found is .Some((_, best)) && time <= best {
+            continue
+        }
+        found = .Some((entry.name.clone(), time.clone()))
+    }
+    if found is .Some((id, _)) { .Some(id.clone()) } else { .None }
 }

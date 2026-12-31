@@ -1,0 +1,128 @@
+/// One page of a file. A log can have hundreds of megabytes, and the model gets a few thousand lines of
+/// it: all of the file is looked at, because the page says how many lines there are and a file that is
+/// not text is refused, but only the page is kept.
+namespace gambit.tools
+
+/// As much as is read at once.
+const CHUNK: u64 = 262_144
+/// What is kept of a line: all that is shown, and enough to see that there is more.
+const KEPT_OF_LINE: u64 = MAX_LINE_CHARS + 8
+
+struct FilePage {
+    /// The lines as they are shown.
+    rows: Vec<str>,
+    /// How many lines the file has.
+    total: u64,
+}
+
+/// Counts lines like `str.lines`, and keeps those from `from` up to `until`.
+struct PageReader {
+    from: u64,
+    until: u64,
+    rows: Vec<str> = [],
+    /// Lines that have ended.
+    line: u64 = 0,
+    /// Something has come since the last one ended.
+    is_open: bool = false,
+    /// The beginning of a line of the page, how long that is so far, and whether it ends in `\r`, which
+    /// belongs to the line break.
+    head: std.bytes.Bytes,
+    length: u64 = 0,
+    has_return: bool = false,
+}
+
+fn PageReader.new(from: u64, until: u64) -> PageReader { PageReader { from, until, head: std.bytes.Bytes.new() } }
+
+fn PageReader.add(mut reader: PageReader, part: [u8]) {
+    if part.len() == 0 {
+        return
+    }
+    let room = KEPT_OF_LINE - std.num.min(reader.head.len(), KEPT_OF_LINE)
+    reader.head.push_bytes(part[..std.num.min(part.len(), room)])
+    reader.length += part.len()
+    reader.has_return = part[part.len() - 1] == '\r'
+}
+
+fn PageReader.end_line(mut reader: PageReader) {
+    if reader.line >= reader.from && reader.line < reader.until {
+        let length = reader.length - (if reader.has_return { 1 } else { 0 })
+        let head = reader.head.view_of()
+        let row = "${reader.line + 1}: "
+        if length <= MAX_LINE_CHARS {
+            row.push(std.bytes.to_str(head[..length]) ?? "")
+        } else {
+            row.push(std.bytes.to_str(head[..std.bytes.utf8_safe_prefix_len(head, MAX_LINE_CHARS)]) ?? "")
+            row.push(CUT_LINE)
+        }
+        reader.rows.push(row)
+        reader.head.clear()
+        reader.length = 0
+        reader.has_return = false
+    }
+    reader.line += 1
+    reader.is_open = false
+}
+
+/// Takes the next piece of the file. It has to end where a character ends.
+fn PageReader.feed(mut reader: PageReader, chunk: [u8]) {
+    let at: u64 = 0
+    while at < chunk.len() {
+        if reader.line < reader.from || reader.line >= reader.until {
+            let ends = std.bytes.count_byte(chunk[at..], '\n')
+            // The page does not begin in here, or it is over.
+            if reader.line >= reader.until || reader.line + ends < reader.from {
+                reader.line += ends
+                reader.is_open = chunk[chunk.len() - 1] != '\n'
+                return
+            }
+            while reader.line < reader.from {
+                at = std.bytes.find_byte(chunk, at, chunk.len(), '\n') + 1
+                reader.line += 1
+            }
+            reader.is_open = false
+            continue
+        }
+        let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        reader.add(chunk[at..end])
+        reader.is_open = true
+        if end < chunk.len() {
+            reader.end_line()
+        }
+        at = end + 1
+    }
+}
+
+/// The page of the file at `path`. Fails like `Fs.read_text`.
+fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK) -> FilePage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let reader = PageReader.new(from, until)
+    let chunk = std.bytes.Bytes.with_capacity(size + 8)
+    let at: u64 = 0
+    loop {
+        // What is there already is the beginning of a character.
+        let got = std.sys.Fs.read_at(fd, at, size, mut chunk)?
+        at += got
+        let whole = if got == 0 { chunk.len() } else { std.bytes.utf8_rewind_incomplete(chunk.view_of(), chunk.len()) }
+        std.bytes.validate_utf8(chunk.view_of()[..whole])?
+        reader.feed(chunk.view_of()[..whole])
+        if got == 0 {
+            break
+        }
+        chunk.consume(whole)
+    }
+    if reader.is_open {
+        reader.end_line()
+    }
+    FilePage { rows: std.mem.take(mut reader.rows), total: reader.line }
+}
+
+/// The page of a text that is in memory already.
+fn page_of(text: str, from: u64, until: u64) -> FilePage {
+    let reader = PageReader.new(from, until)
+    reader.feed(text)
+    if reader.is_open {
+        reader.end_line()
+    }
+    FilePage { rows: std.mem.take(mut reader.rows), total: reader.line }
+}
