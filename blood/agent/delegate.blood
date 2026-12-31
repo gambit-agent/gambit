@@ -824,7 +824,8 @@ fn send_message(cfg: AgentConfig, board: Board, args: SendMessageArgs) -> str ne
 /// Of how many commands `waitForTasks` answers with what they printed.
 const MAX_WAITED_RESULTS: u64 = 8
 
-fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+/// `with_output` adds what commands printed. A script reads the answer as JSON and gets that alone.
+fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs, with_output: bool = true) -> str needs { Frontend } fails { gambit.tools.ToolError } {
     if args.taskIds.is_empty() {
         fail gambit.tools.ToolError { message: "Name at least one task." }
     }
@@ -861,21 +862,21 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
     // What a command printed comes along, as in a report, which nobody gets who waits: asking for it
     // would be another step.
     let results: Vec<str> = []
-    let more: u64 = 0
+    let more: Vec<str> = []
     for id in ids {
         if board.task(id) is .Some(task) {
             tasks.push(summary_of(task, std.perf.now_ns()))
-            if task.kind is .Command && task.status.is_over() && waited.contains(id) {
+            if with_output && task.kind is .Command && task.status.is_over() && waited.contains(id) {
                 if results.len() < MAX_WAITED_RESULTS {
                     results.push(report_of(task, board.output(id), []))
                 } else {
-                    more += 1
+                    more.push(id.clone())
                 }
             }
         }
     }
-    if more > 0 {
-        results.push("readTaskOutput has what the other ${more} printed.")
+    if !more.is_empty() {
+        results.push("readTaskOutput has what the others printed: ${std.text.join(more, ", ")}")
     }
     let said = if results.is_empty() { "" } else { "\n\n${std.text.join(results, "\n\n")}" }
     "${note}${std.json.encode(tasks)}${said}"
@@ -989,7 +990,7 @@ fn shell_answer(cfg: AgentConfig, board: Board, shell: Shell, messages: Vec<gamb
 }
 
 /// Runs a tool of the board, or `bash` on it. `.None` when it is another tool.
-fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, name: str, arguments: str, messages: Vec<gambit.providers.Message>, upto: u64) -> Option<gambit.tools.ToolResult> needs {
+fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, name: str, arguments: str, messages: Vec<gambit.providers.Message>, upto: u64, for_script: bool = false) -> Option<gambit.tools.ToolResult> needs {
     Frontend,
     std.sys.Fs,
     std.sys.Process,
@@ -1010,7 +1011,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
             "runAgents" => run_agents(cfg, board, limits, gambit.tools.parse_args<RunAgentsArgs>(arguments)?)?,
             "runForEach" => return .Some(run_for_each(cfg, board, limits, gambit.tools.parse_args<RunForEachArgs>(arguments)?)?),
             "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,
-            "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?)?,
+            "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?, !for_script)?,
             "readTaskOutput" => read_output(cfg, board, gambit.tools.parse_args<TaskOutputArgs>(arguments)?)?,
             "writeStdin" => write_stdin(cfg, board, gambit.tools.parse_args<gambit.tools.WriteStdinArgs>(arguments)?)?,
             "getTaskStatus" => {
