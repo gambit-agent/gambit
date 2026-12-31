@@ -18,7 +18,7 @@ prompts/*.md               prompt templates
 skills/<name>/SKILL.md     skills
 memory/*.md                memories; MEMORY.md is a list for people
 builtin-skills/<version>/  files of the built-in skills, written by Gambit
-conversations/<id>/        transcript.jsonl, usage.jsonl, meta.json, tasks/
+conversations/<id>/        transcript.jsonl, usage.jsonl, meta.json, tasks/, output/ (large results, possibly sensitive, kept with the conversation)
 plans/                     plans of Plan mode
 sessions/                  earlier prompts
 usage/<day>.jsonl          costs by day
