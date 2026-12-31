@@ -25,7 +25,7 @@ TUNE = $(CURDIR)/out/tune-$(shell cksum < blood/tune/functions.txt | cut -d ' ' 
 build:
 	mkdir -p out
 	blood build gambit.tune.main --release -o "$(TUNE)"
-	GAMBIT_CLANG="$${GAMBIT_CLANG:-$${BLOOD_CC:-clang}}" BLOOD_CC="$(TUNE)" blood build gambit.app.main --release -o out/gambit
+	GAMBIT_CLANG="$${GAMBIT_CLANG:-$$BLOOD_CC}" BLOOD_CC="$(TUNE)" blood build gambit.app.main --release -o out/gambit
 
 install: build
 	./out/gambit install
