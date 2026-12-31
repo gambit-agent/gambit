@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-31
+
 ### Changed
 - **Gambit is smaller and starts faster.** The program is about a fifth smaller. The start screen is there in a third of the time, with less than a third of the memory.
 - **The terminal UI rests when nothing happens.** It only draws what has changed, so a long conversation that is open takes almost no processor time. The picture on the start screen stands still a minute after the last key, and while another window is active.
