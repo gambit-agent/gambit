@@ -1,5 +1,7 @@
 # Own agents
 
+If an agent needs a command that moved to the background, let it use `waitForTasks` before it answers. Each wait lasts 2 minutes by default and at most 10 minutes.
+
 A Markdown file directly in one of these folders. The first with a name wins:
 
 1. `.gambit/agents/` in the workspace

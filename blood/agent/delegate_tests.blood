@@ -218,3 +218,68 @@ test "what has ended once is not waited for again" {
         assert ran
     }
 }
+
+test "commands keep their own clocks, and detach only while still running" {
+    assert wait_ns(.None) == 120_000_000_000 && wait_ns(.Some(std.u64.MAX)) == 600_000_000_000
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let cfg = AgentConfig { ends_with_turn: true, ..lead() }
+            let args = gambit.tools.BashArgs { command: "build", timeoutMs: .Some(1) }
+            let first = start_shell(cfg, board, args) catch { _ => { assert false; return } }
+            let next = start_shell(cfg, board, args) catch { _ => { assert false; return } }
+            let .Some((_, .Command { command, .. })) = board.work_of(1) else { assert false; return }
+            assert command.timeout_ms.is_none()
+            first.until = 0
+            next.until = 0
+            board.add_output(1, "early")
+            let answer = shell_answer(cfg, board, first, [], 0) ?? ""
+            assert answer.contains("early") && answer.contains(first.id) && answer.contains("Do not start") && answer.contains("before your final answer")
+            // Finished by the time it is collected, even though its wait is up.
+            board.finish(2, .Failed, "exit_code: 3\n\nstdout: <empty>", "failed", 1)
+            assert (shell_answer(cfg, board, next, [], 0) ?? "").starts_with("exit_code: 3")
+            assert board.task(next.id).is_none() && !board.has_mail("")
+            board.finish(1, .Completed, "ok", "", 2)
+            assert board.news_from("") is .Some(.Report) && board.take("").len() == 1
+            let _ = start_shell(cfg, board, gambit.tools.BashArgs { background: .Some(true), ..args }) catch { _ => { assert false; return } }
+            let .Some((_, .Command { command: back, .. })) = board.work_of(3) else { assert false; return }
+            assert back.timeout_ms == .Some(1)
+        })
+        assert ran
+    }
+}
+
+test "a server releases its core once, a stopped command stays on the board until cleanup" {
+    let ran = with_board({ board =>
+        for id in ["a", "b"] {
+            board.add(Task { kind: .Command, ..task(id, "worker ${id}", false) }, work_command())
+        }
+        board.take_core({ => false }, .Some(1))
+        board.take_core({ => false }, .Some(2))
+        assert board.state.with { mut state => state.commands } == 2
+        assert (board.background_shell("a") ?? .None).is_some()
+        assert board.state.with { mut state => state.commands } == 1
+        board.stop("b")
+        assert (try board.background_shell("b")).is_err()
+        board.finish(1, .Completed, "", "", 1)
+        assert board.state.with { mut state => state.commands } == 1
+        board.finish(2, .Completed, "", "", 1)
+        assert board.state.with { mut state => state.commands } == 0
+        assert seen(board, "b").status is .Cancelled
+    })
+    assert ran
+}
+
+test "a report is not a user message" {
+    provide { std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.add(task("one", "", true), work("", 0))
+            assert board.post("", Letter.Report { title: "done", text: "ok", ok: true })
+            let note = wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }) ?? ""
+            assert note.contains("background task") && !note.contains("user")
+            let _ = board.take("")
+            assert board.post("", Letter.User { text: "news" })
+            assert (wait_for_tasks(lead(), board, WaitArgs { taskIds: ["one"] }) ?? "").contains("user sent")
+        })
+        assert ran
+    }
+}

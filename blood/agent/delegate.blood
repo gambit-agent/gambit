@@ -117,7 +117,7 @@ pub struct WaitArgs {
     pub taskIds: Vec<str>,
     /// Return on the first finished task or wait for all (default).
     pub mode: Option<WaitMode> = .None,
-    /// Optional timeout in milliseconds. Omit for no timeout.
+    /// Wait in milliseconds, by default 120000 and at most 600000. This never stops the tasks.
     pub timeoutMs: Option<u64> = .None,
 }
 
@@ -217,13 +217,22 @@ pub fn is_delegation(name: str) -> bool {
     }
 }
 
-/// Ends a result that is incomplete because a message came.
-fn interrupt_note(cfg: AgentConfig) -> str {
-    if cfg.me.is_empty() {
-        "The user sent a message, so you are not waiting any longer. Act on their message now. If you do not see one, finish your turn and it will reach you."
-    } else {
-        "A message for you arrived, so you are not waiting any longer. Act on it now. Your job is not done while work you still need is running: wait for it with waitForTasks before you give your final answer."
+fn interrupt_note(source: NewsFrom) -> str {
+    match source {
+        .User => "The user sent a message. Read it now.",
+        .Starter => "The agent that started you sent a message.",
+        .Report => "A background task reported its result.",
+        .Mate => "News arrived from your team.",
+        .Hook => "A hook has more instructions.",
+        .Problems => "A language server reported errors.",
     }
+}
+
+const USUAL_WAIT_MS: u64 = 120_000
+const LONGEST_WAIT_MS: u64 = 600_000
+
+fn wait_ns(ms: Option<u64>) -> u64 {
+    gambit.tools.nanos(std.num.min(ms ?? USUAL_WAIT_MS, LONGEST_WAIT_MS))
 }
 
 fn summary_of(task: Task, now: u64) -> TaskSummary {
@@ -253,7 +262,7 @@ fn new_id() -> str needs { std.sys.Random } fails { gambit.tools.ToolError } {
 enum Waited {
     Done,
     /// Something to read came first.
-    Interrupted,
+    Interrupted { source: NewsFrom },
     Stopped,
     TimedOut,
 }
@@ -292,25 +301,25 @@ fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: 
             result = .Stopped
             break
         }
-        if board.has_mail(cfg.me) {
-            result = .Interrupted
+        if board.news_from(cfg.me) is .Some(source) {
+            result = .Interrupted(source)
             break
         }
         let waited = std.perf.now_ns() - start
-        if limit_ns is .Some(limit) && waited > limit {
+        if limit_ns is .Some(limit) && waited >= limit {
             result = .TimedOut
             break
         }
         offer()
+        let left = if limit_ns is .Some(limit) { std.num.min(cfg.time_left(), limit - waited) } else { cfg.time_left() }
         if cfg.me.is_empty() || cfg.side {
             // The user's wish to stop does not ring the bell, so the conversation looks again in a moment.
-            board.pause_since(seen)
+            board.rest_since(seen, std.num.min(LOOK_AGAIN_NS, left))
         } else {
             // An agent on the board sleeps until there is something for it. All it waits for rings
             // the bell after it can be seen here: work that ends (`finish`), a letter (`post`) and
             // being stopped (`stop`). `seen` was read before any of it was looked at, so a ring in
             // between ends the wait at once. What has a time is waited for no longer than that.
-            let left = if limit_ns is .Some(limit) { std.num.min(cfg.time_left(), limit - std.num.min(limit, waited) + 1) } else { cfg.time_left() }
             board.rest_since(seen, left)
         }
     }
@@ -460,8 +469,8 @@ fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str, before: A
             board.stop(id)
             fail gambit.tools.ToolError { message: cfg.why_stopped("the agent was stopped") }
         }
-        .Interrupted => if board.detach(id) {
-            return "The agent (task ${id}) keeps working in the background. Its result will be reported to you when it finishes.\n\n${interrupt_note(cfg)}"
+        .Interrupted(source) => if board.detach(id) {
+            return "The agent (task ${id}) keeps working in the background. Its result will be reported to you when it finishes.\n\n${interrupt_note(source)}"
         },
         _ => (),
     }
@@ -706,7 +715,7 @@ fn wait_for_batch(cfg: AgentConfig, board: Board, ids: Vec<str>) -> Option<str> 
             }
             fail gambit.tools.ToolError { message: cfg.why_stopped("the agents were stopped") }
         }
-        .Interrupted => {
+        .Interrupted(source) => {
             let done: Vec<str> = []
             let lines: Vec<str> = []
             for id in ids {
@@ -718,7 +727,7 @@ fn wait_for_batch(cfg: AgentConfig, board: Board, ids: Vec<str>) -> Option<str> 
             }
             let finished = if done.is_empty() { "" } else { "${batch_answer(board, done)}\n\n" }
             if !lines.is_empty() {
-                return .Some("${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(cfg)}")
+                return .Some("${finished}Still working in the background; each result will be reported to you:\n${std.text.join(lines, "\n")}\n\n${interrupt_note(source)}")
             }
         }
         _ => (),
@@ -835,11 +844,11 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs) -> str needs {
     if is_any && open.len() < ids.len() {
         open = []
     }
-    let limit: Option<u64> = if args.timeoutMs is .Some(ms) { .Some(gambit.tools.nanos(ms)) } else { .None }
+    let limit: Option<u64> = .Some(wait_ns(args.timeoutMs))
     let note = match wait_for(cfg, board, open, is_any, limit, { => () }) {
         .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
-        .Interrupted => "${interrupt_note(cfg)} What is still running is reported to you when it finishes.\n\n",
-        .TimedOut => "The time is up; not everything has finished.\n\n",
+        .Interrupted(source) => "${interrupt_note(source)} What is still running is reported to you when it finishes.\n\n",
+        .TimedOut => "The time is up for this wait. Unfinished tasks keep running.\n\n",
         .Done => "",
     }
     let tasks: Vec<TaskSummary> = []
@@ -881,9 +890,21 @@ fn write_stdin(cfg: AgentConfig, board: Board, args: gambit.tools.WriteStdinArgs
     gambit.tools.stdin_answer(reply)
 }
 
-/// Puts a command on the board and answers with its id and text.
-fn start_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> (str, str) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+/// Start the clock when the command goes on the board, even when its result comes last.
+struct Shell {
+    id: str,
+    text: str,
+    until: u64,
+}
+
+fn Shell.left(shell: Shell) -> u64 { shell.until - std.num.min(shell.until, std.perf.now_ns()) }
+
+fn start_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> Shell needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
     let command = gambit.tools.command_of(cfg.workspace, args)?
+    let until = std.perf.now_ns() + wait_ns(if args.timeoutMs == .Some(0) { .None } else { args.timeoutMs })
+    if !(args.background ?? false) {
+        command.timeout_ms = .None
+    }
     let id = new_id()?
     board.add(Task {
         id: id.clone(),
@@ -894,12 +915,12 @@ fn start_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> (
         session: cfg.session.clone(),
         started_by: cfg.me.clone(),
     }, Work.Command { workspace: cfg.workspace.clone(), command: command.clone(), data_dir: cfg.data_dir.clone() })
-    (id, command.text.clone())
+    Shell { id, text: command.text.clone(), until }
 }
 
 /// Runs a command on the board, so that a message can end the wait for it.
 fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs, messages: Vec<gambit.providers.Message>, upto: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
-    let (id, text) = start_shell(cfg, board, args)?
+    let shell = start_shell(cfg, board, args)?
     if args.background ?? false {
         // An agent ends with its answer, the conversation goes on.
         let note = if cfg.me.is_empty() && !cfg.ends_with_turn {
@@ -907,22 +928,27 @@ fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs, messag
         } else {
             "If you need its result, wait for it with waitForTasks before you finish."
         }
-        return "task_id: ${id}\nstatus: started\ncommand: ${text}\n\n${note}"
+        return "task_id: ${shell.id}\nstatus: started\ncommand: ${shell.text}\n\n${note}"
     }
-    shell_answer(cfg, board, id, text, messages, upto)?
+    shell_answer(cfg, board, shell, messages, upto)?
 }
 
 /// Waits for a command on the board and answers with what it printed.
-fn shell_answer(cfg: AgentConfig, board: Board, id: str, text: str, messages: Vec<gambit.providers.Message>, upto: u64, before: Awaited = .NotYet) -> str needs { Frontend } fails { gambit.tools.ToolError } {
-    match wait_for(cfg, board, [id.clone()], false, .None, { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }, before) {
-        .Stopped => {
-            board.stop(id)
-            fail gambit.tools.ToolError { message: cfg.why_stopped("command stopped") }
+fn shell_answer(cfg: AgentConfig, board: Board, shell: Shell, messages: Vec<gambit.providers.Message>, upto: u64, before: Awaited = .NotYet) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    let id = shell.id
+    let ended = wait_for(cfg, board, [id.clone()], false, .Some(shell.left()), { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }, before)
+    if ended is .Stopped || Frontend.stopped() || cfg.is_late() {
+        board.stop(id)
+        fail gambit.tools.ToolError { message: cfg.why_stopped("command stopped") }
+    }
+    if !(ended is .Done) && board.background_shell(id)? is .Some(tail) {
+        let why = if ended is .Interrupted(source) { interrupt_note(source) } else { "The foreground wait ended." }
+        let note = if cfg.me.is_empty() && !cfg.ends_with_turn {
+            "You will hear when it finishes."
+        } else {
+            "Use waitForTasks before your final answer if you need the result. After that you may lose it when the run ends."
         }
-        .Interrupted => if board.detach(id) {
-            return "task_id: ${id}\nstatus: still running, moved to the background\ncommand: ${text}\n\n${interrupt_note(cfg)}"
-        },
-        _ => (),
+        return "task_id: ${id}\nstatus: still running, moved to the background\n${why} Do not start it again or poll. ${note}\n\nOutput so far:\n${tail}"
     }
     let output = board.output(id)
     let task = board.task(id)

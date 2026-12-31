@@ -148,11 +148,13 @@ You can send something at any time and get an answer right away, whatever is goi
 
 Some things have to wait for the end of the turn: images, `!command`, `# memory`, and commands that begin work of their own, such as `/review` or `/compact`. Gambit then says so, and `Esc` stops the turn. Others work at any time, such as `/cost`, `/diff`, `/side`, `/mode` and `/permissions`. A few, such as `/import` and `/hooks`, answer as soon as the turn has ended.
 
+When a command takes longer than its foreground wait, the model gets its task ID and recent output. Calls started together count their waits from their own start. A zero command timeout uses the default. `waitForTasks` waits another 2 minutes by default, at most 10 per call. It never stops the work. Commands inside scripts and commands typed with `!` keep their own time limits.
+
 Long commands such as test runs, builds and servers can also start in the background. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
 
 With each message Gambit sees which jobs are running, for how long and what they did last, so you can ask how things are going. `Ctrl+B` shows the same live, and `x` there cancels a job. `Ctrl+C` stops only what Gambit itself is doing. Quitting stops the jobs as well; Gambit says so before you confirm.
 
-The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands.
+The model reads your message before its next step. In editors using ACP, a message has to wait until the turn ends. With `-p`, the run ends with the last turn: Gambit waits for background agents, but not for background commands. The model is warned when a command moves to the background. It must wait before answering if it needs the result. The same applies to agents. A late result goes to the conversation if it is still open.
 
 ## Side conversations
 
@@ -314,7 +316,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
+| `bash` | Run a command from the workspace folder. Waits 2 minutes by default (`timeoutMs`, at most 10 minutes), then gives a task ID and keeps running. With `background: true` it returns at once and a positive timeout stops the command. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
 | `writeStdin` | Type into such a program, and read what it has printed since |
 | `runScript` | Run a small Lua script that calls other tools |
 | `updateTodos` | Show the steps of the work |
