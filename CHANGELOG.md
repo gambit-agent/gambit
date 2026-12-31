@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Many agents at once take far less of the computer.** A workflow with a thousand agents needs 1.5 seconds of processor time where it needed 5, three thousand need 5.4 seconds instead of 17.7, and a team of ten thousand agents 58 seconds instead of 108, all measured on the same computer. An agent sleeps until its answer is complete and is woken only for what is meant for it, and agents no longer each make again what all of them share: the tools, the built-in skills, the settings and your environment.
+- **Agents take less memory**: a thousand of them 63 MB instead of 84, and three thousand 164 MB instead of 233.
+- The state of a task is saved without waiting for the disk, which was most of what saving cost with many agents. After a power cut the last step of a task can be missing; its file is always whole. Settings, keys, plans and memories are saved as before.
+
 ## [0.32.0] — 2026-12-30
 
 ### Changed
