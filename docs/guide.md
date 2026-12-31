@@ -148,7 +148,7 @@ You can send something at any time and get an answer right away, whatever is goi
 
 Some things have to wait for the end of the turn: images, `!command`, `# memory`, and commands that begin work of their own, such as `/review` or `/compact`. Gambit then says so, and `Esc` stops the turn. Others work at any time, such as `/cost`, `/diff`, `/side`, `/mode` and `/permissions`. A few, such as `/import` and `/hooks`, answer as soon as the turn has ended.
 
-**A command that takes longer than 2 minutes goes on in the background**, and Gambit works on with what it has printed so far. The model can wait longer for a command, up to 10 minutes. Commands in scripts and those you type with `!` stop after 10 minutes instead.
+**A command that takes longer than 2 minutes goes on in the background**, and Gambit works on with what it has printed so far. The model can wait longer for a command, up to 10 minutes. Commands in scripts and those you type with `!` stop after 10 minutes instead, and a script waits for tasks until they end.
 
 Long commands such as test runs, builds and servers can also start in the background right away. When a job ends, a line such as `✓ npm test finished` appears and Gambit tells you what came out of it and what is still running. `Ctrl+O` shows the full result. If the conversation is idle, Gambit continues by itself, which uses your model.
 

@@ -117,7 +117,7 @@ pub struct WaitArgs {
     pub taskIds: Vec<str>,
     /// Return on the first finished task or wait for all (default).
     pub mode: Option<WaitMode> = .None,
-    /// Wait in milliseconds, by default 120000 and at most 600000. This never stops the tasks.
+    /// Wait in milliseconds, by default 120000 and at most 600000; in a script by default until they finish. This never stops the tasks.
     pub timeoutMs: Option<u64> = .None,
 }
 
@@ -201,7 +201,7 @@ pub fn delegation_defs(cfg: AgentConfig) -> Vec<gambit.providers.ToolDef> needs 
     out.push(def<TaskOutputArgs>("readTaskOutput", "Read the most recent output of a background command or agent by task id."))
     out.push(def<NoArgs>("listTasks", "List commands and agents of this conversation with their status. Use when you need to find a task id."))
     out.push(def<TaskArgs>("getTaskStatus", "Read the status of a task. Use readTaskOutput for its output."))
-    out.push(def<WaitArgs>("waitForTasks", "Wait until background commands or agents finish. Use this instead of sleeping or polling. For commands that finish meanwhile the answer has what they printed, shortened; readTaskOutput has more."))
+    out.push(def<WaitArgs>("waitForTasks", "Wait for background commands or agents to finish, 2 minutes unless timeoutMs says otherwise. Use this instead of sleeping or polling. For commands that finish meanwhile the answer has what they printed, shortened; readTaskOutput has more."))
     out.push(def<TaskArgs>("cancelTask", "Cancel a pending or running task and what it started."))
     if !cfg.session.is_empty() {
         out.push(def<gambit.tools.WriteStdinArgs>("writeStdin", "Send text to a background command started with bash and tty: true, and read what came since the last read. Add \"\\n\" for Enter; control characters such as Ctrl+C (\\u0003) and Ctrl+D (\\u0004) work. Empty text only reads. Returns when output came and then nothing followed for about 0.1 s, or after waitMs when nothing came (default 1000, max 10000)."))
@@ -824,8 +824,9 @@ fn send_message(cfg: AgentConfig, board: Board, args: SendMessageArgs) -> str ne
 /// Of how many commands `waitForTasks` answers with what they printed.
 const MAX_WAITED_RESULTS: u64 = 8
 
-/// `with_output` adds what commands printed. A script reads the answer as JSON and gets that alone.
-fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs, with_output: bool = true) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+/// A script reads the answer as JSON and gets that alone, without notes and what commands printed. It
+/// also waits as long as it says, and without a time until the tasks end: no request is made for that.
+fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs, for_script: bool = false) -> str needs { Frontend } fails { gambit.tools.ToolError } {
     if args.taskIds.is_empty() {
         fail gambit.tools.ToolError { message: "Name at least one task." }
     }
@@ -851,7 +852,7 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs, with_output: b
         open = []
     }
     let waited = open.clone()
-    let limit: Option<u64> = .Some(wait_ns(args.timeoutMs))
+    let limit: Option<u64> = if !for_script { .Some(wait_ns(args.timeoutMs)) } else if args.timeoutMs is .Some(ms) { .Some(gambit.tools.nanos(ms)) } else { .None }
     let note = match wait_for(cfg, board, open, is_any, limit, { => () }) {
         .Stopped => fail gambit.tools.ToolError { message: CANCELLED_RESULT.clone() },
         .Interrupted(source) => "${interrupt_note(cfg, source)} What is still running is reported to you when it finishes.\n\n",
@@ -866,7 +867,7 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs, with_output: b
     for id in ids {
         if board.task(id) is .Some(task) {
             tasks.push(summary_of(task, std.perf.now_ns()))
-            if with_output && task.kind is .Command && task.status.is_over() && waited.contains(id) {
+            if !for_script && task.kind is .Command && task.status.is_over() && waited.contains(id) {
                 if results.len() < MAX_WAITED_RESULTS {
                     results.push(report_of(task, board.output(id), []))
                 } else {
@@ -877,6 +878,9 @@ fn wait_for_tasks(cfg: AgentConfig, board: Board, args: WaitArgs, with_output: b
     }
     if !more.is_empty() {
         results.push("readTaskOutput has what the others printed: ${std.text.join(more, ", ")}")
+    }
+    if for_script {
+        return std.json.encode(tasks)
     }
     let said = if results.is_empty() { "" } else { "\n\n${std.text.join(results, "\n\n")}" }
     "${note}${std.json.encode(tasks)}${said}"
@@ -1011,7 +1015,7 @@ fn run_on_board(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
             "runAgents" => run_agents(cfg, board, limits, gambit.tools.parse_args<RunAgentsArgs>(arguments)?)?,
             "runForEach" => return .Some(run_for_each(cfg, board, limits, gambit.tools.parse_args<RunForEachArgs>(arguments)?)?),
             "sendMessage" => send_message(cfg, board, gambit.tools.parse_args<SendMessageArgs>(arguments)?)?,
-            "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?, !for_script)?,
+            "waitForTasks" => wait_for_tasks(cfg, board, gambit.tools.parse_args<WaitArgs>(arguments)?, for_script)?,
             "readTaskOutput" => read_output(cfg, board, gambit.tools.parse_args<TaskOutputArgs>(arguments)?)?,
             "writeStdin" => write_stdin(cfg, board, gambit.tools.parse_args<gambit.tools.WriteStdinArgs>(arguments)?)?,
             "getTaskStatus" => {
