@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`Ctrl+V` attaches an image in Windows Terminal and Warp**, and in other terminals that send an empty paste for one. Before, nothing happened. `Alt+V` does the same where the terminal keeps `Ctrl+V` for itself. See [docs/guide.md](docs/guide.md#images).
+
 ## [0.33.0] — 2026-12-31
 
 ### Changed
