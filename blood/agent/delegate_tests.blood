@@ -229,8 +229,15 @@ test "commands keep their own clocks, and detach only while still running" {
             let next = start_shell(cfg, board, args) catch { _ => { assert false; return } }
             let .Some((_, .Command { command, .. })) = board.work_of(1) else { assert false; return }
             assert command.timeout_ms.is_none()
-            first.until = 0
-            next.until = 0
+            // Neither runs yet, so nothing of the wait is gone.
+            assert board.wait_left(first.id, first.wait) == 1_000_000
+            for id in [first.id.clone(), next.id.clone()] {
+                board.state.with { mut state =>
+                    if find_entry(state, id) is .Some(i) {
+                        state.entries[i].task.started = 1
+                    }
+                }
+            }
             board.add_output(1, "early")
             let answer = shell_answer(cfg, board, first, [], 0) ?? ""
             assert answer.contains("early") && answer.contains(first.id) && answer.contains("Do not start") && answer.contains("before your final answer")
@@ -335,6 +342,34 @@ test "a run that ends is told once of a command it would not hear from" {
     }
 }
 
+test "a command that queues for a core keeps its place, and its wait begins when it runs" {
+    let ran = with_board({ board =>
+        board.state.with { mut state => state.cores = 1 }
+        for id in ["a", "b"] {
+            board.add(Task { kind: .Command, ..task(id, "worker", false) }, work_command())
+        }
+        board.take_core({ => false }, .Some(1))
+        let looks: u64 = 0
+        // Asked whether it is stopped each time it looks for a core.
+        board.take_core({ =>
+            looks += 1
+            if looks == 2 {
+                assert board.wait_left("b", 1_000) == 1_000
+                // Moved to the background, it still does not run beside the other.
+                assert (board.background_shell("b") ?? .None).is_some()
+            } else if looks == 4 {
+                assert board.state.with { mut state => state.commands } == 1
+                board.finish(1, .Completed, "", "", 1)
+            }
+            false
+        }, .Some(2))
+        assert looks == 4 && board.state.with { mut state => state.commands } == 1 && seen(board, "b").started > 0
+        board.finish(2, .Completed, "", "", 1)
+        assert board.state.with { mut state => state.commands } == 0
+    })
+    assert ran
+}
+
 test "a server releases its core once, a stopped command stays on the board until cleanup" {
     let ran = with_board({ board =>
         for id in ["a", "b"] {
@@ -344,6 +379,10 @@ test "a server releases its core once, a stopped command stays on the board unti
         board.take_core({ => false }, .Some(2))
         assert board.state.with { mut state => state.commands } == 2
         assert (board.background_shell("a") ?? .None).is_some()
+        assert board.state.with { mut state => state.commands } == 2
+        // It runs longer than anybody waits.
+        board.free_core(1)
+        board.free_core(1)
         assert board.state.with { mut state => state.commands } == 1
         board.stop("b")
         assert (try board.background_shell("b")).is_err()

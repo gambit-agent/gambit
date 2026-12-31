@@ -903,18 +903,17 @@ fn write_stdin(cfg: AgentConfig, board: Board, args: gambit.tools.WriteStdinArgs
     gambit.tools.stdin_answer(reply)
 }
 
-/// Start the clock when the command goes on the board, even when its result comes last.
+/// A command on the board, and how long to wait for it once it runs. Several that were started
+/// together are waited for side by side.
 struct Shell {
     id: str,
     text: str,
-    until: u64,
+    wait: u64,
 }
-
-fn Shell.left(shell: Shell) -> u64 { shell.until - std.num.min(shell.until, std.perf.now_ns()) }
 
 fn start_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> Shell needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
     let command = gambit.tools.command_of(cfg.workspace, args)?
-    let until = std.perf.now_ns() + wait_ns(if args.timeoutMs == .Some(0) { .None } else { args.timeoutMs })
+    let wait = wait_ns(if args.timeoutMs == .Some(0) { .None } else { args.timeoutMs })
     if !(args.background ?? false) {
         command.timeout_ms = .None
     }
@@ -928,7 +927,7 @@ fn start_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> S
         session: cfg.session.clone(),
         started_by: cfg.me.clone(),
     }, Work.Command { workspace: cfg.workspace.clone(), command: command.clone(), data_dir: cfg.data_dir.clone() })
-    Shell { id, text: command.text.clone(), until }
+    Shell { id, text: command.text.clone(), wait }
 }
 
 /// Runs a command on the board, so that a message can end the wait for it.
@@ -949,7 +948,11 @@ fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs, messag
 /// Waits for a command on the board and answers with what it printed.
 fn shell_answer(cfg: AgentConfig, board: Board, shell: Shell, messages: Vec<gambit.providers.Message>, upto: u64, before: Awaited = .NotYet) -> str needs { Frontend } fails { gambit.tools.ToolError } {
     let id = shell.id
-    let ended = wait_for(cfg, board, [id.clone()], false, .Some(shell.left()), { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }, before)
+    let ended = wait_for(cfg, board, [id.clone()], false, .Some(board.wait_left(id, shell.wait)), { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }, before)
+    // It may have begun later than the wait for it.
+    while ended is .TimedOut && board.wait_left(id, shell.wait) > 0 {
+        ended = wait_for(cfg, board, [id.clone()], false, .Some(board.wait_left(id, shell.wait)), { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) })
+    }
     if ended is .Stopped || Frontend.stopped() || cfg.is_late() {
         board.stop(id)
         fail gambit.tools.ToolError { message: cfg.why_stopped("command stopped") }

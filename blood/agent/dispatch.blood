@@ -392,19 +392,21 @@ fn Board.let_go(board: Board, number: u64) -> bool {
 pub fn Board.gone_cost(board: Board, session: str) -> f64 { board.state.with { mut state => if state.gone.find_index({ one => one.0 == session }) is .Some(at) { state.gone[at].1 } else { 0.0 } } }
 
 /// Waits until one more command of an agent may run. Hundreds of builds and test runs at once would
-/// bring the computer to a halt, and none of them would be faster.
+/// bring the computer to a halt, and none of them would be faster. A command that has moved to the
+/// background meanwhile stays in the queue.
 fn Board.take_core(board: Board, stopped: || -> bool, command: Option<u64> = .None) {
     while !stopped() {
         if board.state.with({ mut state =>
             if command is .Some(number) {
                 let i = find_number(state, number) ?? return true
-                if state.entries[i].task.background {
-                    return true
-                }
                 if state.commands >= state.cores {
+                    state.entries[i].queued = true
                     return false
                 }
+                state.entries[i].queued = false
                 state.entries[i].has_room = true
+                // Its time begins now, also for whoever waits for it.
+                state.entries[i].task.started = std.perf.now_ns()
             } else if state.commands >= state.cores {
                 return false
             }
@@ -420,6 +422,17 @@ fn Board.take_core(board: Board, stopped: || -> bool, command: Option<u64> = .No
 
 fn Board.give_back_core(board: Board) {
     board.state.with { mut state => state.commands -= 1 }
+    board.changed.ring()
+}
+
+/// Gives back the core of a command that runs longer than anybody may wait for one. It could be a
+/// server, which would keep its place for ever.
+fn Board.free_core(board: Board, number: u64) {
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            release_command(mut state, i)
+        }
+    }
     board.changed.ring()
 }
 
@@ -453,11 +466,12 @@ fn carry_out(board: Board, number: u64) needs {
     match move work {
         .Agent(assigned) => run_locked(board, number, task, move assigned, std.mem.replace(mut found.commons, Commons { guide: "", variables: [], env: [] })),
         .Command { workspace, command, .. } => {
-            // A server in the background would keep its place for ever.
+            // What was started in the background may be a server.
             let is_counted = !task.background && !task.started_by.is_empty()
             if is_counted {
                 board.take_core({ => board.is_stopped(number) }, .Some(number))
             }
+            let free_at = std.perf.now_ns() + LONGEST_WAIT_MS * 1_000_000
             let outcome = if command.tty {
                 try gambit.tools.run_tty_command(
                     workspace,
@@ -468,7 +482,13 @@ fn carry_out(board: Board, number: u64) needs {
                     { id, reply => board.answer_stdin(number, id, reply) },
                 )
             } else {
-                try gambit.tools.run_command(workspace, command, { => board.is_stopped(number) }, { bytes => board.add_output(number, bytes) })
+                try gambit.tools.run_command(workspace, command, { =>
+                    if is_counted && std.perf.now_ns() >= free_at {
+                        is_counted = false
+                        board.free_core(number)
+                    }
+                    board.is_stopped(number)
+                }, { bytes => board.add_output(number, bytes) })
             }
             match outcome {
                 .Ok((text, code)) => {
