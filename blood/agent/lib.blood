@@ -778,6 +778,42 @@ fn offer_snapshot_prefix(cfg: AgentConfig, board: Option<Board>, messages: Vec<g
     shared.offer_snapshot_prefix(cfg.session, messages, upto)
 }
 
+/// Append a reminder to the conversation, leaving every previous request's prefix intact.
+/// Announce the remaining budget at entry, halfway through, at a fifth and in the final minute.
+/// Skip milestones crossed during a single long step.
+@derive(Copy)
+struct TimeNotices {
+    initial: u64 = 0,
+    next: u64 = 0,
+}
+
+fn TimeNotices.due(mut notices: TimeNotices, left: u64) -> Option<str> {
+    if left == 0 || (notices.initial != 0 && left > notices.next) {
+        return .None
+    }
+    if notices.initial == 0 {
+        notices.initial = left
+    }
+    notices.next = 0
+    for threshold in [notices.initial / 2, notices.initial / 5, 60_000_000_000] {
+        if threshold < left && left - threshold >= 10_000_000_000 {
+            notices.next = std.num.max(notices.next, threshold)
+        }
+    }
+    let seconds = left / 1_000_000_000
+    let remaining = if seconds < 2 { "a second" } else if seconds < 120 { "${seconds} seconds" } else { "${(seconds + 30) / 60} minutes" }
+    .Some(remaining)
+}
+
+/// The notice, with the time of day: it stays in the conversation, and whoever goes on with that later
+/// has to see that it is over.
+fn time_notice(remaining: str, left: u64) -> str needs { std.sys.Clock } {
+    let end = std.sys.Clock.wall().ns + std.num.min(left, 1_000_000_000_000_000).to_i64()
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: end }) ?? 0
+    let clock = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: end + offset * 1_000_000_000 }), "%Y-%m-%d %H:%M:%S")
+    "[Gambit status notice, not written by the user]\nYou are stopped at ${clock}, in ${remaining}, finished or not. Have a result by then, with time to check it and to answer."
+}
+
 /// Steps kept for the answer: one that is told, one that does not listen, and one without other tools.
 const STEPS_TO_ANSWER: u64 = 3
 
@@ -829,6 +865,7 @@ pub fn run_prompt(
     let kept_steps: u64 = if cfg.max_steps > STEPS_TO_ANSWER { STEPS_TO_ANSWER } else { std.num.min(cfg.max_steps, 1) }
     let last_cost: f64 = 0.0
     let limits = SkillLimits {}
+    let notices = TimeNotices {}
     // The results the user has just got, while the model is asked whether there is more to do.
     let delivered: Option<str> = .None
     if cfg.given.active is .Some(active) {
@@ -889,6 +926,18 @@ pub fn run_prompt(
         if usage.cost > before_fit && out_of_money(cfg, board, usage.cost) is .Some(why) {
             error = .Some(why.clone())
             break
+        }
+        if cfg.ends_at != 0 {
+            if std.perf.now_ns() >= cfg.ends_at {
+                error = .Some("time limit reached")
+                break
+            }
+            // Some agents have less time than the run. A question that waits for "Done." stays the last
+            // thing said.
+            let left = cfg.time_left()
+            if delivered.is_none() && told_at != .Some(steps - 1) && notices.due(left) is .Some(remaining) {
+                messages.push(hear_hook(time_notice(remaining, left)))
+            }
         }
         if !model_checked || plan.model != checked_model {
             checked_model = plan.model.clone()

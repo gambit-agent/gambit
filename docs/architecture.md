@@ -127,6 +127,7 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
    without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
    reports of agents, checks the spending limit, and summarizes older messages when the window is 85%
    full (`gambit.compaction`).
+   With `--max-minutes` the turn appends a few time reminders to the messages. On Linux the environment reports CPU affinity and total memory, reduced by visible cgroup v1 and v2 limits. It is read with the rest of the environment and shared by agents.
 3. Every event is shown and saved at once, so nothing is lost when Gambit is closed.
 
 ## A tool call

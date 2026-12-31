@@ -1055,3 +1055,24 @@ test "the system prompt of an agent leaves out what says nothing" {
         assert agent_prompt(told, "GUIDE") == "GUIDE\n\nBe brief.\n\nYou are stopped after 3 model turns. A turn can hold several tool calls. Write your final answer before then.\n\n${last}"
     }
 }
+
+test "time reminders skip missed milestones, and unlimited runs add nothing" {
+    let notices = TimeNotices {}
+    let minute: u64 = 60_000_000_000
+    assert (notices.due(30 * minute) ?? "") == "30 minutes"
+    assert notices.due(16 * minute).is_none() && (notices.due(15 * minute) ?? "") == "15 minutes"
+    assert notices.due(14 * minute).is_none() && (notices.due(6 * minute) ?? "") == "6 minutes"
+    assert (notices.due(minute / 2) ?? "") == "30 seconds" && notices.due(minute / 3).is_none()
+    let fast = TimeNotices {}
+    assert fast.due(20 * minute).is_some() && fast.due(minute).is_some() && fast.due(1).is_none()
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+        assert run_prompt(config("broken"), .None, [], "test").messages.len() == 1
+        let cfg = AgentConfig { ends_at: std.perf.now_ns() + minute, ..config("broken") }
+        let outcome = run_prompt(cfg, .None, [], "test")
+        // An agent hears of its own time, which can be shorter than that of the run.
+        let tool = gambit.providers.tool_def("answer", "", "{}")
+        let helper = AgentConfig { ends_at: std.perf.now_ns() + 20 * minute, answer: .Some(tool), answer_by: std.perf.now_ns() + 12 * minute, ..config("broken") }
+        assert (run_prompt(helper, .None, [], "test").messages[1].content ?? "").contains("in 12 minutes")
+        assert outcome.messages.len() == 2 && (outcome.messages[1].content ?? "").contains("You are stopped at ")
+    }
+}
