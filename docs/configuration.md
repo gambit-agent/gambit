@@ -17,6 +17,7 @@ Without a model so far, `/model` opens right after you connect.
 | Provider | It asks for | Models are called | Or set |
 |---|---|---|---|
 | OpenRouter | An API key | `anthropic/claude-sonnet-5.6` | `OPENROUTER_API_KEY` |
+| TrustedRouter | An API key | `trustedrouter:anthropic/claude-sonnet-5.6` | `TRUSTEDROUTER_API_KEY` |
 | OpenAI | An API key | `openai:gpt-6-astra` | `OPENAI_API_KEY` |
 | ChatGPT Plus/Pro | A sign-in in the browser, with a code | `chatgpt:<model>` | |
 | Anthropic | An API key | `anthropic:claude-opus-5-6` | `ANTHROPIC_API_KEY` |
@@ -35,7 +36,7 @@ Models without a provider in front are OpenRouter's. `codex/<model>` uses the lo
 ![The options of a model: how hard it thinks, and who runs it](images/model.png)
 
 - **Reasoning effort**, with `Left` and `Right`: how hard the model thinks before it answers. More takes longer and costs more. Only the levels that the model knows are shown.
-- **Provider**, with `Up` and `Down`, for models of OpenRouter: which company runs the model. `Auto routing` leaves that to OpenRouter. `Fastest (nitro)` takes the one with the most tokens per second, which can cost more; `:nitro` after the id does the same.
+- **Provider**, with `Up` and `Down`, for models of OpenRouter and TrustedRouter: which company runs the model. `Auto routing` leaves that to the router. `Fastest (nitro)` takes the one with the most tokens per second, which can cost more; `:nitro` after the id does the same.
 
 The choice is kept for later sessions. `-m <id>` sets the model for one start. Agents take the model of the conversation, unless you choose another one [for their kind](#models-for-agents) or in the file of a [custom agent](agents.md#custom-agents).
 
@@ -152,7 +153,7 @@ Agents run on the model of the conversation, and think as hard, unless you choos
 | Worker | `worker` | Changing files and running commands, also in teams and swarms |
 | General agent | `default` | Agents without a kind |
 
-- `effort` or `host` alone keeps the model of the conversation. `host` is the only host OpenRouter may use, and a model there can end in `:nitro` for the fastest one.
+- `effort` or `host` alone keeps the model of the conversation. `host` is the only host a router may use, and a model there can end in `:nitro` for the fastest one.
 - A name of [your own agents](agents.md#custom-agents) works in the file as well, and comes before the `model` in the agent's own file. A workflow that names a model for an agent comes before both.
 - Teams and swarms are led by the conversation, so their lead has its model.
 - Agents that run already keep theirs.
@@ -186,8 +187,8 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `GAMBIT_ACP_VERSION` | `1` lets `gambit acp` speak only version 1 of its protocol; see [acp.md](acp.md) |
 | `GAMBIT_REPO`, `GAMBIT_BIN_DIR`, `VERSION` ¹ | For the installers and `gambit update`; see [INSTALL.md](../INSTALL.md) |
 | **Providers** | |
-| `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys |
-| `OPENROUTER_BASE_URL` ¹ | Another address for OpenRouter. It has to be `https://`, unless it is on this computer |
+| `OPENROUTER_API_KEY`, `TRUSTEDROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys |
+| `OPENROUTER_BASE_URL`, `TRUSTEDROUTER_BASE_URL` ¹ | Another address for OpenRouter or TrustedRouter. It has to be `https://`, unless it is on this computer |
 | `LMSTUDIO_BASE_URL` ¹ | Address of LM Studio (`http://localhost:1234/v1`) |
 | `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host`. Without a port it is 11434, or the usual one with `https://` |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH`, `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window of the models there, in tokens |

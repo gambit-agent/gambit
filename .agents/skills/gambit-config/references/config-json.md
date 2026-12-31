@@ -41,6 +41,7 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 | Provider | Model ids | From the environment |
 |---|---|---|
 | `openrouter` | `vendor/model` | `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL` |
+| `trustedrouter` | `trustedrouter:vendor/model` | `TRUSTEDROUTER_API_KEY`, `TRUSTEDROUTER_BASE_URL` |
 | `openai` | `openai:<model>` | `OPENAI_API_KEY` |
 | `anthropic` | `anthropic:<model>` | `ANTHROPIC_API_KEY` |
 | `chatgpt` | `chatgpt:<model>` | |
@@ -65,7 +66,7 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 | `worker` | Changing files and running commands, also as members of teams and swarms |
 | `default` | Agents without a kind |
 
-The name of an own agent works, too. `model`, `effort` and `host` (OpenRouter only) can each be left out; without a model it is that of the conversation. The lead of a team or swarm is the conversation itself, so its model is the one of `/model`.
+The name of an own agent works, too. `model`, `effort` and `host` (OpenRouter and TrustedRouter only) can each be left out; without a model it is that of the conversation. The lead of a team or swarm is the conversation itself, so its model is the one of `/model`.
 
 The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-opus-5-6 high"` with `bash`: it checks the words, keeps everything else in the file, asks no model and costs nothing. `default` as the value takes the choice back. The same works for every other setting here except `providers`; `gambit -p "/settings"` lists them. If the running program is not `gambit` on the `PATH`, edit the file instead. It counts from the next message on, and agents that already run keep their model. Before you set a model, make sure that its provider is connected and that the id is one the user means.
 
@@ -75,11 +76,11 @@ The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-
 { "modelId": "anthropic:claude-sonnet-5-6", "reasoningEffort": "high", "providerSlug": null }
 ```
 
-`reasoningEffort` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, as far as the model knows it. `providerSlug` is the only host OpenRouter may use. An OpenRouter `modelId` can end in `:nitro` for the fastest host, or `:floor` for the cheapest. `--model` comes before this file, and this file before `GAMBIT_MODEL` and `OPENROUTER_MODEL`.
+`reasoningEffort` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, as far as the model knows it. `providerSlug` is the only host OpenRouter or TrustedRouter may use. A `modelId` of either can end in `:nitro` for the fastest host, or `:floor` for the cheapest. `--model` comes before this file, and this file before `GAMBIT_MODEL` and `OPENROUTER_MODEL`.
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `GAMBIT_CUSTOM_BASE_URL`, `GAMBIT_CUSTOM_API_KEY`, `GAMBIT_CUSTOM_ALLOW_HTTP`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `TRUSTEDROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `GAMBIT_CUSTOM_BASE_URL`, `GAMBIT_CUSTOM_API_KEY`, `GAMBIT_CUSTOM_ALLOW_HTTP`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
 
 | Variable | Meaning |
 |---|---|

@@ -60,7 +60,7 @@ pub fn find_listed(models: Vec<ModelInfo>, id: str) -> Option<ModelInfo> {
     .None
 }
 
-/// A host OpenRouter can send requests for a model to.
+/// A host a router can send requests for a model to.
 @derive(std.Eq, std.Show)
 pub struct Host {
     pub id: str,
@@ -130,11 +130,12 @@ fn prices_from(pricing: Option<std.json.Value>) -> Vec<Price> {
     out
 }
 
-/// What a model takes in, as OpenRouter's list says.
+/// What a model takes in and gives out, as the lists of routers say.
 @derive(std.Json)
 struct Architecture {
     modality: Option<str> = .None,
     input_modalities: Option<Vec<str>> = .None,
+    output_modalities: Option<Vec<str>> = .None,
 }
 
 /// What a model can do, as Anthropic's list says.
@@ -164,7 +165,7 @@ struct ModelEntry {
     priority: Option<i64> = .None,
     default_reasoning_level: Option<str> = .None,
     supported_reasoning_levels: Option<Vec<Level>> = .None,
-    /// What OpenRouter's list says about how a model thinks; other lists do not say it here.
+    /// What the list of a router says about how a model thinks; other lists do not say it here.
     reasoning: Option<std.json.Value> = .None,
     architecture: Option<Architecture> = .None,
     capabilities: Option<Capabilities> = .None,
@@ -200,7 +201,7 @@ fn images_of(entry: ModelEntry) -> Option<bool> {
 @derive(std.Json)
 struct Level { effort: Option<str> = .None }
 
-/// What OpenRouter's list says about the thinking of a model.
+/// What the list of a router says about the thinking of a model.
 @derive(std.Json)
 struct RoutedReasoning {
     supported_efforts: Option<Vec<str>> = .None,
@@ -210,7 +211,7 @@ struct RoutedReasoning {
     mandatory: Option<bool> = .None,
 }
 
-/// What OpenRouter's list says about how hard a model can be told to think, if it says anything.
+/// What a router's list says about how hard a model can be told to think, if it says anything.
 /// The model may have nothing to choose from.
 fn listed_efforts(entry: ModelEntry) -> Option<Efforts> {
     let .Some(value) = entry.reasoning else { return .None }
@@ -253,7 +254,11 @@ fn ModelEntry.efforts(entry: ModelEntry, model: ModelName) -> Efforts {
 
 const NO_CHAT: [str; 9] = ["embedding", "whisper", "tts", "dall-e", "davinci", "babbage", "moderation", "transcribe", "realtime"]
 
-fn is_for_chat(provider: Provider, name: str) -> bool {
+fn is_for_chat(provider: Provider, name: str, entry: ModelEntry) -> bool {
+    // TrustedRouter lists models for pictures, speech and search as well.
+    if provider == Provider.TrustedRouter && entry.architecture is .Some(arch) && arch.output_modalities is .Some(given) && !given.contains("text") {
+        return false
+    }
     if provider != Provider.OpenAI {
         return true
     }
@@ -280,7 +285,7 @@ pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
         let .Some(element) = next else { break }
         let entry = element.decode<ModelEntry>() ?? continue
         let name = (entry.id ?? entry.slug ?? "").clone()
-        if name.is_empty() || (entry.visibility ?? "list") != "list" || !is_for_chat(provider, name) {
+        if name.is_empty() || (entry.visibility ?? "list") != "list" || !is_for_chat(provider, name, entry) {
             continue
         }
         let model = ModelName { provider, name: name.clone() }
@@ -394,9 +399,9 @@ pub fn list_models_plain(provider: Provider, access: Access) -> Vec<ModelInfo> n
         // Versions of the codex program are meant; older ones get an empty list.
         .ChatGPT | .Codex => "${access.base_url}/models?client_version=1.0.0",
         .Anthropic => "${access.base_url}/models?limit=1000",
-        .OpenRouter | .OpenAI | .LMStudio | .Custom => "${access.base_url}/models",
+        .OpenRouter | .TrustedRouter | .OpenAI | .LMStudio | .Custom => "${access.base_url}/models",
     }
-    // OpenRouter shows its list to everybody, so it says nothing about the key.
+    // Routers show their list to everybody, so it says nothing about the key.
     let models = parse_models(provider, fetch(url, provider, access)?)
     if provider == Provider.LMStudio { with_windows(models, access) } else if models.is_empty() { usual_models(provider) } else { models }
 }
@@ -410,7 +415,7 @@ pub fn check(provider: Provider, access: Access) -> Option<ChatError> needs {
     std.sys.Clock,
     http.HostLookup,
 } {
-    if provider == Provider.OpenRouter {
+    if provider.is_router() {
         return (try fetch("${access.base_url}/key", provider, access)).err()
     }
     (try list_models_plain(provider, access)).err()
@@ -462,6 +467,8 @@ fn with_local(models: Vec<ModelInfo>, text: str) -> Vec<ModelInfo> {
 @derive(std.Json)
 struct HostEntry {
     tag: Option<str> = .None,
+    /// What TrustedRouter has for a tag.
+    provider: Option<str> = .None,
     provider_name: Option<str> = .None,
     quantization: Option<str> = .None,
     pricing: Option<std.json.Value> = .None,
@@ -470,14 +477,15 @@ struct HostEntry {
 fn parse_hosts(text: str) -> Vec<Host> {
     let out: Vec<Host> = []
     let data = std.json.Cursor.new(text).opt_field("data") ?? .None
-    let list: Option<std.json.Cursor> = if data is .Some(found) { found.opt_field("endpoints") ?? .None } else { .None }
+    // TrustedRouter's list is `data` itself.
+    let list: Option<std.json.Cursor> = if data is .Some(found) { .Some((found.opt_field("endpoints") ?? .None) ?? found) } else { .None }
     let .Some(rest) = list else { return out }
     loop {
         let next: Option<std.json.Cursor> = rest.next_elem() ?? .None
         let .Some(element) = next else { break }
         let entry = element.decode<HostEntry>() ?? continue
         let name = (entry.provider_name ?? "").clone()
-        let tag = (entry.tag ?? name).clone()
+        let tag = (entry.tag ?? entry.provider ?? name).clone()
         let id = tag.trim().lower()
         if id.is_empty() || out.any({ host => host.id == id }) {
             continue
@@ -495,15 +503,16 @@ fn parse_hosts(text: str) -> Vec<Host> {
     out
 }
 
-/// The hosts OpenRouter has for one of its models.
-pub fn list_hosts(name: str, access: Access) -> Vec<Host> needs {
+/// The hosts a router has for one of its models.
+pub fn list_hosts(id: str, access: Access) -> Vec<Host> needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     http.HostLookup,
 } fails { ChatError } {
-    parse_hosts(fetch("${access.base_url}/models/${without_routes(name)}/endpoints", .OpenRouter, access)?)
+    let model = model_name(without_routes(id))
+    parse_hosts(fetch("${access.base_url}/models/${model.name}/endpoints", model.provider, access)?)
 }
 
 /// Sends JSON to a provider and answers with the status and the body, for what is not a turn.

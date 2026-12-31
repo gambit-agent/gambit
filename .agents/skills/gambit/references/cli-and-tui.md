@@ -68,6 +68,7 @@ Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) a
 | Provider | Model ids | Key from the environment |
 |---|---|---|
 | `openrouter` | `vendor/model` | `OPENROUTER_API_KEY` |
+| `trustedrouter` | `trustedrouter:vendor/model` | `TRUSTEDROUTER_API_KEY` |
 | `openai` | `openai:<model>` | `OPENAI_API_KEY` |
 | `anthropic` | `anthropic:<model>` | `ANTHROPIC_API_KEY` |
 | `chatgpt` (Plus or Pro, signs in with a code) | `chatgpt:<model>` | none |
@@ -79,7 +80,7 @@ Gambit also comes with Homebrew (`brew install gambit-agent/tap/gambit-agent`) a
 
 `codex/<model>` uses the login of the `codex` program. A provider connected with `/connect` comes before the environment. Bedrock also needs a region: `AWS_REGION`, or the one of the profile. SSO and assumed roles are not supported. Ollama and Bedrock are new and were only tried with servers made for the tests.
 
-`/model` opens the list, `/model <id>` takes a model directly. For models that offer it, the next dialog sets how hard to think and, on OpenRouter, which host to use. `Fastest (nitro)` there, or `:nitro` after the id, asks for the fastest one, which can cost more. The choice is kept for later sessions.
+`/model` opens the list, `/model <id>` takes a model directly. For models that offer it, the next dialog sets how hard to think and, on OpenRouter and TrustedRouter, which host to use. `Fastest (nitro)` there, or `:nitro` after the id, asks for the fastest one, which can cost more. The choice is kept for later sessions.
 
 ## Slash commands
 
@@ -173,5 +174,5 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 - When the window is 85% full, older messages are summarized. The user's requests, active skills, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
 - `/context` shows estimates, and what the provider counted for the last request.
-- OpenRouter tells the real cost. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
+- OpenRouter and TrustedRouter tell the real cost; when TrustedRouter does not, it is worked out from its list prices. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.

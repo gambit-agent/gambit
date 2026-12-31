@@ -86,6 +86,25 @@ test "Claude over OpenRouter is told what to keep in its cache" {
     assert at(with_pictures, "messages.3.content.1.cache_control") == "{\"type\":\"ephemeral\"}"
 }
 
+test "TrustedRouter gets what OpenRouter gets, and is asked for the usage" {
+    let request = ChatRequest { host: .Some("together"), effort: .Some("max"), ..ask("trustedrouter:anthropic/claude-haiku-5.5:nitro") }
+    let body = body_of(request)
+    assert at(body, "model") == "\"anthropic/claude-haiku-5.5:nitro\"" && at(body, "stream_options") == "{\"include_usage\":true}"
+    assert at(body, "reasoning") == "{\"enabled\":true,\"effort\":\"max\"}" && at(body, "provider") == "{\"order\":[\"together\"],\"allow_fallbacks\":false}"
+    assert at(body, "messages.0.content") == "[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}]"
+    let (turn, shown) = hear("trustedrouter:a/b", [
+        "{\"model\":\"a/b\",\"choices\":[{\"delta\":{\"reasoning\":\"Hm\",\"reasoning_content\":\"Hm\",\"thinking\":\"Hm\"}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":7,\"total_tokens\":22,\"cost_microdollars\":250000,\"prompt_tokens_details\":{\"cached_tokens\":10}}}",
+        "[DONE]",
+    ])?
+    assert shown == "(Hm)<Hi>" && turn.usage == Usage { prompt_tokens: 15, completion_tokens: 7, total_tokens: 22, cost: 0.25, cache_read: 10, is_charged: true }
+    // Nothing charged is not the same as nothing said.
+    let (free, _) = hear("trustedrouter:a/b", ["{\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"cost_microdollars\":0}}", "[DONE]"])?
+    let (unsaid, _) = hear("trustedrouter:a/b", ["{\"choices\":[],\"usage\":{\"prompt_tokens\":1}}", "[DONE]"])?
+    assert free.usage.is_charged && free.usage.cost == 0.0 && !unsaid.usage.is_charged
+}
+
 test "LM Studio and Z.AI take an effort in their own ways" {
     let local = body_of(ask("lmstudio:gpt-oss-20b"))
     assert at(local, "model") == "\"gpt-oss-20b\"" && at(local, "reasoning_effort") == "\"high\"" && at(local, "stream_options") == "{\"include_usage\":true}" && at(local, "reasoning") == "null"
@@ -132,10 +151,10 @@ priv fn usual(id: str) -> str { efforts_of(model_name(id)).usual }
 
 test "models know their provider, and what they can be told" {
     assert model_name("openai/gpt-5.6") == ModelName { provider: .OpenRouter, name: "openai/gpt-5.6" } && model_name("a/b:free").provider == Provider.OpenRouter
-    for id in ["openai:gpt-4o", "chatgpt:gpt-5.5", "anthropic:claude-opus-5-6", "lmstudio:qwen/qwen3", "zai:glm-5", "codex/gpt-5.5"] {
+    for id in ["openai:gpt-4o", "chatgpt:gpt-5.5", "anthropic:claude-opus-5-6", "lmstudio:qwen/qwen3", "trustedrouter:openai/gpt-5.6", "zai:glm-5", "codex/gpt-5.5"] {
         assert model_name(id).id() == id && model_name(id).provider != Provider.OpenRouter
     }
-    assert model_name("anthropic:claude-opus-4-5").routed_id() == .Some("anthropic/claude-opus-4-5") && model_name("lmstudio:x").routed_id().is_none()
+    assert model_name("anthropic:claude-opus-4-5").routed_id() == .Some("anthropic/claude-opus-4-5") && model_name("lmstudio:x").routed_id().is_none() && model_name("trustedrouter:a/b").routed_id().is_none()
     assert find_definition(" OpenAI ").is_some() && find_definition("codex").is_none()
     assert known("anthropic:claude-opus-5-6") == ["low", "medium", "high", "xhigh", "max"] && known("anthropic:claude-sonnet-4-20250514") == ["none", "low", "medium", "high"]
     assert known("anthropic:claude-3-5-haiku-latest").is_empty() && known("anthropic:claude-3-7-sonnet-latest").len() == 4 && known("openai:gpt-4o").is_empty() && known("openai:o3-mini").len() == 3
@@ -170,6 +189,7 @@ test "a way to find a host does not make another model" {
     assert without_routes("a/b:nitro") == "a/b" && without_routes("a/b:free:nitro") == "a/b:free" && without_routes("a/b:floor:nitro:free") == "a/b:free" && without_routes("a/b:batch") == "a/b:batch"
     // With other providers the colon means something else.
     assert without_routes("lmstudio:nitro") == "lmstudio:nitro" && without_routes("lmstudio:x:nitro") == "lmstudio:x:nitro"
+    assert without_routes("trustedrouter:a/b:nitro") == "trustedrouter:a/b"
     assert without_nitro("a/b:floor:nitro") == "a/b:floor" && without_nitro("a/b") == "a/b"
     let models: Vec<ModelInfo> = [ModelInfo { id: "a/b", name: "B", context_length: 5 }, ModelInfo { id: "a/b:free", name: "Free", context_length: 3 }]
     assert find_listed(models, "a/b:nitro") == .Some(ModelInfo { id: "a/b:nitro", name: "B", context_length: 5 })
@@ -194,6 +214,9 @@ test "lists of models are read whoever they are from" {
     assert routed.len() == 2 && routed[1] == ModelInfo { id: "z/plain", name: "z/plain" }
     assert routed[0].name == "Think" && routed[0].context_length == 1_000_000 && routed[0].efforts.len() == 7 && routed[0].prices[1].from_tokens == 200_000 && routed[0].prices[0].input == 0.000004
     assert parse_models(.OpenAI, "{\"data\":[{\"id\":\"gpt-5.5\"},{\"id\":\"text-embedding-3\"},{\"id\":\"gpt-4o\"}]}").map({ model => model.id.clone() }) == ["openai:gpt-4o", "openai:gpt-5.5"]
+    let trusted = parse_models(.TrustedRouter, "{\"data\":[{\"id\":\"a/draws\",\"architecture\":{\"output_modalities\":[\"image\"]}},{\"id\":\"a/told\",\"architecture\":{\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"reasoning\"],\"reasoning\":{\"supported_efforts\":[\"max\",\"low\",\"none\"],\"default_effort\":\"low\"}},{\"id\":\"b/fixed\",\"supported_parameters\":[\"reasoning\"],\"reasoning\":{\"supported_efforts\":[]}},{\"id\":\"c/thinks\",\"supported_parameters\":[\"reasoning\"]}]}")
+    assert trusted.map({ model => model.id.clone() }) == ["trustedrouter:a/told", "trustedrouter:b/fixed", "trustedrouter:c/thinks"]
+    assert trusted[0].efforts == ["none", "low", "max"] && trusted[0].usual_effort == "low" && trusted[1].efforts.is_empty() && trusted[2].efforts == routed_efforts().known
     let claude = parse_models(.Anthropic, "{\"data\":[{\"type\":\"model\",\"id\":\"claude-opus-5-6\",\"display_name\":\"Claude Opus 5.6\",\"max_input_tokens\":1000000,\"capabilities\":{}}],\"has_more\":false}")
     assert claude[0].name == "Claude Opus 5.6" && claude[0].context_length == 1_000_000 && claude[0].usual_effort == "medium"
     let plan = parse_models(.ChatGPT, "{\"models\":[{\"slug\":\"b\",\"priority\":1},{\"slug\":\"hidden\",\"visibility\":\"hide\"},{\"slug\":\"a\",\"priority\":5,\"visibility\":\"list\",\"default_reasoning_level\":\"low\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}")
@@ -240,6 +263,9 @@ test "a routed model offers the efforts its list names" {
 test "the hosts of a model are told apart" {
     let hosts = parse_hosts("{\"data\":{\"endpoints\":[{\"tag\":\"groq\",\"provider_name\":\"Groq\",\"quantization\":\"unknown\",\"status\":0,\"pricing\":{\"prompt\":\"0.1\",\"completion\":\"0.2\"}},{\"provider_name\":\"Alpha\"},{\"tag\":\"groq\"}]}}")
     assert hosts == [Host { id: "alpha", name: "Alpha" }, Host { id: "groq", name: "Groq", price: .Some(Price { input: 0.1, output: 0.2 }) }]
+    // TrustedRouter lists a host once more for keys of the user's own.
+    let trusted = parse_hosts("{\"data\":[{\"provider\":\"wandb\",\"provider_name\":\"CoreWeave\",\"quantization\":null,\"usage_type\":\"Credits\"},{\"provider\":\"wandb\",\"provider_name\":\"CoreWeave\",\"usage_type\":\"BYOK\"},{\"provider\":\"together\",\"provider_name\":\"Together\"}]}")
+    assert trusted == [Host { id: "together", name: "Together" }, Host { id: "wandb", name: "CoreWeave" }]
 }
 
 test "every provider gets images in its own form" {
@@ -386,6 +412,7 @@ test "a chat body has its parts in one order for every provider, and leaves out 
     // The model, whether it is asked to count the tokens, and what it gets after the tools.
     let cases: Vec<(str, bool, str)> = [
         ("deepseek/deepseek-chat", false, ",${thought},\"provider\":{\"order\":[\"groq\"],\"allow_fallbacks\":false},\"session_id\":\"s1\""),
+        ("trustedrouter:deepseek/deepseek-chat", true, ",${thought},\"provider\":{\"order\":[\"groq\"],\"allow_fallbacks\":false},\"session_id\":\"s1\""),
         ("zai:glm-4.6", true, ",\"thinking\":{\"type\":\"enabled\"}"),
         ("zai:glm-5.3", true, ",\"reasoning_effort\":\"high\""),
         ("custom:a", true, ",${thought},\"reasoning_effort\":\"high\""),

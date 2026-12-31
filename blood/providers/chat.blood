@@ -1,14 +1,14 @@
-/// Chat completions, the form most providers understand: OpenRouter, LM Studio, Z.AI and a custom provider.
+/// Chat completions, the form most providers understand: OpenRouter, TrustedRouter, LM Studio, Z.AI and a custom provider.
 namespace gambit.providers
 
 /// What a body says besides its model, messages and tools: each provider wants its own of these.
 /// `chat_body` writes them, and what is not set is left out.
 struct Settings {
     stream_options: Option<StreamOptions> = .None,
-    /// OpenRouter's setting for models that think.
+    /// The setting of OpenRouter and TrustedRouter for models that think.
     reasoning: Option<Reasoning> = .None,
     provider: Option<Routing> = .None,
-    /// OpenRouter sends requests with the same one to the same host, which has the cache.
+    /// Routers send requests with the same one to the same host, which has the cache.
     session_id: Option<str> = .None,
     /// LM Studio's setting, and Z.AI's for newer models.
     reasoning_effort: Option<str> = .None,
@@ -87,7 +87,7 @@ struct PlainThinking { reasoning_content: str }
 fn fits(original: Original, model: ModelName) -> bool {
     let from = model_name(original.model)
     // A custom server may hold many models that want their own thinking back, not another's.
-    from.provider == model.provider && ((model.provider != Provider.OpenRouter && model.provider != Provider.Custom) || without_routes(from.name) == without_routes(model.name))
+    from.provider == model.provider && ((!model.provider.is_router() && model.provider != Provider.Custom) || without_routes(from.name) == without_routes(model.name))
 }
 
 /// Where this request ends, and where the one before it did: the last message before each answer of
@@ -163,7 +163,7 @@ fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelN
     }
     let out = ChatMessage { role: message.role.clone(), content, tool_calls: message.tool_calls.clone(), tool_call_id: message.tool_call_id.clone() }
     if message.original is .Some(original) && fits(original, model) {
-        if model.provider == Provider.OpenRouter {
+        if model.provider.is_router() {
             out.reasoning_details = if (try std.json.Value.parse(original.items)) is .Ok(value) { .Some(value.clone()) } else { .None }
         } else if (try std.json.decode<Vec<PlainThinking>>(original.items)) is .Ok(notes) && !notes.is_empty() {
             out.reasoning_content = .Some(notes[0].reasoning_content.clone())
@@ -197,7 +197,7 @@ fn wants_marks(name: str) -> bool {
     name.contains("claude")
 }
 
-/// Longest `session_id` OpenRouter takes.
+/// Longest `session_id` a router takes.
 const MAX_SESSION_ID: u64 = 256
 
 /// Most marks Claude takes in one request, and Alibaba.
@@ -255,7 +255,8 @@ fn picture_points(messages: Vec<Message>, free: u64) -> Vec<u64> {
 }
 
 fn chat_body(request: ChatRequest, model: ModelName) -> str {
-    let is_marked = model.provider == Provider.OpenRouter && wants_marks(model.name)
+    // With TrustedRouter, only Claude is known to take marks.
+    let is_marked = if model.provider == Provider.TrustedRouter { model.name.contains("claude") } else { model.provider == Provider.OpenRouter && wants_marks(model.name) }
     let points: Vec<u64> = if is_marked { cache_points(request.messages) } else { [] }
     let notes: Vec<u64> = if is_marked { note_points(request.messages, points, !request.system.is_empty()) } else { [] }
     let used = points.len() + notes.len() + (if request.system.is_empty() { 0 } else { 1 })
@@ -319,7 +320,11 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
     let says = Settings {}
     let effort = direct_effort(model, request.effort)
     match model.provider {
-        .OpenRouter => {
+        .OpenRouter | .TrustedRouter => {
+            // OpenRouter always tells the usage, TrustedRouter when asked.
+            if model.provider == Provider.TrustedRouter {
+                says.stream_options = .Some(StreamOptions {})
+            }
             if effort is .Some(chosen) {
                 says.reasoning = .Some(Reasoning { effort: chosen.clone() })
             }
@@ -417,7 +422,8 @@ fn add_detail(mut details: Vec<Detail>, next: Detail) {
 struct ChatReader { details: Vec<Detail> = [] }
 
 fn read_cost(usage: std.json.Cursor) -> f64 fails { std.json.Bad } {
-    let cost = usage.opt_f64("cost")? ?? 0.0
+    // TrustedRouter counts in millionths of a dollar.
+    let cost = usage.opt_f64("cost")? ?? (usage.opt_f64("cost_microdollars")? ?? 0.0) / 1_000_000.0
     // With a key of the user's own, OpenRouter takes a fee and the provider the rest.
     if usage.opt_bool("is_byok")? ?? false {
         if usage.opt_field("cost_details")? is .Some(details) {
@@ -433,6 +439,7 @@ fn read_chat_usage(usage: std.json.Cursor) -> Usage fails { std.json.Bad } {
         completion_tokens: usage.opt_u64("completion_tokens")? ?? 0,
         total_tokens: usage.opt_u64("total_tokens")? ?? 0,
         cost: read_cost(usage)?,
+        is_charged: usage.opt_f64("cost_microdollars")?.is_some(),
     }
     if usage.opt_field("prompt_tokens_details")? is .Some(details) {
         out.cache_read = details.opt_u64("cached_tokens")? ?? 0
@@ -513,7 +520,7 @@ fn ChatReader.take(mut reader: ChatReader, mut draft: Draft, data: str, on_event
 /// Keeps what this provider wants back.
 fn ChatReader.finish(reader: ChatReader, mut draft: Draft, model: ModelName) {
     match model.provider {
-        .OpenRouter => draft.items = reader.details.map { detail => std.json.encode(detail) },
+        .OpenRouter | .TrustedRouter => draft.items = reader.details.map { detail => std.json.encode(detail) },
         .ZAI | .Custom => if !draft.reasoning.is_empty() {
             draft.items = [std.json.encode(PlainThinking { reasoning_content: draft.reasoning.clone() })]
         },
