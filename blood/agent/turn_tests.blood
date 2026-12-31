@@ -195,6 +195,37 @@ test "a charged refusal counts once against the conversation and run limit" {
         assert outcome.error == .Some("declined") && outcome.usage.cost == 0.5 && outcome.usage.prompt_tokens == 10
         assert book_of(cfg).entries().len() == 1 && cost_so_far(cfg, .None, 0.0) == 0.5
         assert out_of_money(cfg, .None, 0.0).is_some()
+        // What a side conversation costs is kept apart from the conversation.
+        let side = AgentConfig { data_dir: "/data", session: "t", me: "side-1", side: true, ..config("declined") }
+        let _ = run_prompt(side, .None, [], "look")
+        let sources: Vec<str> = book_of(side).entries().map { entry => entry.source.clone() }
+        assert sources == ["side"]
+    }
+}
+
+/// Reads six files at once, then answers.
+layer Model.Reader: Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let calls: Vec<gambit.providers.ToolCall> = []
+        if request.messages[request.messages.len() - 1].role == "user" {
+            for i in 0..6u64 {
+                calls.push(gambit.providers.ToolCall { id: "${i}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"${i}.txt\"}" } })
+            }
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("ok"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+test "files that are read come whole, however many in one step" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Reader, Frontend.Print } {
+        std.sys.Fs.make_dir_all("/w")?
+        for i in 0..6u64 {
+            std.sys.write_text("/w/${i}.txt", "${std.text.repeat("${std.text.repeat("x", 99)}\n", 400)}END")?
+        }
+        let outcome = run_prompt(AgentConfig { data_dir: "/data", session: "s", ..config("m") }, .None, [], "read all")
+        let results: Vec<str> = outcome.messages.filter({ message => message.role == "tool" }).map { message => (message.content ?? "").clone() }
+        assert results.len() == 6 && !results.any { text => text.len() < 40_000 || !text.contains("END") }
     }
 }
 

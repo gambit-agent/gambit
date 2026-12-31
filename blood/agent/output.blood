@@ -1,13 +1,18 @@
 /// Large results live with the conversation. Only a preview goes into requests and the transcript.
 namespace gambit.agent
 
-const COMMAND_BYTES: u64 = 16_384
-pub const STEP_BYTES: u64 = 49_152
+/// Most that a command puts into the conversation. About what other agents allow: with less, the
+/// model has to ask again for a file it printed on purpose.
+const COMMAND_BYTES: u64 = 30_000
+/// Most for all commands of one step.
+pub const STEP_BYTES: u64 = 98_304
 /// A server may print for days. Do not let it fill the user's disk.
 const LOG_BYTES: u64 = 64 * 1024 * 1024
 
 fn output_folder(data_dir: str, session: str) -> str {
-    if data_dir.is_empty() || session.is_empty() { return "" }
+    if data_dir.is_empty() || session.is_empty() {
+        return ""
+    }
     gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "output")
 }
 
@@ -27,7 +32,9 @@ linear struct Capture {
 }
 
 fn Capture.add(mut log: Capture, folder: str, path: str, bytes: [u8]) needs { std.sys.Fs } {
-    if bytes.len() == 0 || log.failed || log.size > LOG_BYTES { return }
+    if bytes.len() == 0 || log.failed || log.size > LOG_BYTES {
+        return
+    }
     log.size += bytes.len()
     if log.size <= COMMAND_BYTES {
         log.pending.push_bytes(bytes)
@@ -40,7 +47,9 @@ fn Capture.add(mut log: Capture, folder: str, path: str, bytes: [u8]) needs { st
     if log.fd.is_none() {
         let file = open_output(folder, path) catch { std.sys.IoError { .. } => { log.failed = true; return } }
         log.failed = (try std.sys.Fs.write_all(file, log.pending.view_of())).is_err()
-        if move std.mem.replace(mut log.fd, .Some(file)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        if move std.mem.replace(mut log.fd, .Some(file)) is .Some(old) {
+            std.sys.Fs.close_quiet(move old)
+        }
         log.pending.clear()
     }
     if log.fd is .Some(file) && !log.failed {
@@ -51,10 +60,16 @@ fn Capture.add(mut log: Capture, folder: str, path: str, bytes: [u8]) needs { st
 fn Capture.finish(move log: Capture, path: str) -> str needs { std.sys.Fs } {
     let Capture { fd, failed, size, .. } = log
     if move fd is .Some(file) {
-        if (try std.sys.Fs.close(move file)).is_err() { return "[could not save full output]" }
+        if (try std.sys.Fs.close(move file)).is_err() {
+            return "[could not save full output]"
+        }
     }
-    if size > LOG_BYTES { return "[output exceeded 64 MiB, full log unavailable]" }
-    if failed { return "[could not save full output]" }
+    if size > LOG_BYTES {
+        return "[output exceeded 64 MiB, full log unavailable]"
+    }
+    if failed {
+        return "[could not save full output]"
+    }
     if size > COMMAND_BYTES { saved_notice(path) } else { "" }
 }
 
@@ -72,7 +87,9 @@ fn fold_lines(text: str) -> str {
         let next = end
         for _ in 0..16u64 {
             let width = end - at
-            if width * 4 > text.len() - at { break }
+            if width * 4 > text.len() - at {
+                break
+            }
             if text[at..end] == text[end..text.floor_char_boundary(end + width)] {
                 let count: u64 = 2
                 while width <= (text.len() - at) / (count + 1) && text[at + count * width..text.floor_char_boundary(at + (count + 1) * width)] == text[at..end] {
@@ -90,16 +107,22 @@ fn fold_lines(text: str) -> str {
         }
         at = next
     }
-    if copied == 0 { return text.clone() }
+    if copied == 0 {
+        return text.clone()
+    }
     out.push(text[copied..])
     out
 }
 
 /// Keep the last diagnostic and the address of any saved output even on a very long line.
 fn excerpt(text: str, limit: u64) -> str {
-    if text.len() <= limit { return text.clone() }
+    if text.len() <= limit {
+        return text.clone()
+    }
     let marker = "\n[... shortened ...]\n"
-    if limit < marker.len() + 8 { return text[0..text.floor_char_boundary(limit)].clone() }
+    if limit < marker.len() + 8 {
+        return text[0..text.floor_char_boundary(limit)].clone()
+    }
     let half = (limit - marker.len() - 4) / 2
     "${text[0..text.floor_char_boundary(half)]}${marker}${text[text.floor_char_boundary(text.len() - half)..]}"
 }
@@ -121,7 +144,9 @@ fn preview_command(text: str, notice: str) -> str {
 fn save_result(cfg: AgentConfig, text: str) -> str needs { std.sys.Fs, std.sys.Random } {
     let folder = output_folder(cfg.data_dir, cfg.session)
     let failed = "[could not save full output]"
-    if cfg.side || folder.is_empty() { return "[output not saved]" }
+    if cfg.side || folder.is_empty() {
+        return "[output not saved]"
+    }
     let id = new_id() ?? return failed
     let path = gambit.paths.join(folder, "${id}.txt")
     let fd = open_output(folder, path) ?? return failed
@@ -129,29 +154,45 @@ fn save_result(cfg: AgentConfig, text: str) -> str needs { std.sys.Fs, std.sys.R
     if (try std.sys.Fs.close(move fd)).is_err() || wrote.is_err() { failed } else { saved_notice(path) }
 }
 
-/// Share unused space with later calls. A command that already spilled keeps its original link.
-fn fit_result(cfg: AgentConfig, move text: str, budget: u64, shell: bool) -> str needs { std.sys.Fs, std.sys.Random } {
-    let limit = if shell { std.num.min(COMMAND_BYTES, budget) } else { budget }
-    if text.len() <= limit { return text }
-    if shell && text.ends_with("(read with offset and limit)]") && limit >= 1024 { return excerpt(text, limit) }
+/// The result of a command within `budget`. Space it leaves is for the later ones. A command that already spilled keeps its original link.
+fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.sys.Fs, std.sys.Random } {
+    let limit = std.num.min(COMMAND_BYTES, budget)
+    if text.len() <= limit {
+        return text
+    }
+    if text.ends_with("(read with offset and limit)]") && limit >= 1024 {
+        return excerpt(text, limit)
+    }
     let note = save_result(cfg, text)
-    if note.len() + 1 >= limit { return excerpt(note, limit) }
+    if note.len() + 1 >= limit {
+        return excerpt(note, limit)
+    }
     "${excerpt(text, limit - note.len() - 1)}\n${note}"
 }
 
 /// After the normal hooks, tool restrictions and read rules. Grant only a named output file
 /// in this conversation, never a directory or a link to something else.
 fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
-    if gambit.tools.canonical_id(call.function.name) != "read" { return .None }
+    if gambit.tools.canonical_id(call.function.name) != "read" {
+        return .None
+    }
     let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None
-    if !gambit.paths.is_absolute(args.path) || !args.path.ends_with(".txt") { return .None }
+    if !gambit.paths.is_absolute(args.path) || !args.path.ends_with(".txt") {
+        return .None
+    }
     let folder = output_folder(cfg.data_dir, cfg.session)
-    if folder.is_empty() || !gambit.paths.contains(folder, args.path) { return .None }
+    if folder.is_empty() || !gambit.paths.contains(folder, args.path) {
+        return .None
+    }
     let name = gambit.paths.display(folder, args.path)
     let id = name.strip_suffix(".txt") ?? return .None
-    if (try std.Uuid.parse(id)).is_err() { return .None }
+    if (try std.Uuid.parse(id)).is_err() {
+        return .None
+    }
     let actual = std.sys.Fs.resolve(args.path) ?? return .None
     let expected = gambit.paths.join(output_folder(std.sys.Fs.resolve(cfg.data_dir) ?? return .None, cfg.session), name)
-    if !gambit.paths.same(actual, expected) { return .None }
+    if !gambit.paths.same(actual, expected) {
+        return .None
+    }
     .Some(text_result(try gambit.tools.read_log(actual, args)))
 }

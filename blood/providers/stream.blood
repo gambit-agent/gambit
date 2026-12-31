@@ -416,6 +416,15 @@ fn is_about_original(error: ChatError) -> bool {
     status == 400 && (text.contains("signature") || text.contains("encrypted") || text.contains("thinking") || text.contains("reasoning"))
 }
 
+/// The error with what the provider has counted for the request until then, for whoever keeps the
+/// costs. A model that declines has read the request, and that is billed.
+fn charged(error: ChatError, draft: Draft) -> ChatError {
+    if draft.usage == (Usage {}) {
+        return error.clone()
+    }
+    .Billed { detail: error.text(), usage: draft.usage, host: draft.host.clone(), refused: error is .Refused(_) }
+}
+
 /// Waits, unless the user stops it.
 fn wait(delay_ns: u64, stopped: || -> bool) needs { std.sys.Clock } {
     let end = std.sys.Clock.now() + delay_ns
@@ -444,21 +453,19 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
             .Ok(turn) => return turn,
             .Err(error) => named_error(error, model.provider),
         }
-        // A retry would make another paid request before the caller could check its limit.
-        if draft.usage != (Usage {}) {
-            fail ChatError.Billed { detail: error.text(), usage: draft.usage, host: draft.host, refused: error is .Refused(_) }
-        }
         // What was said cannot be taken back.
         if draft.is_begun() || stopped() {
-            fail error
+            fail charged(error, draft)
         }
         if bare.is_none() && is_about_original(error) {
             bare = .Some(ChatRequest { messages: request.messages.map { message => Message { original: .None, ..message.clone() } }, ..request.clone() })
             continue
         }
         if !is_passing(error) {
-            fail error
+            fail charged(error, draft)
         }
+        // Claude names what it has read before it says whether it has room for the request. An answer
+        // that failed before its first word is asked for again and not counted.
         let hint: Option<u64> = if error is .Status { wait_ms: .Some(wish), .. } { .Some(wish * 1_000_000) } else { .None }
         match driver.step(std.sys.Clock.now(), 0, hint) {
             .Continue { delay_ns, .. } => {

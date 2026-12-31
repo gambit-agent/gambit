@@ -129,8 +129,8 @@ return checked
 - Reviewers go by `AGENTS.md` and `REVIEW.md` of the default branch. Lock files and generated code are left out. More than about 8,000 changed lines are refused with the advice to choose a smaller target.
 - Plan mode allows `/review`, but not `/review fix`. An own command called `review` takes its place.
 
-## Large tool results
+## Long output of commands
 
-The model gets up to 16 KiB for a shell command and shares 48 KiB of text across calls in one step. Large results show the beginning and end. Identical runs of lines can be folded. Use `read` on the full output path with `offset` and `limit`. In a saved log, lines longer than 2,000 bytes wrap into more rows. The preview and path survive `--continue`.
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`.
 
-For ordinary commands the file contains stdout and stderr as received. A command can write up to 64 MiB of log. If the log is incomplete, Gambit says so. Interactive terminals keep their own screen history. Scripts still receive their own tool results. The limit applies to what they return to the model.
+These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.

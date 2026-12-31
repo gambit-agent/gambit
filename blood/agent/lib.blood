@@ -606,7 +606,9 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments, messages, upto) is .Some(done) {
         return done.clone()
     }
-    if saved_read(cfg, call) is .Some(result) { return result.clone() }
+    if saved_read(cfg, call) is .Some(result) {
+        return result.clone()
+    }
     let guard = guard_for(call.function.name)
     let shown: Option<gambit.tools.Workspace> = if picture.is_empty() { .None } else { .Some(gambit.tools.Workspace { picture: picture.clone(), ..cfg.workspace.clone() }) }
     provide { gambit.tools.Drafts.OnBoard(board) } {
@@ -973,7 +975,7 @@ pub fn run_prompt(
         system = std.mem.take(mut request.system)
         restore_tool_pictures(mut messages, move held)
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
-        let purpose: gambit.usage.Purpose = if cfg.me.is_empty() { .Conversation } else { .Agent }
+        let purpose: gambit.usage.Purpose = if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }
         let turn = match answer {
             .Ok(turn) => turn,
             // The answer is there already, so whoever is not reached has nothing to add to it.
@@ -1044,6 +1046,7 @@ pub fn run_prompt(
         let preamble = extract_tool_preamble(said, shows_thinking)
         // Calls that have begun together with an earlier one, and up to where that was looked for.
         let available = STEP_BYTES
+        let commands = calls.filter({ call => gambit.tools.canonical_id(call.function.name) == "bash" }).len()
         let ahead: Vec<Ahead> = []
         let looked: u64 = 0
         for at in 0..calls.len() {
@@ -1118,9 +1121,12 @@ pub fn run_prompt(
                     spend(cfg, board, .Search, real.function.name, extra, context_tokens)
                 }
             }
-            let share = available / (calls.len() - at)
-            output = fit_result(cfg, move output, share, gambit.tools.canonical_id(real.function.name) == "bash")
-            available -= output.len()
+            // Only commands: whoever reads a file has asked for that part of it.
+            if gambit.tools.canonical_id(real.function.name) == "bash" {
+                output = fit_result(cfg, move output, available / std.num.max(commands, 1))
+                available -= std.num.min(output.len(), available)
+                commands -= std.num.min(commands, 1)
+            }
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })

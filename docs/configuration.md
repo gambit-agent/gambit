@@ -208,7 +208,7 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 Gambit keeps its things in `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in the repository. `config.json` and `mcp-oauth.json` hold keys, so do not share them:
 
 - `config.json` — settings, including provider credentials (see [Settings](#settings)).
-- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation. Its `output/` folder holds large tool results until the conversation is deleted. These can contain secrets. Files use mode 0600 on Unix and inherit the data directory permissions on Windows. Keep the data directory private. The `read` tool gets access to named output files in this conversation only. Ordinary file permissions still apply, including rules for `read`. Shell commands retain their existing access to the account's files, including logs of other conversations. The command sandbox restricts writes to the data directory and allows reads.
+- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation. `output/` has the [long output](guide.md#long-output-of-commands) of its commands, which can contain secrets.
 - `memory/` — memories as Markdown files; `MEMORY.md` there is a generated list.
 - `plans/` — plans of Plan mode.
 - `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — your own additions.
