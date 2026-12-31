@@ -79,7 +79,26 @@ struct Quiet {
     has_rival: bool = false,
 }
 
-fn wire_at(state: BoardState, number: u64) -> Option<u64> { state.wires.find_index({ one => one.number == number }) }
+fn wire_at(state: BoardState, number: u64) -> Option<u64> { state.wire_places.lookup(number) }
+
+/// Puts a request on the board.
+fn add_wire(mut state: BoardState, move wire: Wire) {
+    state.wire_places.insert(wire.number, state.wires.len())
+    state.wires.push(wire)
+}
+
+/// Takes a request off the board. The last one takes its place.
+fn drop_wire(mut state: BoardState, number: u64) {
+    let at = state.wire_places.remove(number) ?? return
+    let last = state.wires.len() - 1
+    if at != last {
+        let moved = state.wires[last].number
+        let _ = state.wire_places.remove(moved)
+        state.wire_places.insert(moved, at)
+    }
+    // It is there: its place was just looked up, with the board held.
+    try { let _ = state.wires.swap_remove(at)? } catch { std.NotFound { .. } => return }
+}
 
 /// Notes how long a request of a crowd took to the first sign of an answer.
 fn note_wait(mut state: BoardState, name: str, waited: u64) {
@@ -211,9 +230,18 @@ fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypt
 /// the dispatcher for a new task: that wakes one thread instead of two.
 fn Board.next_request(board: Board, me: u64) -> Option<u64> {
     let end = std.perf.now_ns() + SENDER_REST_NS
+    // `post_request` rings for `me` after the request is in `given`, and the dispatcher rings for
+    // every number when the queue is closed. `seen` is read before either can be looked at, and
+    // before anybody can choose this task: so it sleeps first, and takes the board only when there
+    // is something to find.
+    let seen = board.changed.count_one(me)
     board.state.with { mut state => state.resting.push(me) }
     loop {
-        let seen = board.changed.count_one(me)
+        let before = std.perf.now_ns()
+        if before < end && !board.queue.is_closed() {
+            board.changed.wait_one_since(me, seen, end - before)
+        }
+        seen = board.changed.count_one(me)
         let now = std.perf.now_ns()
         let is_over = now >= end || board.queue.is_closed()
         let found: Option<Option<u64>> = board.state.with { mut state =>
@@ -232,9 +260,6 @@ fn Board.next_request(board: Board, me: u64) -> Option<u64> {
         if found is .Some(answer) {
             return answer
         }
-        // `post_request` rings for `me` after the request is in `given`, and the dispatcher rings for
-        // every number when the queue is closed. `seen` was read before both were looked at.
-        board.changed.wait_one_since(me, seen, end - now)
     }
 }
 
@@ -255,7 +280,7 @@ fn Board.post_request(board: Board, access: gambit.providers.Access, request: ga
     let (number, sender): (u64, Option<u64>) = board.state.with { mut state =>
         let number = state.next
         state.next += 1
-        state.wires.push(Wire { number, asker: asker ?? number, access: access.clone(), request: std.mem.take(mut copy), quiet: std.mem.take(mut quiet) })
+        add_wire(mut state, Wire { number, asker: asker ?? number, access: access.clone(), request: std.mem.take(mut copy), quiet: std.mem.take(mut quiet) })
         // A task that waits for a request takes it. Only without one is the dispatcher called.
         if !is_open || state.resting.is_empty() {
             return (number, .None)
@@ -270,7 +295,7 @@ fn Board.post_request(board: Board, access: gambit.providers.Access, request: ga
         return .Some(number)
     }
     if board.queue.try_send(number).is_err() {
-        board.state.with { mut state => state.wires.retain { one => one.number != number } }
+        board.state.with { mut state => drop_wire(mut state, number) }
         return .None
     }
     .Some(number)
@@ -283,7 +308,7 @@ fn abandon(mut state: BoardState, number: u64) {
     if !state.wires[at].has_ended {
         state.abandoned.push(number)
     }
-    state.wires.retain { one => one.number != number }
+    drop_wire(mut state, number)
 }
 
 /// What has come from a request since the last look.
@@ -409,7 +434,7 @@ fn Board.ask_model_with(
                 let number = asked[i].0
                 // While there is another one without a result, that may still answer.
                 if done is .Err(_) && has_other {
-                    board.state.with { mut state => state.wires.retain { one => one.number != number } }
+                    board.state.with { mut state => drop_wire(mut state, number) }
                     asked.retain { one => one.0 != number }
                     break
                 }
